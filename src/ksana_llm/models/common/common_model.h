@@ -80,7 +80,7 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
   using BaseModel::rank_;
 
   // Whether auto prefix caching is enabled.
-  bool preifx_caching_enabled_;
+  bool prefix_caching_enabled_;
 
   // The model config.
   ModelConfig model_config_;
