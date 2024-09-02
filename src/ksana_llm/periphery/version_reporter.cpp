@@ -25,8 +25,8 @@ using json = nlohmann::json;
 namespace ksana_llm {
 
 // Network utility constants
-const char *ContainerIP = nullptr;  // Placeholder for container name
-const char *ContainerName = nullptr;   // Placeholder for container name
+const char *ContainerIP = nullptr;    // Placeholder for container name
+const char *ContainerName = nullptr;  // Placeholder for container name
 
 // Function to check if an IPv4 address is private
 // This function determines if the given IPv4 address is a private address.
@@ -138,6 +138,11 @@ bool IsInDocker() {
   return false;
 }
 
+std::string GetEnvVar(const std::string &var) {
+  const char *val = std::getenv(var.c_str());
+  return val == nullptr ? std::string("unknow") : std::string(val);
+}
+
 std::string GetDefaultContainerName() {
   if (!IsInDocker()) {
     KLLM_LOG_DEBUG << "ignored container because there is no docker environment";
@@ -145,19 +150,17 @@ std::string GetDefaultContainerName() {
   }
 
   std::string container_name;
+  std::string pod_name = GetEnvVar("SUMERU_POD_NAME");
   if (ContainerName != nullptr) {
     container_name.assign(ContainerName);
+  } else if (pod_name != "unknown") {
+    container_name.assign(pod_name);
   } else {
     // Use ip instead of container name
     container_name = GetDefaultIP();
   }
   KLLM_LOG_DEBUG << "default container name is " << container_name;
   return container_name;
-}
-
-std::string GetEnvVar(const std::string &var) {
-  const char *val = std::getenv(var.c_str());
-  return val == nullptr ? std::string("unknow") : std::string(val);
 }
 
 uint64_t GetCurrentTimestamp() {
