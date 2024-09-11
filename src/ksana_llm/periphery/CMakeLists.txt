@@ -36,16 +36,13 @@ message(STATUS "GIT_BRANCH: ${GIT_BRANCH}")
 # Configure version_reporter.h file with version information
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/version_info.h.in
-    ${CMAKE_CURRENT_BINARY_DIR}/version_info.h
+    ${CMAKE_BINARY_DIR}/include/ksana_llm/periphery/version_info.h
     @ONLY
 )
 message(STATUS "Configuring version_info.h at CMAKE_CURRENT_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/version_info.h")
 message(STATUS "Configuring version_info.h at CMAKE_CURRENT_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/version_info.h")
 
-# Copy version_info.h to the source directory
-file(COPY ${CMAKE_CURRENT_BINARY_DIR}/version_info.h
-     DESTINATION ${CMAKE_CURRENT_SOURCE_DIR})
-message(STATUS "Copying version_info.h to ${CMAKE_CURRENT_SOURCE_DIR}")
+include_directories(${CMAKE_BINARY_DIR}/include)
 
 # 查找 libcurl
 find_package(CURL REQUIRED)

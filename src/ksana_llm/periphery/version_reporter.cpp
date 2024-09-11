@@ -4,7 +4,6 @@
 ==============================================================================*/
 
 #include "ksana_llm/periphery/version_reporter.h"
-
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <ifaddrs.h>
@@ -15,8 +14,6 @@
 #include <iostream>
 #include <sstream>
 #include <nlohmann/json.hpp>
-
-#include "ksana_llm/periphery/tke_container_init.h"
 #include "ksana_llm/periphery/version_info.h"
 #include "ksana_llm/utils/logger.h"
 
@@ -25,8 +22,6 @@ using json = nlohmann::json;
 namespace ksana_llm {
 
 // Network utility constants
-const char *ContainerIP = nullptr;    // Placeholder for container name
-const char *ContainerName = nullptr;  // Placeholder for container name
 
 // Function to check if an IPv4 address is private
 // This function determines if the given IPv4 address is a private address.
@@ -122,20 +117,36 @@ std::string GetDefaultIP() {
 }
 
 // Function to check if the code is running inside a Docker container
-bool IsInDocker() {
+std::string IsInDocker() {
   std::ifstream cgroup_file("/proc/self/cgroup");
   if (!cgroup_file.is_open()) {
-    return false;
+    return "";  // Return an empty string if no matching line is found
   }
 
   std::string line;
   while (std::getline(cgroup_file, line)) {
-    if (line.find("docker") != std::string::npos || line.find("kubepods") != std::string::npos) {
-      return true;
+    if (line.find("cpuset") != std::string::npos &&
+        (line.find("docker") != std::string::npos || line.find("kubepods") != std::string::npos)) {
+      // Extract the substring after the second colon
+      size_t secondColon = line.find(':', line.find(':') + 1);
+      if (secondColon != std::string::npos) {
+        std::string result = line.substr(secondColon + 1);
+
+        /*
+         * in /proc/self/cgroup data schema is:
+         * 9:cpuset:/docker/a31cc35bd4752b553c2519a60e7d63e2e8fb2bb9846ce116805bccbee71ae96e
+         *
+         * get column 3 (:) and Replace '/' with '-'
+         *  -docker-a31cc35bd4752b553c2519a60e7d63e2e8fb2bb9846ce116805bccbee71ae96e
+         * */
+        std::replace(result.begin(), result.end(), '/', '-');
+        return result;
+      } else {
+        return "";  // Return an empty string if no matching line is found
+      }
     }
   }
-
-  return false;
+  return "";  // Return an empty string if no matching line is found
 }
 
 std::string GetEnvVar(const std::string &var) {
@@ -144,23 +155,24 @@ std::string GetEnvVar(const std::string &var) {
 }
 
 std::string GetDefaultContainerName() {
-  if (!IsInDocker()) {
-    KLLM_LOG_DEBUG << "ignored container because there is no docker environment";
+  std::string cgroup_name = IsInDocker();
+  if (cgroup_name == "") {
     return "";
   }
 
-  std::string container_name;
-  std::string pod_name = GetEnvVar("SUMERU_POD_NAME");
-  if (ContainerName != nullptr) {
-    container_name.assign(ContainerName);
-  } else if (pod_name != "unknown") {
-    container_name.assign(pod_name);
+  // get k8s pod name like 'cls-q0jtdas2-308c51d66bababfda150da72eaf49474-1'
+  std::string pod_name = GetEnvVar("POD_NAME");
+  std::string sumeru_pod_name = GetEnvVar("SUMERU_POD_NAME");
+
+  if (pod_name != "unknow") {
+    return pod_name;
+  } else if (sumeru_pod_name != "unknow") {
+    return sumeru_pod_name;
+  } else if (cgroup_name != "") {
+    return cgroup_name;
   } else {
-    // Use ip instead of container name
-    container_name = GetDefaultIP();
+    return GetDefaultIP();
   }
-  KLLM_LOG_DEBUG << "default container name is " << container_name;
-  return container_name;
 }
 
 uint64_t GetCurrentTimestamp() {
@@ -181,8 +193,6 @@ bool VersionReporter::Init(const ReportOption &option) {
   if (version_report_init_flag_) {
     return true;
   }
-
-  InitTKEEnv();
 
   VersionInfo info;
 
@@ -265,39 +275,46 @@ void VersionReporter::ReportFunction() {
   // Initialize CURL
   CURL *curl = curl_easy_init();
   if (!curl) {
-    KLLM_LOG_DEBUG << "Failed to initialize CURL." << std::endl;
+    KLLM_LOG_DEBUG << "Failed to initialize CURL.";
     report_result_.is_succ = false;
     return;
   }
 
   // Set CURL options
-  curl_easy_setopt(curl, CURLOPT_URL, ("http://" + option_->report_host + option_->report_api).c_str());
+  std::string url = "http://" + option_->report_host + option_->report_api;
+  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
   curl_easy_setopt(curl, CURLOPT_POST, 1L);
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, result.c_str());
   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, result.size());
 
   // Set HTTP headers
   struct curl_slist *headers = nullptr;
+  std::string content_length = "Content-Length: " + std::to_string(result.size());
+  std::string host = "Host: " + option_->report_host;
+
+  headers = curl_slist_append(headers, content_length.c_str());
+  headers = curl_slist_append(headers, host.c_str());
   headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, ("Content-Length: " + std::to_string(result.size())).c_str());
   headers = curl_slist_append(headers, "Accept: */*");
-  headers = curl_slist_append(headers, ("Host: " + option_->report_host).c_str());
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, DummyWriteCallback);
 
   // Perform the request
   CURLcode res = curl_easy_perform(curl);
-  int32_t http_code = 0;
+
+  // curl uses the long type, but due to cpp lint, we default
+  // to a 64-bit machine and write it as int64_t type
+  int64_t http_code = 0;
   if (res != CURLE_OK) {
-    KLLM_LOG_DEBUG << "curl_easy_perform() failed: " << curl_easy_strerror(res) << std::endl;
-    KLLM_LOG_DEBUG << "HTTP request data is: " << result << std::endl;
+    KLLM_LOG_DEBUG << "curl_easy_perform() failed: " << curl_easy_strerror(res);
+    KLLM_LOG_DEBUG << "HTTP request data is: " << result;
     report_result_.is_succ = false;
   } else {
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     if (http_code != 200) {
-      KLLM_LOG_DEBUG << "HTTP request failed with code: " << http_code << std::endl;
-      KLLM_LOG_DEBUG << "HTTP request data is: " << result << std::endl;
-      KLLM_LOG_DEBUG << "curl_easy_perform() failed: " << curl_easy_strerror(res) << std::endl;
+      KLLM_LOG_DEBUG << "HTTP request failed with code: " << http_code;
+      KLLM_LOG_DEBUG << "HTTP request data is: " << result;
+      KLLM_LOG_DEBUG << "curl_easy_perform() failed: " << curl_easy_strerror(res);
       report_result_.is_succ = false;
     } else {
       report_result_.is_succ = true;
