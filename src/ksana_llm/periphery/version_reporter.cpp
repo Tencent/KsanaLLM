@@ -218,10 +218,13 @@ bool VersionReporter::Start() {
   if (!running_) {
     running_ = true;
     report_thread_ = std::thread([this]() {
+      std::unique_lock<std::mutex> lock(stop_cv_mutex_);
       while (running_) {
+        lock.unlock();
         ReportFunction();
         std::uint64_t interval = ExecutionInterval();
-        std::this_thread::sleep_for(std::chrono::milliseconds(interval));
+        lock.lock();
+        stop_cv_.wait_for(lock, std::chrono::milliseconds(interval), [this] { return !running_; });
       }
     });
     return true;
@@ -246,6 +249,7 @@ void VersionReporter::Destroy() {
 void VersionReporter::Stop() {
   if (running_) {
     running_ = false;
+    stop_cv_.notify_one();
     if (report_thread_.joinable()) {
       report_thread_.join();
     }

@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -92,6 +93,8 @@ class VersionReporter {
   bool version_report_init_flag_{false};                 // Flag to indicate if initialization is done
   std::thread report_thread_;
   std::atomic<bool> running_{false};
+  std::mutex stop_cv_mutex_;
+  std::condition_variable stop_cv_;
 };
 
 }  // namespace ksana_llm
