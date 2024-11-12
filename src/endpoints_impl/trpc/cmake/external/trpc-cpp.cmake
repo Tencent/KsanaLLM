@@ -33,7 +33,21 @@ if(TARGET protoc)
     add_library(trpc_protoc ALIAS libprotoc)
 endif()
 
-FetchContent_MakeAvailable(trpc_cpp)
+FetchContent_GetProperties(trpc_cpp)
+if(NOT trpc_cpp_POPULATED)
+    FetchContent_Populate(trpc_cpp)
+
+    set(TRPC_BUILD_WITH_NAME_POLARIS ON)
+    set(TRPC_BUILD_WITH_METRICS_007 ON)
+    execute_process(COMMAND
+        sh -c "git diff --quiet && git apply ${CMAKE_CURRENT_SOURCE_DIR}/cmake/external/trpc-cpp.patch"
+        WORKING_DIRECTORY ${trpc_cpp_SOURCE_DIR})
+    execute_process(COMMAND
+        sh -c "grep -rl 'add_definitions(-std=c++17)' ./ | xargs sed -i '/add_definitions(-std=c++17)/d'"
+        WORKING_DIRECTORY ${trpc_cpp_SOURCE_DIR}/cmake)
+
+    add_subdirectory(${trpc_cpp_SOURCE_DIR} ${trpc_cpp_BINARY_DIR})
+endif()
 
 message(STATUS "Trpc-cpp source directory: ${trpc_cpp_SOURCE_DIR}")
 message(STATUS "Trpc-cpp binary directory: ${trpc_cpp_BINARY_DIR}")
