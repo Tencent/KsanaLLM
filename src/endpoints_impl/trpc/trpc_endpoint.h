@@ -63,8 +63,8 @@ class TrpcEndpoint : public RpcEndpoint, public trpc::TrpcApp {
   void Destroy() override;
 
  private:
-  // The default name of this trpc service.
-  const std::string service_name_{"ksana_llm.trpc_service"};
+  // The name of this trpc service recorded in the configuration.
+  std::string service_name_;
 
   // The thread running this trpc service.
   std::thread trpc_server_thread_;

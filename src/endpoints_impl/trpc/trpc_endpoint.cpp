@@ -82,11 +82,17 @@ Status TrpcEndpoint::Start() {
   }
   // Update the tRPC service config.
   auto &service_config = trpc::TrpcConfig::GetInstance()->GetMutableServerConfig().services_config.front();
-  // Overwrite with the default service name.
-  service_config.service_name = service_name_;
   // Set ip and port based on the input endpoint config.
   service_config.ip = endpoint_config_.host;
   service_config.port = endpoint_config_.port;
+  // Verify the validity of the config.
+  if (!trpc::TrpcConfig::GetInstance()->IsValid()) {
+    std::cerr << fmt::format("The Trpc endpoint config {} is invalid.", config_file) << std::endl;
+    std::abort();
+  }
+
+  // Record the service name.
+  service_name_ = service_config.service_name;
 
   // Initialize tRPC logging.
   if (trpc::TrpcPlugin::GetInstance()->InitLogging() != 0) {
@@ -96,14 +102,14 @@ Status TrpcEndpoint::Start() {
 
   // Start the tRPC server.
   trpc_server_thread_ = std::thread([&]() {
-    TRPC_LOG_INFO("Startup trpc endpoint...");
+    TRPC_LOG_INFO("Startup Trpc endpoint...");
     InitializeRuntime();
   });
   return Status();
 }
 
 Status TrpcEndpoint::Stop() {
-  TRPC_LOG_INFO("Shutdown trpc endpoint...");
+  TRPC_LOG_INFO("Shutdown Trpc endpoint...");
 
   DestroyRuntime();
   trpc_server_thread_.join();

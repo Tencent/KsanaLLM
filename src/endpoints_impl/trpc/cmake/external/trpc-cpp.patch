@@ -1,233 +1,239 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 977eb935c..a1b1b7e7a 100644
+index 977eb935c..6ad08da46 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -23,7 +23,7 @@ endif()
+@@ -22,7 +22,7 @@ endif()
+ # GCC 版本大于等于 11.2.0 时，则启动编译选项 TRPC_BUILD_WITH_CPP20
  #---------------------------------------------------------------------------------------
  set(GCC_SUPPORT_CPP20_COROUTINES_VERSION 11.2.0)
- if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL GCC_SUPPORT_CPP20_COROUTINES_VERSION)
--    set(TRPC_BUILD_WITH_CPP20 ON)
-+    set(TRPC_BUILD_WITH_CPP20 OFF)
+-if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL GCC_SUPPORT_CPP20_COROUTINES_VERSION)
++if(NOT DEFINED TRPC_BUILD_WITH_CPP20 AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL GCC_SUPPORT_CPP20_COROUTINES_VERSION)
+     set(TRPC_BUILD_WITH_CPP20 ON)
  endif()
  
- #---------------------------------------------------------------------------------------
-@@ -838,17 +838,6 @@ if (TRPC_LIBRARY_OUTPUT_DIRECTORY)
-     set(TRPC_STATIC_LIB_TARGET_PATH "./${TRPC_LIBRARY_OUTPUT_DIRECTORY}")
- endif()
- 
--# 打包生成的库文件
--add_custom_command(
--    TARGET  trpc POST_BUILD
--
--    COMMAND sh ${TRPC_ROOT_PATH}/cmake/tools/static_lib_pack.sh ${CMAKE_SOURCE_DIR} ${TRPC_STATIC_LIB_TARGET_PATH}
--
--    WORKING_DIRECTORY ${TRPC_ROOT_PATH}
--    COMMENT "[tRPC-Cpp] collect 3rd-party library files"
--    VERBATIM
--)
--
- #---------------------------------------------------------------------------------------
- # INSTALL 操作：
- # 将tRPC-Cpp头文件以及相关三方库头文件安装到/usr/local/trpc-cpp/trpc/include目录下
-diff --git a/cmake/pcg_monitor_api.cmake b/cmake/pcg_monitor_api.cmake
-index 8146d5049..ab9959f22 100644
---- a/cmake/pcg_monitor_api.cmake
-+++ b/cmake/pcg_monitor_api.cmake
-@@ -5,7 +5,7 @@
+diff --git a/cmake/atta_api.cmake b/cmake/atta_api.cmake
+index 9885da4fc..12f2948f1 100644
+--- a/cmake/atta_api.cmake
++++ b/cmake/atta_api.cmake
+@@ -4,10 +4,6 @@
+ # 下载外部依赖源文件需要使用到cmake的FetchContent命令
  include(FetchContent)
  
+-# 编译yaml-cpp需要c++17
+-add_definitions(-std=c++17)
+-
+-
  # 定义外部库的版本
--set(PCG_MONITOR_API_VER v3.1.8)
-+set(PCG_MONITOR_API_VER v3.2.2)
- set(PCG_MONITOR_API_GIT_URL http://git.woa.com/007/report_sdk_cpp.git)
+ set(ATTA_API_VER v1.1.3)
+ set(ATTA_GIT_URL http://git.woa.com/atta/attaapi_cplus.git)
+@@ -41,4 +37,4 @@ set_target_properties(
+ add_library(trpc_atta_api ALIAS attaapi)
  
- FetchContent_Declare(
+ set(TARGET_INCLUDE_PATHS    ${TARGET_INCLUDE_PATHS}
+-                            ${TRPC_ROOT_PATH}/cmake_third_party/atta_api)
+\ No newline at end of file
++                            ${TRPC_ROOT_PATH}/cmake_third_party/atta_api)
+diff --git a/cmake/cls_api.cmake b/cmake/cls_api.cmake
+index 1c1d65335..0ed5dd282 100644
+--- a/cmake/cls_api.cmake
++++ b/cmake/cls_api.cmake
+@@ -4,9 +4,6 @@
+ # 下载外部依赖源文件需要使用到cmake的FetchContent命令
+ include(FetchContent)
+ 
+-# 编译yaml-cpp需要c++17
+-add_definitions(-std=c++17)
+-
+ # 定义外部库的版本
+ set(CLS_API_VER v1.0.1)
+ set(CLS_GIT_URL https://github.com/TencentCloud/tencentcloud-cls-sdk-cpp.git)
+@@ -44,4 +41,4 @@ target_link_libraries(clssdk libprotobuf)
+ add_library(trpc_cls_api ALIAS clssdk)
+ 
+ set(TARGET_INCLUDE_PATHS    ${TARGET_INCLUDE_PATHS}
+-                            ${TRPC_ROOT_PATH}/cmake_third_party/cls_api/cpp/)
+\ No newline at end of file
++                            ${TRPC_ROOT_PATH}/cmake_third_party/cls_api/cpp/)
 diff --git a/cmake/polaris_api.cmake b/cmake/polaris_api.cmake
-index 1f55f7a5c..468cb2822 100644
+index 1f55f7a5c..0652a84ea 100644
 --- a/cmake/polaris_api.cmake
 +++ b/cmake/polaris_api.cmake
-@@ -33,19 +33,6 @@ execute_process(COMMAND mv polaris_Makefile Makefile
- execute_process(COMMAND rm -rf ${polaris_api_SOURCE_DIR}/third_party/protobuf
-                 WORKING_DIRECTORY ${polaris_api_SOURCE_DIR})
+@@ -4,8 +4,6 @@
+ # 下载外部依赖源文件需要使用到cmake的FetchContent命令
+ include(FetchContent)
  
--# 此处考虑到polaris也有nghttp2插件，避免多重定义的出现
--if(NOT DEFINED GRPC_NGHTTP2 OR GRPC_NGHTTP2 STREQUAL "")
--    # 使用polaris sdk中自带的nghttp2
--    message(STATUS "Use nghttp2 existing in polaris")
--else()
+-add_definitions(-DREVISION="trpc-cpp")
+-
+ # 定义外部库的版本
+ set(POLARIS_API_GIT_TAG v0.15.16)
+ set(POLARIS_API_GIT_URL http://git.woa.com/polaris/polaris-cpp.git)
+@@ -38,11 +36,11 @@ if(NOT DEFINED GRPC_NGHTTP2 OR GRPC_NGHTTP2 STREQUAL "")
+     # 使用polaris sdk中自带的nghttp2
+     message(STATUS "Use nghttp2 existing in polaris")
+ else()
 -    # 使用polaris sdk中自带的nghttp2
 -    message(STATUS "Use nghttp2 existing in GRPC")
 -    execute_process(COMMAND rm ${TRPC_ROOT_PATH}/cmake_third_party/polaris_api/third_party/nghttp2 -rf
--            WORKING_DIRECTORY ${polaris_api_SOURCE_DIR})
++    # 使用GRPC中存在的nghttp2
++    message(STATUS "Use nghttp2 existed in GRPC")
++    execute_process(COMMAND rm ${polaris_api_SOURCE_DIR}/third_party/nghttp2 -rf
+             WORKING_DIRECTORY ${polaris_api_SOURCE_DIR})
 -    execute_process(COMMAND cp -rfp ${TRPC_ROOT_PATH}/cmake_third_party/nghttp2 .
--            WORKING_DIRECTORY ${polaris_api_SOURCE_DIR}/third_party/)
--endif()
--
- # 用户开启debug模式后，protobuf生成的库名字为libprotobufd.a
- if(${CMAKE_BUILD_TYPE} STREQUAL "Debug")
-     set(PROTO_LIB ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libprotobufd.a)
-@@ -56,10 +43,10 @@ endif()
++    execute_process(COMMAND cp -rfp ${nghttp2_SOURCE_DIR} .
+             WORKING_DIRECTORY ${polaris_api_SOURCE_DIR}/third_party/)
+ endif()
+ 
+@@ -53,10 +51,22 @@ else()
+     set(PROTO_LIB ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libprotobuf.a)
+ endif()
+ 
++# 将CMake定义的全局编译定义传递给Makefile
++set(CMAKE_COMPILE_DEFINITIONS)
++get_directory_property(CMAKE_DEFINITIONS COMPILE_DEFINITIONS)
++if(CMAKE_DEFINITIONS)
++    foreach(item ${CMAKE_DEFINITIONS})
++      list(APPEND CMAKE_COMPILE_DEFINITIONS "-D${item}")
++    endforeach()
++endif()
++list(JOIN CMAKE_COMPILE_DEFINITIONS " " CMAKE_COMPILE_DEFINITIONS)
++
++set(PROTO_DIR ${com_google_protobuf_SOURCE_DIR})
  set(PROTOBUF_PROTOC_EXECUTABLE protoc)
  add_custom_command(
      OUTPUT ${polaris_api_SOURCE_DIR}/build64/lib/libpolaris_api.a
 -    COMMAND make PROTOBUF_DIR=${TRPC_ROOT_PATH}/cmake_third_party/protobuf/ PROTOBUF_LIB=${PROTO_LIB} PROTOC=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/protoc -j8
-+    COMMAND make PROTOBUF_DIR=${protobuf_SOURCE_DIR} PROTOBUF_LIB=${PROTO_LIB} PROTOC=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/protoc -j8 NGHTTP2_INC_DIR=${nghttp2_SOURCE_DIR}/lib/includes NGHTTP2_LIB=${CMAKE_LIBRARY_OUTPUT_DIRECTORY} ABSL_INC_DIR=${absl_SOURCE_DIR} ABSL_LIB=${CMAKE_LIBRARY_OUTPUT_DIRECTORY} RE2_INC_DIR=${re2_SOURCE_DIR} RE2_LIB=${CMAKE_LIBRARY_OUTPUT_DIRECTORY} USE_CXX11_ABI=${USE_CXX11_ABI}
++    COMMAND make CMAKE_COMPILE_DEFINITIONS=${CMAKE_COMPILE_DEFINITIONS}
++            PROTOBUF_DIR=${PROTO_DIR} PROTOBUF_LIB=${PROTO_LIB} PROTOC=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/protoc -j8
      WORKING_DIRECTORY ${polaris_api_SOURCE_DIR}
      COMMENT "build libpolaris_api"
--    DEPENDS ${PROTOBUF_PROTOC_EXECUTABLE} ${PROTO_LIB}
-+    DEPENDS trpc-nghttp2 ${PROTOBUF_PROTOC_EXECUTABLE} ${PROTO_LIB}
- )
+     DEPENDS ${PROTOBUF_PROTOC_EXECUTABLE} ${PROTO_LIB}
+diff --git a/cmake/tools/fbs_cpp_plugin_CMakeLists.txt b/cmake/tools/fbs_cpp_plugin_CMakeLists.txt
+index e45f3785b..16a7cc27f 100644
+--- a/cmake/tools/fbs_cpp_plugin_CMakeLists.txt
++++ b/cmake/tools/fbs_cpp_plugin_CMakeLists.txt
+@@ -1,7 +1,5 @@
+ cmake_minimum_required(VERSION 3.14)
  
- include_directories(${TRPC_ROOT_PATH}/cmake_third_party/polaris_api/include)
-@@ -72,6 +59,12 @@ include_directories(${TRPC_ROOT_PATH}/cmake_third_party/polaris_api/third_party/
- # 创建一个自定义target，依赖上面自定义命令的OUTPUT文件，但这样CMake还不会编译这个target，还需要一个真正的target依赖此target
- add_custom_target(libpolaris_api DEPENDS ${polaris_api_SOURCE_DIR}/build64/lib/libpolaris_api.a)
- 
-+add_custom_command(
-+    TARGET libpolaris_api POST_BUILD
-+    COMMAND cp build64/lib/libpolaris_api.a ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
-+    WORKING_DIRECTORY ${polaris_api_SOURCE_DIR}
-+)
-+
- # 创建一个imported target，依赖上面的自定义target，从而确保在使用这个imported target时，上面的编译命令能被执行
- add_library(trpc_polaris_api STATIC IMPORTED)
- set_property(TARGET trpc_polaris_api PROPERTY IMPORTED_LOCATION ${polaris_api_SOURCE_DIR}/build64/lib/libpolaris_api.a)
-diff --git a/cmake/tools/nghttp2_CMakeLists.txt b/cmake/tools/nghttp2_CMakeLists.txt
-index 4adc99776..795a52cbb 100644
---- a/cmake/tools/nghttp2_CMakeLists.txt
-+++ b/cmake/tools/nghttp2_CMakeLists.txt
-@@ -1,11 +1,14 @@
-+execute_process(COMMAND
-+  sh -c "grep -rl '#include <nghttp2/nghttp2.h>' . | xargs sed -i 's|#include <nghttp2/nghttp2.h>|#include \"includes/nghttp2/nghttp2.h\"|'"
-+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-+)
-+
- include_directories(
-   "${CMAKE_CURRENT_SOURCE_DIR}"
-   "${CMAKE_CURRENT_SOURCE_DIR}/includes"
-   "${CMAKE_CURRENT_BINARY_DIR}/includes"
- )
- 
--add_definitions(-DBUILDING_NGHTTP2)
+-add_definitions(-std=c++17)
 -
- set(NGHTTP2_SOURCES
-   nghttp2_pq.c nghttp2_map.c nghttp2_queue.c
-   nghttp2_frame.c
-@@ -44,4 +47,4 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/includes/
-                             PATTERN "*.am" EXCLUDE
-                             PATTERN "*in" EXCLUDE
-                             PATTERN "*.txt" EXCLUDE
--                            PATTERN "libs" EXCLUDE)
+ project(fbs_utils)
+ 
+ set(TARGET_NAME fbs_cpp_plugin)
+@@ -44,4 +42,4 @@ add_executable(fbs_cpp_plugin ${FBS_TOOL_SRC_FILES})
+ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+             COMPONENT DEVEL
+             DESTINATION include/
+-            FILES_MATCHING PATTERN "*.h")
 \ No newline at end of file
-+                            PATTERN "libs" EXCLUDE)
++            FILES_MATCHING PATTERN "*.h")
+diff --git a/cmake/tools/fbs_tools_CMakeLists.txt b/cmake/tools/fbs_tools_CMakeLists.txt
+index 75767c481..65d92bf15 100644
+--- a/cmake/tools/fbs_tools_CMakeLists.txt
++++ b/cmake/tools/fbs_tools_CMakeLists.txt
+@@ -1,7 +1,5 @@
+ cmake_minimum_required(VERSION 3.14)
+ 
+-add_definitions(-std=c++17)
+-
+ project(fbs_utils)
+ 
+ set(TARGET_NAME fbs_tool_utils)
+@@ -29,4 +27,4 @@ target_link_libraries(fbs_tool_utils)
+ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+             COMPONENT DEVEL
+             DESTINATION include/
+-            FILES_MATCHING PATTERN "*.h")
+\ No newline at end of file
++            FILES_MATCHING PATTERN "*.h")
+diff --git a/cmake/tools/opentelemetry_proto_CMakeLists.txt b/cmake/tools/opentelemetry_proto_CMakeLists.txt
+index 81ab68ebb..df9b549b4 100644
+--- a/cmake/tools/opentelemetry_proto_CMakeLists.txt
++++ b/cmake/tools/opentelemetry_proto_CMakeLists.txt
+@@ -1,7 +1,5 @@
+ cmake_minimum_required(VERSION 3.14)
+ 
+-add_definitions(-std=c++17)
+-
+ project(tps_sdk)
+ 
+ set(TARGET_NAME open_tps_proto)
 diff --git a/cmake/tools/polaris_Makefile b/cmake/tools/polaris_Makefile
-index 97a61bb81..150325b59 100644
+index 97a61bb81..1ea34ff21 100644
 --- a/cmake/tools/polaris_Makefile
 +++ b/cmake/tools/polaris_Makefile
-@@ -17,6 +17,8 @@ LIB_DIR = $(BUILD)/lib
- GEN_DIR = polaris/proto/
+@@ -18,7 +18,7 @@ GEN_DIR = polaris/proto/
  TEST_DIR = $(BUILD)/test
  
-+USE_CXX11_ABI ?= 0
-+CXXFLAGS += -D_GLIBCXX_USE_CXX11_ABI=${USE_CXX11_ABI}
  CXXFLAGS += $(M32_FLAGS) -fPIC -pipe -fno-ident -D_REENTRANT -g -O2 -DREVISION=\"$(REVISION)\" \
- 						-W -Wall
+-						-W -Wall
++						-W -Wall $(CMAKE_COMPILE_DEFINITIONS)
  LDFLAGS = -shared $(M32_FLAGS)
-@@ -70,28 +72,15 @@ $(YAML_LIB): $(YAML_OBJECTS)
+ ARFLAGS = -rcs
+ 
+@@ -61,7 +61,8 @@ all: $(POLARIS_SLIB)
+ # yaml-cpp
+ YAML_DIR = third_party/yaml-cpp
+ YAML_INC_DIR = $(YAML_DIR)/include
+-YAML_LIB = $(YAML_DIR)/build$(BIT)/libyaml-cpp.a
++# Polaris使用命名空间为YAML_0_3的yaml-cpp，将产出的libyaml-cpp.a添加前缀polaris
++YAML_LIB = $(YAML_DIR)/build$(BIT)/libpolaris-yaml-cpp.a
+ YAML_SRC = $(wildcard $(YAML_DIR)/src/*.cpp)
+ YAML_OBJECTS = $(YAML_SRC:$(YAML_DIR)/src/%.cpp=$(YAML_DIR)/build$(BIT)/%.o)
+ 
+@@ -70,7 +71,7 @@ $(YAML_LIB): $(YAML_OBJECTS)
  	@mkdir -p $(@D)
  	$(AR) $(ARFLAGS) $@ $(YAML_OBJECTS)
  
 -YAML_CXXFLAGS = $(M32_FLAGS) -DNDEBUG -fPIC -pipe -fno-ident -D_REENTRANT -Wall
-+YAML_CXXFLAGS = $(M32_FLAGS) -D_GLIBCXX_USE_CXX11_ABI=${USE_CXX11_ABI} -DNDEBUG -fPIC -pipe -fno-ident -D_REENTRANT -Wall
++YAML_CXXFLAGS = $(M32_FLAGS) -DNDEBUG -fPIC -pipe -fno-ident -D_REENTRANT -Wall $(CMAKE_COMPILE_DEFINITIONS)
  $(YAML_DIR)/build$(BIT)/%.o: $(YAML_DIR)/src/%.cpp
  	@mkdir -p $(@D)
  	@$(CXX) $(YAML_CXXFLAGS) -I$(YAML_INC_DIR) -o $@ -c $<
+@@ -88,7 +89,7 @@ $(NGHTTP2_LIB): $(NGHTTP2_OBJECTS)
+ 	@mkdir -p $(@D)
+ 	$(AR) $(ARFLAGS) $@ $(NGHTTP2_OBJECTS)
  
- ###############################################################################
- # nghttp2
--NGHTTP2_DIR = third_party/nghttp2/lib
--NGHTTP2_INC_DIR = $(NGHTTP2_DIR)/includes
--NGHTTP2_LIB = $(NGHTTP2_DIR)/build$(BIT)/libnghttp2.a
--NGHTTP2_SRC = $(wildcard $(NGHTTP2_DIR)/*.c)
--NGHTTP2_OBJECTS = $(NGHTTP2_SRC:$(NGHTTP2_DIR)/%.c=$(NGHTTP2_DIR)/build$(BIT)/%.o)
--
--$(NGHTTP2_LIB): $(NGHTTP2_OBJECTS)
--	@echo "[NGHTTP2] Preparing nghttp2 lib"
--	@mkdir -p $(@D)
--	$(AR) $(ARFLAGS) $@ $(NGHTTP2_OBJECTS)
--
 -NGHTTP2_CFLAGS = $(M32_FLAGS) -DNDEBUG -fPIC -pipe -fno-ident -D_REENTRANT
--$(NGHTTP2_DIR)/build$(BIT)/%.o: $(NGHTTP2_DIR)/%.c
--	@mkdir -p $(@D)
--	$(CC) $(NGHTTP2_CFLAGS) -I$(NGHTTP2_DIR)/includes -o $@ -c $<
-+NGHTTP2_INC_DIR =
-+NGHTTP2_LIB =
++NGHTTP2_CFLAGS = $(M32_FLAGS) -DNDEBUG -fPIC -pipe -fno-ident -D_REENTRANT $(CMAKE_COMPILE_DEFINITIONS)
+ $(NGHTTP2_DIR)/build$(BIT)/%.o: $(NGHTTP2_DIR)/%.c
+ 	@mkdir -p $(@D)
+ 	$(CC) $(NGHTTP2_CFLAGS) -I$(NGHTTP2_DIR)/includes -o $@ -c $<
+@@ -128,7 +129,7 @@ $(RE2_LIB): $(RE2_OBJECTS)
+ 	$(AR) $(ARFLAGS) $@ $(RE2_OBJECTS)
  
- ###############################################################################
- # murmurhash
-@@ -111,27 +100,14 @@ $(MURMUR_DIR)/build$(BIT)/%.o:$(MURMUR_DIR)/src/%.cpp
- 	$(CXX) $(CXXFLAGS) -DNDEBUG -Wno-implicit-fallthrough -I$(MURMUR_INC_DIR) -o $@ -c $<
- 
- ###############################################################################
--# re2
--RE2_DIR = third_party/re2
--RE2_INC_DIR = $(RE2_DIR)/
--RE2_LIB = $(RE2_DIR)/build$(BIT)/libre2.a
--RE2_OFILES=util/hash util/logging util/rune util/stringprintf util/strutil util/valgrind\
--  re2/bitstate re2/compile re2/dfa re2/filtered_re2 re2/mimics_pcre re2/nfa re2/onepass\
--	re2/parse re2/perl_groups re2/prefilter re2/prefilter_tree re2/prog re2/re2 re2/regexp\
--	re2/set re2/simplify re2/stringpiece re2/tostring re2/unicode_casefold re2/unicode_groups
--RE2_OBJECTS=$(patsubst %, $(RE2_DIR)/build$(BIT)/%.o, $(RE2_OFILES))
--
--$(RE2_LIB): $(RE2_OBJECTS)
--	@echo "[RE2] Preparing re2 lib"
--	@echo $(RE2_OBJECTS)
--	@mkdir -p $(@D)
--	$(AR) $(ARFLAGS) $@ $(RE2_OBJECTS)
-+# absl
-+ABSL_INC_DIR =
-+ABSL_LIB =
- 
--RE2_CXXFLAGS = $(M32_FLAGS) -fPIC -O3 -pthread -DNDEBUG -Wall -Wextra\
+ RE2_CXXFLAGS = $(M32_FLAGS) -fPIC -O3 -pthread -DNDEBUG -Wall -Wextra\
 -  -Wno-implicit-fallthrough -Wno-unused-parameter -Wno-missing-field-initializers
--$(RE2_DIR)/build$(BIT)/%.o: $(RE2_DIR)/%.cc
--	@mkdir -p $(@D)
--	$(CXX) $(RE2_CXXFLAGS) -I$(RE2_INC_DIR) -o $@ -c $<
-+###############################################################################
-+# re2
-+RE2_INC_DIR =
-+RE2_LIB =
++  -Wno-implicit-fallthrough -Wno-unused-parameter -Wno-missing-field-initializers $(CMAKE_COMPILE_DEFINITIONS)
+ $(RE2_DIR)/build$(BIT)/%.o: $(RE2_DIR)/%.cc
+ 	@mkdir -p $(@D)
+ 	$(CXX) $(RE2_CXXFLAGS) -I$(RE2_INC_DIR) -o $@ -c $<
+diff --git a/cmake/tools/static_lib_pack.sh b/cmake/tools/static_lib_pack.sh
+index 20b8de570..f7ec4432e 100644
+--- a/cmake/tools/static_lib_pack.sh
++++ b/cmake/tools/static_lib_pack.sh
+@@ -14,7 +14,7 @@ fi
+ if [ -d "${project_path}/build/" ]; then
+     cd ${project_path}/build
  
- ###############################################################################
- # protobuf
-@@ -159,9 +135,10 @@ $(OBJ_DIR)/%.pb.o: $(GEN_DIR)/%.pb.cc $(PROTO_SRCS) $(PROTOBUF_LIB)
- POLARIS_HDR_DIR = include
- POLARIS_INC = -I$(POLARIS_HDR_DIR) -Ipolaris -isystem $(GEN_DIR)
- THIRD_PARTY_INC = -isystem $(YAML_INC_DIR) -isystem $(NGHTTP2_INC_DIR) \
--									-isystem $(MURMUR_INC_DIR) -isystem $(PROTOBUF_INC_DIR) -isystem $(RE2_INC_DIR)
--THIRD_PARTY_LIB = $(YAML_LIB) $(NGHTTP2_LIB) $(MURMUR_LIB) $(PROTOBUF_LIB) $(RE2_LIB)
--THIRD_PARTY_OBJ = $(YAML_OBJECTS) $(NGHTTP2_OBJECTS) $(MURMUR_OBJECTS) $(RE2_OBJECTS)
-+                  -isystem $(MURMUR_INC_DIR) -isystem $(PROTOBUF_INC_DIR) \
-+                  -isystem ${ABSL_INC_DIR} -isystem $(RE2_INC_DIR)
-+THIRD_PARTY_LIB = $(YAML_LIB) $(NGHTTP2_LIB) $(MURMUR_LIB) $(PROTOBUF_LIB) ${ABSL_LIB} $(RE2_LIB)
-+THIRD_PARTY_OBJ = $(YAML_OBJECTS) $(MURMUR_OBJECTS)
+-    find ./* -name '*.a' |xargs -I param sh -c "cp param ${target_path}"
++    find ./* -name '*.a' -path ${target_path} -prune |xargs -I param sh -c "cp param ${target_path}"
  
- SRC_SUBDIRS = $(shell find polaris -maxdepth 5 -type d -not -path "polaris/proto*")
- SRC += $(foreach dir, $(SRC_SUBDIRS), $(wildcard $(dir)/*.cpp))
-diff --git a/trpc/metrics/m007/m007_metrics.cc b/trpc/metrics/m007/m007_metrics.cc
-index d5b185051..29e117836 100644
---- a/trpc/metrics/m007/m007_metrics.cc
-+++ b/trpc/metrics/m007/m007_metrics.cc
-@@ -136,10 +136,10 @@ int M007Metrics::ModuleReportImp(const ModuleMetricsInfo* info) {
-   }
+     if [ -f "${rootpath}/cmake_third_party/teg_monitor_api/agentsdk/c++/build/lib/libmonitor_api.a" ]; then
+         find ${rootpath}/cmake_third_party/teg_monitor_api/agentsdk/c++/build/lib/* -name '*.a' | xargs -I param sh -c "cp param ${target_path}"
+diff --git a/trpc/tools/rpc_press/main.cc b/trpc/tools/rpc_press/main.cc
+index ee78aeaa8..d9d948d7c 100644
+--- a/trpc/tools/rpc_press/main.cc
++++ b/trpc/tools/rpc_press/main.cc
+@@ -74,8 +74,10 @@ int main(int argc, char* argv[]) {
  
-   if (info->source == 0) {
--    report_obj_->ReportActive(std::move(metrics_info->infos), metrics_info->state, std::move(ret),
-+    report_obj_->ReportActive(std::move(metrics_info->infos), metrics_info->state, ret,
-                               metrics_info->cost_time);
-   } else {
--    report_obj_->ReportPassive(std::move(metrics_info->infos), metrics_info->state, std::move(ret),
-+    report_obj_->ReportPassive(std::move(metrics_info->infos), metrics_info->state, ret,
-                                metrics_info->cost_time);
-   }
+   std::cout << "FLAGS_config:" << FLAGS_config << std::endl;
+ 
+-  int ret = ::trpc::TrpcConfig::GetInstance()->Init(FLAGS_config);
+-  assert(ret == 0);
++  if(::trpc::TrpcConfig::GetInstance()->Init(FLAGS_config) != 0) {
++    std::cerr << "Load config failed." << std::endl;
++    return -1;
++  }
+ 
+   ::trpc::InitFrameworkRuntime();
  

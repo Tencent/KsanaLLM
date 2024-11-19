@@ -37,6 +37,7 @@ FetchContent_GetProperties(trpc_cpp)
 if(NOT trpc_cpp_POPULATED)
     FetchContent_Populate(trpc_cpp)
 
+    set(TRPC_BUILD_WITH_CPP_20 OFF)
     set(TRPC_BUILD_WITH_NAME_POLARIS ON)
     set(TRPC_BUILD_WITH_METRICS_007 ON)
     execute_process(COMMAND
