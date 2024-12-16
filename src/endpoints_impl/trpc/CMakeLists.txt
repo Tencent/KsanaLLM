@@ -8,11 +8,20 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(external/trpc-cpp)
 
 file(GLOB_RECURSE trpc_endpoint_SRCS
-    ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+list(FILTER trpc_endpoint_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "trpc_endpoint_SRCS: ${trpc_endpoint_SRCS}")
 
 add_library(trpc_endpoint SHARED ${trpc_endpoint_SRCS})
-target_link_libraries(trpc_endpoint PRIVATE
-    trpc
-    loguru
+target_link_libraries(trpc_endpoint PUBLIC
+  trpc
+  loguru
 )
+
+# for test
+file(GLOB_RECURSE trpc_endpoint_test_SRCS
+  ${CMAKE_CURRENT_SOURCE_DIR}/*test.cpp)
+message(STATUS "trpc_endpoint_test_SRCS: ${trpc_endpoint_test_SRCS}")
+cpp_test(trpc_endpoint_test
+  SRCS ${trpc_endpoint_test_SRCS}
+  DEPS trpc_endpoint)

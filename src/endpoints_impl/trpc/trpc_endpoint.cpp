@@ -41,10 +41,13 @@ void ForwardHandler::Post(const trpc::ServerContextPtr &ctx, const trpc::http::H
   std::string response_bytes;
 
   // Handle the forward request on the local endpoint.
-  if (auto status = local_endpoint_->HandleForward(request_bytes, req_ctx, response_bytes); !status.OK()) {
-    // Request failed.
-    rsp->SetContent(status.ToString());
-    rsp->SetStatus(trpc::http::HttpResponse::StatusCode::kBadRequest);
+  Status status = local_endpoint_->HandleForward(request_bytes, req_ctx, response_bytes);
+  rsp->SetMimeType("application/x-msgpack");
+  rsp->SetContent(response_bytes);
+
+  // Request failed.
+  if (!status.OK()) {
+    rsp->SetStatus(trpc::http::HttpResponse::StatusCode::kInternalServerError);
     if (endpoint_config_.access_log) {
       const std::string status_code = rsp->StatusCodeToString();
       TRPC_LOG_ERROR(fmt::format(
@@ -55,8 +58,6 @@ void ForwardHandler::Post(const trpc::ServerContextPtr &ctx, const trpc::http::H
   }
 
   // Request finished.
-  rsp->SetContent(response_bytes);
-  rsp->SetContentType("application/x-msgpack");
   rsp->SetStatus(trpc::http::HttpResponse::StatusCode::kOk);
   if (endpoint_config_.access_log) {
     const std::string status_code = rsp->StatusCodeToString();
@@ -120,9 +121,9 @@ int TrpcEndpoint::Initialize() {
   auto http_service = std::make_shared<trpc::HttpService>();
 
   // Define the forward interface.
-  auto SetHttpRoutes = [this](trpc::http::HttpRoutes &r) {
+  auto SetHttpRoutes = [this](trpc::http::HttpRoutes &routes) {
     auto forward_handler = std::make_shared<ForwardHandler>(endpoint_config_, local_endpoint_);
-    r.Add(trpc::http::OperationType::POST, trpc::http::Path("/forward"), forward_handler);
+    routes.Add(trpc::http::OperationType::POST, trpc::http::Path("/forward"), forward_handler);
   };
   http_service->SetRoutes(SetHttpRoutes);
 
