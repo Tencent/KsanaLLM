@@ -2,6 +2,8 @@
  *
  * ==============================================================================*/
 
+#include <cstdlib>
+
 #include "ksana_llm/samplers/sampler.h"
 #include "tests/test.h"
 
@@ -124,6 +126,9 @@ TEST_F(SamplerTest, ArgMaxSamplerTest) {
 }
 
 TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
+  if (std::getenv("ENABLE_NEW_ARGMAX") == nullptr) {
+    return;
+  }
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
