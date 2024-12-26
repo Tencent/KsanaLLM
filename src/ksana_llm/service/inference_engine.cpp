@@ -13,6 +13,7 @@
 #include "ksana_llm/periphery/version_reporter.h"
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/ret_code.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
@@ -362,6 +363,9 @@ Status InferenceEngine::Stop() {
   if (!status.OK()) {
     KLLM_LOG_ERROR << "Wait all requests done error:" << status.ToString();
   }
+
+  // Destroy the tokenizer.
+  tokenizer_->DestroyTokenizer();
 
   if (!context_->IsStandalone()) {
     KLLM_LOG_INFO << "Destroy distributed coordinator.";

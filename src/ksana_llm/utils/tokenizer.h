@@ -4,7 +4,8 @@
 
 #include <pybind11/embed.h>
 #include <pybind11/stl.h>
-#include "ksana_llm/utils/request.h"
+
+#include "ksana_llm/utils/status.h"
 
 namespace py = pybind11;
 
@@ -16,11 +17,15 @@ class Tokenizer {
   // Initialize the tokenizer from the given tokenizer_path.
   Status InitTokenizer(const std::string& tokenizer_path);
 
+  // Destroy the tokenizer.
+  void DestroyTokenizer();
+
   // Decode the given input token ids into string
   Status Decode(std::vector<int>& input_tokens, std::string& output);
 
   // Encode the given prompt into token ids
   Status Encode(const std::string& prompt, std::vector<int>& input_tokens);
+
  public:
   py::object tokenizer;
 };

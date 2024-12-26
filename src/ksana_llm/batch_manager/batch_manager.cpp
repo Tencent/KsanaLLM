@@ -96,14 +96,17 @@ Status BatchManager::Enqueue(std::shared_ptr<Request> &req) {
         infer_req->ClearReqGroup();
       }
     }
-    return enqueue_status;
   }
 
   // Notify the scheduler only after the current batch of requests has been enqueued.
+  // TODO(yfjin): Requests in the same batch need to share status. if any request fails,
+  // all requests should stop and return the error status. Currently, only requests with
+  // errors will be returned, while other requests will continue the inference, although
+  // their results wiil be ignored in LocalEndpoint::HandleForward.
   if (req->last_in_batch) {
     queue_waiter_->Notify();
   }
-  return Status();
+  return enqueue_status;
 }
 
 Status BatchManager::WaitAllDone() { return Status(); }

@@ -17,7 +17,10 @@ class RequestPackerTest : public testing::Test {
     // Any tokenizer works here.
     request_packer_.InitTokenizer("/model/llama-hf/7B");
   }
-  void TearDown() override {}
+  void TearDown() override {
+    // Destroy the tokenizer.
+    request_packer_.DestroyTokenizer();
+  }
 
   RequestPacker request_packer_;
 

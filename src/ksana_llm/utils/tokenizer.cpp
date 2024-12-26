@@ -2,8 +2,6 @@
 ==============================================================================*/
 
 #include "ksana_llm/utils/tokenizer.h"
-#include <pybind11/embed.h>
-#include <pybind11/stl.h>
 
 namespace py = pybind11;
 
@@ -15,6 +13,11 @@ Status Tokenizer::InitTokenizer(const std::string& tokenizer_path) {
   py::object auto_tokenizer = transformers.attr("AutoTokenizer");
   tokenizer = auto_tokenizer.attr("from_pretrained")(tokenizer_path, py::arg("trust_remote_code") = true);
   return Status();
+}
+
+void Tokenizer::DestroyTokenizer() {
+  pybind11::gil_scoped_acquire acquire;
+  tokenizer = py::none();
 }
 
 Status Tokenizer::Decode(std::vector<int>& output_tokens, std::string& output) {

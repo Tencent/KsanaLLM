@@ -64,7 +64,7 @@ Status RequestPacker::Unpack(const std::string& request_bytes,
     return Status(RET_INVALID_ARGUMENT, "Failed to parse the request.");
   } catch (const py::error_already_set& e) {
     PyErr_Clear();
-    return Status(RET_INVALID_ARGUMENT, fmt::format("Failed to decode the input prompt."));
+    return Status(RET_INVALID_ARGUMENT, "Failed to decode the input prompt.");
   } catch (const std::runtime_error& e) {  // The request specifies invalid target.
     return Status(RET_INVALID_ARGUMENT, e.what());
   } catch (...) {

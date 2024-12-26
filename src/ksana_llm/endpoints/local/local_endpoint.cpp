@@ -28,6 +28,8 @@ LocalEndpoint::LocalEndpoint(const EndpointConfig &endpoint_config,
   }
 }
 
+LocalEndpoint::~LocalEndpoint() { request_packer_.DestroyTokenizer(); }
+
 Status LocalEndpoint::Handle(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                              const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,
                              ksana_llm::KsanaPythonOutput &ksana_python_output) {
@@ -84,7 +86,11 @@ Status LocalEndpoint::HandleForward(const std::string &request_bytes,
 
   // Unpack requests into ksana_python_input objects.
   std::vector<std::shared_ptr<KsanaPythonInput>> ksana_python_inputs;
-  STATUS_CHECK_RETURN_AND_REPORT(request_packer_.Unpack(request_bytes, ksana_python_inputs), span);
+  Status status = request_packer_.Unpack(request_bytes, ksana_python_inputs);
+  if (!status.OK()) {
+    // Ignore all the inputs since unpack failed.
+    ksana_python_inputs.clear();
+  }
 
   // Construct the batch of forward requests.
   const size_t batch_size = ksana_python_inputs.size();
@@ -107,7 +113,6 @@ Status LocalEndpoint::HandleForward(const std::string &request_bytes,
   waiter->Wait();
   KLLM_LOG_DEBUG << "LocalEndpoint::HandleForward Wait finished.";
 
-  Status status = Status();
   std::vector<KsanaPythonOutput> ksana_python_outputs;
   ksana_python_outputs.reserve(batch_size);
   for (const auto &[finish_status, req] : reqs) {
