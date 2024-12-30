@@ -203,6 +203,9 @@ TEST_F(HiddenUnitBufferTest, TestHiddenUnitBufferPool) {
   HiddenUnitHostBuffer* send_host_hidden_unit = reinterpret_cast<HiddenUnitHostBuffer*>(send_packet->body);
   EXPECT_EQ(host_hidden_unit->schedule_id, send_host_hidden_unit->schedule_id);
 
+  // Get Preallocated device buffer.
+  GetHiddenUnitBufferPool()->PreAllocateDeviceBuffer();
+
   // Free buffers.
   GetHiddenUnitBufferPool()->FreeHostBuffer(packet);
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(dev_hidden_unit);

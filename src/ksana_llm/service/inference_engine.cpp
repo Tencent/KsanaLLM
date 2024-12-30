@@ -56,10 +56,11 @@ Status InferenceEngine::Initialize() {
   // Initialize schedule output and hidden unit buffer pool.
   // Must be called after block manager is set.
   InitializeScheduleOutputPool();
-  InitializeHiddenUnitBufferPool();
 
   // Only for distributed mode.
   if (!context_->IsStandalone()) {
+    InitializeHiddenUnitBufferPool();
+
     distributed_coordinator_ = std::make_shared<DistributedCoordinator>(
         context_, GetPacketObject, GetScheduleOutputPool(), GetHiddenUnitBufferPool(), env);
 
@@ -103,6 +104,11 @@ Status InferenceEngine::Initialize() {
   }
   block_manager_ = new BlockManager(block_manager_config, context_);
   SetBlockManager(block_manager_);
+
+  // Allocate necessary device memory after block manager initialized.
+  if (!context_->IsStandalone()) {
+    GetHiddenUnitBufferPool()->PreAllocateDeviceBuffer();
+  }
 
   ProfilerConfig profiler_config;
   status = env->GetProfilerConfig(profiler_config);
@@ -390,7 +396,9 @@ Status InferenceEngine::Stop() {
 
   // Destroy schedule output and hidden unit buffer pool.
   DestroyScheduleOutputPool();
-  DestroyHiddenUnitBufferPool();
+  if (!context_->IsStandalone()) {
+    DestroyHiddenUnitBufferPool();
+  }
 
   // Clear model instance.
   ModelInstance::Reset();

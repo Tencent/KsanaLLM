@@ -56,6 +56,9 @@ class HiddenUnitBufferPool {
  public:
   HiddenUnitBufferPool();
 
+  // Initialize necessary device buffer, so the block manager could use all left device memory.
+  void PreAllocateDeviceBuffer();
+
   // Get a hidden unit buffer object, do not create any new object.
   HiddenUnitDeviceBuffer* GetDeviceBuffer();
 

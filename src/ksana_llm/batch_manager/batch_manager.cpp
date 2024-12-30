@@ -156,22 +156,22 @@ Status BatchManager::MainProcess() {
 #endif
 
     {
+      HiddenUnitDeviceBuffer *hidden_unit_buffer = nullptr;
+
       // Send schedule result to all workers if in distributed mode.
       if (!context_->IsStandalone()) {
         KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output->schedule_id << " to all workers.";
         BroadcastScheduleOutput(schedule_output);
-      }
 
-      // Use a fixed hidden unit buffer.
-      KLLM_LOG_DEBUG << "Start to get a free device buffer.";
-      HiddenUnitDeviceBuffer *hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
-      if (!hidden_unit_buffer) {
-        break;
-      }
+        // Use a fixed hidden unit buffer.
+        GetCommBuffer(hidden_unit_buffer);
+        if (!hidden_unit_buffer) {
+          break;
+        }
 
-      // Set as current device buffer.
-      KLLM_LOG_DEBUG << "Set current hidden_unit buffer to " << hidden_unit_buffer;
-      SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+        // Set as current device buffer.
+        SetCommBuffer(hidden_unit_buffer);
+      }
 
       Status status = llm_runtime_->Step(schedule_output, false);
       if (!status.OK()) {
@@ -181,7 +181,7 @@ Status BatchManager::MainProcess() {
       // Wait until last worker done.
       if (!context_->IsStandalone()) {
         SendHiddenUnits(hidden_unit_buffer);
-        GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+        FreeCommBuffer(hidden_unit_buffer);
 
         KLLM_LOG_DEBUG << "Wait last hidden unit from upstream worker.";
         HiddenUnitDeviceBuffer *hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue();
@@ -189,17 +189,16 @@ Status BatchManager::MainProcess() {
           break;
         }
 
-        SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+        SetCommBuffer(hidden_unit_buffer);
 
         // lm head & sampling
         Status status = llm_runtime_->Step(schedule_output, true);
         if (!status.OK()) {
           KLLM_LOG_ERROR << status.ToString();
         }
+        // free again.
+        FreeCommBuffer(hidden_unit_buffer);
       }
-
-      // free again.
-      GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
     }
 
 #ifdef ENABLE_RECORD_EVENT
@@ -302,7 +301,9 @@ Status BatchManager::Stop() {
   // stop data hub pool, will unlock the blocking Get().
   KLLM_LOG_INFO << "Stop data hub pool.";
   GetScheduleOutputPool()->Stop();
-  GetHiddenUnitBufferPool()->Stop();
+  if (!context_->IsStandalone()) {
+    GetHiddenUnitBufferPool()->Stop();
+  }
 
   KLLM_LOG_INFO << "Stop work thread.";
   if (context_->IsChief()) {

@@ -14,8 +14,14 @@ namespace ksana_llm {
 
 HiddenUnitBufferPool::HiddenUnitBufferPool() { InitializeBufferSize(); }
 
+void HiddenUnitBufferPool::PreAllocateDeviceBuffer() {
+  HiddenUnitDeviceBuffer* dev_hidden_unit = new HiddenUnitDeviceBuffer();
+  InitializeHiddenUnitDeviceBuffer(dev_hidden_unit);
+  free_device_buffers_.Put(dev_hidden_unit);
+}
+
 Status HiddenUnitBufferPool::ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev,
-                                          HiddenUnitHostBuffer* hidden_unit_host) {
+                                                       HiddenUnitHostBuffer* hidden_unit_host) {
   hidden_unit_dev->schedule_id = hidden_unit_host->schedule_id;
 
   size_t buffer_bytes = hidden_unit_host->shape_dims[0] * hidden_unit_host->shape_dims[1] * GetTypeSize(weight_type_);
@@ -49,7 +55,7 @@ Status HiddenUnitBufferPool::ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* h
 }
 
 Status HiddenUnitBufferPool::ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host,
-                                          HiddenUnitDeviceBuffer* hidden_unit_dev) {
+                                                       HiddenUnitDeviceBuffer* hidden_unit_dev) {
   hidden_unit_host->schedule_id = hidden_unit_dev->schedule_id;
   hidden_unit_host->tensor_parallel = hidden_unit_dev->tensors.size();
 

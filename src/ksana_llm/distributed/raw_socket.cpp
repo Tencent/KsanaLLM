@@ -343,7 +343,8 @@ Status RawSocket::Listen(const std::string& host, uint16_t port, PacketProcessFu
     while (!terminated_) {
       int num_events = epoll_wait(epoll_fd_, events, max_event, 1000);
       if (num_events == -1) {
-        throw std::runtime_error("Wait for epoll event error.");
+        KLLM_LOG_ERROR << "RawSocket::Listen Wait for epoll event error.";
+        continue;
       } else if (num_events == 0) {
         // timeout 1000ms
         continue;

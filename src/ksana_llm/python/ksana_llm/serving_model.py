@@ -187,9 +187,8 @@ class ServingModel(object):
             "prompt": kwargs.get("prompt", ""),
         }
 
-        # If user does not provide the input embeddings, compute it by the preprocessing of ksana plugin
-        if not ksana_python_input.input_refit_embedding.pos:
-            self._ksana_plugin.preprocess(ksana_python_input, **plugin_kwargs)
+        # First exec preprocessing of ksana plugin before inference
+        self._ksana_plugin.preprocess(ksana_python_input, **plugin_kwargs)
 
         if streamer is None:
             status, ksana_python_output = self._serving.generate(ksana_python_input, req_ctx)

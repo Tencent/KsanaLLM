@@ -40,6 +40,22 @@ class BatchManager {
   // Wait all requests done.
   Status WaitAllDone();
 
+  // Control hidden unit buffer from hidden unit buffer pool.
+  inline void GetCommBuffer(HiddenUnitDeviceBuffer *&hidden_unit_buffer) {
+    KLLM_LOG_DEBUG << "Start to get a free device buffer.";
+    hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
+  }
+
+  inline void SetCommBuffer(HiddenUnitDeviceBuffer *hidden_unit_buffer) {
+    KLLM_LOG_DEBUG << "Set current hidden_unit buffer to " << hidden_unit_buffer;
+    SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+  }
+
+  inline void FreeCommBuffer(HiddenUnitDeviceBuffer *hidden_unit_buffer) {
+    KLLM_LOG_DEBUG << "Free hidden_unit buffer " << hidden_unit_buffer;
+    GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+  }
+
   // Process and get next running jobs.
   // Used for standalone mode, or master node of distributed mode.
   //
