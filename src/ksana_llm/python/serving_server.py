@@ -106,6 +106,11 @@ def prepare_config():
     if args.model_type == "qwen" and "visual" in model_config:
         args.model_type = "qwen_vl"
 
+    # Adjust the model type for internlmxcomposer2
+    if args.model_type == "internlm2" \
+           and "InternLMXComposer2ForCausalLM" in model_config["architectures"]:
+        args.model_type = "internlmxcomposer2"
+
 
 def streaming_generate(model_name, input_tokens, messages, generation_config, req_ctx, **kwargs):
     """Perform streaming generation.

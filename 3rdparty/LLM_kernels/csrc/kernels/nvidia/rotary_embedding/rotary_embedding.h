@@ -34,6 +34,7 @@ enum RotaryEmbeddingType {
   MULTIFREQ_SCALING,
   YARN_SCALING,
   MROPE,
+  INTERNLM2_DYNAMIC_NTK_SCALING 
 };
 
 template <typename T>

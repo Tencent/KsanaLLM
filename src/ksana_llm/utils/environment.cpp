@@ -185,6 +185,13 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
         mrope_section[i] += mrope_section[i - 1];
       }
     }
+
+    // InternLM2 use InternLM2RotaryEmbedding
+    // It modifies the initialization method of "base" based on the "dynamic" approach.
+    if (model_config.type == "internlm2" || model_config.type == "internlmxcomposer2") {
+      model_config.rope_scaling_factor_config.type = "internlm2_dynamic";
+      KLLM_LOG_DEBUG << "InternLM2 Model use InternLM2RotaryEmbedding";
+    }
   }
 
   model_config.max_token_num = static_cast<int>(derived_max_model_len);
@@ -557,6 +564,15 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
 
     model_config.weight_data_type = GetModelDataType(config_json, model_config);
     model_config.type = config_json.at("model_type");
+    if (model_config.type == "internlm2") {
+      auto architectures = config_json.at("architectures");
+      if (std::find(architectures.begin(), architectures.end(),
+          "InternLMXComposer2ForCausalLM") != architectures.end()) {
+          model_config.type = "internlmxcomposer2";
+          KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
+      }
+    }
+
     if (model_config.type == "chatglm") {
       PrepareChatglmAttributes(config_json, model_config);
     } else if (model_config.type == "openai-gpt") {  // GPT-1

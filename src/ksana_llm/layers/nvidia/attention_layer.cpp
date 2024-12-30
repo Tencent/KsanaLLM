@@ -62,6 +62,9 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
       rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
       scaling_factor = rope_scaling_factor_config.factor;
       original_max_position_embeddings = rope_scaling_factor_config.original_max_position_embeddings;
+    } else if (rope_scaling_factor_config.type == "internlm2_dynamic") {
+      rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::INTERNLM2_DYNAMIC_NTK_SCALING;
+      scaling_factor = rope_scaling_factor_config.factor;
     } else if (rope_scaling_factor_config.type == "mrope") {
       if (/* is_multi_token_forward */ std::any_cast<const bool>(parameters[parameter_index + 1])) {
         rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::MROPE;

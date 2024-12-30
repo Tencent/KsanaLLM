@@ -24,6 +24,7 @@
 #include "ksana_llm/models/qwen/qwen_weight.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_weight.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_weight.h"
+#include "ksana_llm/models/internlm2/internlm2_weight.h"
 
 #include "ksana_llm/models/baichuan/baichuan_model.h"
 #include "ksana_llm/models/chatglm/chatglm_model.h"
@@ -33,6 +34,7 @@
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
+#include "ksana_llm/models/internlm2/internlm2_model.h"
 
 namespace ksana_llm {
 
@@ -70,6 +72,10 @@ void ModelInstance::Load() {
   } else if (unified_model_type.find("mixtral") != std::string::npos) {
     type = "mixtral";
     CreateModelInstance<MixtralModel, MixtralWeight>(unified_model_type);
+  } else if (unified_model_type.find("internlm2") != std::string::npos ||
+             unified_model_type.find("internlmxcomposer2") != std::string::npos) {
+    type = "internlm2";
+    CreateModelInstance<Internlm2Model, Internlm2Weight>(unified_model_type);
   } else {
     // Optional weights map
     auto optional_file = Singleton<OptionalFile>::GetInstance();

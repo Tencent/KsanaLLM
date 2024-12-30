@@ -70,12 +70,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   STATUS_CHECK_FAILURE(CreateTensor(rotary_embedding_pos, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(rotary_embedding_mask, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-  if (model_config.type == "qwen2_vl") {
-    STATUS_CHECK_FAILURE(CreateTensor(mrotary_embedding_pos, {3, max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-    STATUS_CHECK_FAILURE(CreateTensor(mrotary_section_tensor, {3}, TYPE_INT32, rank_, MEMORY_DEVICE));
-    MemcpyAsync(mrotary_section_tensor.GetPtr<void>(), model_config.rope_scaling_factor_config.mrope_section.data(),
-                3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
-  }
   STATUS_CHECK_FAILURE(CreateTensor(flexible_rotary_embedding_pos, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(
       CreateTensor(flexible_rotary_embedding_mask, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
@@ -98,6 +92,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
                                     rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(src_flexible_token_idx_tensor, {max_token_num_ * max_batch_size_}, TYPE_INT32,
                                     rank_, MEMORY_DEVICE));
+
+  CreateVLTensors();
 
   EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
@@ -189,13 +185,11 @@ ModelInput::~ModelInput() {
   STATUS_CHECK_FAILURE(DestroyTensor(logits_length_prefix_uint64_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(rotary_embedding_pos, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(rotary_embedding_mask, rank_));
-  if (model_config_.type == "qwen2_vl") {
-    STATUS_CHECK_FAILURE(DestroyTensor(mrotary_embedding_pos, rank_));
-    STATUS_CHECK_FAILURE(DestroyTensor(mrotary_section_tensor, rank_));
-  }
   STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_buffer, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_offset_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(kv_list, rank_));
+
+  DestroyVLTensors();
 
 #ifdef ENABLE_ACL
   STATUS_CHECK_FAILURE(DestroyTensor(k_cache_blocks_base, rank_));
@@ -212,6 +206,29 @@ ModelInput::~ModelInput() {
   EventDestroy(kvcache_offset_event);
   EventDestroy(rotary_embedding_event);
   EventDestroy(input_ids_event);
+}
+
+void ModelInput::CreateVLTensors() {
+  max_token_num_ = model_config_.max_scheduler_token_num;
+  if (model_config_.type == "qwen2_vl") {
+    STATUS_CHECK_FAILURE(CreateTensor(mrotary_embedding_pos, {3, max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
+    STATUS_CHECK_FAILURE(CreateTensor(mrotary_section_tensor, {3}, TYPE_INT32, rank_, MEMORY_DEVICE));
+    MemcpyAsync(mrotary_section_tensor.GetPtr<void>(), model_config_.rope_scaling_factor_config.mrope_section.data(),
+                3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+  }
+  if (model_config_.type == "internlmxcomposer2") {
+    STATUS_CHECK_FAILURE(CreateTensor(im_mask, {max_token_num_}, TYPE_FP16, rank_, MEMORY_DEVICE));
+  }
+}
+
+void ModelInput::DestroyVLTensors() {
+  if (model_config_.type == "qwen2_vl") {
+    STATUS_CHECK_FAILURE(DestroyTensor(mrotary_embedding_pos, rank_));
+    STATUS_CHECK_FAILURE(DestroyTensor(mrotary_section_tensor, rank_));
+  }
+  if (model_config_.type == "internlmxcomposer2") {
+    STATUS_CHECK_FAILURE(DestroyTensor(im_mask, rank_));
+  }
 }
 
 void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs) {
@@ -338,6 +355,8 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareSingleTokenRequestPositionIds(forward_reqs);
   PrepareSingleTokenRequestInputIds(forward_reqs);
 
+  PrepareVLRequest(forward_reqs);
+
 #ifdef ENABLE_CUDA
   PrepareCudagraphParams(forward_reqs);
 #endif
@@ -347,6 +366,24 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
 #endif
 }
+
+void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_reqs) {
+  is_mask = false;
+  if (model_config_.type == "internlmxcomposer2") {
+    size_t pos_num = cpu_input_refit_tensor.pos_pair_tensor.shape[0];
+    if ((multi_token_request_num > 0) && (pos_num > 0)) {
+#ifdef ENABLE_CUDA
+      DataType weight_data_type_ = model_config_.weight_data_type;
+      if (weight_data_type_ == TYPE_FP16) {
+        PrepareImgMask<half>(pos_num);
+      } else if (weight_data_type_ == TYPE_BF16) {
+        PrepareImgMask<bfloat16>(pos_num);
+      }
+#endif
+    }
+  }
+}
+
 
 #ifdef ENABLE_CUDA
 void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forward_reqs) {
@@ -864,4 +901,32 @@ void ModelInput::CheckUseCache(const std::vector<ForwardRequest>& forward_reqs) 
   }
 }
 
+#ifdef ENABLE_CUDA
+template <typename T>
+void ModelInput::PrepareImgMask(size_t pos_num) {
+  std::vector<T> mask(input_ids.shape[0], 0.0f);
+  int64_t* cpu_input_refit_pos_pair =
+      reinterpret_cast<int64_t*>(cpu_input_refit_tensor.pos_pair_tensor.GetPtr<void>());
+  size_t hidden_size = model_config_.hidden_units;
+  for (size_t i = 0; i < pos_num; i++) {
+    int64_t pos = cpu_input_refit_pos_pair[i * 2];
+    int64_t len = cpu_input_refit_pos_pair[i * 2 + 1] / hidden_size;
+    KLLM_LOG_DEBUG << "PrepareImgMask mask : " << static_cast<int>(input_ids.shape[0])
+                    << " , start pos : " << pos << " , pos len : " << len;
+
+    if (pos + len > input_ids.shape[0]) {
+      KLLM_LOG_INFO << "pos + len exceeds input_ids length, set is_mask -> False";
+      return;
+    }
+    for (int64_t j = pos; j < pos + len; j++) {
+      mask[j] = 1.0f;
+    }
+  }
+  is_mask = true;
+  im_mask.shape = {input_ids.shape[0], 1};
+  MemcpyAsync(im_mask.GetPtr<void>(), mask.data(),
+              input_ids.shape[0] * sizeof(T), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
+}
+#endif
 }  // namespace ksana_llm

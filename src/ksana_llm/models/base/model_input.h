@@ -48,7 +48,14 @@ class ModelInput {
 
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
 
+  void CreateVLTensors();
+  void DestroyVLTensors();
+  void PrepareVLRequest(const std::vector<ForwardRequest>& forward_reqs);
+
 #ifdef ENABLE_CUDA
+  template <typename T>
+  void PrepareImgMask(size_t pos_num);
+
   void PrepareCudagraphParams(const std::vector<ForwardRequest>& forward_reqs);
 #endif
 
@@ -163,6 +170,10 @@ class ModelInput {
 
   // Tensors to hold pairs(pos, data_length) and embeddings ptr of positions for input_refit on the CPU.
   InputRefitCPUTensor cpu_input_refit_tensor;
+
+  // IXC model use PLoRA
+  bool is_mask = false;
+  Tensor im_mask;
 
   Event kvcache_offset_event;
   Event rotary_embedding_event;

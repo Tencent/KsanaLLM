@@ -51,7 +51,11 @@ class KsanaPlugin(object):
                 "config_file": config.config_file,
                 "enable_trt": config.enable_trt,
             }
-            self._ksana_plugin.init_plugin(**kwargs)
+            try:
+                self._ksana_plugin.init_plugin(**kwargs)
+            except Exception as e:  # pylint: disable=broad-except
+                print(f"[E] Init plugin failed: {e}") 
+                self._ksana_plugin = None
         if self._ksana_plugin is None:
             return
 

@@ -305,6 +305,12 @@ void ComputeCosSinWithCache(const RotaryEmbeddingParam<T>& params) {
                                    (params.scaling_factor - 1)),
                     (params.rotary_dim / (params.rotary_dim - 2)));
   }
+  // InternLM2 use InternLM2RotaryEmbedding, Same logic as :
+  // https://huggingface.co/internlm/internlm2_5-7b-chat/blob/main/modeling_internlm2.py#L111
+  if (params.rotary_embedding_type == RotaryEmbeddingType::INTERNLM2_DYNAMIC_NTK_SCALING) {
+    extend_max_len = params.max_position_embeddings * params.scaling_factor;
+    base = params.base;
+  }
   if (params.rotary_embedding_type == RotaryEmbeddingType::DYNAMIC_NTK_ALPHA) {
     base = params.base * std::pow(params.scaling_alpha, params.rotary_dim / (params.rotary_dim - 2));
   }
