@@ -2,10 +2,8 @@
 #
 # ==============================================================================
 
-import json
 import os
 import sys
-from glob import glob
 from typing import List
 
 import torch
@@ -21,7 +19,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
 sys.path.append(parent_dir)
 
-from plugin_utils import free_cache, load_safetensors, get_module, build_trt
+from plugin_utils import free_cache, load_safetensors, get_module, build_trt, get_weight_map
 from plugin_model import BaseVITModel
 
 
@@ -61,16 +59,8 @@ class VITModel(BaseVITModel):
         vision_transformer = get_module("VITTorch", f'{model_path}/visual.py', "VisionTransformer")
         visual = vision_transformer(**self.config.visual)
 
-        # read weight map
-        weight_map_json = glob(os.path.join(model_path, "*index.json"))
-        assert len(weight_map_json) == 1
-        with open(weight_map_json[0]) as file:
-            weight_map_files = json.load(file)
-        weight_map_files = weight_map_files["weight_map"]
-        # get visual weight files
-        filtered_values = {value for key, value in weight_map_files.items() if "transformer.visual" in key}
-        weight_map_files = list(filtered_values)
         # read weight
+        weight_map_files = get_weight_map(model_path, "transformer.visual")
         visual_weights = {}
         for weight_map_file in weight_map_files:
             weight_file = os.path.join(model_path, weight_map_file)

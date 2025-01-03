@@ -4,8 +4,6 @@
 
 import sys
 import os
-import json
-from glob import glob
 
 import torch
 import torch.nn as nn
@@ -16,7 +14,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
 sys.path.append(parent_dir)
 
-from plugin_utils import free_cache, load_safetensors, get_module, build_trt
+from plugin_utils import free_cache, load_safetensors, get_module, build_trt, get_weight_map
 from plugin_model import BaseVITModel, CUDA_0
 
 
@@ -40,14 +38,8 @@ class IXCModel:
         internlm_img = get_module("IXCTorch", f'{model_path}/visual.py', "InternLMXComposerImg")
         ixc = internlm_img(model_path)
 
-        # read weight map
-        weight_map_json = glob(os.path.join(model_path, "*index.json"))
-        assert len(weight_map_json) == 1
-        with open(weight_map_json[0]) as file:
-            weight_map_files = json.load(file)
-        weight_map_files = weight_map_files["weight_map"]
-
         # get weight files
+        weight_map_files = get_weight_map(model_path)
         def get_weights(weight_map_files, filter_key, is_replace=False):
             model_weights = {}
             # get weight files
@@ -122,16 +114,8 @@ class VITModel(BaseVITModel):
         vision_tower = model_path + '/internlm-xcomposer2d5-clip/'
         visual = clip_vision_tower(vision_tower)
 
-        # read weight map
-        weight_map_json = glob(os.path.join(model_path, "*index.json"))
-        assert len(weight_map_json) == 1
-        with open(weight_map_json[0]) as file:
-            weight_map_files = json.load(file)
-        weight_map_files = weight_map_files["weight_map"]
-        # get visual weight files
-        filtered_values = {value for key, value in weight_map_files.items() if "vit." in key}
-        weight_map_files = list(filtered_values)
         # read weight
+        weight_map_files = get_weight_map(model_path, "vit.")
         visual_weights = {}
         for weight_map_file in weight_map_files:
             weight_file = os.path.join(model_path, weight_map_file)

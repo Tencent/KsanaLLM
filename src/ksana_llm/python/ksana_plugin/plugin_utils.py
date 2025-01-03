@@ -5,6 +5,23 @@ import os
 import torch
 
 
+def get_weight_map(model_path, filter_value=None):
+    import json
+    from glob import glob
+    # read weight map
+    weight_map_json = glob(os.path.join(model_path, "*index.json"))
+    if len(weight_map_json) == 1:
+        with open(weight_map_json[0]) as file:
+            weight_map_files = json.load(file)
+        weight_map_files = weight_map_files["weight_map"]
+        if filter_value is not None:
+            filtered_values = {value for key, value in weight_map_files.items() if filter_value in key}
+            weight_map_files = list(filtered_values)
+    else:
+        weight_map_files = glob(os.path.join(model_path, "*.safetensors"))
+    return weight_map_files
+
+
 def free_cache():
     import gc
     gc.collect()
