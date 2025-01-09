@@ -309,7 +309,13 @@ def args_config():
                         nargs='*',
                         type=str,
                         default=None,
-                        help="A list of strings which will be used as stop string in token generation phase")
+                        help="A list of strings which will be used as stop string in"
+                             " token generation phase")
+    parser.add_argument('--clear_cache',
+                        action="store_true",
+                        help="Clear all the prefix cache blocks. This feature is specific"
+                             " to the KsanaLLM engine and only takes effect when compiled"
+                             " with -DCLEAR_CACHE=ON.")
     args = parser.parse_args()
     return args
 
@@ -774,18 +780,19 @@ def main(args: argparse.Namespace):
     # requst_rate_list: List[Tuple[request_rate, avg_latency, avg_TTFT]]
     request_rate_list: List[Tuple[float, float, float]] = []
     while True:
-        # cmake -DWITH_CLEAR_CACHE=ON
-        clear_cache_data = {
-            "input_tokens": [0, 0],
-            "sampling_config": {
-                "max_new_tokens": 1
+        if args.clear_cache:
+            # cmake -DWITH_CLEAR_CACHE=ON
+            clear_cache_data = {
+                "input_tokens": [0, 0],
+                "sampling_config": {
+                    "max_new_tokens": 1
+                }
             }
-        }
-        conn = http.client.HTTPConnection(args.host + ":" + str(args.port))
-        conn.request("POST", '/generate',
-                     body=orjson.dumps(clear_cache_data),
-                     headers={'Content-Type': 'application/json'})
-        conn.getresponse()
+            conn = http.client.HTTPConnection(args.host + ":" + str(args.port))
+            conn.request("POST", '/generate',
+                         body=orjson.dumps(clear_cache_data),
+                         headers={'Content-Type': 'application/json'})
+            conn.getresponse()
         metrics = BenchmarkMetrics()
         metrics.request_rate = search_request_rate(args, request_rate_list)
         args.request_rate = metrics.request_rate
