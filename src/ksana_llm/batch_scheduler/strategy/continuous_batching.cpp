@@ -107,34 +107,37 @@ void ContinuousBatchingStrategy::ExtendTokensWithoutRetokenization(std::shared_p
   req->fsm_state_id = state->state_id_;
 }
 
-void ContinuousBatchingStrategy::CheckJumpForwardRequest(std::shared_ptr<InferRequest> req) {
+void ContinuousBatchingStrategy::JumpForwardRequest(std::shared_ptr<InferRequest> req) {
+  // When the request is in a Non-Generatrion state, perform a Jump-Forward using a constant string.
   if (req->req_fsm.get() == nullptr) {
     return;
   }
-  std::string output_text = "";
   std::shared_ptr<FiniteStateNode> state = req->req_fsm->GetState(req->fsm_state_id);
   if (state->state_type_ == FiniteStateType::NON_GENERATION_STATE) {
-    // non-generation states
     // Refer to https://lmsys.org/blog/2024-02-05-compressed-fsm/#tokenization-boundary-handling
     // We use retokenizer to avoid issues related to tokenization boundaries during constrained decoding.
     ExtendTokensWithRetokenization(req);
-    // ExtendTokensWithoutRetokenization(req);
-  } else if (state->state_type_ == FiniteStateType::GENERATION_STATE) {
-    // generation states
+  }
+}
+
+void ContinuousBatchingStrategy::ProcessStructuredOutput(std::shared_ptr<InferRequest> req) {
+  // Determine that whether the request can transition to the next state and perform a Jump-Forward
+  if (req->req_fsm.get() == nullptr) {
+    return;
+  }
+  std::shared_ptr<FiniteStateNode> state = req->req_fsm->GetState(req->fsm_state_id);
+  if (state->state_type_ == FiniteStateType::GENERATION_STATE) {
     size_t next_state_id = state->GetNextStateId(req->output_tokens.back());
     if (next_state_id != req->fsm_state_id) {
-      req->prefix_cache_len = req->output_tokens.size() - 1;
+      // The requested end token satisfies the jump condition, and the request will transition to the next state.
+      if (Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled()) {
+        req->prefix_cache_len = req->output_tokens.size() - 1;
+      }
       req->req_fsm->CheckFSMPopToken(req->fsm_state_id, req->output_tokens);
       req->fsm_state_id = next_state_id;
-      CheckJumpForwardRequest(req);
+      JumpForwardRequest(req);
     }
-  } else if (state->state_type_ == FiniteStateType::FINAL_STATE) {
-    // stop states
-    KLLM_LOG_DEBUG << fmt::format("Req {} got an EOF status, will stop soon.", req->req_id);
-  } else {
-    KLLM_LOG_ERROR << fmt::format("Status {} got an invalid status type : {}", req->fsm_state_id, state->state_type_);
   }
-  return;
 }
 
 void ContinuousBatchingStrategy::RecomputeRequest(std::shared_ptr<InferRequest> req) {
@@ -194,6 +197,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     // Always update cache manager, even if request is finished.
     Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->output_tokens, req->kv_cache_blocks);
     if (req->output_tokens.size() <= req->complete_output_tokens.size()) {
+      // When the request actually needs to calculate Multi-Token, insert the request into the waiting queue.
+      // This is primarily used for the split-fuse feature.
       req->infer_stage = InferStage::STAGE_CONTEXT;
       req->output_tokens = req->complete_output_tokens;
       batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
@@ -215,7 +220,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       continue;
     }
 
-    CheckJumpForwardRequest(req);
+    // Checking if the request can perform a StructuredOutput optimization.
+    ProcessStructuredOutput(req);
 
     // Check if finished.
     if (CheckRequestFinish(req)) {
@@ -638,7 +644,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
   for (auto it = batch_state_->waiting_queue.begin(); it != batch_state_->waiting_queue.end();) {
     auto req = *it;
-    CheckJumpForwardRequest(req);
+    JumpForwardRequest(req);
 
     if (req->req_fsm != nullptr && CheckRequestFinish(req)) {
       cache_manager_->DestroyFinishedRequest(req->req_id);

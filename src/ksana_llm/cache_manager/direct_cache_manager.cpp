@@ -62,7 +62,12 @@ size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id) {
 }
 
 size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens) {
-  return GetRequestStepBlockNumber(req_id);
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    KLLM_THROW(FormatStr("Get step block num of req error, req %d is not exist.", req_id));
+  }
+  const size_t& block_token_num = cache_manager_config_.block_token_num;
+  return (input_token_lens + block_token_num) / block_token_num - it->second->cached_blocks.size();
 }
 
 Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
