@@ -2,7 +2,9 @@
 
 ==============================================================================*/
 #include <numeric>
+#include <random>
 
+#include "3rdparty/half/include/half.hpp"
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/add_layer.h"
 #include "ksana_llm/layers/attention_layer.h"
@@ -213,6 +215,74 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          std::any(cos_sin_cache_tensor.GetPtr<void>()), rope_scaling_factor},
                         context, 0)
                   .OK());
+#endif
+}
+
+TEST_F(LayerTest, AddLayerTest) {
+#ifndef ENABLE_TOPS
+
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+
+#  ifdef ENABLE_CUDA
+  using device_type = half;
+#  endif
+#  ifdef ENABLE_ACL
+  using device_type = aclFloat16;
+#  endif
+
+  // 初始化tensor
+  Tensor input, bias_a, bias_b;
+  std::vector<Tensor> output(1);
+  CreateTensor(input, {32, 64}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(bias_a, {32, 64}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(bias_b, {1, 4, 16}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(output[0], {32, 64}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+
+  // 赋初值并拷贝到device
+  std::vector<dtype> input_host(input.GetElementNumber());
+  std::vector<dtype> bias_a_host(bias_a.GetElementNumber());
+  std::vector<dtype> bias_b_host(bias_b.GetElementNumber());
+  std::default_random_engine eng;
+  std::uniform_real_distribution<float> random_range(-1, 1);
+  for (size_t i = 0; i < input.GetElementNumber(); ++i) {
+    input_host[i] = static_cast<dtype>(random_range(eng));
+  }
+  MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (size_t i = 0; i < bias_a.GetElementNumber(); ++i) {
+    bias_a_host[i] = static_cast<dtype>(random_range(eng));
+  }
+  MemcpyAsync(bias_a.GetPtr<void>(), bias_a_host.data(), bias_a.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (size_t i = 0; i < bias_b.GetElementNumber(); ++i) {
+    bias_b_host[i] = static_cast<dtype>(random_range(eng));
+  }
+  MemcpyAsync(bias_b.GetPtr<void>(), bias_b_host.data(), bias_b.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+
+  // 测试相同shape
+  AddLayer<device_type> add_layer = AddLayer<device_type>();
+  add_layer.Init({}, context_, kDeviceRank);
+  add_layer.Forward({input, bias_a}, output);
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  // 验证结果
+  std::vector<dtype> output_host(output[0].GetElementNumber());
+  Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  for (size_t i = 0; i < output[0].GetElementNumber(); ++i) {
+    EXPECT_FLOAT_EQ(output_host[i], input_host[i] + bias_a_host[i]);
+  }
+
+  // 测试broadcast shape
+  add_layer.Forward({input, bias_b}, output);
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  // 验证结果
+  Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  const size_t bias_b_elements = bias_b.GetElementNumber();
+  for (size_t i = 0; i < output[0].GetElementNumber(); ++i) {
+    EXPECT_FLOAT_EQ(output_host[i], input_host[i] + bias_b_host[i % bias_b_elements]);
+  }
 #endif
 }
 

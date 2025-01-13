@@ -241,7 +241,7 @@ void ATBAttention<DTYPE>::Initialize(uint32_t max_batch_size, uint32_t head_size
     op_node.inTensorReshapeFuncs[0] = [=](const atb::Dims& old_shape, atb::Dims& new_shape) {
       new_shape.dimNum = 3;
       new_shape.dims[0] = old_shape.dims[0];
-      new_shape.dims[1] = kv_head_size;
+      new_shape.dims[1] = head_size;
       new_shape.dims[2] = head_dim;
     };
   }
