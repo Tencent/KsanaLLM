@@ -192,7 +192,6 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     auto req = *it;
     // All req here should be decode now.
     req->infer_stage = InferStage::STATE_DECODE;
-    opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(*req->req_ctx);
 
     // Always update cache manager, even if request is finished.
     Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->output_tokens, req->kv_cache_blocks);
@@ -205,6 +204,9 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       it = batch_state_->schedule_output->running_reqs.erase(it);
       continue;
     }
+
+    req->req_ctx->emplace("status_code", std::to_string(static_cast<int>(req->finish_status.GetCode())));
+    opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(*req->req_ctx);
 
     if (!status.OK()) {
       KLLM_LOG_ERROR << "UpdateRequestTokens req " << req->req_id
@@ -229,9 +231,15 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       auto end_time = ProfileTimer::GetCurrentTimeInMs();
       size_t output_token_num = req->output_tokens.size();
       uint64_t duration = end_time - req->timestamp_in_ms;
-
-      REPORT_METRIC(forward_cost_time_ms, duration, attributes);
-      REPORT_METRIC(metric_output_token_num, output_token_num, attributes);
+      if (req->finish_status.GetCode() == RET_SUCCESS) {
+        REPORT_METRIC(forward_cost_time_ms, duration, attributes);
+        REPORT_METRIC(metric_output_token_num, output_token_num, attributes);
+        if (output_token_num == 0) {
+          REPORT_COUNTER(metric_zero_output_token_num, static_cast<size_t>(1), attributes);
+        }
+      } else {
+        REPORT_COUNTER(forward_req_error_num, static_cast<size_t>(1), attributes);
+      }
 
       // TODO(shawnding): Adjust to microsecond precision
       if (duration != 0) {
@@ -255,6 +263,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
 
     // Check timeout
     if (CheckRequestTimeout(req)) {
+      REPORT_COUNTER(forward_req_timeout_num, static_cast<size_t>(1), attributes);
       KLLM_LOG_DEBUG << "req " << req->req_id << " timeout in running.";
 
       cache_manager_->DestroyFinishedRequest(req->req_id);
@@ -264,7 +273,6 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
 
       StopRequest(req, Status(RET_TIMEOUT, "running timeout."));
       it = batch_state_->schedule_output->running_reqs.erase(it);
-      REPORT_COUNTER(forward_req_timeout_num, static_cast<size_t>(1), attributes);
 
       continue;
     }
