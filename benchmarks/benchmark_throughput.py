@@ -382,17 +382,6 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
 
     if not args.stop_token_ids:
         args.stop_token_ids = DEFAULT_STOP_TOKEN_IDS.get(args.model_type, [])
-    if args.chat_template:
-        # If chat template is enabled, apply the chat template to the prompt
-        prompt = tokenizer.apply_chat_template(
-            orjson.loads(prompt),
-            tokenize=False,
-            add_generation_prompt=True
-        )
-    else:
-        # If chat template is not enabled,
-        # replace the placeholder in the prompt affix dictionary
-        prompt = PROMPT_AFFIX_DICT[args.model_type].replace("%s", prompt)
     if args.backend == "ksana":
         data = {
             "prompt": prompt,
@@ -414,6 +403,8 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             },
             "structured_output_regex": args.structured_output_regex,
             "stream": args.stream,
+            "model_type": args.model_type,
+            "use_chat_template": args.chat_template
         }
     elif args.backend == "trt-llm":
         data = {

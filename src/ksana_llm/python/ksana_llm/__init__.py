@@ -10,4 +10,5 @@ sys.path.append(os.path.abspath("./lib"))
 
 from .auto_model import AutoModel
 from .serving_model import EndpointConfig
+from .processor_op_base import TokenizerProcessorOpBase
 from .ksana_plugin import PluginConfig

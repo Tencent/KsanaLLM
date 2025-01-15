@@ -16,6 +16,9 @@ setting:
     lora_host_memory_factor: 10.0
     block_device_memory_ratio: -1.0
     block_host_memory_factor: 0.0
+  tokenization:
+    add_special_tokens: true
+    skip_special_tokens: true
 model_spec:
   base_model:
     model_dir: /model/llama-hf/7B/

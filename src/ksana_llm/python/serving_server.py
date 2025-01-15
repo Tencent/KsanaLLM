@@ -19,11 +19,7 @@ import yaml
 from fastapi import FastAPI, Request
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from transformers import (
-   AutoConfig, AutoProcessor, AutoTokenizer, LlamaTokenizer,
-   VideoLlavaProcessor, GenerationConfig, PreTrainedTokenizerFast, logging
-)
-from transformers.models.auto.tokenization_auto import get_tokenizer_config
+from transformers import AutoConfig, GenerationConfig, logging
 
 import ksana_llm
 
@@ -35,6 +31,7 @@ app = FastAPI()
 # pylint: disable=invalid-name
 model = None
 tokenizer = None
+pre_post_processor = None
 fields_to_extract = ['x-remote-ip', 'traceparent']
 
 
@@ -140,10 +137,7 @@ def streaming_generate(model_name, input_tokens, messages, generation_config, re
                 # Decode the output tokens using the tokenizer
                 output_token_ids.append(request_output)
                 try:
-                    output_text = tokenizer.decode(
-                        request_output,
-                        skip_special_tokens=True  # skip special tokens
-                    ).rstrip('\ufffd')
+                    output_text = pre_post_processor.decode(request_output, True)
                 except:
                     print("except occurred, invalid token ids:", input_token_ids)
                     raise ValueError("Invalid token ids!")
@@ -180,7 +174,7 @@ def batch_generate(model_name, input_tokens, messages, generation_config, req_ct
     output_text = []
     for tokens in ksana_python_output.output_tokens:
         try:
-            output_text.append(tokenizer.decode(tokens, skip_special_tokens=True))
+            output_text.append(pre_post_processor.decode(tokens, False))
         except:
             print("except occurred, invalid token ids:", tokens)
             raise ValueError("Invalid token ids!")
@@ -228,9 +222,17 @@ async def process_request(request_dict: Dict[str, Any], req_ctx: Dict[str, str])
     sampling_config = request_dict.pop("sampling_config", None)
     structured_output_regex = request_dict.pop("structured_output_regex", None)
     input_tokens = request_dict.pop("input_tokens", None)
-    if input_tokens is None and prompt_text is not None:
-        input_tokens = tokenizer.encode(prompt_text, add_special_tokens=True)
+    use_chat_template = request_dict.pop("use_chat_template", False)
 
+    if input_tokens is None:
+        model_type = request_dict.get("model_type", "empty")
+        prompt_text = pre_post_processor.build_prompt(prompt_text, model_type, use_chat_template)
+        input_tokens = pre_post_processor.encode(prompt_text)
+        
+    stop_token_ids = request_dict.pop("stop_token_ids", None)
+    if not stop_token_ids:
+        stop_token_ids = pre_post_processor.get_stop_token_ids()
+        
     kwargs = {
         "input_refit_embedding": {},
         "additional_params": {},  # any model-specific parameters packed in a dict
@@ -251,12 +253,11 @@ async def process_request(request_dict: Dict[str, Any], req_ctx: Dict[str, str])
     stop_token_ids = get_sampling_value(sampling_config, "stop_token_ids", [])
     ignore_eos = get_sampling_value(sampling_config, "ignore_eos", False)
     if (
-        hasattr(tokenizer, "eos_token_id")
-        and tokenizer.eos_token_id is not None
+        pre_post_processor.tokenizer.eos_token_id is not None
         and not ignore_eos
-        and not tokenizer.eos_token_id in stop_token_ids
+        and not pre_post_processor.tokenizer.eos_token_id in stop_token_ids
     ):
-        stop_token_ids.append(tokenizer.eos_token_id)
+        stop_token_ids.append(pre_post_processor.tokenizer.eos_token_id)
 
     generation_config = GenerationConfig(
         top_k=get_sampling_value(sampling_config, "topk", 1),
@@ -383,18 +384,6 @@ async def forward(request: Request):
                         status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-def load_tokenizer(model_path):
-    tokenizer_config = get_tokenizer_config(model_path)
-    if tokenizer_config.get("processor_class", "") == "VideoLlavaProcessor":
-        return VideoLlavaProcessor.from_pretrained(model_path)
-    if tokenizer_config.get("tokenizer_class", "") == "LlamaTokenizer":
-        return LlamaTokenizer.from_pretrained(model_path)
-
-    if os.path.exists(model_path + "/preprocessor_config.json"):
-        return AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
-    return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-
-
 if __name__ == "__main__":
     uvloop.install()
     # Set the verbosity of transformers to ERROR.
@@ -403,6 +392,11 @@ if __name__ == "__main__":
     args = args_config()
     prepare_config()
 
+    # Initialize pre_post processor    
+    with open(args.config_file, "r") as yaml_file:
+        ksana_llm_yaml = yaml.safe_load(yaml_file)
+        pre_post_processor = ksana_llm.TokenizerProcessorOpBase(ksana_llm_yaml)
+    
     # Initialize model serving based on configs.
     model = ksana_llm.AutoModel.from_config(args.config_file)
     plugin_config = ksana_llm.PluginConfig(args.model_dir, args.config_file,
@@ -415,12 +409,8 @@ if __name__ == "__main__":
         signal.pause()
         sys.exit(0)
 
-    tokenizer = load_tokenizer(args.tokenizer_dir)
-    if not isinstance(tokenizer, PreTrainedTokenizerFast):
-        print(
-            "Using a slow tokenizer. This might cause a significant "
-            "slowdown. Consider using a fast tokenizer instead."
-        )
+    # Set the verbosity of transformers to ERROR.
+    logging.set_verbosity_error()
 
     # Set the log level of uvicorn based on KLLM_LOG_LEVEL.
     LOG_LEVEL = os.getenv("KLLM_LOG_LEVEL", "INFO").upper()

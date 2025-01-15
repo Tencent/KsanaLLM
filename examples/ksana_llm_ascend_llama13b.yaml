@@ -71,6 +71,10 @@ setting:
     stat_buffer_size: 1024
     # 异步上报的线程池大小
     report_threadpool_size: 4
+  # tokenizer配置
+  tokenization:
+    add_special_tokens: true
+    skip_special_tokens: true
 # 模型配置
 model_spec:
   # 基础模型配置，只能有一个

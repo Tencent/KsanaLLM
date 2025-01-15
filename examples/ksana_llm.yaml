@@ -91,6 +91,10 @@ setting:
   # 自定义的rpc框架需要在src/endpoints_impl目录下实现服务代码，编译
   # 为共享库f"lib{endpoint_type}_endpoint.so"，由ksana_llm查找和启动
   endpoint_type: python
+  # tokenizer配置
+  tokenization:
+    add_special_tokens: true
+    skip_special_tokens: true
 # 模型配置
 model_spec:
   # 基础模型配置，只能有一个
