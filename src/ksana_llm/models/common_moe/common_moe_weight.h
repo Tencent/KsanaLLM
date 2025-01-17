@@ -36,7 +36,7 @@ class CommonMoeWeight : public CommonWeight<T> {
  private:
   Status GetExpertsIdx(const std::string& expert_name);
 
-  Status PermuteGatingWeight(Tensor& last_gating_tensor, const int num_layer, const bool is_share_gating);
+  Status PermuteGatingWeight(Tensor& last_gating_tensor, const int num_layer);
 
   Status PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor, const int num_layer);
 

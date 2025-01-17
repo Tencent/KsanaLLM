@@ -55,6 +55,8 @@ class AttentionLayer : public BaseLayer {
   int tensor_para_size_;
   int max_position_embeddings_;
   float base_;
+  bool use_qk_norm_;     // Check if normlize the attention out q and k.
+  float layernorm_eps_;  // The epsilon value used in layer normalization layers.
 
   // kv_cache storage type and kv scale
   DataType kv_cache_dtype_;

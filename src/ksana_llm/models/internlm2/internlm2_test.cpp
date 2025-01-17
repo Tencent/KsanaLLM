@@ -77,11 +77,11 @@ class Internlm2Test : public testing::Test {
     for (std::string &file_name : weights_file_list) {
       std::shared_ptr<BaseFileTensorLoader> weights_loader = nullptr;
       if (model_file_format == SAFETENSORS) {
-        weights_loader = std::make_shared<SafeTensorsLoader>(file_name);
+        weights_loader = std::make_shared<SafeTensorsLoader>(file_name, true);
       } else if (model_file_format == GGUF) {
-        weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name);
+        weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name, true);
       } else {
-        weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name);
+        weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name, true);
       }
       std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
       std::vector<std::string> custom_name_list;
@@ -89,8 +89,7 @@ class Internlm2Test : public testing::Test {
       std::cout << "model_config.path: " << model_config.path << std::endl;
       model_config.path = parent_path / "../../python/weight_map/";
 
-      GetCustomNameList(weight_name_list, custom_name_list,
-                        model_config.path, model_config.type, model_file_format);
+      GetCustomNameList(weight_name_list, custom_name_list, model_config.path, model_config.type, model_file_format);
 
       internlm2_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
@@ -224,9 +223,9 @@ TEST_F(Internlm2Test, ForwardTest) {
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestInternlm2Forward<float16>();
-#ifdef ENABLE_FP8
+#  ifdef ENABLE_FP8
   // fp8 forward
-#endif
+#  endif
 
 #  ifdef ENABLE_BFLOAT16
   // bf16 forward

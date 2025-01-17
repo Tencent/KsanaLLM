@@ -27,22 +27,13 @@ void Qwen2MoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std
     DataType output_type = weight_type;
 
     size_t max_token_num = model_config_.max_scheduler_token_num;
-    moe_buffer_size_ = max_token_num * model_config_.hidden_units;
-    STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size_}, weight_type));
     STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(share_gating_buffer_[0], {max_token_num}, weight_type));
 
+    if (model_config_.has_shared_experts) {
+      CommonMoeModel<T>::CreateShareProjLayer(base_weight);
+    }
     share_expert_gating_layer_ = matmul_layer_factory_->AutoCreateLayer(
         base_weight, "model.layers.0.mlp.shared_expert_gate.weight", weight_type, input_type, output_type, {});
-
-    share_expert_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.shared_expert.gate_proj.weight", weight_type, input_type, output_type, {});
-
-    share_expert_up_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.shared_expert.up_proj.weight", weight_type, input_type, output_type, {});
-
-    share_expert_down_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.shared_expert.down_proj.weight", weight_type, input_type, output_type, {});
-
     sigmoid_layer_ = std::make_shared<SigmoidLayer<T>>();
     sigmoid_layer_->Init({}, context_, rank_);
     mul_layer_ = std::make_shared<MulLayer<T>>();
@@ -77,33 +68,7 @@ Status Qwen2MoeModel<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_ll
     STATUS_CHECK_RETURN(
         share_expert_gating_layer_->Forward({mlp_input[0], share_expert_gating_weight}, share_gating_buffer_));
 
-    // Expert gate_proj MatMul
-    Tensor share_expert_gate_proj_weight =
-        base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.shared_expert.gate_proj.weight", layer_idx));
-    STATUS_CHECK_RETURN(
-        share_expert_gate_proj_layer_->Forward({mlp_input[0], share_expert_gate_proj_weight}, hidden_buffer_1_));
-    // Expert up_proj MatMul
-    Tensor share_expert_up_proj_weight =
-        base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.shared_expert.up_proj.weight", layer_idx));
-    STATUS_CHECK_RETURN(
-        share_expert_up_proj_layer_->Forward({mlp_input[0], share_expert_up_proj_weight}, gated_buffer_));
-    std::swap(hidden_buffer_1_, hidden_buffer_0_);
-
-    // Activation is an in-place operation, just put the output in `hidden_buffer_0_`, the same as the input.
-    STATUS_CHECK_RETURN(silu_mul_layer_->Forward({hidden_buffer_0_[0], gated_buffer_[0]}, hidden_buffer_0_));
-
-    // Expert down_proj MatMul
-    Tensor share_expert_down_proj_weight =
-        base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.shared_expert.down_proj.weight", layer_idx));
-    if (model_communicator_) {
-      // Put output to `reduce_buffer_` to ensure that the input for custom reduce sum is always in `reduce_buffer_`.
-      STATUS_CHECK_RETURN(
-          share_expert_down_proj_layer_->Forward({hidden_buffer_0_[0], share_expert_down_proj_weight}, reduce_buffer_));
-    } else {
-      STATUS_CHECK_RETURN(share_expert_down_proj_layer_->Forward({hidden_buffer_0_[0], share_expert_down_proj_weight},
-                                                                 hidden_buffer_1_));
-      std::swap(hidden_buffer_1_, hidden_buffer_0_);
-    }
+    CommonMoeModel<T>::CommonShareMlp(layer_idx, base_weight, mlp_input);
 
     // Expert share gating sigmoid
     STATUS_CHECK_RETURN(sigmoid_layer_->Forward(share_gating_buffer_, share_gating_buffer_));
@@ -116,17 +81,7 @@ Status Qwen2MoeModel<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_ll
       STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_1_[0], moe_buffer_[0]}, hidden_buffer_0_));
     }
 
-    // NOTE(karlluo): multiple event in nccl will cause preformance regression
-    // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-    if (!context_->IsRunContextDecodeAndDecodeSerially()) {
-      EventRecord(model_output_->compute_ready_event, context_->GetComputeStreams()[rank_]);
-      StreamWaitEvent(context_->GetCommStreams()[rank_], model_output_->compute_ready_event);
-    }
-
-    // Mlp AllReduceSum
-    if (model_communicator_) {
-      model_communicator_->ReduceSum(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, true);
-    }
+    CommonModel<T>::CommonAllReduce(is_multi_token_forward);
 #endif
   } else {
     CommonMoeModel<T>::CommonMlp(layer_idx, base_weight, mlp_input, is_multi_token_forward);

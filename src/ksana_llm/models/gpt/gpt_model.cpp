@@ -89,17 +89,7 @@ Status GPTModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<ksana_l
     STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], attn_o_proj_bias}, hidden_buffer_0_));
   }
 
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(model_output_->compute_ready_event, context_->GetComputeStreams()[rank_]);
-    StreamWaitEvent(context_->GetCommStreams()[rank_], model_output_->compute_ready_event);
-  }
-
-  // Attn AllReduceSum
-  if (model_communicator_) {
-    model_communicator_->ReduceSum(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, true);
-  }
+  CommonModel<T>::CommonAllReduce(is_multi_token_forward);
   return Status();
 }
 

@@ -76,14 +76,15 @@ class LlamaTest : public testing::Test {
     // Start Loader Weight
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
+    bool load_bias = true;
     for (std::string &file_name : weights_file_list) {
       std::shared_ptr<BaseFileTensorLoader> weights_loader = nullptr;
       if (model_file_format == SAFETENSORS) {
-        weights_loader = std::make_shared<SafeTensorsLoader>(file_name);
+        weights_loader = std::make_shared<SafeTensorsLoader>(file_name, load_bias);
       } else if (model_file_format == GGUF) {
-        weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name);
+        weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name, load_bias);
       } else {
-        weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name);
+        weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name, load_bias);
       }
       std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
       std::vector<std::string> custom_name_list;

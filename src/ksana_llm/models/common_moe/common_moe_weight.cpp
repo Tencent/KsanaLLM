@@ -101,14 +101,10 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 }
 
 template <typename T>
-Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor, const int num_layer,
-                                               const bool is_share_gating) {
+Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor, const int num_layer) {
   GetBlockManager()->SetDeviceId(rank_);
   for (int layer_idx = 0; layer_idx < num_layer; ++layer_idx) {
     std::string gating_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate.weight";
-    if (is_share_gating) {
-      gating_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert_gate.weight";
-    }
     CommonWeight<T>::CommonPermuteWeight(gating_name, last_gating_tensor);
   }
   return Status();
@@ -144,18 +140,11 @@ void CommonMoeWeight<T>::ProcessWeights() {
   // Permute Gating Weight
   tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.gate.weight", "empty_gating_tensor");
   Tensor& last_gating_tensor = weights_map_["empty_gating_tensor"];
-  PermuteGatingWeight(last_gating_tensor, num_layers, false);
+  PermuteGatingWeight(last_gating_tensor, num_layers);
   GetBlockManager()->FreeContiguous(last_gating_tensor.GetBlockId());
   weights_map_.erase("empty_gating_tensor");
 
   if (model_config_.has_shared_experts) {
-    // Permute  Share Gating Weight
-    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.shared_expert_gate.weight",
-                                               "empty_share_gating_tensor");
-    Tensor& last_share_gating_tensor = weights_map_["empty_share_gating_tensor"];
-    PermuteGatingWeight(last_share_gating_tensor, num_layers, true);
-    GetBlockManager()->FreeContiguous(last_share_gating_tensor.GetBlockId());
-    weights_map_.erase("empty_share_gating_tensor");
     // Permute  Share MLP Weight
     tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.shared_expert.down_proj.weight",
                                                "empty_share_down_up_tensor");

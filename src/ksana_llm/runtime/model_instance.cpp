@@ -19,6 +19,7 @@
 #include "ksana_llm/models/baichuan/baichuan_weight.h"
 #include "ksana_llm/models/chatglm/chatglm_weight.h"
 #include "ksana_llm/models/gpt/gpt_weight.h"
+#include "ksana_llm/models/hunyuan_large/hunyuan_large_weight.h"
 #include "ksana_llm/models/llama/llama_weight.h"
 #include "ksana_llm/models/mixtral/mixtral_weight.h"
 #include "ksana_llm/models/qwen/qwen_weight.h"
@@ -29,6 +30,7 @@
 #include "ksana_llm/models/baichuan/baichuan_model.h"
 #include "ksana_llm/models/chatglm/chatglm_model.h"
 #include "ksana_llm/models/gpt/gpt_model.h"
+#include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
@@ -76,6 +78,9 @@ void ModelInstance::Load() {
              unified_model_type.find("internlmxcomposer2") != std::string::npos) {
     type = "internlm2";
     CreateModelInstance<Internlm2Model, Internlm2Weight>(unified_model_type);
+  } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
+    type = "hunyuan";
+    CreateModelInstance<HunyuanLargeModel, HunyuanLargeWeight>(unified_model_type);
   } else {
     // Optional weights map
     auto optional_file = Singleton<OptionalFile>::GetInstance();
@@ -196,11 +201,11 @@ void ModelInstance::LoadWeightsAndModelsMap() {
   for (std::string& file_name : weights_file_list) {
     std::shared_ptr<BaseFileTensorLoader> weights_loader = nullptr;
     if (model_file_format == SAFETENSORS) {
-      weights_loader = std::make_shared<SafeTensorsLoader>(file_name);
+      weights_loader = std::make_shared<SafeTensorsLoader>(file_name, model_config_.load_bias);
     } else if (model_file_format == GGUF) {
-      weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name);
+      weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name, model_config_.load_bias);
     } else {
-      weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name);
+      weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name, model_config_.load_bias);
     }
     std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
     std::vector<std::string> custom_name_list;

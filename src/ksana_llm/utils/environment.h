@@ -60,6 +60,7 @@ struct QuantConfig {
 // The Moe informations.
 struct MoeConfig {
   size_t num_experts{1};
+  size_t num_shared_experts{0};
 
   size_t experts_topk;
 
@@ -134,6 +135,10 @@ struct ModelConfig {
   std::unordered_map<std::string, std::string> model_attributes;
 
   ModelFileFormat model_file_format;
+
+  bool load_bias = true;     // Check if load all weights bias.
+  int cla_share_factor = 0;  // Determines the number of layers that share k and v.
+  bool use_qk_norm = false;  // Check if normlize the attention out q and k.
 };
 
 enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };

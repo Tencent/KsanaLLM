@@ -108,13 +108,13 @@ TEST_F(LayerTest, AttentionLayerTest) {
   RoPEScalingFactor rope_scaling_factor;
   CreateHalfDataTypeTensor(cos_sin_cache_tensor, {(size_t)rotary_embedding, (size_t)max_position_embeddings},
                            GetDataType<half>());
-  EXPECT_TRUE(
-      flash_attention_layer
-          .Init({static_cast<int>(0), static_cast<int>(1), static_cast<int>(2048), head_num, kv_head_num, size_per_head,
-                 stride_size, static_cast<int>(1), TYPE_FP16, k_scale, v_scale, rotary_embedding, rope_theta, is_neox,
-                 PositionEncoding::ROPE, std::any(cos_sin_cache_tensor.GetPtr<void>()), rope_scaling_factor},
-                context, 0)
-          .OK());
+  EXPECT_TRUE(flash_attention_layer
+                  .Init({static_cast<float>(0), static_cast<bool>(false), static_cast<int>(0), static_cast<int>(1),
+                         static_cast<int>(2048), head_num, kv_head_num, size_per_head, stride_size, static_cast<int>(1),
+                         TYPE_FP16, k_scale, v_scale, rotary_embedding, rope_theta, is_neox, PositionEncoding::ROPE,
+                         std::any(cos_sin_cache_tensor.GetPtr<void>()), rope_scaling_factor},
+                        context, 0)
+                  .OK());
 
   Tensor qkv, input_len, prefix_offsets, pos, mask, forward_shape, flag_tensor, flexible_rotary_embedding_pos,
       flexible_rotary_embedding_mask, dst_flexible_kv_cache_tensor, src_flexible_kv_cache_tensor,
@@ -179,6 +179,8 @@ TEST_F(LayerTest, AttentionLayerTest) {
   Memcpy(multi_token_request_block_table.GetPtr<void>(), multi_token_request_block_table_host.data(),
          multi_token_request_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
 #  endif
+  Tensor empty_q_norm_weight;
+  Tensor empty_k_norm_weight;
   EXPECT_TRUE(flash_attention_layer
                   .Forward(
                       {
@@ -197,6 +199,8 @@ TEST_F(LayerTest, AttentionLayerTest) {
                           src_flexible_token_idx_tensor,
                           prefix_offsets,
                           forward_shape,
+                          empty_q_norm_weight,
+                          empty_k_norm_weight,
                           flag_tensor
 #  if defined(ENABLE_FLASH_ATTN_WITH_CACHE)
                           ,
@@ -209,10 +213,25 @@ TEST_F(LayerTest, AttentionLayerTest) {
                   .OK());
   PagedAttentionLayer<half, half, llm_kernels::utils::KVCacheType::kAuto> attention_layer;
   EXPECT_TRUE(attention_layer
-                  .Init({static_cast<int>(1), static_cast<int>(2), static_cast<int>(2048), static_cast<int>(head_num),
-                         kv_head_num, static_cast<int>(size_per_head), stride_size, static_cast<int>(1), TYPE_FP16,
-                         k_scale, v_scale, rotary_embedding, rope_theta, is_neox, PositionEncoding::ROPE,
-                         std::any(cos_sin_cache_tensor.GetPtr<void>()), rope_scaling_factor},
+                  .Init({static_cast<float>(0),
+                         static_cast<bool>(false),
+                         static_cast<int>(1),
+                         static_cast<int>(2),
+                         static_cast<int>(2048),
+                         static_cast<int>(head_num),
+                         kv_head_num,
+                         static_cast<int>(size_per_head),
+                         stride_size,
+                         static_cast<int>(1),
+                         TYPE_FP16,
+                         k_scale,
+                         v_scale,
+                         rotary_embedding,
+                         rope_theta,
+                         is_neox,
+                         PositionEncoding::ROPE,
+                         std::any(cos_sin_cache_tensor.GetPtr<void>()),
+                         rope_scaling_factor},
                         context, 0)
                   .OK());
 #endif

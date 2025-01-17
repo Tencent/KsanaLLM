@@ -33,15 +33,14 @@ Status FlashAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
   //     11: dst_flexible_token_idx_tensor,
   //     12: src_flexible_token_idx_tensor,
   //     13: flexible_offset_uint64_tensor,
-  //     14: forward shape: [multi_token_request_num, multi_token_request_max_tokens,
-  //                         multi_token_request_total_block_num, single_token_request_num,
-  //                         single_token_request_max_tokens, single_token_request_total_block_num,
-  //                         max_forwarding_tokens (only for vllm_flash_attn)]
-  //     15: flag_tensor: [use_cache]
+  //     14: forward shape: [batch_size, max_tokens, kv_cache_offset_list.back(), xx, xx, xx, max_forwarding_tokens]
+  //     15: query_layernorm_weight (if not use_qk_norm, value is nullptr)
+  //     16: key_layernorm_weight (if not use_qk_norm, value is nullptr)
+  //     17: flag_tensor: [use_cache]
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  //     16: kv_cache_base_ptr_tensor: [1 + layer_num * 2]
-  //     17: block_table: [batch_size, max_tokens]
-  //     18: input_without_prefix_offset_tensor: [batch_size + 1]
+  //     18: kv_cache_base_ptr_tensor: [1 + layer_num * 2]
+  //     19: block_table: [batch_size, max_tokens]
+  //     20: input_without_prefix_offset_tensor: [batch_size + 1]
 #endif
   // output_tensors:
   //     0: flash_attention_output shape: [std::max(max_batch_size * vocab_size, max_token_num * hidden_units * 3)]
@@ -49,19 +48,19 @@ Status FlashAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
   int batch_size = input_tensors[14].shape[0];
   int layer_block_num = input_tensors[14].shape[2];
   int total_tokens = input_tensors[0].shape[0] - input_tensors[14].shape[3];
-  bool use_cache = input_tensors[15].GetPtr<bool>()[0];
+  bool use_cache = input_tensors[17].GetPtr<bool>()[0];
 
   void** k_list = (input_tensors[2].GetPtr<void*>()) + this->layer_index_ * layer_block_num * 2;
   void** v_list = k_list + layer_block_num;
 
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  int64_t kv_cache_block_num = *(input_tensors[16].GetPtr<int64_t>());
-  void** layer_kv_cache_ptr = input_tensors[16].GetPtr<void*>() + 1;
+  int64_t kv_cache_block_num = *(input_tensors[18].GetPtr<int64_t>());
+  void** layer_kv_cache_ptr = input_tensors[18].GetPtr<void*>() + 1;
   void* k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
   void* v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
-  int32_t* block_table_ptr = input_tensors[17].GetPtr<int32_t>();
-  int max_blocks_per_seq = input_tensors[17].shape[1];
-  size_t* input_without_prefix_offset = input_tensors[18].GetPtr<size_t>();
+  int32_t* block_table_ptr = input_tensors[19].GetPtr<int32_t>();
+  int max_blocks_per_seq = input_tensors[19].shape[1];
+  size_t* input_without_prefix_offset = input_tensors[20].GetPtr<size_t>();
   int max_forwarding_tokens = input_tensors[14].shape[6];
 #endif
 
@@ -73,7 +72,9 @@ Status FlashAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
       k_list, v_list, input_tensors[3].GetPtr<void>(), input_tensors[4].GetPtr<void>(), this->alibi_slopes_,
       this->layer_index_, input_tensors[7].GetPtr<void>(), input_tensors[8].GetPtr<void>(),
       input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(), input_tensors[11].GetPtr<void>(),
-      input_tensors[12].GetPtr<void>(), input_tensors[13].GetPtr<void>(), input_tensors[9].shape[0], use_cache,
+      input_tensors[12].GetPtr<void>(), input_tensors[13].GetPtr<void>(), input_tensors[9].shape[0],
+      this->layernorm_eps_, this->use_qk_norm_, input_tensors[15].GetPtr<void>(), input_tensors[16].GetPtr<void>(),
+      use_cache,
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
       this->context_->GetComputeStreams()[this->rank_].Get(), k_cache_ptr, v_cache_ptr, block_table_ptr,
       kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset, max_forwarding_tokens);

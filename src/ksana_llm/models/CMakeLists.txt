@@ -16,7 +16,8 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/mixtral/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/qwen2_moe/*.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlm2/*.cpp)
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlm2/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/*.cpp)
 
 list(FILTER models_SRCS EXCLUDE REGEX ".*test.cpp")
 
@@ -54,6 +55,19 @@ if(WITH_CUDA)
       cpp_test(internlm2_test SRCS ${internlm2_test_SRCS} DEPS models runtime LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
     else()
       cpp_test(internlm2_test SRCS ${internlm2_test_SRCS} DEPS models runtime)
+    endif()
+  endif()
+endif()
+
+if(WITH_CUDA)
+  file(GLOB_RECURSE hunyuan_large_test_SRCS
+    ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/*test.cpp)
+  message(STATUS "hunyuan_large_test_SRCS: ${hunyuan_large_test_SRCS} ")
+  if(WITH_STANDALONE_TEST)
+    if(WITH_VLLM_FLASH_ATTN)
+      cpp_test(hunyuan_large_test SRCS ${hunyuan_large_test_SRCS} DEPS models runtime LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+    else()
+      cpp_test(hunyuan_large_test SRCS ${hunyuan_large_test_SRCS} DEPS models runtime)
     endif()
   endif()
 endif()

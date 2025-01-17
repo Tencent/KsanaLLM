@@ -249,29 +249,46 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
     int num_kv_heads = model_config_.num_key_value_heads;
     // copy host data to device
     int qkv_offset = CheckQKVWeight(tensor_name, head_num, num_kv_heads);
+    // Load qkv weights, name like: "model.layers.(\\d+).self_attn.q_proj.weight",
+    // "model.layers.(\\d+).self_attn.k_proj.weight", "model.layers.(\\d+).self_attn.v_proj.weight".
     if (qkv_offset >= 0) {
-      std::string qkv_name = tensor_name.substr(0, tensor_name.find_last_of('_') - 1) + "query_key_value" +
-                             (is_bias ? ".bias" : ".weight");
-      if (!weights_map_.count(qkv_name)) {
-        // Bias has been prepended with 1.
-        int first_dim = is_bias ? 1 : 0;
-        if (qkv_offset == 0) {
-          // For q_proj in the GQA scenario, the weight_shape is first transformed into k_proj.
-          weight_shape[first_dim] /= head_num / num_kv_heads;
+      // Start get layer_idx
+      int layer_idx = 0;
+      std::regex re("\\d+");
+      std::smatch match;
+      if (std::regex_search(tensor_name, match, re)) {
+        std::string layer_idx_str = match.str(0);
+        layer_idx = std::stoi(layer_idx_str);
+      }  // End get layer_idx
+      // For cla, cla layer only has q_proj weight
+      if (qkv_offset == 0 && model_config_.cla_share_factor != 0 && (layer_idx % model_config_.cla_share_factor != 0) &&
+          tensor_name.find("self_attn.q_proj.weight") != std::string::npos) {
+        LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first, tensor_para_offset,
+                          weight_size);
+      } else {
+        std::string qkv_name = tensor_name.substr(0, tensor_name.find_last_of('_') - 1) + "query_key_value" +
+                               (is_bias ? ".bias" : ".weight");
+        if (!weights_map_.count(qkv_name)) {
+          // Bias has been prepended with 1.
+          int first_dim = is_bias ? 1 : 0;
+          if (qkv_offset == 0) {
+            // For q_proj in the GQA scenario, the weight_shape is first transformed into k_proj.
+            weight_shape[first_dim] /= head_num / num_kv_heads;
+          }
+          weight_shape.insert(weight_shape.begin() + first_dim, ((head_num / num_kv_heads) + 2));
+          tensor_manager_->AddWeightTensor(qkv_name, weight_shape, weight_data_type);
         }
-        weight_shape.insert(weight_shape.begin() + first_dim, ((head_num / num_kv_heads) + 2));
-        tensor_manager_->AddWeightTensor(qkv_name, weight_shape, weight_data_type);
+        weights_data_type_map_[qkv_name] = weight_data_type;
+        Tensor& qkv_weight_tensor = weights_map_[qkv_name];
+        size_t single_proj_size = qkv_weight_tensor.GetTotalBytes() / (head_num / num_kv_heads + 2);
+        size_t saved_offset = qkv_offset * single_proj_size;
+        if (qkv_offset == 0) {
+          single_proj_size *= head_num / num_kv_heads;
+        }
+        tensor_para_offset *= single_proj_size;
+        MemcpyAsync(qkv_weight_tensor.GetPtr<void>() + saved_offset, weight_ptr + tensor_para_offset, single_proj_size,
+                    MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
       }
-      weights_data_type_map_[qkv_name] = weight_data_type;
-      Tensor& qkv_weight_tensor = weights_map_[qkv_name];
-      size_t single_proj_size = qkv_weight_tensor.GetTotalBytes() / (head_num / num_kv_heads + 2);
-      size_t saved_offset = qkv_offset * single_proj_size;
-      if (qkv_offset == 0) {
-        single_proj_size *= head_num / num_kv_heads;
-      }
-      tensor_para_offset *= single_proj_size;
-      MemcpyAsync(qkv_weight_tensor.GetPtr<void>() + saved_offset, weight_ptr + tensor_para_offset, single_proj_size,
-                  MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
     } else if (tensor_name.find("_proj.") != std::string::npos || tensor_name.find("norm.") != std::string::npos ||
                tensor_name == "model.embed_positions.weight" || tensor_name.find("gate.") != std::string::npos ||
                (tensor_name == "lm_head.weight" && !model_config_.tie_word_embeddings)) {
@@ -403,6 +420,7 @@ Status CommonWeight<T>::PermuteQKVWeight(Tensor& last_qkv_tensor, Tensor& q_in_t
   int num_kv_heads = model_config_.num_key_value_heads;
   for (size_t layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= (size_t)pipeline_config_.upper_layer_idx;
        ++layer_idx) {
+    if (model_config_.cla_share_factor != 0 && (layer_idx % model_config_.cla_share_factor != 0)) continue;
     std::string qkv_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.query_key_value.weight";
     Tensor& qkv_weight_tensor = weights_map_[qkv_name];
     auto qkv_shape = qkv_weight_tensor.shape;

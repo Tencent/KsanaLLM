@@ -29,21 +29,32 @@ Status Qwen2VLModel<T>::FlashAttentionForward(const int layer_idx) {
 #endif
 
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(flash_attention_layers_[layer_idx]->Forward(
-      {hidden_buffer_0_[0], model_input_->input_offset_uint64_tensor, model_input_->kv_list,
-       model_input_->input_prefix_uint64_tensor, model_input_->kv_cache_offset_tensor,
-       model_input_->mrotary_embedding_pos, model_input_->rotary_embedding_mask,
-       model_input_->flexible_rotary_embedding_pos, model_input_->flexible_rotary_embedding_mask,
-       model_input_->dst_flexible_kv_cache_tensor, model_input_->src_flexible_kv_cache_tensor,
-       model_input_->dst_flexible_token_idx_tensor, model_input_->src_flexible_token_idx_tensor,
-       model_input_->flexible_offset_uint64_tensor, forward_shape_, flag_tensor_
+  STATUS_CHECK_RETURN(flash_attention_layers_[layer_idx]->Forward({hidden_buffer_0_[0],
+                                                                   model_input_->input_offset_uint64_tensor,
+                                                                   model_input_->kv_list,
+                                                                   model_input_->input_prefix_uint64_tensor,
+                                                                   model_input_->kv_cache_offset_tensor,
+                                                                   model_input_->mrotary_embedding_pos,
+                                                                   model_input_->rotary_embedding_mask,
+                                                                   model_input_->flexible_rotary_embedding_pos,
+                                                                   model_input_->flexible_rotary_embedding_mask,
+                                                                   model_input_->dst_flexible_kv_cache_tensor,
+                                                                   model_input_->src_flexible_kv_cache_tensor,
+                                                                   model_input_->dst_flexible_token_idx_tensor,
+                                                                   model_input_->src_flexible_token_idx_tensor,
+                                                                   model_input_->flexible_offset_uint64_tensor,
+                                                                   forward_shape_,
+                                                                   query_layernorm_weight_,
+                                                                   key_layernorm_weight_,
+                                                                   flag_tensor_
 #  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-       ,
-       model_input_->layer_kv_cache_ptr_tensor, model_input_->multi_token_request_block_table,
-       model_input_->input_without_prefix_uint64_tensor
+                                                                   ,
+                                                                   model_input_->layer_kv_cache_ptr_tensor,
+                                                                   model_input_->multi_token_request_block_table,
+                                                                   model_input_->input_without_prefix_uint64_tensor
 #  endif
-      },
-      hidden_buffer_1_));
+                                                                  },
+                                                                  hidden_buffer_1_));
 #elif defined(ENABLE_ACL)
   // inference on NPU with ATB
   KLLM_THROW("Qwen2_vl not supported on NPU");

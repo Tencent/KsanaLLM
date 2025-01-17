@@ -10,6 +10,8 @@ template <typename T>
 Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, context, rank);
   int parameter_index = 0;
+  layernorm_eps_ = std::any_cast<const float>(parameters[parameter_index++]);
+  use_qk_norm_ = std::any_cast<const bool>(parameters[parameter_index++]);
   layer_index_ = std::any_cast<const int>(parameters[parameter_index++]);
   layer_num_ = std::any_cast<const int>(parameters[parameter_index++]);
   int max_position_embeddings = std::any_cast<const int>(parameters[parameter_index++]);
@@ -77,7 +79,6 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
     } else if (rope_scaling_factor_config.type != "default") {
       KLLM_THROW(fmt::format("Unsupport rope scaling type: {}.", rope_scaling_factor_config.type));
     }
-
     rotary_embedding_cuda_.emplace();
     rotary_embedding_cuda_->SetConfig(static_cast<T*>(cos_sin_cache_ptr), rotary_dim, max_position_embeddings, base,
                                       head_size_, num_heads_, num_kv_heads_, stride_size_, is_neox,

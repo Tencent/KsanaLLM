@@ -22,14 +22,20 @@ class __attribute__((visibility("hidden"))) CommonMoeModel : public CommonModel<
   void InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
  protected:
+  Status CreateShareProjLayer(std::shared_ptr<BaseWeight>& base_weight);
+
   Status CommonMlp(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                    const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward) override;
+
+  Status CommonShareMlp(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                        const std::vector<Tensor>& mlp_input);
 
  protected:
   using CommonModel<T>::context_;
   using CommonModel<T>::rank_;
 
   using CommonModel<T>::model_config_;
+  using CommonModel<T>::silu_mul_layer_;
   using CommonModel<T>::model_output_;
   using CommonModel<T>::model_communicator_;
 
@@ -38,9 +44,16 @@ class __attribute__((visibility("hidden"))) CommonMoeModel : public CommonModel<
   using CommonModel<T>::hidden_buffer_0_;
   using CommonModel<T>::hidden_buffer_1_;
   using CommonModel<T>::gated_buffer_;
+  using CommonModel<T>::reduce_buffer_;
+
+  std::vector<Tensor> moe_buffer_{1};
 
   std::shared_ptr<BaseLayer> moe_layer_;
   std::shared_ptr<BaseLayer> expert_gating_layer_;
+
+  std::shared_ptr<BaseLayer> share_expert_gate_proj_layer_;
+  std::shared_ptr<BaseLayer> share_expert_up_proj_layer_;
+  std::shared_ptr<BaseLayer> share_expert_down_proj_layer_;
 };
 
 }  // namespace ksana_llm

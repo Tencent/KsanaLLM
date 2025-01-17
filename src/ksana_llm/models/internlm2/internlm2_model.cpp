@@ -8,9 +8,8 @@ namespace ksana_llm {
 
 template <typename T>
 Internlm2Model<T>::Internlm2Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                        std::shared_ptr<BaseWeight> base_weight)
+                                  std::shared_ptr<BaseWeight> base_weight)
     : CommonModel<T>(model_config, rank, context) {
-
   ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.qkv_add_bias = false;
@@ -39,43 +38,33 @@ void Internlm2Model<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
     size_t max_batch_size = model_config_.max_batch_size;
 
     int inter_size_per_tp = model_config_.inter_size / tensor_para_size;
-    int max_dim = std::max(std::max(
-        (head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
+    int max_dim = std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units),
+                           inter_size_per_tp);
     size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad, max_token_num * max_dim);
 
     STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(plora_a_buffer_[0], {hidden_buffer_size}, weight_type));
     STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(plora_b_buffer_[0], {hidden_buffer_size}, weight_type));
 
-    mlp_up_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight,
-                                                                       "model.layers.0.mlp.up_proj.Plora_A.weight",
-                                                                       weight_type, input_type, output_type, {});
-    mlp_up_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight,
-                                                                       "model.layers.0.mlp.up_proj.Plora_B.weight",
-                                                                       weight_type, input_type, output_type, {});
-    mlp_down_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight,
-                                                                         "model.layers.0.mlp.down_proj.Plora_A.weight",
-                                                                          weight_type, input_type, output_type, {});
-    mlp_down_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight,
-                                                                         "model.layers.0.mlp.down_proj.Plora_B.weight",
-                                                                          weight_type, input_type, output_type, {});
-    mlp_gate_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight,
-                                                                         "model.layers.0.mlp.gate_proj.Plora_A.weight",
-                                                                         weight_type, input_type, output_type, {});
-    mlp_gate_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight,
-                                                                         "model.layers.0.mlp.gate_proj.Plora_B.weight",
-                                                                          weight_type, input_type, output_type, {});
-    attn_qkv_lora_a_proj_layer_ =
-        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.self_attn.qkv_proj.Plora_A.weight",
-                                               weight_type, input_type, output_type, {});
-    attn_qkv_lora_b_proj_layer_ =
-        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.self_attn.qkv_rproj.Plora_B.weight",
-                                                                weight_type, input_type, output_type, {});
-    attn_o_lora_a_proj_layer_ =
-        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.self_attn.o_proj.Plora_A.weight",
-                                               weight_type, input_type, output_type, {});
-    attn_o_lora_b_proj_layer_ =
-        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.self_attn.o_proj.Plora_B.weight",
-                                               weight_type, input_type, output_type, {});
+    mlp_up_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.mlp.up_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+    mlp_up_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.mlp.up_proj.Plora_B.weight", weight_type, input_type, output_type, {});
+    mlp_down_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.mlp.down_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+    mlp_down_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.mlp.down_proj.Plora_B.weight", weight_type, input_type, output_type, {});
+    mlp_gate_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.mlp.gate_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+    mlp_gate_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.mlp.gate_proj.Plora_B.weight", weight_type, input_type, output_type, {});
+    attn_qkv_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.self_attn.qkv_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+    attn_qkv_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.self_attn.qkv_rproj.Plora_B.weight", weight_type, input_type, output_type, {});
+    attn_o_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.self_attn.o_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+    attn_o_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, "model.layers.0.self_attn.o_proj.Plora_B.weight", weight_type, input_type, output_type, {});
 
     mlp_up_lora_a_proj_layer_->Init({}, context_, rank_);
     mlp_up_lora_b_proj_layer_->Init({}, context_, rank_);
@@ -97,7 +86,7 @@ void Internlm2Model<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
 
 template <typename T>
 Status Internlm2Model<T>::CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                     const std::vector<Tensor>& attention_input, const bool is_context_stage) {
+                                          const std::vector<Tensor>& attention_input, const bool is_context_stage) {
 #ifdef ENABLE_CUDA
   // Attn proj MatMul
   Tensor attn_proj_weight =
@@ -115,12 +104,11 @@ Status Internlm2Model<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
     Tensor attn_proj_Plora_B_weight =
         base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.qkv_rproj.Plora_B.weight", layer_idx));
 
-    STATUS_CHECK_RETURN(mask_mul_layer_->Forward(
-        {attention_input[0], model_input_->im_mask}, plora_b_buffer_));
-    STATUS_CHECK_RETURN(attn_qkv_lora_a_proj_layer_->Forward(
-        {plora_b_buffer_[0], attn_proj_Plora_A_weight}, plora_a_buffer_));
-    STATUS_CHECK_RETURN(attn_qkv_lora_b_proj_layer_->Forward(
-        {plora_a_buffer_[0], attn_proj_Plora_B_weight}, plora_b_buffer_));
+    STATUS_CHECK_RETURN(mask_mul_layer_->Forward({attention_input[0], model_input_->im_mask}, plora_b_buffer_));
+    STATUS_CHECK_RETURN(
+        attn_qkv_lora_a_proj_layer_->Forward({plora_b_buffer_[0], attn_proj_Plora_A_weight}, plora_a_buffer_));
+    STATUS_CHECK_RETURN(
+        attn_qkv_lora_b_proj_layer_->Forward({plora_a_buffer_[0], attn_proj_Plora_B_weight}, plora_b_buffer_));
     STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_1_[0], plora_b_buffer_[0]}, hidden_buffer_1_));
   }
 
@@ -157,33 +145,22 @@ Status Internlm2Model<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
       Tensor attn_o_proj_Plora_B_weight =
           base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.o_proj.Plora_B.weight", layer_idx));
       STATUS_CHECK_RETURN(mask_mul_layer_->Forward({hidden_buffer_0_[0], model_input_->im_mask}, plora_b_buffer_));
-      STATUS_CHECK_RETURN(attn_o_lora_a_proj_layer_->Forward(
-          {plora_b_buffer_[0], attn_o_proj_Plora_A_weight}, plora_a_buffer_));
-      STATUS_CHECK_RETURN(attn_o_lora_b_proj_layer_->Forward(
-          {plora_a_buffer_[0], attn_o_proj_Plora_B_weight}, plora_b_buffer_));
+      STATUS_CHECK_RETURN(
+          attn_o_lora_a_proj_layer_->Forward({plora_b_buffer_[0], attn_o_proj_Plora_A_weight}, plora_a_buffer_));
+      STATUS_CHECK_RETURN(
+          attn_o_lora_b_proj_layer_->Forward({plora_a_buffer_[0], attn_o_proj_Plora_B_weight}, plora_b_buffer_));
       STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_1_[0], plora_b_buffer_[0]}, hidden_buffer_1_));
     }
     std::swap(hidden_buffer_1_, hidden_buffer_0_);
   }
-
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(model_output_->compute_ready_event, context_->GetComputeStreams()[rank_]);
-    StreamWaitEvent(context_->GetCommStreams()[rank_], model_output_->compute_ready_event);
-  }
-
-  // Attn AllReduceSum
-  if (model_communicator_) {
-    model_communicator_->ReduceSum(reduce_buffer_, hidden_buffer_0_, is_context_stage, true);
-  }
+  CommonModel<T>::CommonAllReduce(is_context_stage);
 #endif
   return Status();
 }
 
 template <typename T>
 Status Internlm2Model<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                               const std::vector<Tensor>& mlp_input, const bool is_context_stage) {
+                                    const std::vector<Tensor>& mlp_input, const bool is_context_stage) {
 #ifdef ENABLE_CUDA
   // Mlp gate_proj MatMul
   Tensor gate_proj_weight =
@@ -200,10 +177,10 @@ Status Internlm2Model<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_l
     Tensor gate_proj_Plora_B_weight =
         base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.gate_proj.Plora_B.weight", layer_idx));
     STATUS_CHECK_RETURN(mask_mul_layer_->Forward({mlp_input[0], model_input_->im_mask}, plora_b_buffer_));
-    STATUS_CHECK_RETURN(mlp_gate_lora_a_proj_layer_->Forward(
-        {plora_b_buffer_[0], gate_proj_Plora_A_weight}, plora_a_buffer_));
-    STATUS_CHECK_RETURN(mlp_gate_lora_b_proj_layer_->Forward(
-        {plora_a_buffer_[0], gate_proj_Plora_B_weight}, plora_b_buffer_));
+    STATUS_CHECK_RETURN(
+        mlp_gate_lora_a_proj_layer_->Forward({plora_b_buffer_[0], gate_proj_Plora_A_weight}, plora_a_buffer_));
+    STATUS_CHECK_RETURN(
+        mlp_gate_lora_b_proj_layer_->Forward({plora_a_buffer_[0], gate_proj_Plora_B_weight}, plora_b_buffer_));
     STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_1_[0], plora_b_buffer_[0]}, hidden_buffer_1_));
 
     Tensor up_proj_Plora_A_weight =
@@ -211,10 +188,10 @@ Status Internlm2Model<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_l
     Tensor up_proj_Plora_B_weight =
         base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.up_proj.Plora_B.weight", layer_idx));
     STATUS_CHECK_RETURN(mask_mul_layer_->Forward({mlp_input[0], model_input_->im_mask}, plora_b_buffer_));
-    STATUS_CHECK_RETURN(mlp_up_lora_a_proj_layer_->Forward(
-        {plora_b_buffer_[0], up_proj_Plora_A_weight}, plora_a_buffer_));
-    STATUS_CHECK_RETURN(mlp_up_lora_b_proj_layer_->Forward(
-        {plora_a_buffer_[0], up_proj_Plora_B_weight}, plora_b_buffer_));
+    STATUS_CHECK_RETURN(
+        mlp_up_lora_a_proj_layer_->Forward({plora_b_buffer_[0], up_proj_Plora_A_weight}, plora_a_buffer_));
+    STATUS_CHECK_RETURN(
+        mlp_up_lora_b_proj_layer_->Forward({plora_a_buffer_[0], up_proj_Plora_B_weight}, plora_b_buffer_));
     STATUS_CHECK_RETURN(add_layer_->Forward({gated_buffer_[0], plora_b_buffer_[0]}, gated_buffer_));
   }
   std::swap(hidden_buffer_1_, hidden_buffer_0_);
@@ -237,10 +214,10 @@ Status Internlm2Model<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_l
       Tensor down_proj_Plora_B_weight =
           base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.down_proj.Plora_B.weight", layer_idx));
       STATUS_CHECK_RETURN(mask_mul_layer_->Forward({hidden_buffer_0_[0], model_input_->im_mask}, plora_b_buffer_));
-      STATUS_CHECK_RETURN(mlp_down_lora_a_proj_layer_->Forward(
-          {plora_b_buffer_[0], down_proj_Plora_A_weight}, plora_a_buffer_));
-      STATUS_CHECK_RETURN(mlp_down_lora_b_proj_layer_->Forward(
-          {plora_a_buffer_[0], down_proj_Plora_B_weight}, plora_b_buffer_));
+      STATUS_CHECK_RETURN(
+          mlp_down_lora_a_proj_layer_->Forward({plora_b_buffer_[0], down_proj_Plora_A_weight}, plora_a_buffer_));
+      STATUS_CHECK_RETURN(
+          mlp_down_lora_b_proj_layer_->Forward({plora_a_buffer_[0], down_proj_Plora_B_weight}, plora_b_buffer_));
       STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_1_[0], plora_b_buffer_[0]}, hidden_buffer_1_));
     }
     std::swap(hidden_buffer_1_, hidden_buffer_0_);

@@ -12,6 +12,8 @@ template <typename T>
 Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, context, rank);
   int parameter_index = 0;
+  layernorm_eps_ = std::any_cast<const float>(parameters[parameter_index++]);
+  use_qk_norm_ = std::any_cast<const bool>(parameters[parameter_index++]);
   layer_index_ = std::any_cast<const int>(parameters[parameter_index++]);
   layer_num_ = std::any_cast<const int>(parameters[parameter_index++]);
   max_position_embeddings_ = std::any_cast<const int>(parameters[parameter_index++]);

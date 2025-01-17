@@ -45,6 +45,9 @@ class __attribute__((visibility("hidden"))) Qwen2VLModel : public CommonModel<T>
 
   using CommonModel<T>::forward_shape_;
   using CommonModel<T>::flag_tensor_;
+
+  using CommonModel<T>::query_layernorm_weight_;
+  using CommonModel<T>::key_layernorm_weight_;
 };
 
 }  // namespace ksana_llm

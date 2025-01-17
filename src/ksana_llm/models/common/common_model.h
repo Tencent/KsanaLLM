@@ -73,8 +73,8 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
 
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
-  Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                 std::vector<ForwardRequest>& forward_reqs, bool epilogue) override;
+  Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                 bool epilogue) override;
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
@@ -153,6 +153,10 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
   // Whether cudagraph is enabled
   bool is_cudagraph_enabled = false;
 
+  size_t qkv_pitch_;
+  size_t q_pitch_;
+  size_t kv_pitch_;
+
   /**
    * The following 4 buffers are used as temporary buffers during the whole model inference:
    * 1. `hidden_buffer_0_` and `hidden_buffer_1_` serve as the input and output for each layer.
@@ -191,6 +195,10 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
   std::vector<Tensor> cuda_graph_input_{1};
   std::vector<Tensor> cuda_graph_output_{1};
 
+  // for qk_norm (if the model not use qk norm, default nullptr)
+  Tensor query_layernorm_weight_;
+  Tensor key_layernorm_weight_;
+
   Tensor forward_shape_;
 
   // This tensor is used to store boolean flag variables.
@@ -217,6 +225,10 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
 
   virtual Status LayerNormForward(const std::string& layer_name, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                   const std::vector<Tensor>& layernorm_input, std::vector<Tensor>& layernorm_output);
+
+  virtual Status CommonAttnOut(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight);
+
+  virtual Status CommonAllReduce(const bool is_multi_token_forward);
 
   // refer to
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L257

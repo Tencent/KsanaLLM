@@ -451,7 +451,7 @@ void Environment::SetReservedDeviceRatio(float reserved_device_memory_ratio) {
 // read GGUF CONFIG
 Status Environment::ParseModelConfigFromGGUF(const std::string &meta_file_path, ModelConfig &model_config) {
   // load meta data from GGUF file
-  GGUFFileTensorLoader gguf_loader(meta_file_path);
+  GGUFFileTensorLoader gguf_loader(meta_file_path, model_config.load_bias);
   auto context = gguf_loader.GetMetadata();
   auto &metadata_map = context->metadata_map;
 
@@ -566,10 +566,10 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     model_config.type = config_json.at("model_type");
     if (model_config.type == "internlm2") {
       auto architectures = config_json.at("architectures");
-      if (std::find(architectures.begin(), architectures.end(),
-          "InternLMXComposer2ForCausalLM") != architectures.end()) {
-          model_config.type = "internlmxcomposer2";
-          KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
+      if (std::find(architectures.begin(), architectures.end(), "InternLMXComposer2ForCausalLM") !=
+          architectures.end()) {
+        model_config.type = "internlmxcomposer2";
+        KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
       }
     }
 
@@ -590,6 +590,8 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
       PrepareQwen2MoeAttributes(config_json, model_config);
     } else if (model_config.type == "mixtral") {
       PrepareMixtralAttributes(config_json, model_config);
+    } else if (model_config.type == "hunyuan" && config_json.contains("use_mixed_mlp_moe")) {
+      PrepareHunyuanLargeAttributes(config_json, model_config);
     } else {
       PrepareCommonModelAttributes(config_json, model_config);
     }
@@ -597,6 +599,16 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     ParseModelQuantConfig(config_json, model_config, yaml_weight_quant_method_, yaml_gptq_backend_);
 
     UpdateEndIdFromGeneration(model_dir, model_config);
+  }
+
+  if (cache_manager_config_.min_flexible_cache_num != 0 && model_config.use_qk_norm) {
+    cache_manager_config_.min_flexible_cache_num = 0;
+    KLLM_LOG_WARNING << "flexible cache and qk norm cannot be used together, set min_flexible_cache_num to 0";
+  }
+
+  if (cuda_graph_ && model_config.is_moe) {
+    cuda_graph_ = false;
+    KLLM_LOG_WARNING << "moe model cannot be used with cuda graph, set cuda_graph to false";
   }
 
   if (tensor_parallel_size_ > model_config.num_key_value_heads ||

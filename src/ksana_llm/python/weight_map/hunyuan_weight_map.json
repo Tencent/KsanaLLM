@@ -1,0 +1,6 @@
+{
+    "model.layers.(\\d+).mlp.gate.wg.weight": "model.layers.$1.mlp.gate.weight",
+    "model.layers.(\\d+).mlp.shared_mlp.down_proj.weight": "model.layers.$1.mlp.shared_expert.down_proj.weight",
+    "model.layers.(\\d+).mlp.shared_mlp.up_proj.weight": "model.layers.$1.mlp.shared_expert.up_proj.weight",
+    "model.layers.(\\d+).mlp.shared_mlp.gate_proj.weight": "model.layers.$1.mlp.shared_expert.gate_proj.weight"
+}
