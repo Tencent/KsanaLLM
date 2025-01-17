@@ -224,7 +224,7 @@ async def process_request(request_dict: Dict[str, Any], req_ctx: Dict[str, str])
     input_tokens = request_dict.pop("input_tokens", None)
     use_chat_template = request_dict.pop("use_chat_template", False)
 
-    if input_tokens is None:
+    if input_tokens is None and prompt_text:
         model_type = request_dict.get("model_type", "empty")
         prompt_text = pre_post_processor.build_prompt(prompt_text, model_type, use_chat_template)
         input_tokens = pre_post_processor.encode(prompt_text)
