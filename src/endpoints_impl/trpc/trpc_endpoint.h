@@ -59,6 +59,9 @@ class TrpcEndpoint : public RpcEndpoint, public trpc::TrpcApp {
   // Initialize the trpc app.
   int Initialize() override;
 
+  // Register the trpc plugin.
+  int RegistryPlugins() override;
+
   // Destroy the trpc app.
   void Destroy() override;
 

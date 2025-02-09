@@ -7,6 +7,7 @@
 #include "ksana_llm/endpoints/local/local_endpoint.h"
 #include "ksana_llm/utils/optional_file.h"
 #include "trpc/log/trpc_log.h"
+#include "trpc/robust/trpc_robust_api.h"
 #include "trpc/server/http_service.h"
 #include "trpc/util/http/routes.h"
 
@@ -119,6 +120,7 @@ Status TrpcEndpoint::Stop() {
 
 int TrpcEndpoint::Initialize() {
   auto http_service = std::make_shared<trpc::HttpService>();
+  trpc::robust::Start();
 
   // Define the forward interface.
   auto SetHttpRoutes = [this](trpc::http::HttpRoutes &routes) {
@@ -131,6 +133,15 @@ int TrpcEndpoint::Initialize() {
   return 0;
 }
 
-void TrpcEndpoint::Destroy() { trpc::log::Destroy(); }
+int TrpcEndpoint::RegistryPlugins() {
+  // Register the tRPC log plugin.
+  trpc::robust::Init();
+  return 0;
+}
+
+void TrpcEndpoint::Destroy() {
+  trpc::log::Destroy();
+  trpc::robust::Terminate();
+}
 
 }  // namespace ksana_llm
