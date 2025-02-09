@@ -466,7 +466,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
                                                  std::vector<std::vector<int>>& req_block_ids) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Allocate block for req %d error, req not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Allocate block for req %d error, req not exist.", req_id));
   }
   PrefixCachedRequest* cached_request = it->second.get();
 
@@ -485,8 +485,9 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   // Reuse some unreferenced blocks.
   size_t free_block_num = 0;
   if (needed_blocks > 0 && !FreeCachedBlocks(needed_blocks, free_block_num, reserved_blocks)) {
-    return Status(RET_OUT_OF_MEMORY, FormatStr("Allocate %d blocks for req %d error, no more usable blocks, free:%d.",
-                                               block_num, req_id, free_cached_blocks_.size()));
+    return Status(RET_OUT_OF_DEVICE_EMORY,
+                  FormatStr("Allocate %d blocks for req %d error, no more usable blocks, free:%d.", block_num, req_id,
+                            free_cached_blocks_.size()));
   }
 
   // I donot want to check req block size here, because caller should guard this.
@@ -689,7 +690,7 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
                                                std::vector<std::vector<int>>& req_block_ids) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Update request token error, req %d is not found.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Update request token error, req %d is not found.", req_id));
   }
 
   PrefixCachedRequest* cached_request = it->second.get();
@@ -701,7 +702,7 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
   }
 
   if (cached_request->cached_blocks.size() < filled_block_num) {
-    return Status(RET_RUNTIME,
+    return Status(RET_RUNTIME_FAILED,
                   FormatStr("Update request token error,  req %d block size %d less than filled block num %d.", req_id,
                             cached_request->cached_blocks.size(), filled_block_num));
   }
@@ -724,7 +725,7 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
 Status PrefixCacheManager::UpdateCachedRequestState(int64_t req_id, RequestState req_state) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Update request state error, req %d is not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Update request state error, req %d is not exist.", req_id));
   }
 
   // Only swap out/in should call this.
@@ -780,7 +781,7 @@ void PrefixCacheManager::RemoveCachedBlockFromTimedList(PrefixCachedBlock* cache
 Status PrefixCacheManager::GetRequestFreeableBlockNum(int64_t req_id, size_t& block_num) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Get freeable block num of req error, req %d is not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Get freeable block num of req error, req %d is not exist.", req_id));
   }
 
   block_num = 0;
@@ -798,7 +799,7 @@ Status PrefixCacheManager::GetRequestFreeableBlockNum(int64_t req_id, size_t& bl
 Status PrefixCacheManager::GetRequestNeededBlockNum(int64_t req_id, size_t& block_num) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Get needed block num of req error, req %d is not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Get needed block num of req error, req %d is not exist.", req_id));
   }
 
   block_num = 0;
@@ -818,12 +819,12 @@ Status PrefixCacheManager::GetRequestNeededBlockNum(int64_t req_id, size_t& bloc
 Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                                                std::vector<int>& swapped_memory_block_ids) {
   if (!swapin_task_queue_.empty() || !swapin_cached_block_buffer_.empty() || !finish_swapin_request_.empty()) {
-    return Status(RET_RUNTIME, FormatStr("Cannot swapout req %d, some swapin jobs is in progress.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Cannot swapout req %d, some swapin jobs is in progress.", req_id));
   }
 
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Swapout req %d error, req is not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Swapout req %d error, req is not exist.", req_id));
   }
 
   // Note: here must from tail to head. If swap out failed, do not change anything.
@@ -853,9 +854,10 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 
   swapped_block_num = dev_swapout_blocks.size();
   if (GetBlockManager()->GetHostFreeBlockNumber() < cache_manager_config_.tensor_para_size * swapped_block_num) {
-    return Status(RET_OUT_OF_MEMORY, FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.",
-                                               req_id, cache_manager_config_.tensor_para_size * swapped_block_num,
-                                               GetBlockManager()->GetHostFreeBlockNumber()));
+    return Status(RET_OUT_OF_DEVICE_EMORY,
+                  FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
+                            cache_manager_config_.tensor_para_size * swapped_block_num,
+                            GetBlockManager()->GetHostFreeBlockNumber()));
   }
 
   // Update request state from all associated blocks.
@@ -914,12 +916,12 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
                                               std::vector<std::vector<int>>& req_block_ids,
                                               std::vector<int>& swapped_memory_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
-    return Status(RET_RUNTIME, FormatStr("Swap in req %d error, some swapout jobs is in progress.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Swap in req %d error, some swapout jobs is in progress.", req_id));
   }
 
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Swap in req %d error, req is not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Swap in req %d error, req is not exist.", req_id));
   }
 
   std::vector<PrefixCachedBlock*> swapin_host_blocks;
@@ -938,7 +940,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
   size_t swapin_block_num = swapin_host_blocks.size() + step_block_num;
   if (free_cached_blocks_.size() < swapin_block_num &&
       !FreeCachedBlocks(swapin_block_num - free_cached_blocks_.size(), free_block_num)) {
-    return Status(RET_OUT_OF_MEMORY, FormatStr("Swap in req %d error, No more free blocks.", req_id));
+    return Status(RET_OUT_OF_DEVICE_EMORY, FormatStr("Swap in req %d error, No more free blocks.", req_id));
   }
   block_num = swapin_block_num;
 
@@ -1003,7 +1005,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
 
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    return Status(RET_RUNTIME, FormatStr("Merge swapped req %d error, req is not exist.", req_id));
+    return Status(RET_RUNTIME_FAILED, FormatStr("Merge swapped req %d error, req is not exist.", req_id));
   }
 
   // Note: must from begin to end.

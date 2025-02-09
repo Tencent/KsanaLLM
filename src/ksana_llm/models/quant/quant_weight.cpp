@@ -658,7 +658,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size, int 
 
   return Status();
 #endif
-  return Status(RetCode::RET_RUNTIME, "Not supported Ascend.");
+  return Status(RetCode::RET_MODEL_QUANT_FAILED, "Not supported Ascend.");
 }
 
 #ifdef ENABLE_FP8

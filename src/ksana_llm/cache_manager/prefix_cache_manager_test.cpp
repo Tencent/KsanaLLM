@@ -618,3 +618,43 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
   cache_manager->DestroyFinishedRequest(req_id);
   cache_manager->DestroyFinishedRequest(req_id_2);
 }
+
+TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
+  cache_manager->InitializeCachedBlocks();
+  int64_t invalid_id = 999;
+
+  // Allocate request block.
+  std::vector<std::vector<int>> req_block_ids;
+  req_block_ids.resize(tensor_para_size);
+  size_t unique_block_num;
+  Status status = cache_manager->AllocateRequestBlocks(invalid_id, unique_block_num, req_block_ids);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  std::vector<int> output_token_ids;
+  status = cache_manager->UpdateRequestTokens(invalid_id, output_token_ids, req_block_ids);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  status = cache_manager->UpdateCachedRequestState(invalid_id, RequestState::REQUEST_STATE_WAITING);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  status = cache_manager->GetRequestFreeableBlockNum(invalid_id, unique_block_num);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  status = cache_manager->GetRequestNeededBlockNum(invalid_id, unique_block_num);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  // Swap out this request.
+  size_t swapped_block_num = 0;
+  size_t free_block_num = 0;
+  std::vector<int> swapped_memory_block_ids;
+  status = cache_manager->SwapoutRequestAsync(invalid_id, swapped_block_num, free_block_num, swapped_memory_block_ids);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  size_t swapin_block_num;
+  std::vector<int> swapped_in_memory_block_ids;
+  status = cache_manager->SwapinRequestAsync(invalid_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+
+  status = cache_manager->MergeSwapinRequest(invalid_id, req_block_ids);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
+}

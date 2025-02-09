@@ -144,7 +144,7 @@ Status GetHostMemoryInfo(size_t* free, size_t* total) {
     return Status();
   }
 
-  return Status(RET_RUNTIME, "Get host memory info failed.");
+  return Status(RET_HOST_MEM_ALLOCATE_FAILED, "Get host memory info failed.");
 }
 
 void GetWorkSpaceImpl(size_t size, void** ws_addr) {

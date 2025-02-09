@@ -525,7 +525,7 @@ Status Environment::ParseModelConfigFromGGUF(const std::string &meta_file_path, 
     model_config.size_per_head = size_per_head;
     model_config.rotary_embedding = size_per_head;
   } catch (const std::exception &e) {
-    return Status(RET_INVALID_ARGUMENT, e.what());
+    return Status(RET_MODEL_INVALID, e.what());
   }
 
   return Status();
@@ -556,7 +556,7 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     std::ifstream file(config_file);
     if (!file.is_open()) {
       KLLM_LOG_ERROR << fmt::format("Load model config file: {} error.", config_file);
-      return Status(RetCode::RET_INVALID_ARGUMENT, fmt::format("Load model config file: {} error.", config_file));
+      return Status(RetCode::RET_MODEL_INVALID, fmt::format("Load model config file: {} error.", config_file));
     } else {
       file >> config_json;
       file.close();
@@ -625,7 +625,7 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
           "The max_token_num configured in the model's config.json is less than the "
           "max_token_len configured in the ksana yaml file. {} < {}",
           model_config.max_token_num, batch_scheduler_config_.max_token_len);
-      return Status(RetCode::RET_INVALID_ARGUMENT,
+      return Status(RetCode::RET_INIT_FAILED,
                     fmt::format("Load model config file: {} error. The max_token_num configured in the model's "
                                 "config.json is less than the max_token_len configured in the ksana yaml file."
                                 " {} < {}",
@@ -705,9 +705,9 @@ Status Environment::InitializeBlockManagerConfig() {
 Status Environment::CheckEnvironment() {
   if (block_manager_config_.host_allocator_config.block_size !=
       block_manager_config_.device_allocator_config.block_size) {
-    return Status(RET_INVALID_ARGUMENT, fmt::format("block size of device and host is not equal, {} vs {}.",
-                                                    block_manager_config_.host_allocator_config.block_size,
-                                                    block_manager_config_.device_allocator_config.block_size));
+    return Status(RET_INIT_FAILED, fmt::format("block size of device and host is not equal, {} vs {}.",
+                                             block_manager_config_.host_allocator_config.block_size,
+                                             block_manager_config_.device_allocator_config.block_size));
   }
 
   return Status();
@@ -721,7 +721,7 @@ Status Environment::GetModelConfigs(std::unordered_map<std::string, ModelConfig>
 Status Environment::GetModelConfig(const std::string &model_name, ModelConfig &model_config) {
   auto it = model_configs_.find(model_name);
   if (it == model_configs_.end()) {
-    return Status(RET_INVALID_ARGUMENT, fmt::format("No model named {} found.", model_name));
+    return Status(RET_MODEL_NOT_FOUND, fmt::format("No model named {} found.", model_name));
   }
 
   model_config = it->second;

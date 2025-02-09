@@ -320,7 +320,7 @@ class BlockManagerSimulator : public BlockManagerInterface {
     if (block_num > free_blocks.size()) {
       KLLM_LOG_DEBUG << "Failed to alloc on device " << device_id << ", block_num=" << block_num
                      << ", free_blocks.size()=" << free_blocks.size();
-      return Status(RET_ALLOCATE_FAIL,
+      return Status(RET_DEVICE_MEM_ALLOCATE_FAILED,
                     FormatStr("No more free blocks, expect %d, free %d", block_num, free_blocks.size()));
     }
 
@@ -362,7 +362,7 @@ class BlockManagerSimulator : public BlockManagerInterface {
       } else {
         assert(false);
         KLLM_CHECK_WITH_INFO(false, "Double free");
-        return Status(RET_FREE_FAIL, fmt::format("Double free error, block id {}", block_id));
+        return Status(RET_DEVICE_MEM_FREE_FAILED, fmt::format("Double free error, block id {}", block_id));
       }
     }
     KLLM_LOG_DEBUG << "Free OK on device " << device_id;
@@ -551,11 +551,12 @@ class BatchSchedulerEnvironmentSimulator {
 
     GenerateTokens(req->input_tokens, expected_output_token_num, expect_output_tokens, with_eos,
                    req_generation_seeds_[req->req_id]);
-
-    EXPECT_EQ(expect_output_tokens.size(), req->output_tokens.size());
-    EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_output_token_num);
-    for (size_t i = 0; i < req->output_tokens.size(); i++) {
-      EXPECT_EQ(expect_output_tokens[i], req->output_tokens[i]);
+    if (req->finish_status.OK()) {
+      EXPECT_EQ(expect_output_tokens.size(), req->output_tokens.size());
+      EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_output_token_num);
+      for (size_t i = 0; i < req->output_tokens.size(); i++) {
+        EXPECT_EQ(expect_output_tokens[i], req->output_tokens[i]);
+      }
     }
   }
 

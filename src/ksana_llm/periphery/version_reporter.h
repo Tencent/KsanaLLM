@@ -77,7 +77,7 @@ class VersionReporter {
 
  private:
   VersionReporter() = default;
-  ~VersionReporter() = default;
+  ~VersionReporter() { Destroy(); }
 
   bool Start();
   void Stop();

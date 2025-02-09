@@ -193,7 +193,7 @@ struct AllocatorConfig {
   size_t blocks_num = 0;
 
   // The block size, in bytes.
-  size_t block_size;
+  size_t block_size = 0;
 
   // kv_cache storage type
   DataType kv_cache_dtype;

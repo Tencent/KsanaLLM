@@ -271,7 +271,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       // Record finish req_id
       batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
 
-      StopRequest(req, Status(RET_TIMEOUT, "running timeout."));
+      StopRequest(req, Status(RET_REQUEST_TIMEOUT, "timeout in running."));
       it = batch_state_->schedule_output->running_reqs.erase(it);
 
       continue;
@@ -286,7 +286,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       // Record finish req_id
       batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
 
-      StopRequest(req, Status(RET_TERMINATED, "client aborted."));
+      StopRequest(req, Status(RET_REQUEST_TERMINATED, "req aborted in running."));
       it = batch_state_->schedule_output->running_reqs.erase(it);
       REPORT_COUNTER(forward_req_aborted_num, static_cast<size_t>(1), attributes);
 
@@ -524,7 +524,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
       // Record finish req_id
       batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
 
-      StopRequest(req, Status(RET_TIMEOUT, "running timeout."));
+      StopRequest(req, Status(RET_REQUEST_TIMEOUT, "timeout in swapped."));
       it = batch_state_->swapped_queue.erase(it);
       continue;
     }
@@ -538,7 +538,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
       // Record finish req_id
       batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
 
-      StopRequest(req, Status(RET_TERMINATED, "client aborted."));
+      StopRequest(req, Status(RET_REQUEST_TERMINATED, "req aborted in swapped."));
       it = batch_state_->swapped_queue.erase(it);
       continue;
     }
@@ -677,7 +677,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     if (CheckRequestTimeout(req)) {
       KLLM_LOG_DEBUG << "req " << req->req_id << " timeout in waiting.";
 
-      StopRequest(req, Status(RET_TIMEOUT, "running timeout."));
+      StopRequest(req, Status(RET_REQUEST_TIMEOUT, "timeout in waiting."));
       it = batch_state_->waiting_queue.erase(it);
       continue;
     }
@@ -686,7 +686,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     if (req->aborted) {
       KLLM_LOG_DEBUG << "req " << req->req_id << " aborted in waiting.";
 
-      StopRequest(req, Status(RET_TERMINATED, "client aborted."));
+      StopRequest(req, Status(RET_REQUEST_TERMINATED, "req aborted in waiting."));
       it = batch_state_->waiting_queue.erase(it);
       continue;
     }

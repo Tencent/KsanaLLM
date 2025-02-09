@@ -168,7 +168,7 @@ Status ControlChannel::Disconnect() { return raw_socket_->Disconnect(); }
 Status ControlChannel::ProcessAddNodeRequest(NodeInfo* node_info, Packet* req_packet) {
   auto it = node_ranks_.find(*node_info);
   if (it != node_ranks_.end()) {
-    return Status(RET_RUNTIME, fmt::format("Duplicated node {}:{}", node_info->host, node_info->port));
+    return Status(RET_RUNTIME_FAILED, fmt::format("Duplicated node {}:{}", node_info->host, node_info->port));
   }
 
   AddNodeRequest* add_node_req = reinterpret_cast<AddNodeRequest*>(req_packet->body);
@@ -363,7 +363,7 @@ Status ControlChannel::ProcessBlockNumResponse(NodeInfo* node_info, Packet* rsp_
 Status ControlChannel::ProcessScheduleRequest(NodeInfo* node_info, Packet* req_packet) {
   ScheduleOutput* schedule_output = schedule_output_pool_->GetScheduleOutput();
   if (schedule_output == nullptr) {
-    return Status(RET_TERMINATED);
+    return Status(RET_SERVICE_TERMINATED);
   }
 
   ScheduleOutputParser::DeserializeScheduleOutput(reinterpret_cast<void*>(req_packet->body), schedule_output);
@@ -403,7 +403,7 @@ Status ControlChannel::ProcessShutdownResponse(NodeInfo* node_info, Packet* rsp_
 
   auto it = node_ranks_.find(*node_info);
   if (it == node_ranks_.end()) {
-    return Status(RET_RUNTIME, "Unknown node received.");
+    return Status(RET_RUNTIME_FAILED, "Unknown node received.");
   }
 
   int node_rank = it->second;
@@ -720,7 +720,7 @@ Status ControlChannel::HandleServerPacket(NodeInfo* node_info, Packet* packet) {
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
-      return Status(RET_RUNTIME, FormatStr("Not supported packet type %d", packet->type));
+      return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
     }
   }
 
@@ -749,7 +749,7 @@ Status ControlChannel::HandleClientPacket(NodeInfo* node_info, Packet* packet) {
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
-      return Status(RET_RUNTIME, FormatStr("Not supported packet type %d", packet->type));
+      return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
     }
   }
 

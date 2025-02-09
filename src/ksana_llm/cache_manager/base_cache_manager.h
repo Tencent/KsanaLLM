@@ -226,12 +226,12 @@ class BaseCacheManager {
   Status SwapinRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
     auto it = request_memory_block_swap_task_.find(req_id);
     if (it == request_memory_block_swap_task_.end()) {
-      return Status(RET_RUNTIME, FormatStr("SwapinRequestMemoryBlockAsync req_id %d not found.", req_id));
+      return Status(RET_RUNTIME_FAILED, FormatStr("SwapinRequestMemoryBlockAsync req_id %d not found.", req_id));
     }
 
     auto it2 = request_memory_block_swap_result_.find(req_id);
     if (it2 != request_memory_block_swap_result_.end()) {
-      return Status(RET_RUNTIME,
+      return Status(RET_RUNTIME_FAILED,
                     FormatStr("SwapinRequestMemoryBlockAsync Swapin req %d fail, please merge swapout first.", req_id));
     }
 

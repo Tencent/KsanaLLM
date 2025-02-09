@@ -204,7 +204,7 @@ Status InferenceEngine::HandleLoop() {
     }
 
     Status status = req_pair.first;
-    if (status.GetCode() == RET_TERMINATED) {
+    if (status.GetCode() == RET_REQUEST_TERMINATED) {
       break;
     }
 
@@ -355,7 +355,7 @@ Status InferenceEngine::Stop() {
 
   terminated_ = true;
 
-  request_queue_.Write({Status(RET_TERMINATED), nullptr});
+  request_queue_.Write({Status(RET_REQUEST_TERMINATED), nullptr});
 
   if (handle_thread_.joinable()) {
     handle_thread_.join();

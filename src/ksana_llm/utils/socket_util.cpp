@@ -46,12 +46,12 @@ Status GetAvailablePort(uint16_t& port) {
 
   int sock = socket(AF_INET, SOCK_STREAM, 0);
   if (0 != bind(sock, (struct sockaddr*)&addr, sizeof(struct sockaddr_in))) {
-    return Status(RET_RUNTIME, "Get available port error, bind failed.");
+    return Status(RET_BIND_PORT_FAILED, "Get available port error, bind failed.");
   }
 
   socklen_t addr_len = sizeof(struct sockaddr_in);
   if (0 != getsockname(sock, (struct sockaddr*)&addr, &addr_len)) {
-    return Status(RET_RUNTIME, "Get available port error, getsockname failed.");
+    return Status(RET_BIND_PORT_FAILED, "Get available port error, getsockname failed.");
   }
 
   port = ntohs(addr.sin_port);

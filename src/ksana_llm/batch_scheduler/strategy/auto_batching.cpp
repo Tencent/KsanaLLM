@@ -141,7 +141,7 @@ void AutoBatchingStrategy::Schedule() {
     AdjustInferStage();
 
     if (CheckBatchTimeout()) {
-      FinishBatchRequests(Status(RET_TIMEOUT, "running timeout."));
+      FinishBatchRequests(Status(RET_REQUEST_TIMEOUT, "running timeout."));
     } else if (CheckBatchFinished()) {
       FinishBatchRequests(Status(RET_SUCCESS));
     } else {

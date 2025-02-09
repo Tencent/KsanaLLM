@@ -93,7 +93,7 @@ Status BaseAllocator::AllocateBlocks(size_t block_num, std::vector<int>& blocks)
   std::unique_lock<std::mutex> lock(block_mutex_);
 
   if (block_num > free_blocks_.size()) {
-    return Status(RET_ALLOCATE_FAIL,
+    return Status(RET_DEVICE_MEM_ALLOCATE_FAILED,
                   FormatStr("No more free blocks, expect %d, free %d", block_num, free_blocks_.size()));
   }
 
@@ -117,7 +117,7 @@ Status BaseAllocator::FreeBlocks(const std::vector<int>& blocks) {
       free_blocks_.insert(*it);
       used_blocks_.erase(it);
     } else {
-      return Status(RET_FREE_FAIL, fmt::format("Double free error, block id {}", block_id));
+      return Status(RET_DEVICE_MEM_FREE_FAILED, fmt::format("Double free error, block id {}", block_id));
     }
   }
   return Status();
@@ -144,7 +144,7 @@ Status BaseAllocator::FreeContiguous(int block_id) {
     FreeMemory(it->second.address);
     used_contiguous_.erase(it);
   } else {
-    return Status(RET_FREE_FAIL, fmt::format("Double free error, block id {}", block_id));
+    return Status(RET_DEVICE_MEM_FREE_FAILED, fmt::format("Double free error, block id {}", block_id));
   }
 
   return Status();

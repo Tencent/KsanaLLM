@@ -124,7 +124,7 @@ Status DataChannel::HandleServerPacket(NodeInfo* node_info, Packet* packet) {
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
-      return Status(RET_RUNTIME, FormatStr("Not supported packet type %d", packet->type));
+      return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
     }
   }
 
@@ -138,7 +138,7 @@ Status DataChannel::HandleClientPacket(NodeInfo* node_info, Packet* packet) {
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
-      return Status(RET_RUNTIME, FormatStr("Not supported packet type %d", packet->type));
+      return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
     }
   }
 

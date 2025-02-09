@@ -72,7 +72,7 @@ class FakedBlockManager : public BlockManagerInterface {
       --needed_block_num;
     }
 
-    return needed_block_num == 0 ? Status() : Status(RET_OUT_OF_MEMORY, "No more device blocks.");
+    return needed_block_num == 0 ? Status() : Status(RET_OUT_OF_DEVICE_EMORY, "No more device blocks.");
   }
 
   // Allocate contiguous memory on device.
@@ -131,7 +131,7 @@ class FakedBlockManager : public BlockManagerInterface {
       --needed_block_num;
     }
 
-    return needed_block_num == 0 ? Status() : Status(RET_OUT_OF_MEMORY, "No more device blocks.");
+    return needed_block_num == 0 ? Status() : Status(RET_OUT_OF_DEVICE_EMORY, "No more device blocks.");
   }
 
   // Allocate contiguous memory on host.

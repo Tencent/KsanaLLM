@@ -17,7 +17,7 @@ HttpEndpoint::HttpEndpoint(const EndpointConfig &endpoint_config, const std::sha
 
 Status HttpEndpoint::Accept(std::shared_ptr<Request> &req) {
   if (terminated_) {
-    return Status(RET_TERMINATED);
+    return Status(RET_REQUEST_TERMINATED);
   }
   KLLM_LOG_DEBUG << "Accept a req.";
 

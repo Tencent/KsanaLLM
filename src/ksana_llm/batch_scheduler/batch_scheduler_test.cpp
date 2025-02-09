@@ -186,3 +186,31 @@ TEST_F(BatchSchedulerTest, FixPrefixCacheSwapTriggeredTest) {
   test_case.SetEnvSimulator(env_simulator);
   test_case.RunTestSwapTriggered();
 }
+
+TEST_F(BatchSchedulerTest, CheckRequestTimeoutTest) {
+  CommonSetUp();
+  batch_scheduler_config.waiting_timeout_in_ms = 0;
+  ParallelTester tester(batch_scheduler, env_simulator);
+
+  std::vector<ParallelTester::ExeHookInterface*> hooks;
+  ParallelTester::DefaultResultCheckHook default_hook(env_simulator);
+  hooks.push_back(&default_hook);
+
+  // Run requests one by one
+  int request_num = 1;
+  int client_num = 1;
+  int max_expect_output_num = 100;
+  int max_input_num = 400;
+  std::vector<ParallelTester::RequestInfo> req_list;
+  tester.GenerateRequests(request_num, 1, max_expect_output_num, 0, max_input_num, req_list);
+  tester.InitRequestInfoListByDefault(req_list);
+
+  req_list[0].req_id = 128;
+  req_list[0].req->req_id = 128;
+  req_list[0].req->timestamp_in_ms = 1;
+  req_list[0].infer_req_group[0]->req_id = 128;
+  req_list[0].infer_req_group[0]->timestamp_in_ms = 1;
+  tester.DoParallelRequestAndCheck(client_num, req_list, hooks);
+
+  EXPECT_EQ(req_list[0].req->finish_status.GetCode(), RET_REQUEST_TIMEOUT);
+}
