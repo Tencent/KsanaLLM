@@ -8,9 +8,13 @@ import csv
 import http
 import random
 import time
+from functools import partial
 from dataclasses import dataclass, field
 from typing import AsyncGenerator, List, Tuple, Union
-
+import tritonclient.grpc as grpcclient
+from tritonclient.utils import np_to_triton_dtype
+from tritonclient.grpc.service_pb2 import ModelInferResponse
+import google.protobuf.json_format
 import aiohttp
 import numpy as np
 import orjson
@@ -52,6 +56,42 @@ DEFAULT_STOP_TOKEN_IDS = {
     "llama-3": [128001, 128009],
     "qwen": [151643, 151644, 151645],
     "yi": [2, 6, 7, 8],
+}
+GRPC_INPUT_DIMS = {
+        'input_ids': [-1],
+        'input_lengths': [1],
+        'request_output_len': [1],
+        'end_id': [1],
+        'beam_width': [1],
+        'temperature': [1],
+        'runtime_top_k': [1],
+        'runtime_top_p': [1],
+        'len_penalty': [1],
+        'repetition_penalty': [1],
+        'min_length': [1],
+        'random_seed': [1],
+        'streaming': [1],
+        'return_log_probs': [1],
+        'stop_token_ids': [-1],
+}
+GRPC_INPUT_TYPE = {
+    "text_input": object,
+    "input_ids": np.uint32,
+    "input_lengths": np.uint32,
+    "request_output_len": np.uint32,
+    "end_id": np.uint32,
+    "beam_width": np.uint32,
+    "num_return_sequences": np.uint32,
+    "temperature": np.float32,
+    "runtime_top_k": np.uint32,
+    "runtime_top_p": np.float32,
+    "len_penalty": np.float32,
+    "repetition_penalty": np.float32,
+    "min_length": np.uint32,
+    "random_seed": np.uint64,
+    "streaming": np.bool_,
+    "return_log_probs": np.bool_,
+    "stop_token_ids": np.uint32,
 }
 
 
@@ -126,7 +166,7 @@ def args_config():
     parser = argparse.ArgumentParser()
     parser.add_argument('--host',
                         type=str,
-                        default="0.0.0.0",
+                        default="localhost",
                         help='server host address')
     parser.add_argument('--port', type=int, default=8080, help='server port')
     parser.add_argument('--input_csv',
@@ -209,9 +249,13 @@ def args_config():
                         default="ksana",
                         choices=[
                             'ksana', 'vllm', 'ksana-server', 'vllm-server', 'trt-llm',
-                            'evart', 'mindie-service', 'sglang'
+                            'evart', 'mindie-service', 'sglang', 'triton-grpc'
                         ],
                         help='serving backend')
+    parser.add_argument('--triton_model_name',
+                    type=str,
+                    default="ksana_llm",
+                    help='triton_model_name example  ksana_llm, vllm, hunyuan13b_trt_llm, ...')
     parser.add_argument('--prompt_num',
                         type=int,
                         default=0,
@@ -326,6 +370,15 @@ def read_from_csv(csv_file, col_idx=0, remove_head=True):
     if remove_head:
         next(csv_reader)
     return [row[col_idx] for row in csv_reader]
+
+
+def prepare_tensor(client, name, input, binary_data=True):
+    t = client.InferInput(
+        name, input.shape, np_to_triton_dtype(input.dtype))
+    t.set_data_from_numpy(input)
+
+    return t
+
 
 
 async def generate_req_data_async(
@@ -471,7 +524,196 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "ignore_eos": args.ignore_eos,
             "structured_output_regex": args.structured_output_regex,
         }
+    elif args.backend == "triton-grpc":
+        data = {
+            "input_ids": tokenizer.encode(prompt,  add_special_tokens=True) if tokenizer else [],
+            "input_lengths": len(prompt),
+            "request_output_len": args.max_new_tokens,
+            "end_id": tokenizer.eos_token_id if tokenizer else [2],
+            "beam_width": args.num_beams,
+            "temperature": args.temperature,
+            "runtime_top_k": args.topk,
+            "runtime_top_p": args.topp,
+            "len_penalty": args.length_penalty,
+            "repetition_penalty": args.repetition_penalty,
+            "min_length": 0,
+            "random_seed": args.seed,
+            "streaming": args.stream,
+            "return_log_probs": bool(args.logprobs) if args.logprobs else False
+        }
     return prompt, orjson.dumps(data)
+
+
+class GrpcClientPool:
+    def __init__(self, grpc_url: str, max_concurrency: int):
+        self.grpc_url = grpc_url
+        self.max_concurrency = max_concurrency
+        self.pool = asyncio.Queue(maxsize=max_concurrency)
+        self._init_lock = asyncio.Lock()
+        self._initialized = False
+
+    async def initialize(self):
+        async with self._init_lock:
+            if self._initialized:
+                return
+            for _ in range(self.max_concurrency):
+                client = grpcclient.InferenceServerClient(
+                    url=self.grpc_url,
+                    verbose=False
+                )
+                await self.pool.put(client)
+            self._initialized = True
+
+    async def acquire(self):
+        client = await self.pool.get()
+        return client
+
+    async def release(self, client):
+        await self.pool.put(client)
+
+    async def close(self):
+        while not self.pool.empty():
+            client = await self.pool.get()
+            await client.close()
+
+
+# Assuming GRPC_INPUT_TYPE and prepare_tensor are defined elsewhere
+async def send_grpc_request_async(
+    args: argparse.Namespace,
+    prompt: str,
+    req_data: bytes,
+    req_id: int,
+    result_list: List,
+    pbar: tqdm,
+    tokenizer: Union[None, AutoTokenizer],
+    client_pool: GrpcClientPool,
+):
+    try:
+        # Create a gRPC inference client
+        client = await client_pool.acquire()
+        data = orjson.loads(req_data)
+
+        # Prepare input tensors
+        inputs = []
+        for key, value in data.items():
+            if key not in GRPC_INPUT_TYPE or key not in GRPC_INPUT_DIMS:
+                continue
+
+            expected_dtype = GRPC_INPUT_TYPE[key]
+            expected_dims = GRPC_INPUT_DIMS[key]
+
+            if expected_dims == [-1]:
+                if isinstance(value, list):
+                    tensor = np.array([value], dtype=expected_dtype)
+                else:
+                    tensor = np.array([[value]], dtype=expected_dtype)
+            elif expected_dims == [1]:
+                tensor = np.array([[value]], dtype=expected_dtype)
+            else:
+                tensor = np.array([value], dtype=expected_dtype)
+
+            input_tensor = prepare_tensor(grpcclient, key, tensor)
+            inputs.append(input_tensor)
+
+        # Start streaming and send async inference request
+        request_start_time = time.perf_counter()
+        request_completed = asyncio.Event()
+        loop = asyncio.get_event_loop()
+        class StreamState:
+            def __init__(self):
+                self.first_token_latency = 0
+                self.inter_token_latencies = []
+                self.most_recent_timestamp = 0
+                self.start_index = 0
+                self.accumulated_token = []
+                self.accumulated_text = ""
+                self.is_first_token = True
+
+        stream_state = StreamState()
+
+        def stream_callback(state, request_completed, loop, request_start_time, result, error):
+            if error:
+                print(error)
+                # Set the event in case of error
+                loop.call_soon_threadsafe(request_completed.set)
+                return
+            try:
+                current_time = time.perf_counter()
+
+                # Prepare result format
+                result_json = result.get_response(as_json=True)
+                message = ModelInferResponse()
+                google.protobuf.json_format.Parse(orjson.dumps(result_json), message)
+                infer_result = grpcclient.InferResult(message)
+
+                output_ids = infer_result.as_numpy("output_ids")
+                sequence_length = infer_result.as_numpy("sequence_length")
+
+                if sequence_length is not None and output_ids is not None:
+                    end_index = sequence_length[0, 0]
+                    current_ids = output_ids[0, 0, state.start_index:end_index].tolist()
+
+                    state.accumulated_token.extend(current_ids)
+                    if current_ids:
+                        # 处理首个token的延迟
+                        if state.is_first_token:
+                            state.first_token_latency = current_time - request_start_time
+                            state.most_recent_timestamp = current_time
+                            state.is_first_token = False
+                        else:
+                            state.inter_token_latencies.append(current_time - state.most_recent_timestamp)
+                            state.most_recent_timestamp = current_time
+                        current_text = tokenizer.decode(
+                            current_ids, skip_special_tokens=True).rstrip("\ufffd")
+                        state.accumulated_text += current_text
+                        state.start_index = end_index
+                        if args.stream and args.triton_model_name not in ['ksana_llm', 'vllm']:
+                            state.start_index = 0
+                if output_ids[0, 0, -1 ] == tokenizer.eos_token_id or sequence_length >= args.max_new_tokens:
+                    loop.call_soon_threadsafe(request_completed.set)
+                    return
+
+            except Exception as e:
+                print(f"Error in gRPC callback: {e}")
+                loop.call_soon_threadsafe(request_completed.set)
+                raise
+
+        client.start_stream(
+            callback=partial(
+                stream_callback,
+                state=stream_state,
+                request_completed=request_completed,
+                loop=loop,
+                request_start_time=request_start_time)
+        )
+        client.async_stream_infer(
+            args.triton_model_name,
+            inputs,
+            request_id=str(req_id)
+        )
+
+        # 等待请求完成
+        await request_completed.wait()
+        request_end_time = time.perf_counter()
+
+            # Append results to latency tracking
+        REQUEST_LATENCY.append((
+                len(prompt),
+                len(stream_state.accumulated_text),
+                len(data["input_ids"]),
+                len(stream_state.accumulated_token),
+                request_end_time - request_start_time,
+                stream_state.first_token_latency,
+                stream_state.inter_token_latencies
+            ))
+
+        # Append the output to result_list
+        result_list[req_id] = stream_state.accumulated_text
+        pbar.update(1)
+
+    except Exception as e:
+        print(f"Error in gRPC request: {e}")
+        raise
 
 
 async def send_request_async(args: argparse.Namespace, prompt: int,
@@ -631,15 +873,26 @@ async def benchmark_async(args: argparse.Namespace, api_url: str,
                                                                     args.request_rate,
                                                                     args.concurrency,
                                                                     args.random):
+        # Create an asynchronous grpc task to send the request
+        if args.backend == "triton-grpc":
+            # Initialize the client pool
+            client_pool = GrpcClientPool(api_url, args.concurrency)
+            await client_pool.initialize()
 
-        # Create an asynchronous task to send the request
-        task = asyncio.create_task(
-            send_request_async(args, prompt, req_data, api_url, req_id, result_list, pbar,
-                               tokenizer))
+            task = asyncio.create_task(
+                send_grpc_request_async(args, prompt, req_data,
+                                    req_id, result_list, pbar, tokenizer, client_pool))
+        else:
+            # Create an asynchronous task to send the request
+            task = asyncio.create_task(
+                send_request_async(args, prompt, req_data, api_url, req_id, result_list, pbar,
+                                tokenizer))
         # Add the task to the list of tasks
         tasks.append(task)
     # Wait for all tasks to complete
     await asyncio.gather(*tasks)
+    if args.backend == "triton-grpc":
+        client_pool.close()
     # Close the progress bar
     pbar.close()
     # Return the result list
@@ -731,6 +984,7 @@ def main(args: argparse.Namespace):
 
     tokenizer = None
     api_url = "http://" + args.host + ":" + str(args.port) + "/generate"
+
     if args.backend == "trt-llm":
         api_url = "http://" + args.host + ":" + str(
             args.port) + "/v2/models/ensemble/generate"
@@ -739,12 +993,14 @@ def main(args: argparse.Namespace):
     elif args.backend in ["ksana-server", "vllm-server"]:
         api_url = "http://" + args.host + ":" + str(args.port) + "/v1/chat"
         args.model_type = "empty"  # 在线服务不需要手动拼接前后缀
+    elif args.backend == "triton-grpc":
+        api_url = f"{args.host}:{args.port}"
 
     if args.chat_template and args.tokenizer_path is None:
         raise ValueError(
             "When chat_template is enabled, tokenizer_path cannot be None.")
     # NOTE: mindie-service/TensorRT-LLM wont return tokens, we need encode tokens to get output tokens
-    if args.backend in ["mindie-service", "trt-llm", "vllm"] or args.chat_template:
+    if args.backend in ["mindie-service", "trt-llm", "vllm", "triton-grpc"] or args.chat_template:
         if args.tokenizer_path is not None:
             tokenizer = AutoTokenizer.from_pretrained(
                 args.tokenizer_path,
@@ -779,10 +1035,12 @@ def main(args: argparse.Namespace):
                     "max_new_tokens": 1
                 }
             }
+
             conn = http.client.HTTPConnection(args.host + ":" + str(args.port))
             conn.request("POST", '/generate',
                          body=orjson.dumps(clear_cache_data),
                          headers={'Content-Type': 'application/json'})
+
             conn.getresponse()
         metrics = BenchmarkMetrics()
         metrics.request_rate = search_request_rate(args, request_rate_list)

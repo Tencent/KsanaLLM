@@ -34,6 +34,16 @@ cd ${GIT_PROJECT_REPO_ROOT}/benchmarks
 python benchmark_throughput.py --input_csv benchmark_input.csv --port 8080 \
     --backend ksana --model_type llama \
     --perf_csv ksana_perf.csv > ksana_stdout.txt 2>&1
+
+# benchmark triton_backend with grpc streaming
+python benchmark_throughput.py --host localhost \
+    --port 8080 \
+    --input_csv benchmark_input.csv  \
+    --perf_csv ksana_perf.csv \
+    --backend triton-grpc \
+    --triton_model_name ksana_llm \
+    --tokenizer_path /model_path/ \
+    --stream
 ```
 
 # vLLM

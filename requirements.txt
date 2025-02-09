@@ -8,3 +8,5 @@ aiohttp==3.9.5
 msgpack>=1.0.8
 orjson>=3.10.7
 uvloop>=0.20.0
+grpcio==1.67.1
+tritonclient[grpc]==2.53.0
