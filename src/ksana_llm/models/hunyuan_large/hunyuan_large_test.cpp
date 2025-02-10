@@ -98,7 +98,7 @@ class HunyuanLargeTest : public testing::Test {
     // ContextDecode
     ForwardRequest forward;
     std::vector<int> input_ids = {127958, 127958, 127958, 106360, 102146, 11571, 127966, 127962, 127957};
-    forward.forwarding_tokens = &input_ids;
+    forward.output_tokens = &input_ids;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_buf.resize(1);
@@ -121,9 +121,9 @@ class HunyuanLargeTest : public testing::Test {
 
     ForwardRequest decode_forward = forward;
     std::vector<int> decode_ids = input_ids;
-    decode_forward.forwarding_tokens = &decode_ids;
+    decode_forward.output_tokens = &decode_ids;
     decode_forward.infer_stage = InferStage::STATE_DECODE;
-    decode_forward.kv_cached_token_num = decode_forward.forwarding_tokens->size() - 1;
+    decode_forward.kv_cached_token_num = decode_forward.output_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {forward, decode_forward};
     EXPECT_TRUE(hunyuan_large->Forward(hunyuan_large_weight, forward_reqs, false).OK());
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
@@ -150,7 +150,7 @@ class HunyuanLargeTest : public testing::Test {
     std::vector<float> prompt_probs;
     sample_req.input_tokens = &input_ids;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
-    sample_req.output_tokens = forward_reqs[0].forwarding_tokens;
+    sample_req.output_tokens = forward_reqs[0].output_tokens;
     sample_req.logprobs = &logprobs;
     sample_req.ngram_dict = &ngram_dict;
     std::mutex output_mutex;
@@ -168,7 +168,7 @@ class HunyuanLargeTest : public testing::Test {
     sample_req.sampling_config = &sample_config;
 
     SamplingRequest decode_sample_req = sample_req;
-    decode_sample_req.output_tokens = forward_reqs[1].forwarding_tokens;
+    decode_sample_req.output_tokens = forward_reqs[1].output_tokens;
     decode_sample_req.logits_offset = forward_reqs[1].logits_offset;
     decode_sample_req.logits_buf = forward_reqs[1].logits_buf;
 
@@ -178,31 +178,31 @@ class HunyuanLargeTest : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(12, (*forward_reqs[0].forwarding_tokens)[9]);
-    EXPECT_EQ(12, (*forward_reqs[1].forwarding_tokens)[9]);
+    EXPECT_EQ(12, (*forward_reqs[0].output_tokens)[9]);
+    EXPECT_EQ(12, (*forward_reqs[1].output_tokens)[9]);
     for (auto &forward_req : forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
-      forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
+      forward_req.kv_cached_token_num = forward_req.output_tokens->size() - 1;
     }
     // Decode
     EXPECT_TRUE(hunyuan_large->Forward(hunyuan_large_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(71, (*forward_reqs[0].forwarding_tokens)[10]);
-    EXPECT_EQ(71, (*forward_reqs[1].forwarding_tokens)[10]);
+    EXPECT_EQ(71, (*forward_reqs[0].output_tokens)[10]);
+    EXPECT_EQ(71, (*forward_reqs[1].output_tokens)[10]);
     for (auto &forward_req : forward_reqs) {
-      forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
+      forward_req.kv_cached_token_num = forward_req.output_tokens->size() - 1;
     }
 
 #ifdef ENABLE_CUDA
     EXPECT_TRUE(hunyuan_large->Forward(hunyuan_large_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(88, (*forward_reqs[0].forwarding_tokens)[11]);
-    EXPECT_EQ(88, (*forward_reqs[1].forwarding_tokens)[11]);
+    EXPECT_EQ(88, (*forward_reqs[0].output_tokens)[11]);
+    EXPECT_EQ(88, (*forward_reqs[1].output_tokens)[11]);
 #endif
     EventRecord(start, context_->GetComputeStreams()[device_id]);
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
-      forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
+      forward_req.kv_cached_token_num = forward_req.output_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
       hunyuan_large->Forward(hunyuan_large_weight, multi_forward_reqs, false);

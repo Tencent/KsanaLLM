@@ -92,7 +92,7 @@ Status Qwen2VLModel<T>::PrepareMRopePos(std::vector<ForwardRequest>& forward_req
     auto& tensors = (*forward_reqs[idx].input_refit_embedding).additional_tensors;
     // This is a plain text input.
     if (tensors.empty()) {
-      int64_t list_size = forward_reqs[idx].forwarding_tokens->size() * 3;
+      int64_t list_size = forward_reqs[idx].output_tokens->size() * 3;
       std::vector<int64_t> mrotary_embedding_pos_list(list_size);
       for (int64_t i = 0; i < list_size; i += 3) {
         mrotary_embedding_pos_list[i] = mrotary_embedding_pos_list[i + 1] = mrotary_embedding_pos_list[i + 2] = i;

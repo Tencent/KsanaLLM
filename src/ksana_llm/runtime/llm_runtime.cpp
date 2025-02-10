@@ -87,7 +87,7 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.logits_offset = req_ptr->logits_offset;
     forward_req.request_target = &req_ptr->request_target;
     forward_req.response = &req_ptr->response;
-    forward_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
+    forward_req.output_tokens = &(req_ptr->output_tokens);
     forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
     forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
     forward_req.mrotary_embedding_pos_offset = &(req_ptr->mrotary_embedding_pos_offset);
@@ -185,7 +185,7 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.logits_offset = ++logits_offset;
     forward_req.request_target = &req_ptr->request_target;
     forward_req.response = &req_ptr->response;
-    forward_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
+    forward_req.output_tokens = &(req_ptr->output_tokens);
     forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
     forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
     forward_req.mrotary_embedding_pos_offset = &(req_ptr->mrotary_embedding_pos_offset);
@@ -244,8 +244,8 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<InferRequest>>
   // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
   std::sort(reqs.begin(), reqs.end(),
             [](const std::shared_ptr<InferRequest>& a, const std::shared_ptr<InferRequest>& b) {
-              int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
-              int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
+              int a_token_num = a->output_tokens.size() - a->kv_cached_token_num;
+              int b_token_num = b->output_tokens.size() - b->kv_cached_token_num;
               if (a_token_num != b_token_num) {
                 return a_token_num > b_token_num;
               }
@@ -262,8 +262,8 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<WorkerInferReq
   // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
   std::sort(reqs.begin(), reqs.end(),
             [](const std::shared_ptr<WorkerInferRequest>& a, const std::shared_ptr<WorkerInferRequest>& b) {
-              int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
-              int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
+              int a_token_num = a->output_tokens.size() - a->kv_cached_token_num;
+              int b_token_num = b->output_tokens.size() - b->kv_cached_token_num;
               if (a_token_num != b_token_num) {
                 return a_token_num > b_token_num;
               }
@@ -274,10 +274,9 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<WorkerInferReq
             });
 }
 
-void LlmRuntime::UpdateRequestForwardingState(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+void LlmRuntime::UpdateRequestKVCachedTokenNum(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   for (size_t i = 0; i < reqs.size(); ++i) {
     std::shared_ptr<InferRequest>& req_ptr = reqs[i];
-    req_ptr->forwarding_tokens = req_ptr->output_tokens;  // TODO(robertyuan): better implement
     req_ptr->kv_cached_token_num = req_ptr->output_tokens.size() - 1;
   }
 }
@@ -439,7 +438,7 @@ Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
   // Sampling only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
     Sampling(schedule_output->running_reqs);
-    UpdateRequestForwardingState(schedule_output->running_reqs);
+    UpdateRequestKVCachedTokenNum(schedule_output->running_reqs);
   }
 
   return Status();

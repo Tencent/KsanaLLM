@@ -150,8 +150,8 @@ Status ScheduleOutputParser::SerializeAsWorkerInferRequest(const std::vector<std
     std::memcpy(data + offset, req->model_name.data(), req->model_name.size());
     offset += req->model_name.size();
 
-    // forwarding_tokens
-    SerializeVector(req->forwarding_tokens, data + offset, inner_bytes);
+    // output_tokens
+    SerializeVector(req->output_tokens, data + offset, inner_bytes);
     offset += inner_bytes;
 
     // infer_stage
@@ -216,10 +216,10 @@ Status ScheduleOutputParser::DeserializeWorkerInferRequest(
     req->model_name = model_name;
     offset += model_name_size;
 
-    // forwarding_tokens
-    std::vector<int> forwarding_tokens;
-    DeserializeVector(data + offset, forwarding_tokens, inner_bytes);
-    req->forwarding_tokens = forwarding_tokens;
+    // output_tokens
+    std::vector<int> output_tokens;
+    DeserializeVector(data + offset, output_tokens, inner_bytes);
+    req->output_tokens = output_tokens;
     offset += inner_bytes;
 
     // infer_stage

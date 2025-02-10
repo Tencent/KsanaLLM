@@ -477,9 +477,6 @@ class BatchSchedulerEnvironmentSimulator {
                        GetSeed(req->output_tokens.size(), req_generation_seeds_[req->req_id]));
       }
       req->output_tokens.push_back(output_token);
-
-      // Update forwarding tokens for later use in scheduler
-      req->forwarding_tokens = req->output_tokens;
     }
     // Assumption: A step is slower than swapout
     std::this_thread::sleep_for(std::chrono::microseconds(2));

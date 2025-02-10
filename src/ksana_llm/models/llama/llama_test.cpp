@@ -119,7 +119,7 @@ class LlamaTest : public testing::Test {
     // ContextDecode
     ForwardRequest forward;
     std::vector<int> input_ids = {233, 1681};
-    forward.forwarding_tokens = &input_ids;
+    forward.output_tokens = &input_ids;
     forward.sampling_config = &sampling_config;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
@@ -179,7 +179,7 @@ class LlamaTest : public testing::Test {
     std::vector<float> prompt_probs;
     sample_req.input_tokens = &input_ids;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
-    sample_req.output_tokens = forward_reqs[0].forwarding_tokens;
+    sample_req.output_tokens = forward_reqs[0].output_tokens;
     sample_req.logprobs = &logprobs;
     sample_req.ngram_dict = &ngram_dict;
     std::mutex output_mutex;
@@ -193,30 +193,30 @@ class LlamaTest : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(29871, (*forward_reqs[0].forwarding_tokens)[2]);
+    EXPECT_EQ(29871, (*forward_reqs[0].output_tokens)[2]);
 
     for (auto &forward_req : forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
-      forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
+      forward_req.kv_cached_token_num = forward_req.output_tokens->size() - 1;
     }
     // Decode
     EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(29896, (*forward_reqs[0].forwarding_tokens)[3]);
+    EXPECT_EQ(29896, (*forward_reqs[0].output_tokens)[3]);
     for (auto &forward_req : forward_reqs) {
-      forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
+      forward_req.kv_cached_token_num = forward_req.output_tokens->size() - 1;
     }
 
 #ifdef ENABLE_CUDA
     EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(29929, (*forward_reqs[0].forwarding_tokens)[4]);
+    EXPECT_EQ(29929, (*forward_reqs[0].output_tokens)[4]);
 #endif
 
     EventRecord(start, context_->GetComputeStreams()[device_id]);
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
-      forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
+      forward_req.kv_cached_token_num = forward_req.output_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
       llama->Forward(llama_weight, multi_forward_reqs, false);
@@ -232,7 +232,7 @@ class LlamaTest : public testing::Test {
 
     // Test logits_custom_length
     std::vector<int> prompt_probs_input_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9};
-    forward.forwarding_tokens = &prompt_probs_input_tokens;
+    forward.output_tokens = &prompt_probs_input_tokens;
     forward.logits_custom_length = 5;
     std::map<std::string, ksana_llm::TargetDescribe> request_target;
     ksana_llm::TargetDescribe target_describe;

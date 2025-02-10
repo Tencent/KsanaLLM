@@ -56,7 +56,7 @@ class ScheduleOutputTest : public testing::Test {
       return false;
     }
 
-    if (infer_req->forwarding_tokens != worker_infer_req->forwarding_tokens) {
+    if (infer_req->output_tokens != worker_infer_req->output_tokens) {
       return false;
     }
 

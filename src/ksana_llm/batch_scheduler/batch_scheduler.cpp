@@ -109,7 +109,6 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
   }
 
   for (const auto& infer_request : infer_request_group) {
-    infer_request->forwarding_tokens = infer_request->output_tokens;
     batch_state_->waiting_buffer_queue.push_back(infer_request);
   }
   return Status();
@@ -135,7 +134,7 @@ ScheduleOutput* BatchScheduler::Schedule() {
     size_t token_num = 0;
     const auto current_time = ProfileTimer::GetCurrentTimeInMs();
     for (const auto& req : batch_state_->schedule_output->running_reqs) {
-      token_num += req->forwarding_tokens.size();
+      token_num += req->output_tokens.size();
       if (req->kv_cached_token_num == 0) {
         REPORT_METRIC(batch_manager_schedule_ms, current_time - req->timestamp_in_ms);
       }

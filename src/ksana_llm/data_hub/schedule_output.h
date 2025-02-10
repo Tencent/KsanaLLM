@@ -18,10 +18,8 @@ struct WorkerInferRequest {
   // The name of model instance.
   std::string model_name;
 
-  // forwarding tokens contains tokens used in forwarding step. There are two parts:
-  // 1. tokens have kv-caches, kv_cached_token_num is the number
-  // 2. tokens need to be processed, their kv-caches are generated during computation
-  std::vector<int> forwarding_tokens;
+  // The output tokens, always contain input tokens on the left.
+  std::vector<int> output_tokens;
 
   // context decode or decode stage.
   InferStage infer_stage;
@@ -105,7 +103,7 @@ struct ScheduleOutput {
       result += "      {\n";
       result += "        req_id:" + std::to_string(req->req_id) + "\n";
       result += "        model_name:" + req->model_name + "\n";
-      result += "        forwarding_tokens:" + Vector2Str(req->forwarding_tokens) + "\n";
+      result += "        output_tokens:" + Vector2Str(req->output_tokens) + "\n";
       result += "        infer_stage:" + std::to_string(req->infer_stage) + "\n";
       result += "        step:" + std::to_string(req->step) + "\n";
       result += "        kv_cache_blocks:";
