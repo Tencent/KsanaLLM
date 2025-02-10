@@ -71,6 +71,11 @@ class InferRequest {
   // complete output.
   std::vector<int> &output_tokens;
 
+  // forwarding_tokens contains tokens used in forwarding step. There are two parts:
+  // 1. tokens have kv-caches, kv_cached_token_num is the number
+  // 2. tokens need to be processed, their kv-caches are generated during computation
+  std::vector<int> forwarding_tokens;
+
   // complete_output_tokens holds the entire set of output tokens. It is used to preserve the full output state,
   // especially when working with split fuse operations. Before each scheduling when split fuse is not fully completed,
   // output_tokens is restored from complete_output_tokens to ensure consistency. Additionally, upon re-computation,
