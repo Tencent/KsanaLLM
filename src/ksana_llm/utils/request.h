@@ -271,6 +271,9 @@ struct KsanaPythonOutput {
 
   // The result of request_target.
   std::map<std::string, PythonTensor> response;
+
+  // The finish status of this request.
+  Status finish_status;
 };
 
 }  // namespace ksana_llm

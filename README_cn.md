@@ -167,6 +167,13 @@ cd ${GIT_PROJECT_REPO_ROOT}
 
 # for distribute wheel
 python setup.py bdist_wheel
+
+# or build with other cmake args
+export CMAKE_ARGS="
+  -DWITH_CUDA=ON
+  -DWITH_ACL=OFF
+" && python setup.py bdist_wheel
+
 # install wheel
 pip install dist/ksana_llm-0.1-*-linux_x86_64.whl
 

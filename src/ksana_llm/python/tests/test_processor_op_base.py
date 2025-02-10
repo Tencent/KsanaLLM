@@ -6,7 +6,7 @@ import tempfile
 import shutil
 import logging
 import pytest
-import yaml
+
 
 # Adjust the system path to import custom modules
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -39,9 +39,13 @@ def run_test(model_dir, default_ksana_yaml_path):
         ksana_yaml_path = os.path.join(temp_dir, "ksana.yaml")
         shutil.copyfile(default_ksana_yaml_path, ksana_yaml_path)
         assert os.path.exists(ksana_yaml_path), "Failed to copy ksana.yaml"
-        with open(ksana_yaml_path, "r") as yaml_file:
-            ksana_llm_yaml = yaml.safe_load(yaml_file)
-            pre_post_processor = ksana_llm.TokenizerProcessorOpBase(ksana_llm_yaml)
+
+        engine_args = EngineArgs.from_config_file(ksana_yaml_path)
+        pre_post_processor = ksana_llm.TokenizerProcessorOpBase(
+            engine_args.model_dir,
+            engine_args.tokenizer_path,
+            engine_args.tokenization
+            )
         
         # Test encode
         test_prompt = "hello world"        

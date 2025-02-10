@@ -48,14 +48,8 @@ SYSTEM = "system"
 
 
 class TokenizerProcessorOpBase:
-    def __init__(self, ksana_config):
-        model_dir = os.path.abspath(ksana_config["model_spec"]["base_model"]["model_dir"])
-        if "tokenization" in ksana_config["setting"] and "tokenizer_path" in ksana_config["setting"]["tokenization"]:
-            tokenizer_path = ksana_config["setting"]["tokenization"]["tokenizer_path"]
-        else:
-            tokenizer_path = model_dir
-        generation_config_json_path = \
-            os.path.join(ksana_config['model_spec']['base_model']['model_dir'], 'generation_config.json')
+    def __init__(self, model_dir, tokenizer_path, tokenization = None):
+        generation_config_json_path = os.path.join(model_dir, 'generation_config.json')
 
         if not os.path.exists(generation_config_json_path):
             print(f'{generation_config_json_path} does not exist. eos_token_id set to []')
@@ -70,9 +64,9 @@ class TokenizerProcessorOpBase:
                     self.eos_token_id = [eos_token_id_obj]
 
         self.tokenizer = self.__load_tokenizer(tokenizer_path)
-        if "tokenization" in ksana_config["setting"]:
-            self.add_special_tokens = ksana_config["setting"]["tokenization"]["add_special_tokens"]
-            self.skip_special_tokens = ksana_config["setting"]["tokenization"]["skip_special_tokens"]
+        if tokenization is not None:
+            self.add_special_tokens = tokenization.get("add_special_tokens", True)
+            self.skip_special_tokens = tokenization.get("skip_special_tokens", True)
         else:
             # set default value to True
             self.add_special_tokens = True

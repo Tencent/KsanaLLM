@@ -179,7 +179,8 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("output_tokens", &ksana_llm::KsanaPythonOutput::output_tokens)
       .def_readwrite("logprobs", &ksana_llm::KsanaPythonOutput::logprobs)
       .def_readwrite("response", &ksana_llm::KsanaPythonOutput::response)
-      .def_readwrite("embedding", &ksana_llm::KsanaPythonOutput::embedding);
+      .def_readwrite("embedding", &ksana_llm::KsanaPythonOutput::embedding)
+      .def_readwrite("finish_status", &ksana_llm::KsanaPythonOutput::finish_status);
 
   // Export `StreamingIterator` to python.
   pybind11::class_<ksana_llm::StreamingIterator, std::shared_ptr<ksana_llm::StreamingIterator>>(m, "StreamingIterator")

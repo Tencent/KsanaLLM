@@ -72,4 +72,3 @@ python benchmark_throughput.py --port 8080  --input_csv benchmark_input.csv  \
     --backend vllm \
     --perf_csv vllm_perf.csv > vllm_stdout.txt 2>&1
 ```
-

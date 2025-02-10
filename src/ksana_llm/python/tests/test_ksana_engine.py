@@ -1,4 +1,4 @@
-# tests/test_models.py
+# tests/test_ksana_engine.py
 
 import os
 import sys
@@ -9,15 +9,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import msgpack
 import numpy as np
 from transformers import AutoTokenizer
-from transformers.generation.configuration_utils import GenerationConfig
 from utils import modify_yaml_field
 
 # Adjust the system path to import custom modules
 # Note: Ensure that the path adjustment is correct relative to the new file
 # location
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from serving_forward_client import python_tensor_to_numpy  # noqa: E402
-import ksana_llm  # noqa: E402
+from serving_forward_client import python_tensor_to_numpy
+import ksana_llm
+from ksana_llm.arg_utils import EngineArgs
+
 
 # Configure logging
 logging.basicConfig(
@@ -109,10 +110,13 @@ def run_test(
         for field_path, value in yaml_modifications.items():
             modify_yaml_field(ksana_yaml_path, field_path, value)
 
-        # Initialize the model
-        model = ksana_llm.AutoModel.from_config(ksana_yaml_path)
-        model.init_serving(ksana_llm.PluginConfig(), ksana_llm.EndpointConfig())
-        logger.debug("Initialized ksana_llm model.")
+        # Initialize the engine
+        engine_args = EngineArgs.from_config_file(ksana_yaml_path)
+        engine = ksana_llm.KsanaLLMEngine.from_engine_args(engine_args)
+        engine.initialize()
+        tokenizer = engine.tokenizer
+
+        logger.debug("Initialized ksana_llm engine.")
 
         generate_results = []
 
@@ -121,14 +125,13 @@ def run_test(
                 "%s", prompt
             )
             input_tokens = tokenizer.encode(formatted_prompt)
-            generation_config = GenerationConfig()
 
-            _, output = model.generate(
+            _, output = engine.generate(
                 model_name="",  # Specify the model name if needed
-                inputs=input_tokens,
-                generation_config=generation_config,
+                request_dict={"input_tokens": input_tokens},
                 streamer=None,
             )
+            print(output)
             return input_tokens, output.output_tokens[0]
 
         # Generate outputs concurrently
@@ -159,12 +162,14 @@ def run_test(
             False,
         )
 
-        # Re-initialize the model with updated YAML
-        del model
-        model = ksana_llm.AutoModel.from_config(ksana_yaml_path)
-        model.init_serving(ksana_llm.PluginConfig(), ksana_llm.EndpointConfig())
+        # Re-initialize the engine with updated YAML
+        del engine
+        engine_args = EngineArgs.from_config_file(ksana_yaml_path)
+        engine = ksana_llm.KsanaLLMEngine.from_engine_args(engine_args)
+        engine.initialize()
+        tokenizer = engine.tokenizer
         logger.debug(
-            "Re-initialized ksana_llm model with updated configuration."
+            "Re-initialized ksana_llm engine with updated configuration."
         )
 
         ppl_list = []
@@ -194,7 +199,7 @@ def run_test(
             }
 
             packed_data = msgpack.packb(data)
-            unpacked_result = msgpack.unpackb(model.forward(packed_data)[1])
+            unpacked_result = msgpack.unpackb(engine.forward(packed_data)[1])
             python_tensor = unpacked_result["responses"][0]["response"][0][
                 "tensor"
             ]

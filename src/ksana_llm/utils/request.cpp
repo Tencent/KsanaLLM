@@ -75,6 +75,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
 }
 
 KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
+  finish_status = req->finish_status;
   input_tokens = req->input_tokens;
   for (const auto& [output, req_logprobs, total_score] : req->output_group) {
     std::vector<int> req_output = {output.begin() + input_tokens.size() + req->padded_size, output.end()};

@@ -1,7 +1,7 @@
 # tests/test_qwen_model.py
 
 import pytest
-from test_models import run_test
+from test_ksana_engine import run_test
 
 # Test Parameters
 test_models = [

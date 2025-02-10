@@ -566,10 +566,10 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     model_config.type = config_json.at("model_type");
     if (model_config.type == "internlm2") {
       auto architectures = config_json.at("architectures");
-      if (std::find(architectures.begin(), architectures.end(), "InternLMXComposer2ForCausalLM") !=
-          architectures.end()) {
-        model_config.type = "internlmxcomposer2";
-        KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
+      if (std::find(architectures.begin(), architectures.end(),
+          "InternLMXComposer2ForCausalLM") != architectures.end()) {
+          model_config.type = "internlmxcomposer2";
+          KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
       }
     }
 
