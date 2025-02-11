@@ -13,6 +13,7 @@ import uvicorn
 import uvloop
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi import status as http_status
 from transformers import logging
 
 import ksana_llm
@@ -134,7 +135,7 @@ class LLMServer:
 
             if not status.OK():
                 raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail={
                         "message": status.GetMessage(),
                         "code": status.GetCode().value,
@@ -150,7 +151,7 @@ class LLMServer:
 
         except Exception as e:
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
             )
 
 
@@ -169,7 +170,7 @@ class LLMServer:
 
             if not status.OK() or response_bytes is None:
                 raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail={
                         "message": status.GetMessage(),
                         "code": status.GetCode().value,
@@ -180,7 +181,7 @@ class LLMServer:
 
         except Exception as e:
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e)
             )
 
 
