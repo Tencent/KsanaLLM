@@ -1,6 +1,9 @@
-# tests/test_flexible_cache.py
+# Copyright 2024 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
 
 import os
+import asyncio
 import sys
 import tempfile
 import shutil
@@ -24,7 +27,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def run_test(model_dir, default_ksana_yaml_path):
+async def run_test(model_dir, default_ksana_yaml_path):
     """
     Execute the model test within a temporary directory.
 
@@ -75,7 +78,7 @@ def run_test(model_dir, default_ksana_yaml_path):
 
         logger.debug("Initialized ksana_llm engine.")
 
-        def generate_for_prompt(prompt, request_dict):
+        async def generate_for_prompt(prompt, request_dict):
             formatted_prompt = (
                 "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n"
@@ -83,7 +86,7 @@ def run_test(model_dir, default_ksana_yaml_path):
             input_tokens = tokenizer.encode(formatted_prompt)
             request_dict['input_tokens'] = input_tokens
 
-            _, output = engine.generate(
+            _, output = await engine.generate(
                 model_name="",  # Specify the model name if needed
                 request_dict=request_dict,
                 streamer=None,
@@ -103,13 +106,13 @@ def run_test(model_dir, default_ksana_yaml_path):
             "偶数奇数的定义，仔细思考后告诉我其中100是奇数还是偶数？先给出结果再解释原因。"
         ) % numbers_text
         request_dict["max_new_tokens"] = 1
-        generate_for_prompt(text1, request_dict)
+        await generate_for_prompt(text1, request_dict)
         start_time = time.time()
-        output = generate_for_prompt(text2, request_dict)
+        output = await generate_for_prompt(text2, request_dict)
         end_time = time.time()
         flexible_cache_execution_time = end_time - start_time
         request_dict["max_new_tokens"] = 100
-        output = generate_for_prompt(text2, request_dict)
+        output = await generate_for_prompt(text2, request_dict)
         flexible_cache_ans = tokenizer.decode(
             output[1], skip_special_tokens=True)
 
@@ -126,13 +129,13 @@ def run_test(model_dir, default_ksana_yaml_path):
 
         logger.debug("Initialized ksana_llm engine.")
         request_dict["max_new_tokens"] = 1
-        generate_for_prompt(text1, request_dict)
+        await generate_for_prompt(text1, request_dict)
         start_time = time.time()
-        output = generate_for_prompt(text2, request_dict)
+        output = await generate_for_prompt(text2, request_dict)
         end_time = time.time()
         base_execution_time = end_time - start_time
         request_dict["max_new_tokens"] = 100
-        output = generate_for_prompt(text2, request_dict)
+        output = await generate_for_prompt(text2, request_dict)
         base_ans = tokenizer.decode(output[1], skip_special_tokens=True)
         print(f"flexible_cache_execution_time: {flexible_cache_execution_time}")
         print(f"base_execution_time          : {base_execution_time}")
@@ -159,4 +162,4 @@ def run_test(model_dir, default_ksana_yaml_path):
 
 @pytest.mark.parametrize("model_dir", ["/model/qwen1.5-hf/0.5B-Chat"])
 def test_flexible_cache(model_dir, default_ksana_yaml_path):
-    run_test(model_dir, default_ksana_yaml_path)
+    asyncio.run(run_test(model_dir, default_ksana_yaml_path))

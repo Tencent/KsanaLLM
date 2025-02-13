@@ -1,11 +1,9 @@
 # Copyright 2024 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-import asyncio
 import os
 import signal
 import sys
-from concurrent import futures
 from typing import Dict
 
 import orjson
@@ -22,8 +20,7 @@ from ksana_llm.arg_utils import EngineArgs
 
 # 配置常量
 CONFIG = {
-    "TIMEOUT_KEEP_ALIVE": 10,
-    "MAX_WORKERS": 256,
+    "TIMEOUT_KEEP_ALIVE": 200,
     "FIELDS_TO_EXTRACT": ["x-remote-ip", "traceparent"],
     "DEFAULT_LOG_LEVEL": "INFO",
 }
@@ -32,9 +29,6 @@ CONFIG = {
 class LLMServer:
     def __init__(self, engine_args: EngineArgs):
         self.app = FastAPI(title="Ksana LLM Server", version="API-1.0.0")
-        self.model_executor = futures.ThreadPoolExecutor(
-            max_workers=CONFIG["MAX_WORKERS"]
-        )
         self.model = None
         self.tokenizer = None
         self.pre_post_processor = None
@@ -123,16 +117,11 @@ class LLMServer:
             req_ctx = self.get_trace_context(request)
             request_dict = orjson.loads(await request.body())
             enable_streaming = request_dict.get("stream", True)
-
-            status, output = await asyncio.get_event_loop().run_in_executor(
-                self.model_executor,
-                lambda: self.model.generate(
-                    request_dict=request_dict,
-                    streamer=enable_streaming,
-                    req_ctx=req_ctx,
-                ),
-            )
-
+            status, output = await self.model.generate(
+                request_dict=request_dict,
+                streamer=enable_streaming,
+                req_ctx=req_ctx,
+                )
             if not status.OK():
                 raise HTTPException(
                     status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -163,11 +152,7 @@ class LLMServer:
         try:
             req_ctx = self.get_trace_context(request)
             request_bytes = await request.body()
-
-            status, response_bytes = await asyncio.get_event_loop().run_in_executor(
-                self.model_executor, lambda: self.model.forward(request_bytes, req_ctx)
-            )
-
+            status, response_bytes = await self.model.forward(request_bytes, req_ctx)
             if not status.OK() or response_bytes is None:
                 raise HTTPException(
                     status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,

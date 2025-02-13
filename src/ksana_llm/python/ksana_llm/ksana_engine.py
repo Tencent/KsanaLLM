@@ -3,7 +3,6 @@
 # ==============================================================================
 import os
 import asyncio
-import multiprocessing
 from typing import List, Optional, Dict, Tuple, Union, Any, AsyncGenerator
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
@@ -25,8 +24,7 @@ from .processor_op_base import TokenizerProcessorOpBase
 
 
 # Adjust the max_workers to a reasonable number based on the number of CPUs
-max_workers = min(32, (multiprocessing.cpu_count() or 1) * 5)
-model_executor = ThreadPoolExecutor(max_workers=max_workers)
+model_executor = ThreadPoolExecutor(max_workers=256)
 
 
 @dataclass
@@ -205,7 +203,7 @@ class KsanaLLMEngine:
         ):
             stop_token_ids.append(self.pre_post_processor.tokenizer.eos_token_id)
 
-        return GenerationConfig(
+        generation_config = GenerationConfig(
             top_k=_get_sampling_value(sampling_config, "topk", 1),
             do_sample=_get_sampling_value(sampling_config, "do_sample", None),
             top_p=_get_sampling_value(sampling_config, "topp", 1.0),
@@ -228,6 +226,10 @@ class KsanaLLMEngine:
             stop_token_ids=stop_token_ids,
             ignore_eos=ignore_eos
         )
+        if "max_new_tokens" in sampling_config:
+            generation_config.max_new_tokens = sampling_config["max_new_tokens"]
+
+        return generation_config
 
     def _build_python_input(
         self,
@@ -359,7 +361,16 @@ class KsanaLLMEngine:
 
         return ksana_python_input
 
-    def generate(
+    def _call_serving_generate(self, ksana_python_input, req_ctx):
+        return self._serving.generate(ksana_python_input, req_ctx)
+
+    def _call_serving_generate_streaming(self, ksana_python_input, req_ctx):
+        return self._serving.generate_streaming(ksana_python_input, req_ctx)
+
+    def _call_serving_forward(self, request_bytes, req_ctx):
+        return self._serving.forward(request_bytes, req_ctx)
+
+    async def generate(
         self,
         request_dict: Dict[str, Any],
         model_name: Optional[str] = None,
@@ -376,10 +387,13 @@ class KsanaLLMEngine:
 
         # Build the ksana_python_input object
         ksana_python_input = self._build_python_input(request_dict, generation_config)
-
+        loop = asyncio.get_running_loop()
         if streamer:
-            status, streaming_iterator = self._serving.generate_streaming(
-                ksana_python_input, req_ctx
+            status, streaming_iterator = await loop.run_in_executor(
+                model_executor,
+                self._call_serving_generate_streaming,
+                ksana_python_input,
+                req_ctx
             )
 
             if not status.OK():
@@ -389,8 +403,11 @@ class KsanaLLMEngine:
                 streaming_iterator, self._ksana_plugin, ksana_python_input
             )
 
-        status, ksana_python_output = self._serving.generate(
-            ksana_python_input, req_ctx
+        status, ksana_python_output = await loop.run_in_executor(
+            model_executor,
+            self._call_serving_generate,
+            ksana_python_input,
+            req_ctx
         )
         if not status.OK():
             return status, None
@@ -398,13 +415,19 @@ class KsanaLLMEngine:
 
         return status, ksana_python_output
 
-    def forward(
+    async def forward(
         self, request_bytes: bytes, req_ctx: Optional[Dict[str, str]] = None
     ) -> Tuple[Any, Optional[bytes]]:
         """The model forward interface."""
         if req_ctx is None:
             req_ctx = {}
-        status, response_bytes = self._serving.forward(request_bytes, req_ctx)
+        loop = asyncio.get_running_loop()
+        status, response_bytes = await loop.run_in_executor(
+            model_executor,
+            self._call_serving_forward,
+            request_bytes,
+            req_ctx
+        )
         if status.OK():
             return status, response_bytes
         else:

@@ -1,11 +1,14 @@
-# tests/test_ksana_engine.py
+# Copyright 2024 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
+
 
 import os
 import sys
+import asyncio
 import tempfile
 import shutil
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import msgpack
 import numpy as np
 from transformers import AutoTokenizer
@@ -47,7 +50,24 @@ PROMPT_AFFIX_DICT = {
 }
 
 
-def run_test(
+async def generate_for_prompt(tokenizer, prompt_affix_type, engine, prompt):
+    formatted_prompt = PROMPT_AFFIX_DICT[prompt_affix_type].replace("%s", prompt)
+    input_tokens = tokenizer.encode(formatted_prompt)
+
+    try:
+        _, output = await engine.generate(
+            model_name="",  # 如果需要，指定模型名称
+            request_dict={"input_tokens": input_tokens},
+            streamer=None,
+        )
+        print(output)
+        return input_tokens, output.output_tokens[0]
+    except Exception as e:
+        logger.error(f"Error generating for prompt '{prompt}': {e}")
+        raise ValueError(f"Error generating for prompt '{prompt}': {e}")
+
+
+async def async_run_test(
     model_dir,
     prompt_affix_type,
     max_ppl,
@@ -118,36 +138,8 @@ def run_test(
 
         logger.debug("Initialized ksana_llm engine.")
 
-        generate_results = []
-
-        def generate_for_prompt(prompt):
-            formatted_prompt = PROMPT_AFFIX_DICT[prompt_affix_type].replace(
-                "%s", prompt
-            )
-            input_tokens = tokenizer.encode(formatted_prompt)
-
-            _, output = engine.generate(
-                model_name="",  # Specify the model name if needed
-                request_dict={"input_tokens": input_tokens},
-                streamer=None,
-            )
-            print(output)
-            return input_tokens, output.output_tokens[0]
-
-        # Generate outputs concurrently
-        with ThreadPoolExecutor() as executor:
-            futures = {
-                executor.submit(generate_for_prompt, prompt): prompt
-                for prompt in inputs
-            }
-            for future in as_completed(futures):
-                try:
-                    result = future.result()
-                    generate_results.append(result)
-                except Exception as e:  # pylint: disable=broad-except
-                    logger.error(
-                        f"Error generating for prompt {futures[future]}: {e}"
-                    )
+        tasks = [generate_for_prompt(tokenizer, prompt_affix_type, engine, prompt) for prompt in inputs]
+        generate_results = await asyncio.gather(*tasks)
 
         # Update YAML with the max batch size from results
         max_generated_length = max(len(b) for _, b in generate_results)
@@ -161,7 +153,6 @@ def run_test(
             "setting.batch_scheduler.enable_auto_prefix_cache",
             False,
         )
-
         # Re-initialize the engine with updated YAML
         del engine
         engine_args = EngineArgs.from_config_file(ksana_yaml_path)
@@ -171,7 +162,6 @@ def run_test(
         logger.debug(
             "Re-initialized ksana_llm engine with updated configuration."
         )
-
         ppl_list = []
         for input_tokens, output_tokens in generate_results:
             if len(output_tokens) < 3:
@@ -197,9 +187,11 @@ def run_test(
                     },
                 ]
             }
-
+            print(f" data is {data}")
             packed_data = msgpack.packb(data)
-            unpacked_result = msgpack.unpackb(engine.forward(packed_data)[1])
+            result = await engine.forward(packed_data)
+            result = await engine.forward(packed_data)
+            unpacked_result = msgpack.unpackb(result[1])
             python_tensor = unpacked_result["responses"][0]["response"][0][
                 "tensor"
             ]
@@ -223,3 +215,31 @@ def run_test(
         # Clean up the temporary directory
         shutil.rmtree(temp_dir)
         logger.debug(f"Deleted temporary directory: {temp_dir}")
+
+
+def run_test(
+    model_dir,
+    prompt_affix_type,
+    max_ppl,
+    test_num,
+    tensor_para_size,
+    block_host_memory_factor,
+    reserved_device_memory_ratio,
+    max_batch_size,
+    enable_auto_prefix_cache,
+    default_ksana_yaml_path,
+    benchmark_inputs,
+):
+    return asyncio.run(async_run_test(
+        model_dir,
+        prompt_affix_type,
+        max_ppl,
+        test_num,
+        tensor_para_size,
+        block_host_memory_factor,
+        reserved_device_memory_ratio,
+        max_batch_size,
+        enable_auto_prefix_cache,
+        default_ksana_yaml_path,
+        benchmark_inputs,
+    ))

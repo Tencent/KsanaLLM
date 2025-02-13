@@ -1,4 +1,6 @@
-# tests/test_qwen_model.py
+# Copyright 2024 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
 
 import pytest
 from test_ksana_engine import run_test

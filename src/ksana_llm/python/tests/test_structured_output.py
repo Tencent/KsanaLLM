@@ -1,19 +1,23 @@
-# tests/test_structured_output.py
+# Copyright 2024 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
 
 import os
 import sys
+import asyncio
 import shutil
 import tempfile
 import logging
 import time
 import pytest
 from transformers import AutoTokenizer
-from transformers.generation.configuration_utils import GenerationConfig
 from utils import modify_yaml_field
 
 # Adjust the system path to import custom modules
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import ksana_llm  # noqa: E402
+from ksana_llm.arg_utils import EngineArgs
+
 
 # Configure logging
 logging.basicConfig(
@@ -24,7 +28,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
+async def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
     """
     Execute the model test within a temporary directory.
 
@@ -68,32 +72,34 @@ def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
             modify_yaml_field(ksana_yaml_path, field_path, value)
 
         # Initialize the model
-        model = ksana_llm.AutoModel.from_config(ksana_yaml_path)
-        model.init_serving(ksana_llm.PluginConfig(),
-                           ksana_llm.EndpointConfig())
+        engine_args = EngineArgs.from_config_file(ksana_yaml_path)
+        model = ksana_llm.KsanaLLMEngine.from_engine_args(engine_args)
+        model.initialize()
 
         logger.debug("Initialized ksana_llm model.")
 
-        def generate_for_prompt(prompt, generation_config, structured_output_regex):
+        async def generate_for_prompt(prompt, sampling_config, structured_output_regex):
             formatted_prompt = (
                 "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n"
             ).replace("%s", prompt)
             input_tokens = tokenizer.encode(formatted_prompt)
-            _, output = model.generate(
+            _, output = await model.generate(
                 model_name="",  # Specify the model name if needed
-                inputs=input_tokens,
-                generation_config=generation_config,
+                request_dict={
+                    "input_tokens": input_tokens,
+                    "sampling_config": sampling_config,
+                    "structured_output_regex": structured_output_regex
+                },
                 streamer=None,
-                structured_output_regex=structured_output_regex,
             )
             output = tokenizer.decode(output.output_tokens[0], skip_special_tokens=True)
             return output
 
-        def test_case(prompt, structured_output_regex):
+        async def test_case(prompt, structured_output_regex):
             # Req 0: The LLM large model generates with the prompt for the first time.
             start_time = time.time()
-            req_0_output = generate_for_prompt(prompt, generation_config, "")
+            req_0_output = await generate_for_prompt(prompt, sampling_config, "")
             end_time = time.time()
             req_0_time = end_time - start_time
             logger.debug(f"The Request 0(Base): cost time = {req_0_time}, "
@@ -101,7 +107,7 @@ def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
 
             # Req 1: The LLM large model can be optimized using Prefix Cache.
             start_time = time.time()
-            req_1_output = generate_for_prompt(prompt, generation_config, "")
+            req_1_output = await generate_for_prompt(prompt, sampling_config, "")
             end_time = time.time()
             req_1_time = end_time - start_time
             logger.debug(f"The Request 1(Prefix Cache): cost time = {req_1_time}, "
@@ -109,7 +115,7 @@ def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
 
             # Req 2: The LLM large model can be optimized using Structured Output
             start_time = time.time()
-            req_2_output = generate_for_prompt(prompt, generation_config,
+            req_2_output = await generate_for_prompt(prompt, sampling_config,
                                                structured_output_regex)
             end_time = time.time()
             req_2_time = end_time - start_time
@@ -140,19 +146,19 @@ def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
                 f"Structured output execution result {req_2_output} "
                 f"does not the same with the first execution result {req_0_output}"
             )
-        generation_config = GenerationConfig()
-        generation_config.max_new_tokens = 128
+        sampling_config = {}
+        sampling_config["max_new_tokens"] = 128
         text1 = "赫敏格兰杰是一名哈利波特系列小说中的角色。请将她的个人信息填到" \
                 "下面的 json 表格中{'姓名': xxx, '年龄': xxx, '职业': xxx, '爱好'" \
                 ": xxx, '学院': xxx}"
         regex1 = """```json\n{\n  "姓名": "[*]",\n  "年龄": [*],\n  "职业": "[*]",\n""" \
                  """  "爱好": "[*]",\n  "学院": "[*]"\n}\n```"""
-        test_case(text1, regex1)
+        await test_case(text1, regex1)
 
         text2 = "请挑选几个哈利波特系列小说中的角色,但不超过3个,将他们的个人信息填到" \
                 "下面的 json 表格中 [{'角色1': '角色1的名字'}, {'角色2': '角色2的名字'}, ...]"
         regex2 = """```json\n{\n  "角色[*]": "[*]"(?:,\n  "角色[*]": "[*]")*\n}\n```"""
-        test_case(text2, regex2)
+        await test_case(text2, regex2)
     finally:
         # Clean up the temporary directory
         del model
@@ -163,4 +169,4 @@ def run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path):
 @pytest.mark.parametrize("model_dir", ["/model/qwen1.5-hf/0.5B-Chat"])
 @pytest.mark.parametrize("enable_prefix_cache", [True, False])
 def test_structured_output(model_dir, enable_prefix_cache, default_ksana_yaml_path):
-    run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path)
+    asyncio.run(run_test(model_dir, enable_prefix_cache, default_ksana_yaml_path))

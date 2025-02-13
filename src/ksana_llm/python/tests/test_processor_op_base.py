@@ -1,4 +1,6 @@
-# tests/test_flexible_cache.py
+# Copyright 2024 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
 
 import os
 import sys
@@ -11,7 +13,7 @@ import pytest
 # Adjust the system path to import custom modules
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import ksana_llm  # noqa: E402
-
+from ksana_llm.arg_utils import EngineArgs
 
 # Configure logging
 logging.basicConfig(
