@@ -235,7 +235,8 @@ class PrintStepHook : public ParallelTester::ExeHookInterface {
     for (auto& req : reqs) {
       std::ostringstream ss;
       ss << "Step " << before_step_num << ": req_id:" << req->req_id
-         << ", output_tokens.size()=" << req->output_tokens.size();
+         << ", output_tokens.size()=" << req->output_tokens.size()
+         << ", generated_tokens_in_step.size()=" << req->generated_tokens_in_step.size();
       if (print_all_blocks_) {
         ss << ", blocks={ ";
         for (size_t i = 0; i < req->kv_cache_blocks.size(); i++) {

@@ -451,8 +451,13 @@ class BatchSchedulerEnvironmentSimulator {
 
   void RunAStep(std::vector<std::shared_ptr<InferRequest>>& scheduled_reqs) {
     for (auto req : scheduled_reqs) {
+      // Note: Not for chunked prefill or speculative decoding
+      KLLM_CHECK_WITH_INFO(req->output_tokens.size() == req->forwarding_tokens.size(),
+                           FormatStr("output_tokens.size=%d is not equal to forwarding_tokens.size=%d.",
+                                     req->output_tokens.size(), req->forwarding_tokens.size()));
       // Generate kv cache content
-      // This operation should be done before generation because kv cache is writen during generating next token
+      // This operation should be done before generation because kv cache is
+      // writen during generating next token
       if (req->output_tokens.size() == req->input_tokens.size()) {
         // This is the first time to generate, do context kv cache generation
         for (size_t i = 0; i < req->input_tokens.size(); i++) {
@@ -476,7 +481,8 @@ class BatchSchedulerEnvironmentSimulator {
         GenerateAToken(kv_contents, output_token,
                        GetSeed(req->output_tokens.size(), req_generation_seeds_[req->req_id]));
       }
-      req->output_tokens.push_back(output_token);
+      req->generated_tokens_in_step.clear();
+      req->generated_tokens_in_step.push_back(output_token);
     }
     // Assumption: A step is slower than swapout
     std::this_thread::sleep_for(std::chrono::microseconds(2));

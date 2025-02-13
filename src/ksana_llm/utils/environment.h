@@ -143,7 +143,7 @@ struct ModelConfig {
 
 enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };
 
-enum ScheduleStrategy { CONTINUOUS_BATCHING = 0, AUTO_BATCHING = 1 };
+enum ScheduleStrategy { CONTINUOUS_BATCHING = 0 };
 
 struct BatchSchedulerConfig {
   // The batch schedule strategy.

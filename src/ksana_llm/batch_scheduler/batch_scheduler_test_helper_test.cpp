@@ -125,6 +125,11 @@ TEST_F(BatchSchedulerEnvironmentSimulatorTest, BasicTokenGenerationTest) {
   for (int i = 0; i < max_output_step; i++) {
     std::vector<std::shared_ptr<InferRequest>> scheduled_reqs;
     for (auto& req : infer_reqs) {
+      if (req->generated_tokens_in_step.size() > 0) {
+        req->output_tokens.push_back(req->generated_tokens_in_step.back());
+        req->generated_tokens_in_step.clear();
+      }
+      req->forwarding_tokens = req->output_tokens;
       if (!env_simulator->IsRequestFinished(req)) {
         scheduled_reqs.push_back(req);
       }
@@ -136,7 +141,8 @@ TEST_F(BatchSchedulerEnvironmentSimulatorTest, BasicTokenGenerationTest) {
     for (auto req : scheduled_reqs) {
       KLLM_LOG_DEBUG << "Step " << i << ": req_id:" << req->req_id
                      << ", output_token.size()=" << req->output_tokens.size()
-                     << ", last output token= " << req->output_tokens.back();
+                     << ", generated_tokens_in_step.size()=" << req->generated_tokens_in_step.size()
+                     << ", generated_tokens_in_step token= " << req->generated_tokens_in_step.back();
     }
   }
 
@@ -213,7 +219,6 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
 
   std::shared_ptr<CacheManagerInterface>& GetCacheManager() { return dummy_cache_mgr_; }
 
-
   ScheduleOutput* Schedule() override {
     std::this_thread::sleep_for(std::chrono::microseconds(1));
     KLLM_LOG_DEBUG << " ============= Schedule, step " << step_ << ", running_reqs.size=" << running_reqs.size()
@@ -224,6 +229,10 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
       for (auto it = running_reqs.begin(); it != running_reqs.end();) {
         // Update request status
         auto& req = *it;
+        if (req->generated_tokens_in_step.size() > 0) {
+          req->output_tokens.push_back(req->generated_tokens_in_step.back());
+          req->generated_tokens_in_step.clear();
+        }
         if (env_simulator_->IsRequestFinished(req)) {
           ClearRequestAfterFinished(req);
           it = running_reqs.erase(it);
@@ -283,6 +292,9 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
       step_++;
     }
     KLLM_LOG_DEBUG << " ========= Schedule, running_reqs.size = " << running_reqs.size();
+    for (auto& req : running_reqs) {
+      req->forwarding_tokens = req->output_tokens;
+    }
     schedule_output->running_reqs = running_reqs;
     return schedule_output;
   }

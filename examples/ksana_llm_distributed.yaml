@@ -15,7 +15,7 @@ setting:
     enable_cuda_graph: false
   # 调度相关配置
   batch_scheduler:
-    # 调度策略，0表示continuous_batching，1表示auto_batching，默认为0
+    # 调度策略，0表示continuous_batching，默认为0
     schedule_strategy: 0
     # 请求在队列中的超时时间，单位为毫秒
     waiting_timeout_in_ms: 3600000

@@ -264,7 +264,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
     // Judging whether the current request needs to go through the multi-token forwarding or the single-token
     // forwarding.
     bool multi_token_forward =
-        forward_reqs[idx].kv_cached_token_num + 1 < static_cast<int>(forward_reqs[idx].output_tokens->size());
+        forward_reqs[idx].kv_cached_token_num + 1 < static_cast<int>(forward_reqs[idx].forwarding_tokens->size());
     if (multi_token_forward) {
       for (auto& task : *forward_reqs[idx].flexible_cached_copy_tasks) {
         dst_flexible_kv_cache_id_cpu.push_back(task.dst_block_id_[rank_]);
@@ -273,13 +273,13 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
         src_flexible_token_idx_cpu.push_back(task.src_token_idx_);
       }
       if (rank_ == 0) {
-        KLLM_LOG_DEBUG << forward_reqs[idx].output_tokens->size() << " " << forward_reqs[idx].prefix_cache_len << " "
-                       << forward_reqs[idx].flexible_cache_len;
+        KLLM_LOG_DEBUG << forward_reqs[idx].forwarding_tokens->size() << " " << forward_reqs[idx].prefix_cache_len
+                       << " " << forward_reqs[idx].flexible_cache_len;
       }
       flexible_offset_uint64_cpu.push_back(flexible_offset_uint64_cpu.back() + forward_reqs[idx].prefix_cache_len -
                                            forward_reqs[idx].flexible_cache_len);
       multi_token_request_num++;
-      multi_token_request_total_seq_len += forward_reqs[idx].output_tokens->size();
+      multi_token_request_total_seq_len += forward_reqs[idx].forwarding_tokens->size();
     } else {
       single_token_request_num++;
     }
@@ -493,7 +493,7 @@ void ModelInput::PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRe
   int cpu_rotary_pos_idx = 0;
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    for (size_t pos = forward_reqs[idx].prefix_cache_len; pos < forward_reqs[idx].output_tokens->size(); ++pos) {
+    for (size_t pos = forward_reqs[idx].prefix_cache_len; pos < forward_reqs[idx].forwarding_tokens->size(); ++pos) {
       multi_token_cpu_rotary_pos_[cpu_rotary_pos_idx++] = pos;
     }
   }
@@ -505,7 +505,7 @@ void ModelInput::PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRe
                     forward_reqs[idx].flexible_cache_len,
                 0);
     }
-    for (size_t pos = 0; pos < forward_reqs[idx].output_tokens->size(); ++pos) {
+    for (size_t pos = 0; pos < forward_reqs[idx].forwarding_tokens->size(); ++pos) {
       multi_token_cpu_rotary_pos_[cpu_rotary_pos_idx++] = pos;
     }
   }
@@ -530,7 +530,7 @@ void ModelInput::PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRe
           cpu_flexible_rotary_pos[cpu_flexible_rotary_pos_idx + task.dst_token_idx_] = task.src_token_idx_;
         }
       }
-      cpu_flexible_rotary_pos_idx += forward_reqs[idx].output_tokens->size();
+      cpu_flexible_rotary_pos_idx += forward_reqs[idx].forwarding_tokens->size();
     }
     MemcpyAsync(flexible_rotary_embedding_pos.GetPtr<void>(), cpu_flexible_rotary_pos.data(),
                 sizeof(int64_t) * cpu_flexible_rotary_pos.size(), MEMCPY_HOST_TO_DEVICE,
@@ -611,7 +611,7 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
       cpu_input_refit_emb_fp32_ptr[cpu_input_refit_pos_pair_idx / 2] = input_refit_fp32_ptr;
       cpu_input_refit_pos_pair_idx += 2;
     }
-    pos_offset += forward_req.output_tokens->size();
+    pos_offset += forward_req.forwarding_tokens->size();
   }
 
   cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape = {cpu_input_refit_pos_pair_idx / 2};
@@ -652,16 +652,16 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   size_t all_seq_len = 0;
   size_t slot_mapping_dim_1 = is_multi_token_forward ? 0ul : batch_size;
   for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
-    seq_len_host.GetPtr<int32_t>()[f_req_idx] = forward_reqs[f_req_idx].output_tokens->size();
+    seq_len_host.GetPtr<int32_t>()[f_req_idx] = forward_reqs[f_req_idx].forwarding_tokens->size();
     if (is_multi_token_forward) {
-      slot_mapping_dim_1 += forward_reqs[f_req_idx].output_tokens->size();
-      last_token_index_host[f_req_idx] = all_seq_len + forward_reqs[f_req_idx].output_tokens->size() - 1;
+      slot_mapping_dim_1 += forward_reqs[f_req_idx].forwarding_tokens->size();
+      last_token_index_host[f_req_idx] = all_seq_len + forward_reqs[f_req_idx].forwarding_tokens->size() - 1;
     } else {
       max_num_blocks_per_query =
           std::max(max_num_blocks_per_query, forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[rank_].size());
       last_token_index_host[f_req_idx] = f_req_idx;
     }
-    all_seq_len += forward_reqs[f_req_idx].output_tokens->size();
+    all_seq_len += forward_reqs[f_req_idx].forwarding_tokens->size();
   }
   layers_slot_mapping_host.resize(layer_num_on_node_ * slot_mapping_dim_1, 0);
   // NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
@@ -707,7 +707,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     size_t layers_slot_mapping_offset = 0;
     for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
       for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-        for (size_t token_idx = 0; token_idx < forward_reqs[f_req_idx].output_tokens->size(); ++token_idx) {
+        for (size_t token_idx = 0; token_idx < forward_reqs[f_req_idx].forwarding_tokens->size(); ++token_idx) {
           int32_t inner_block_offset = token_idx % model_config_.block_token_num;
           layers_slot_mapping_host[layer_idx * slot_mapping_dim_1 + layers_slot_mapping_offset + token_idx] =
               (forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[rank_][token_idx / model_config_.block_token_num] +
@@ -716,7 +716,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
               inner_block_offset;
         }
       }
-      layers_slot_mapping_offset += forward_reqs[f_req_idx].output_tokens->size();
+      layers_slot_mapping_offset += forward_reqs[f_req_idx].forwarding_tokens->size();
     }
   } else {
     layers_block_table_host.resize(layer_num_on_node_ * batch_size * max_num_blocks_per_query, -1);
@@ -757,7 +757,7 @@ void ModelInput::PrepareSingleTokenRequestPositionIds(const std::vector<ForwardR
   std::fill(single_token_cpu_rotary_mask_.begin(), single_token_cpu_rotary_mask_.begin() + single_token_request_num, 1);
 
   for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
-    single_token_cpu_rotary_pos_[idx - multi_token_request_num] = forward_reqs[idx].output_tokens->size() - 1;
+    single_token_cpu_rotary_pos_[idx - multi_token_request_num] = forward_reqs[idx].forwarding_tokens->size() - 1;
     if (model_config_.type == "qwen2_vl") {
       single_token_cpu_rotary_pos_[idx - multi_token_request_num] += *forward_reqs[idx].mrotary_embedding_pos_offset;
     }
@@ -787,11 +787,11 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
   int logits_custom_length_list_uint64_index = 1;
   std::vector<int> input_prefix_list_int32(multi_token_request_num + 1, 0ul);
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    if (forward_reqs[idx].output_tokens->size() < (size_t)forward_reqs[idx].prefix_cache_len) {
+    if (forward_reqs[idx].forwarding_tokens->size() < (size_t)forward_reqs[idx].prefix_cache_len) {
       KLLM_THROW(fmt::format("Forward Request input tokens {} < prefix cache len {}",
-                             forward_reqs[idx].output_tokens->size(), forward_reqs[idx].prefix_cache_len));
+                             forward_reqs[idx].forwarding_tokens->size(), forward_reqs[idx].prefix_cache_len));
     }
-    std::vector<int>* req_input = forward_reqs[idx].output_tokens;
+    std::vector<int>* req_input = forward_reqs[idx].forwarding_tokens;
     size_t prefix_offset = forward_reqs[idx].prefix_cache_len;
     size_t length = req_input->size();
     input_ids_cpu.insert(input_ids_cpu.end(), req_input->begin() + prefix_offset, req_input->end());
@@ -840,7 +840,7 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
 void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequest>& forward_reqs) {
   std::vector<int> input_length_list_int32(single_token_request_num, 0);
   for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
-    std::vector<int>* req_input = forward_reqs[idx].output_tokens;
+    std::vector<int>* req_input = forward_reqs[idx].forwarding_tokens;
     size_t length = req_input->size();
     input_ids_cpu.push_back(req_input->at(length - 1));
     single_token_request_max_tokens = std::max(single_token_request_max_tokens, length);

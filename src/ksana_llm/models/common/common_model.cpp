@@ -739,7 +739,7 @@ bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, T
   bool ret = true;
   int req_offset = 0;
   for (ForwardRequest& req : forward_reqs) {
-    int output_token_num = req.output_tokens->size();
+    int output_token_num = req.forwarding_tokens->size();
     req_offset += output_token_num;
     if (!req.request_target) {
       ret = false;
@@ -759,7 +759,7 @@ bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, T
     if (it->second.token_id.size() != 0) {
       std::set<int> token_id_set(it->second.token_id.begin(), it->second.token_id.end());
       for (int i = 0; i < output_token_num; i++) {
-        if (token_id_set.count(req.output_tokens->at(i)) > 0) {
+        if (token_id_set.count(req.forwarding_tokens->at(i)) > 0) {
           slice_pos.push_back({i, i});
         }
       }

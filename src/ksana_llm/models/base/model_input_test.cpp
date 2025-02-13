@@ -108,7 +108,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
       ForwardRequest forward_req;
       const size_t output_tokens_size = std::rand() % 4096 + 10;
       output_tokens.emplace_back(output_tokens_size);
-      forward_req.output_tokens = &output_tokens.back();
+      forward_req.forwarding_tokens = &output_tokens.back();
       EmbeddingSlice embedding_slice;
       const int input_refit_size = std::rand() % 3 + 1;
       for (int j = 0; j < input_refit_size; j++) {

@@ -24,7 +24,6 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, int index)
       input_tokens(request->input_tokens),
       input_refit_embedding(request->input_refit_embedding),
       output_tokens(std::get<0>(request->output_group[index])),
-      complete_output_tokens(request->input_tokens),
       logprobs(std::get<1>(request->output_group[index])),
       request_target(request->request_target),
       response(request->response),

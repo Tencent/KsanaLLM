@@ -71,13 +71,6 @@ class InferRequest {
   // complete output.
   std::vector<int> &output_tokens;
 
-  // complete_output_tokens holds the entire set of output tokens. It is used to preserve the full output state,
-  // especially when working with split fuse operations. Before each scheduling when split fuse is not fully completed,
-  // output_tokens is restored from complete_output_tokens to ensure consistency. Additionally, upon re-computation,
-  // complete_output_tokens is updated to reflect the latest state of output_tokens, ensuring that it always
-  // represents the most current complete output.
-  std::vector<int> complete_output_tokens;
-
   // Store token and their corresponding float probability values.
   std::vector<std::vector<std::pair<int, float>>> &logprobs;
 
@@ -119,14 +112,27 @@ class InferRequest {
 
   std::vector<std::shared_ptr<InferRequest>> req_group;
 
-  // The intermediate result of beam_search
-  std::vector<OutputTuple> &beam_search_group;
-
   // The model instance pointer.
   std::shared_ptr<ModelInstance> model_instance;
 
   // Padding token id of the model.
   int pad_id;
+
+  /*******************************************************************
+   * State info used in generation
+   * TODO (robertyuan): Move them into a structure later
+   *******************************************************************/
+ public:
+  // forwarding_tokens contains tokens used in forwarding step. There are two parts:
+  // 1. tokens have kv-caches, kv_cached_token_num is the number
+  // 2. tokens need to be processed, their kv-caches are generated during computation
+  std::vector<int> forwarding_tokens;
+
+  // tokens generated in current step
+  std::vector<int> generated_tokens_in_step;
+
+  // The intermediate result of beam_search
+  std::vector<OutputTuple> &beam_search_group;
 
   // context decode or decode stage.
   InferStage infer_stage;

@@ -32,8 +32,10 @@ struct ForwardRequest {
   // Multimodal rotary position embedding offset, this points to the corresponding member in infer_request.
   int64_t* mrotary_embedding_pos_offset = nullptr;
 
-  // The input tokens.
-  std::vector<int>* output_tokens;
+  // forwarding_tokens contains tokens used in forwarding step. There are two parts:
+  // 1. tokens have kv-caches, kv_cached_token_num is the number
+  // 2. tokens need to be processed, their kv-caches are generated during computation
+  std::vector<int>* forwarding_tokens;
 
   // Embedding slice used to refit input embedding
   EmbeddingSlice* input_refit_embedding;

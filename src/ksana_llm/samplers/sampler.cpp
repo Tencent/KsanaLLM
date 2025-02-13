@@ -19,8 +19,7 @@ namespace ksana_llm {
 
 static size_t kCudaMemAlignmentSize = alignof(std::max_align_t);
 
-Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, std::shared_ptr<Context> context)
-    : beam_search_sampling_(context) {
+Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, std::shared_ptr<Context> context) {
   batch_schedule_config_ = batch_scheduler_config;
   context_ = context;
   rank_ = rank;
@@ -192,9 +191,7 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
   StreamSynchronize(stream);
   copy_probs_after_synchronize();
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
-    std::unique_lock<std::mutex> lock(*sampling_reqs[i].output_mutex);
-    sampling_reqs[i].output_tokens->push_back(host_output_tokens_[host_offset_[i]]);
-    beam_search_sampling_.Sampling(sampling_reqs[i]);
+    sampling_reqs[i].generated_tokens->push_back(host_output_tokens_[host_offset_[i]]);
     if (!probs_output[i].empty()) {
       PythonTensor& ret_tensor = (*sampling_reqs[i].response)["logits"];
       ret_tensor.shape = {probs_output[i].size()};
@@ -210,7 +207,6 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
   for (auto& sampling_req : sampling_reqs) {
     auto& logprobs_num = sampling_req.sampling_config->logprobs_num;
     if (logprobs_num == 0) {
-      std::unique_lock<std::mutex> lock(*sampling_req.output_mutex);
       sampling_req.logprobs->emplace_back();
       continue;
     }
@@ -230,7 +226,6 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
     for (int logprobs_index = 0; logprobs_index < sampling_req.sampling_config->logprobs_num; logprobs_index++) {
       logprobs_output.push_back({token_ids[logprobs_index], logprobs[logprobs_index]});
     }
-    std::unique_lock<std::mutex> lock(*sampling_req.output_mutex);
     sampling_req.logprobs->emplace_back(logprobs_output);
   }
   return Status();
@@ -343,18 +338,18 @@ Status Sampler::PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sa
 
     const int vocab_size = batch_schedule_config_.max_vocab_size;
     if (sampling_config->repetition_penalty != 1.0f) {
-      ApplyRepetitionPenalty(logits + req_index * vocab_size, sampling_req.input_tokens, sampling_req.output_tokens,
+      ApplyRepetitionPenalty(logits + req_index * vocab_size, sampling_req.input_tokens, sampling_req.generated_tokens,
                              vocab_size, sampling_config->repetition_penalty, stream);
     }
 
     const int input_tokens_size = sampling_req.input_tokens->size();
     if (sampling_config->no_repeat_ngram_size > 0) {
       NoRepeatNgramProcessor(logits + req_index * vocab_size, sampling_config->no_repeat_ngram_size, input_tokens_size,
-                             sampling_req.output_tokens, sampling_req.ngram_dict, vocab_size, stream);
+                             sampling_req.generated_tokens, sampling_req.ngram_dict, vocab_size, stream);
     } else if (sampling_config->encoder_no_repeat_ngram_size > 0) {
       EncoderNoRepeatNgramProcessor(logits + req_index * vocab_size, sampling_config->encoder_no_repeat_ngram_size,
-                                    input_tokens_size, sampling_req.output_tokens, sampling_req.ngram_dict, vocab_size,
-                                    stream);
+                                    input_tokens_size, sampling_req.generated_tokens, sampling_req.ngram_dict,
+                                    vocab_size, stream);
     }
 
     req_index++;

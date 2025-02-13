@@ -63,9 +63,6 @@ class LlmRuntime {
   void ReorderInferRequests(std::vector<std::shared_ptr<InferRequest>> &reqs);
   void ReorderInferRequests(std::vector<std::shared_ptr<WorkerInferRequest>> &reqs);
 
-  // Update Request's kv_cached_token_num.
-  void UpdateRequestKVCachedTokenNum(std::vector<std::shared_ptr<InferRequest>> &reqs);
-
   // Run multi-token and single-token serially in single thread.
   Status RunSerially(
       std::unordered_map<ModelInstance *, std::unordered_map<InferStage, std::vector<ForwardRequest>>> &grouped_reqs,
