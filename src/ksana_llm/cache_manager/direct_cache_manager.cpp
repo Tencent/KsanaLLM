@@ -53,14 +53,6 @@ size_t DirectCacheManager::GetHostFreeBlockNumber() {
   return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::GetHostFreeBlockNumber();
 }
 
-size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id) {
-  auto it = cached_requests_.find(req_id);
-  if (it == cached_requests_.end()) {
-    KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
-  }
-  return (it->second->output_token_num % cache_manager_config_.block_token_num == 0) ? 1 : 0;
-}
-
 size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
@@ -68,6 +60,14 @@ size_t DirectCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t inpu
   }
   const size_t& block_token_num = cache_manager_config_.block_token_num;
   return (input_token_lens + block_token_num) / block_token_num - it->second->cached_blocks.size();
+}
+
+size_t DirectCacheManager::GetRequestStepBlockNumberForOneNextToken(int64_t req_id) {
+  auto it = cached_requests_.find(req_id);
+  if (it == cached_requests_.end()) {
+    KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
+  }
+  return ((it->second->kvcached_token_num + 1) % cache_manager_config_.block_token_num == 0) ? 1 : 0;
 }
 
 Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
@@ -150,7 +150,8 @@ void DirectCacheManager::DestroyFinishedRequest(int64_t req_id) {
   cached_requests_.erase(it);
 }
 
-Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& token_ids,
+Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
+                                               size_t shareable_kvcache_token_num,
                                                std::vector<std::vector<int>>& req_block_ids) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
@@ -158,8 +159,8 @@ Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
     return Status(RET_RUNTIME_FAILED,
                   FormatStr("Error in UpdateRequestTokens for req id %d error, is not exist.", req_id));
   }
+  it->second->kvcached_token_num = kvcached_token_ids.size();
 
-  it->second->output_token_num = token_ids.size();
   return Status();
 }
 
@@ -175,18 +176,19 @@ Status DirectCacheManager::GetRequestFreeableBlockNum(int64_t req_id, size_t& bl
   return Status();
 }
 
-Status DirectCacheManager::GetRequestNeededBlockNum(int64_t req_id, size_t& block_num) {
+Status DirectCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_id, size_t& block_num) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
-    KLLM_LOG_ERROR << "Error in GetRequestNeededBlockNum for req id " << req_id << " is not exist.";
-    return Status(RET_RUNTIME_FAILED,
-                  FormatStr("Error in GetRequestNeededBlockNum for req id %d error, is not exist.", req_id));
+    KLLM_LOG_ERROR << "Error in GetRequestNeededBlockNumForOneNextToken for req id " << req_id << " is not exist.";
+    return Status(
+        RET_RUNTIME_FAILED,
+        FormatStr("Error in GetRequestNeededBlockNumForOneNextToken for req id %d error, is not exist.", req_id));
   }
 
   block_num = it->second->cached_blocks.size();
 
   // Make sure there is enough blocks for next step.
-  block_num += GetRequestStepBlockNumber(req_id);
+  block_num += GetRequestStepBlockNumberForOneNextToken(req_id);
 
   return Status();
 }
@@ -264,7 +266,7 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
   }
 
   // Allocate block for next step.
-  size_t step_block_num = GetRequestStepBlockNumber(req_id);
+  size_t step_block_num = GetRequestStepBlockNumberForOneNextToken(req_id);
 
   // Check whether enough memory exist, do not change anything swapin failed.
   size_t swapin_block_num = swapin_host_blocks.size() + step_block_num;

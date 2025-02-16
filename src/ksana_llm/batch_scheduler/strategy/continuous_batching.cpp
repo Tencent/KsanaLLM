@@ -199,13 +199,12 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
 
     // Handle generated tokens. Sampler always generated some tokens.
     auto &generated_tokens = req->generated_tokens_in_step;
-    // TODO(robertyuan): Speculative decoding draft maybe dropped from forwarding_tokens,
-    // CacheManage need to remove assumption (1 tokens generated and put at tail of token_ids)
-    req->kv_cached_token_num = req->forwarding_tokens.size();
-    req->forwarding_tokens.insert(req->forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+    // Speculative decoding will drop some draft tokens
+    size_t shareable_kvcache_token_num = req->forwarding_tokens.size();
 
     // Always update cache manager, even if request is finished.
-    Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->forwarding_tokens, req->kv_cache_blocks);
+    Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->forwarding_tokens,
+                                                        shareable_kvcache_token_num, req->kv_cache_blocks);
     if (req->forwarding_tokens.size() < req->output_tokens.size()) {
       // When the request actually needs to calculate Multi-Token, insert the request into the waiting queue.
       // This is primarily used for the split-fuse feature.
@@ -217,6 +216,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       continue;
     }
 
+    req->kv_cached_token_num = req->forwarding_tokens.size();
+    req->forwarding_tokens.insert(req->forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
     {
       std::unique_lock<std::mutex> lock(req->output_mutex);
       req->output_tokens.insert(req->output_tokens.end(), generated_tokens.begin(), generated_tokens.end());
@@ -562,7 +563,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     }
 
     size_t swapin_needed_block_num = 0;
-    cache_manager_->GetRequestNeededBlockNum(req->req_id, swapin_needed_block_num);
+    cache_manager_->GetRequestNeededBlockNumForOneNextToken(req->req_id, swapin_needed_block_num);
 
     size_t swapin_block_threshold = std::ceil(step_batch_size * batch_scheduler_config_.swapin_block_threshold);
 

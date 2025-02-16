@@ -95,7 +95,7 @@ size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t inpu
   return (input_token_lens + block_token_num) / block_token_num - it->second->cached_blocks.size();
 }
 
-size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id) {
+size_t PrefixCacheManager::GetRequestStepBlockNumberForOneNextToken(int64_t req_id) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     KLLM_THROW(FormatStr("Get step block number for req %d error, req not exist.", req_id));
@@ -686,7 +686,8 @@ Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_r
   return Status();
 }
 
-Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& token_ids,
+Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
+                                               size_t shareable_kvcache_token_num,
                                                std::vector<std::vector<int>>& req_block_ids) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
@@ -695,8 +696,14 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
 
   PrefixCachedRequest* cached_request = it->second.get();
 
+  if (kvcached_token_ids.size() < shareable_kvcache_token_num) {
+    return Status(RET_RUNTIME_FAILED,
+                  FormatStr("Update request token error,  kvcached_token_ids.size=%d < shareable_kvcache_token_num=%d.",
+                            kvcached_token_ids.size(), shareable_kvcache_token_num));
+  }
+
   // Return if block is not full.
-  size_t filled_block_num = (token_ids.size() - 1) / cache_manager_config_.block_token_num;
+  size_t filled_block_num = shareable_kvcache_token_num / cache_manager_config_.block_token_num;
   if (filled_block_num <= cached_request->shared_block_num) {
     return Status();
   }
@@ -711,7 +718,7 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
   for (size_t i = cached_request->shared_block_num; i < filled_block_num; ++i) {
     // Fill token ids
     memcpy(cached_request->cached_blocks[i]->token_ids.data(),
-           token_ids.data() + (i * cache_manager_config_.block_token_num),
+           kvcached_token_ids.data() + (i * cache_manager_config_.block_token_num),
            cache_manager_config_.block_token_num * sizeof(int));
 
     // Append new filled block to tree.
@@ -796,7 +803,7 @@ Status PrefixCacheManager::GetRequestFreeableBlockNum(int64_t req_id, size_t& bl
   return Status();
 }
 
-Status PrefixCacheManager::GetRequestNeededBlockNum(int64_t req_id, size_t& block_num) {
+Status PrefixCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_id, size_t& block_num) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Get needed block num of req error, req %d is not exist.", req_id));
@@ -811,7 +818,7 @@ Status PrefixCacheManager::GetRequestNeededBlockNum(int64_t req_id, size_t& bloc
   }
 
   // Make sure there is enough blocks for next step.
-  block_num += GetRequestStepBlockNumber(req_id);
+  block_num += GetRequestStepBlockNumberForOneNextToken(req_id);
 
   return Status();
 }
@@ -933,7 +940,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
   }
 
   // Allocate block for next step.
-  size_t step_block_num = GetRequestStepBlockNumber(req_id);
+  size_t step_block_num = GetRequestStepBlockNumberForOneNextToken(req_id);
 
   // Check whether enough memory exist, do not change anything swapin failed.
   size_t free_block_num = 0;

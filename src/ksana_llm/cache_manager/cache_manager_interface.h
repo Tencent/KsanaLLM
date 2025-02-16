@@ -29,12 +29,12 @@ class CacheManagerInterface {
   // The value is from block mamanger.
   virtual size_t GetHostFreeBlockNumber() = 0;
 
-  // Get the needed block num for specific request.
-  virtual size_t GetRequestStepBlockNumber(int64_t req_id) = 0;
-
   // Calculate the actual number of unallocated blocks by passing the input length and obtaining the required block
   // number for the specific request.
   virtual size_t GetRequestStepBlockNumber(int64_t req_id, size_t input_token_lens) = 0;
+
+  // Get the needed block num for specific request if only one next token.
+  virtual size_t GetRequestStepBlockNumberForOneNextToken(int64_t req_id) = 0;
 
   // Get the usable block num for specific request.
   virtual size_t GetRequestUsableBlockNumber(int64_t req_id) = 0;
@@ -51,14 +51,16 @@ class CacheManagerInterface {
 
   virtual void UpdateFlexibleCache(int64_t req_id, const std::vector<int>& token_ids, int shared_token_num,
                                    std::vector<FlexibleCachedCopyTask>& flexible_cached_copy_tasks) = 0;
+
   // Update the token ids of this request.
   // This method will update request memory blocks if the origin block is merged.
-  virtual Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& token_ids,
+  virtual Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
+                                     size_t shareable_kvcache_token_num,
                                      std::vector<std::vector<int>>& req_block_ids) = 0;
 
   // Get the freeable/needed block num if swap out/in a request.
   virtual Status GetRequestFreeableBlockNum(int64_t req_id, size_t& block_num) = 0;
-  virtual Status GetRequestNeededBlockNum(int64_t req_id, size_t& block_num) = 0;
+  virtual Status GetRequestNeededBlockNumForOneNextToken(int64_t req_id, size_t& block_num) = 0;
 
   // Swap out/in specific request async.
   virtual Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,

@@ -139,7 +139,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // Generate new token and update request.
   faked_token_generator->GenerateOneToken(1, output_token_ids);
-  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, req_block_ids);
+  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, output_token_ids.size() - 1, req_block_ids);
   EXPECT_TRUE(status.OK());
 
   // All blocks except last should be on tree, check state of every block.
@@ -206,7 +206,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   // Swap in request again.
 
   size_t swapin_need_block_num;
-  status = cache_manager->GetRequestNeededBlockNum(req_id, swapin_need_block_num);
+  status = cache_manager->GetRequestNeededBlockNumForOneNextToken(req_id, swapin_need_block_num);
   EXPECT_TRUE(status.OK());
 
   // Check needed block num.
@@ -364,11 +364,13 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   faked_token_generator->GenerateOneToken(1, output_token_ids_3);
 
   // update first request token.
-  status = cache_manager->UpdateRequestTokens(req_id_2, output_token_ids_2, req_block_ids_2);
+  status =
+      cache_manager->UpdateRequestTokens(req_id_2, output_token_ids_2, output_token_ids_2.size() - 1, req_block_ids_2);
   EXPECT_TRUE(status.OK());
 
   // update second request token, then the 3rd block should be merged.
-  status = cache_manager->UpdateRequestTokens(req_id_3, output_token_ids_3, req_block_ids_3);
+  status =
+      cache_manager->UpdateRequestTokens(req_id_3, output_token_ids_3, output_token_ids_3.size() - 1, req_block_ids_3);
   EXPECT_TRUE(status.OK());
 
   // Recheck prefix block of req 5, should be changed.
@@ -459,12 +461,13 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_TRUE(status.OK());
 
   // The req 4 have same data with req 2/3.
-  status = cache_manager->UpdateRequestTokens(req_id_4, output_token_ids_4, req_block_ids_4);
+  status =
+      cache_manager->UpdateRequestTokens(req_id_4, output_token_ids_4, output_token_ids_4.size() - 1, req_block_ids_4);
   EXPECT_TRUE(status.OK());
 
   // Swap in req 2.
   size_t swapin_need_block_num_2;
-  status = cache_manager->GetRequestNeededBlockNum(req_id_2, swapin_need_block_num_2);
+  status = cache_manager->GetRequestNeededBlockNumForOneNextToken(req_id_2, swapin_need_block_num_2);
   EXPECT_TRUE(status.OK());
 
   size_t swapin_block_num_2;
@@ -554,7 +557,7 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
 
   // Generate new token and update request.
   faked_token_generator->GenerateOneToken(1, output_token_ids);
-  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, req_block_ids);
+  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, output_token_ids.size() - 1, req_block_ids);
   EXPECT_TRUE(status.OK());
   int req_id_2 = 2;
   std::vector<int> dst_prefix16_tokens = output_token_ids;
@@ -631,7 +634,7 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   std::vector<int> output_token_ids;
-  status = cache_manager->UpdateRequestTokens(invalid_id, output_token_ids, req_block_ids);
+  status = cache_manager->UpdateRequestTokens(invalid_id, output_token_ids, 0, req_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   status = cache_manager->UpdateCachedRequestState(invalid_id, RequestState::REQUEST_STATE_WAITING);
@@ -640,7 +643,7 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   status = cache_manager->GetRequestFreeableBlockNum(invalid_id, unique_block_num);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
-  status = cache_manager->GetRequestNeededBlockNum(invalid_id, unique_block_num);
+  status = cache_manager->GetRequestNeededBlockNumForOneNextToken(invalid_id, unique_block_num);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   // Swap out this request.
