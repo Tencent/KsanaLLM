@@ -279,6 +279,41 @@ void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
       "Successfully Loaded KV cache scaling factors. Currently K and V are using the same scaling factors.");
 }
 
+size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                                       const BlockManagerConfig &block_manager_config) {
+  size_t node_layer_num = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
+  size_t token_size =
+      node_layer_num * (model_config.num_key_value_heads / model_config.tensor_para_size) * model_config.size_per_head;
+  size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
+  size_t block_dtype_size = 0ul;
+  block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
+
+  size_t cache_block_size = token_size * block_token_num * 2 * block_dtype_size;
+  KLLM_LOG_INFO << fmt::format("Init block num for key or value: ({} / {}) * ({} / {}) * {} = {}", node_layer_num, 1,
+                               model_config.num_key_value_heads, model_config.tensor_para_size,
+                               model_config.size_per_head, token_size);
+
+  KLLM_LOG_INFO << fmt::format("Init token size (bytes) of init block for both key and value: {} * {} * 2 * {} = {}",
+                               token_size, block_manager_config.device_allocator_config.block_token_num,
+                               GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype),
+                               cache_block_size);
+  return cache_block_size;
+}
+
+size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                                           const BlockManagerConfig &block_manager_config) {
+  return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
+}
+
+size_t Environment::GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                                      const BlockManagerConfig &block_manager_config) {
+  if (model_config.type == "deepseek_v3") {
+    return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
+  }
+
+  return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
+}
+
 Status Environment::ParseConfig(const std::string &config_file) {
   YamlReader yaml_reader;
   Status status = yaml_reader.LoadFile(config_file);
@@ -674,23 +709,10 @@ Status Environment::InitializeBlockManagerConfig() {
     pipeline_config_.upper_layer_idx = model_configs_.begin()->second.num_layer - 1;
   }
 
-  size_t node_layer_num = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
-  size_t token_size = (node_layer_num / GetPipeLineParallelSize()) *
-                      (model_config.num_key_value_heads / GetTensorParallelSize()) * model_config.size_per_head;
-  size_t block_token_num = block_manager_config_.device_allocator_config.block_token_num;
-  size_t block_dtype_size = 0ul;
-  block_dtype_size = GetTypeSize(block_manager_config_.device_allocator_config.kv_cache_dtype);
-
-  block_manager_config_.host_allocator_config.block_size = token_size * block_token_num * 2 * block_dtype_size;
-  block_manager_config_.device_allocator_config.block_size = token_size * block_token_num * 2 * block_dtype_size;
-
-  KLLM_LOG_INFO << fmt::format("Init block num for key or value: ({} / {}) * ({} / {}) * {} = {}", node_layer_num,
-                               GetPipeLineParallelSize(), model_config.num_key_value_heads, GetTensorParallelSize(),
-                               model_config.size_per_head, token_size);
-
-  KLLM_LOG_INFO << fmt::format("Init token size (bytes) of init block for both key and value: {} * {} * 2 * {} = {}",
-                               token_size, block_token_num, block_dtype_size,
-                               block_manager_config_.device_allocator_config.block_size);
+  // Determine block size.
+  size_t cache_block_size = GetCacheBlockSize(model_config, pipeline_config_, block_manager_config_);
+  block_manager_config_.host_allocator_config.block_size = cache_block_size;
+  block_manager_config_.device_allocator_config.block_size = cache_block_size;
 
   block_manager_config_.host_allocator_config.device = MemoryDevice::MEMORY_HOST;
   block_manager_config_.device_allocator_config.device = MemoryDevice::MEMORY_DEVICE;

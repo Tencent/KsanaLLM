@@ -375,6 +375,16 @@ class Environment {
   // Parse model config from GGUF file.
   Status ParseModelConfigFromGGUF(const std::string &meta_file_path, ModelConfig &model_config);
 
+  // Get block size in bytes.
+  size_t GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                           const BlockManagerConfig &block_manager_config);
+
+  size_t GetCommonBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                            const BlockManagerConfig &block_manager_config);
+
+  size_t GetDeepSeekV3BlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                                const BlockManagerConfig &block_manager_config);
+
  private:
   // The model list that should be loaded.
   std::unordered_map<std::string, ModelConfig> model_configs_;
