@@ -197,6 +197,10 @@ class BuildExt(build_ext_orig):
                     src_dir = cwd / "src" / "endpoints_impl" / endpoint
                     dst_dir = extdir.parent / "ksana_llm" / "triton_backend"
                     shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+
+                    src_conf = cwd / "examples" /  "ksana_llm.yaml"
+                    dst_conf = extdir.parent / "ksana_llm/triton_backend/config/ksana_llm/1/ksana_llm.yaml"
+                    shutil.copyfile(src_conf, dst_conf)
                 else:
                     # For other endpoints, copy the 'rpc_config' directory
                     src_dir = cwd / "src" / "endpoints_impl" / endpoint / "rpc_config"
