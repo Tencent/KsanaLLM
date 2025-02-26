@@ -61,8 +61,6 @@ class LlamaNvidiaAssembleLastTokenTestSuit : public NvidiaTestSuitBase {
 };
 
 TEST_F(LlamaNvidiaAssembleLastTokenTestSuit, HalfCommonTest) {
-  ids_lens.clear();
-  ids_lens.resize(batch_size + 1, 0ul);
   // input batch size is 2
   // prompt 1 tensor shape [2, 4096]
   // [[0.1, 0.2, ..., 409.6],
@@ -79,24 +77,21 @@ TEST_F(LlamaNvidiaAssembleLastTokenTestSuit, HalfCommonTest) {
   BufferMeta ref_output_meta =
       CreateBuffer<half>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size), hidden_units});
 
-  BufferMeta ids_offsets =
-      CreateBuffer<size_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size + 1), hidden_units});
-  BufferMeta prefix_offsets =
-      CreateBuffer<size_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size + 1), hidden_units}, true, 0);
+  BufferMeta ids_index = CreateBuffer<size_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size), hidden_units});
 
+  ids_lens.assign(batch_size, 0ul);
   size_t total_ids_num = 0ul;
   for (int32_t prompt_id = 0; prompt_id < input_prompt_num; ++prompt_id) {
-    ids_lens[prompt_id + 1] = ids_lens[prompt_id] + input_prompt_token_ids[prompt_id].size();
+    ids_lens[prompt_id] = total_ids_num + input_prompt_token_ids[prompt_id].size() - 1;
     total_ids_num += input_prompt_token_ids[prompt_id].size();
   }
-  CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(reinterpret_cast<size_t*>(ids_offsets.data_ptr), ids_lens.data(),
+  CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(reinterpret_cast<size_t*>(ids_index.data_ptr), ids_lens.data(),
                                      sizeof(size_t) * ids_lens.size(), cudaMemcpyHostToDevice));
   PrepareInputsOutputs<half>(input_meta, ref_output_meta, total_ids_num);
   CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 
   AssembleLastToken(reinterpret_cast<const half*>(input_meta.data_ptr),
-                    reinterpret_cast<const size_t*>(ids_offsets.data_ptr),
-                    reinterpret_cast<const size_t*>(prefix_offsets.data_ptr), batch_size, hidden_units,
+                    reinterpret_cast<const size_t*>(ids_index.data_ptr), batch_size, hidden_units,
                     reinterpret_cast<half*>(output_meta.data_ptr), stream);
   CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 

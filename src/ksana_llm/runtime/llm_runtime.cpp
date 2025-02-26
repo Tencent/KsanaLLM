@@ -19,12 +19,6 @@
 #include "ksana_llm/utils/status.h"
 
 namespace ksana_llm {
-
-template <typename Key, typename Value, typename T>
-inline Value& GetMapValue(std::unordered_map<Key, Value>& m, const Key& key, T&& default_value) {
-  return m.emplace(key, std::forward<T>(default_value)).first->second;
-}
-
 LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::shared_ptr<Context> context)
     : batch_schedule_config_(batch_scheduler_config), context_(context) {
   worker_group_ =
@@ -41,6 +35,13 @@ void LlmRuntime::SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_ma
   cache_manager_ = cache_manager;
 }
 
+void LlmRuntime::SetDraftGenerator(std::shared_ptr<DraftGeneratorInterface> draft_generator) {
+  if (draft_generator_ != nullptr) {
+    KLLM_LOG_WARNING << "draft_generator already exists, currently only supports one, will replace the previous one";
+  }
+  draft_generator_ = draft_generator;
+}
+
 #ifdef ENABLE_CUDA
 // In a CUDA environment, it's necessary to compute perfill and decode together.
 // Therefore, kGroupStageMap is required to map to a single stage for synchronized processing.
@@ -55,16 +56,11 @@ void LlmRuntime::BuildForwardRequests(
     std::vector<std::shared_ptr<InferRequest>>& reqs,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs) {
   int logits_offset = 0;
-  for (size_t i = 0; i < reqs.size(); ++i) {
-    std::shared_ptr<InferRequest>& req_ptr = reqs[i];
+  for (auto& req_ptr : reqs) {
     req_ptr->step += 1;
     req_ptr->logits_offset = logits_offset;
-    // When the logits_custom_length is greater than 0, the size of logits to be calculated is logits_custom_length.
-    if (req_ptr->logits_custom_length > 0) {
-      logits_offset += req_ptr->logits_custom_length;
-    } else {
-      logits_offset++;
-    }
+    logits_offset += req_ptr->sampling_token_num;
+
     ModelInstance* key = req_ptr->model_instance.get();
     InferStage grouped_stage = kGroupStageMap[req_ptr->infer_stage];
 
@@ -82,11 +78,13 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.step = req_ptr->step;
     forward_req.kv_cached_token_num = req_ptr->kv_cached_token_num;
     forward_req.logits_custom_length = req_ptr->logits_custom_length;
+    forward_req.sampling_token_num = req_ptr->sampling_token_num;
     forward_req.kv_cache_ptrs = req_ptr->GetBlockPtrs();
     forward_req.logits_buf = req_ptr->GetLogitsPtr();
     forward_req.logits_offset = req_ptr->logits_offset;
     forward_req.request_target = &req_ptr->request_target;
     forward_req.response = &req_ptr->response;
+    forward_req.draft_token_num = req_ptr->draft_tokens.size();
     forward_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
     forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
     forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
@@ -325,8 +323,10 @@ void LlmRuntime::BuildSamplingRequest(std::vector<std::shared_ptr<InferRequest>>
     sampling_req.req_id = req_ptr->req_id;
     sampling_req.logits_custom_length = req_ptr->logits_custom_length;
     sampling_req.input_tokens = &(req_ptr->input_tokens);
-    sampling_req.generated_tokens = &(req_ptr->generated_tokens_in_step);
-    sampling_req.generated_tokens->clear();
+    sampling_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
+    sampling_req.sampling_token_num = req_ptr->sampling_token_num;
+    sampling_req.sampling_result_tokens = &(req_ptr->sampling_result_tokens);
+    sampling_req.sampling_result_tokens->clear();
     sampling_req.response = &(req_ptr->response);
     sampling_req.request_target = &(req_ptr->request_target);
     sampling_req.logprobs = &(req_ptr->logprobs);
@@ -375,6 +375,44 @@ Status LlmRuntime::Sampling(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   });
 
   return result_status;
+}
+
+void LlmRuntime::CollectNewTokens(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+  for (auto& req : reqs) {
+    if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
+      KLLM_LOG_ERROR << fmt::format("req {} samping_result_tokens.size = {}, draft_tokens.size = {}", req->req_id,
+                                    req->sampling_result_tokens.size(), req->draft_tokens.size());
+      continue;
+    }
+
+    // Check which tokens are predicted correctly.
+    size_t draft_hit_num = 0;
+    for (size_t i = 0; i < req->draft_tokens.size(); ++i) {
+      if (req->sampling_result_tokens[i] == req->draft_tokens[i]) {
+        // stop if stop token
+        if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
+                      req->draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
+          break;
+        }
+        ++draft_hit_num;
+      }
+    }
+    req->accepted_tokens.swap(req->draft_tokens);
+    req->accepted_tokens.resize(draft_hit_num);
+    req->generated_token = req->sampling_result_tokens[draft_hit_num];  // only kStepGenerateTokenNum(1) token now
+    req->sampling_result_tokens.clear();
+  }
+}
+
+void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+  for (auto& req : reqs) {
+    // TODO(lijiajieli): get draft from MTP result
+
+    // generate draft by trie
+    if (draft_generator_ != nullptr) {
+      draft_generator_->GenerateDraft(*req);
+    }
+  }
 }
 
 Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
@@ -431,6 +469,9 @@ Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
   // Sampling only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
     Sampling(schedule_output->running_reqs);
+    CollectNewTokens(schedule_output->running_reqs);
+    // MTP->Forward(xxx);
+    GenerateDraftToken(schedule_output->running_reqs);
   }
 
   return Status();

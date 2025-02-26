@@ -16,9 +16,6 @@ class ModelOutput {
   ModelOutput(size_t max_batch_size, size_t vocab_size, int rank, std::shared_ptr<Context> context);
   ~ModelOutput();
 
-  void CopyToLogistBuffer(const size_t batch_size, std::vector<ForwardRequest>& forward_reqs,
-                          std::vector<Tensor>& logits_float);
-
  public:
   // Whether the compute is ready for output.
   Event compute_ready_event;

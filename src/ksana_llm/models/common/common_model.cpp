@@ -40,6 +40,8 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   GetBlockManager()->SetDeviceId(rank_);
 
   prefix_caching_enabled_ = Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled();
+  speculative_decoding_enabled_ = Singleton<Environment>::GetInstance()->IsSpeculativeDecodingEnabled();
+
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
   model_run_config_ = model_run_config;
@@ -283,19 +285,24 @@ Status CommonModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weight)
 
 template <typename T>
 Status CommonModel<T>::AddAttentionPrefixCache() {
-  // Before MMHA inference, retrieve the key-value pairs (k, v) from the Prefix Cache Block
-  // and populate them into the mmha prefix input tensor.
-  auto& mmha_origin_input = hidden_buffer_0_[0];
-  auto& mmha_prefix_input = hidden_buffer_1_[0];
-  size_t total_token_num = 0;
-  size_t dtype_size = GetTypeSize(mmha_origin_input.dtype);
-  size_t size_per_token = mmha_origin_input.shape[1] * dtype_size;
+  // The input shape for Flash Attention must match the actual token_num, which includes the lengths of both prefix and
+  // speculative tokens
+  // The mmha_prefix_input reserves space for all tokens. Here, the tokens from mmha_origin_input are copied to their
+  // corresponding positions in mmha_prefix_input. For the remaining tokens in mmha_prefix_input, their key-value (KV)
+  // pairs will be copied from the KV cache during Flash Attention, while the query (Q) can remain unused.
+  const auto& mmha_origin_input = hidden_buffer_0_[0];  // [token_num_without_prefix, hidden]
+  auto& mmha_prefix_input = hidden_buffer_1_[0];        // [token_num_with_prefix, hidden]
+  size_t total_token_num = 0;                           // 包含prefix、speculate的实际token总数
+  const size_t dtype_size = GetTypeSize(mmha_origin_input.dtype);
+  const size_t size_per_token = mmha_origin_input.shape[1] * dtype_size;
   for (size_t idx = 0; idx < model_input_->batch_size; ++idx) {
-    size_t src_offset = (model_input_->input_offset_list[idx] - model_input_->input_prefix_list[idx]) * size_per_token;
-    size_t input_length = model_input_->input_offset_list[idx + 1] - model_input_->input_offset_list[idx];
-    size_t prefix_length = model_input_->input_prefix_list[idx + 1] - model_input_->input_prefix_list[idx];
-    size_t copy_size = (input_length - prefix_length) * size_per_token;
-    size_t dst_offset = (model_input_->input_offset_list[idx] + prefix_length) * size_per_token;
+    const size_t src_offset =
+        (model_input_->input_offset_list[idx] - model_input_->input_prefix_list[idx]) * size_per_token;
+    const size_t input_length = model_input_->input_offset_list[idx + 1] - model_input_->input_offset_list[idx];
+    const size_t prefix_length = model_input_->input_prefix_list[idx + 1] - model_input_->input_prefix_list[idx];
+    const size_t copy_size = (input_length - prefix_length) * size_per_token;
+    const size_t dst_offset = (model_input_->input_offset_list[idx] + prefix_length) * size_per_token;
+    // The single token is located in the latter half; copy it all at once and then exit
     if (idx >= model_input_->multi_token_request_num && model_input_->single_token_request_num > 0) {
       MemcpyAsync(shared_buffer_[0].GetPtr<void>(), mmha_origin_input.GetPtr<void>() + src_offset,
                   copy_size * model_input_->single_token_request_num, MEMCPY_DEVICE_TO_DEVICE,
@@ -304,6 +311,7 @@ Status CommonModel<T>::AddAttentionPrefixCache() {
       total_token_num += model_input_->single_token_request_num;
       break;
     }
+    // Copy multi tokens
     MemcpyAsync(mmha_prefix_input.GetPtr<void>() + dst_offset, mmha_origin_input.GetPtr<void>() + src_offset, copy_size,
                 MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
     total_token_num += input_length;
@@ -359,7 +367,9 @@ Status CommonModel<T>::RemoveAttentionPrefixCache() {
 
 template <typename T>
 Status CommonModel<T>::FlashAttentionForward(const int layer_idx) {
-  bool reuse_prefix_caching = prefix_caching_enabled_;
+  // Flash Attention requires the input shape to match the actual token length. When dealing with prefix_cache or
+  // speculative decoding, it is necessary to first fill in the missing parts
+  const bool reuse_prefix_caching = prefix_caching_enabled_ || speculative_decoding_enabled_;
 
 #ifndef ENABLE_FLASH_ATTN_WITH_CACHE
   if (reuse_prefix_caching) {
@@ -882,7 +892,7 @@ Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weig
 template <typename T>
 Status CommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                        std::vector<ForwardRequest>& forward_reqs) {
-  bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
+  const bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
 
   // CPU embedding lookup
   // The output is stored in `residual_buffer_` for residual connection in common decoder.
@@ -914,7 +924,7 @@ Status CommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& b
 
 template <typename T>
 Status CommonModel<T>::LayerForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight) {
-  bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
+  const bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
 
   if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
     for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
@@ -962,24 +972,16 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
     }
   }
 
-  // assemble last token
-  // The input is stored in `residual_buffer_`.
-  if (model_input_->use_logits_custom_length) {
-    STATUS_CHECK_RETURN(
-        assemble_last_token_layer_->Forward({residual_buffer_[0], model_input_->logits_custom_length_uint64_tensor,
-                                             model_input_->logits_length_prefix_uint64_tensor},
-                                            hidden_buffer_0_));
-  } else {
+// assemble last token
+// The input is stored in `residual_buffer_`.
 #ifdef ENABLE_CUDA
-    STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
-        {residual_buffer_[0], model_input_->input_offset_uint64_tensor, model_input_->input_prefix_uint64_tensor},
-        hidden_buffer_0_));
+  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward({residual_buffer_[0], model_input_->logits_idx_uint64_tensor},
+                                                          hidden_buffer_0_));
 #elif defined(ENABLE_ACL)
-    STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
-        {residual_buffer_[0], model_input_->last_token_index_tensor, model_input_->input_prefix_uint64_tensor},
-        hidden_buffer_0_));
+  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
+      {residual_buffer_[0], model_input_->last_token_index_tensor, model_input_->input_prefix_uint64_tensor},
+      hidden_buffer_0_));
 #endif
-  }
 
   // lm_head
   Tensor lm_head_weight = base_weight->GetModelWeights("lm_head.weight");

@@ -125,9 +125,9 @@ TEST_F(BatchSchedulerEnvironmentSimulatorTest, BasicTokenGenerationTest) {
   for (int i = 0; i < max_output_step; i++) {
     std::vector<std::shared_ptr<InferRequest>> scheduled_reqs;
     for (auto& req : infer_reqs) {
-      if (req->generated_tokens_in_step.size() > 0) {
-        req->output_tokens.push_back(req->generated_tokens_in_step.back());
-        req->generated_tokens_in_step.clear();
+      if (req->sampling_result_tokens.size() > 0) {
+        req->output_tokens.push_back(req->sampling_result_tokens.back());
+        req->sampling_result_tokens.clear();
       }
       req->forwarding_tokens = req->output_tokens;
       if (!env_simulator->IsRequestFinished(req)) {
@@ -141,8 +141,8 @@ TEST_F(BatchSchedulerEnvironmentSimulatorTest, BasicTokenGenerationTest) {
     for (auto req : scheduled_reqs) {
       KLLM_LOG_DEBUG << "Step " << i << ": req_id:" << req->req_id
                      << ", output_token.size()=" << req->output_tokens.size()
-                     << ", generated_tokens_in_step.size()=" << req->generated_tokens_in_step.size()
-                     << ", generated_tokens_in_step token= " << req->generated_tokens_in_step.back();
+                     << ", sampling_result_tokens.size()=" << req->sampling_result_tokens.size()
+                     << ", sampling_result_tokens token= " << req->sampling_result_tokens.back();
     }
   }
 
@@ -229,9 +229,9 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
       for (auto it = running_reqs.begin(); it != running_reqs.end();) {
         // Update request status
         auto& req = *it;
-        if (req->generated_tokens_in_step.size() > 0) {
-          req->output_tokens.push_back(req->generated_tokens_in_step.back());
-          req->generated_tokens_in_step.clear();
+        if (req->sampling_result_tokens.size() > 0) {
+          req->output_tokens.push_back(req->sampling_result_tokens.back());
+          req->sampling_result_tokens.clear();
         }
         if (env_simulator_->IsRequestFinished(req)) {
           ClearRequestAfterFinished(req);

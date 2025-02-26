@@ -58,7 +58,6 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, s
   MemcpyAsync(device_output_tokens_ptrs_, host_device_output_tokens_ptrs.data(), sizeof(uint32_t*) * max_batch_size,
               MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
 
-  host_offset_.resize(max_batch_size);
   host_topKs_.resize(max_batch_size);
   host_topPs_.resize(max_batch_size);
   host_temperatures_.resize(max_batch_size);
@@ -83,7 +82,7 @@ void Sampler::ApplyRepetitionPenalty(float* logits, std::vector<int>* input_toke
   // inv_repetition_penalties_ is filled with 1.0f
   std::fill(inv_repetition_penalties_.begin(), inv_repetition_penalties_.end(), 1.0f);
   // If a token has appeared before, repetition_penalties is inv_repetition_penalty.
-  float inv_repetition_penalty = 1.0f / repetition_penalty;
+  const float inv_repetition_penalty = 1.0f / repetition_penalty;
   for (size_t i = 0; i < input_tokens->size(); ++i) {
     inv_repetition_penalties_[input_tokens->at(i)] = inv_repetition_penalty;
   }
@@ -101,13 +100,12 @@ void Sampler::ApplyRepetitionPenalty(float* logits, std::vector<int>* input_toke
 
 void Sampler::GetNgrams(const int ngram_size, const int cur_output_size, const std::vector<int>* output_tokens,
                         NgramDict* ngram_dict) {
-  if (ngram_dict == nullptr) {
-    KLLM_THROW("The ngram_dict cannot be nullptr");
-  }
-  std::vector<std::vector<int>> ngrams;
   if (!ngram_dict->empty()) {
     return;
-  }  // for tokens recompute
+  }
+
+  std::vector<std::vector<int>> ngrams;
+  // for tokens recompute
   for (int i = 0; i <= cur_output_size - ngram_size; ++i) {
     std::vector<int> sub_ngram(output_tokens->begin() + i, output_tokens->begin() + i + ngram_size);
     ngrams.push_back(sub_ngram);
@@ -120,9 +118,9 @@ void Sampler::GetNgrams(const int ngram_size, const int cur_output_size, const s
   }
 }
 
-void Sampler::BanRepeatTokens(float* logits, const int ngram_size, const int input_tokens_size,
-                              const int cur_output_size, const std::vector<int>* output_tokens, NgramDict* ngram_dict,
-                              const int vocab_size, Stream& stream) {
+void Sampler::BanRepeatTokens(float* logits, const int ngram_size, const int cur_output_size,
+                              const std::vector<int>* output_tokens, NgramDict* ngram_dict, const int vocab_size,
+                              Stream& stream) {
   std::vector<int> repeat_ids;
   int start_idx = cur_output_size - ngram_size + 1;
   std::vector<int> ngram_idx(output_tokens->begin() + start_idx, output_tokens->begin() + cur_output_size);
@@ -164,8 +162,7 @@ void Sampler::NoRepeatNgramProcessor(float* logits, const int ngram_size, const 
     int last_elem = sub_ngram.back();
     (*ngram_dict)[ngram_excluding_last].push_back(last_elem);
   }
-  BanRepeatTokens(logits, ngram_size, input_tokens_size, cur_output_size, output_tokens, ngram_dict, vocab_size,
-                  stream);
+  BanRepeatTokens(logits, ngram_size, cur_output_size, output_tokens, ngram_dict, vocab_size, stream);
 }
 
 void Sampler::EncoderNoRepeatNgramProcessor(float* logits, const int ngram_size, const int input_tokens_size,
@@ -181,8 +178,7 @@ void Sampler::EncoderNoRepeatNgramProcessor(float* logits, const int ngram_size,
     KLLM_LOG_DEBUG << "for input tokens no repeat ngram sample";
     GetNgrams(ngram_size, cur_output_size, output_tokens, ngram_dict);
   }
-  BanRepeatTokens(logits, ngram_size, input_tokens_size, cur_output_size, output_tokens, ngram_dict, vocab_size,
-                  stream);
+  BanRepeatTokens(logits, ngram_size, cur_output_size, output_tokens, ngram_dict, vocab_size, stream);
 }
 
 void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_reqs,
@@ -191,9 +187,13 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
   StreamSynchronize(stream);
   copy_probs_after_synchronize();
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
-    sampling_reqs[i].generated_tokens->push_back(host_output_tokens_[host_offset_[i]]);
+    auto& req = sampling_reqs[i];
+    req.sampling_result_tokens->insert(req.sampling_result_tokens->end(),
+                                       host_output_tokens_.begin() + req.logits_offset,
+                                       host_output_tokens_.begin() + req.logits_offset + req.sampling_token_num);
+
     if (!probs_output[i].empty()) {
-      PythonTensor& ret_tensor = (*sampling_reqs[i].response)["logits"];
+      PythonTensor& ret_tensor = (*req.response)["logits"];
       ret_tensor.shape = {probs_output[i].size()};
       ret_tensor.dtype = GetTypeString(TYPE_FP32);
       ret_tensor.data.resize(probs_output[i].size() * sizeof(float));
@@ -304,27 +304,25 @@ Status Sampler::PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sa
   sampling_devide_parameter.logits_softmax = false;
   sampling_devide_parameter.do_sampling = false;
 
-  int req_index = 0;
-  for (auto& sampling_req : sampling_reqs) {
+  for (size_t req_index = 0; req_index < sampling_reqs.size(); ++req_index) {
+    const auto& sampling_req = sampling_reqs[req_index];
     SamplingConfig* sampling_config = sampling_req.sampling_config;
     STATUS_CHECK_RETURN(sampling_config->VerifyArgs());
     sampling_devide_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
     sampling_devide_parameter.do_sampling |= sampling_req.logits_custom_length == 0;
-    // If logits_custom_length is used, there are logits_custom_length logits that need to be calculated.
-    int sampling_bs = (sampling_req.logits_custom_length > 0 ? sampling_req.logits_custom_length : 1);
-    sampling_devide_parameter.bs += sampling_bs;
+    // In cases of logits_custom_length and speculative decoding, a single request may correspond to multiple logits
+    sampling_devide_parameter.bs += sampling_req.sampling_token_num;
     float* logits = sampling_req.logits_buf[rank_];
     if (device_logits != logits && device_logits != nullptr) {
       return Status(RET_SEGMENT_FAULT, "sampling for different logits not implemented");
     }
     device_logits = logits;
     sampling_devide_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
-    size_t offset = sampling_req.logits_offset;
+    const size_t offset = sampling_req.logits_offset;
     if (offset >= batch_schedule_config_.max_batch_size) {
       return Status(RET_SEGMENT_FAULT, "sampling check sampling_req.logits_offset >= max_batch_size");
     }
-    host_offset_[req_index] = offset;
-    for (int sampling_index = 0; sampling_index < sampling_bs; sampling_index++) {
+    for (int sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
       host_topKs_[offset + sampling_index] = sampling_config->topk;
       host_topPs_[offset + sampling_index] = sampling_config->topp;
       host_temperatures_[offset + sampling_index] = sampling_config->temperature;
@@ -338,21 +336,20 @@ Status Sampler::PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sa
 
     const int vocab_size = batch_schedule_config_.max_vocab_size;
     if (sampling_config->repetition_penalty != 1.0f) {
-      ApplyRepetitionPenalty(logits + req_index * vocab_size, sampling_req.input_tokens, sampling_req.generated_tokens,
-                             vocab_size, sampling_config->repetition_penalty, stream);
+      ApplyRepetitionPenalty(logits + req_index * vocab_size, sampling_req.input_tokens,
+                             sampling_req.sampling_result_tokens, vocab_size, sampling_config->repetition_penalty,
+                             stream);
     }
 
     const int input_tokens_size = sampling_req.input_tokens->size();
     if (sampling_config->no_repeat_ngram_size > 0) {
       NoRepeatNgramProcessor(logits + req_index * vocab_size, sampling_config->no_repeat_ngram_size, input_tokens_size,
-                             sampling_req.generated_tokens, sampling_req.ngram_dict, vocab_size, stream);
+                             sampling_req.forwarding_tokens, sampling_req.ngram_dict, vocab_size, stream);
     } else if (sampling_config->encoder_no_repeat_ngram_size > 0) {
       EncoderNoRepeatNgramProcessor(logits + req_index * vocab_size, sampling_config->encoder_no_repeat_ngram_size,
-                                    input_tokens_size, sampling_req.generated_tokens, sampling_req.ngram_dict,
+                                    input_tokens_size, sampling_req.forwarding_tokens, sampling_req.ngram_dict,
                                     vocab_size, stream);
     }
-
-    req_index++;
   }
 
   // top_p and temperature are applyed on the logits after softmax.

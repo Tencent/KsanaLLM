@@ -29,8 +29,14 @@ struct ForwardRequest {
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;
 
+  size_t sampling_token_num = 1;
+
   // Multimodal rotary position embedding offset, this points to the corresponding member in infer_request.
   int64_t* mrotary_embedding_pos_offset = nullptr;
+
+  // TODO(lijiajieli): This value can be obtained through kv_cached_token_num, but kv_cached_token_num may have errors
+  // in the prefix/flexible case and needs to be optimized.
+  size_t draft_token_num = 0;
 
   // forwarding_tokens contains tokens used in forwarding step. There are two parts:
   // 1. tokens have kv-caches, kv_cached_token_num is the number

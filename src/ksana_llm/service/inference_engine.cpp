@@ -12,6 +12,7 @@
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/periphery/version_reporter.h"
 #include "ksana_llm/profiler/reporter.h"
+#include "ksana_llm/runtime/draft_generator/demo_generator.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/ret_code.h"
@@ -170,6 +171,13 @@ Status InferenceEngine::Initialize() {
   // Create llm runtime
   llm_runtime_ = std::make_shared<LlmRuntime>(batch_scheduler_config, context_);
   llm_runtime_->SetCacheManager(cache_manager_);
+#ifdef ENABLE_CUDA
+  // create draft generator for speculative decoding
+  if (batch_scheduler_config.enable_speculative_decoding) {
+    auto draft_generator = std::make_shared<DemoGenerator>();
+    llm_runtime_->SetDraftGenerator(draft_generator);
+  }
+#endif
 
   batch_manager_->SetBatchScheduler(batch_scheduler_);
   batch_manager_->SetLlmRuntime(llm_runtime_);

@@ -8,6 +8,7 @@
 
 #include "ksana_llm/cache_manager/cache_manager_interface.h"
 #include "ksana_llm/data_hub/schedule_output.h"
+#include "ksana_llm/runtime/draft_generator/draft_generator_interface.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/runtime/infer_request.h"
 #include "ksana_llm/runtime/threadpool.h"
@@ -29,6 +30,9 @@ class LlmRuntime {
 
   // Set cache manager, used to operate the kv cache block.
   void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager);
+
+  // Set draft generator
+  void SetDraftGenerator(std::shared_ptr<DraftGeneratorInterface> draft_generator);
 
   // Execute one schedule output in parallel.
   // epilogue is used only for distributed master node, to process lm head and sampler.
@@ -73,6 +77,10 @@ class LlmRuntime {
       std::unordered_map<ModelInstance *, std::unordered_map<InferStage, std::vector<ForwardRequest>>> &grouped_reqs,
       bool epilogue);
 
+  void CollectNewTokens(std::vector<std::shared_ptr<InferRequest>> &reqs);
+
+  void GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>> &reqs);
+
  private:
   BatchSchedulerConfig batch_schedule_config_;
 
@@ -87,6 +95,8 @@ class LlmRuntime {
 
   // The sampler instance on every device.
   std::vector<std::shared_ptr<Sampler>> samplers_;
+
+  std::shared_ptr<DraftGeneratorInterface> draft_generator_ = nullptr;
 
   // Threadpool used to metrics report.
   std::shared_ptr<ThreadPool> threadpool_ = nullptr;

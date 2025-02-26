@@ -40,7 +40,7 @@ class Sampler {
   void GetNgrams(const int ngram_size, const int cur_output_size, const std::vector<int>* output_tokens,
                  NgramDict* ngram_dict);
 
-  void BanRepeatTokens(float* logits, const int ngram_size, const int input_tokens_size, const int cur_output_size,
+  void BanRepeatTokens(float* logits, const int ngram_size, const int cur_output_size,
                        const std::vector<int>* output_tokens, NgramDict* ngram_dict, const int vocab_size,
                        Stream& stream);
 
@@ -68,9 +68,7 @@ class Sampler {
   float* device_prob_;
   float** device_prob_ptrs_;
   RandState* device_curandstates_{nullptr};
-
   std::vector<int> host_output_tokens_;
-  std::vector<uint32_t> host_offset_;
   std::vector<int> host_topKs_;
   std::vector<float> host_topPs_;
   std::vector<float> host_temperatures_;

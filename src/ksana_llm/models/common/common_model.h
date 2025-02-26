@@ -97,6 +97,9 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
   // Whether auto prefix caching is enabled.
   bool prefix_caching_enabled_;
 
+  // Check if speculative decoding is enabled
+  bool speculative_decoding_enabled_;
+
   // The model config.
   ModelConfig model_config_;
 

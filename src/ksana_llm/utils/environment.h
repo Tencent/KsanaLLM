@@ -18,6 +18,7 @@
 #include "ksana_llm/utils/status.h"
 
 namespace ksana_llm {
+constexpr size_t kStepGenerateTokenNum = 1;  // The number of tokens that the model generated at each step
 
 struct RoPEScalingFactor {
   std::string type{"default"};
@@ -186,6 +187,8 @@ struct BatchSchedulerConfig {
   // process the entire input at once. Adjusting this parameter can help balance inference speed and resource
   // consumption, especially when dealing with long texts.
   size_t split_fuse_token_num = 0;
+
+  bool enable_speculative_decoding = false;
 };
 
 struct AllocatorConfig {
@@ -334,6 +337,8 @@ class Environment {
 
   // Whether the flexible caching is enabled.
   bool IsFlexibleCachingEnabled();
+
+  bool IsSpeculativeDecodingEnabled();
 
   // Get the config of block manager.
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);

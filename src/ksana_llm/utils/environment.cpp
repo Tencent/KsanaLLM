@@ -367,6 +367,8 @@ Status Environment::ParseConfig(const std::string &config_file) {
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.preempt_mode", 0));
   batch_scheduler_config_.split_fuse_token_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.split_fuse_token_num", 0);
+  batch_scheduler_config_.enable_speculative_decoding = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_speculative_decoding", false);
 
   // Read block manager config.
   block_manager_config_.host_allocator_config.block_token_num =
@@ -393,6 +395,12 @@ Status Environment::ParseConfig(const std::string &config_file) {
   cache_manager_config_.tensor_para_size = tensor_parallel_size_;
   cache_manager_config_.enable_prefix_caching =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_auto_prefix_cache", false);
+#ifdef ENABLE_ACL
+  if (cache_manager_config_.enable_prefix_caching) {
+    cache_manager_config_.enable_prefix_caching = false;
+    KLLM_LOG_WARNING << "prefix caching not support NPU, will change enable_prefix_caching as false";
+  }
+#endif
   // TODO(zakwang): Implement support for cases where prefix caching is disabled while split_fuse_token_num is non-zero.
   if (batch_scheduler_config_.split_fuse_token_num != 0 && !cache_manager_config_.enable_prefix_caching) {
     KLLM_LOG_WARNING << "While prefix caching is disabled，split_fuse_token_num will always be disabled. So set "
@@ -778,5 +786,7 @@ Status Environment::GetProfilerConfig(ProfilerConfig &profiler_config) {
 bool Environment::IsPrefixCachingEnabled() { return cache_manager_config_.enable_prefix_caching; }
 
 bool Environment::IsFlexibleCachingEnabled() { return cache_manager_config_.min_flexible_cache_num > 0; }
+
+bool Environment::IsSpeculativeDecodingEnabled() { return batch_scheduler_config_.enable_speculative_decoding; }
 
 }  // namespace ksana_llm

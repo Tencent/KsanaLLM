@@ -19,16 +19,4 @@ ModelOutput::~ModelOutput() {
   EventDestroy(compute_ready_event);
 }
 
-void ModelOutput::CopyToLogistBuffer(const size_t batch_size, std::vector<ForwardRequest>& forward_reqs,
-                                     std::vector<Tensor>& logits_float) {
-  EventRecord(compute_ready_event, context_->GetComputeStreams()[rank_]);
-  StreamWaitEvent(context_->GetD2DStreams()[rank_], compute_ready_event);
-  // Copy to logits buf
-  float* logits_ptr = logits_float[0].GetPtr<float>();
-  float* logits_dst = forward_reqs[0].logits_buf[rank_] + forward_reqs[0].logits_offset * vocab_size_;
-  MemcpyAsync(logits_dst, logits_ptr, batch_size * vocab_size_ * sizeof(float), MEMCPY_DEVICE_TO_DEVICE,
-              context_->GetD2DStreams()[rank_]);
-  StreamSynchronize(context_->GetD2DStreams()[rank_]);
-}
-
 }  // namespace ksana_llm

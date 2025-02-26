@@ -121,6 +121,7 @@ class LlamaTest : public testing::Test {
     std::vector<int> input_ids = {233, 1681};
     forward.forwarding_tokens = &input_ids;
     forward.sampling_config = &sampling_config;
+    forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_buf.resize(1);
@@ -177,10 +178,11 @@ class LlamaTest : public testing::Test {
     NgramDict ngram_dict;
     std::vector<std::vector<std::pair<int, float>>> logprobs;
     std::vector<float> prompt_probs;
-    std::vector<int> generated_tokens;
+    std::vector<int> sampling_result_tokens;
     sample_req.input_tokens = &input_ids;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
-    sample_req.generated_tokens = &generated_tokens;
+    sample_req.sampling_token_num = 1;
+    sample_req.sampling_result_tokens = &sampling_result_tokens;
     sample_req.logprobs = &logprobs;
     sample_req.ngram_dict = &ngram_dict;
     sample_req.logits_buf = forward_reqs[0].logits_buf;
@@ -192,9 +194,9 @@ class LlamaTest : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(29871, generated_tokens[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens[0]);
-    generated_tokens.clear();
+    EXPECT_EQ(29871, sampling_result_tokens[0]);
+    (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
+    sampling_result_tokens.clear();
     for (auto &forward_req : forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
@@ -202,9 +204,9 @@ class LlamaTest : public testing::Test {
     // Decode
     EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(29896, generated_tokens[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens[0]);
-    generated_tokens.clear();
+    EXPECT_EQ(29896, sampling_result_tokens[0]);
+    (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
+    sampling_result_tokens.clear();
     for (auto &forward_req : forward_reqs) {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
@@ -212,9 +214,9 @@ class LlamaTest : public testing::Test {
 #ifdef ENABLE_CUDA
     EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(29929, generated_tokens[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens[0]);
-    generated_tokens.clear();
+    EXPECT_EQ(29929, sampling_result_tokens[0]);
+    (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
+    sampling_result_tokens.clear();
 #endif
 
     EventRecord(start, context_->GetComputeStreams()[device_id]);
@@ -238,6 +240,7 @@ class LlamaTest : public testing::Test {
     std::vector<int> prompt_probs_input_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     forward.forwarding_tokens = &prompt_probs_input_tokens;
     forward.logits_custom_length = 5;
+    forward.sampling_token_num = forward.logits_custom_length;
     std::map<std::string, ksana_llm::TargetDescribe> request_target;
     ksana_llm::TargetDescribe target_describe;
     target_describe.slice_pos.push_back({0, 4});
@@ -247,10 +250,10 @@ class LlamaTest : public testing::Test {
     ModelInput model_input(model_config, 0, context_);
     model_input.ParseFromRequests(prompt_probs_forward_reqs);
     EXPECT_TRUE(model_input.use_logits_custom_length);
-    std::vector<uint64_t> result(model_input.logits_custom_length_uint64_tensor.GetElementNumber());
-    std::vector<uint64_t> dst = {0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14};
-    Memcpy(result.data(), model_input.logits_custom_length_uint64_tensor.GetPtr<void>(),
-           result.size() * sizeof(uint64_t), MEMCPY_DEVICE_TO_HOST);
+    std::vector<uint64_t> result(model_input.logits_idx_uint64_tensor.GetElementNumber());
+    std::vector<uint64_t> dst = {0, 1, 2, 3, 4, 9, 10, 11, 12, 13};
+    Memcpy(result.data(), model_input.logits_idx_uint64_tensor.GetPtr<void>(), result.size() * sizeof(uint64_t),
+           MEMCPY_DEVICE_TO_HOST);
     EXPECT_EQ(dst.size(), result.size());
     for (size_t i = 0; i < result.size(); i++) {
       EXPECT_EQ(result[i], dst[i]);

@@ -481,8 +481,9 @@ class BatchSchedulerEnvironmentSimulator {
         GenerateAToken(kv_contents, output_token,
                        GetSeed(req->output_tokens.size(), req_generation_seeds_[req->req_id]));
       }
-      req->generated_tokens_in_step.clear();
-      req->generated_tokens_in_step.push_back(output_token);
+      req->sampling_result_tokens.clear();
+      req->sampling_result_tokens.emplace_back(output_token);
+      req->generated_token = output_token;
     }
     // Assumption: A step is slower than swapout
     std::this_thread::sleep_for(std::chrono::microseconds(2));
@@ -562,6 +563,9 @@ class BatchSchedulerEnvironmentSimulator {
       EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_output_token_num);
       for (size_t i = 0; i < req->output_tokens.size(); i++) {
         EXPECT_EQ(expect_output_tokens[i], req->output_tokens[i]);
+        if (expect_output_tokens[i] != req->output_tokens[i]) {
+          std::cout << "check fail req " << req->req_id << ", index = " << i << std::endl;
+        }
       }
     }
   }

@@ -79,9 +79,6 @@ class ModelInput {
   // Number of requests who are forwarding single-token in this step.
   size_t single_token_request_num = 0;
 
-  // The total prefix length.
-  size_t total_prefix_len = 0;
-
   // The total block number.
   size_t multi_token_request_total_block_num = 0;
   size_t single_token_request_total_block_num = 0;
@@ -119,9 +116,6 @@ class ModelInput {
   // The input length tensor, int32
   Tensor input_length_int32_tensor;
 
-  // If use_logits_custom_length is true, use logits_custom_length_uint64_tensor instead of input_offset_uint64_tensor
-  // for calculation.
-  Tensor logits_custom_length_uint64_tensor;
   // Flag to indicate if custom logits length is used.
   bool use_logits_custom_length = false;
 
@@ -149,11 +143,15 @@ class ModelInput {
 
   // The input's prefix length
   Tensor input_prefix_uint64_tensor;
-  // If use_logits_custom_length is true, use logits_length_prefix_uint64_tensor instead of input_prefix_uint64_tensor
-  // for calculation.
-  Tensor logits_length_prefix_uint64_tensor;
+
+  // Record which logits in the output of all tokens need to be extracted for subsequent sampling calculations
+  // Due to the presence of logits_custom_length and speculative_decoding, a single request may require extracting more
+  // than one logit. In the standard case, only the last logit of each request needs to be retrieved
+  Tensor logits_idx_uint64_tensor;
 
   // Input offset sequence and input prefix sequence on the CPU
+  // TODO(lijiajieli): The input_offset_list_uint64 is redundant and can potentially be removed, keeping only one
+  // instance
   std::vector<int> input_offset_list;
   std::vector<int> input_prefix_list;
 
@@ -230,6 +228,7 @@ class ModelInput {
   size_t max_batch_size_;
   size_t max_token_num_;
   int layer_num_on_node_;
+  size_t total_sampling_token_num_ = 0;
 
   // Used for assisant.
   std::vector<int64_t> multi_token_cpu_rotary_pos_;

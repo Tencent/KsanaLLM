@@ -68,8 +68,10 @@ class SamplerTest : public testing::Test {
   SamplingRequest GetSamlingRequest() {
     SamplingRequest sample_req;
     sample_req.input_tokens = &token_ids_;
-    sample_req.generated_tokens = &generated_ids_;
-    generated_ids_.clear();
+    sample_req.sampling_token_num = 1;
+    sample_req.sampling_result_tokens = &sampling_result_tokens_;
+    sample_req.forwarding_tokens = &token_ids_;
+    sampling_result_tokens_.clear();
     sample_req.logits_offset = 0;
     sample_req.logprobs = &logprobs_;
     sample_req.ngram_dict = &ngram_dict_;
@@ -101,7 +103,8 @@ class SamplerTest : public testing::Test {
   // Parameters used for default initialization of sample_req.
   void *logits_buf_ = nullptr;
   std::vector<int> token_ids_ = {1, 2, 3, 4, 5};
-  std::vector<int> generated_ids_ = {};
+  std::vector<int> sampling_result_tokens_ = {};
+  std::vector<int> draft_tokens_;
   NgramDict ngram_dict_;
   std::vector<std::vector<std::pair<int, float>>> logprobs_;
   ModelConfig model_config_;
@@ -121,8 +124,8 @@ TEST_F(SamplerTest, ArgMaxSamplerTest) {
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
   sampler_->Sampling(sample_reqs, context_->GetComputeStreams()[device_id_]);
-  EXPECT_EQ(1, (*sample_req.generated_tokens).size());
-  EXPECT_EQ(6, (*sample_req.generated_tokens).back());
+  EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
+  EXPECT_EQ(6, (*sample_req.sampling_result_tokens).back());
 }
 
 TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
@@ -146,8 +149,8 @@ TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
   sampler_->Sampling(sample_reqs, context_->GetComputeStreams()[device_id_]);
-  EXPECT_EQ(1, (*sample_req.generated_tokens).size());
-  EXPECT_EQ(3, (*sample_req.generated_tokens).back());
+  EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
+  EXPECT_EQ(3, (*sample_req.sampling_result_tokens).back());
 }
 
 TEST_F(SamplerTest, TemperatureAutoVerifyTest) {

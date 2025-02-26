@@ -144,17 +144,18 @@ TEST_F(BatchSchedulerTest, SwapOutInTriggeredPressTest) {
 
   // Run requests in parallel
   // max output token are large, SwapOut/In will be triggered when there are multiple requests.
+  // exceed cache size, not exceed_batch size and max_step_size
   int request_num = 100;
   int client_num = 10;
   int min_expect_output_num = 1;
-  int max_expect_output_num = 400;
-  int min_input_num = 0;
-  int max_input_num = 100;
+  int max_expect_output_num = 200;
+  int min_input_num = 150;
+  int max_input_num = 200;
   std::vector<ParallelTester::RequestInfo> req_list;
   tester.GenerateRequests(request_num, min_expect_output_num, max_expect_output_num, min_input_num, max_input_num,
                           req_list);
   tester.InitRequestInfoListByDefault(req_list);
-  tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 10);
+  tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 20);
 
   auto& stat = env_simulator->GetBlockManagerStat();
   EXPECT_GT(stat.swapout_succ_num, 0);

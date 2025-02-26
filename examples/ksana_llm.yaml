@@ -48,6 +48,8 @@ setting:
     # 此时命中的前缀缓存为prefix_tokens + flexible_tokens + 剩余tokens
     # 此值为最小的命中长度，推荐设置为64，值为0或超过模型最长长度表示不启用。
     min_flexible_cache_num: 0
+    # 是否开启投机解码。开启后每个Step将生成一定数量的draft_tokens，成功预测的情况下可提高处理速度
+    enable_speculative_decoding: true
   # 显存块相关配置
   block_manager:
     # 单个block可处理的最大token个数

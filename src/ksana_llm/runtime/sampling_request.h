@@ -28,8 +28,12 @@ struct SamplingRequest {
 
   std::vector<int>* input_tokens = nullptr;
 
+  std::vector<int>* forwarding_tokens = nullptr;
+
   // Generated tokens in this sampling.
-  std::vector<int>* generated_tokens = nullptr;
+  std::vector<int>* sampling_result_tokens = nullptr;
+
+  size_t sampling_token_num = 1;
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,
   // layernorm, transformer, logits}.

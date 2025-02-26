@@ -102,6 +102,7 @@ class Internlm2Test : public testing::Test {
     ForwardRequest forward;
     std::vector<int> input_ids = {233, 0, 0, 0, 0, 0, 1681};
     forward.forwarding_tokens = &input_ids;
+    forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_buf.resize(1);
@@ -144,10 +145,11 @@ class Internlm2Test : public testing::Test {
     NgramDict ngram_dict;
     std::vector<std::vector<std::pair<int, float>>> logprobs;
     std::vector<float> prompt_probs;
-    std::vector<int> generated_tokens;
+    std::vector<int> sampling_result_tokens;
     sample_req.input_tokens = &input_ids;
+    sample_req.sampling_token_num = 1;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
-    sample_req.generated_tokens = &generated_tokens;
+    sample_req.sampling_result_tokens = &sampling_result_tokens;
     sample_req.logprobs = &logprobs;
     sample_req.ngram_dict = &ngram_dict;
     sample_req.logits_buf = forward_reqs[0].logits_buf;
@@ -167,9 +169,9 @@ class Internlm2Test : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(547, generated_tokens[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens[0]);
-    generated_tokens.clear();
+    EXPECT_EQ(547, sampling_result_tokens[0]);
+    (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
+    sampling_result_tokens.clear();
     for (auto &forward_req : forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
@@ -177,9 +179,9 @@ class Internlm2Test : public testing::Test {
     // Decode
     EXPECT_TRUE(internlm2->Forward(internlm2_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(539, generated_tokens[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens[0]);
-    generated_tokens.clear();
+    EXPECT_EQ(539, sampling_result_tokens[0]);
+    (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
+    sampling_result_tokens.clear();
     for (auto &forward_req : forward_reqs) {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
@@ -187,9 +189,9 @@ class Internlm2Test : public testing::Test {
 #ifdef ENABLE_CUDA
     EXPECT_TRUE(internlm2->Forward(internlm2_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(412, generated_tokens[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens[0]);
-    generated_tokens.clear();
+    EXPECT_EQ(412, sampling_result_tokens[0]);
+    (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
+    sampling_result_tokens.clear();
 #endif
 
     EventRecord(start, context_->GetComputeStreams()[device_id]);

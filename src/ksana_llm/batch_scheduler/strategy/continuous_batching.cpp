@@ -172,20 +172,25 @@ void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, 
 }
 
 void ContinuousBatchingStrategy::CheckRunningQueueStepTokens(size_t &step_token_num) {
+  // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
+  size_t total_sampling_token_num = 0;
   for (auto it = batch_state_->schedule_output->running_reqs.begin();
        it != batch_state_->schedule_output->running_reqs.end();) {
     auto req = *it;
-    bool is_multi_token_forward = req->forwarding_tokens.size() > req->kv_cached_token_num + 1;
-    size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : 1;
-    if (step_token_num + current_token_num > batch_scheduler_config_.max_step_tokens) {
+    const bool is_multi_token_forward = req->forwarding_tokens.size() > req->kv_cached_token_num + 1;
+    const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : 1;
+    if (step_token_num + current_token_num > batch_scheduler_config_.max_step_tokens ||
+        total_sampling_token_num + req->sampling_token_num > batch_scheduler_config_.max_batch_size) {
       RecomputeRequest(req);
       batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
       KLLM_LOG_WARNING << fmt::format(
-          "The Running Queue has exceeded the max_step_tokens limit. Remove the req {} from the queue.", req->req_id);
+          "The Running Queue has exceeded the max_step_token/max_batch_size limit. Remove the req {} from the queue.",
+          req->req_id);
       continue;
     }
     step_token_num += current_token_num;
+    total_sampling_token_num += req->sampling_token_num;
     ++it;
   }
 }
@@ -197,32 +202,37 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     // All req here should be decode now.
     req->infer_stage = InferStage::STATE_DECODE;
 
-    // Handle generated tokens. Sampler always generated some tokens.
-    auto &generated_tokens = req->generated_tokens_in_step;
-    // Speculative decoding will drop some draft tokens
-    size_t shareable_kvcache_token_num = req->forwarding_tokens.size();
+    // remove rejected draft token
+    req->forwarding_tokens.resize(req->forwarding_tokens.size() - req->forwarding_tokens_draft_num +
+                                  req->accepted_tokens.size());
+    // current token has kv_cache
+    req->kv_cached_token_num = req->forwarding_tokens.size();
 
     // Always update cache manager, even if request is finished.
-    Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->forwarding_tokens,
-                                                        shareable_kvcache_token_num, req->kv_cache_blocks);
-    if (req->forwarding_tokens.size() < req->output_tokens.size()) {
+    Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->forwarding_tokens, req->kv_cached_token_num,
+                                                        req->kv_cache_blocks);
+
+    if (req->forwarding_tokens.size() - req->accepted_tokens.size() < req->output_tokens.size()) {
       // When the request actually needs to calculate Multi-Token, insert the request into the waiting queue.
       // This is primarily used for the split-fuse feature.
       req->infer_stage = InferStage::STAGE_CONTEXT;
       req->forwarding_tokens = req->output_tokens;
-      req->generated_tokens_in_step.clear();
+      req->sampling_token_num = kStepGenerateTokenNum;
       batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
       continue;
     }
 
-    req->kv_cached_token_num = req->forwarding_tokens.size();
-    req->forwarding_tokens.insert(req->forwarding_tokens.end(), generated_tokens.begin(), generated_tokens.end());
-    {
-      std::unique_lock<std::mutex> lock(req->output_mutex);
-      req->output_tokens.insert(req->output_tokens.end(), generated_tokens.begin(), generated_tokens.end());
-    }
-    generated_tokens.clear();
+    // append generated token
+    req->forwarding_tokens.emplace_back(req->generated_token);
+    req->sampling_token_num = kStepGenerateTokenNum;
+
+    // append new tokens to output_tokens
+    req->output_mutex.lock();
+    req->output_tokens.insert(req->output_tokens.end(),
+                              req->forwarding_tokens.end() - req->accepted_tokens.size() - kStepGenerateTokenNum,
+                              req->forwarding_tokens.end());
+    req->output_mutex.unlock();
 
     req->req_ctx->emplace("status_code", std::to_string(static_cast<int>(req->finish_status.GetCode())));
     opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(*req->req_ctx);
@@ -230,14 +240,10 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     if (!status.OK()) {
       KLLM_LOG_ERROR << "UpdateRequestTokens req " << req->req_id
                      << " error, recompute it, info: " << status.GetMessage();
-
       cache_manager_->DestroyFinishedRequest(req->req_id);
-
       RecomputeRequest(req);
-
       batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
-
       continue;
     }
 
@@ -315,6 +321,12 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     // Not finished, notify streaming iterator.
     req->NotifyStep();
 
+    // append draft tokens
+    req->forwarding_tokens.insert(req->forwarding_tokens.end(), req->draft_tokens.begin(), req->draft_tokens.end());
+    req->forwarding_tokens_draft_num = req->draft_tokens.size();
+    req->sampling_token_num =
+        req->logits_custom_length > 0 ? req->logits_custom_length : req->draft_tokens.size() + kStepGenerateTokenNum;
+
     total_needed_block_num += cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
     ++it;
@@ -359,12 +371,8 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
     KLLM_LOG_ERROR << "ProcessRunningQueue error, info: " << status.GetMessage();
   }
 
-  size_t total_needed_block_num = 0;
-
-  // The requests that should be recomputed.
-  std::vector<std::shared_ptr<InferRequest>> recompute_requests;
-
   // Update cache manager, process finished and timeout requests.
+  size_t total_needed_block_num = 0;
   UpdateRunningRequests(total_needed_block_num);
 
   if (batch_state_->schedule_output->running_reqs.empty() && batch_state_->waiting_queue.empty()) {
@@ -528,7 +536,10 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     return;
   }
 
-  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size();
+  size_t step_batch_size = 0;
+  for (const auto &req : batch_state_->schedule_output->running_reqs) {
+    step_batch_size += req->sampling_token_num;
+  }
   size_t step_token_num = 0;
   CheckRunningQueueStepTokens(step_token_num);
   for (auto it = batch_state_->swapped_queue.begin(); it != batch_state_->swapped_queue.end();) {
@@ -571,8 +582,8 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     size_t step_needed_block_num =
         cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
-    if (step_batch_size + 1 <= batch_scheduler_config_.max_batch_size &&
-        step_token_num + 1 <= batch_scheduler_config_.max_step_tokens &&
+    if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
+        step_token_num + req->draft_tokens.size() + 1 <= batch_scheduler_config_.max_step_tokens &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       KLLM_LOG_DEBUG << "swapped req " << req->req_id << " swapin async"
                      << ", current_block_num:" << req->kv_cache_blocks[0].size()
@@ -588,8 +599,8 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
       status = cache_manager_->SwapinRequestAsync(req->req_id, swapin_needed_block_num, req->kv_cache_blocks,
                                                   swapin_memory_blocks);
       if (status.OK()) {
-        step_batch_size += 1;
-        step_token_num += 1;
+        step_batch_size += req->sampling_token_num;
+        step_token_num += req->draft_tokens.size() + 1;
 
         batch_state_->swapin_pending_requests_[req->req_id] = req;
         it = batch_state_->swapped_queue.erase(it);
@@ -663,10 +674,13 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     return;
   }
 
-  size_t total_logits_extra_length = 0;
   size_t decode_request_num = batch_state_->schedule_output->running_reqs.size();
 
-  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size();
+  size_t step_batch_size = 0;
+  for (const auto &req : batch_state_->schedule_output->running_reqs) {
+    step_batch_size += req->sampling_token_num;
+  }
+
   size_t step_token_num = 0;
   CheckRunningQueueStepTokens(step_token_num);
 
@@ -685,12 +699,13 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
   for (auto it = batch_state_->waiting_queue.begin(); it != batch_state_->waiting_queue.end();) {
     auto req = *it;
-    req->forwarding_tokens = req->output_tokens;
+    if (req->forwarding_tokens.empty()) {  // new request
+      req->forwarding_tokens = req->output_tokens;
+    }
 
     // When the logits_custom_length is greater than 0, the size of logits to be calculated is logits_custom_length.
-    auto logits_extra_length = (req->logits_custom_length - 1);
     if (req->logits_custom_length > 0) {
-      total_logits_extra_length += logits_extra_length;
+      req->sampling_token_num = req->logits_custom_length;
     }
 
     // Check timeout, no finished req in waiting queue.
@@ -736,7 +751,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
     // Get usable block number every time, the blocks matched by req are not reusable here.
     size_t total_free_block_num = cache_manager_->GetRequestUsableBlockNumber(req->req_id);
-    if (step_batch_size + 1 + total_logits_extra_length <= batch_scheduler_config_.max_batch_size &&
+    if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
         step_token_num + current_token_num <= batch_scheduler_config_.max_step_tokens &&
         unique_block_num + launch_block_threshold <= total_free_block_num) {
       Status status = cache_manager_->AllocateRequestBlocks(req->req_id, unique_block_num, req->kv_cache_blocks);
@@ -746,7 +761,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
                      << ", step_token_num:" << step_token_num << ", current_token_num:" << current_token_num
                      << ", max_step_tokens:" << batch_scheduler_config_.max_step_tokens;
       if (status.OK()) {
-        step_batch_size += 1;
+        step_batch_size += req->sampling_token_num;
         step_token_num += current_token_num;
 
         // if full matched, skip decode and put it to the end of decode list.
@@ -760,9 +775,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
           req->prefix_cache_len = 0;
           req->prefix_cache_blocks_number = 0;
           req->is_use_prefix_cache = false;
+          req->kv_cached_token_num = shared_token_num;
           batch_state_->schedule_output->running_reqs.insert(
               batch_state_->schedule_output->running_reqs.begin() + decode_request_num, req);
         } else {
+          req->kv_cached_token_num = shared_token_num;
           batch_state_->schedule_output->running_reqs.push_back(req);
         }
 
@@ -852,7 +869,7 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
       batch_state_->schedule_output->merged_swapout_req_ids.push_back(req->req_id);
 
       RECORD_TRACE_EVENT_END("SO", TraceEventType::SwapOut, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
-      KLLM_LOG_DEBUG << "MergePendingSwapinRequests swapout req " << req->req_id
+      KLLM_LOG_DEBUG << "MergePendingSwapoutRequests swapout req " << req->req_id
                      << ", current_block_num:" << req->kv_cache_blocks[0].size()
                      << ", current_forwarding_token_num:" << req->forwarding_tokens.size();
       batch_state_->swapped_queue[req->req_id] = req;

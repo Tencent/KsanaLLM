@@ -99,6 +99,7 @@ class HunyuanLargeTest : public testing::Test {
     ForwardRequest forward;
     std::vector<int> input_ids = {127958, 127958, 127958, 106360, 102146, 11571, 127966, 127962, 127957};
     forward.forwarding_tokens = &input_ids;
+    forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_buf.resize(1);
@@ -150,8 +151,9 @@ class HunyuanLargeTest : public testing::Test {
     std::vector<float> prompt_probs;
     std::vector<int> generated_tokens0, generated_tokens1;
     sample_req.input_tokens = &input_ids;
+    sample_req.sampling_token_num = 1;
     sample_req.logits_offset = forward_reqs[0].logits_offset;
-    sample_req.generated_tokens = &generated_tokens0;
+    sample_req.sampling_result_tokens = &generated_tokens0;
     sample_req.logprobs = &logprobs;
     sample_req.ngram_dict = &ngram_dict;
     sample_req.logits_buf = forward_reqs[0].logits_buf;
@@ -167,7 +169,7 @@ class HunyuanLargeTest : public testing::Test {
     sample_req.sampling_config = &sample_config;
 
     SamplingRequest decode_sample_req = sample_req;
-    decode_sample_req.generated_tokens = &generated_tokens1;
+    decode_sample_req.sampling_result_tokens = &generated_tokens1;
     decode_sample_req.logits_offset = forward_reqs[1].logits_offset;
     decode_sample_req.logits_buf = forward_reqs[1].logits_buf;
 

@@ -97,8 +97,8 @@ void InvokeGatedActivation(const void* input, const void* bias, const void* gate
                            const int m, const int n, void* output, cudaStream_t stream);
 
 template <typename T>
-void AssembleLastToken(const void* inputs, const void* offsets, const void* prefix_offsets, const int batch_size,
-                       const int hidden_units_num, void* output, cudaStream_t& stream);
+void AssembleLastToken(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
+                       void* output, cudaStream_t& stream);
 
 template <typename T>
 void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, const float layernorm_eps,
