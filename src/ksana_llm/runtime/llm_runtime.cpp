@@ -380,7 +380,7 @@ Status LlmRuntime::Sampling(std::vector<std::shared_ptr<InferRequest>>& reqs) {
 void LlmRuntime::CollectNewTokens(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   for (auto& req : reqs) {
     if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
-      KLLM_LOG_ERROR << fmt::format("req {} samping_result_tokens.size = {}, draft_tokens.size = {}", req->req_id,
+      KLLM_LOG_ERROR << fmt::format("req {} sampling_result_tokens.size = {}, draft_tokens.size = {}", req->req_id,
                                     req->sampling_result_tokens.size(), req->draft_tokens.size());
       continue;
     }

@@ -177,8 +177,9 @@ void ContinuousBatchingStrategy::CheckRunningQueueStepTokens(size_t &step_token_
   for (auto it = batch_state_->schedule_output->running_reqs.begin();
        it != batch_state_->schedule_output->running_reqs.end();) {
     auto req = *it;
-    const bool is_multi_token_forward = req->forwarding_tokens.size() > req->kv_cached_token_num + 1;
-    const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : 1;
+    const bool is_multi_token_forward =
+        req->forwarding_tokens.size() > req->kv_cached_token_num + kStepGenerateTokenNum;
+    const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : kStepGenerateTokenNum;
     if (step_token_num + current_token_num > batch_scheduler_config_.max_step_tokens ||
         total_sampling_token_num + req->sampling_token_num > batch_scheduler_config_.max_batch_size) {
       RecomputeRequest(req);
@@ -217,6 +218,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       // This is primarily used for the split-fuse feature.
       req->infer_stage = InferStage::STAGE_CONTEXT;
       req->forwarding_tokens = req->output_tokens;
+      req->draft_tokens.clear();
+      req->forwarding_tokens_draft_num = req->draft_tokens.size();
       req->sampling_token_num = kStepGenerateTokenNum;
       batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
@@ -242,6 +245,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
                      << " error, recompute it, info: " << status.GetMessage();
       cache_manager_->DestroyFinishedRequest(req->req_id);
       RecomputeRequest(req);
+      req->draft_tokens.clear();
+      req->forwarding_tokens_draft_num = req->draft_tokens.size();
       batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
       continue;
@@ -253,9 +258,9 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     // Check if finished.
     if (CheckRequestFinish(req)) {
       cache_manager_->DestroyFinishedRequest(req->req_id);
-      auto end_time = ProfileTimer::GetCurrentTimeInMs();
-      size_t output_token_num = req->output_tokens.size();
-      uint64_t duration = end_time - req->timestamp_in_ms;
+      const auto end_time = ProfileTimer::GetCurrentTimeInMs();
+      const size_t output_token_num = req->output_tokens.size();
+      const uint64_t duration = end_time - req->timestamp_in_ms;
       if (req->finish_status.GetCode() == RET_SUCCESS) {
         REPORT_METRIC(forward_cost_time_ms, duration, attributes);
         REPORT_METRIC(metric_output_token_num, output_token_num, attributes);
@@ -576,14 +581,14 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     size_t swapin_needed_block_num = 0;
     cache_manager_->GetRequestNeededBlockNumForOneNextToken(req->req_id, swapin_needed_block_num);
 
-    size_t swapin_block_threshold = std::ceil(step_batch_size * batch_scheduler_config_.swapin_block_threshold);
+    const size_t swapin_block_threshold = std::ceil(step_batch_size * batch_scheduler_config_.swapin_block_threshold);
 
-    size_t total_free_block_num = cache_manager_->GetUsableBlockNumber();
-    size_t step_needed_block_num =
+    const size_t total_free_block_num = cache_manager_->GetUsableBlockNumber();
+    const size_t step_needed_block_num =
         cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
     if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
-        step_token_num + req->draft_tokens.size() + 1 <= batch_scheduler_config_.max_step_tokens &&
+        step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= batch_scheduler_config_.max_step_tokens &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       KLLM_LOG_DEBUG << "swapped req " << req->req_id << " swapin async"
                      << ", current_block_num:" << req->kv_cache_blocks[0].size()
@@ -600,7 +605,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
                                                   swapin_memory_blocks);
       if (status.OK()) {
         step_batch_size += req->sampling_token_num;
-        step_token_num += req->draft_tokens.size() + 1;
+        step_token_num += req->draft_tokens.size() + kStepGenerateTokenNum;
 
         batch_state_->swapin_pending_requests_[req->req_id] = req;
         it = batch_state_->swapped_queue.erase(it);
@@ -674,7 +679,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     return;
   }
 
-  size_t decode_request_num = batch_state_->schedule_output->running_reqs.size();
+  const size_t decode_request_num = batch_state_->schedule_output->running_reqs.size();
 
   size_t step_batch_size = 0;
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
@@ -746,11 +751,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       REPORT_COUNTER(prefix_cache_hit_block_num, shared_block_num);
     }
 
-    size_t current_token_num = req->forwarding_tokens.size();
-    size_t launch_block_threshold = std::ceil(step_batch_size * batch_scheduler_config_.launch_block_threshold);
+    const size_t current_token_num = req->forwarding_tokens.size();
+    const size_t launch_block_threshold = std::ceil(step_batch_size * batch_scheduler_config_.launch_block_threshold);
 
     // Get usable block number every time, the blocks matched by req are not reusable here.
-    size_t total_free_block_num = cache_manager_->GetRequestUsableBlockNumber(req->req_id);
+    const size_t total_free_block_num = cache_manager_->GetRequestUsableBlockNumber(req->req_id);
     if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
         step_token_num + current_token_num <= batch_scheduler_config_.max_step_tokens &&
         unique_block_num + launch_block_threshold <= total_free_block_num) {
