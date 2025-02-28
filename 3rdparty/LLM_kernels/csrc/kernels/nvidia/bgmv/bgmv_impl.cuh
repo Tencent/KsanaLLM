@@ -14,7 +14,7 @@
 #include <cuda/pipeline>
 #include <iostream>
 
-#include "vec_dtypes.cuh"
+#include "csrc/kernels/nvidia/bgmv/vec_dtypes.cuh"
 
 namespace cg = cooperative_groups;
 

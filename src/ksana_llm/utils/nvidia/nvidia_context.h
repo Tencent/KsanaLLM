@@ -10,6 +10,8 @@
 #include "ksana_llm/utils/nvidia/cuda_utils.h"
 #include "ksana_llm/utils/nvidia/nccl_utils.h"
 
+#include "3rdparty/LLM_kernels/csrc/kernels/nvidia/gemm_wrapper/gemm_algo_map.h"
+
 namespace ksana_llm {
 
 // The class used for nvidia extension.
@@ -33,6 +35,11 @@ class NvidiaContextExtension {
   void** GetCustomAllReduceMetas() { return static_cast<void**>(reduce_metas_.data()); }
 
   void** GetCustomAllReduceInputs(int input_index) { return static_cast<void**>(reduce_inputs_[input_index].data()); }
+
+  uint32_t GetComputeCapacity() { return sm_; }
+  uint32_t GetCudaVersion() { return cuda_ver_; }
+
+  llm_kernels::nvidia::GPUGemmAlgoHelper& GetGPUGemmAlgoHelper() { return gpu_gemm_algo_helper_; }
 
   // Initialize and destroy extension.
   void Initialize();
@@ -75,6 +82,12 @@ class NvidiaContextExtension {
 
   // The reduce inputs used for nccl.
   std::vector<std::vector<void*>> reduce_inputs_;
+
+  uint32_t sm_{0};
+  uint32_t cuda_ver_{0};
+  std::vector<void*> cublaslt_workspace_ptrs_;
+  // The helper for providing the best performance gemm algo
+  llm_kernels::nvidia::GPUGemmAlgoHelper gpu_gemm_algo_helper_;
 };
 
 template <>

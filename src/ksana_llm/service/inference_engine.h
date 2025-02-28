@@ -46,6 +46,9 @@ class InferenceEngine {
   // Cudagraph capture during warmup
   Status CudaGraphCapture();
 
+  // Load operator optimization
+  Status LoadOperatorOptimization(const std::unordered_map<std::string, ModelConfig> &model_configs);
+
  private:
   // The channel used to pass request from endpoint.
   Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue_;

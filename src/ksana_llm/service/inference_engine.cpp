@@ -122,6 +122,11 @@ Status InferenceEngine::Initialize() {
     max_vocab_size = std::max(max_vocab_size, (size_t)model_config.vocab_size);
   }
 
+  status = LoadOperatorOptimization(model_configs);
+  if (!status.OK()) {
+    return Status(RET_INVALID_ARGUMENT, "Load optimization config error:" + status.ToString());
+  }
+
   // Create batch manager.
   BatchSchedulerConfig batch_scheduler_config;
   status = env->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -305,6 +310,19 @@ Status InferenceEngine::CudaGraphCapture() {
   return Status();
 }
 #endif
+
+Status InferenceEngine::LoadOperatorOptimization(const std::unordered_map<std::string, ModelConfig> &model_configs) {
+#ifdef ENABLE_CUDA
+  // NOTE(karlluo): GEMM algo file is in model dir, so we have to load gemm best algo here
+  for (const auto &model_configs_it : model_configs) {
+    if (context_->ext->GetGPUGemmAlgoHelper().LoadFromYaml(
+            fmt::format("{}/gemm_algo_map.yaml", model_configs_it.second.path))) {
+      KLLM_LOG_INFO << fmt::format("Load gemm algo from {}/gemm_algo_map.yaml success.", model_configs_it.second.path);
+    }
+  }
+#endif
+  return Status();
+}
 
 Status InferenceEngine::Start() {
   if (!context_->IsStandalone()) {

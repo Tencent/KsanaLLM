@@ -53,7 +53,7 @@ class LlamaNvidiaRotaryEmbeddingTestSuit : public NvidiaTestSuitBase {
         MemoryType::MEMORY_GPU, {static_cast<size_t>(num_tokens), static_cast<size_t>(query_stride)}, true, 0, 1);
     // [num_tokens, num_kv_heads * head_size]
     BufferMeta key_meta;
-    LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/key_meta.npy", MemoryType::MEMORY_GPU, key_meta);
+    key_meta.LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/key_meta.npy", MemoryType::MEMORY_GPU);
     // [max_position_embeddings, rotary_dim]
     BufferMeta cos_sin_cache_meta = CreateBuffer<DataType>(
         MemoryType::MEMORY_GPU, {static_cast<size_t>(max_position_embeddings), static_cast<size_t>(rotary_dim)});
@@ -71,25 +71,26 @@ class LlamaNvidiaRotaryEmbeddingTestSuit : public NvidiaTestSuitBase {
 
     if (rotary_embedding_type == RotaryEmbeddingType::DEFAULT) {
       BufferMeta cos_sin_cache_ref_meta;
-      LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/cos_sin_cache_meta.npy", MemoryType::MEMORY_GPU,
-                        cos_sin_cache_ref_meta);
+      cos_sin_cache_ref_meta.LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/cos_sin_cache_meta.npy",
+                                               MemoryType::MEMORY_GPU);
       CheckResult<DataType>("rotary_embedding_cos_sin_cache_meta_half_check", cos_sin_cache_meta,
                             cos_sin_cache_ref_meta, 1e-5f, 1e-5f);
 
       BufferMeta query_ref_meta;
-      LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/query_meta.npy", MemoryType::MEMORY_GPU,
-                        query_ref_meta);
+      query_ref_meta.LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/query_meta.npy",
+                                       MemoryType::MEMORY_GPU);
       CheckResult<DataType>("rotary_embedding_query_meta_half_check", query_meta, query_ref_meta, 1e-5f, 1e-5f);
     } else if (rotary_embedding_type == RotaryEmbeddingType::DYNAMIC_NTK_SCALING) {
       BufferMeta cos_sin_cache_ref_meta;
-      LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/cos_sin_cache_dynamic_ntk_scaling_meta.npy",
-                        MemoryType::MEMORY_GPU, cos_sin_cache_ref_meta);
+      cos_sin_cache_ref_meta.LoadNpy<DataType>(
+          "/tmp/tests/kernels/data/rotary_embedding/cos_sin_cache_dynamic_ntk_scaling_meta.npy",
+          MemoryType::MEMORY_GPU);
       CheckResult<DataType>("rotary_embedding_cos_sin_cache_meta_half_check", cos_sin_cache_meta,
                             cos_sin_cache_ref_meta, 1e-5f, 1e-5f);
 
       BufferMeta query_ref_meta;
-      LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/query_dynamic_ntk_scaling_meta.npy",
-                        MemoryType::MEMORY_GPU, query_ref_meta);
+      query_ref_meta.LoadNpy<DataType>("/tmp/tests/kernels/data/rotary_embedding/query_dynamic_ntk_scaling_meta.npy",
+                                       MemoryType::MEMORY_GPU);
       CheckResult<DataType>("rotary_embedding_query_meta_half_check", query_meta, query_ref_meta, 1e-5f, 1e-5f);
     }
   }

@@ -68,7 +68,7 @@ class LlamaNvidiaActivationTestSuit : public NvidiaTestSuitBase {
 
     RunActivationRef<Activation, T>();
 
-    LoadNpy<T>("activation_test_output.npy", MemoryType::MEMORY_GPU, output_ref_meta);
+    output_ref_meta.LoadNpy<T>("activation_test_output.npy", MemoryType::MEMORY_GPU);
 
     const int* ia3_tasks = nullptr;
     const T* bias = nullptr;

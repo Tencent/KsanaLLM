@@ -95,6 +95,10 @@ include(base)
 include(nvidia)
 include(ascend)
 
+if(WITH_CUDA)
+  include(yaml-cpp)
+endif()
+
 # fetch 3rdparty
 if(GIT_FOUND)
   message(STATUS "Running submodule update to fetch half")
@@ -125,3 +129,7 @@ include(test)
 # add subdirectory
 add_subdirectory(csrc)
 add_subdirectory(tests)
+
+if(WITH_CUDA)
+  add_subdirectory(tools/search_best_gemm_algo)
+endif()

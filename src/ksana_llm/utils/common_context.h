@@ -63,7 +63,7 @@ class ContextT {
   int device_num_{0};
   int tensor_parallel_size_{0};
   int pipeline_parallel_size_{0};
-  const int defalt_device_num_{0};
+  const int defalt_device_id_{0};
   int driver_version_;
   // if true, only one thread execute context_decode/decode and context_decode decode run in sync
   // TODO(karlluo): load from environment

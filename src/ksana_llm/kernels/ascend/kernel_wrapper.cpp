@@ -18,19 +18,6 @@
 
 namespace ksana_llm {
 
-aclDataType CastDataTypeToAclDataType(const DataType dtype) {
-  switch (dtype) {
-    case DataType::TYPE_FP16:
-      return aclDataType::ACL_FLOAT16;
-    case DataType::TYPE_BF16:
-      return aclDataType::ACL_BF16;
-    case DataType::TYPE_FP32:
-      return aclDataType::ACL_FLOAT;
-    default:
-      return aclDataType::ACL_FLOAT;
-  }
-}
-
 void LookupEmbedding(const aclTensor* input_ids, const aclTensor* embedding_table, const aclTensor* position_table,
                      aclTensor* output, aclrtStream stream, WorkSpaceFunc ws_func) {
   uint64_t ws_size = 0ull;

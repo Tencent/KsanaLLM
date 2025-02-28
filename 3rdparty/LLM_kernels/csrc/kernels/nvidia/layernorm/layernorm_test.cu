@@ -67,8 +67,8 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
     weight_meta.SaveNpy<T>("layernorm_test_weight.npy");
     bias_meta.SaveNpy<T>("layernorm_test_bias.npy");
     RunLayerNormRef<T>(layernorm_eps, "false");
-    LoadNpy<T>("layernorm_test_output.npy", MemoryType::MEMORY_GPU, layernorm_output_ref_meta);
-    LoadNpy<T>("rmsnorm_test_output.npy", MemoryType::MEMORY_GPU, rmsnorm_output_ref_meta);
+    layernorm_output_ref_meta.LoadNpy<T>("layernorm_test_output.npy", MemoryType::MEMORY_GPU);
+    rmsnorm_output_ref_meta.LoadNpy<T>("rmsnorm_test_output.npy", MemoryType::MEMORY_GPU);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 
@@ -124,7 +124,7 @@ class LlamaNvidiaLayernormTestSuit : public NvidiaTestSuitBase {
     weight_meta.SaveNpy<T>("rmsnorm_3d_test_weight.npy");
     d_mask.SaveNpy<int64_t>("rmsnorm_3d_test_mask.npy");
     RunLayerNormRef<T>(layernorm_eps, "true");
-    LoadNpy<T>("rmsnorm_3d_test_torch_output.npy", MemoryType::MEMORY_GPU, rmsnorm_3d_output_ref_meta);
+    rmsnorm_3d_output_ref_meta.LoadNpy<T>("rmsnorm_3d_test_torch_output.npy", MemoryType::MEMORY_GPU);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 

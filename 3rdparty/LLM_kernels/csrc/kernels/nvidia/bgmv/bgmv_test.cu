@@ -95,8 +95,8 @@ class LlamaNvidiaBGMVTestSuit : public NvidiaTestSuitBase {
       // run python original reference
       PytorchReference<T>(layer_idx, scale);
       // load back reference result
-      LoadNpy<T>("y_ref.npy", MemoryType::MEMORY_GPU, y_ref);
-      LoadNpy<float>("y_stage_1.npy", MemoryType::MEMORY_GPU, y_stage_1_ref);
+      y_ref.LoadNpy<T>("y_ref.npy", MemoryType::MEMORY_GPU);
+      y_stage_1_ref.LoadNpy<T>("y_stage_1.npy", MemoryType::MEMORY_GPU);
 
       int64_t* indices_ptr = reinterpret_cast<int64_t*>(indices.data_ptr);
       T* y_stage_1_ptr = reinterpret_cast<T*>(y_stage_1.data_ptr);

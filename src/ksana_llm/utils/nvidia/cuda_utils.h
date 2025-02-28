@@ -12,6 +12,7 @@
 
 #include <cublasLt.h>
 #include <cudaTypedefs.h>
+#include <nvToolsExt.h>
 
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/ret_code.h"

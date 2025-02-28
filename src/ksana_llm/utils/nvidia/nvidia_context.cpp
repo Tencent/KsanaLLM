@@ -3,6 +3,10 @@
 ==============================================================================*/
 #include "ksana_llm/utils/nvidia/nvidia_context.h"
 
+#include <cuda_profiler_api.h>
+
+#include <csignal>
+
 namespace ksana_llm {
 
 // The minimum cuda version that support mempool.
@@ -88,6 +92,18 @@ void NvidiaContextExtension<T>::InitNcclParam() {
 template <int T>
 void NvidiaContextExtension<T>::Initialize() {
   CUDA_CHECK(cudaDriverGetVersion(&base_ptr_->driver_version_));
+  cudaDeviceProp prop;
+  int device_count;
+  CUDA_CHECK(cudaGetDeviceCount(&device_count));
+  if (device_count <= 0) {
+    KLLM_THROW("There is not GPU on you machine.");
+  }
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+  sm_ = prop.major * 10 + prop.minor;
+  int cuda_ver_tmp;
+  CUDA_CHECK(cudaRuntimeGetVersion(&cuda_ver_tmp));
+  cuda_ver_ = static_cast<uint32_t>(cuda_ver_tmp);
+  KLLM_LOG_INFO << fmt::format("Get sm: {}, cuda version: {}", sm_, cuda_ver_);
 
   for (int worker_id = 0; worker_id < base_ptr_->tensor_parallel_size_; ++worker_id) {
     KLLM_LOG_DEBUG << "Init nvidia gpu relate handler on worker " << worker_id;
@@ -102,7 +118,7 @@ void NvidiaContextExtension<T>::Initialize() {
   InitNcclParam();
 
   // reset device id
-  CUDA_CHECK(cudaSetDevice(base_ptr_->defalt_device_num_));
+  CUDA_CHECK(cudaSetDevice(base_ptr_->defalt_device_id_));
 }
 
 template <int T>

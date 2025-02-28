@@ -147,7 +147,7 @@ TEST_F(LlamaNvidiaSamplersTestSuit, LlamaGreedyLargeVocabSizeTest) {
   using DataType = float;
   // prepare input data
   BufferMeta input_data;
-  LoadNpy<DataType>("/tmp/tests/kernels/data/sampler/greedy/input_float.npy", MemoryType::MEMORY_GPU, input_data);
+  input_data.LoadNpy<DataType>("/tmp/tests/kernels/data/sampler/greedy/input_float.npy", MemoryType::MEMORY_GPU);
   int32_t batch_size = input_data.shape[0];
   int32_t vocab_size = input_data.shape[1];
   // prepare output data
@@ -177,8 +177,7 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeTopKSampling) {
   void* workspace = nullptr;
   size_t workspaceSize = 0;
   BufferMeta logProbs;
-  LoadNpy<DataType>("/tmp/tests/kernels/data/sampler/greedy/input_float_10x32000.npy", MemoryType::MEMORY_GPU,
-                    logProbs);
+  logProbs.LoadNpy<DataType>("/tmp/tests/kernels/data/sampler/greedy/input_float_10x32000.npy", MemoryType::MEMORY_GPU);
   int32_t batch_size = logProbs.shape[0];
   int32_t vocab_size = logProbs.shape[1];
   int32_t maxTopK = std::min(batch_size, vocab_size);  // Set the top K value
@@ -239,8 +238,7 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeTopKTopPSampling) {
   void* workspace = nullptr;
   size_t workspaceSize = 0;
   BufferMeta logProbs;
-  LoadNpy<DataType>("/tmp/tests/kernels/data/sampler/greedy/input_float_10x32000.npy", MemoryType::MEMORY_GPU,
-                    logProbs);
+  logProbs.LoadNpy<DataType>("/tmp/tests/kernels/data/sampler/greedy/input_float_10x32000.npy", MemoryType::MEMORY_GPU);
   int32_t batch_size = logProbs.shape[0];
   int32_t vocab_size = logProbs.shape[1];
   int32_t maxTopK = std::min(batch_size, vocab_size);  // Set the top K value

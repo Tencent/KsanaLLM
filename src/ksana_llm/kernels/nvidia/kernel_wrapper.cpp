@@ -352,10 +352,11 @@ INVOKE_LAYER_NORM(__nv_bfloat16);
 #define INVOKE_MATMUL(T, CUDA_TYPE)                                                                                    \
   template <>                                                                                                          \
   void InvokeMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,            \
-                       const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream) {                      \
+                       const void* a_ptr, const void* b_ptr, void* c_ptr, cudaStream_t& stream, void* workspace_ptr,   \
+                       cublasLtMatmulAlgo_t* cublaslt_algo) {                                                          \
     CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(cublas_handle, cublaslt_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m,   \
                                                      k, b_ptr, n, CUDA_TYPE, a_ptr, k, CUDA_TYPE, c_ptr, n, CUDA_TYPE, \
-                                                     CUDA_R_32F, stream));                                             \
+                                                     CUDA_R_32F, stream, workspace_ptr, cublaslt_algo));               \
   }
 INVOKE_MATMUL(float, CUDA_R_32F);
 INVOKE_MATMUL(half, CUDA_R_16F);
