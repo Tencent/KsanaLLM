@@ -63,6 +63,9 @@ class __attribute__((visibility("hidden"))) HunyuanLargeModel : public CommonMoe
   using CommonMoeModel<T>::share_expert_gate_proj_layer_;
   using CommonMoeModel<T>::share_expert_up_proj_layer_;
   using CommonMoeModel<T>::share_expert_down_proj_layer_;
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  using CommonMoeModel<T>::set_torch_stream_layer_;
+#endif
 
  private:
   // for cla (if the model not use cross of attention, default nullptr)
