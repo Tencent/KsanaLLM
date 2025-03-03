@@ -20,6 +20,10 @@ else()
 endif()
 
 message(STATUS "FLAS_ATTN_PYTHON_SO: ${FLAS_ATTN_PYTHON_SO}")
+if("${FLAS_ATTN_PYTHON_SO}" STREQUAL "")
+  message(FATAL_ERROR "FLAS_ATTN_PYTHON_SO is empty, please check your python environment WITH_VLLM_FLASH_ATTN=${WITH_VLLM_FLASH_ATTN}")
+endif()
+
 add_library(flash_attn_kernels UNKNOWN IMPORTED)
 set_property(TARGET flash_attn_kernels PROPERTY IMPORTED_LOCATION "${FLAS_ATTN_PYTHON_SO}")
 
