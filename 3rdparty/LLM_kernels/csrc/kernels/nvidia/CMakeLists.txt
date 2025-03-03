@@ -10,8 +10,6 @@ add_subdirectory(add)
 add_subdirectory(activation)
 add_subdirectory(assemble_last_token)
 add_subdirectory(cast)
-# TODO(karlluo): will be support in multi-lora
-# add_subdirectory(bgmv)
 add_subdirectory(asymmetric_gemm)
 add_subdirectory(weight_only_batched_gemv)
 add_subdirectory(mixture_of_experts)
