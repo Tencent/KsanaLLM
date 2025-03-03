@@ -4,15 +4,11 @@
 
 #include "ksana_llm/kernels/ascend/kernel_wrapper.h"
 
+#include "aclnnop/aclnn_embedding.h"
 #include "atb/infer_op_params.h"
 
 #include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
-#include "csrc/kernels/ascend/argmax/argmax.h"
-#include "csrc/kernels/ascend/embedding/embedding.h"
-#include "csrc/kernels/ascend/permute/permute.h"
 #include "csrc/utils/ascend/common.h"
-
-#include "ksana_llm/kernels/argmax.h"
 #include "ksana_llm/kernels/cast.h"
 #include "ksana_llm/utils/ascend/acl_utils.h"
 

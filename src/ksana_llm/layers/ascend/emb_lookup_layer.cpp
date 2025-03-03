@@ -5,8 +5,6 @@
 #include "ksana_llm/layers/emb_lookup_layer.h"
 #include "ksana_llm/kernels/ascend/kernel_wrapper.h"
 
-#include "csrc/kernels/ascend/embedding/embedding.h"
-
 namespace ksana_llm {
 
 template <typename T>

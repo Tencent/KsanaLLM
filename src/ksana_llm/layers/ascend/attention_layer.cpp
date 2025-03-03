@@ -4,8 +4,6 @@
 
 #include "ksana_llm/layers/attention_layer.h"
 
-#include "csrc/kernels/ascend/rotary_embedding/rotary_embedding.h"
-
 namespace ksana_llm {
 
 template <typename T>
