@@ -1,0 +1,2 @@
+batch_size,m,n,k,input_dtype,output_dtype,inner_compute_dtype,input_a_transop,input_b_transop
+1,1024,33,33,fp16,fp16,fp32,false,false

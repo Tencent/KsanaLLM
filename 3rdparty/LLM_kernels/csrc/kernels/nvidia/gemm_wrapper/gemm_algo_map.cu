@@ -47,6 +47,7 @@ bool GPUGemmAlgoHelper::SaveToYaml(const std::string& yaml_file) {
         algo_node["trans_a"] = static_cast<int32_t>(gemm_algo_fingerprint.trans_a);
         algo_node["trans_b"] = static_cast<int32_t>(gemm_algo_fingerprint.trans_b);
         algo_node["op_type"] = static_cast<int32_t>(gemm_algo_info.gemm_op_type);
+        algo_node["gpu_elapsed_ms"] = gemm_algo_info.gemm_algo_perf.gpu_elapsed_ms;
         if (gemm_algo_info.gemm_op_type == CUBLASLT_GEMM_ALGO) {
           memcpy(cublas_algo_buffer.data(), &(gemm_algo_info.cublaslt_algo), sizeof(cublasLtMatmulAlgo_t));
           algo_node["blas_algo_id"] = cublas_algo_buffer;

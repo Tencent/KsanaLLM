@@ -18,7 +18,13 @@
 namespace llm_kernels {
 namespace nvidia {
 
-enum GemmOpType { CUBLASLT_GEMM_ALGO = 0, CUSTOM_GEMM_ALGO = 1, DEFAULT_GEMM_ALGO = 2, CUSTOM_CUTLASS_GEMM_ALGO = 3 };
+enum GemmOpType {
+  CUBLASLT_GEMM_ALGO = 0,
+  CUSTOM_GEMM_ALGO = 1,
+  DEFAULT_GEMM_ALGO = 2,
+  CUSTOM_CUTLASS_GEMM_ALGO = 3,
+  DEEPGEMM_ALGO = 4
+};
 
 constexpr size_t DEFAULT_ALGO_SEARCH_NUM = 200ul;
 
@@ -45,7 +51,8 @@ struct GemmAlgoFingerprint {
 class GemmFingerprintHasher {
  public:
   std::size_t operator()(GemmAlgoFingerprint const& config) const {
-    // mutiply prime number and bitwise xor can be fast hash in low conflict range
+    // NOTE(karlluo): multiplying by a prime number and applying bitwise XOR can serve as a fast hash function within a
+    // low-conflict range.
     return config.batch_size * 3597400421ull ^ config.m * 206924999ull ^ config.n * 16547779ull ^
            config.k * 3624845ull ^ static_cast<int32_t>(config.a_data_type) * 3624845ull ^
            static_cast<int32_t>(config.b_data_type) * 149491ull ^ static_cast<int32_t>(config.c_data_type) * 40711ull ^
@@ -54,7 +61,22 @@ class GemmFingerprintHasher {
   }
 };
 
+struct GemmAlgoPerformance {
+  // latency of GEMM operator on GPU in milliseconds, smaller is better
+  float gpu_elapsed_ms = 0.f;
+  // latency of GEMM operator on host in milliseconds, smaller is better
+  float host_elapsed_ms = 0.f;
+  // fluctuating noise value of GEMM operator, smaller is better
+  float gpu_elapsed_noise_ms = 0.f;
+  float host_elapsed_noise_ms = 0.f;
+  // GPU HBM bandwith bigger is better
+  double global_mem_bandwith = 0.f;
+  // GPU HBM usage bigger is better
+  float global_mem_usage = 0.f;
+};
+
 struct GemmAlgoInfo {
+  GemmAlgoPerformance gemm_algo_perf;
   GemmOpType gemm_op_type = DEFAULT_GEMM_ALGO;
   // for CUBLASLT
   cublasLtMatmulAlgo_t cublaslt_algo;
@@ -90,7 +112,38 @@ class GPUGemmAlgoHelper {
  private:
   bool is_init_{false};
 
-  // GPU sm -> CUDA version -> {b, m, n, k, a_dtype, b_dtype, a_trans, b_trans} -> cublas_algo / custom_op config
+  // NOTE(karlluo): key: GPU sm, value: { key: CUDA version, value: { key: {b, m, n, k, a_dtype, b_dtype, a_trans,
+  // b_trans}, value: cublas_algo / custom_op config } } for example:
+  // {
+  //   "GPU sm": {
+  //       "8.6": {  # Compute Capacity
+  //           "CUDA version": {
+  //               "11.8": {  # CUDA version
+  //                   hash(
+  //                       "b": 1,
+  //                       "m": 1024,
+  //                       "n": 1024,
+  //                       "k": 1024,
+  //                       "a_dtype": "float16",
+  //                       "b_dtype": "float16",
+  //                       "a_trans": False,
+  //                       "b_trans": True
+  //                   ) = hash_key:
+  //                               {  # optimized GEMM config
+  //                                  # only for cublas
+  //                                  "cublas_algo": 12,
+  //                                  # only for Custom GEMM kernel
+  //                                  "custom_op_config": {
+  //                                      "block_size": 128,
+  //                                      "tile_size": 32,
+  //                                      "use_shared_memory": True
+  //                                  }
+  //                               }
+  //               }
+  //           }
+  //       }
+  //   }
+  // }
   std::unordered_map<
       uint32_t,
       std::unordered_map<uint32_t, std::unordered_map<GemmAlgoFingerprint, GemmAlgoInfo, GemmFingerprintHasher>>>
