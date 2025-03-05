@@ -1,0 +1,158 @@
+/* Copyright 2024 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include "ksana_llm/data_hub/hidden_unit_buffer.h"
+#include "ksana_llm/layers/add_layer.h"
+#include "ksana_llm/layers/assemble_last_token_layer.h"
+#include "ksana_llm/layers/base_layer.h"
+#include "ksana_llm/layers/cast_layer.h"
+#include "ksana_llm/layers/emb_lookup_layer.h"
+#include "ksana_llm/layers/flash_attention_layer.h"
+#include "ksana_llm/layers/group_matmul_layer.h"
+#include "ksana_llm/layers/input_refit_layer.h"
+#include "ksana_llm/layers/layernorm_layer.h"
+#include "ksana_llm/layers/matmul_layer_factory.h"
+#include "ksana_llm/layers/paged_attention_layer.h"
+#include "ksana_llm/layers/silu_mul_layer.h"
+#include "ksana_llm/runtime/infer_stage.h"
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+#  include "ksana_llm/layers/set_torch_stream_layer.h"
+#endif
+#include "ksana_llm/models/base/base_model.h"
+#include "ksana_llm/models/base/model_communicator.h"
+#include "ksana_llm/models/base/model_input.h"
+#include "ksana_llm/models/base/model_output.h"
+#include "ksana_llm/models/common_moe/moe_config.h"
+#include "ksana_llm/models/llama/llama_weight.h"
+#include "ksana_llm/utils/context.h"
+#include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/optional_file.h"
+#include "ksana_llm/utils/status.h"
+#include "ksana_llm/utils/tensor.h"
+#include "ksana_llm/utils/utils.h"
+#ifdef ENABLE_CUDA
+#  include "ksana_llm/runtime/cuda_graph_runner.h"
+#endif
+
+#include "ksana_llm/models_new/common/forwarding_context.h"
+
+#include "ksana_llm/layers_pt/layernorm.h"
+#include "ksana_llm/layers_pt/linear.h"
+
+namespace ksana_llm {
+
+// The layernorm position type.
+enum class NewLayerNormPosition { PRE_NORM = 0, POST_NORM = 1 };
+
+// Describe the model architecture.
+struct NewModelRunConfig {
+  // The model position embedding.
+  PositionEncoding position_encoding = PositionEncoding::ROPE;
+
+  // The word embedding scale factor.
+  float emb_scale = 1.f;
+
+  // Use pre-norm or post-norm.
+  NewLayerNormPosition layernorm_position = NewLayerNormPosition::PRE_NORM;
+};
+
+// A common implement of transformer based model.
+template <typename T>
+class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
+ public:
+  NewCommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context);
+  ~NewCommonModel() override;
+
+  // Initialize the run config.
+  void InitRunConfig(const NewModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
+
+  float* GetLogitsPtr() override;
+
+  // refer
+  // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
+  Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                 bool epilogue) override;
+
+  // Update response. Stop inference when the return value is true.
+  bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
+
+ private:
+  virtual Status CreateLayers(LayerCreationContext<T>& creation_context,
+                              ModelCreationConfig& model_creation_config) = 0;
+
+ private:
+  // Execute the embedding lookup.
+  Status LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                         std::vector<ForwardRequest>& forward_reqs);
+
+  // Execute the forward of specific layers.
+  virtual Status LayerForward(ForwardingContext<T>& forwarding_context_) = 0;
+
+  // Execute the lm head, and generate the logits.
+  Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs);
+
+ public:
+  using BaseModel::context_;
+  using BaseModel::rank_;
+
+  // Whether auto prefix caching is enabled.
+  bool prefix_caching_enabled_;
+
+  // Check if speculative decoding is enabled
+  bool speculative_decoding_enabled_;
+
+  // The model config.
+  ModelConfig model_config_;
+
+  // The pipeline_config for distributed mode.
+  PipelineConfig pipeline_config_;
+
+  // The model run config.
+  NewModelRunConfig model_run_config_;
+
+  std::shared_ptr<BaseLayer> emb_lookup_layer_;
+  std::shared_ptr<BaseLayer> cpu_emb_lookup_layer_;
+
+  std::shared_ptr<BaseLayer> assemble_last_token_layer_;
+  std::shared_ptr<BaseLayer> cast_layer_;
+  std::shared_ptr<BaseLayer> input_refit_layer_;
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  std::shared_ptr<BaseLayer> set_torch_stream_layer_;
+#endif
+
+  std::shared_ptr<MatMulLayerFactory<T>> matmul_layer_factory_;
+  std::shared_ptr<Linear<T>> lm_head_;
+  std::shared_ptr<Layernorm<T>> lm_head_prenorm_{nullptr};
+
+  // The layer number of the model on current node.
+  int layer_num_on_node_;
+
+  // The original vocab size of the model
+  size_t vocab_size_;
+
+  // Vocab size aligned and padded with tensor_para_size
+  size_t vocab_size_pad_;
+
+  size_t qkv_pitch_;
+  size_t q_pitch_;
+  size_t kv_pitch_;
+
+  ForwardingContext<T> forwarding_context_;
+
+  Tensor cos_sin_cache_tensor_;
+  Tensor cpu_input_tokens_tensor_;
+  Tensor cpu_tokens_emb_tensor_;
+
+  std::shared_ptr<Tensor> shared_matmul_workspace_buffer_ = nullptr;
+
+ protected:
+  bool IsPrefixCachingComputationReuse();
+
+  Status EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs);
+
+  virtual Status EmbedTokensUseGpu(Tensor& embedding_weight);
+};
+
+}  // namespace ksana_llm

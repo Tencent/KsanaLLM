@@ -27,7 +27,11 @@ HiddenUnitBufferPool* GetHiddenUnitBufferPool();
 
 // Set and get current device buffer for compute thread.
 void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer);
+
 HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer();
+
+Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank_, bool is_prefill);
+Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& tensor, int rank_, bool is_prefill);
 
 // Broadcast to all workers.
 Status BroadcastScheduleOutput(ScheduleOutput* schedule_output);

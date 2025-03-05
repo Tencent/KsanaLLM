@@ -1,0 +1,30 @@
+/* Copyright 2024 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include <memory>
+
+#include "ksana_llm/layers_pt/layer_base.h"
+
+namespace ksana_llm {
+
+template <typename T>
+class PagedAttention {
+ public:
+  // Disable a default constructor
+  PagedAttention(bool is_neox, const LayerCreationContext<T>& creation_context,
+                 const AttentionCreationConfig& attn_config);
+
+  ~PagedAttention();
+
+  // TODO(robertyuan): param after output tensor should be removed
+  Status Forward(std::vector<Tensor>& input_tensors, std::shared_ptr<ModelInput>& model_input,
+                 std::vector<Tensor>& output_tensors, std::vector<Tensor>& paged_buffer_,
+                 std::vector<Tensor>& cuda_graph_input_, const AttentionForwardContext& forward_context);
+
+ protected:
+  std::shared_ptr<BaseLayer> paged_attention_layer_;
+  bool is_cudagraph_enabled_;
+};
+}  // namespace ksana_llm

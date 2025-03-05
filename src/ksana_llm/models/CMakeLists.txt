@@ -33,17 +33,21 @@ target_link_libraries(models PUBLIC block_manager layers samplers runtime data_h
 
 # for test
 file(GLOB_RECURSE models_test_SRCS
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/*test.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/*test.cpp
-  ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/*test.cpp)
 message(STATUS "models_test_SRCS: ${models_test_SRCS}")
 
 if(WITH_STANDALONE_TEST)
+  set(MODELS_TEST_DEPS models runtime data_hub)
+  set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+
   if(WITH_VLLM_FLASH_ATTN)
-    cpp_test(models_test SRCS ${models_test_SRCS} DEPS models runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+    set(MODELS_TEST_LIBS "${TORCH_LIBRARIES}"  ${TORCH_PYTHON_LIBRARY})
   else()
-    cpp_test(models_test SRCS ${models_test_SRCS} DEPS models runtime data_hub)
+    set(MODELS_TEST_LIBS "")
   endif()
+  # 调用 cpp_test
+  cpp_test(models_test SRCS ${models_test_SRCS} ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 endif()
 
 if(WITH_CUDA)

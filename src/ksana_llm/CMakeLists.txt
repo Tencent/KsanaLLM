@@ -15,7 +15,9 @@ add_subdirectory(distributed)
 add_subdirectory(endpoints)
 add_subdirectory(kernels)
 add_subdirectory(layers)
+add_subdirectory(layers_pt)
 add_subdirectory(models)
+add_subdirectory(models_new)
 add_subdirectory(plugins)
 add_subdirectory(data_hub)
 add_subdirectory(runtime)
@@ -30,7 +32,9 @@ add_library(ksana_llm_libs INTERFACE)
 target_link_libraries(ksana_llm_libs INTERFACE
   kernels
   layers
+  layers_pt
   models
+  models_new
   plugins
   service
   utils

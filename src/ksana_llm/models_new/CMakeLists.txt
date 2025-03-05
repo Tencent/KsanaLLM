@@ -1,0 +1,35 @@
+# Copyright 2024 Tencent Inc.  All rights reserved.
+#
+# ==============================================================================
+cmake_minimum_required(VERSION 3.13)
+
+file(GLOB_RECURSE models_new_SRCS
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/*.cpp)
+
+list(FILTER models_new_SRCS EXCLUDE REGEX ".*test.cpp")
+
+set(kernels_nvidia_LIBS, "")
+set(kernels_ascend_LIBS, "")
+
+if(WITH_CUDA)
+  list(APPEND kernels_nvidia_LIBS llm_kernels_nvidia_kernel_asymmetric_gemm)
+endif()
+
+add_library(models_new STATIC ${models_new_SRCS})
+target_link_libraries(models_new PUBLIC block_manager layers layers_pt samplers runtime data_hub "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+
+# for test
+if(WITH_STANDALONE_TEST)
+  set(MODELS_TEST_DEPS models runtime data_hub)
+  set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+
+  if(WITH_VLLM_FLASH_ATTN)
+    set(MODELS_TEST_LIBS "${TORCH_LIBRARIES}"  ${TORCH_PYTHON_LIBRARY})
+  else()
+    set(MODELS_TEST_LIBS "")
+  endif()
+  # 调用 cpp_test
+  cpp_test(new_llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/new_llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+endif()
+

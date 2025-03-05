@@ -51,6 +51,50 @@ void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer) {
 
 HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer() { return g_hidden_unit_buffer; }
 
+Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank_, bool is_prefill) {
+#ifdef ENABLE_ACL
+  if (is_prefill) {
+    tensor.shape = device_buffer->prefill_tensors[rank_].shape;
+    tensor.dtype = device_buffer->prefill_tensors[rank_].dtype;
+    Memcpy(tensor.GetPtr<void>(), device_buffer->prefill_tensors[rank_].template GetPtr<void>(),
+           device_buffer->prefill_tensors[rank_].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
+  } else {
+#endif
+    tensor.shape = device_buffer->tensors[rank_].shape;
+    tensor.dtype = device_buffer->tensors[rank_].dtype;
+    Memcpy(tensor.GetPtr<void>(), device_buffer->tensors[rank_].template GetPtr<void>(),
+           device_buffer->tensors[rank_].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
+#ifdef ENABLE_ACL
+  }
+#endif
+
+  return Status();
+}
+
+Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& tensor, int rank_, bool is_prefill) {
+#ifdef ENABLE_ACL
+  if (is_prefill) {
+    device_buffer->prefill_tensors[rank_].shape = tensor.shape;
+    device_buffer->prefill_tensors[rank_].dtype = tensor.dtype;
+
+    Memcpy(device_buffer->prefill_tensors[rank_].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
+           MEMCPY_DEVICE_TO_DEVICE);
+    device_buffer->prefill_enabled = true;
+  } else {
+#endif
+    device_buffer->tensors[rank_].shape = tensor.shape;
+    device_buffer->tensors[rank_].dtype = tensor.dtype;
+
+    Memcpy(device_buffer->tensors[rank_].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
+           MEMCPY_DEVICE_TO_DEVICE);
+#ifdef ENABLE_ACL
+    device_buffer->decode_enabled = true;
+  }
+#endif
+
+  return Status();
+}
+
 ScheduleOutputPool* GetScheduleOutputPool() { return g_schedule_output_pool; }
 
 HiddenUnitBufferPool* GetHiddenUnitBufferPool() { return g_hidden_unit_buffer_pool; }
