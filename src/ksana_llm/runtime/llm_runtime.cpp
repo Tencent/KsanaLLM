@@ -388,14 +388,15 @@ void LlmRuntime::CollectNewTokens(std::vector<std::shared_ptr<InferRequest>>& re
     // Check which tokens are predicted correctly.
     size_t draft_hit_num = 0;
     for (size_t i = 0; i < req->draft_tokens.size(); ++i) {
-      if (req->sampling_result_tokens[i] == req->draft_tokens[i]) {
-        // stop if stop token
-        if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
-                      req->draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
-          break;
-        }
-        ++draft_hit_num;
+      if (req->sampling_result_tokens[i] != req->draft_tokens[i]) {
+        break;
       }
+      // stop if stop token
+      if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
+                    req->draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
+        break;
+      }
+      ++draft_hit_num;
     }
     req->accepted_tokens.swap(req->draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);

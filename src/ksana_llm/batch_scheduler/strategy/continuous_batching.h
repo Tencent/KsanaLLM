@@ -32,6 +32,9 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // jump-forward.
   void ProcessStructuredOutput(std::shared_ptr<InferRequest> req);
 
+  // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
+  void DetermineDraftNum(std::shared_ptr<InferRequest> req);
+
   // Expand structured output with a constant string (dependent on the execution of Retokenizationr by Tokenizer).
   void ExtendTokensWithRetokenization(std::shared_ptr<InferRequest> req);
 

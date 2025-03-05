@@ -145,6 +145,23 @@ void ContinuousBatchingStrategy::ProcessStructuredOutput(std::shared_ptr<InferRe
   }
 }
 
+
+void ContinuousBatchingStrategy::DetermineDraftNum(std::shared_ptr<InferRequest> req) {
+  // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
+  req->suggested_draft_num = 0;
+  if (!batch_state_->waiting_queue.empty()) {
+    return;
+  }
+
+  constexpr size_t kDraftBatchSizeThreshold = 32;
+  const size_t running_bs = batch_state_->schedule_output->running_reqs.size();
+  if (running_bs >= kDraftBatchSizeThreshold) {
+    return;
+  }
+  const size_t draft_num_per_req = (kDraftBatchSizeThreshold - running_bs) / running_bs;
+  req->suggested_draft_num = draft_num_per_req;
+}
+
 void ContinuousBatchingStrategy::RecomputeRequest(std::shared_ptr<InferRequest> req) {
   // Add request to the begining of waiting queue.
   req->kv_cache_blocks.clear();
@@ -152,6 +169,7 @@ void ContinuousBatchingStrategy::RecomputeRequest(std::shared_ptr<InferRequest> 
   req->infer_stage = InferStage::STAGE_CONTEXT;
   req->step = 0;
   req->kv_cached_token_num = 0;
+  req->suggested_draft_num = 0;
 }
 
 void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, Status req_status) {
@@ -439,6 +457,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
       status = AllocateRequestBlocksWithRetry(req, total_needed_block_num, step_block_num, allocate_block_succ,
                                               skip_swapout_check);
       if (status.OK()) {
+        DetermineDraftNum(req);
         continue;
       }
     }
