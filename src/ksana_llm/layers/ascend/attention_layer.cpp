@@ -25,6 +25,13 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
   v_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
   uint32_t rotary_dim = std::any_cast<const int>(parameters[parameter_index++]);
   base_ = std::any_cast<const float>(parameters[parameter_index++]);
+  // TODO(karlluo): NPU support MLA
+  qk_rope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  qk_nope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  q_lora_rank_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  kv_lora_rank_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  v_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+
   bool is_neox = std::any_cast<const bool>(parameters[parameter_index++]);
   PositionEncoding position_encoding = std::any_cast<const PositionEncoding>(parameters[parameter_index++]);
   void* cos_sin_cache_ptr = std::any_cast<void*>(parameters[parameter_index++]);

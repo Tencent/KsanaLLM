@@ -32,6 +32,10 @@ class ModelInput {
   void PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,
                             size_t total_block_num);
 
+  // Get the offser of k & v in one layer of the cache block.
+  int GetKoffsetInBlockLayer();
+  int GetVoffsetInBlockLayer();
+
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
   // Prepare the kv cache block_table.
   void PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,

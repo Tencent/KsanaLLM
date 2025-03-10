@@ -22,6 +22,7 @@
 
 #include "ksana_llm/distributed/data_channel.h"
 #include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/socket_util.h"
@@ -33,6 +34,8 @@ using namespace ksana_llm;
 class DataChannelTest : public testing::Test {
  protected:
   void SetUp() override {
+    InitLoguru();
+
     master_env_ = std::make_shared<Environment>();
     worker_env_ = std::make_shared<Environment>();
 

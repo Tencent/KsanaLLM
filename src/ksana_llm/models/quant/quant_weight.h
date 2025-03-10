@@ -42,11 +42,23 @@ class QuantWeight {
   // Copy scale from weights_loader_ to weights_map_
   bool LoadFp8E4m3Scale(std::string& tensor_name, std::vector<size_t>& weight_shape, DataType& weight_data_type,
                         void* weight_ptr);
+  bool LoadMlaFp8E4m3BlockWiseScale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+                                    DataType& weight_data_type, void* weight_ptr);
+  bool LoadMoeFp8E4m3BlockWiseScale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+                                    DataType& weight_data_type, void* weight_ptr);
+
+#ifdef ENABLE_FP8_TORCH
+  Status ProcessMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer);
+#endif
   // Bind scale to weight
   Status BindFp8E4m3Scale(const int num_layer, const int num_heads, const int num_kv_heads);
   Status BindFp8E4m3ScaleOfProjWeight(std::string name, const int num_layer);
   Status BindFp8E4m3ScaleOfQkvWeight(std::string name, const int num_layer, const int num_heads,
                                      const int num_kv_heads);
+  // Bind fp8-blockwise scale to weight
+  Status BindMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer);
+  Status BindMoeFp8E4m3BlockWiseScaleOfWeight(const int num_layer);
+
   Status GetMaxScaleOfQkv(float* q_scale, float* k_scale, float* v_scale, float* qkv_scale);
 
   Status ConvertFp8E4m3Tensor(std::string& weight_name, DataType quant_type);
@@ -94,6 +106,8 @@ class QuantWeight {
   // Check if the model is a quantized model
   bool CheckQuantModel();
 
+  void GetExpertsScaleIdx(const std::string& expert_scale_name);
+
   // Weigth list for storing model weights, it needs to come from CommonWeight
   std::unordered_map<std::string, Tensor>& weights_map_;
 
@@ -102,12 +116,19 @@ class QuantWeight {
 
   int tensor_para_size_ = 1;
 
+  // The pipeline config, load necessary layers only.
+  PipelineConfig quant_pipeline_config_;
+
   // weight is quantized in checkpoint
   bool enable_ = false;
 
   int rank_ = 0;
   std::shared_ptr<Context> context_{nullptr};
   ModelConfig model_config_;
+
+  DataType weight_data_type_ = TYPE_FP16;
+  int layer_idx_;
+  int expert_idx_;
 };
 
 }  // namespace ksana_llm

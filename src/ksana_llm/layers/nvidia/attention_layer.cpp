@@ -25,6 +25,11 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
   v_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
   uint32_t rotary_dim = std::any_cast<const int>(parameters[parameter_index++]);
   float base = std::any_cast<const float>(parameters[parameter_index++]);
+  qk_rope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  qk_nope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  q_lora_rank_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  kv_lora_rank_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
+  v_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   bool is_neox = std::any_cast<const bool>(parameters[parameter_index++]);
   PositionEncoding position_encoding = std::any_cast<const PositionEncoding>(parameters[parameter_index++]);
   void* cos_sin_cache_ptr = std::any_cast<void*>(parameters[parameter_index++]);
@@ -42,6 +47,11 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
     float high_freq_factor = 4.0f;
     int original_max_position_embeddings = 8192;
     float scaling_alpha = 1.0f;
+    // deepseek_yarn params
+    float beta_fast = 32.0f;
+    float beta_slow = 1.0f;
+    float mscale = 1.0f;
+    float mscale_all_dim = 1.0f;
     const int* mrope_section_ptr = nullptr;
     if (rope_scaling_factor_config.type == "dynamic") {
       if (rope_scaling_factor_config.has_alpha) {
@@ -61,8 +71,23 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
       high_freq_factor = rope_scaling_factor_config.high_freq_factor;
       original_max_position_embeddings = rope_scaling_factor_config.original_max_position_embeddings;
     } else if (rope_scaling_factor_config.type == "yarn") {
-      rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
       scaling_factor = rope_scaling_factor_config.factor;
+      float attn_factor = 1.0f;
+      if (rope_scaling_factor_config.use_deepseek_yarn) {
+        rotary_dim = qk_rope_head_dim_;  // mla rope dim
+        beta_fast = rope_scaling_factor_config.beta_fast;
+        beta_slow = rope_scaling_factor_config.beta_slow;
+        mscale_all_dim = rope_scaling_factor_config.mscale_all_dim;
+        mscale = deepseek_yarn_get_mscale(scaling_factor, rope_scaling_factor_config.mscale) /
+                 deepseek_yarn_get_mscale(scaling_factor, mscale_all_dim) * attn_factor;
+        // Get attn scale
+        float qk_head_dim_scale = 1.0f / sqrt(qk_rope_head_dim_ + qk_nope_head_dim_);
+        float attn_mscale = deepseek_yarn_get_mscale(scaling_factor, mscale_all_dim);
+        attn_scale_ = qk_head_dim_scale * attn_mscale * attn_mscale;
+      } else {
+        mscale = common_yarn_get_mscale(scaling_factor) * attn_factor;
+      }
+      rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
       original_max_position_embeddings = rope_scaling_factor_config.original_max_position_embeddings;
     } else if (rope_scaling_factor_config.type == "internlm2_dynamic") {
       rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::INTERNLM2_DYNAMIC_NTK_SCALING;
@@ -80,11 +105,11 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
       KLLM_THROW(fmt::format("Unsupport rope scaling type: {}.", rope_scaling_factor_config.type));
     }
     rotary_embedding_cuda_.emplace();
-    rotary_embedding_cuda_->SetConfig(static_cast<T*>(cos_sin_cache_ptr), rotary_dim, max_position_embeddings, base,
-                                      head_size_, num_heads_, num_kv_heads_, stride_size_, is_neox,
-                                      context_->GetComputeStreams()[rank_].Get(), rotary_embedding_type, scaling_factor,
-                                      low_freq_factor, high_freq_factor, original_max_position_embeddings,
-                                      scaling_alpha, mrope_section_ptr);
+    rotary_embedding_cuda_->SetConfig(
+        static_cast<T*>(cos_sin_cache_ptr), rotary_dim, max_position_embeddings, base, head_size_, num_heads_,
+        num_kv_heads_, stride_size_, is_neox, context_->GetComputeStreams()[rank_].Get(), rotary_embedding_type,
+        scaling_factor, low_freq_factor, high_freq_factor, original_max_position_embeddings, scaling_alpha,
+        mrope_section_ptr, beta_fast, beta_slow, mscale, mscale_all_dim, rope_scaling_factor_config.use_deepseek_yarn);
   } else if (position_encoding == PositionEncoding::ALIBI) {
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GetAlibiSlopesCuda(reinterpret_cast<float*>(cos_sin_cache_ptr),
                                                                   num_heads_ * tensor_para_size_,
@@ -93,6 +118,22 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
   }
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
   return Status();
+}
+
+template <typename T>
+float AttentionLayer<T>::deepseek_yarn_get_mscale(const float scale, const float mscale) {
+  if (scale <= 1.0f) {
+    return 1.0f;
+  }
+  return 0.1f * mscale * std::log(scale) + 1.0f;
+}
+
+template <typename T>
+float AttentionLayer<T>::common_yarn_get_mscale(const float scale) {
+  if (scale <= 1.0f) {
+    return 1.0f;
+  }
+  return 0.1f * std::log(scale) + 1.0f;
 }
 
 template class AttentionLayer<float>;

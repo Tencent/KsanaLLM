@@ -7,7 +7,8 @@ namespace ksana_llm {
 
 template <typename T>
 Qwen2MoeWeight<T>::Qwen2MoeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : CommonMoeWeight<T>(model_config, rank, context) {}
+    : CommonWeight<T>(model_config, rank, context),
+      CommonMoeWeight<T>(model_config, rank, context) {}
 
 template <typename T>
 Status Qwen2MoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
@@ -38,6 +39,8 @@ void Qwen2MoeWeight<T>::ProcessWeights() {
   PermuteShareGatingWeight(last_share_gating_tensor, num_layers);
   GetBlockManager()->FreeContiguous(last_share_gating_tensor.GetBlockId());
   weights_map_.erase("empty_share_gating_tensor");
+
+  CommonWeight<T>::ProcessWeights();
 }
 
 template class Qwen2MoeWeight<float>;

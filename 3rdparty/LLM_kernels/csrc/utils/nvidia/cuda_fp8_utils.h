@@ -40,6 +40,7 @@ namespace llm_kernels {
 namespace utils {
 
 constexpr float FP8_E4M3_MAX = 448.0f;
+constexpr float FP8_E4M3_MIN = -448.0f;
 constexpr float FP8_E4M3_MIN_SCALE = 1.0f / FP8_E4M3_MAX / 512.0f;
 
 // Packed Data Type

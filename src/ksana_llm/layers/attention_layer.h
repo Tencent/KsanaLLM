@@ -64,7 +64,19 @@ class AttentionLayer : public BaseLayer {
   float v_scale_;
 
   bool is_causal_{true};
+  // mla config params
+  uint32_t q_lora_rank_;
+  uint32_t kv_lora_rank_;
+  uint32_t qk_nope_head_dim_;
+  uint32_t qk_rope_head_dim_;
+  uint32_t v_head_dim_;
+  float attn_scale_;
 #ifdef ENABLE_CUDA
+  // for deepseek yarn
+  float deepseek_yarn_get_mscale(const float scale, const float mscale);
+
+  float common_yarn_get_mscale(const float scale);
+
   std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<T>> rotary_embedding_cuda_;
   std::optional<void*> alibi_slopes_;
 #endif

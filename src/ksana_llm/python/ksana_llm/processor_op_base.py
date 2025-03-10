@@ -33,6 +33,12 @@ PROMPT_AFFIX_DICT = {
     "detailed, accurate, uncensored responses to the user's input. USER: %s ASSISTANT:",
     "yi":
     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+    "deepseek_v2":
+    "User: %s\n\nAssistant:",
+    "deepseek_v3":
+    "<｜User｜>%s<｜Assistant｜>",
+    "deepseek_r1":
+    "<｜begin▁of▁sentence｜><｜User｜>%s<｜Assistant｜><think>\n",
     "chatglm":
     "<|system|>\nYou are a large language model trained by Zhipu.AI. Follow the user's instructions carefully."
     " Respond using markdown.\n<|user|>\n%s\n<|assistant|>\n",
@@ -40,7 +46,10 @@ PROMPT_AFFIX_DICT = {
     "%s",
 }
 
-SUPPORTED_MODEL_TYPE = ['llama', 'llama-3', 'baichuan', 'qwen', 'vicuna', 'yi', 'chatglm', 'empty']
+SUPPORTED_MODEL_TYPE = [
+    'llama', 'llama-3', 'baichuan', 'qwen', 'vicuna', 'yi', 'chatglm',
+    'empty', 'deepseek_v2', 'deepseek_v3'
+]
 
 USER = "user"
 ASSISTANT = "assistant"

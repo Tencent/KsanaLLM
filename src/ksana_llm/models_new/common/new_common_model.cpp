@@ -233,6 +233,18 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   // For paged attention
   attn_creation_config.is_cudagraph_enabled = forwarding_context_.is_cudagraph_enabled;
 
+  // For MLA
+  uint32_t qk_nope_head_dim = 0;
+  uint32_t qk_rope_head_dim = 0;
+  uint32_t v_head_dim = 0;
+  uint32_t q_lora_rank = 0;
+  uint32_t kv_lora_rank = 0;
+  attn_creation_config.qk_nope_head_dim = qk_nope_head_dim;
+  attn_creation_config.qk_rope_head_dim = qk_rope_head_dim;
+  attn_creation_config.v_head_dim = v_head_dim;
+  attn_creation_config.q_lora_rank = q_lora_rank;
+  attn_creation_config.kv_lora_rank = kv_lora_rank;
+
   // create matmul layer
   CreateLayers(creation_context, model_creation_config);
 

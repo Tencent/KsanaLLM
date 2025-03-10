@@ -11,6 +11,7 @@
 #include "ksana_llm/utils/blocking_queue.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
+#include "ksana_llm/utils/waiter.h"
 
 namespace ksana_llm {
 
@@ -28,6 +29,11 @@ struct HiddenUnitDeviceBuffer {
   bool decode_enabled = false;
   std::vector<Tensor> prefill_tensors;
 #endif
+
+  PipelineParallelCommunicationType pipeline_para_comm_type = PipelineParallelCommunicationType::DEFAULT;
+  // In scatter mode, rank 0 is the source of all downstream ranks
+  // TODO(karlluo): support more group communication situation for example multi-to-multi
+  uint32_t scatter_sender_rank = 0;
 };
 
 // Used for distributed mode,
@@ -80,7 +86,7 @@ class HiddenUnitBufferPool {
 
   // Put to and get from send buffer.
   Status PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit);
-  Packet* GetFromSendQueue();
+  HiddenUnitDeviceBuffer* GetFromSendQueue();
 
   Status ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev, HiddenUnitHostBuffer* hidden_unit_host);
   Status ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host, HiddenUnitDeviceBuffer* hidden_unit_dev);
@@ -90,6 +96,13 @@ class HiddenUnitBufferPool {
 
   // All blocked queue will be returned immediately.
   Status Stop();
+
+  // Whether current buffer pool is stopped.
+  bool Stopped();
+
+  // Wait until computation finished, and ready to receive data from remote.
+  void WaitUtilReadyToRecv();
+  void NotifySendFinished();
 
  private:
   // Initialize hidden unit device buffer, for max possible memory size.
@@ -102,6 +115,13 @@ class HiddenUnitBufferPool {
   size_t max_token_num_;
   size_t tensor_para_size_;
   size_t hidden_unit_size_;
+  PipelineParallelCommunicationType pipeline_para_comm_type_ = PipelineParallelCommunicationType::DEFAULT;
+
+  // A waiter used to notify data receiving.
+  std::shared_ptr<Waiter> recv_waiter_ = nullptr;
+
+  // Make send operation blocked until finished.
+  std::shared_ptr<Waiter> send_waiter_ = nullptr;
 
   // free device buffer, resuable.
   BlockingQueue<HiddenUnitDeviceBuffer*> free_device_buffers_;
@@ -113,10 +133,12 @@ class HiddenUnitBufferPool {
   BlockingQueue<Packet*> recv_host_buffers_;
 
   // Send buffer.
-  BlockingQueue<Packet*> send_host_buffers_;
+  BlockingQueue<HiddenUnitDeviceBuffer*> send_device_buffers_;
 
   // no used buffers.
   BlockingQueue<Packet*> free_host_buffers_;
+
+  bool is_stopped_ = false;
 };
 
 }  // namespace ksana_llm

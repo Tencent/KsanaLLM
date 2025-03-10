@@ -28,6 +28,8 @@ class CommonWeight : public BaseWeight {
 
   void SetEmbeddingsConfig() override;
 
+  void PrintDebugMessage() override;
+
  protected:
   Status ConvertCommonTensor(int hidden_units, int inter_size, int num_layer, int vocab_size);
 
@@ -48,7 +50,10 @@ class CommonWeight : public BaseWeight {
 
   Status CommonPermuteWeight(const std::string& origin_tensor_name, Tensor& swap_tensor);
 
-  Status PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const int num_layer);
+  Status ConvertMLPWeight(const int num_layer, bool is_weight_scale);
+
+  Status PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const int num_layer,
+                          bool is_weight_scale);
 
   Status PermuteOutputProjectWeight(Tensor& last_o_proj_tensor, const int num_layer);
 
@@ -56,6 +61,8 @@ class CommonWeight : public BaseWeight {
                            const std::string& tensor_name);
 
   void ChunkGateWeight(const int num_layer);
+
+  bool IsPipelineNodeWeight(const std::string& tensor_name);
 
   bool IsLoaded();
   bool weights_had_loaded_ = false;
@@ -80,6 +87,7 @@ class CommonWeight : public BaseWeight {
   std::shared_ptr<TensorManager> tensor_manager_;
 
   std::shared_ptr<QuantWeight<T>> quant_weight_slover_;
+  size_t mlp_permute_idx_ = 0;
 };
 
 }  // namespace ksana_llm

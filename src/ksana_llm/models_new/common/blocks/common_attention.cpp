@@ -29,10 +29,10 @@ CommonAttention<T>::CommonAttention(int layer_idx, bool qkv_add_bais, bool is_ne
 template <typename T>
 Status CommonAttention<T>::Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,
                                    ForwardingContext<T>& forwarding_context_) {
-#ifdef ENABLE_VLLM_FLASH_ATTN_2
-  std::vector<Tensor> empty_tensors;
-  set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
-#endif
+// #ifdef ENABLE_VLLM_FLASH_ATTN_2
+//   std::vector<Tensor> empty_tensors;
+//   set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
+// #endif
   // Attn proj MatMul
   STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(attention_input, forwarding_context_.f_buffers_.hidden_buffer_1_));
 
@@ -87,9 +87,9 @@ Status CommonAttention<T>::Forward(const std::vector<Tensor>& attention_input, c
   // Attn o_proj MatMul
   CommonAttnOut(forwarding_context_);
 
-#ifdef ENABLE_VLLM_FLASH_ATTN_2
-  set_torch_stream_layer_->Clear();
-#endif
+// #ifdef ENABLE_VLLM_FLASH_ATTN_2
+//   set_torch_stream_layer_->Clear();
+// #endif
   return Status();
 }
 

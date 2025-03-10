@@ -97,8 +97,8 @@ void CommonWeight<T>::SetEmbeddingsConfig() {
 template <typename T>
 Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vector<size_t>& weight_shape,
                                           bool& transpose_first, const std::string& tensor_name) {
-  // scale does not require slice
-  if (tensor_name.find("_scale") != std::string::npos) {
+  // per tensor fp8 scale does not require slice
+  if (tensor_name.find("_scale") != std::string::npos && !model_config_.quant_config.is_fp8_blockwise) {
     return Status();
   }
   // EmbedTokensUseCpu does not require slicing
@@ -108,7 +108,7 @@ Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vecto
   }
   // Layernorm, o_proj bias and down_proj bias do not require slicing
   if (tensor_name.find("norm.") != std::string::npos || tensor_name.find("o_proj.bias") != std::string::npos ||
-      tensor_name.find("down_proj.bias") != std::string::npos) {
+      tensor_name.find("down_proj.bias") != std::string::npos || tensor_name.find("a_proj") != std::string::npos) {
     return Status();
   }
   // Quant Weight, Scales do not slicing here
@@ -136,6 +136,25 @@ Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vecto
 }
 
 template <typename T>
+bool CommonWeight<T>::IsPipelineNodeWeight(const std::string& tensor_name) {
+  // Start get layer_idx
+  int layer_idx = 0;
+  std::regex re("\\d+");
+  std::smatch match;
+  if (std::regex_search(tensor_name, match, re)) {
+    std::string layer_idx_str = match.str(0);
+    layer_idx = std::stoi(layer_idx_str);
+  }  // End get layer_idx
+  if (layer_idx >= static_cast<int>(pipeline_config_.lower_layer_idx) &&
+      layer_idx <= static_cast<int>(pipeline_config_.upper_layer_idx)) {
+    KLLM_LOG_DEBUG << "The weight named " << tensor_name << " layer idx : " << layer_idx << " loaders on node_rank "
+                  << pipeline_config_.node_rank;
+    return true;
+  }
+  return false;
+}
+
+template <typename T>
 Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                             std::vector<std::string>& weight_name_list,
                                             std::vector<std::string>& custom_name_list) {
@@ -154,6 +173,11 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
     //     embedding:                不做分卡处理
     std::string& tensor_name = custom_name_list[idx];
     std::string& weight_name = weight_name_list[idx];
+
+    if (!IsPipelineNodeWeight(tensor_name)) {
+      continue;
+    }
+
     KLLM_LOG_DEBUG << "Start load weight:" << weight_name;
     // filter out some weight
     if (quant_weight_slover_->FilterOutQuantWeight(tensor_name)) {
@@ -187,9 +211,18 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
     }
 #endif
 
+    // filter out moe or mla model weight
+    // TODO(winminkong): suport mla and moe weight type from fp32 to fp16/bf16 cast
+    if (tensor_name.find(".experts.") != std::string::npos || tensor_name.find("q_b_proj") != std::string::npos ||
+        tensor_name.find("kv_a_proj") != std::string::npos || tensor_name.find("kv_b_proj.") != std::string::npos) {
+      moe_weight_data_type_ = weight_data_type;
+      continue;
+    }
+
     torch::Tensor weight_cpu_tensor;
     if (tensor_name.find(".weight_scale") == std::string::npos &&
-        tensor_name.find(".input_scale") == std::string::npos && weight_data_type == TYPE_FP32) {
+        tensor_name.find(".input_scale") == std::string::npos &&
+        tensor_name.find(".e_score_correction_bias") == std::string::npos && weight_data_type == TYPE_FP32) {
       // cast TYPE_FP32 to weight_data_type_.
       auto options = torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32);
       torch::Tensor in = torch::from_blob(weight_ptr, {(int64_t)(weight_size / sizeof(float))}, options);
@@ -210,12 +243,6 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
                (model_config_.quant_config.method != QUANT_GPTQ || weight_data_type != TYPE_INT32) &&
                weight_data_type != TYPE_FP8_E4M3) {
       KLLM_LOG_WARNING << "Weight " << tensor_name << " data type is " << weight_data_type;
-    }
-
-    // filter out moe model experts weight
-    if (tensor_name.find(".experts.") != std::string::npos) {
-      moe_weight_data_type_ = weight_data_type;
-      continue;
     }
 
     // GPT-1 and GPT-2 use Conv1D instead of Linear, we need to do an extra transpose.
@@ -464,17 +491,20 @@ Status CommonWeight<T>::CommonPermuteWeight(const std::string& origin_tensor_nam
 }
 
 template <typename T>
-Status CommonWeight<T>::PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const int num_layer) {
+Status CommonWeight<T>::PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const int num_layer,
+                                         bool is_weight_scale) {
   GetBlockManager()->SetDeviceId(rank_);
-  for (size_t layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= (size_t)pipeline_config_.upper_layer_idx;
-       ++layer_idx) {
-    std::string down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.down_proj.weight";
+  for (size_t layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= mlp_permute_idx_; ++layer_idx) {
+    std::string down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.down_proj" +
+                                 (is_weight_scale ? ".weight_scale_inv" : ".weight");
     CommonPermuteWeight(down_proj_name, last_down_up_tensor);
 
-    std::string gate_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate_proj.weight";
+    std::string gate_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate_proj" +
+                                 (is_weight_scale ? ".weight_scale_inv" : ".weight");
     CommonPermuteWeight(gate_proj_name, last_gate_tensor);
 
-    std::string up_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.up_proj.weight";
+    std::string up_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.up_proj" +
+                               (is_weight_scale ? ".weight_scale_inv" : ".weight");
     // up_proj is optional
     if (weights_map_.find(up_proj_name) != weights_map_.end()) {
       CommonPermuteWeight(up_proj_name, last_down_up_tensor);
@@ -531,6 +561,36 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
 }
 
 template <typename T>
+Status CommonWeight<T>::ConvertMLPWeight(const int num_layer, bool is_weight_scale) {
+  mlp_permute_idx_ = (size_t)pipeline_config_.upper_layer_idx;
+  if ((static_cast<int16_t>(model_config_.moe_config.first_k_dense_replace) - 1)
+      >= (size_t)pipeline_config_.lower_layer_idx &&
+      (static_cast<int16_t>(model_config_.moe_config.first_k_dense_replace) - 1)
+      <= (size_t)pipeline_config_.upper_layer_idx) {
+    mlp_permute_idx_ = model_config_.moe_config.first_k_dense_replace - 1;
+  }
+
+  if (!model_config_.is_moe ||
+      (static_cast<int16_t>(model_config_.moe_config.first_k_dense_replace) - 1) >= pipeline_config_.lower_layer_idx) {
+    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(mlp_permute_idx_) + ".mlp.down_proj" +
+                                                   (is_weight_scale ? ".weight_scale_inv" : ".weight"),
+                                               "empty_down_up_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(mlp_permute_idx_) + ".mlp.gate_proj" +
+                                                   (is_weight_scale ? ".weight_scale_inv" : ".weight"),
+                                               "empty_gate_tensor");
+    Tensor& last_down_up_tensor = weights_map_["empty_down_up_tensor"];
+    Tensor& last_gate_tensor = weights_map_["empty_gate_tensor"];
+    STATUS_CHECK_RETURN(PermuteMLPWeight(last_down_up_tensor, last_gate_tensor, num_layer, is_weight_scale));
+    GetBlockManager()->FreeContiguous(last_down_up_tensor.GetBlockId());
+    GetBlockManager()->FreeContiguous(last_gate_tensor.GetBlockId());
+
+    weights_map_.erase("empty_down_up_tensor");
+    weights_map_.erase("empty_gate_tensor");
+  }
+  return Status();
+}
+
+template <typename T>
 Status CommonWeight<T>::ConvertLmheadTensor() {
   // Worker node do not need lm head.
   if (context_->IsChief()) {
@@ -546,12 +606,14 @@ Status CommonWeight<T>::ConvertLmheadTensor() {
 
 template <typename T>
 Status CommonWeight<T>::ReshapeQkvTensor(int num_layer) {
-  for (size_t layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= (size_t)pipeline_config_.upper_layer_idx;
-       ++layer_idx) {
-    std::string qkv_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.query_key_value.weight";
-    Tensor& tensor = weights_map_[qkv_name];
-    if (tensor.shape.size() == 3) {
-      tensor.shape = {tensor.shape[0] * tensor.shape[1], tensor.shape[2]};
+  if (!model_config_.use_mla) {
+    for (size_t layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= (size_t)pipeline_config_.upper_layer_idx;
+         ++layer_idx) {
+      std::string qkv_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.query_key_value.weight";
+      Tensor& tensor = weights_map_[qkv_name];
+      if (tensor.shape.size() == 3) {
+        tensor.shape = {tensor.shape[0] * tensor.shape[1], tensor.shape[2]};
+      }
     }
   }
   return Status();
@@ -560,38 +622,39 @@ Status CommonWeight<T>::ReshapeQkvTensor(int num_layer) {
 template <typename T>
 Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, int num_layer, int vocab_size) {
   GetBlockManager()->SetDeviceId(rank_);
-
-  // permute qkv_tensor: permute((2, 0, 1))
-  tensor_manager_->CreateTensorWithSameShape("model.layers.0.self_attn.query_key_value.weight", "empty_qkv_tensor");
-  auto shape = weights_map_["model.layers.0.self_attn.query_key_value.weight"].shape;
-  auto dtype = weights_map_["model.layers.0.self_attn.query_key_value.weight"].dtype;
-  shape[0] = shape[0] * model_config_.head_num / (model_config_.head_num + 2 * model_config_.num_key_value_heads);
-  tensor_manager_->AddWeightTensor("empty_q_in_tensor", shape, dtype);
-  tensor_manager_->AddWeightTensor("empty_q_out_tensor", shape, dtype);
-  Tensor& last_qkv_tensor = weights_map_["empty_qkv_tensor"];
-  Tensor& q_in_tensor = weights_map_["empty_q_in_tensor"];
-  Tensor& q_out_tensor = weights_map_["empty_q_out_tensor"];
-  STATUS_CHECK_RETURN(PermuteQKVWeight(last_qkv_tensor, q_in_tensor, q_out_tensor, num_layer));
-  GetBlockManager()->FreeContiguous(last_qkv_tensor.GetBlockId());
-  GetBlockManager()->FreeContiguous(q_in_tensor.GetBlockId());
-  GetBlockManager()->FreeContiguous(q_out_tensor.GetBlockId());
+  // deepseek use MLA, it doesn't have qkv_tensor
+  if (!model_config_.use_mla) {
+    // permute qkv_tensor: permute((2, 0, 1))
+    tensor_manager_->CreateTensorWithSameShape(
+        "model.layers." + std::to_string(pipeline_config_.lower_layer_idx) + ".self_attn.query_key_value.weight",
+        "empty_qkv_tensor");
+    std::string qkv_name = "model.layers." + std::to_string(pipeline_config_.lower_layer_idx) +
+                           ".self_attn.query_key_value.weight";
+    auto shape = weights_map_[qkv_name].shape;
+    auto dtype = weights_map_[qkv_name].dtype;
+    shape[0] = shape[0] * model_config_.head_num / (model_config_.head_num + 2 * model_config_.num_key_value_heads);
+    tensor_manager_->AddWeightTensor("empty_q_in_tensor", shape, dtype);
+    tensor_manager_->AddWeightTensor("empty_q_out_tensor", shape, dtype);
+    Tensor& last_qkv_tensor = weights_map_["empty_qkv_tensor"];
+    Tensor& q_in_tensor = weights_map_["empty_q_in_tensor"];
+    Tensor& q_out_tensor = weights_map_["empty_q_out_tensor"];
+    STATUS_CHECK_RETURN(PermuteQKVWeight(last_qkv_tensor, q_in_tensor, q_out_tensor, num_layer));
+    GetBlockManager()->FreeContiguous(last_qkv_tensor.GetBlockId());
+    GetBlockManager()->FreeContiguous(q_in_tensor.GetBlockId());
+    GetBlockManager()->FreeContiguous(q_out_tensor.GetBlockId());
+  }
 
   // permute gate_proj, up_proj, down_proj: permute(1, 0)
-  if (!model_config_.is_moe) {
-    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.down_proj.weight", "empty_down_up_tensor");
-    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.gate_proj.weight", "empty_gate_tensor");
-    Tensor& last_down_up_tensor = weights_map_["empty_down_up_tensor"];
-    Tensor& last_gate_tensor = weights_map_["empty_gate_tensor"];
-    STATUS_CHECK_RETURN(PermuteMLPWeight(last_down_up_tensor, last_gate_tensor, num_layer));
-    GetBlockManager()->FreeContiguous(last_down_up_tensor.GetBlockId());
-    GetBlockManager()->FreeContiguous(last_gate_tensor.GetBlockId());
-
-    weights_map_.erase("empty_down_up_tensor");
-    weights_map_.erase("empty_gate_tensor");
+  if (!model_config_.is_moe ||
+      (static_cast<int16_t>(model_config_.moe_config.first_k_dense_replace) - 1)
+       >= (size_t)pipeline_config_.lower_layer_idx) {
+    ConvertMLPWeight(num_layer, false);
   }
 
   // permute o_proj: permute(1, 0)
-  tensor_manager_->CreateTensorWithSameShape("model.layers.0.self_attn.o_proj.weight", "empty_o_proj_tensor");
+  tensor_manager_->CreateTensorWithSameShape(
+      "model.layers." + std::to_string(pipeline_config_.lower_layer_idx) + ".self_attn.o_proj.weight",
+      "empty_o_proj_tensor");
   Tensor& last_o_proj_tensor = weights_map_["empty_o_proj_tensor"];
   STATUS_CHECK_RETURN(PermuteOutputProjectWeight(last_o_proj_tensor, num_layer));
   GetBlockManager()->FreeContiguous(last_o_proj_tensor.GetBlockId());
@@ -673,7 +736,9 @@ void CommonWeight<T>::ProcessWeights() {
 
   if (quant_weight_slover_->IsEnable()) {
     quant_weight_slover_->ConvertGroupTensor(hidden_units, inter_size, num_layer);
-  } else if (model_config_.is_quant && model_config_.quant_config.method == QUANT_FP8_E4M3 &&
+  } else if (model_config_.is_quant &&
+             (model_config_.quant_config.method == QUANT_FP8_E4M3 ||
+              model_config_.quant_config.method == QUANT_BLOCK_FP8_E4M3) &&
              model_config_.quant_config.is_checkpoint_fp8_serialized) {
     ReshapeQkvTensor(num_layer);
     ConvertLmheadTensor();
@@ -732,7 +797,9 @@ void CommonWeight<T>::ProcessWeights() {
       int head_num = model_config_.head_num;
       int num_kv_heads = model_config_.num_key_value_heads;
 #ifdef ENABLE_FP8
-      quant_weight_slover_->BindFp8E4m3Scale(num_layer, head_num, num_kv_heads);
+      if (!model_config_.quant_config.is_fp8_blockwise) {
+        quant_weight_slover_->BindFp8E4m3Scale(num_layer, head_num, num_kv_heads);
+      }
 #else
       KLLM_THROW("Device not support Fp8");
 #endif
@@ -780,6 +847,13 @@ void CommonWeight<T>::ChunkGateWeight(const int num_layer) {
   StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
 }
 
+
+template <typename T>
+void CommonWeight<T>::PrintDebugMessage() {
+  for (auto&[k, v] : weights_map_) {
+    KLLM_LOG_INFO << "CommonWeight have weight " << k << ", shapes " << Vector2Str(v.shape);
+  }
+}
 template class CommonWeight<float>;
 template class CommonWeight<float16>;
 #ifdef ENABLE_BFLOAT16

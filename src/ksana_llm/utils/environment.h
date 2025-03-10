@@ -29,11 +29,31 @@ struct RoPEScalingFactor {
   bool has_alpha{false};
   float scaling_alpha{1.0f};         // for dynamic alpha rope
   std::vector<int> mrope_section{};  // for multimodal rope
+
+  // deepseek-yarn config params
+  bool use_deepseek_yarn{false};
+  float beta_fast{32.0f};
+  float beta_slow{1.0f};
+  float mscale{1.0f};
+  float mscale_all_dim{1.0f};
 };
 
-enum QuantMode { QUANT_NONE, QUANT_GPTQ, QUANT_AWQ, QUANT_FP8_E4M3, MOE_QUANT_NONE };
+enum QuantMode {
+  QUANT_NONE,
+  QUANT_GPTQ,
+  QUANT_AWQ,
+  QUANT_FP8_E4M3,
+  QUANT_BLOCK_FP8_E4M3,
+  MOE_QUANT_NONE,
+  MOE_QUANT_BLOCK_FP8_E4M3
+};
 
 enum GroupQuantBackend { CUTLASS_BACKEND, MARLIN_BACKEND };
+
+enum class PipelineParallelCommunicationType {
+  DEFAULT = 0,  // send and recevie
+  SCATTER = 1,  // scatter
+};
 
 // The Quant informations.
 struct QuantConfig {
@@ -46,10 +66,16 @@ struct QuantConfig {
   // (gptq/awq) The quant group size
   size_t group_size = 128;
 
+  // (fp8-blockwise) The quant block size
+  std::vector<size_t> weight_block_size;
+
   // (gptq) The desc act mode
   bool desc_act = false;
 
   GroupQuantBackend backend = CUTLASS_BACKEND;
+
+  // (fp8) Whether weight_scale shape is empty.
+  bool is_fp8_blockwise = false;
 
   // (fp8) Whether weight is quantized in checkpoint.
   bool is_checkpoint_fp8_serialized = false;
@@ -65,9 +91,31 @@ struct MoeConfig {
 
   size_t experts_topk;
 
-  uint32_t moe_inter_size;
+  size_t moe_inter_size;
+  size_t first_k_dense_replace = 0;
+  size_t shared_expert_inter_size;
 
-  uint32_t shared_expert_inter_size;
+  // For group topk
+  uint32_t num_expert_group = 1;
+  uint32_t expert_groups_topk = 1;
+  std::string scoring_func = "softmax";
+  std::string topk_method = "greedy";
+  bool norm_topk_prob = false;
+  bool use_e_score_correction_bias = false;
+  float routed_scaling_factor = 1.0f;
+
+  // TODO(winminkong): 增加临时算子选择项，后期改为配置项
+  bool use_vllm_moe = false;
+};
+
+// The MLA informations.
+struct MlaConfig {
+  uint32_t q_lora_rank = 0;
+  uint32_t kv_lora_rank = 0;
+
+  uint32_t qk_nope_head_dim = 0;
+  uint32_t qk_rope_head_dim = 0;
+  uint32_t v_head_dim = 0;
 };
 
 // The model informations.
@@ -140,6 +188,9 @@ struct ModelConfig {
   bool load_bias = true;     // Check if load all weights bias.
   int cla_share_factor = 0;  // Determines the number of layers that share k and v.
   bool use_qk_norm = false;  // Check if normlize the attention out q and k.
+  // For mla model
+  bool use_mla = false;
+  MlaConfig mla_config;
 };
 
 enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };
@@ -305,6 +356,11 @@ struct PipelineConfig {
   // The downstream data port for data transfer.
   std::string downstream_host;
   uint16_t downstream_port;
+
+  // The nccl unique_id.
+  char nccl_unique_id[128];
+
+  PipelineParallelCommunicationType pipeline_para_comm_type = PipelineParallelCommunicationType::DEFAULT;
 };
 
 class Environment {
@@ -312,7 +368,7 @@ class Environment {
   Environment() {}
 
   // Parse environment from YAML config file.
-  Status ParseConfig(const std::string &config_file);
+  Status ParseConfig(const std::string &config_file, const std::string &model_dir_override = "");
 
   // Parse model config from model dir.
   Status ParseModelConfig(const std::string &model_dir, const std::string &tokenizer_dir);

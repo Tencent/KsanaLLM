@@ -8,7 +8,7 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 **High Performance and Throughput:**
 
-- Utilizes optimized CUDA kernels, including high performance kernels from [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM), [FastTransformer](https://github.com/NVIDIA/FasterTransformer)
+- Utilizes optimized CUDA kernels, including high performance kernels from [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM), [FastTransformer](https://github.com/NVIDIA/FasterTransformer), [SGLang](https://github.com/sgl-project/sglang), [LightLLM](https://github.com/ModelTC/lightllm)
 - Efficient management of attention key and value memory with [PagedAttention](https://arxiv.org/abs/2309.06180)
 - Detailed optimization of task-scheduling and memory-uitlization for dynamic batching 
 - (Experimental) Prefix caching support
@@ -126,6 +126,8 @@ cmake -DWITH_TESTING=ON -DWITH_CUDA=OFF -DWITH_ACL=ON .. && make -j32
 
 ### 4. Run
 
+#### 4.1 Single
+
 ```bash
 cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
@@ -161,6 +163,41 @@ Inference test with forward(Single round inference without generate sampling)
 ```bash
 python serving_forward_client.py --port 8080
 ```
+
+#### 4.2 Distributed
+
+Distributed execution depends on the following environment variables:
+WORLD_SIZE: Number of nodes, i.e., number of inference processes, which can be on the same machine or across machines. If undefined or the value is 1, it is not distributed mode.
+NODE_RANK: The rank of the current node, starting from 0, with 0 being the master node.
+MASTER_HOST: The IP address of the master node in the inference cluster.
+MASTER_PORT: The management port of the master node in the inference cluster.
+
+Below, using IP1 and IP2, with the master node deployed on IP1 and listening on port_1, demonstrates the command for dual-machine execution.
+```bash
+# on IP1
+export WORLD_SIZE=2
+export NODE_RANK=0
+export MASTER_HOST=IP1
+export MASTER_PORT=port_1
+
+python serving_server.py \
+    --config_file ${GIT_PROJECT_REPO_ROOT}/examples/ksana_llm2-7b.yaml \
+    --port 8080
+
+
+# on IP2
+export WORLD_SIZE=2
+export NODE_RANK=1
+export MASTER_HOST=IP1
+export MASTER_PORT=port_1
+
+python serving_server.py \
+    --config_file ${GIT_PROJECT_REPO_ROOT}/examples/ksana_llm2-7b.yaml \
+    --port 8080
+```
+
+Note: By default, NCCL communication is used. If you want to force TCP communication, you can add the following environment variable:
+export USE_TCP_DATA_CHANNEL=1
 
 ### 5. Distribute
 

@@ -18,25 +18,27 @@
 
 #include "ksana_llm/models/baichuan/baichuan_weight.h"
 #include "ksana_llm/models/chatglm/chatglm_weight.h"
+#include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
 #include "ksana_llm/models/gpt/gpt_weight.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_weight.h"
+#include "ksana_llm/models/internlm2/internlm2_weight.h"
 #include "ksana_llm/models/llama/llama_weight.h"
 #include "ksana_llm/models/mixtral/mixtral_weight.h"
 #include "ksana_llm/models/qwen/qwen_weight.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_weight.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_weight.h"
-#include "ksana_llm/models/internlm2/internlm2_weight.h"
 
 #include "ksana_llm/models/baichuan/baichuan_model.h"
 #include "ksana_llm/models/chatglm/chatglm_model.h"
+#include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/gpt/gpt_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
+#include "ksana_llm/models/internlm2/internlm2_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
-#include "ksana_llm/models/internlm2/internlm2_model.h"
 
 namespace ksana_llm {
 
@@ -81,6 +83,11 @@ void ModelInstance::Load() {
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     type = "hunyuan";
     CreateModelInstance<HunyuanLargeModel, HunyuanLargeWeight>(unified_model_type);
+  } else if (unified_model_type.find("deepseek_v3") != std::string::npos ||
+             unified_model_type.find("deepseek_v2") != std::string::npos) {
+    type = "deepseek_v3";
+    // deepseek v2 and v3 share a weight and model build process
+    CreateModelInstance<DeepSeekV3Model, DeepSeekV3Weight>(unified_model_type);
   } else {
     // Optional weights map
     auto optional_file = Singleton<OptionalFile>::GetInstance();
@@ -228,6 +235,7 @@ void ModelInstance::LoadWeightsAndModelsMap() {
       get_weight_task.get();
     }
   }
+  KLLM_LOG_DEBUG << "ProcessWeights";
   std::vector<std::future<void>> process_weight_tasks;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     process_weight_tasks.push_back(loader_weight_threadpool_->Submit([worker_id, this]() {

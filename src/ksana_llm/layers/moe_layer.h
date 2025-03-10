@@ -41,6 +41,38 @@ class MoeLayer : public BaseLayer {
   size_t expert_topk_;
   int tp_size_;
   bool use_lora_ = false;
+  bool use_vllm_moe_ = false;
+  uint32_t num_expert_group_ = 1;
+  uint32_t expert_groups_topk_ = 1;
+  std::string scoring_func_ = "softmax";
+  std::string topk_method_ = "greedy";
+  bool norm_topk_prob_ = false;
+  float routed_scaling_factor_ = 1.0f;
+  bool use_e_score_correction_bias_ = false;
+
+
+  void* topk_weights_ptr_;
+  size_t topk_weights_ptr_size;
+  void* topk_ids_ptr_;
+  size_t topk_ids_ptr_size;
+  void* intermediate_cache1_;
+  size_t intermediate_cache1_size;
+  void* intermediate_cache2_;
+  size_t intermediate_cache2_size;
+  void* intermediate_cache3_;
+  size_t intermediate_cache3_size;
+
+  // for FP8_w8a8
+  bool use_fp8_w8a8_ = false;
+  std::vector<int> block_shape_;
+  void* a1_q_;
+  void* a2_q_;
+  void* a1_scale_;
+  void* a2_scale_;
+  size_t a1_q_size;
+  size_t a2_q_size;
+  size_t a1_scale_size;
+  size_t a2_scale_size;
 
   // The vector of the best config index for every tokens number
   std::vector<size_t> config_map_;

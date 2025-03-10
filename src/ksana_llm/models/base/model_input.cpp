@@ -54,7 +54,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   STATUS_CHECK_FAILURE(CreateTensor(input_ids, {max_token_num_}, TYPE_INT32, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(kv_list, {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2},
                                     TYPE_POINTER, rank_, MEMORY_DEVICE));
-
   STATUS_CHECK_FAILURE(
       CreateTensor(kv_cache_buffer,
                    {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len_ + 511) / 512),
@@ -399,6 +398,38 @@ void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forwa
 }
 #endif
 
+int ModelInput::GetKoffsetInBlockLayer() {
+  if (model_config_.mla_config.kv_lora_rank == 0) {
+    // For normal kv.
+    return 0;
+  } else {
+    // For MLA compress-kv.
+    static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      size_t kv_type_size = block_size_ / layer_num_on_node_ /
+                            (model_config_.mla_config.qk_rope_head_dim + model_config_.mla_config.kv_lora_rank);
+      return model_config_.mla_config.kv_lora_rank * kv_type_size;
+    } else {
+      return 0;
+    }
+  }
+}
+
+int ModelInput::GetVoffsetInBlockLayer() {
+  if (model_config_.mla_config.kv_lora_rank == 0) {
+    // For normal kv.
+    return block_size_ / layer_num_on_node_ / 2;
+  } else {
+    // For MLA compress-kv.
+    static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      return 0;
+    } else {
+      return block_size_ / layer_num_on_node_ / 2;
+    }
+  }
+}
+
 void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,
                                       size_t total_block_num) {
   size_t copy_offset = 0;
@@ -407,6 +438,10 @@ void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward
   }
   kv_list.shape = {layer_num_on_node_, total_block_num * 2};
   cpu_kv_list.resize(layer_num_on_node_ * total_block_num * 2);
+
+  int k_offset_in_block_layer = GetKoffsetInBlockLayer();
+  int v_offset_in_block_layer = GetVoffsetInBlockLayer();
+
   for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
     int kv_list_index = 0;
     // Handle K
@@ -414,7 +449,7 @@ void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward
       size_t block_num = forward_reqs[idx].kv_cache_ptrs[rank_].size();
       for (size_t block_idx = 0; block_idx < block_num; block_idx++) {
         void* kv_cache_ptr = forward_reqs[idx].kv_cache_ptrs[rank_][block_idx];
-        kv_cache_ptr += layer_idx * block_size_ / layer_num_on_node_;
+        kv_cache_ptr += layer_idx * block_size_ / layer_num_on_node_ + k_offset_in_block_layer;
         cpu_kv_list[layer_idx * total_block_num * 2 + kv_list_index] = kv_cache_ptr;
         kv_list_index++;
       }
@@ -424,7 +459,7 @@ void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward
       size_t block_num = forward_reqs[idx].kv_cache_ptrs[rank_].size();
       for (size_t block_idx = 0; block_idx < block_num; block_idx++) {
         void* kv_cache_ptr = forward_reqs[idx].kv_cache_ptrs[rank_][block_idx];
-        kv_cache_ptr += layer_idx * block_size_ / layer_num_on_node_ + block_size_ / layer_num_on_node_ / 2;
+        kv_cache_ptr += layer_idx * block_size_ / layer_num_on_node_ + v_offset_in_block_layer;
         cpu_kv_list[layer_idx * total_block_num * 2 + kv_list_index] = kv_cache_ptr;
         kv_list_index++;
       }
@@ -443,11 +478,14 @@ void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward
 void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx,
                                           size_t end_idx, size_t total_block_num, Tensor& block_table) {
   if (end_idx - begin_idx > 0) {
+    int k_offset_in_block_layer = GetKoffsetInBlockLayer();
+    int v_offset_in_block_layer = GetVoffsetInBlockLayer();
+
     // Get each layer's raw pointer of k_cache and v_cache tensor from
     // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
     // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
-    void* k_cache_base_ptr = GetBlockManager()->GetBlockBasePtr();
-    void* v_cache_base_ptr = k_cache_base_ptr + block_size_ / layer_num_on_node_ / 2;
+    void* k_cache_base_ptr = GetBlockManager()->GetBlockBasePtr() + k_offset_in_block_layer;
+    void* v_cache_base_ptr = GetBlockManager()->GetBlockBasePtr() + v_offset_in_block_layer;
 
     int64_t* kv_cache_block_num = layer_kv_cache_ptr_tensor.GetPtr<int64_t>();
     *kv_cache_block_num = GetBlockManager()->GetAllocatorConfig().blocks_num * layer_num_on_node_ * 2;
@@ -462,6 +500,7 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
       max_num_blocks_per_query =
           std::max(max_num_blocks_per_query, forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[rank_].size());
     }
+
     block_table_host.clear();
     block_table_host.resize((end_idx - begin_idx) * max_num_blocks_per_query, -1);
     // The pointer has already been offset by layer_idx, so all layers can use the same block_table.

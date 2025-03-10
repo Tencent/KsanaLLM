@@ -27,6 +27,12 @@ HiddenUnitDeviceBuffer* g_hidden_unit_buffer = nullptr;
 
 std::unordered_map<std::string, std::shared_ptr<ModelInstance>> g_model_instances;
 
+// hidden unit meta.
+DataType g_hidden_unit_data_type;
+std::vector<size_t> g_hidden_unit_shape;
+
+std::shared_ptr<Waiter> g_waiter = std::make_shared<Waiter>(1);
+
 void InitializeScheduleOutputPool() { g_schedule_output_pool = new ScheduleOutputPool(); }
 
 void InitializeHiddenUnitBufferPool() { g_hidden_unit_buffer_pool = new HiddenUnitBufferPool(); }
@@ -104,8 +110,61 @@ Status BroadcastScheduleOutput(ScheduleOutput* schedule_output) {
   return Status();
 }
 
-Status SendHiddenUnits(HiddenUnitDeviceBuffer* hidden_unit_buffer) {
+Status InitHiddenUnits() {
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
+  if (!hidden_unit_buffer) {
+    return Status(RET_RUNTIME_FAILED, "GetDeviceBuffer error, empty result.");
+  }
+
+  SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+  return Status();
+}
+
+Status SendHiddenUnits() {
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer();
   GetHiddenUnitBufferPool()->PutToSendQueue(hidden_unit_buffer);
+  return Status();
+}
+
+Status ResetReceiveWaiter() {
+  g_waiter->Reset(1);
+  return Status();
+}
+
+Status RecvHiddenUnits(bool do_recv) {
+  // All the model inference will call this method.
+  // But only the thread that have true do_recv actually do the receiving operation.
+  // Other threads are blocked until receiving operation finished, then start to do computation.
+  if (do_recv) {
+    HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue();
+    if (!hidden_unit_buffer) {
+      return Status(RET_RUNTIME_FAILED, "GetFromDeviceRecvQueue error, empty result.");
+    }
+
+    SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+    g_waiter->Notify();
+    return Status();
+  }
+
+  g_waiter->Wait();
+  return Status();
+}
+
+Status FreeHiddenUnits() {
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer();
+  GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+  return Status();
+}
+
+Status GetHiddenUnitMeta(std::vector<size_t>& shape, DataType& data_type) {
+  shape = g_hidden_unit_shape;
+  data_type = g_hidden_unit_data_type;
+  return Status();
+}
+
+Status SetHiddenUnitMeta(const std::vector<size_t>& shape, DataType data_type) {
+  g_hidden_unit_shape = shape;
+  g_hidden_unit_data_type = data_type;
   return Status();
 }
 
@@ -121,8 +180,6 @@ std::shared_ptr<ModelInstance> GetModelInstance(const std::string& model_name) {
   return g_model_instances[model_name];
 }
 
-void DestroyModelInstance() {
-  g_model_instances.clear();
-}
+void DestroyModelInstance() { g_model_instances.clear(); }
 
 }  // namespace ksana_llm

@@ -183,6 +183,9 @@ execute_process(COMMAND ${PYTHON_PATH} "-c" "from __future__ import print_functi
 if(TORCH_VERSION VERSION_LESS "1.5.0")
   message(FATAL_ERROR "PyTorch >= 1.5.0 is needed for TorchScript mode.")
 endif()
+if(TORCH_VERSION VERSION_GREATER_EQUAL "2.2.0")
+    add_definitions("-DENABLE_FP8_TORCH")
+endif()
 
 execute_process(COMMAND ${PYTHON_PATH} "-c" "from __future__ import print_function; import os; import torch;
 print(os.path.dirname(torch.__file__),end='');"

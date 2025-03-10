@@ -104,6 +104,11 @@ TEST_F(LayerTest, AttentionLayerTest) {
   float v_scale = 1.0f;
   float rope_theta = 10000.0f;
   bool is_neox = true;
+  uint32_t qk_nope_head_dim = 0;
+  uint32_t v_head_dim = 0;
+  uint32_t qk_rope_head_dim = 0;
+  uint32_t q_lora_rank = 0;
+  uint32_t kv_lora_rank = 0;
   Tensor cos_sin_cache_tensor;
   RoPEScalingFactor rope_scaling_factor;
   CreateHalfDataTypeTensor(cos_sin_cache_tensor, {(size_t)rotary_embedding, (size_t)max_position_embeddings},
@@ -111,7 +116,8 @@ TEST_F(LayerTest, AttentionLayerTest) {
   EXPECT_TRUE(flash_attention_layer
                   .Init({static_cast<float>(0), static_cast<bool>(false), static_cast<int>(0), static_cast<int>(1),
                          static_cast<int>(2048), head_num, kv_head_num, size_per_head, stride_size, static_cast<int>(1),
-                         TYPE_FP16, k_scale, v_scale, rotary_embedding, rope_theta, is_neox, PositionEncoding::ROPE,
+                         TYPE_FP16, k_scale, v_scale, rotary_embedding, rope_theta, v_head_dim,
+                         qk_rope_head_dim, qk_nope_head_dim, q_lora_rank, kv_lora_rank, is_neox, PositionEncoding::ROPE,
                          std::any(cos_sin_cache_tensor.GetPtr<void>()), rope_scaling_factor},
                         context, 0)
                   .OK());
@@ -228,6 +234,11 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          v_scale,
                          rotary_embedding,
                          rope_theta,
+                         static_cast< uint32_t>(0),
+                         static_cast< uint32_t>(0),
+                         static_cast< uint32_t>(0),
+                         static_cast< uint32_t>(0),
+                         static_cast< uint32_t>(0),
                          is_neox,
                          PositionEncoding::ROPE,
                          std::any(cos_sin_cache_tensor.GetPtr<void>()),

@@ -61,7 +61,7 @@ struct ModelRunConfig {
 
 // A common implement of transformer based model.
 template <typename T>
-class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
+class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseModel {
  public:
   CommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context);
   ~CommonModel() override;
@@ -89,6 +89,9 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
 
   // Execute the lm head, and generate the logits.
   Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs);
+
+  // Get a reference for hidden buffer.
+  std::vector<Tensor>& GetHiddenUnitBufferRef();
 
  protected:
   using BaseModel::context_;
@@ -197,6 +200,10 @@ class __attribute__((visibility("hidden"))) CommonModel : public BaseModel {
   std::vector<Tensor>& paged_buffer_{shared_buffer_};
   std::vector<Tensor> cuda_graph_input_{1};
   std::vector<Tensor> cuda_graph_output_{1};
+
+  // Be a replacement of residual_buffer_, for distributed mode only.
+  std::vector<Tensor> distributed_device_buffer_;
+  std::vector<Tensor> distributed_device_buffer_prefill_;
 
   // for qk_norm (if the model not use qk norm, default nullptr)
   Tensor query_layernorm_weight_;

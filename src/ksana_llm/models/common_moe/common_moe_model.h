@@ -14,7 +14,7 @@
 namespace ksana_llm {
 
 template <typename T>
-class __attribute__((visibility("hidden"))) CommonMoeModel : public CommonModel<T> {
+class __attribute__((visibility("hidden"))) CommonMoeModel : virtual public CommonModel<T> {
  public:
   CommonMoeModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context);
 
@@ -45,6 +45,7 @@ class __attribute__((visibility("hidden"))) CommonMoeModel : public CommonModel<
   using CommonModel<T>::hidden_buffer_1_;
   using CommonModel<T>::gated_buffer_;
   using CommonModel<T>::reduce_buffer_;
+  using CommonModel<T>::pipeline_config_;
 
   std::vector<Tensor> moe_buffer_{1};
 
@@ -54,6 +55,7 @@ class __attribute__((visibility("hidden"))) CommonMoeModel : public CommonModel<
   std::shared_ptr<BaseLayer> share_expert_gate_proj_layer_;
   std::shared_ptr<BaseLayer> share_expert_up_proj_layer_;
   std::shared_ptr<BaseLayer> share_expert_down_proj_layer_;
+  size_t first_k_dense_replace_;
 };
 
 }  // namespace ksana_llm

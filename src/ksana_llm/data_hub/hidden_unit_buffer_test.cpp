@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/distributed/raw_packet.h"
@@ -197,11 +198,18 @@ TEST_F(HiddenUnitBufferTest, TestHiddenUnitBufferPool) {
   GetHiddenUnitBufferPool()->ConvertHostBufferToDevice(dev_hidden_unit, recv_host_hidden_unit);
   EXPECT_EQ(host_hidden_unit->schedule_id, dev_hidden_unit->schedule_id);
 
+  HiddenUnitDeviceBuffer* send_dev_hidden_unit;
+  auto send_fn = [&]() {
+    send_dev_hidden_unit = GetHiddenUnitBufferPool()->GetFromSendQueue();
+    GetHiddenUnitBufferPool()->NotifySendFinished();
+  };
+  std::thread send_thread(send_fn);
+
   // Put to send queue and get it.
   GetHiddenUnitBufferPool()->PutToSendQueue(dev_hidden_unit);
-  Packet* send_packet = GetHiddenUnitBufferPool()->GetFromSendQueue();
-  HiddenUnitHostBuffer* send_host_hidden_unit = reinterpret_cast<HiddenUnitHostBuffer*>(send_packet->body);
-  EXPECT_EQ(host_hidden_unit->schedule_id, send_host_hidden_unit->schedule_id);
+
+  send_thread.join();
+  EXPECT_EQ(host_hidden_unit->schedule_id, send_dev_hidden_unit->schedule_id);
 
   // Get Preallocated device buffer.
   GetHiddenUnitBufferPool()->PreAllocateDeviceBuffer();

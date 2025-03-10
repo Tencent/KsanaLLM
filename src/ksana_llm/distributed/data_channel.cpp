@@ -147,6 +147,9 @@ Status DataChannel::HandleClientPacket(NodeInfo* node_info, Packet* packet) {
 
 Status DataChannel::ProcessHostToDeviceLoop() {
   while (!terminated_) {
+    // Wait util recv invoked.
+    hidden_unit_buffer_pool_->WaitUtilReadyToRecv();
+
     // Waiting host buffer.
     Packet* packet = hidden_unit_buffer_pool_->GetFromHostRecvQueue();
     if (!packet) {
@@ -176,11 +179,21 @@ Status DataChannel::ProcessHostToDeviceLoop() {
 Status DataChannel::ProcessSendPacketLoop() {
   while (!terminated_) {
     // Blocked, waiting util packet is ready.
-    Packet* packet = hidden_unit_buffer_pool_->GetFromSendQueue();
-    if (!packet) {
-      KLLM_LOG_WARNING << "ProcessSendPacketLoop empty packet from host send queue, break..";
+    HiddenUnitDeviceBuffer* hidden_unit = hidden_unit_buffer_pool_->GetFromSendQueue();
+    if (!hidden_unit) {
+      KLLM_LOG_WARNING << "ProcessSendPacketLoop empty hidden_unit from device send queue, break..";
       break;
     }
+
+    // Pick a host buffer.
+    Packet* packet = hidden_unit_buffer_pool_->GetHostBuffer();
+
+    // Convert device buffer to host.
+    HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
+    hidden_unit_buffer_pool_->ConvertDeviceBufferToHost(hidden_unit_host, hidden_unit);
+
+    // Reset packet size.
+    packet->size = hidden_unit_buffer_pool_->GetHostPacketSize(packet);
 
     // Note: Should get config after its value is updated.
     PipelineConfig pipeline_config;
@@ -198,6 +211,9 @@ Status DataChannel::ProcessSendPacketLoop() {
 
     // Resue the packet buffer
     hidden_unit_buffer_pool_->FreeHostBuffer(packet);
+
+    // Notify that send operation finished.
+    hidden_unit_buffer_pool_->NotifySendFinished();
   }
 
   return Status();

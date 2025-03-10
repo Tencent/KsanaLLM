@@ -14,6 +14,7 @@
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/string_utils.h"
+#include "c10/core/ScalarType.h"
 
 namespace ksana_llm {
 
@@ -51,6 +52,11 @@ class TensorT {
   // Init Tensor with raw pointer
   TensorT(const MemoryDevice device, const DataType dtype, const std::vector<size_t> shape, void* refer_ptr,
           const std::vector<int64_t>& strides = {}, DataFormat data_format = FORMAT_DEFAULT);
+
+  // TensorT(const MemoryDevice device, const DataType dtype, const std::vector<long int> shape, void* refer_ptr,
+  TensorT(const MemoryDevice device, const DataType dtype, const std::vector<int64_t> shape, void* refer_ptr,
+          const std::vector<int64_t>& strides = {}, DataFormat data_format = FORMAT_DEFAULT)
+      : TensorT(device, dtype, std::vector<size_t>(shape.begin(), shape.end()), refer_ptr, strides, data_format) {}
 
   size_t GetElementNumber() const;
   size_t GetTotalBytes() const;
@@ -94,6 +100,10 @@ class TensorT {
 
   std::string GetNumpyType() const;
 
+  void Fill(float f);
+
+  void AssignFromVector(const std::vector<float>& f_vector);
+
   // Save to npy format file
   void SaveToFile(const std::string& file_path);
 
@@ -114,5 +124,7 @@ class TensorT {
   // Initialize the device tensor.
   void InitializeDeviceTensor();
 };
+
+c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
 
 }  // namespace ksana_llm

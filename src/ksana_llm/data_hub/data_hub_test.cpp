@@ -66,12 +66,20 @@ TEST_F(DataHubTest, TestDataHub) {
   EXPECT_EQ(send_schedule_output->schedule_id, SCHEDULE_ID);
 
   // Send hidden unit.
-  SendHiddenUnits(cur_dev_hidden_unit);
+  SetCurrentHiddenUnitBuffer(cur_dev_hidden_unit);
 
   // get from conv queue
-  Packet* send_packet = GetHiddenUnitBufferPool()->GetFromSendQueue();
-  HiddenUnitHostBuffer* send_host_hidden_unit = reinterpret_cast<HiddenUnitHostBuffer*>(send_packet->body);
-  EXPECT_EQ(send_host_hidden_unit->schedule_id, SCHEDULE_ID);
+  HiddenUnitDeviceBuffer* send_dev_hidden_unit;
+  auto send_fn = [&]() {
+    send_dev_hidden_unit = GetHiddenUnitBufferPool()->GetFromSendQueue();
+    GetHiddenUnitBufferPool()->NotifySendFinished();
+  };
+  std::thread send_thread(send_fn);
+
+  SendHiddenUnits();
+
+  send_thread.join();
+  EXPECT_EQ(send_dev_hidden_unit->schedule_id, SCHEDULE_ID);
 
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(dev_hidden_unit);
   GetScheduleOutputPool()->FreeScheduleOutput(schedule_output);

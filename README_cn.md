@@ -8,7 +8,7 @@
 
 **高性能和高吞吐:**
 
-- 使用极致优化的 CUDA kernels, 包括来自 [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM), [FastTransformer](https://github.com/NVIDIA/FasterTransformer) 等工作的高性能算子
+- 使用极致优化的 CUDA kernels, 包括来自 [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM), [FastTransformer](https://github.com/NVIDIA/FasterTransformer), [SGLang](https://github.com/sgl-project/sglang), [LightLLM](https://github.com/ModelTC/lightllm) 等工作的高性能算子
 - 基于 [PagedAttention](https://arxiv.org/abs/2309.06180) 实现地对注意力机制中key和value的高效显存管理
 - 对任务调度和显存占用精细调优的动态batching
 - (实验版) 支持前缀缓存(Prefix caching)
@@ -125,6 +125,8 @@ cmake -DWITH_TESTING=ON -DWITH_CUDA=OFF -DWITH_ACL=ON .. && make -j32
 
 ### 4. 执行
 
+#### 4.1 单机执行
+
 ```bash
 cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
 ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
@@ -159,6 +161,42 @@ forward推理测试（单轮推理，无采样）
 ```bash
 python serving_forward_client.py --port 8080
 ```
+
+#### 4.2 分布式执行
+
+分布式执行依赖以下环境变量：
+WORLD_SIZE:  结点个数，即推理进程个数，可以同机，也可以跨机。如果未定义或者值为1，则不是分布式模式
+NODE_RANK:   当前结点的rank，从0开始，0为master结点
+MASTER_HOST: 推理集群master结点的IP地址
+MASTER_PORT: 推理集群master管理端口
+
+
+下面已IP1和IP2，master节点部署在IP1，监听端口为port_1，演示双机执行的命令
+```bash
+# 在IP1上执行
+export WORLD_SIZE=2
+export NODE_RANK=0
+export MASTER_HOST=IP1
+export MASTER_PORT=port_1
+
+python serving_server.py \
+    --config_file ${GIT_PROJECT_REPO_ROOT}/examples/ksana_llm2-7b.yaml \
+    --port 8080
+
+
+# 在IP2上执行
+export WORLD_SIZE=2
+export NODE_RANK=1
+export MASTER_HOST=IP1
+export MASTER_PORT=port_1
+
+python serving_server.py \
+    --config_file ${GIT_PROJECT_REPO_ROOT}/examples/ksana_llm2-7b.yaml \
+    --port 8080
+```
+
+备注：默认走NCCL通信，如果要强制走TCP通信，可以增加下面环境变量：
+export USE_TCP_DATA_CHANNEL=1
 
 ### 5. 分发
 

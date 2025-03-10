@@ -47,6 +47,13 @@ struct AttentionCreationConfig {
 
   // only for paged attention
   bool is_cudagraph_enabled;
+
+  // For MLA
+  uint32_t qk_nope_head_dim;
+  uint32_t v_head_dim;
+  uint32_t qk_rope_head_dim;
+  uint32_t q_lora_rank;
+  uint32_t kv_lora_rank;
 };
 
 struct LayernormCreationConfig {

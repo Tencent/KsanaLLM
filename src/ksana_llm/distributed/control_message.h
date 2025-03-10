@@ -20,16 +20,20 @@ struct BarrierResponse {
   int clock_idx;
 };
 
-// for layer allocation.
+// for layer allocation, master to worker.
 struct AllocateLayerRequest {
   uint16_t lower_layer_idx;
   uint16_t upper_layer_idx;
 
   char downstream_host[16];
   uint16_t downstream_port;
+
+  // Used to broadcast nccl unique_id to all workers.
+  // Because ncclUniqueId is platform dependency, so char[] is used.
+  char nccl_unique_id[128];
 };
 
-// add node
+// add node, worker to master.
 struct AddNodeRequest {
   std::size_t node_rank;
 

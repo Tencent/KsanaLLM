@@ -8,7 +8,8 @@ namespace ksana_llm {
 
 template <typename T>
 HunyuanLargeWeight<T>::HunyuanLargeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : CommonMoeWeight<T>(model_config, rank, context) {}
+    : CommonWeight<T>(model_config, rank, context),
+      CommonMoeWeight<T>(model_config, rank, context) {}
 
 template <typename T>
 Status HunyuanLargeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
@@ -43,6 +44,8 @@ void HunyuanLargeWeight<T>::ProcessWeights() {
     GetBlockManager()->FreeContiguous(last_q_proj_tensor.GetBlockId());
     weights_map_.erase("empty_q_proj_tensor");
   }
+
+  CommonWeight<T>::ProcessWeights();
 }
 
 template class HunyuanLargeWeight<float>;

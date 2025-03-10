@@ -1,0 +1,8 @@
+{
+    "model.layers.(\\d+).mlp.shared_experts.gate_proj.weight" : "model.layers.$1.mlp.shared_expert.gate_proj.weight",
+    "model.layers.(\\d+).mlp.shared_experts.up_proj.weight" : "model.layers.$1.mlp.shared_expert.up_proj.weight",
+    "model.layers.(\\d+).mlp.shared_experts.down_proj.weight" : "model.layers.$1.mlp.shared_expert.down_proj.weight",
+    "model.layers.(\\d+).mlp.shared_experts.gate_proj.weight_scale_inv" : "model.layers.$1.mlp.shared_expert.gate_proj.weight_scale_inv",
+    "model.layers.(\\d+).mlp.shared_experts.up_proj.weight_scale_inv" : "model.layers.$1.mlp.shared_expert.up_proj.weight_scale_inv",
+    "model.layers.(\\d+).mlp.shared_experts.down_proj.weight_scale_inv" : "model.layers.$1.mlp.shared_expert.down_proj.weight_scale_inv"
+}

@@ -12,7 +12,11 @@
 
 namespace ksana_llm {
 
-HiddenUnitBufferPool::HiddenUnitBufferPool() { InitializeBufferSize(); }
+HiddenUnitBufferPool::HiddenUnitBufferPool() {
+  InitializeBufferSize();
+  recv_waiter_ = std::make_shared<Waiter>(1);
+  send_waiter_ = std::make_shared<Waiter>(1);
+}
 
 void HiddenUnitBufferPool::PreAllocateDeviceBuffer() {
   HiddenUnitDeviceBuffer* dev_hidden_unit = new HiddenUnitDeviceBuffer();
@@ -117,6 +121,9 @@ size_t HiddenUnitBufferPool::GetHostPacketSize(Packet* packet) {
 void HiddenUnitBufferPool::InitializeBufferSize() {
   std::unordered_map<std::string, ModelConfig> model_configs;
   Singleton<Environment>::GetInstance()->GetModelConfigs(model_configs);
+  PipelineConfig pipeline_config;
+  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
+  pipeline_para_comm_type_ = pipeline_config.pipeline_para_comm_type;
 
   // Skip if no model config.
   if (model_configs.empty()) {
@@ -156,9 +163,12 @@ Status HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBu
   hidden_unit_buffer->decode_enabled = false;
 #endif
 
+  hidden_unit_buffer->pipeline_para_comm_type = pipeline_para_comm_type_;
+
   KLLM_LOG_DEBUG << "HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffe, shape:"
                  << Vector2Str(hidden_unit_buffer->tensors[0].shape) << ", max_token_num:" << max_token_num_
-                 << ", hidden_unit_size:" << hidden_unit_size_;
+                 << ", hidden_unit_size:" << hidden_unit_size_
+                 << ", Pipeline Parallel Communication Type: " << static_cast<int32_t>(pipeline_para_comm_type_);
 
   return Status();
 }
@@ -228,35 +238,41 @@ Status HiddenUnitBufferPool::PutToDeviceRecvQueue(HiddenUnitDeviceBuffer* hidden
   return Status();
 }
 
-HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetFromDeviceRecvQueue() { return recv_device_buffers_.Get(); }
+void HiddenUnitBufferPool::WaitUtilReadyToRecv() {
+  recv_waiter_->Wait();
+  recv_waiter_->Reset(1);
+}
+
+void HiddenUnitBufferPool::NotifySendFinished() { send_waiter_->Notify(); }
+
+HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetFromDeviceRecvQueue() {
+  recv_waiter_->Notify();
+  return recv_device_buffers_.Get();
+}
 
 Status HiddenUnitBufferPool::PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit) {
-  // Pick a host buffer.
-  Packet* packet = GetHostBuffer();
-
-  // Convert device buffer to host.
-  HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
-  ConvertDeviceBufferToHost(hidden_unit_host, hidden_unit);
-
-  // Reset packet size.
-  packet->size = GetHostPacketSize(packet);
-
-  send_host_buffers_.Put(packet);
-
+  send_device_buffers_.Put(hidden_unit);
+  send_waiter_->Wait();
+  send_waiter_->Reset(1);
   return Status();
 }
 
-Packet* HiddenUnitBufferPool::GetFromSendQueue() { return send_host_buffers_.Get(); }
+HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetFromSendQueue() { return send_device_buffers_.Get(); }
 
 Status HiddenUnitBufferPool::Stop() {
   free_device_buffers_.Stop();
   recv_device_buffers_.Stop();
 
   recv_host_buffers_.Stop();
-  send_host_buffers_.Stop();
+  send_device_buffers_.Stop();
   free_host_buffers_.Stop();
+
+  recv_waiter_->Stop();
+  is_stopped_ = true;
 
   return Status();
 }
+
+bool HiddenUnitBufferPool::Stopped() { return is_stopped_; }
 
 }  // namespace ksana_llm

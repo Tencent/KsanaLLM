@@ -292,6 +292,7 @@ Status ControlChannel::ProcessLayerRequest(NodeInfo* node_info, Packet* req_pack
   pipeline_config.upper_layer_idx = layer_req->upper_layer_idx;
   pipeline_config.downstream_host = layer_req->downstream_host;
   pipeline_config.downstream_port = layer_req->downstream_port;
+  memcpy(pipeline_config.nccl_unique_id, layer_req->nccl_unique_id, sizeof(layer_req->nccl_unique_id));
   env_->SetPipelineConfig(pipeline_config);
 
   {
@@ -559,6 +560,8 @@ Status ControlChannel::SynchronizeNodeLayers() {
         layer_req->downstream_port = rank_data_nodes_[node_rank + 1].port;
       }
 
+      // Broadcast nccl unique_id for all nodes.
+      memcpy(layer_req->nccl_unique_id, pipeline_config.nccl_unique_id, sizeof(pipeline_config.nccl_unique_id));
       KLLM_LOG_INFO << "ControlChannel set node " << node_rank << ", data downstream endpoint "
                     << layer_req->downstream_host << ":" << layer_req->downstream_port << ", layer range ["
                     << lower_layer_idx << ", " << upper_layer_idx << "].";

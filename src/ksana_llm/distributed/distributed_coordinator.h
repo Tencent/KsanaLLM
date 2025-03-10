@@ -4,8 +4,10 @@
 #pragma once
 
 #include <memory>
+
+#include "ksana_llm/data_hub/hidden_unit_buffer.h"
 #include "ksana_llm/distributed/control_channel.h"
-#include "ksana_llm/distributed/data_channel.h"
+#include "ksana_llm/distributed/data_channel_interface.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
@@ -39,7 +41,7 @@ class DistributedCoordinator {
   std::shared_ptr<Context> context_ = nullptr;
 
   std::shared_ptr<ControlChannel> control_channel_ = nullptr;
-  std::shared_ptr<DataChannel> data_channel_ = nullptr;
+  std::shared_ptr<DataChannelInterface> data_channel_ = nullptr;
 };
 
 }  // namespace ksana_llm

@@ -156,21 +156,13 @@ Status BatchManager::MainProcess() {
 #endif
 
     {
-      HiddenUnitDeviceBuffer *hidden_unit_buffer = nullptr;
-
       // Send schedule result to all workers if in distributed mode.
       if (!context_->IsStandalone()) {
         KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output->schedule_id << " to all workers.";
         BroadcastScheduleOutput(schedule_output);
 
         // Use a fixed hidden unit buffer.
-        GetCommBuffer(hidden_unit_buffer);
-        if (!hidden_unit_buffer) {
-          break;
-        }
-
-        // Set as current device buffer.
-        SetCommBuffer(hidden_unit_buffer);
+        InitHiddenUnits();
       }
 
       Status status = llm_runtime_->Step(schedule_output, false);
@@ -180,24 +172,17 @@ Status BatchManager::MainProcess() {
 
       // Wait until last worker done.
       if (!context_->IsStandalone()) {
-        SendHiddenUnits(hidden_unit_buffer);
-        FreeCommBuffer(hidden_unit_buffer);
-
-        KLLM_LOG_DEBUG << "Wait last hidden unit from upstream worker.";
-        HiddenUnitDeviceBuffer *hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue();
-        if (!hidden_unit_buffer) {
-          break;
-        }
-
-        SetCommBuffer(hidden_unit_buffer);
+        SendHiddenUnits();
+        FreeHiddenUnits();
 
         // lm head & sampling
-        Status status = llm_runtime_->Step(schedule_output, true);
+        ResetReceiveWaiter();
+        status = llm_runtime_->Step(schedule_output, true);
         if (!status.OK()) {
           KLLM_LOG_ERROR << status.ToString();
         }
         // free again.
-        FreeCommBuffer(hidden_unit_buffer);
+        FreeHiddenUnits();
       }
     }
 
@@ -252,27 +237,26 @@ Status BatchManager::WorkerProcess() {
       break;
     }
 
-    KLLM_LOG_DEBUG << "Wait hidden_unit from upstream node.";
-    HiddenUnitDeviceBuffer *hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue();
-    if (!hidden_unit_buffer) {
-      break;
-    }
+    // Set current hidden unit buffer, and then make it resuable again.
+    // So that the following model inference could get a corrent buffer reference.
+    InitHiddenUnits();
+    FreeHiddenUnits();
 
-    // Set as current device buffer.
-    SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
-
+    ResetReceiveWaiter();
     Status status = llm_runtime_->Step(schedule_output, false);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();
     }
 
     // Send hidden units to downstream node.
-    SendHiddenUnits(hidden_unit_buffer);
+    SendHiddenUnits();
 
     // Free schedule output and hidden_unit..
     KLLM_LOG_DEBUG << "Free schedule output and hidden_unit.";
     GetScheduleOutputPool()->FreeScheduleOutput(schedule_output);
-    GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+
+    // Free hidden units.
+    FreeHiddenUnits();
   }
 
   return Status();

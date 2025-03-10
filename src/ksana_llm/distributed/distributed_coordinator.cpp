@@ -3,9 +3,11 @@
 ==============================================================================*/
 
 #include "ksana_llm/distributed/distributed_coordinator.h"
+
 #include <stdexcept>
 #include "fmt/core.h"
 #include "ksana_llm/distributed/control_channel.h"
+#include "ksana_llm/distributed/data_channel_factory.h"
 #include "ksana_llm/utils/device_utils.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/logger.h"
@@ -25,7 +27,12 @@ DistributedCoordinator::DistributedCoordinator(std::shared_ptr<Context> context,
   control_channel_ = std::make_shared<ControlChannel>(pipeline_config_.master_host, pipeline_config_.master_port,
                                                       pipeline_config_.world_size, pipeline_config_.node_rank,
                                                       packet_creation_fn, schedule_output_pool, env_);
-  data_channel_ = std::make_shared<DataChannel>(packet_creation_fn, hidden_unit_buffer_pool, env_);
+
+  Status status =
+      DataChannelFactory::CreateDataChannel(packet_creation_fn, hidden_unit_buffer_pool, env_, context_, data_channel_);
+  if (!status.OK()) {
+    throw std::runtime_error(FormatStr("Ceate data channel error, %s", status.GetMessage()));
+  }
 }
 
 DistributedCoordinator::~DistributedCoordinator() {

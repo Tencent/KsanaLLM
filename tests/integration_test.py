@@ -31,10 +31,7 @@ def args_config():
                         type=str,
                         default="/model/llama-hf/13B",
                         help='tokenizer dir')
-    parser.add_argument('--model',
-                        type=str,
-                        default="qwen",
-                        help='model type')
+    parser.add_argument('--model', type=str, default="qwen", help='model type')
     parser.add_argument("--distributed",
                         type=bool,
                         default=False,
@@ -163,17 +160,15 @@ def get_free_port():
         return s.getsockname()[1]
 
 
-def start_standalone_node(script_path: str,
-                          config_file: str,
+def start_standalone_node(script_path: str, config_file: str,
                           server_port: int):
     """Start standalone process
     """
-    cmds = ['python',
-            server_python_script_path,
-            '--config_file',
-            abs_config_path,
-            '--port',
-            str(server_port)]
+    cmds = [
+        'python', server_python_script_path, '--config_file', abs_config_path,
+        '--port',
+        str(server_port)
+    ]
 
     node_proc = subprocess.Popen(cmds,
                                  stdout=subprocess.PIPE,
@@ -183,29 +178,50 @@ def start_standalone_node(script_path: str,
     return node_proc
 
 
-def start_distributed_node(script_path: str,
-                           config_file: str,
-                           server_port: int,
-                           master_port: int,
-                           world_size: int,
-                           node_rank: int):
+def prepare_devices(devices: str, world_size: int) -> str:
+    if devices is None:
+        return [str(d) for d in range(16)]
+    elif "," in devices:
+        new_devices = [d.strip() for d in devices.split(",")]
+        if len(new_devices) < world_size:
+            for d in range(16):
+                if not str(d) in new_devices and len(new_devices) == (
+                        world_size - 1):
+                    new_devices.append(str(d))
+                    break
+        return new_devices
+    else:
+        return [str(d) for d in range(16)]
+
+
+def start_distributed_node(script_path: str, config_file: str,
+                           server_port: int, master_port: int, world_size: int,
+                           node_rank: int, cuda_visible_devices: str,
+                           ascend_rt_visible_devices: str):
     """Start master process
+    each device for single node testing
     """
+    print(f"Rank {node_rank} CUDA devices: {cuda_visible_devices[node_rank]}")
+    print(
+        f"Rank {node_rank} Ascend devices: {ascend_rt_visible_devices[node_rank]}"
+    )
+
     os.environ["MASTER_HOST"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ["NODE_RANK"] = str(node_rank)
 
-    cmds = ['python',
-            server_python_script_path,
-            '--config_file',
-            abs_config_path,
-            '--port',
-            str(server_port)]
+    cmds = [
+        'python', server_python_script_path, '--config_file', abs_config_path,
+        '--port',
+        str(server_port)
+    ]
 
     if node_rank == 0:
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0"
+        # NOTE(karlluo): if not set default 0,1
+        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices[node_rank]
+        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ascend_rt_visible_devices[
+            node_rank]
         os.environ["KLLM_LOG_FILE"] = "log/master_ksana_llm.log"
         os.environ["KLLM_LOG_LEVEL"] = "DEBUG"
 
@@ -214,8 +230,9 @@ def start_distributed_node(script_path: str,
                                      stderr=subprocess.PIPE,
                                      text=True)
     else:
-        os.environ["CUDA_VISIBLE_DEVICES"] = "1"
-        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "1"
+        os.environ["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices[node_rank]
+        os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ascend_rt_visible_devices[
+            node_rank]
         os.environ["KLLM_LOG_FILE"] = "log/worker_ksana_llm.log"
         os.environ["KLLM_LOG_LEVEL"] = "DEBUG"
 
@@ -240,11 +257,8 @@ def wait_server_started(server_proc):
             break
 
 
-def start_throughput_client(
-        script_path: str,
-        server_port: int,
-        model: str,
-        input_csv_path: str):
+def start_throughput_client(script_path: str, server_port: int, model: str,
+                            input_csv_path: str):
     """Start client script and wait until finished.
     """
     os.system(
@@ -263,27 +277,31 @@ if __name__ == "__main__":
                      "../src/ksana_llm/python/serving_server.py"))
 
     server_port = get_free_port()
+
+    WORLD_SIZE = 2
+    cuda_visible_devices = prepare_devices(
+        os.environ.get("CUDA_VISIBLE_DEVICES"), WORLD_SIZE)
+    ascend_rt_visible_devices = prepare_devices(
+        os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), WORLD_SIZE)
+
     if args.distributed:
         # start cluster
         worker_port = get_free_port()
         master_port = get_free_port()
         server_proc = start_distributed_node(server_python_script_path,
-                                             abs_config_path,
-                                             server_port,
-                                             master_port,
-                                             2,
-                                             0)
+                                             abs_config_path, server_port,
+                                             master_port, WORLD_SIZE, 0,
+                                             cuda_visible_devices,
+                                             ascend_rt_visible_devices)
         worker_proc = start_distributed_node(server_python_script_path,
-                                             abs_config_path,
-                                             worker_port,
-                                             master_port,
-                                             2,
-                                             1)
+                                             abs_config_path, worker_port,
+                                             master_port, WORLD_SIZE, 1,
+                                             cuda_visible_devices,
+                                             ascend_rt_visible_devices)
     else:
         # start process
         server_proc = start_standalone_node(server_python_script_path,
-                                            abs_config_path,
-                                            server_port)
+                                            abs_config_path, server_port)
 
     # wait cluster started.
     wait_server_started(server_proc)
@@ -295,11 +313,8 @@ if __name__ == "__main__":
     client_input_csv_path = os.path.abspath(
         os.path.join(os.path.dirname(os.path.realpath(__file__)),
                      "../benchmarks/benchmark_input.csv"))
-    start_throughput_client(
-        client_python_script_path,
-        server_port,
-        args.model,
-        client_input_csv_path)
+    start_throughput_client(client_python_script_path, server_port, args.model,
+                            client_input_csv_path)
 
     # stop cluster or process.
     server_proc.terminate()

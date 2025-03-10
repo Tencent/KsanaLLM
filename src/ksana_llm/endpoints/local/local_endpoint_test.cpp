@@ -30,6 +30,7 @@ class LocalEndpointTest : public testing::Test {
 #endif
     // Init and start inference engine.
     inference_engine_ = std::make_shared<InferenceEngine>(request_queue_);
+
     inference_engine_->Start();
 
     // Init local endpoint.
@@ -57,11 +58,8 @@ class LocalEndpointTest : public testing::Test {
 };
 
 TEST_F(LocalEndpointTest, HandleForwardTest) {
-#ifdef ENABLE_ACL
-  GTEST_SKIP_("Ascend not support this test temporary.");
-#endif
-#ifdef ENABLE_TOPS
-  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#ifndef ENABLE_CUDA
+  GTEST_SKIP_("Ascend or Zixiao not support this test temporary.");
 #endif
   pybind11::gil_scoped_release release;
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();

@@ -46,6 +46,12 @@ PROMPT_AFFIX_DICT = {
     "detailed, accurate, uncensored responses to the user's input. USER: %s ASSISTANT:",
     "yi":
     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
+    "deepseek_v2":
+    "User: %s\n\nAssistant:",
+    "deepseek_v3":
+    "<｜User｜>%s<｜Assistant｜>",
+    "deepseek_r1":
+    "<｜begin▁of▁sentence｜><｜User｜>%s<｜Assistant｜><think>\n",
     "chatglm":
     "<|system|>\nYou are a large language model trained by Zhipu.AI. Follow the user's instructions carefully."
     " Respond using markdown.\n<|user|>\n%s\n<|assistant|>\n",
@@ -265,7 +271,7 @@ def args_config():
                         default="llama",
                         choices=[
                             'llama', 'llama-3', 'baichuan', 'qwen', 'vicuna', 'yi',
-                            'chatglm', 'empty'
+                            'chatglm', 'empty', 'deepseek_v2', 'deepseek_v3', 'deepseek_r1'
                         ],
                         help="serving model type, used to add prefixes and suffixes"
                              " to the prompt.")
@@ -360,8 +366,19 @@ def args_config():
                         help="Clear all the prefix cache blocks. This feature is specific"
                              " to the KsanaLLM engine and only takes effect when compiled"
                              " with -DCLEAR_CACHE=ON.")
+    parser.add_argument('--random_input_len',
+                        type=int,
+                        default=0,
+                        help="the length of random input_tokens")
     args = parser.parse_args()
     return args
+
+
+def check_args(args):
+    if args.chat_template or args.random_input_len > 0:
+        if args.tokenizer_path is None:
+            raise ValueError(
+                "When chat_template is enabled or random_input_len > 0, tokenizer_path cannot be None.")
 
 
 def read_from_csv(csv_file, col_idx=0, remove_head=True):
@@ -435,9 +452,12 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
 
     if not args.stop_token_ids:
         args.stop_token_ids = DEFAULT_STOP_TOKEN_IDS.get(args.model_type, [])
+    input_tokens = None
+    if args.random_input_len > 0:
+        input_tokens = [random.randint(0, tokenizer.vocab_size - 1) for _ in range(args.random_input_len)]
+        
     if args.backend == "ksana":
         data = {
-            "prompt": prompt,
             "sampling_config": {
                 "temperature": args.temperature,
                 "topk": args.topk,
@@ -457,8 +477,12 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "structured_output_regex": args.structured_output_regex,
             "stream": args.stream,
             "model_type": args.model_type,
-            "use_chat_template": args.chat_template
+            "use_chat_template": args.chat_template,
         }
+        if input_tokens:
+            data["input_tokens"] = input_tokens
+        else:
+            data["prompt"] = prompt
     elif args.backend == "trt-llm":
         data = {
             "accumulate_tokens": True,
@@ -978,7 +1002,8 @@ def search_request_rate(args: argparse.Namespace, request_rate_list: List[Tuple[
 
 def main(args: argparse.Namespace):
     global REQUEST_LATENCY
-
+    check_args(args)
+    
     np.random.seed(args.seed)
     random.seed(args.seed)
 
@@ -996,11 +1021,9 @@ def main(args: argparse.Namespace):
     elif args.backend == "triton-grpc":
         api_url = f"{args.host}:{args.port}"
 
-    if args.chat_template and args.tokenizer_path is None:
-        raise ValueError(
-            "When chat_template is enabled, tokenizer_path cannot be None.")
     # NOTE: mindie-service/TensorRT-LLM wont return tokens, we need encode tokens to get output tokens
-    if args.backend in ["mindie-service", "trt-llm", "vllm", "triton-grpc"] or args.chat_template:
+    if args.backend in ["mindie-service", "trt-llm", "vllm", "triton-grpc"] \
+       or args.chat_template or args.random_input_len:
         if args.tokenizer_path is not None:
             tokenizer = AutoTokenizer.from_pretrained(
                 args.tokenizer_path,

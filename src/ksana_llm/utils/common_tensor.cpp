@@ -11,6 +11,7 @@
 #ifdef ENABLE_ACL
 #  include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
 #endif
+#include <torch/torch.h>
 
 namespace ksana_llm {
 
@@ -74,30 +75,140 @@ std::string TensorT<T>::GetNumpyType() const {
       {TYPE_INVALID, "x"}, {TYPE_BOOL, "?"},    {TYPE_BYTES, "b"},   {TYPE_UINT8, "u1"},
       {TYPE_UINT16, "u2"}, {TYPE_UINT32, "u4"}, {TYPE_UINT64, "u8"}, {TYPE_POINTER, "u8"},
       {TYPE_INT8, "i1"},   {TYPE_INT16, "i2"},  {TYPE_INT32, "i4"},  {TYPE_INT64, "i8"},
-      {TYPE_FP16, "f2"},   {TYPE_BF16, "f2"},   {TYPE_FP32, "f4"},   {TYPE_FP64, "f8"}};
+      {TYPE_FP16, "f2"},   {TYPE_BF16, "f4"},   {TYPE_FP32, "f4"},   {TYPE_FP64, "f8"},
+      {TYPE_FP8_E4M3, "f4"}, {TYPE_FP8_E5M2, "f4"}};
   return type_map.count(dtype) ? type_map.at(dtype) : "x";
+}
+
+c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type) {
+  c10::ScalarType torch_type = torch::kFloat32;
+  switch (data_type) {
+    case TYPE_BF16:
+      torch_type = c10::kBFloat16;
+      break;
+    case TYPE_FP16:
+      torch_type = torch::kFloat16;
+      break;
+    case TYPE_FP32:
+      torch_type = torch::kFloat32;
+      break;
+    case TYPE_INT32:
+      torch_type = torch::kInt32;
+      break;
+#if defined(ENABLE_CUDA)
+    case TYPE_INT8:
+      torch_type = torch::kInt8;
+      break;
+    case TYPE_UINT8:
+      torch_type = torch::kUInt8;
+      break;
+#ifdef ENABLE_FP8_TORCH
+    case TYPE_FP8_E4M3:
+      torch_type = torch::kFloat8_e4m3fn;
+      break;
+    case TYPE_FP8_E5M2:
+      torch_type = torch::kFloat8_e5m2;
+      break;
+#endif
+#endif
+    default:
+      break;
+  }
+  return torch_type;
+}
+
+void CastToFloat32Cpu(void* input, size_t len, const DataType& data_type, const MemoryDevice& memcpy_type,
+                      void* output) {
+  torch::Tensor cast_tensor;
+  if (memcpy_type == MEMORY_HOST) {
+    auto options = torch::TensorOptions().dtype(GetTorchTypeFromDataType(data_type));
+    cast_tensor = torch::from_blob(input, {len}, options).to(torch::kFloat32);
+  } else {
+    int device_rank;
+    GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
+    auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(data_type));
+    cast_tensor = torch::from_blob(input, {len}, options).to(torch::kFloat32).cpu();
+  }
+  memcpy(output, cast_tensor.data_ptr(), len * sizeof(float));
+}
+
+template <int T>
+void TensorT<T>::Fill(float f) {
+    DeviceSynchronize();
+    int device_rank;
+    GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
+    auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype));
+    void* tensor_data_ptr = GetPtr<void>();
+    torch::Tensor cast_tensor = torch::from_blob(tensor_data_ptr, {GetElementNumber()}, options);
+    cast_tensor.fill_(f);
+    DeviceSynchronize();
+}
+
+template <int T>
+void TensorT<T>::AssignFromVector(const std::vector<float>& f_vector) {
+    DeviceSynchronize();
+    int device_rank;
+    GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
+
+    // 检查向量长度与Tensor元素数量是否匹配
+    if (f_vector.size() != GetElementNumber()) {
+      KLLM_LOG_ERROR << "Vector size does not match tensor element count";
+      return;
+    }
+
+    // 创建CPU端的Tensor并拷贝数据
+    torch::Tensor cpu_tensor = torch::from_blob(
+        const_cast<float*>(f_vector.data()),
+        {static_cast<int64_t>(f_vector.size())},
+        torch::kFloat32);
+
+    // 创建目标GPU Tensor的options
+    auto options = torch::TensorOptions()
+        .device(torch::kCUDA, device_rank)
+        .dtype(GetTorchTypeFromDataType(dtype));
+
+    // 将数据拷贝到GPU Tensor
+    void* tensor_data_ptr = GetPtr<void>();
+    torch::Tensor gpu_tensor = torch::from_blob(
+        tensor_data_ptr,
+        {GetElementNumber()},
+        options);
+    gpu_tensor.copy_(cpu_tensor.to(options.device()));
+
+    DeviceSynchronize();
 }
 
 template <int T>
 void TensorT<T>::SaveToFile(const std::string& file_path) {
-  KLLM_LOG_DEBUG << fmt::format("Save {} To File {}", ToString(), file_path);
+  std::string full_file_path = file_path;
+  full_file_path = "/tmp/" + full_file_path;
+  KLLM_LOG_DEBUG << fmt::format("Save {} To File {}", ToString(), full_file_path);
 
   size_t total_size = GetTotalBytes();
   void* cpu_data = malloc(total_size);
+  void* cpu_fp32_data = nullptr;
   void* tensor_data_ptr = GetPtr<void>();
   auto memcpy_type = (device == MEMORY_DEVICE) ? MEMCPY_DEVICE_TO_HOST : MEMCPY_HOST_TO_HOST;
   DeviceSynchronize();
   Memcpy(cpu_data, tensor_data_ptr, total_size, memcpy_type);
+  if (dtype == TYPE_BF16 || dtype == TYPE_FP8_E4M3 || dtype == TYPE_FP8_E5M2) {
+    total_size = GetElementNumber() * sizeof(float);
+    cpu_fp32_data = malloc(total_size);
 
-  std::filesystem::path dir_path = std::filesystem::path(file_path).parent_path();
+    CastToFloat32Cpu(tensor_data_ptr, GetElementNumber(), dtype, device, cpu_fp32_data);
+    free(cpu_data);
+    cpu_data = cpu_fp32_data;
+  }
+
+  std::filesystem::path dir_path = std::filesystem::path(full_file_path).parent_path();
   if (!std::filesystem::exists(dir_path)) {
     KLLM_LOG_WARNING << fmt::format("Do not exists the saved path {}", dir_path.string());
     std::filesystem::create_directories(dir_path);
   }
 
-  std::ofstream file(file_path, std::ios::binary);
+  std::ofstream file(full_file_path, std::ios::binary);
   if (!file.is_open()) {
-    KLLM_LOG_ERROR << fmt::format("Could not open file {}", file_path);
+    KLLM_LOG_ERROR << fmt::format("Could not open file {}", full_file_path);
     return;
   }
   // Header of numpy file
@@ -129,6 +240,11 @@ void TensorT<T>::SaveToFile(const std::string& file_path) {
   // Tensor Data
   file.write(reinterpret_cast<const char*>(cpu_data), total_size);
   file.close();
+  if (dtype == TYPE_BF16 || dtype == TYPE_FP8_E4M3 || dtype == TYPE_FP8_E5M2) {
+    free(cpu_fp32_data);
+  } else {
+    free(cpu_data);
+  }
 }
 
 template <int T>

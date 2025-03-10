@@ -116,6 +116,7 @@ class DistributedCoordinatorTest : public testing::Test {
       return GetPacketObject(packet_type, body_size);
     };
 
+    setenv("USE_TCP_DATA_CHANNEL", "1", 1);
     master_distributed_coordinator_ = std::make_shared<DistributedCoordinator>(
         master_context_, master_packet_creation_fn, master_schedule_output_pool_, master_hidden_unit_buffer_pool_,
         master_env_);

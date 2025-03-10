@@ -14,10 +14,12 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/chatglm/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/gpt/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_mla/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/mixtral/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/qwen2_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlm2/*.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/*.cpp)
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/*.cpp)
 
 list(FILTER models_SRCS EXCLUDE REGEX ".*test.cpp")
 
@@ -33,7 +35,16 @@ target_link_libraries(models PUBLIC block_manager layers samplers runtime data_h
 
 # for test
 file(GLOB_RECURSE models_test_SRCS
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/*test.cpp)
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/*test.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/*test.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_mla/*test.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/*test.cpp
+  ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+if(WITH_ACL)
+  # TODO(karlluo): NPU support MLA and MOE
+  list(FILTER models_test_SRCS EXCLUDE REGEX ".*common_mla/.*test.cpp")
+  list(FILTER models_test_SRCS EXCLUDE REGEX ".*common_moe/.*test.cpp")
+endif()
 message(STATUS "models_test_SRCS: ${models_test_SRCS}")
 
 if(WITH_STANDALONE_TEST)

@@ -28,6 +28,8 @@ class BaseWeight {
   virtual void ProcessWeights() = 0;
 
   virtual void SetEmbeddingsConfig() = 0;
+
+  virtual void PrintDebugMessage() {}
 };
 
 }  // namespace ksana_llm

@@ -36,8 +36,24 @@ Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& ten
 // Broadcast to all workers.
 Status BroadcastScheduleOutput(ScheduleOutput* schedule_output);
 
+// Set default current hidden units.
+Status InitHiddenUnits();
+
 // Send hidden_units to downstream.
-Status SendHiddenUnits(HiddenUnitDeviceBuffer* hidden_unit_buffer);
+Status SendHiddenUnits();
+
+// Reset waiter for recv operation.
+Status ResetReceiveWaiter();
+
+// Recv from remote and set as current device buffer.
+Status RecvHiddenUnits(bool do_recv);
+
+// Free current hidden_unit.
+Status FreeHiddenUnits();
+
+// Set and get hidden unit.
+Status GetHiddenUnitMeta(std::vector<size_t>& shape, DataType& data_type);
+Status SetHiddenUnitMeta(const std::vector<size_t>& shape, DataType data_type);
 
 // Get and set model instance.
 Status SetModelInstance(const std::string model_name, std::shared_ptr<ModelInstance> model_instance);

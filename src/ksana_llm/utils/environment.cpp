@@ -17,6 +17,7 @@
 #include "ksana_llm/models/chatglm/chatglm_config.h"
 #include "ksana_llm/models/common/common_config.h"
 #include "ksana_llm/models/common_moe/moe_config.h"
+#include "ksana_llm/models/deepseek_v3/deepseek_v3_config.h"
 #include "ksana_llm/models/gpt/gpt_config.h"
 #include "ksana_llm/utils/device_utils.h"
 #include "ksana_llm/utils/gguf_file_tensor_loader.h"
@@ -76,6 +77,13 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
       model_config.quant_config.is_checkpoint_fp8_serialized = true;
       model_config.quant_config.is_activation_scheme_static =
           (config_json["quantization_config"].at("activation_scheme") == "static");
+      if (config_json["quantization_config"].contains("weight_block_size") &&
+          config_json["quantization_config"]["weight_block_size"].is_array()) {
+        model_config.quant_config.is_fp8_blockwise = true;
+        model_config.quant_config.method = QUANT_BLOCK_FP8_E4M3;
+        model_config.quant_config.weight_block_size =
+            config_json["quantization_config"]["weight_block_size"].get<std::vector<size_t>>();
+      }
       KLLM_LOG_INFO << fmt::format(
           "using quant model, quant method: {}, is_checkpoint_fp8_serialized: {}, "
           "is_activation_scheme_static: {}",
@@ -158,6 +166,15 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
         derived_max_model_len = rope_scaling_setting.value("original_max_position_embeddings", derived_max_model_len);
         model_config.rope_scaling_factor_config.original_max_position_embeddings =
             rope_scaling_setting.value("original_max_position_embeddings", 32768);
+        // for deepseek_yarn config
+        if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
+          // deepseek v2 and v3 have the same yarn implementation
+          model_config.rope_scaling_factor_config.use_deepseek_yarn = true;
+        }
+        model_config.rope_scaling_factor_config.beta_fast = rope_scaling_setting.value("beta_fast", 32.0f);
+        model_config.rope_scaling_factor_config.beta_slow = rope_scaling_setting.value("beta_slow", 1.0f);
+        model_config.rope_scaling_factor_config.mscale = rope_scaling_setting.value("mscale", 1.0f);
+        model_config.rope_scaling_factor_config.mscale_all_dim = rope_scaling_setting.value("mscale_all_dim", 1.0f);
       }
       // for dynamic alpha
       if (model_config.rope_scaling_factor_config.type == "dynamic" && rope_scaling_setting.contains("alpha")) {
@@ -302,19 +319,36 @@ size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const Pi
 
 size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                            const BlockManagerConfig &block_manager_config) {
-  return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
+  size_t node_layer_num = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
+
+  // For MLA, compressed of kv-cache is (kv_lora_rank + qk_rope_head_dim), and it have only one head.
+  size_t token_size =
+      node_layer_num * (model_config.mla_config.kv_lora_rank + model_config.mla_config.qk_rope_head_dim);
+  size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
+  size_t block_dtype_size = 0ul;
+  block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
+
+  size_t cache_block_size = token_size * block_token_num * block_dtype_size;
+  KLLM_LOG_INFO << fmt::format(
+      "Init cache block size, node_layer_num:{}, kv_lora_rank:{}, qk_rope_head_dim:{}, block_token_num:{}, "
+      "cache_block_size:{}.",
+      node_layer_num, model_config.mla_config.kv_lora_rank, model_config.mla_config.qk_rope_head_dim, block_token_num,
+      cache_block_size);
+
+  return cache_block_size;
 }
 
 size_t Environment::GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                       const BlockManagerConfig &block_manager_config) {
-  if (model_config.type == "deepseek_v3") {
-    return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
+  if (model_config.type == "deepseek_v2" || model_config.type == "deepseek_v3") {
+    // return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
+    return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
   }
 
   return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
 }
 
-Status Environment::ParseConfig(const std::string &config_file) {
+Status Environment::ParseConfig(const std::string &config_file, const std::string &model_dir_override) {
   YamlReader yaml_reader;
   Status status = yaml_reader.LoadFile(config_file);
   if (!status.OK()) {
@@ -337,6 +371,20 @@ Status Environment::ParseConfig(const std::string &config_file) {
     int device_size = -1;
     GetDeviceCount(&device_size);
     tensor_parallel_size_ = static_cast<size_t>(device_size);
+  }
+  // NOTE(karlluo): When using PP parallelism (pipeline parallelism), the communication mode is selected, with the
+  // default value being "default". The "default" mode is the send-receive mode. When node0 completes the inference of
+  // the previous task, device0 on node0 sends data to device0 on node1, and device1 on node0 sends data to device1 on
+  // node1. The "scatter" mode is the scatter mode. When node0 completes the inference of the previous task, device0 on
+  // node0 sends data to device0, device1, device2, etc., on node1.
+  std::string pp_comm_type_str =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(),
+                                         "setting.global.pipeline_para_comm_type", "default");
+  if (pp_comm_type_str == "scatter") {
+    PipelineConfig pipeline_config;
+    Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
+    pipeline_config.pipeline_para_comm_type = PipelineParallelCommunicationType::SCATTER;
+    Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
   }
 
   if (!(pipeline_parallel_size_ > 0 && tensor_parallel_size_ > 0)) {
@@ -438,6 +486,10 @@ Status Environment::ParseConfig(const std::string &config_file) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.tokenizer_dir", "");
   if (tokenizer_dir.empty()) {
     tokenizer_dir = base_model_dir;
+  }
+  if (model_dir_override.size()) {
+    base_model_dir = model_dir_override;
+    tokenizer_dir = model_dir_override;
   }
   STATUS_CHECK_RETURN(ParseModelConfig(base_model_dir, tokenizer_dir));
 
@@ -635,6 +687,8 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
       PrepareMixtralAttributes(config_json, model_config);
     } else if (model_config.type == "hunyuan" && config_json.contains("use_mixed_mlp_moe")) {
       PrepareHunyuanLargeAttributes(config_json, model_config);
+    } else if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
+      PrepareDeepSeekV3Attributes(config_json, model_config);
     } else {
       PrepareCommonModelAttributes(config_json, model_config);
     }

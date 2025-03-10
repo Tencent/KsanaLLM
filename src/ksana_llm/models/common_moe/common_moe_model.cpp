@@ -12,23 +12,28 @@ CommonMoeModel<T>::CommonMoeModel(const ModelConfig& model_config, const int ran
 
 template <typename T>
 void CommonMoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight) {
+  CommonModel<T>::InitRunConfig(model_run_config, base_weight);
   GetBlockManager()->SetDeviceId(rank_);
+  first_k_dense_replace_ = model_config_.moe_config.first_k_dense_replace;
 #ifdef ENABLE_CUDA
   DataType weight_type = model_config_.weight_data_type;
   DataType input_type = weight_type;
   DataType output_type = weight_type;
 
-  moe_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight,
-      std::vector<std::string>{"model.layers.0.mlp.experts.up_gate_proj.weight",
-                               "model.layers.0.mlp.experts.down_proj.weight"},
-      weight_type, input_type, output_type, {model_run_config.moe_scale_norm_mode});
+  std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_layer_idx);
+  if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
+    moe_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight,
+        std::vector<std::string>{layer_prefix + ".mlp.experts.up_gate_proj.weight",
+                                 layer_prefix + ".mlp.experts.down_proj.weight"},
+        weight_type, input_type, output_type, {model_run_config.moe_scale_norm_mode});
 
-  expert_gating_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.gate.weight",
-                                                                weight_type, input_type, output_type, {});
+    expert_gating_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.gate.weight",
+                                                                  weight_type, input_type, output_type, {});
+  }
 #endif
 
-  CommonModel<T>::InitRunConfig(model_run_config, base_weight);
+  // CommonModel<T>::InitRunConfig(model_run_config, base_weight);
 }
 
 template <typename T>
@@ -42,14 +47,17 @@ Status CommonMoeModel<T>::CreateShareProjLayer(std::shared_ptr<BaseWeight>& base
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
 
 #ifdef ENABLE_CUDA
-  share_expert_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, "model.layers.0.mlp.shared_expert.gate_proj.weight", weight_type, input_type, output_type, {});
+  std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_layer_idx);
+  if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
+    share_expert_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, layer_prefix + ".mlp.shared_expert.gate_proj.weight", weight_type, input_type, output_type, {});
 
-  share_expert_up_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, "model.layers.0.mlp.shared_expert.up_proj.weight", weight_type, input_type, output_type, {});
+    share_expert_up_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, layer_prefix + ".mlp.shared_expert.up_proj.weight", weight_type, input_type, output_type, {});
 
-  share_expert_down_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, "model.layers.0.mlp.shared_expert.down_proj.weight", weight_type, input_type, output_type, {});
+    share_expert_down_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, layer_prefix + ".mlp.shared_expert.down_proj.weight", weight_type, input_type, output_type, {});
+  }
 #endif
   return Status();
 }

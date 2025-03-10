@@ -54,12 +54,12 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
   int head_num = model_config_.head_num;
   int size_per_head = model_config_.size_per_head;
-  int hidden_units = size_per_head * head_num;
+  size_t hidden_units = size_per_head * head_num;
   int tensor_para_size = model_config_.tensor_para_size;
   int rotary_embedding = model_config_.rotary_embedding;
-  int head_num_per_tp = head_num / tensor_para_size;
+  size_t head_num_per_tp = head_num / tensor_para_size;
   int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;
-  int stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
+  size_t stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
   int max_position_embeddings = model_config_.max_position_embeddings;
   float rope_theta = model_config_.rope_theta;
 
@@ -75,24 +75,39 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
                                 model_config_.max_batch_size, model_config_.max_token_num, max_token_num);
 
-  int inter_size_per_tp = model_config_.inter_size / tensor_para_size;
+  size_t inter_size_per_tp = model_config_.inter_size / tensor_para_size;
   if (model_config_.has_shared_experts) {
-    inter_size_per_tp = model_config_.moe_config.shared_expert_inter_size / tensor_para_size;
+    size_t shared = model_config_.moe_config.shared_expert_inter_size / tensor_para_size;
+    inter_size_per_tp = std::max(inter_size_per_tp, shared);
   }
-  int max_dim =
+  size_t max_dim =
       std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
+
+  if (model_config_.use_mla) {
+    uint32_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
+    uint32_t v_head_dim = model_config_.mla_config.v_head_dim;
+    max_dim = std::max(std::max(max_dim, head_num_per_tp * v_head_dim), head_num_per_tp * qk_nope_head_dim);
+    KLLM_LOG_INFO << fmt::format("inter_size_per_tp = {}, head_num_per_tp = {}, v_head_dim = {}, qk_nope_head_dim = {}",
+                                 inter_size_per_tp, head_num_per_tp, v_head_dim, qk_nope_head_dim);
+  }
   size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
 
   size_t residual_buffer_size = max_token_num * hidden_units;
   // `shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
   size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
 
+  KLLM_LOG_INFO << fmt::format("max_batch_size = {}, max_token_num = {}, hidden_units = {}, max_dim = {}",
+                               max_batch_size, max_token_num, hidden_units, max_dim);
   DataType weight_type = model_config_.weight_data_type;
   // TODO(karlluo): all create tensor used dynamic memory pool
   STATUS_CHECK_FAILURE(CreateBufferTensor(hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CreateBufferTensor(hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(CreateBufferTensor(residual_buffer_[0], {residual_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CreateBufferTensor(shared_buffer_[0], {shared_buffer_size}, weight_type));
+
+  // For distributed mode, the device buffer is used directly.
+  if (context_->IsStandalone()) {
+    STATUS_CHECK_FAILURE(CreateBufferTensor(residual_buffer_[0], {residual_buffer_size}, weight_type));
+  }
 
   float scale_factor = model_config_.rope_scaling_factor_config.factor;
 
@@ -112,11 +127,14 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
       !model_config_.rope_scaling_factor_config.has_alpha) {
     if (model_config_.rope_scaling_factor_config.type == "yarn") {
       max_position_embeddings = model_config_.rope_scaling_factor_config.original_max_position_embeddings;
+      if (model_config_.rope_scaling_factor_config.use_deepseek_yarn) {
+        rotary_embedding = model_config_.mla_config.qk_rope_head_dim;
+      }
     }
     STATUS_CHECK_FAILURE(
         CreateBufferTensor(cos_sin_cache_tensor_,
-                           {static_cast<size_t>(rotary_embedding),
-                            static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
+                           {static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor),
+                            static_cast<size_t>(rotary_embedding)},
                            weight_type));
   } else {
     STATUS_CHECK_FAILURE(CreateBufferTensor(
@@ -189,43 +207,57 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
     model_communicator_ = nullptr;
   }
 
-  flash_attention_layers_.resize(layer_num_on_node_);
-  paged_attention_layers_.resize(layer_num_on_node_);
-  void* cos_sin_cache_ptr = cos_sin_cache_tensor_.GetPtr<void>();
-  for (int idx = 0; idx < layer_num_on_node_; ++idx) {
-    flash_attention_layers_[idx] = CreateAttentionLayer<T, FlashAttentionLayer>(GetBlockManager()->GetDtype());
-    paged_attention_layers_[idx] = CreateAttentionLayer<T, PagedAttentionLayer>(GetBlockManager()->GetDtype());
-    // NOTE(karlluo): acsends's image g++ is 9.4.0, it do not support convert from ‘<brace-enclosed initializer list>’
-    // to ‘std::vector<std::any>’ so we use push back to make it work.
-    std::vector<std::any> attention_param;
-    attention_param.push_back(model_config_.layernorm_eps);  // for q k layernorm
-    attention_param.push_back(model_config_.use_qk_norm);
-    attention_param.push_back(idx);
-    attention_param.push_back(layer_num_on_node_);
-    attention_param.push_back(max_position_embeddings);
-    attention_param.push_back(head_num_per_tp);
-    attention_param.push_back(num_kv_heads_per_tp);
-    attention_param.push_back(size_per_head);
-    attention_param.push_back(stride_size);
-    attention_param.push_back(tensor_para_size);
-    attention_param.push_back(GetBlockManager()->GetDtype());
-    attention_param.push_back(model_config_.k_scales[idx + pipeline_config_.lower_layer_idx]);
-    attention_param.push_back(model_config_.v_scales[idx + pipeline_config_.lower_layer_idx]);
-    attention_param.push_back(rotary_embedding);
-    attention_param.push_back(rope_theta);
-    attention_param.push_back(model_run_config_.is_neox);
-    attention_param.push_back(model_run_config_.position_encoding);
-    attention_param.push_back(std::any(cos_sin_cache_ptr));
-    attention_param.push_back(model_config_.rope_scaling_factor_config);
-    attention_param.push_back(max_batch_size);
-    std::vector<std::any> flash_attention_param = attention_param;
-    std::vector<std::any> paged_attention_param = attention_param;
-    // NOTE(karlluo): bool for is_multi_token_forward
-    flash_attention_param.push_back(true);
-    flash_attention_param.push_back(model_input_->mrotary_section_tensor.GetPtr<const int>());
-    paged_attention_param.push_back(false);
-    flash_attention_layers_[idx]->Init(flash_attention_param, context_, rank_);
-    paged_attention_layers_[idx]->Init(paged_attention_param, context_, rank_);
+  if (!model_config_.use_mla) {
+    uint32_t qk_nope_head_dim = 0;
+    uint32_t v_head_dim = 0;
+    uint32_t qk_rope_head_dim = 0;
+    uint32_t q_lora_rank = 0;
+    uint32_t kv_lora_rank = 0;
+    flash_attention_layers_.resize(layer_num_on_node_);
+    paged_attention_layers_.resize(layer_num_on_node_);
+    void* cos_sin_cache_ptr = cos_sin_cache_tensor_.GetPtr<void>();
+    for (int idx = 0; idx < layer_num_on_node_; ++idx) {
+      flash_attention_layers_[idx] = CreateAttentionLayer<T, FlashAttentionLayer>(GetBlockManager()->GetDtype());
+      paged_attention_layers_[idx] = CreateAttentionLayer<T, PagedAttentionLayer>(GetBlockManager()->GetDtype());
+      // NOTE(karlluo): acsends's image g++ is 9.4.0, it do not support convert from ‘<brace-enclosed initializer list>’
+      // to ‘std::vector<std::any>’ so we use push back to make it work.
+      std::vector<std::any> attention_param;
+      attention_param.push_back(model_config_.layernorm_eps);  // for q k layernorm
+      attention_param.push_back(model_config_.use_qk_norm);
+      attention_param.push_back(idx);
+      attention_param.push_back(layer_num_on_node_);
+      attention_param.push_back(max_position_embeddings);
+      attention_param.push_back(static_cast<int>(head_num_per_tp));
+      attention_param.push_back(num_kv_heads_per_tp);
+      attention_param.push_back(size_per_head);
+      attention_param.push_back(static_cast<int>(stride_size));
+      attention_param.push_back(tensor_para_size);
+      attention_param.push_back(GetBlockManager()->GetDtype());
+      attention_param.push_back(model_config_.k_scales[idx + pipeline_config_.lower_layer_idx]);
+      attention_param.push_back(model_config_.v_scales[idx + pipeline_config_.lower_layer_idx]);
+      attention_param.push_back(rotary_embedding);
+      attention_param.push_back(rope_theta);
+      // new add for mla
+      attention_param.push_back(qk_rope_head_dim);
+      attention_param.push_back(qk_nope_head_dim);
+      attention_param.push_back(q_lora_rank);
+      attention_param.push_back(kv_lora_rank);
+      attention_param.push_back(v_head_dim);
+      // end new add for mla
+      attention_param.push_back(model_run_config_.is_neox);
+      attention_param.push_back(model_run_config_.position_encoding);
+      attention_param.push_back(std::any(cos_sin_cache_ptr));
+      attention_param.push_back(model_config_.rope_scaling_factor_config);
+      attention_param.push_back(max_batch_size);
+      std::vector<std::any> flash_attention_param = attention_param;
+      std::vector<std::any> paged_attention_param = attention_param;
+      // NOTE(karlluo): bool for is_multi_token_forward
+      flash_attention_param.push_back(true);
+      flash_attention_param.push_back(model_input_->mrotary_section_tensor.GetPtr<const int>());
+      paged_attention_param.push_back(false);
+      flash_attention_layers_[idx]->Init(flash_attention_param, context_, rank_);
+      paged_attention_layers_[idx]->Init(paged_attention_param, context_, rank_);
+    }
   }
 }
 
@@ -242,13 +274,15 @@ Status CommonModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weight)
   DataType output_type = weight_type;
 
   std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.lower_layer_idx);
-
-  attn_qkv_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.query_key_value.weight", weight_type, input_type, output_type, {});
+  if (!model_config_.use_mla) {
+    attn_qkv_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, layer_prefix + ".self_attn.query_key_value.weight", weight_type, input_type, output_type, {});
+  }
   attn_o_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.o_proj.weight",
                                                               weight_type, input_type, output_type, {});
 
-  if (!model_config_.is_moe) {
+  if (!model_config_.is_moe ||
+      (static_cast<int16_t>(model_config_.moe_config.first_k_dense_replace) - 1) >= pipeline_config_.lower_layer_idx) {
     mlp_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.gate_proj.weight",
                                                                   weight_type, input_type, output_type, {});
     // Only gated activation has up_proj.
@@ -302,7 +336,9 @@ Status CommonModel<T>::AddAttentionPrefixCache() {
     const size_t prefix_length = model_input_->input_prefix_list[idx + 1] - model_input_->input_prefix_list[idx];
     const size_t copy_size = (input_length - prefix_length) * size_per_token;
     const size_t dst_offset = (model_input_->input_offset_list[idx] + prefix_length) * size_per_token;
-    // The single token is located in the latter half; copy it all at once and then exit
+
+    // Copy all single token requests to shared_buffer and then break.
+    // Here we assume all the single-token requires are organized after multi_token requests.
     if (idx >= model_input_->multi_token_request_num && model_input_->single_token_request_num > 0) {
       MemcpyAsync(shared_buffer_[0].GetPtr<void>(), mmha_origin_input.GetPtr<void>() + src_offset,
                   copy_size * model_input_->single_token_request_num, MEMCPY_DEVICE_TO_DEVICE,
@@ -480,6 +516,7 @@ template <typename T>
 Status CommonModel<T>::CommonAttnOut(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight) {
   Tensor attn_o_proj_weight =
       base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.o_proj.weight", layer_idx));
+
   if (model_communicator_) {
     // Put output to `reduce_buffer_` to ensure that the input for custom reduce sum is always in `reduce_buffer_`.
     if (is_cudagraph_enabled && model_input_->is_cudagraph_batchsize_matched) {
@@ -584,9 +621,11 @@ Status CommonModel<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_llm:
   Tensor gate_proj_weight =
       base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.gate_proj.weight", layer_idx));
   STATUS_CHECK_RETURN(mlp_gate_proj_layer_->Forward({mlp_input[0], gate_proj_weight}, hidden_buffer_1_));
+
   // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
   Tensor up_proj_weight = base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.up_proj.weight", layer_idx));
   STATUS_CHECK_RETURN(mlp_up_proj_layer_->Forward({mlp_input[0], up_proj_weight}, gated_buffer_));
+
   std::swap(hidden_buffer_1_, hidden_buffer_0_);
 
   // Activation is an in-place operation, just put the output in `hidden_buffer_0_`, the same as the input.
@@ -598,6 +637,7 @@ Status CommonModel<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_llm:
   if (model_communicator_) {
     // Put output to `reduce_buffer_` to ensure that the input for custom reduce sum is always in `reduce_buffer_`.
     STATUS_CHECK_RETURN(mlp_down_proj_layer_->Forward({hidden_buffer_0_[0], down_proj_weight}, reduce_buffer_));
+
   } else {
     STATUS_CHECK_RETURN(mlp_down_proj_layer_->Forward({hidden_buffer_0_[0], down_proj_weight}, hidden_buffer_1_));
     std::swap(hidden_buffer_1_, hidden_buffer_0_);
@@ -615,13 +655,19 @@ Status CommonModel<T>::CommonDecoderPreNorm(const int layer_idx, std::shared_ptr
                        "CommonDecoderPreNorm should be called by pre norm models");
 
   // Copy to residual_buffer_ if first layer and not chief.
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   if (!context_->IsChief() && layer_idx == pipeline_config_.lower_layer_idx) {
-    CopyFromHiddenUnitBuffer(residual_buffer_[0], GetCurrentHiddenUnitBuffer());
+    Status status = RecvHiddenUnits(rank_ == 0);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << status.ToString();
+    }
+
+    CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer());
   }
 
   // Pre attn layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  LayerNormForward(fmt::format("model.layers.{}.input_layernorm.weight", layer_idx), base_weight, residual_buffer_,
+  LayerNormForward(fmt::format("model.layers.{}.input_layernorm.weight", layer_idx), base_weight, residual_buffer,
                    hidden_buffer_0_);
 
   // Common attention
@@ -636,25 +682,25 @@ Status CommonModel<T>::CommonDecoderPreNorm(const int layer_idx, std::shared_ptr
   // Attn residual add
   // Cudagraph capture request requires fixed address I/O tensor
   if (!model_communicator_ && is_cudagraph_enabled && model_input_->is_cudagraph_batchsize_matched) {
-    STATUS_CHECK_RETURN(add_layer_->Forward({cuda_graph_output_[0], residual_buffer_[0]}, residual_buffer_));
+    STATUS_CHECK_RETURN(add_layer_->Forward({cuda_graph_output_[0], residual_buffer[0]}, residual_buffer));
   } else {
-    STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer_[0]}, residual_buffer_));
+    STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer[0]}, residual_buffer));
   }
 
   // Pre mlp layernorm
   // Pre layernorm uses layernorm input for residual connection.
   LayerNormForward(fmt::format("model.layers.{}.post_attention_layernorm.weight", layer_idx), base_weight,
-                   residual_buffer_, hidden_buffer_0_);
+                   residual_buffer, hidden_buffer_0_);
 
   // Common mlp
   STATUS_CHECK_RETURN(CommonMlp(layer_idx, base_weight, hidden_buffer_0_, is_multi_token_forward));
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer_[0]}, residual_buffer_));
+  STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer[0]}, residual_buffer));
 
   // Copy to hidden_unit_buffer if last layer and not standalone.
   if (!context_->IsStandalone() && layer_idx == pipeline_config_.upper_layer_idx) {
-    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), residual_buffer_[0]);
+    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), residual_buffer[0]);
   }
 
 #ifdef ENABLE_CUDA
@@ -677,35 +723,41 @@ Status CommonModel<T>::CommonDecoderPostNorm(const int layer_idx, std::shared_pt
                        "CommonDecoderPostNorm should be called by post norm models");
 
   // Copy to residual_buffer_ if first layer and not chief.
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   if (!context_->IsChief() && layer_idx == pipeline_config_.lower_layer_idx) {
-    CopyFromHiddenUnitBuffer(residual_buffer_[0], GetCurrentHiddenUnitBuffer());
+    Status status = RecvHiddenUnits(rank_ == 0);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << status.ToString();
+    }
+
+    CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer());
   }
 
   // Common attention
   // Post layernorm uses attention input for residual connection.
-  STATUS_CHECK_RETURN(CommonAttention(layer_idx, base_weight, residual_buffer_, is_multi_token_forward));
+  STATUS_CHECK_RETURN(CommonAttention(layer_idx, base_weight, residual_buffer, is_multi_token_forward));
 
   // Attn residual add
-  STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer_[0]}, hidden_buffer_0_));
+  STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer[0]}, hidden_buffer_0_));
 
   // Post attn layernorm
   LayerNormForward(fmt::format("model.layers.{}.input_layernorm.weight", layer_idx), base_weight, hidden_buffer_0_,
-                   residual_buffer_);
+                   residual_buffer);
 
   // Common mlp
   // Post layernorm uses mlp input for residual connection.
-  STATUS_CHECK_RETURN(CommonMlp(layer_idx, base_weight, residual_buffer_, is_multi_token_forward));
+  STATUS_CHECK_RETURN(CommonMlp(layer_idx, base_weight, residual_buffer, is_multi_token_forward));
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer_[0]}, hidden_buffer_0_));
+  STATUS_CHECK_RETURN(add_layer_->Forward({hidden_buffer_0_[0], residual_buffer[0]}, hidden_buffer_0_));
 
   // Post mlp layernorm
   LayerNormForward(fmt::format("model.layers.{}.post_attention_layernorm.weight", layer_idx), base_weight,
-                   hidden_buffer_0_, residual_buffer_);
+                   hidden_buffer_0_, residual_buffer);
 
   // Copy to hidden_unit_buffer if last layer and not standalone.
   if (!context_->IsStandalone() && layer_idx == pipeline_config_.upper_layer_idx) {
-    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), residual_buffer_[0]);
+    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), residual_buffer[0]);
   }
 
   return Status();
@@ -716,8 +768,9 @@ Status CommonModel<T>::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<F
   void* input_tokens_ptr = cpu_input_tokens_tensor_.GetPtr<void>();
   memcpy(input_tokens_ptr, model_input_->input_ids_cpu.data(), model_input_->input_ids_cpu.size() * sizeof(int));
   cpu_input_tokens_tensor_.shape = {model_input_->input_ids_cpu.size()};
-  cpu_emb_lookup_layer_->Forward({cpu_input_tokens_tensor_, cpu_tokens_emb_tensor_, embedding_weight},
-                                 residual_buffer_);
+
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
+  cpu_emb_lookup_layer_->Forward({cpu_input_tokens_tensor_, cpu_tokens_emb_tensor_, embedding_weight}, residual_buffer);
   return Status();
 }
 
@@ -726,9 +779,10 @@ Status CommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
   // Wait the computation of input_ids.
   StreamWaitEvent(context_->GetComputeStreams()[rank_], model_input_->input_ids_event);
 
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   STATUS_CHECK_RETURN(emb_lookup_layer_->Forward({model_input_->input_ids, model_input_->input_offset_uint64_tensor,
                                                   model_input_->input_prefix_uint64_tensor, embedding_weight},
-                                                 residual_buffer_));
+                                                 residual_buffer));
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
@@ -738,7 +792,7 @@ Status CommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
   }
 
   if (model_communicator_) {
-    model_communicator_->AllGather({residual_buffer_[0], hidden_buffer_1_[0]}, residual_buffer_);
+    model_communicator_->AllGather({residual_buffer[0], hidden_buffer_1_[0]}, residual_buffer);
   }
   return Status();
 }
@@ -799,19 +853,42 @@ bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, T
 }
 
 template <typename T>
+std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBufferRef() {
+  if (context_->IsStandalone()) {
+    return residual_buffer_;
+  }
+
+#ifdef ENABLE_ACL
+  if (model_input_->infer_stage == InferStage::STAGE_CONTEXT) {
+    if (distributed_device_buffer_prefill_.empty()) {
+      HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer();
+      distributed_device_buffer_prefill_.push_back(device_buffer->prefill_tensors[rank_]);
+    }
+
+    return distributed_device_buffer_prefill_;
+  } else {
+#endif
+    HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer();
+    if (distributed_device_buffer_.empty()) {
+      distributed_device_buffer_.push_back(device_buffer->tensors[rank_]);
+    }
+
+    return distributed_device_buffer_;
+#ifdef ENABLE_ACL
+  }
+#endif
+}
+
+template <typename T>
 Status CommonModel<T>::CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer) {
 #ifdef ENABLE_ACL
   if (model_input_->infer_stage == InferStage::STAGE_CONTEXT) {
     tensor.shape = device_buffer->prefill_tensors[rank_].shape;
     tensor.dtype = device_buffer->prefill_tensors[rank_].dtype;
-    Memcpy(tensor.GetPtr<void>(), device_buffer->prefill_tensors[rank_].template GetPtr<void>(),
-           device_buffer->prefill_tensors[rank_].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
   } else {
 #endif
     tensor.shape = device_buffer->tensors[rank_].shape;
     tensor.dtype = device_buffer->tensors[rank_].dtype;
-    Memcpy(tensor.GetPtr<void>(), device_buffer->tensors[rank_].template GetPtr<void>(),
-           device_buffer->tensors[rank_].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
 #ifdef ENABLE_ACL
   }
 #endif
@@ -829,16 +906,12 @@ Status CommonModel<T>::CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buf
     device_buffer->prefill_tensors[rank_].shape = tensor.shape;
     device_buffer->prefill_tensors[rank_].dtype = tensor.dtype;
 
-    Memcpy(device_buffer->prefill_tensors[rank_].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
-           MEMCPY_DEVICE_TO_DEVICE);
     device_buffer->prefill_enabled = true;
   } else {
 #endif
     device_buffer->tensors[rank_].shape = tensor.shape;
     device_buffer->tensors[rank_].dtype = tensor.dtype;
 
-    Memcpy(device_buffer->tensors[rank_].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
-           MEMCPY_DEVICE_TO_DEVICE);
 #ifdef ENABLE_ACL
     device_buffer->decode_enabled = true;
   }
@@ -851,6 +924,9 @@ template <typename T>
 Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
   model_input_->ParseFromRequests(forward_reqs);
+
+  // Set shape and type of hidden unit.
+  SetHiddenUnitMeta({model_input_->input_ids.shape[0], model_config_.hidden_units}, model_config_.weight_data_type);
 
   // create forward shape tensor
   forward_shape_.shape = {model_input_->multi_token_request_num,
@@ -914,9 +990,10 @@ Status CommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& b
 
   // refit input needs to be processed only in the multi-token forwarding.
   if (is_multi_token_forward) {
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
     input_refit_layer_->Forward({model_input_->cpu_input_refit_tensor.pos_pair_tensor,
                                  model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
-                                residual_buffer_);
+                                residual_buffer);
   }
 
   return Status();
@@ -945,12 +1022,18 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
   bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
 
   // Copy to residual_buffer_ if in distributed mode and as master node.
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   if (!context_->IsStandalone() && context_->IsChief()) {
-    CopyFromHiddenUnitBuffer(residual_buffer_[0], GetCurrentHiddenUnitBuffer());
+    Status status = RecvHiddenUnits(rank_ == 0);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << status.ToString();
+    }
+
+    CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer());
   }
 
   if (is_multi_token_forward) {
-    if (UpdateResponse(forward_reqs, residual_buffer_[0], "transformer")) {
+    if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();
       return Status();
@@ -961,11 +1044,11 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
   // Only pre norm model performs final norm.
   // Both input and output are in `residual_buffer_`.
   if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
-    LayerNormForward("model.norm.weight", base_weight, residual_buffer_, residual_buffer_);
+    LayerNormForward("model.norm.weight", base_weight, residual_buffer, residual_buffer);
   }
 
   if (is_multi_token_forward) {
-    if (UpdateResponse(forward_reqs, residual_buffer_[0], "layernorm")) {
+    if (UpdateResponse(forward_reqs, residual_buffer[0], "layernorm")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();
       return Status();
@@ -975,11 +1058,11 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
 // assemble last token
 // The input is stored in `residual_buffer_`.
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward({residual_buffer_[0], model_input_->logits_idx_uint64_tensor},
+  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward({residual_buffer[0], model_input_->logits_idx_uint64_tensor},
                                                           hidden_buffer_0_));
 #elif defined(ENABLE_ACL)
   STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
-      {residual_buffer_[0], model_input_->last_token_index_tensor, model_input_->input_prefix_uint64_tensor},
+      {residual_buffer[0], model_input_->last_token_index_tensor, model_input_->input_prefix_uint64_tensor},
       hidden_buffer_0_));
 #endif
 

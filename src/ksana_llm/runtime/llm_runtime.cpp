@@ -18,6 +18,7 @@
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/status.h"
 
+
 namespace ksana_llm {
 LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::shared_ptr<Context> context)
     : batch_schedule_config_(batch_scheduler_config), context_(context) {
@@ -55,6 +56,7 @@ static std::unordered_map<InferStage, InferStage> kGroupStageMap = {
 void LlmRuntime::BuildForwardRequests(
     std::vector<std::shared_ptr<InferRequest>>& reqs,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs) {
+
   int logits_offset = 0;
   for (auto& req_ptr : reqs) {
     req_ptr->step += 1;

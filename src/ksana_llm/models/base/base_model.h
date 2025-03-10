@@ -17,7 +17,7 @@ namespace ksana_llm {
 class BaseModel {
  public:
   // Disable a default constructor
-  BaseModel() {}
+  BaseModel();
 
   virtual ~BaseModel();
 
@@ -32,6 +32,10 @@ class BaseModel {
   // Implement this method if cuda graph is used.
   virtual Status WarmUpCudaGraph() { return Status(); }
 
+  void PushProfileEvent(const std::string& profile_event_name);
+
+  void PopProfileEvent();
+
  protected:
   std::shared_ptr<Context> context_{nullptr};
 
@@ -43,6 +47,8 @@ class BaseModel {
 
   // Whether cuda graph is enabled.
   bool enable_cuda_graph_ = true;
+
+  bool enable_profile_event = false;
 
 #ifdef ENABLE_CUDA
   // The cuda graph runner.

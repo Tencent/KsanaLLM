@@ -5,6 +5,7 @@
 
 #include <memory>
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
+#include "ksana_llm/distributed/data_channel_interface.h"
 #include "ksana_llm/distributed/raw_socket.h"
 
 #include "ksana_llm/utils/environment.h"
@@ -13,23 +14,23 @@
 namespace ksana_llm {
 
 // Used to send & recv data message.
-class DataChannel {
+class DataChannel : public DataChannelInterface {
  public:
   DataChannel(PacketCreationFunc packet_creation_fn = GetPacketObject,
               HiddenUnitBufferPool* hidden_unit_buffer_pool = nullptr, std::shared_ptr<Environment> env = nullptr);
-  ~DataChannel();
+  virtual ~DataChannel();
 
   // For master node only.
-  Status Listen();
+  virtual Status Listen() override;
 
   // Close open port.
-  Status Close();
+  virtual Status Close() override;
 
   // For normal node only.
-  Status Connect();
+  virtual Status Connect() override;
 
   // disconnect from master.
-  Status Disconnect();
+  virtual Status Disconnect() override;
 
  private:
   // Invoked when data arrives.

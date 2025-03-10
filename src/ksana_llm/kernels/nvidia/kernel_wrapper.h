@@ -35,8 +35,6 @@ void InvokeMarlinAwqRepack(const uint32_t* b_q_weight_ptr, uint32_t* out_ptr, in
 
 DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type);
 
-c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
-
 template <typename T>
 void GetMoeGemmWorkspaceSize(size_t token_num, size_t expert_num, size_t expert_hidden_size, size_t expert_inter_size,
                              size_t expert_topk, int tp_size, int rank, bool use_lora, size_t& ws_bytes);
@@ -46,11 +44,14 @@ size_t InvokeMoeGemmConfigProfile();
 
 template <typename T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode NT>
 void InvokeMoeCutlassGemm(void const* input_activations_void, void* gating_output, void const* fc1_expert_weights_void,
-                          void const* fc2_expert_weights_void, int64_t const num_rows, int64_t const hidden_size,
-                          int64_t const inter_size, int const num_experts, int const topk, char* workspace_ptr,
-                          void* final_output_void, void* token_topk_final_scales_void,
-                          int* expanded_source_row_to_expanded_dest_row, int* expert_for_source_row, int tp_size,
-                          int rank, bool use_lora, size_t best_config_index, cudaStream_t stream);
+                          void const* fc2_expert_weights_void, void* e_score_correction_bias_void,
+                          int64_t const num_rows, int64_t const hidden_size, int64_t const inter_size,
+                          int const num_experts, int const topk, char* workspace_ptr, void* final_output_void,
+                          void* token_topk_final_scales_void, int* expanded_source_row_to_expanded_dest_row,
+                          int* expert_for_source_row, int tp_size, int rank, bool use_lora, size_t best_config_index,
+                          bool use_vllm_moe_, uint32_t num_expert_group_, uint32_t expert_groups_topk_,
+                          const std::string& scoring_func_, const std::string& topk_method_, bool norm_topk_prob_,
+                          float routed_scaling_factor_, bool use_e_score_correction_bias_, cudaStream_t stream);
 
 template <typename T, llm_kernels::nvidia::WeightType WT>
 void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_t& ws_bytes);
@@ -181,6 +182,13 @@ void Fp8QuantizedMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_
 
 void RescaleFp8E4m3(void* input, void* output, size_t n, const float* input_scale, const float* output_scale,
                     cudaStream_t& stream);
+template <typename T>
+void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale, std::vector<size_t> group_shape, int m, int n, int rank);
+
+template <typename T>
+void DequantFp8E4m3BlockWise(const void* d_data, const void* d_s, void* d_output, int m, int n,
+                             int block_size, cudaStream_t& stream);
+
 #endif
 
 size_t InvokeGetCublasWorkspaceSize();
@@ -188,4 +196,59 @@ size_t InvokeGetCublasWorkspaceSize();
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
 cudaStream_t InvokeSetTorchStream(cudaStream_t& stream, int rank);
 #endif
+
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* k_pe_ptr, void* compressed_kv_ptr,
+                    void* kv_b_nope_proj_weight, void* v_head_proj_weight, void* o_proj_weight,
+                    void* kv_b_nope_weight_scale, void* v_head_weight_scale, void* o_weight_scale,
+                    size_t o_proj_dim, void* workspace, cublasHandle_t& cublas_handles,
+                    cublasLtHandle_t& cublaslt_handles, void* rotary_embedding_pos, void* rotary_embedding_mask,
+                    void* out, void* seqlen, float attn_scale,
+                    std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
+                    int total_tokens, int max_tokens, int batch, int num_heads, int qk_rope_head_dim,
+                    int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int num_kv_heads, int head_size,
+                    int stride_size, float k_scale, float v_scale, int tensor_para_size, bool is_causal, int rank,
+                    int block_size, void** k_list, void** v_list, void* prefix_offsets, void* block_offsets,
+                    const std::optional<void*>& alibi_slopes, int layer_index, void* flexible_rotary_embedding_pos_ptr,
+                    void* flexible_rotary_embedding_mask_ptr, void* dst_flexible_kv_cache_ptr,
+                    void* src_flexible_kv_cache_ptr, void* dst_flexible_token_idx_ptr, void* src_flexible_token_idx_ptr,
+                    void* flexible_offset_uint64_ptr, int flexible_len, float layernorm_eps, bool use_qk_norm,
+                    void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,
+                    void* k_cache_ptr = nullptr, void* v_cache_ptr = nullptr, int32_t* block_table_ptr = nullptr,
+                    int64_t kv_cache_block_num = 0, int max_blocks_per_seq = 0,
+                    size_t* without_prefix_offsets = nullptr, int max_forwarding_tokens = 0);
+
+template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
+void InvokeMlaPagedAttention(void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr,
+                             void* compressed_kv_ptr, void* k_pe_ptr, void* kv_b_nope_proj_weight,
+                             void* v_head_proj_weight, void* o_proj_weight, void* kv_b_nope_weight_scale,
+                             void* v_head_weight_scale, void* o_weight_scale, size_t o_proj_dim, void* workspace,
+                             cublasHandle_t& cublas_handles,
+                             cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs, void** value_cache_ptrs,
+                             void* context_lens_ptr, int max_context_len, cudaStream_t stream, void* cache_offsets_ptr,
+                             int seqs_num, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank,
+                             int v_head_dim, int head_size, int num_kv_heads, int stride_size, int block_size,
+                             float k_scale, float v_scale, int batch, void* rotary_embedding_pos,
+                             void* rotary_embedding_mask, int total_tokens, float attn_scale,
+                             std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
+                             void* workspace_ptr, float layernorm_eps, bool use_qk_norm, void* q_norm_weight,
+                             void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
+                             void* qkv_workspace, void* k_cache_ptr = nullptr, void* v_cache_ptr = nullptr,
+                             int32_t* block_table_ptr = nullptr,
+                             int64_t kv_cache_block_num = 0, int max_blocks_per_seq = 0);
+
+template <typename T>
+void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,
+                     cudaStream_t& stream);
+
+template <typename T>
+void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int topk, bool renormalize,
+                    const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk,
+                    int num_expert_group, int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16, bool use_int4_w4a16,
+                    bool is_marlin, bool use_triton, void* w1_scale, void* w2_scale, void* w1_zp, void* w2_zp,
+                    void* a1_q, void* a2_q, void* a1_scale, void* a2_scale, std::vector<int> block_shape,
+                    void* topk_weights_ptr, void* topk_ids_ptr, float routed_scaling_factor, void* output_hidden_states,
+                    void* intermediate_cache1, void* intermediate_cache2, void* intermediate_cache3, int num_tokens,
+                    int num_experts, int hidden_size, int inter_size, int rank, cudaStream_t stream);
+
 }  // namespace ksana_llm

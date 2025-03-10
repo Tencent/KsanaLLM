@@ -9,7 +9,7 @@ namespace ksana_llm {
 template <typename T>
 Qwen2MoeModel<T>::Qwen2MoeModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
                                 std::shared_ptr<BaseWeight> base_weight)
-    : CommonMoeModel<T>(model_config, rank, context) {
+    : CommonModel<T>(model_config, rank, context), CommonMoeModel<T>(model_config, rank, context) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;
@@ -20,6 +20,7 @@ Qwen2MoeModel<T>::Qwen2MoeModel(const ModelConfig& model_config, const int rank,
 template <typename T>
 void Qwen2MoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight) {
   GetBlockManager()->SetDeviceId(rank_);
+  CommonMoeModel<T>::InitRunConfig(model_run_config, base_weight);
 #ifdef ENABLE_CUDA
   if (model_config_.has_shared_experts) {
     DataType weight_type = model_config_.weight_data_type;
@@ -40,8 +41,6 @@ void Qwen2MoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std
     mul_layer_->Init({}, context_, rank_);
   }
 #endif
-
-  CommonMoeModel<T>::InitRunConfig(model_run_config, base_weight);
 }
 
 template <typename T>

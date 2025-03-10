@@ -30,6 +30,11 @@ PagedAttention<T>::PagedAttention(bool is_neox, const LayerCreationContext<T>& c
       attn_config.model_config.v_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
   attention_param.push_back(attn_config.rotary_embedding);
   attention_param.push_back(attn_config.rope_theta);
+  attention_param.push_back(attn_config.qk_rope_head_dim);
+  attention_param.push_back(attn_config.qk_nope_head_dim);
+  attention_param.push_back(attn_config.q_lora_rank);
+  attention_param.push_back(attn_config.kv_lora_rank);
+  attention_param.push_back(attn_config.v_head_dim);
   attention_param.push_back(is_neox);
   attention_param.push_back(attn_config.position_encoding);
   attention_param.push_back(attn_config.cos_sin_cache_ptr);

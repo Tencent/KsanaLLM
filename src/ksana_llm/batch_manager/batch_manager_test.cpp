@@ -29,13 +29,13 @@ TEST_F(BatchManagerTest, HiddenUnitBufferTest) {
   InitializeHiddenUnitBufferPool();
   HiddenUnitDeviceBuffer *hidden_unit_buffer = nullptr;
 
-  batch_manager_->GetCommBuffer(hidden_unit_buffer);
+  hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
   EXPECT_TRUE(hidden_unit_buffer != nullptr);
 
-  batch_manager_->SetCommBuffer(hidden_unit_buffer);
+  SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
   EXPECT_TRUE(GetCurrentHiddenUnitBuffer() == hidden_unit_buffer);
 
-  batch_manager_->FreeCommBuffer(hidden_unit_buffer);
+  GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
   EXPECT_TRUE(GetHiddenUnitBufferPool()->GetDeviceBuffer() == hidden_unit_buffer);
 
   GetHiddenUnitBufferPool()->Stop();
