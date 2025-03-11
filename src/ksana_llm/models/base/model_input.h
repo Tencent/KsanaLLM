@@ -225,7 +225,7 @@ class ModelInput {
   ModelConfig model_config_;
   PipelineConfig pipeline_config_;
 
-  int rank_;
+  const int rank_;
   std::shared_ptr<Context> context_;
 
   int block_size_;

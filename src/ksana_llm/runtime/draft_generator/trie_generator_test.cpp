@@ -22,11 +22,10 @@ class DraftGeneratorTest : public testing::Test {
 };
 
 TEST_F(DraftGeneratorTest, BasicTest) {
-  std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
   ksana_python_input->model_name = "schedule_output_test";
   ksana_python_input->input_tokens = {1001, 1003, 1005};
-  std::shared_ptr<std::unordered_map<std::string, std::string>> req_ctx =
-      std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
   InferRequest infer_req(request, 0);
   infer_req.req_id = 123;

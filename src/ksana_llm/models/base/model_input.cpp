@@ -20,7 +20,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   block_size_ = GetBlockManager()->GetBlockSize();
   max_batch_size_ = model_config_.max_batch_size;
-  max_token_num_ = model_config.max_scheduler_token_num;
+  max_token_num_ = model_config.max_scheduler_token_num;  // max step token num
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
 
   int head_num = model_config.head_num;
@@ -28,10 +28,9 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   int head_num_per_tp = head_num / tensor_para_size;
   int size_per_head = model_config.size_per_head;
 
-  int max_seq_len_;
-  max_seq_len_ = model_config.max_token_num;
+  const int max_seq_len = model_config.max_token_num;  // max seq len for one request
   size_t max_block_num =
-      (max_seq_len_ * max_batch_size_ + model_config.block_token_num - 1) / model_config.block_token_num;
+      (max_seq_len * max_batch_size_ + model_config.block_token_num - 1) / model_config.block_token_num;
 
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
@@ -56,7 +55,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
                                     TYPE_POINTER, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(
       CreateTensor(kv_cache_buffer,
-                   {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len_ + 511) / 512),
+                   {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len + 511) / 512),
                     static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
                    TYPE_FP32, rank_, MEMORY_DEVICE));
 

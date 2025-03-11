@@ -134,9 +134,10 @@ struct ModelConfig {
   // Type of weight
   DataType weight_data_type;
 
-  // The max number of (input + output tokens)
+  // The max token number of request(input + output tokens)
   size_t max_token_num;
 
+  // The max token number of step
   size_t max_scheduler_token_num;
 
   int tensor_para_size;

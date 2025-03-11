@@ -88,9 +88,7 @@ size_t PrefixCacheManager::GetRequestStepBlockNumber(int64_t req_id, size_t inpu
   }
   const size_t block_token_num = cache_manager_config_.block_token_num;
   const size_t total_require_block_num = (input_token_lens + block_token_num) / block_token_num;
-  return total_require_block_num <= it->second->cached_blocks.size()
-             ? 0
-             : total_require_block_num - it->second->cached_blocks.size();
+  return total_require_block_num - std::min(total_require_block_num, it->second->cached_blocks.size());
 }
 
 size_t PrefixCacheManager::GetRequestStepBlockNumberForOneNextToken(int64_t req_id) {

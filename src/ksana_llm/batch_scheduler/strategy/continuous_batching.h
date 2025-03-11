@@ -48,7 +48,8 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   void StopRequest(std::shared_ptr<InferRequest> req, Status req_status);
 
   // Check the running queue to determine whether it exceeds the max_step_tokens.
-  void CheckRunningQueueStepTokens(size_t &step_token_num);
+  // return [step_token_with_kv_cache, step_token_without_kv_cache]
+  std::pair<size_t, size_t> CheckRunningQueueStepTokens();
 
   // Update cache manager, process finished and timeout requests.
   void UpdateRunningRequests(size_t &total_needed_block_num);
@@ -67,7 +68,8 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
    * batch scheduler.
    */
   bool ProcessSplitFuseToken(std::shared_ptr<InferRequest> req, size_t &shared_block_num, size_t &unique_block_num,
-                             size_t &shared_token_num, size_t step_token_num, size_t decode_request_num);
+                             size_t &shared_token_num, const size_t step_token_without_kv_cache_num,
+                             const size_t decode_request_num);
 
   // Schedule the running/swapped/waiting queue.
   void ProcessRunningQueue();
@@ -80,6 +82,8 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // If early_stop is false, the function return until all requests finished.
   Status MergePendingSwapinRequests(bool blocking, bool early_stop);
   Status MergePendingSwapoutRequests(bool blocking, bool early_stop);
+
+  friend class ContinuousBatchingStrategyTest;  // for test
 };
 
 }  // namespace ksana_llm

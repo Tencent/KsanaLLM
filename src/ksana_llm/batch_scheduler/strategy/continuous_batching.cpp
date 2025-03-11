@@ -145,7 +145,6 @@ void ContinuousBatchingStrategy::ProcessStructuredOutput(std::shared_ptr<InferRe
   }
 }
 
-
 void ContinuousBatchingStrategy::DetermineDraftNum(std::shared_ptr<InferRequest> req) {
   // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
   req->suggested_draft_num = 0;
@@ -189,19 +188,24 @@ void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, 
   req->Notify();
 }
 
-void ContinuousBatchingStrategy::CheckRunningQueueStepTokens(size_t &step_token_num) {
-  // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
+std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepTokens() {
+  // step_token_num: Controls the maximum total tokens in a batch (max_step_tokens), related to buffer allocation and
+  // GPU memory management
+  // step_not_kv_cached_token_num: Total count of tokens without KV caching, directly affecting computational workload
+  // requirements
+  size_t step_token_num = 0, step_not_kv_cached_token_num = 0;
   size_t total_sampling_token_num = 0;
   for (auto it = batch_state_->schedule_output->running_reqs.begin();
        it != batch_state_->schedule_output->running_reqs.end();) {
     auto req = *it;
-    const bool is_multi_token_forward =
-        req->forwarding_tokens.size() > req->kv_cached_token_num + kStepGenerateTokenNum;
+    const size_t not_kv_cached_token_num = req->forwarding_tokens.size() - req->kv_cached_token_num;
+    const bool is_multi_token_forward = not_kv_cached_token_num > kStepGenerateTokenNum;
     const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : kStepGenerateTokenNum;
+    // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
     if (step_token_num + current_token_num > batch_scheduler_config_.max_step_tokens ||
         total_sampling_token_num + req->sampling_token_num > batch_scheduler_config_.max_batch_size) {
       RecomputeRequest(req);
-      batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+      batch_state_->waiting_queue.emplace_front(req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
       KLLM_LOG_WARNING << fmt::format(
           "The Running Queue has exceeded the max_step_token/max_batch_size limit. Remove the req {} from the queue.",
@@ -209,9 +213,11 @@ void ContinuousBatchingStrategy::CheckRunningQueueStepTokens(size_t &step_token_
       continue;
     }
     step_token_num += current_token_num;
+    step_not_kv_cached_token_num += current_token_num - req->kv_cached_token_num;
     total_sampling_token_num += req->sampling_token_num;
     ++it;
   }
+  return {step_token_num, step_not_kv_cached_token_num};
 }
 
 void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_block_num) {
@@ -239,7 +245,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       req->draft_tokens.clear();
       req->forwarding_tokens_draft_num = req->draft_tokens.size();
       req->sampling_token_num = kStepGenerateTokenNum;
-      batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+      batch_state_->waiting_queue.emplace_front(req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
       continue;
     }
@@ -265,7 +271,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       RecomputeRequest(req);
       req->draft_tokens.clear();
       req->forwarding_tokens_draft_num = req->draft_tokens.size();
-      batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+      batch_state_->waiting_queue.emplace_front(req);
       it = batch_state_->schedule_output->running_reqs.erase(it);
       continue;
     }
@@ -415,8 +421,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
   }
 
   // Check Running Queue to determine whether it exceeds the max_step_tokens.
-  size_t step_token_num = 0;
-  CheckRunningQueueStepTokens(step_token_num);
+  CheckRunningQueueStepTokens();
 
   // Swapout necessary blocks.
   bool skip_swapout_check = false;
@@ -523,7 +528,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
 
       // Add recomputed request to the begining of waiting queue.
       RecomputeRequest(req);
-      batch_state_->waiting_queue.insert(batch_state_->waiting_queue.begin(), req);
+      batch_state_->waiting_queue.emplace_front(req);
       batch_state_->schedule_output->running_reqs.erase(it);
 
       total_needed_block_num -= step_block_num;
@@ -564,8 +569,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
     step_batch_size += req->sampling_token_num;
   }
-  size_t step_token_num = 0;
-  CheckRunningQueueStepTokens(step_token_num);
+  auto [step_token_num, step_not_kv_cached_token_num] = CheckRunningQueueStepTokens();
   for (auto it = batch_state_->swapped_queue.begin(); it != batch_state_->swapped_queue.end();) {
     auto req = it->second;
 
@@ -656,31 +660,38 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
  */
 bool ContinuousBatchingStrategy::ProcessSplitFuseToken(std::shared_ptr<InferRequest> req, size_t &shared_block_num,
                                                        size_t &unique_block_num, size_t &shared_token_num,
-                                                       size_t step_token_num, size_t decode_request_num) {
-  size_t split_fuse_token_num = batch_scheduler_config_.split_fuse_token_num;
-  size_t current_token_num = req->forwarding_tokens.size();
-  size_t tokens_to_split = 0;
-  if (step_token_num < split_fuse_token_num) {
-    tokens_to_split = std::min((current_token_num - shared_token_num + req->block_token_num - 1),
-                               (split_fuse_token_num - step_token_num)) /
-                      req->block_token_num * req->block_token_num;
+                                                       const size_t step_not_kv_cached_token_num,
+                                                       const size_t decode_request_num) {
+  const size_t kSplitFuseTokenNum = batch_scheduler_config_.split_fuse_token_num;
+  const size_t not_kv_cached_token_num = req->forwarding_tokens.size() - shared_token_num;
+  const size_t split_fuse_remain_token_num = kSplitFuseTokenNum - step_not_kv_cached_token_num;  // allow overflow
+  // Skip under these conditions:
+  // 1. Split fuse is disable (kSplitFuseTokenNum == 0)
+  // 2. Current step already meets quota (step_not_kv_cached_token_num >= kSplitFuseTokenNum)
+  // 3. No decode requests (running queue empty), add complete request directly
+  // 4. Enough space for the complete request (not_kv_cached_token_num <= split_fuse_remain_token_num)
+  if (step_not_kv_cached_token_num >= kSplitFuseTokenNum || decode_request_num == 0 ||
+      not_kv_cached_token_num <= split_fuse_remain_token_num) {
+    return false;
+  }
+  // If remain space less than one block, skip processing this request and halt further scheduling.
+  if (split_fuse_remain_token_num < req->block_token_num) {
+    return true;
   }
 
-  if (split_fuse_token_num > 0 && decode_request_num != 0 && tokens_to_split < current_token_num - shared_token_num) {
-    if (tokens_to_split == 0) {
-      // End the scheduling of context decode.
-      return true;
-    }
-    KLLM_LOG_DEBUG << "req " << req->req_id << " shared_block_num " << shared_block_num << " unique_block_num "
-                   << unique_block_num << " shared_token_num " << shared_token_num << " current_token_num "
-                   << current_token_num << " tokens_to_split " << tokens_to_split;
-    req->forwarding_tokens.resize(shared_token_num + tokens_to_split);
-    cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->forwarding_tokens, shared_block_num, unique_block_num,
-                                                shared_token_num);
-    // The `unique_block_num` is decremented here because, during split_fuse operations,
-    // there is no need to pre-allocate a block for decoding purposes.
-    unique_block_num--;
-  }
+  // token num is align to block_token_num. (split_fuse_remain_token_num < not_kv_cached_token_num now)
+  const size_t tokens_to_split = split_fuse_remain_token_num / req->block_token_num * req->block_token_num;
+  KLLM_LOG_DEBUG << "req " << req->req_id << " shared_block_num " << shared_block_num << " unique_block_num "
+                 << unique_block_num << " shared_token_num " << shared_token_num << " current_token_num "
+                 << req->forwarding_tokens.size() << " tokens_to_split " << tokens_to_split;
+
+  // split forwarding_tokens
+  req->forwarding_tokens.resize(shared_token_num + tokens_to_split);
+  cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->forwarding_tokens, shared_block_num, unique_block_num,
+                                              shared_token_num);
+  // The `unique_block_num` is decremented here because, during split_fuse operations,
+  // there is no need to pre-allocate a block for decoding purposes.
+  --unique_block_num;
   return false;
 }
 
@@ -699,14 +710,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
   }
 
   const size_t decode_request_num = batch_state_->schedule_output->running_reqs.size();
-
+  auto [step_token_num, step_not_kv_cached_token_num] = CheckRunningQueueStepTokens();
   size_t step_batch_size = 0;
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
     step_batch_size += req->sampling_token_num;
   }
-
-  size_t step_token_num = 0;
-  CheckRunningQueueStepTokens(step_token_num);
 
   for (auto it = batch_state_->waiting_queue.begin(); it != batch_state_->waiting_queue.end();) {
     auto req = *it;
@@ -755,7 +763,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     size_t shared_token_num = 0;
     cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->forwarding_tokens, shared_block_num, unique_block_num,
                                                 shared_token_num);
-    if (ProcessSplitFuseToken(req, shared_block_num, unique_block_num, shared_token_num, step_token_num,
+    if (ProcessSplitFuseToken(req, shared_block_num, unique_block_num, shared_token_num, step_not_kv_cached_token_num,
                               decode_request_num)) {
       break;
     }
@@ -782,11 +790,14 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       KLLM_LOG_DEBUG << "waiting req " << req->req_id << " launch, prefix_len:" << req->prefix_cache_len
                      << ", share_block_num:" << req->prefix_cache_blocks_number
                      << ", unique_block_num:" << unique_block_num << ", free_block_num:" << total_free_block_num
-                     << ", step_token_num:" << step_token_num << ", current_token_num:" << current_token_num
+                     << ", step_token_num:" << step_token_num
+                     << ", step_not_kv_cached_token_num:" << step_not_kv_cached_token_num
+                     << ", current_token_num:" << current_token_num
                      << ", max_step_tokens:" << batch_scheduler_config_.max_step_tokens;
       if (status.OK()) {
         step_batch_size += req->sampling_token_num;
         step_token_num += current_token_num;
+        step_not_kv_cached_token_num += current_token_num - shared_token_num;
 
         // if full matched, skip decode and put it to the end of decode list.
         if (shared_token_num == req->forwarding_tokens.size()) {
@@ -809,9 +820,10 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
         it = batch_state_->waiting_queue.erase(it);
         if (batch_scheduler_config_.split_fuse_token_num > 0 &&
-            step_token_num >= batch_scheduler_config_.split_fuse_token_num) {
+            step_not_kv_cached_token_num >= batch_scheduler_config_.split_fuse_token_num) {
           break;
         }
+        // The flexible cache handling could be placed prior to the split_fuse break. Try moving it after testing.
         cache_manager_->UpdateFlexibleCache(req->req_id, req->forwarding_tokens, shared_token_num,
                                             req->flexible_cached_copy_tasks);
         continue;
