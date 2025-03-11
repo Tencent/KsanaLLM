@@ -52,16 +52,16 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   vocab_size_pad_ =
       DivRoundUp(model_config_.vocab_size, model_config_.tensor_para_size) * model_config_.tensor_para_size;
 
-  int head_num = model_config_.head_num;
-  int size_per_head = model_config_.size_per_head;
-  size_t hidden_units = size_per_head * head_num;
-  int tensor_para_size = model_config_.tensor_para_size;
+  const int head_num = model_config_.head_num;
+  const int size_per_head = model_config_.size_per_head;
+  const size_t hidden_units = size_per_head * head_num;
+  const int tensor_para_size = model_config_.tensor_para_size;
   int rotary_embedding = model_config_.rotary_embedding;
-  size_t head_num_per_tp = head_num / tensor_para_size;
-  int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;
-  size_t stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
+  const size_t head_num_per_tp = head_num / tensor_para_size;
+  const int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;
+  const size_t stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
   int max_position_embeddings = model_config_.max_position_embeddings;
-  float rope_theta = model_config_.rope_theta;
+  const float rope_theta = model_config_.rope_theta;
 
   qkv_pitch_ = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head * sizeof(T);
   q_pitch_ = head_num_per_tp * size_per_head * sizeof(T);
@@ -70,8 +70,8 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
 
-  size_t max_token_num = model_config_.max_scheduler_token_num;
-  size_t max_batch_size = model_config_.max_batch_size;
+  const size_t max_token_num = model_config_.max_scheduler_token_num;
+  const size_t max_batch_size = model_config_.max_batch_size;
   KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
                                 model_config_.max_batch_size, model_config_.max_token_num, max_token_num);
 
@@ -80,6 +80,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
     size_t shared = model_config_.moe_config.shared_expert_inter_size / tensor_para_size;
     inter_size_per_tp = std::max(inter_size_per_tp, shared);
   }
+
   size_t max_dim =
       std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
 
@@ -90,15 +91,14 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
     KLLM_LOG_INFO << fmt::format("inter_size_per_tp = {}, head_num_per_tp = {}, v_head_dim = {}, qk_nope_head_dim = {}",
                                  inter_size_per_tp, head_num_per_tp, v_head_dim, qk_nope_head_dim);
   }
-  size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
-
-  size_t residual_buffer_size = max_token_num * hidden_units;
+  const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
+  const size_t residual_buffer_size = max_token_num * hidden_units;
   // `shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
-  size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
+  const size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
 
   KLLM_LOG_INFO << fmt::format("max_batch_size = {}, max_token_num = {}, hidden_units = {}, max_dim = {}",
                                max_batch_size, max_token_num, hidden_units, max_dim);
-  DataType weight_type = model_config_.weight_data_type;
+  const DataType weight_type = model_config_.weight_data_type;
   // TODO(karlluo): all create tensor used dynamic memory pool
   STATUS_CHECK_FAILURE(CreateBufferTensor(hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CreateBufferTensor(hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));

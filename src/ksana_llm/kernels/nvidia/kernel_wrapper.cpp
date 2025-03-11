@@ -21,6 +21,7 @@
 #include "csrc/kernels/nvidia/assemble_last_token/assemble_last_token.h"
 #include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm.h"
 #include "csrc/kernels/nvidia/cast/cast.h"
+#include "csrc/kernels/nvidia/concat/concat.h"
 #include "csrc/kernels/nvidia/embedding/embedding.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"
@@ -965,6 +966,24 @@ ASSEMBEL_LAST_TOKEN(half);
 ASSEMBEL_LAST_TOKEN(__nv_bfloat16);
 #endif
 #undef ASSEMBEL_LAST_TOKEN
+
+template <typename T>
+void Concat(const void* input_a, const void* input_b, size_t concat_size_a, size_t concat_size_b, size_t outer_dim_size,
+            size_t inner_dim_size, void* output, cudaStream_t& stream) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::Concat<T>(
+      reinterpret_cast<const T*>(input_a), reinterpret_cast<const T*>(input_b), concat_size_a, concat_size_b,
+      outer_dim_size, inner_dim_size, reinterpret_cast<T*>(output), stream));
+}
+
+#define CONCAT(T)                                                                                               \
+  template void Concat<T>(const void* input_a, const void* input_b, size_t concat_size_a, size_t concat_size_b, \
+                          size_t outer_dim_size, size_t inner_dim_size, void* output, cudaStream_t& stream);
+CONCAT(float);
+CONCAT(half);
+#ifdef ENABLE_BFLOAT16
+CONCAT(__nv_bfloat16);
+#endif
+#undef CONCAT
 
 template <typename T>
 void CustomAllReduceInit(void** ptr, void* input, void** metas, void* rank_data, void** data_handles,

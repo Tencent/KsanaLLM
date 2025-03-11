@@ -175,6 +175,10 @@ template <>
 struct ElemsNum<half2> {
   static constexpr int32_t value = 2;
 };
+template <>
+struct ElemsNum<half4> {
+  static constexpr int32_t value = 4;
+};
 #ifdef ENABLE_BF16
 template <>
 struct ElemsNum<__nv_bfloat16> {
@@ -183,6 +187,14 @@ struct ElemsNum<__nv_bfloat16> {
 template <>
 struct ElemsNum<__nv_bfloat162> {
   static constexpr int32_t value = 2;
+};
+template <>
+struct ElemsNum<__nv_bfloat164> {
+  static constexpr int32_t value = 4;
+};
+template <>
+struct ElemsNum<__nv_bfloat168> {
+  static constexpr int32_t value = 8;
 };
 #endif
 
@@ -198,8 +210,16 @@ struct PackType<half, 2> {
   using type = half2;
 };
 template <>
+struct PackType<half, 4> {
+  using type = half4;
+};
+template <>
 struct PackType<float, 2> {
   using type = float2;
+};
+template <>
+struct PackType<float, 4> {
+  using type = float4;
 };
 template <>
 struct PackType<int8_t, 2> {

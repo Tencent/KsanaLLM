@@ -103,6 +103,10 @@ void AssembleLastToken(const void* inputs, const void* logits_idx, const int bat
                        void* output, cudaStream_t& stream);
 
 template <typename T>
+void Concat(const void* input_a, const void* input_b, size_t concat_size_a, size_t concat_size_b, size_t outer_dim_size,
+            size_t inner_dim_size, void* output, cudaStream_t& stream);
+
+template <typename T>
 void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, const float layernorm_eps,
                      const int32_t total_tokens, const int32_t num_heads, const int32_t num_kv_heads,
                      const int32_t head_size, const int64_t* mask, cudaStream_t stream);
