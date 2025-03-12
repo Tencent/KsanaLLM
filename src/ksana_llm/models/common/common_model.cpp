@@ -43,6 +43,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   speculative_decoding_enabled_ = Singleton<Environment>::GetInstance()->IsSpeculativeDecodingEnabled();
 
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config_);
 
   model_run_config_ = model_run_config;
 
@@ -417,11 +418,9 @@ Status CommonModel<T>::FlashAttentionForward(const int layer_idx) {
   // speculative decoding, it is necessary to first fill in the missing parts
   const bool reuse_prefix_caching = prefix_caching_enabled_ || speculative_decoding_enabled_;
 
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching) {
+  if (!attn_backend_config_.enable_blocked_multi_token_forwarding_kv && reuse_prefix_caching) {
     AddAttentionPrefixCache();
   }
-#endif
 
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(flash_attention_layers_[layer_idx - pipeline_config_.lower_layer_idx]->Forward(
@@ -442,14 +441,10 @@ Status CommonModel<T>::FlashAttentionForward(const int layer_idx) {
        forward_shape_,
        query_layernorm_weight_, /* for use_qk_norm */
        key_layernorm_weight_,   /* for use_qk_norm */
-       flag_tensor_
-#  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-       ,
-       model_input_->layer_kv_cache_ptr_tensor,
-       model_input_->multi_token_request_block_table,
-       model_input_->input_without_prefix_uint64_tensor
-#  endif
-      },
+       flag_tensor_,
+       model_input_->layer_kv_cache_ptr_tensor,        // Used for blocked_prefill.
+       model_input_->multi_token_request_block_table,  // Used for blocked_prefill.
+       model_input_->input_without_prefix_uint64_tensor},
       hidden_buffer_1_));
 #elif defined(ENABLE_ACL)
 
@@ -462,11 +457,9 @@ Status CommonModel<T>::FlashAttentionForward(const int layer_idx) {
 #endif
   std::swap(hidden_buffer_1_, hidden_buffer_0_);
 
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching) {
+  if (!attn_backend_config_.enable_blocked_multi_token_forwarding_kv && reuse_prefix_caching) {
     RemoveAttentionPrefixCache();
   }
-#endif
 
   return Status();
 }
@@ -491,12 +484,9 @@ Status CommonModel<T>::PagedAttentionForward(const int layer_idx) {
          model_input_->kv_cache_offset_tensor, model_input_->rotary_embedding_pos, model_input_->rotary_embedding_mask,
          model_input_->kv_cache_buffer, forward_shape_, paged_buffer_[0], /* workspace */
          query_layernorm_weight_,                                         /* for use_qk_norm */
-         key_layernorm_weight_                                            /* for use_qk_norm */
-#  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-         ,
-         model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table
-#  endif
-        },
+         key_layernorm_weight_,                                           /* for use_qk_norm */
+         // blocked_multi_token_forwarding_kv
+         model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table},
         hidden_buffer_1_));
     std::swap(hidden_buffer_1_, hidden_buffer_0_);
   }
@@ -939,16 +929,14 @@ Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weig
   SetHiddenUnitMeta({model_input_->input_ids.shape[0], model_config_.hidden_units}, model_config_.weight_data_type);
 
   // create forward shape tensor
-  forward_shape_.shape = {model_input_->multi_token_request_num,
-                          model_input_->multi_token_request_max_tokens,
-                          model_input_->multi_token_request_total_block_num,
-                          model_input_->single_token_request_num,
-                          model_input_->single_token_request_max_tokens,
-                          model_input_->single_token_request_total_block_num
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                          ,
-                          model_input_->max_forwarding_tokens
-#endif
+  forward_shape_.shape = {
+      model_input_->multi_token_request_num,
+      model_input_->multi_token_request_max_tokens,
+      model_input_->multi_token_request_total_block_num,
+      model_input_->single_token_request_num,
+      model_input_->single_token_request_max_tokens,
+      model_input_->single_token_request_total_block_num,
+      model_input_->max_forwarding_tokens  // used for blocked_prefill
   };
 #ifdef ENABLE_ACL
   forward_shape_.shape = {

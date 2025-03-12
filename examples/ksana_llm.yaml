@@ -59,7 +59,7 @@ setting:
     # 单个block可处理的最大token个数
     block_token_num: 16
     # 保留的显存占比，单位为百分比。
-    reserved_device_memory_ratio: 0.01
+    reserved_device_memory_ratio: 0.05
     # Lora权重的显存占比
     lora_deivce_memory_ratio: 0.0
     # Lora权重在host上的预分配大小，相比device上的倍数
@@ -68,6 +68,11 @@ setting:
     block_device_memory_ratio: -1.0
     # block部分在host上的预分配大小，相比device上的倍数
     block_host_memory_factor: 1.0
+
+  # 选择attention计算中的backend
+  attn_backend:
+    enable_blocked_multi_token_forwarding_kv: false
+
   # 量化相关配置
   quantization_config:
     # GPTQ/AWQ中的量化后端，支持cutlass和marlin两种，默认为cutlass

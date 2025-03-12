@@ -94,16 +94,19 @@ struct ForwardRequest {
 
   std::shared_ptr<std::unordered_map<std::string, std::string>> req_ctx;
 
-#if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
-  // NOTE(karlluo): for ATB, all device blocks locate on a flatten plane memory space.
-  // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
-  // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
-  // head_dim], where 2 represents key and value. The Ascend ATB kv cache consists of kcache and vcache, which are
-  // independent contiguous storage spaces. The shapes of kcache and vcache are [num_blocks * layer_num,
-  // block_token_num, head_num, head_dim]. Each block has a size of [block_token_num, head_num, head_dim]. To
-  // interface with the NPU, Ascend ATB (hereinafter referred to as ATB) needs to be used. In order for the NPU's
-  // self/paged attention to utilize Ksana's kv cache and share the underlying memory/GPU memory management
-  // capabilities, the Ksana kv cache needs to be converted to the Ascend ATB kv cache format.
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
+  // NOTE(xingjinglu)When ENABLE_CUDA, if enable_blocked_multi_token_fowarding_kv is true, it
+  // will use the variable the same as ACL. Now, regardless of whether  enable_blocked_multi_token_fowarding_kv is
+  // turned on, the variable definition here will be enabled.
+  // NOTE(karlluo): for ATB, all device blocks locate on a
+  // flatten plane memory space. The Ksana kv cache consists of blocks, each of which is an independent storage space.
+  // The blocks are not guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num,
+  // head_num, head_dim], where 2 represents key and value. The Ascend ATB kv cache consists of kcache and vcache, which
+  // are independent contiguous storage spaces. The shapes of kcache and vcache are [num_blocks * layer_num,
+  // block_token_num, head_num, head_dim]. Each block has a size of [block_token_num, head_num, head_dim]. To interface
+  // with the NPU, Ascend ATB (hereinafter referred to as ATB) needs to be used. In order for the NPU's self/paged
+  // attention to utilize Ksana's kv cache and share the underlying memory/GPU memory management capabilities, the Ksana
+  // kv cache needs to be converted to the Ascend ATB kv cache format.
   // 1. Change the block allocation method so that the blocks are contiguous in physical memory, while the upper-level
   // pointers point to different storage spaces. Originally, each block in the Ksana kv cache called malloc once. This
   // should be changed to pre-allocate a contiguous storage space of size [num_blocks, 2, layer_num, block_token_num,

@@ -35,9 +35,8 @@ class Internlm2Weight : public CommonWeight<T> {
   using CommonWeight<T>::tensor_manager_;
 
  private:
-  Status PermuteLoraWeight(Tensor& last_lora_a_tensor, Tensor& last_lora_b_tensor,
-                           const int num_layer, const std::string& last_lora_a_proj_name,
-                           const std::string& last_lora_b_proj_name);
+  Status PermuteLoraWeight(Tensor& last_lora_a_tensor, Tensor& last_lora_b_tensor, const int num_layer,
+                           const std::string& last_lora_a_proj_name, const std::string& last_lora_b_proj_name);
 };
 
 }  // namespace ksana_llm

@@ -18,7 +18,6 @@
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/status.h"
 
-
 namespace ksana_llm {
 LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::shared_ptr<Context> context)
     : batch_schedule_config_(batch_scheduler_config), context_(context) {
@@ -56,7 +55,6 @@ static std::unordered_map<InferStage, InferStage> kGroupStageMap = {
 void LlmRuntime::BuildForwardRequests(
     std::vector<std::shared_ptr<InferRequest>>& reqs,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs) {
-
   int logits_offset = 0;
   for (auto& req_ptr : reqs) {
     req_ptr->step += 1;
@@ -100,8 +98,8 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.span_context = req_ptr->span_context;
     forward_req.timestamp_in_ms = req_ptr->timestamp_in_ms;
     forward_req.req_ctx = req_ptr->req_ctx;
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
-#if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
     // NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
     // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
     // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
@@ -196,8 +194,8 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.prefix_cache_blocks_number = req_ptr->prefix_cache_blocks_number;
     forward_req.is_cudagraph_capture_request = false;
     forward_req.timestamp_in_ms = 0;
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     // forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
-#if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
     uint32_t layer_num = req_ptr->model_instance->GetLayerNum();
     size_t rank_num = req_ptr->kv_cache_blocks.size();
     // prepare base block ids
@@ -467,7 +465,7 @@ void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& 
                      1 /*generated_token*/ + req->draft_tokens.mtp.size());
 
       tokens.insert(tokens.end(), req->forwarding_tokens.begin(),
-                              req->forwarding_tokens.end() - req->forwarding_tokens_draft_num);
+                    req->forwarding_tokens.end() - req->forwarding_tokens_draft_num);
       tokens.insert(tokens.end(), req->accepted_tokens.begin(), req->accepted_tokens.end());
       tokens.push_back(req->generated_token);
       tokens.insert(tokens.end(), req->draft_tokens.mtp.begin(), req->draft_tokens.mtp.end());

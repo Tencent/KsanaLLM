@@ -34,7 +34,7 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 - LLaMA 7B/13B & LLaMA-2 7B/13B & LLaMA3 8B/70B
 - Baichuan1 7B/13B & Baichuan2 7B/13B
-- Qwen 7B/14B & QWen1.5 7B/14B/72B/110B
+- Qwen 7B/14B & QWen1.5 7B/14B/72B/110B Qwen-VL
 - Yi1.5-34B 
 
 **Supported Hardware**

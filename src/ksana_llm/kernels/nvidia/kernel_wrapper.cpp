@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 
+#include "ksana_llm/utils/singleton.h"
 #if defined(ENABLE_FLASH_ATTN_2) || defined(ENABLE_VLLM_FLASH_ATTN_2)
 #  include "ksana_llm/kernels/nvidia/flash_attn_cpp_wrapper.h"
 #else
@@ -38,7 +39,6 @@
 
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/nvidia/cuda_utils.h"
-#include "ksana_llm/utils/singleton.h"
 
 #include "csrc/kernels/nvidia/gptq_marlin/awq_marlin_repack.h"
 #include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin.h"
@@ -201,7 +201,6 @@ torch::Tensor NoauxTc(const std::string& scoring_func_, bool norm_topk_prob_, bo
   auto topk_groups = torch::topk(group_scores, device_limited_topk_group, -1);
   torch::Tensor group_idx = std::get<1>(topk_groups);
 
-
   // Step 4: 创建group_mask
   torch::Tensor group_mask = torch::zeros_like(group_scores);
   group_mask.scatter_(-1, group_idx, torch::ones_like(group_idx, group_mask.options()));
@@ -356,7 +355,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -623,6 +622,10 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
   auto int_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt64);
   torch::Tensor seqlen_tensor = torch::from_blob(seqlen, {batch + 1}, int_options);
 
+  // attn_backend config.
+  AttnBackendConfig attn_backend_config;
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
+
   // rotary embedding
   torch::Tensor q_tensor = tt[0];
   torch::Tensor k_tensor = tt[1];
@@ -633,15 +636,14 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
         reinterpret_cast<int*>(src_flexible_token_idx_ptr), reinterpret_cast<int*>(dst_flexible_token_idx_ptr),
         block_size, layer_index, flexible_len, num_kv_heads, head_size, stride_size, stream));
   }
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (use_cache) {
+
+  if (use_cache && !attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::ReverseCacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
         reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), k_list,
         v_list, reinterpret_cast<size_t*>(seqlen), reinterpret_cast<size_t*>(prefix_offsets),
         reinterpret_cast<int*>(block_offsets), block_size, batch, total_tokens, num_kv_heads, head_size, stride_size,
         k_scale, v_scale, stream));
   }
-#endif
 
   if (rotary_embedding_cuda.has_value()) {
     if (flexible_len != 0) {
@@ -663,19 +665,18 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
   if (use_cache) {
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CacheCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
-        reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), k_list,
-        v_list, reinterpret_cast<size_t*>(seqlen), reinterpret_cast<size_t*>(prefix_offsets), without_prefix_offsets,
-        reinterpret_cast<int*>(block_offsets), block_size, batch, total_tokens, num_kv_heads, head_size, stride_size,
-        k_scale, v_scale, stream));
-#else
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
-        reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), k_list,
-        v_list, reinterpret_cast<size_t*>(seqlen), reinterpret_cast<size_t*>(flexible_offset_uint64_ptr),
-        reinterpret_cast<int*>(block_offsets), block_size, batch, total_tokens, num_kv_heads, head_size, stride_size,
-        k_scale, v_scale, stream));
-#endif
+    if (attn_backend_config.enable_blocked_multi_token_forwarding_kv)
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CacheCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
+          reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), k_list,
+          v_list, reinterpret_cast<size_t*>(seqlen), reinterpret_cast<size_t*>(prefix_offsets), without_prefix_offsets,
+          reinterpret_cast<int*>(block_offsets), block_size, batch, total_tokens, num_kv_heads, head_size, stride_size,
+          k_scale, v_scale, stream));
+    else
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
+          reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), k_list,
+          v_list, reinterpret_cast<size_t*>(seqlen), reinterpret_cast<size_t*>(flexible_offset_uint64_ptr),
+          reinterpret_cast<int*>(block_offsets), block_size, batch, total_tokens, num_kv_heads, head_size, stride_size,
+          k_scale, v_scale, stream));
   }
 
 // flash attention 2 or flash attention 1
@@ -708,34 +709,35 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
           stream));
     }
   }
-#  if defined(ENABLE_VLLM_FLASH_ATTN_MINOR_6) || defined(ENABLE_VLLM_FLASH_ATTN_MINOR_7)
-#    ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  torch::Tensor seqlen_q_tensor = torch::from_blob(without_prefix_offsets, {batch + 1}, int_options);
-  auto cache_options = options;
-  if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 || KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
-    // cache_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8);
-    KLLM_THROW("FlashAttention not support fp8 kv cache");
+#  ifdef ENABLE_VLLM_FLASH_ATTN_MINOR_6
+  if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+    torch::Tensor seqlen_q_tensor = torch::from_blob(without_prefix_offsets, {batch + 1}, int_options);
+    auto cache_options = options;
+    if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ||
+        KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+      // cache_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8);
+      KLLM_THROW("FlashAttention not support fp8 kv cache");
+    }
+    // kv_cache[num_blocks, block_size, num_kv_heads, head_size]
+    torch::Tensor k_cache_tensor =
+        torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
+    torch::Tensor v_cache_tensor =
+        torch::from_blob(v_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
+    auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
+    c10::optional<at::Tensor> block_table =
+        torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
+    std::vector<at::Tensor> mha_output = mha_varlen_fwd(
+        q_tmp_tensor, k_cache_tensor, v_cache_tensor, out_tensor, seqlen_q_tensor.to(torch::kInt32),
+        seqlen_tensor.to(torch::kInt32), seqused_k, block_table, alibi_slopes_tensor, max_forwarding_tokens, max_tokens,
+        0.f, 1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
+  } else {
+    c10::optional<at::Tensor> block_table = c10::nullopt;  // batch_size x max_num_blocks_per_seq
+    std::vector<at::Tensor> mha_output = mha_varlen_fwd(
+        q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
+        torch::reshape(tt[2], {total_tokens, num_kv_heads, head_size}), out_tensor, seqlen_tensor.to(torch::kInt32),
+        seqlen_tensor.to(torch::kInt32), seqused_k, block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f,
+        1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
   }
-  // kv_cache[num_blocks, block_size, num_kv_heads, head_size]
-  torch::Tensor k_cache_tensor =
-      torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
-  torch::Tensor v_cache_tensor =
-      torch::from_blob(v_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
-  auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
-  c10::optional<at::Tensor> block_table = torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
-  std::vector<at::Tensor> mha_output = mha_varlen_fwd(
-      q_tmp_tensor, k_cache_tensor, v_cache_tensor, out_tensor, seqlen_q_tensor.to(torch::kInt32),
-      seqlen_tensor.to(torch::kInt32), seqused_k, block_table, alibi_slopes_tensor, max_forwarding_tokens, max_tokens,
-      0.f, 1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
-
-#    else
-  c10::optional<at::Tensor> block_table = c10::nullopt;  // batch_size x max_num_blocks_per_seq
-  std::vector<at::Tensor> mha_output = mha_varlen_fwd(
-      q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
-      torch::reshape(tt[2], {total_tokens, num_kv_heads, head_size}), out_tensor, seqlen_tensor.to(torch::kInt32),
-      seqlen_tensor.to(torch::kInt32), seqused_k, block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f,
-      1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
-#    endif
 #  endif
 
 #  if defined(ENABLE_FLASH_ATTN_MINOR_4) || defined(ENABLE_FLASH_ATTN_MINOR_5)
@@ -855,6 +857,9 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
   void* k_tensor_ptr = k_tensor.data_ptr();
   void* v_tensor_ptr = v_tensor.data_ptr();
 
+  AttnBackendConfig attn_backend_config;
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
+
   if (rotary_embedding_cuda.has_value()) {
     rotary_embedding_cuda->SetInput(
         reinterpret_cast<int64_t*>(rotary_embedding_pos), reinterpret_cast<int64_t*>(rotary_embedding_mask),
@@ -866,64 +871,85 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
-      reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
-      value_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr), block_size,
-      batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
-#else
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
-      reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
-      value_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr), block_size,
-      batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
-#endif
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  auto cache_options = options;
-  if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 || KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
-    // cache_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8);
-    KLLM_THROW("FlashAttention not support fp8 kv cache");
+  if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
+        reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
+        value_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr),
+        block_size, batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
+  } else {
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
+        reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
+        value_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr),
+        block_size, batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
   }
-  // kv_cache[num_blocks, 2, block_size, num_kv_heads, head_size]
-  torch::Tensor k_cache_tensor =
-      torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
-  torch::Tensor v_cache_tensor =
-      torch::from_blob(v_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
-  auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
-  c10::optional<at::Tensor> block_table_tensor =
-      torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
-  c10::optional<const at::Tensor> seqlens_k_tensor =
-      c10::optional<const at::Tensor>(torch::from_blob(context_lens_ptr, {batch}, int32_options));
-  q_tensor = q_tensor.reshape({batch, 1, num_heads, head_size});
-  c10::optional<at::Tensor> out_tensor = torch::from_blob(output_ptr, {batch, 1, num_heads, head_size}, options);
-  float softmax_scale = 1.0 / sqrt(head_size);
-  c10::optional<at::Tensor> null_tensor = c10::nullopt;
-  c10::optional<const at::Tensor> const_null_tensor = c10::nullopt;
-  c10::optional<at::Tensor> alibi_slopes_tensor = c10::nullopt;
-  if (alibi_slopes.has_value()) {
-    auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
-    alibi_slopes_tensor = torch::from_blob(alibi_slopes.value(), {num_heads}, float32_options);
-  }
-  mha_fwd_kvcache(q_tensor,             // batch_size x seqlen_q x num_heads x head_size
-                  k_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
-                  v_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
-                  const_null_tensor,    // k_
-                  const_null_tensor,    // v_
-                  seqlens_k_tensor,     // batch_size
-                  const_null_tensor,    // rotary_cos_: seqlen_ro x (rotary_dim / 2)
-                  const_null_tensor,    // rotary_sin_: seqlen_ro x (rotary_dim / 2)
-                  const_null_tensor,    // cache_batch_idx_: indices to index into the KV cache
-                  block_table_tensor,   // batch_size x max_num_blocks_per_seq
-                  alibi_slopes_tensor,  // num_heads or batch_size x num_heads
-                  out_tensor,           // batch_size x seqlen_q x num_heads x head_size
-                  softmax_scale, true, -1, -1, 0.0, true, 0);
-#else
-  const float* alibi_slopes_ptr =
-      reinterpret_cast<const float*>(alibi_slopes.has_value() ? alibi_slopes.value() : nullptr);
-  PagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(num_heads, head_size, num_kv_heads, stride_size, block_size, k_scale,
-                                              v_scale, output_ptr, q_tensor_ptr, key_cache_ptrs, value_cache_ptrs,
-                                              cache_offsets_ptr, context_lens_ptr, max_context_len, seqs_num, stream,
-                                              workspace_ptr, work_size, alibi_slopes_ptr);
+
+  if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+    auto cache_options = options;
+    if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ||
+        KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+      KLLM_THROW("FlashAttention not support fp8 kv cache");
+    }
+    // kv_cache[num_blocks, 2, block_size, num_kv_heads, head_size]
+    torch::Tensor k_cache_tensor =
+        torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
+    torch::Tensor v_cache_tensor =
+        torch::from_blob(v_cache_ptr, {kv_cache_block_num, block_size, num_kv_heads, head_size}, cache_options);
+    auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
+    c10::optional<at::Tensor> block_table_tensor =
+        torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
+    c10::optional<const at::Tensor> seqlens_k_tensor =
+        c10::optional<const at::Tensor>(torch::from_blob(context_lens_ptr, {batch}, int32_options));
+    q_tensor = q_tensor.reshape({batch, 1, num_heads, head_size});
+    c10::optional<at::Tensor> out_tensor = torch::from_blob(output_ptr, {batch, 1, num_heads, head_size}, options);
+    float softmax_scale = 1.0 / sqrt(head_size);
+    c10::optional<at::Tensor> null_tensor = c10::nullopt;
+    c10::optional<const at::Tensor> const_null_tensor = c10::nullopt;
+    c10::optional<at::Tensor> alibi_slopes_tensor = c10::nullopt;
+    if (alibi_slopes.has_value()) {
+      auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
+      alibi_slopes_tensor = torch::from_blob(alibi_slopes.value(), {num_heads}, float32_options);
+    }
+
+    //  Not support flash-attn < 2.6.0 && != 2.5.6
+#if defined(ENABLE_FLASH_ATTN_2) && defined(ENABLE_FLASH_ATTN_MINOR_5)
+    mha_fwd_kvcache(q_tensor,             // batch_size x seqlen_q x num_heads x head_size
+                    k_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
+                    v_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
+                    const_null_tensor,    // k_
+                    const_null_tensor,    // v_
+                    seqlens_k_tensor,     // batch_size
+                    const_null_tensor,    // rotary_cos_: seqlen_ro x (rotary_dim / 2)
+                    const_null_tensor,    // rotary_sin_: seqlen_ro x (rotary_dim / 2)
+                    const_null_tensor,    // cache_batch_idx_: indices to index into the KV cache
+                    block_table_tensor,   // batch_size x max_num_blocks_per_seq
+                    alibi_slopes_tensor,  // num_heads or batch_size x num_heads
+                    out_tensor,           // batch_size x seqlen_q x num_heads x head_size
+                    softmax_scale, true, -1, -1,
+                    // 0.0,  // flash-attn-v2.5.6 does not support this parameter.
+                    true, 0);
+#else  // It works for vllm-flash-attn and flash-attn >= v2.6.0
+    mha_fwd_kvcache(q_tensor,             // batch_size x seqlen_q x num_heads x head_size
+                    k_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
+                    v_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
+                    const_null_tensor,    // k_
+                    const_null_tensor,    // v_
+                    seqlens_k_tensor,     // batch_size
+                    const_null_tensor,    // rotary_cos_: seqlen_ro x (rotary_dim / 2)
+                    const_null_tensor,    // rotary_sin_: seqlen_ro x (rotary_dim / 2)
+                    const_null_tensor,    // cache_batch_idx_: indices to index into the KV cache
+                    block_table_tensor,   // batch_size x max_num_blocks_per_seq
+                    alibi_slopes_tensor,  // num_heads or batch_size x num_heads
+                    out_tensor,           // batch_size x seqlen_q x num_heads x head_size
+                    softmax_scale, true, -1, -1, 0.0, true, 0);
 #endif
+  } else {
+    const float* alibi_slopes_ptr =
+        reinterpret_cast<const float*>(alibi_slopes.has_value() ? alibi_slopes.value() : nullptr);
+    PagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(num_heads, head_size, num_kv_heads, stride_size, block_size, k_scale,
+                                                v_scale, output_ptr, q_tensor_ptr, key_cache_ptrs, value_cache_ptrs,
+                                                cache_offsets_ptr, context_lens_ptr, max_context_len, seqs_num, stream,
+                                                workspace_ptr, work_size, alibi_slopes_ptr);
+  }
 }
 
 #define RUN_PAGED_ATTENTION(SCALAR_T, CACHE_T, KV_DTYPE)                                                             \
@@ -1245,13 +1271,13 @@ INSTANTIATE_FP8_E4M3_QUANTIZE(__nv_bfloat16);
 #  endif
 #  undef INSTANTIATE_FP8_E4M3_QUANTIZE
 
-#  define INVOKE_FP8_QUANTIZED_MATMUL(T, CUDA_TYPE)                                                                 \
-    template <>                                                                                                     \
-    void Fp8QuantizedMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k, \
-                               const void* a_ptr, const void* a_scale, const void* b_ptr, const void* b_scale,      \
-                               T* c_ptr, cudaStream_t& stream, void* workspace) {                                   \
-      CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                             \
-          cublas_handle, cublaslt_handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, b_ptr, k, CUDA_R_8F_E4M3, a_ptr, k,    \
+#  define INVOKE_FP8_QUANTIZED_MATMUL(T, CUDA_TYPE)                                                                   \
+    template <>                                                                                                       \
+    void Fp8QuantizedMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,   \
+                               const void* a_ptr, const void* a_scale, const void* b_ptr, const void* b_scale,        \
+                               T* c_ptr, cudaStream_t& stream, void* workspace) {                                     \
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                               \
+          cublas_handle, cublaslt_handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, b_ptr, k, CUDA_R_8F_E4M3, a_ptr, k,      \
           CUDA_R_8F_E4M3, c_ptr, n, CUDA_TYPE, 1.0f, 0.f, CUDA_R_32F, stream, workspace, nullptr, a_scale, b_scale)); \
     }
 
@@ -1285,10 +1311,9 @@ cudaStream_t InvokeSetTorchStream(cudaStream_t& stream, int rank) {
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* k_pe_ptr, void* compressed_kv_ptr,
                     void* kv_b_nope_proj_weight, void* v_head_proj_weight, void* o_proj_weight,
-                    void* kv_b_nope_weight_scale, void* v_head_weight_scale, void* o_weight_scale,
-                    size_t o_proj_dim, void* workspace, cublasHandle_t& cublas_handles,
-                    cublasLtHandle_t& cublaslt_handles, void* rotary_embedding_pos, void* rotary_embedding_mask,
-                    void* out, void* seqlen, float attn_scale,
+                    void* kv_b_nope_weight_scale, void* v_head_weight_scale, void* o_weight_scale, size_t o_proj_dim,
+                    void* workspace, cublasHandle_t& cublas_handles, cublasLtHandle_t& cublaslt_handles,
+                    void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen, float attn_scale,
                     std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
                     int total_tokens, int max_tokens, int batch, int num_heads, int qk_rope_head_dim,
                     int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int num_kv_heads, int head_size,
@@ -1327,13 +1352,13 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                                                                                    kv_lora_rank, true, stream);
 
     float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0,
-                              total_tokens, kv_lora_rank, num_heads * qk_nope_head_dim, stream);
+    InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
+                              num_heads * qk_nope_head_dim, stream);
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
-                          reinterpret_cast<const void*>(compressed_kv_ptr),
-                          reinterpret_cast<const void*>(kv_b_nope_proj_weight), hidden_buffer_0, stream,
-                          nullptr, nullptr);
+                           reinterpret_cast<const void*>(compressed_kv_ptr),
+                           reinterpret_cast<const void*>(kv_b_nope_proj_weight), hidden_buffer_0, stream, nullptr,
+                           nullptr);
   }
   torch::Tensor k_nope_tensor = torch::from_blob(hidden_buffer_0, {total_tokens, num_heads, qk_nope_head_dim}, options);
   // 2. v_head_proj
@@ -1345,12 +1370,12 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
     Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
                                                                                    kv_lora_rank, true, stream);
     float* b_scale = static_cast<float*>(v_head_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, out,
-                              total_tokens, kv_lora_rank, num_heads * v_head_dim, stream);
+    InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, out, total_tokens, kv_lora_rank,
+                              num_heads * v_head_dim, stream);
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * v_head_dim, kv_lora_rank,
-                          reinterpret_cast<const void*>(compressed_kv_ptr),
-                          reinterpret_cast<const void*>(v_head_proj_weight), out, stream, nullptr, nullptr);
+                           reinterpret_cast<const void*>(compressed_kv_ptr),
+                           reinterpret_cast<const void*>(v_head_proj_weight), out, stream, nullptr, nullptr);
   }
   torch::Tensor v_tensor = torch::from_blob(out, {total_tokens, num_heads, v_head_dim}, options);
   torch::Tensor q_nope_tensor = torch::from_blob(q_nope_ptr, {total_tokens, num_heads, qk_nope_head_dim}, options);
@@ -1433,7 +1458,6 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
 
 // flash attention 2 or flash attention 1
 #if defined(ENABLE_FLASH_ATTN_2) || defined(ENABLE_VLLM_FLASH_ATTN_2)
-
 
   // refer to github Dao-AILab/flash-attention csrc/flash_attn/flash_api.cpp#L374
   // When the flag is set to True and the output is not nullptr, calling the function mha_varlen_fwd
@@ -1537,25 +1561,24 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
     void* a_q = workspace;
     float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
     Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-      a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+        a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
     float* b_scale = static_cast<float*>(o_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, out,
-                              total_tokens, num_heads * v_head_dim, o_proj_dim, stream);
+    InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, out, total_tokens, num_heads * v_head_dim, o_proj_dim,
+                              stream);
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, o_proj_dim, num_heads * v_head_dim,
-                          reinterpret_cast<const void*>(hidden_buffer_0),
-                          reinterpret_cast<const void*>(o_proj_weight), out, stream, nullptr, nullptr);
+                           reinterpret_cast<const void*>(hidden_buffer_0), reinterpret_cast<const void*>(o_proj_weight),
+                           out, stream, nullptr, nullptr);
   }
 }
 
 #define MLA_ATTEN_VARLEN(SCALAR_T, CACHE_T, KV_DTYPE)                                                             \
   template void MlaAttenVarlen<SCALAR_T, CACHE_T, KV_DTYPE>(                                                      \
       void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* k_pe_ptr, void* compressed_kv_ptr,           \
-      void* kv_b_nope_proj_weight, void* v_head_proj_weight, void* o_proj_weight,                                 \
-      void* kv_b_nope_weight_scale, void* v_head_weight_scale, void* o_weight_scale, size_t o_proj_dim,           \
-      void* workspace, cublasHandle_t& cublas_handles,                                                            \
-      cublasLtHandle_t& cublaslt_handles, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out,     \
-      void* seqlen, float attn_scale,                                                                             \
+      void* kv_b_nope_proj_weight, void* v_head_proj_weight, void* o_proj_weight, void* kv_b_nope_weight_scale,   \
+      void* v_head_weight_scale, void* o_weight_scale, size_t o_proj_dim, void* workspace,                        \
+      cublasHandle_t& cublas_handles, cublasLtHandle_t& cublaslt_handles, void* rotary_embedding_pos,             \
+      void* rotary_embedding_mask, void* out, void* seqlen, float attn_scale,                                     \
       std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, int total_tokens, \
       int max_tokens, int batch, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank,     \
       int v_head_dim, int num_kv_heads, int head_size, int stride_size, float k_scale, float v_scale,             \
@@ -1581,22 +1604,19 @@ MLA_ATTEN_VARLEN(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5
 #undef MLA_ATTEN_VARLEN
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-void InvokeMlaPagedAttention(void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr,
-                             void* compressed_kv_ptr, void* k_pe_ptr, void* kv_b_nope_proj_weight,
-                             void* v_head_proj_weight, void* o_proj_weight,
-                             void* kv_b_nope_weight_scale, void* v_head_weight_scale, void* o_weight_scale,
-                             size_t o_proj_dim, void* workspace, cublasHandle_t& cublas_handles,
-                             cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs, void** value_cache_ptrs,
-                             void* context_lens_ptr, int max_context_len, cudaStream_t stream, void* cache_offsets_ptr,
-                             int seqs_num, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank,
-                             int v_head_dim, int head_size, int num_kv_heads, int stride_size, int block_size,
-                             float k_scale, float v_scale, int batch, void* rotary_embedding_pos,
-                             void* rotary_embedding_mask, int total_tokens, float attn_scale,
-                             std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
-                             void* workspace_ptr, float layernorm_eps, bool use_qk_norm, void* q_norm_weight,
-                             void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
-                             void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
-                             int64_t kv_cache_block_num, int max_blocks_per_seq) {
+void InvokeMlaPagedAttention(
+    void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* compressed_kv_ptr, void* k_pe_ptr,
+    void* kv_b_nope_proj_weight, void* v_head_proj_weight, void* o_proj_weight, void* kv_b_nope_weight_scale,
+    void* v_head_weight_scale, void* o_weight_scale, size_t o_proj_dim, void* workspace, cublasHandle_t& cublas_handles,
+    cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs, void** value_cache_ptrs, void* context_lens_ptr,
+    int max_context_len, cudaStream_t stream, void* cache_offsets_ptr, int seqs_num, int num_heads,
+    int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads,
+    int stride_size, int block_size, float k_scale, float v_scale, int batch, void* rotary_embedding_pos,
+    void* rotary_embedding_mask, int total_tokens, float attn_scale,
+    std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr,
+    float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,
+    const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,
+    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -1610,17 +1630,17 @@ void InvokeMlaPagedAttention(void* output_ptr, void* hidden_buffer_0, void* q_no
     SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
     void* a_q = workspace;
     float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s,
-      total_tokens, kv_lora_rank, true, stream);
+    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
+                                                                                   kv_lora_rank, true, stream);
 
     float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0,
-                              total_tokens, kv_lora_rank, num_heads * qk_nope_head_dim, stream);
+    InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
+                              num_heads * qk_nope_head_dim, stream);
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
-                          reinterpret_cast<const void*>(compressed_kv_ptr),
-                          reinterpret_cast<const void*>(kv_b_nope_proj_weight), hidden_buffer_0, stream,
-                          nullptr, nullptr);
+                           reinterpret_cast<const void*>(compressed_kv_ptr),
+                           reinterpret_cast<const void*>(kv_b_nope_proj_weight), hidden_buffer_0, stream, nullptr,
+                           nullptr);
   }
   torch::Tensor k_nope_tensor = torch::from_blob(hidden_buffer_0, {total_tokens, num_heads, qk_nope_head_dim}, options);
   // 2. v_head_proj
@@ -1632,12 +1652,12 @@ void InvokeMlaPagedAttention(void* output_ptr, void* hidden_buffer_0, void* q_no
     Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
                                                                                    kv_lora_rank, true, stream);
     float* b_scale = static_cast<float*>(v_head_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, output_ptr,
-                              total_tokens, kv_lora_rank, num_heads * v_head_dim, stream);
+    InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, output_ptr, total_tokens, kv_lora_rank,
+                              num_heads * v_head_dim, stream);
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * v_head_dim, kv_lora_rank,
-                          reinterpret_cast<const void*>(compressed_kv_ptr),
-                          reinterpret_cast<const void*>(v_head_proj_weight), output_ptr, stream, nullptr, nullptr);
+                           reinterpret_cast<const void*>(compressed_kv_ptr),
+                           reinterpret_cast<const void*>(v_head_proj_weight), output_ptr, stream, nullptr, nullptr);
   }
   torch::Tensor v_tensor = torch::from_blob(output_ptr, {total_tokens, num_heads, v_head_dim}, options);
 
@@ -1738,16 +1758,15 @@ void InvokeMlaPagedAttention(void* output_ptr, void* hidden_buffer_0, void* q_no
     SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
     void* a_q = workspace;
     float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                   num_heads * v_head_dim, true,
-                                                                                   stream);
+    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
+        a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
     float* b_scale = static_cast<float*>(o_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, output_ptr,
-                              total_tokens, num_heads * v_head_dim, o_proj_dim, stream);
+    InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
+                              o_proj_dim, stream);
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, o_proj_dim, num_heads * v_head_dim,
-                          reinterpret_cast<const void*>(hidden_buffer_0),
-                          reinterpret_cast<const void*>(o_proj_weight), output_ptr, stream, nullptr, nullptr);
+                           reinterpret_cast<const void*>(hidden_buffer_0), reinterpret_cast<const void*>(o_proj_weight),
+                           output_ptr, stream, nullptr, nullptr);
   }
 }
 
@@ -1756,12 +1775,12 @@ void InvokeMlaPagedAttention(void* output_ptr, void* hidden_buffer_0, void* q_no
       void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* compressed_kv_ptr,            \
       void* k_pe_ptr, void* kv_b_nope_proj_weight, void* v_head_proj_weight, void* o_proj_weight,                    \
       void* kv_b_nope_weight_scale, void* v_head_weight_scale, void* o_weight_scale, size_t o_proj_dim,              \
-      void* workspace, cublasHandle_t& cublas_handles,                                                               \
-      cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs, void** value_cache_ptrs, void* context_lens_ptr,    \
-      int max_context_len, cudaStream_t stream, void* cache_offsets_ptr, int seqs_num, int num_heads,                \
-      int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads, \
-      int stride_size, int block_size, float k_scale, float v_scale, int batch, void* rotary_embedding_pos,          \
-      void* rotary_embedding_mask, int total_tokens, float attn_scale,                                               \
+      void* workspace, cublasHandle_t& cublas_handles, cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs,    \
+      void** value_cache_ptrs, void* context_lens_ptr, int max_context_len, cudaStream_t stream,                     \
+      void* cache_offsets_ptr, int seqs_num, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim,              \
+      int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads, int stride_size, int block_size,            \
+      float k_scale, float v_scale, int batch, void* rotary_embedding_pos, void* rotary_embedding_mask,              \
+      int total_tokens, float attn_scale,                                                                            \
       std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr, \
       float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,   \
       const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
@@ -1784,7 +1803,7 @@ RUN_MLA_PAGED_ATTENTION(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType:
 template <typename T>
 void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, int num_experts,
                        int topk, bool renormalize, int num_expert_group, int topk_group, std::string scoring_func,
-                       void* e_bias, float routed_scaling_factor,  int rank, cudaStream_t stream) {
+                       void* e_bias, float routed_scaling_factor, int rank, cudaStream_t stream) {
   auto origin_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>());
   torch::Tensor gating_tensor = torch::from_blob(
       gating_output, {static_cast<int64_t>(num_rows), static_cast<int64_t>(num_experts)}, origin_options);
@@ -1809,12 +1828,12 @@ void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_i
   } else {
     group_scores = std::get<0>(scores.view({num_token, num_expert_group, -1}).max(-1));
   }
-  torch::Tensor group_idx = std::get<1>(torch::topk(group_scores, topk_group, -1, true));           // [n, top_k_group]
-  torch::Tensor group_mask = torch::zeros_like(group_scores);                                        // [n, n_group]
-  group_mask.scatter_(1, group_idx, 1);                                                              // [n, n_group]
+  torch::Tensor group_idx = std::get<1>(torch::topk(group_scores, topk_group, -1, true));  // [n, top_k_group]
+  torch::Tensor group_mask = torch::zeros_like(group_scores);                              // [n, n_group]
+  group_mask.scatter_(1, group_idx, 1);                                                    // [n, n_group]
   torch::Tensor score_mask = group_mask.unsqueeze(-1)
                                  .expand({num_token, num_expert_group, scores.size(-1) / num_expert_group})
-                                 .reshape({num_token, -1});                 // [n, e]
+                                 .reshape({num_token, -1});  // [n, e]
   auto tmp_scores = scores.masked_fill(~score_mask.to(torch::kBool),
                                        -std::numeric_limits<float>::infinity());  // [n, e]
 
@@ -1848,8 +1867,7 @@ void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_i
   template void InvokeGroupedTopk<T>(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, \
                                      int num_experts, int topk, bool renormalize, int num_expert_group,             \
                                      int topk_group, std::string scoring_func, void* e_bias,                        \
-                                     float routed_scaling_factor,  int rank,                                        \
-                                     cudaStream_t stream)
+                                     float routed_scaling_factor, int rank, cudaStream_t stream)
 INVOKE_GROUPED_TOPK(float);
 INVOKE_GROUPED_TOPK(half);
 #ifdef ENABLE_BFLOAT16
@@ -1860,8 +1878,7 @@ INVOKE_GROUPED_TOPK(__nv_bfloat16);
 template <typename T>
 void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,
                      cudaStream_t& stream) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales,
-                                                                    output, m, k, n, stream));
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales, output, m, k, n, stream));
 }
 
 #define BLOCKWISE_GEMM(T)                                                                                          \
@@ -1889,8 +1906,8 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
     // TODO(zakwang) :这里有个假定,即 block_shape 不为 None
     // int block_k = block_shape[1];
     // KLLM_LOG_ERROR << fmt::format("Chunk = {}, M = {} K = {} N = {}", chunk_num_tokens, m, k, n);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_scale,
-                                                                            chunk_num_tokens, k, false, stream);
+    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_scale, chunk_num_tokens, k, false,
+                                                                            stream);
     a = a_q;
   }
   if (chunk_num_tokens < config.at("block_size_m")) {
@@ -1905,26 +1922,25 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
     // C [m, topk, n]
     // A_scale [m, k / 128]
     // B_scale [experts_num, n / 128, k / 128]
-    Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeKernel<T>(a, b, c, a_scale, b_scale,
-                            topk_weights, sorted_token_ids, expert_ids,
-                            num_tokens_post_padded, n, k, max_num_tokens_padded, numel, k, 1, n * k, 1, k, n, 1,
-                            k / 128, 1, n / 128 * k / 128, 1, k / 128, block_shape[0], block_shape[1],
-                            mul_routed_weight, topk, use_fp8_w8a8, use_int8_w8a16, config, stream);
+    Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeKernel<T>(
+        a, b, c, a_scale, b_scale, topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded, n, k,
+        max_num_tokens_padded, numel, k, 1, n * k, 1, k, n, 1, k / 128, 1, n / 128 * k / 128, 1, k / 128,
+        block_shape[0], block_shape[1], mul_routed_weight, topk, use_fp8_w8a8, use_int8_w8a16, config, stream);
   }
 }
 
 // Adapted from
-// [vLLM Project] https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L1271
+// [vLLM Project]
+// https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L1271
 template <typename T>
 void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int topk, bool renormalize,
                     const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk,
                     int num_expert_group, int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16, bool use_int4_w4a16,
                     bool is_marlin, bool use_triton, void* w1_scale, void* w2_scale, void* w1_zp, void* w2_zp,
                     void* a1_q, void* a2_q, void* a1_scale, void* a2_scale, std::vector<int> block_shape,
-                    void* topk_weights_ptr, void* topk_ids_ptr, float routed_scaling_factor,
-                    void* output_hidden_states, void* intermediate_cache1,
-                    void* intermediate_cache2, void* intermediate_cache3, int num_tokens, int num_experts,
-                    int hidden_size, int inter_size, int rank, cudaStream_t stream) {
+                    void* topk_weights_ptr, void* topk_ids_ptr, float routed_scaling_factor, void* output_hidden_states,
+                    void* intermediate_cache1, void* intermediate_cache2, void* intermediate_cache3, int num_tokens,
+                    int num_experts, int hidden_size, int inter_size, int rank, cudaStream_t stream) {
   // hidden_states [num_tokens, hidden_size] dtype = T
   // gating_output [num_tokens, num_experts]
   // w1 [num_experts, inter_size * 2, hidden_size]
@@ -2001,14 +2017,14 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     expert_ids.fill_(0);
     torch::Tensor num_tokens_post_pad = torch::empty({1}, int32_options);
 
-  // DeviceSynchronize();
+    // DeviceSynchronize();
     if (num_experts >= 224) {
       torch::Tensor cumsum = torch::zeros({num_experts + 1}, int32_options);
       if (use_triton) {
         // moe_align_block_size_triton
         torch::Tensor token_cnts = torch::empty({num_experts + 1, num_experts}, int32_options);
         int tokens_per_thread = (numel + num_experts - 1) / num_experts;
-  // DeviceSynchronize();
+        // DeviceSynchronize();
       } else {
         llm_kernels::nvidia::InvokeSglMoeAlignBlockSize<int32_t>(
             reinterpret_cast<int32_t*>(curr_topk_ids), sorted_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),
@@ -2044,23 +2060,23 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     }
 
     // invoke_fused_moe_kernel
-    InvokeFusedMoeKernelFunc<T>(
-        curr_hidden_states, w1, curr_intermediate_cache1, a1_q, a1_scale, w1_scale, w1_zp,
-        curr_topk_weights, curr_topk_ids,
-        sorted_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(),
-        false, topk, tokens_in_chunk, numel, tokens_in_chunk, hidden_size, inter_size * 2, max_num_tokens_padded,
-        config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16, block_shape, stream);
+    InvokeFusedMoeKernelFunc<T>(curr_hidden_states, w1, curr_intermediate_cache1, a1_q, a1_scale, w1_scale, w1_zp,
+                                curr_topk_weights, curr_topk_ids, sorted_ids.data_ptr<int32_t>(),
+                                expert_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(), false, topk,
+                                tokens_in_chunk, numel, tokens_in_chunk, hidden_size, inter_size * 2,
+                                max_num_tokens_padded, config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16,
+                                block_shape, stream);
     size_t elements_num = static_cast<size_t>(tokens_in_chunk) * topk * inter_size * 2;
     llm_kernels::nvidia::InvokeSiluAndMul<T>(reinterpret_cast<const T*>(curr_intermediate_cache1),
-                                             reinterpret_cast<T*>(curr_intermediate_cache2),
-                                             elements_num, inter_size, stream);
+                                             reinterpret_cast<T*>(curr_intermediate_cache2), elements_num, inter_size,
+                                             stream);
 
     InvokeFusedMoeKernelFunc<T>(curr_intermediate_cache2, w2, curr_intermediate_cache3, a2_q, a2_scale, w2_scale, w2_zp,
                                 curr_topk_weights, curr_topk_ids, sorted_ids.data_ptr<int32_t>(),
                                 expert_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(), true, 1,
                                 tokens_in_chunk * topk, numel, tokens_in_chunk * topk, inter_size, hidden_size,
-                                max_num_tokens_padded, config,
-                                use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16, block_shape, stream);
+                                max_num_tokens_padded, config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16,
+                                block_shape, stream);
 
     void* curr_out_hidden_states = output_hidden_states + sizeof(T) * chunk_size * i;
     llm_kernels::nvidia::InvokeMoeSum<T>(intermediate_cache3, curr_out_hidden_states, tokens_in_chunk, hidden_size,
@@ -2087,7 +2103,8 @@ FUSEDMOE(__nv_bfloat16);
 #undef FUSEDMOE
 
 // Adapted from
-// [vLLM Project] https://github.com/vllm-project/vllm/blob/v0.7.1/vllm/model_executor/layers/quantization/utils/quant_utils.py#L63
+// [vLLM Project]
+// https://github.com/vllm-project/vllm/blob/v0.7.1/vllm/model_executor/layers/quantization/utils/quant_utils.py#L63
 template <typename T>
 void ScaledQuantize(void* x, void* output, float* scale, std::vector<int> group_shape, int m, int n, int rank) {
   int block_m = m / group_shape[0];
@@ -2123,11 +2140,10 @@ void ScaledQuantize(void* x, void* output, float* scale, std::vector<int> group_
 // #undef FUSEDMOE
 //
 
-
-
 #ifdef ENABLE_FP8
 // Adapted from
-// [vLLM Project] https://github.com/vllm-project/vllm/blob/v0.7.1/vllm/model_executor/layers/quantization/utils/quant_utils.py#L63
+// [vLLM Project]
+// https://github.com/vllm-project/vllm/blob/v0.7.1/vllm/model_executor/layers/quantization/utils/quant_utils.py#L63
 // Quantize assuming once scale per group of elements with shape group_shape,
 // example group shapes:
 // * (-1, -1)   for per-tensor quantization
@@ -2139,7 +2155,7 @@ void ScaledQuantize(void* x, void* output, float* scale, std::vector<int> group_
 //  shape of x is: (m, n)
 //  T: type of X.
 //  quant_type: fp8
-#ifdef ENABLE_FP8_TORCH
+#  ifdef ENABLE_FP8_TORCH
 template <typename T>
 void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale2, std::vector<size_t> group_shape, int m, int n, int rank) {
   // goup_shape only support (128, 128).
@@ -2173,7 +2189,7 @@ void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale2, std::vector<size_t
   auto finfo_max = llm_kernels::utils::FP8_E4M3_MAX;
   auto finfo_min = llm_kernels::utils::FP8_E4M3_MIN;
 
-  torch::Tensor finfo_max_tensor = torch::full_like(amax, finfo_max,  torch::kCUDA);
+  torch::Tensor finfo_max_tensor = torch::full_like(amax, finfo_max, torch::kCUDA);
   torch::Tensor scale = amax / finfo_max_tensor;
 
   // Apply scale and clamp
@@ -2184,44 +2200,42 @@ void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale2, std::vector<size_t
 
   // Copy the result to output
   x_tensor_scaled = x_tensor_scaled.to(torch::kFloat8_e4m3fn).contiguous();
-  CUDA_CHECK(cudaMemcpy(output, x_tensor_scaled.data_ptr() , m * n,
-                               cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaMemcpy(scale2, scale.data_ptr() , block_m * block_n * sizeof(float),
-                               cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(output, x_tensor_scaled.data_ptr(), m * n, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(scale2, scale.data_ptr(), block_m * block_n * sizeof(float), cudaMemcpyDeviceToHost));
   // torch::Tensor x_tensor_scaled_fp32 =  x_tensor_scaled.to(torch::kFloat);
   // // std::cout << __LINE__  << "====== \n" << " x_tensor_scaled_fp32 " << x_tensor_scaled_fp32 << std::endl;
   // CUDA_CHECK(cudaMemcpy(output, x_tensor_scaled_fp32.data_ptr() , m * n * sizeof(T),
   //                              cudaMemcpyDeviceToHost));
 }
 
-#define SCALED_QUANTIZE_FP8_E4M3(T)                                            \
-  template void ScaledQuantizeFp8E4m3<T>(T *x, void *output, float* scale,  \
-  std::vector<size_t> group_shape, int m, int n, int rank)
+#    define SCALED_QUANTIZE_FP8_E4M3(T)                                                                          \
+      template void ScaledQuantizeFp8E4m3<T>(T * x, void* output, float* scale, std::vector<size_t> group_shape, \
+                                             int m, int n, int rank)
 
 SCALED_QUANTIZE_FP8_E4M3(half);
-#ifdef ENABLE_BFLOAT16
+#    ifdef ENABLE_BFLOAT16
 SCALED_QUANTIZE_FP8_E4M3(__nv_bfloat16);
-#endif
+#    endif
 SCALED_QUANTIZE_FP8_E4M3(float);
-#endif
+#  endif
 
 // Dequant fp8_e4m3 block-wise
 template <typename T>
 void DequantFp8E4m3BlockWise(const void* d_data, const void* d_s, void* d_output, int m, int n, int block_size,
                              cudaStream_t& stream) {
   llm_kernels::nvidia::InvokeWeightDequant<T>(reinterpret_cast<const uint8_t*>(d_data),
-                                              reinterpret_cast<const float*>(d_s), reinterpret_cast<T*>(d_output),
-                                              m, n, block_size, stream);
+                                              reinterpret_cast<const float*>(d_s), reinterpret_cast<T*>(d_output), m, n,
+                                              block_size, stream);
 }
 
-#define DEQUANTIZE_FP8_E4M3_BLOCKWISE(T)                                                         \
-  template void DequantFp8E4m3BlockWise<T>(const void* d_data, const void* d_s, void* d_output,  \
-                                           int m, int n, int block_size, cudaStream_t& stream)
+#  define DEQUANTIZE_FP8_E4M3_BLOCKWISE(T)                                                                      \
+    template void DequantFp8E4m3BlockWise<T>(const void* d_data, const void* d_s, void* d_output, int m, int n, \
+                                             int block_size, cudaStream_t& stream)
 
 DEQUANTIZE_FP8_E4M3_BLOCKWISE(half);
 DEQUANTIZE_FP8_E4M3_BLOCKWISE(float);
-#ifdef ENABLE_BFLOAT16
+#  ifdef ENABLE_BFLOAT16
 DEQUANTIZE_FP8_E4M3_BLOCKWISE(__nv_bfloat16);
-#endif
+#  endif
 #endif
 }  // namespace ksana_llm

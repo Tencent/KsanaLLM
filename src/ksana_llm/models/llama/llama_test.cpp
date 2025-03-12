@@ -30,11 +30,15 @@ class LlamaTest : public testing::Test {
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
     env->GetModelConfig("", model_config);
+    env->GetAttnBackendConfig(attn_backend_config);
 
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();
     env->GetBlockManagerConfig(block_manager_config);
-    KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
+    block_manager_config.block_host_memory_factor = 0;
+    block_manager_config.host_allocator_config.blocks_num = 0;
+    block_manager_config.device_allocator_config.blocks_num = 10;
+    KLLM_LOG_INFO << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
     block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
@@ -48,9 +52,41 @@ class LlamaTest : public testing::Test {
 
  protected:
   ModelConfig model_config;
+  AttnBackendConfig attn_backend_config;
   BlockManager *block_manager = nullptr;
 
   std::shared_ptr<Context> context_{nullptr};
+
+  void InitBlockedPrefill() {
+    context_ = std::make_shared<Context>(1, 1);
+    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    std::filesystem::path current_path = __FILE__;
+    std::filesystem::path parent_path = current_path.parent_path();
+    std::filesystem::path config_path_relate =
+        parent_path / "../../../../examples/llama7b/ksana_llm_blocked_prefill.yaml";
+    std::string config_path = std::filesystem::absolute(config_path_relate).string();
+
+    const auto &env = Singleton<Environment>::GetInstance();
+    env->ParseConfig(config_path);
+    env->GetModelConfig("", model_config);
+    env->GetAttnBackendConfig(attn_backend_config);
+
+    BlockManagerConfig block_manager_config;
+    env->InitializeBlockManagerConfig();
+    env->GetBlockManagerConfig(block_manager_config);
+    block_manager_config.block_host_memory_factor = 0;
+    block_manager_config.host_allocator_config.blocks_num = 0;
+    block_manager_config.device_allocator_config.blocks_num = 10;
+    KLLM_LOG_INFO << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
+    KLLM_LOG_INFO << fmt::format("blocks_num {}", block_manager_config.host_allocator_config.blocks_num);
+    KLLM_LOG_INFO << fmt::format("block_token_num {}", block_manager_config.device_allocator_config.block_token_num);
+
+    if (block_manager != nullptr) delete block_manager;
+
+    block_manager = new BlockManager(block_manager_config, context_);
+    block_manager->PreAllocateBlocks();
+    SetBlockManager(block_manager);
+  }
 
   template <typename weight_data_type>
   void TestLlamaForward() {
@@ -140,7 +176,7 @@ class LlamaTest : public testing::Test {
     GetBlockManager()->AllocateBlocks(1, block_ids);
     forward.kv_cache_ptrs.resize(1);
     GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
-#if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);
@@ -282,6 +318,7 @@ TEST_F(LlamaTest, ForwardTest) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
+
   // fp16 forward
   model_config.is_quant = false;
   model_config.weight_data_type = TYPE_FP16;
@@ -304,6 +341,10 @@ TEST_F(LlamaTest, ForwardTest) {
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   TestLlamaForward<bfloat16>();
+
+  TestLlamaForward<bfloat16>();
+  const auto &env = Singleton<Environment>::GetInstance();
+
 #    ifdef ENABLE_FP8
   // fp8 forward
   model_config.is_quant = true;
@@ -366,5 +407,55 @@ TEST(TorchTensorTest, TorchTensorTest) {
   Free(a_ptr);
   Free(b_ptr);
   Free(c_ptr);
+#endif
+}
+
+TEST_F(LlamaTest, ForwardBlockedPrefillTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+#if ENABLE_ACL
+  // 不支持block_size = 256
+  GTEST_SKIP_("ATB not support this test temporary.");
+#endif
+
+  InitBlockedPrefill();
+
+  // fp16 forward
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.quant_config.method = QUANT_NONE;
+  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
+  TestLlamaForward<float16>();
+#ifdef ENABLE_FP8
+  // fp8 forward
+  model_config.is_quant = true;
+  model_config.quant_config.method = QUANT_FP8_E4M3;
+  model_config.quant_config.is_checkpoint_fp8_serialized = false;
+  std::cout << "Test TYPE_FP16 weight_data_type with QUANT_FP8_E4M3 forward" << std::endl;
+  TestLlamaForward<float16>();
+#endif
+
+#ifdef ENABLE_CUDA
+#  ifdef ENABLE_BFLOAT16
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_BF16;
+  model_config.quant_config.method = QUANT_NONE;
+  std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
+  TestLlamaForward<bfloat16>();
+
+  TestLlamaForward<bfloat16>();
+  const auto &env = Singleton<Environment>::GetInstance();
+  AttnBackendConfig attn2;
+
+#    ifdef ENABLE_FP8
+  // fp8 forward
+  model_config.is_quant = true;
+  model_config.quant_config.method = QUANT_FP8_E4M3;
+  model_config.quant_config.is_checkpoint_fp8_serialized = false;
+  std::cout << "Test TYPE_BF16 weight_data_type with QUANT_FP8_E4M3 forward" << std::endl;
+  TestLlamaForward<bfloat16>();
+#    endif
+#  endif
 #endif
 }

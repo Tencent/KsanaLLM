@@ -365,6 +365,11 @@ struct PipelineConfig {
   PipelineParallelCommunicationType pipeline_para_comm_type = PipelineParallelCommunicationType::DEFAULT;
 };
 
+// The config of attention backend.
+struct AttnBackendConfig {
+  bool enable_blocked_multi_token_forwarding_kv;
+};
+
 class Environment {
  public:
   Environment() {}
@@ -430,6 +435,10 @@ class Environment {
     return Status();
   }
 
+  Status GetAttnBackendConfig(AttnBackendConfig &attn_backend_config) const {
+    attn_backend_config = attn_backend_config_;
+    return Status();
+  }
   // Calculate block size via model configs.
   Status InitializeBlockManagerConfig();
 
@@ -485,6 +494,9 @@ class Environment {
   bool embed_tokens_use_cpu_ = false;
   bool is_version_report_ = true;
   bool cuda_graph_ = false;
+
+  // For attention backend.
+  AttnBackendConfig attn_backend_config_;
 
   // For distributed multiple node pipeline.
   PipelineConfig pipeline_config_;

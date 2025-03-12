@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
+#include "ksana_llm/utils/singleton.h"
 
 #include "torch/csrc/autograd/python_variable.h"
 
@@ -22,11 +23,13 @@ template <typename T>
 Status Qwen2VLModel<T>::FlashAttentionForward(const int layer_idx) {
   bool reuse_prefix_caching = prefix_caching_enabled_;
 
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching) {
+  AttnBackendConfig attn_backend_config;
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
+
+  // When enable_blocked_multi_token_forwarding_kv, not need here.
+  if (!attn_backend_config.enable_blocked_multi_token_forwarding_kv && reuse_prefix_caching) {
     CommonModel<T>::AddAttentionPrefixCache();
   }
-#endif
 
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(flash_attention_layers_[layer_idx]->Forward({hidden_buffer_0_[0],
@@ -46,14 +49,10 @@ Status Qwen2VLModel<T>::FlashAttentionForward(const int layer_idx) {
                                                                    forward_shape_,
                                                                    query_layernorm_weight_,
                                                                    key_layernorm_weight_,
-                                                                   flag_tensor_
-#  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                                   ,
+                                                                   flag_tensor_,
                                                                    model_input_->layer_kv_cache_ptr_tensor,
                                                                    model_input_->multi_token_request_block_table,
-                                                                   model_input_->input_without_prefix_uint64_tensor
-#  endif
-                                                                  },
+                                                                   model_input_->input_without_prefix_uint64_tensor},
                                                                   hidden_buffer_1_));
 #elif defined(ENABLE_ACL)
   // inference on NPU with ATB
@@ -61,11 +60,9 @@ Status Qwen2VLModel<T>::FlashAttentionForward(const int layer_idx) {
 #endif
   std::swap(hidden_buffer_1_, hidden_buffer_0_);
 
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching) {
+  if (!attn_backend_config.enable_blocked_multi_token_forwarding_kv && reuse_prefix_caching) {
     CommonModel<T>::RemoveAttentionPrefixCache();
   }
-#endif
 
   return Status();
 }

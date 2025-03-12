@@ -4,6 +4,7 @@
 
 #include "ksana_llm/layers/paged_attention_layer.h"
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -38,10 +39,10 @@ Status PagedAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
   //   8: 用于存储 qk 的临时空间(TODO:)
   //   9: query_layernorm_weight (if not use_qk_norm, value is nullptr)
   //  10: key_layernorm_weight (if not use_qk_norm, value is nullptr)
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
+  // #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
   //   11: kv_cache_base_ptr_tensor: [layer_num, 2]
   //   12: block_table: [batch_size, max_tokens]
-#endif
+  //  #endif
   // output_tensors:
   //   0: paged attention output
   const Tensor& query = input_tensors[0];
@@ -72,14 +73,24 @@ Status PagedAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
   out.dtype = query.dtype;
   out.shape = {query.shape[0], this->num_heads_ * (size_t)this->head_size_};
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  int64_t kv_cache_block_num = *(input_tensors[11].GetPtr<int64_t>());
-  void** layer_kv_cache_ptr = input_tensors[11].GetPtr<void*>() + 1;
-  void* k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
-  void* v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
-  int32_t* block_table_ptr = input_tensors[12].GetPtr<int32_t>();
-  int max_blocks_per_seq = input_tensors[12].shape[1];
-#endif
+  AttnBackendConfig attn_backend_config;
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
+
+  int64_t kv_cache_block_num = 0;
+  void** layer_kv_cache_ptr = nullptr;
+  void* k_cache_ptr = nullptr;
+  void* v_cache_ptr = nullptr;
+  int32_t* block_table_ptr = nullptr;
+  int max_blocks_per_seq = 0;
+
+  if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+    kv_cache_block_num = *(input_tensors[11].GetPtr<int64_t>());
+    layer_kv_cache_ptr = input_tensors[11].GetPtr<void*>() + 1;
+    k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
+    v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
+    block_table_ptr = input_tensors[12].GetPtr<int32_t>();
+    max_blocks_per_seq = input_tensors[12].shape[1];
+  }
 
   auto skipped_context_out_ptr = out.GetPtr<void>() + context_tokens * (out.GetTotalBytes() / out.shape[0]);
   auto skipped_context_query_ptr = query.GetPtr<void>() + context_tokens * (query.GetTotalBytes() / query.shape[0]);
@@ -99,12 +110,8 @@ Status PagedAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
       this->k_scale_, this->v_scale_, batch_size, skipped_context_rotary_embedding_pos_ptr,
       skipped_context_rotary_embedding_mask_ptr, total_tokens, this->rotary_embedding_cuda_, workspace.GetPtr<void>(),
       this->layernorm_eps_, this->use_qk_norm_, input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(),
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
       workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr,
       v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
-#else
-      workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>());
-#endif
 
   return Status();
 }

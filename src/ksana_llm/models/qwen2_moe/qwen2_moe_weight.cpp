@@ -12,8 +12,8 @@ Qwen2MoeWeight<T>::Qwen2MoeWeight(const ModelConfig& model_config, int rank, std
 
 template <typename T>
 Status Qwen2MoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
-                                               std::vector<std::string>& weight_name_list,
-                                               std::vector<std::string>& custom_name_list) {
+                                              std::vector<std::string>& weight_name_list,
+                                              std::vector<std::string>& custom_name_list) {
   CommonMoeWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
   return Status();
 }
@@ -34,7 +34,7 @@ void Qwen2MoeWeight<T>::ProcessWeights() {
   int num_layers = model_config_.num_layer;
   // Permute share gating Weight
   tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.shared_expert_gate.weight",
-                                            "empty_share_gating_tensor");
+                                             "empty_share_gating_tensor");
   Tensor& last_share_gating_tensor = weights_map_["empty_share_gating_tensor"];
   PermuteShareGatingWeight(last_share_gating_tensor, num_layers);
   GetBlockManager()->FreeContiguous(last_share_gating_tensor.GetBlockId());

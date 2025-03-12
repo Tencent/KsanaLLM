@@ -116,6 +116,9 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
   // The model run config.
   ModelRunConfig model_run_config_;
 
+  // The attn backend config.
+  AttnBackendConfig attn_backend_config_;
+
   // The model input information.
   std::shared_ptr<ModelInput> model_input_;
 

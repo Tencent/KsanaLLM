@@ -481,6 +481,10 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   yaml_gptq_backend_ = yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(),
                                                           "setting.quantization_config.gptq_backend", "cutlass");
 
+  // Read attn backend config.
+  attn_backend_config_.enable_blocked_multi_token_forwarding_kv = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.attn_backend.enable_blocked_multi_token_forwarding_kv", false);
+
   // Read base model.
   std::string base_model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
@@ -514,18 +518,19 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
                                                                "setting.quantization_config.kv_cache.dtype", "auto");
   DataType kv_cache_dtype = model_configs_[""].weight_data_type;
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (kv_cache_dtype_str == "fp8_e5m2" || kv_cache_dtype_str == "fp8_e4m3") {
-    KLLM_THROW("FlashAttention not support fp8 kv cache");
+  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+    if (kv_cache_dtype_str == "fp8_e5m2" || kv_cache_dtype_str == "fp8_e4m3") {
+      KLLM_THROW("FlashAttention not support fp8 kv cache");
+    }
+  } else {
+    if (kv_cache_dtype_str == "fp8_e5m2") {
+      kv_cache_dtype = TYPE_FP8_E5M2;
+    } else if (kv_cache_dtype_str == "fp8_e4m3") {
+      kv_cache_dtype = TYPE_FP8_E4M3;
+      PrepareKVScales(base_model_dir, model_configs_[""]);
+    }
   }
-#else
-  if (kv_cache_dtype_str == "fp8_e5m2") {
-    kv_cache_dtype = TYPE_FP8_E5M2;
-  } else if (kv_cache_dtype_str == "fp8_e4m3") {
-    kv_cache_dtype = TYPE_FP8_E4M3;
-    PrepareKVScales(base_model_dir, model_configs_[""]);
-  }
-#endif
+
   block_manager_config_.host_allocator_config.kv_cache_dtype = kv_cache_dtype;
   block_manager_config_.device_allocator_config.kv_cache_dtype = kv_cache_dtype;
 
@@ -663,10 +668,10 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     model_config.type = config_json.at("model_type");
     if (model_config.type == "internlm2") {
       auto architectures = config_json.at("architectures");
-      if (std::find(architectures.begin(), architectures.end(),
-          "InternLMXComposer2ForCausalLM") != architectures.end()) {
-          model_config.type = "internlmxcomposer2";
-          KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
+      if (std::find(architectures.begin(), architectures.end(), "InternLMXComposer2ForCausalLM") !=
+          architectures.end()) {
+        model_config.type = "internlmxcomposer2";
+        KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
       }
     }
 
@@ -792,8 +797,8 @@ Status Environment::CheckEnvironment() {
   if (block_manager_config_.host_allocator_config.block_size !=
       block_manager_config_.device_allocator_config.block_size) {
     return Status(RET_INIT_FAILED, fmt::format("block size of device and host is not equal, {} vs {}.",
-                                             block_manager_config_.host_allocator_config.block_size,
-                                             block_manager_config_.device_allocator_config.block_size));
+                                               block_manager_config_.host_allocator_config.block_size,
+                                               block_manager_config_.device_allocator_config.block_size));
   }
 
   return Status();

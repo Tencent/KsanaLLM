@@ -3,9 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include "ksana_llm/layers/mul_layer.h"
 #include "ksana_llm/models/common/common_model.h"
 #include "ksana_llm/models/common/common_weight.h"
-#include "ksana_llm/layers/mul_layer.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
@@ -24,10 +24,11 @@ class __attribute__((visibility("hidden"))) Internlm2Model : public CommonModel<
 
  protected:
   Status CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                 const std::vector<Tensor>& attention_input, const bool is_context_stage) override;
+                         const std::vector<Tensor>& attention_input, const bool is_context_stage) override;
 
   Status CommonMlp(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                    const std::vector<Tensor>& mlp_input, const bool is_context_stage) override;
+
  protected:
   using CommonModel<T>::context_;
   using CommonModel<T>::rank_;

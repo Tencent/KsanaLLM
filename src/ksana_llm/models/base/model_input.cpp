@@ -17,6 +17,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
     : model_config_(model_config), rank_(rank), context_(context) {
   // Get pipeline config.
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config_);
 
   block_size_ = GetBlockManager()->GetBlockSize();
   max_batch_size_ = model_config_.max_batch_size;
@@ -91,7 +92,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&input_ids_event, EVENT_DISABLE_TIMING);
-#ifdef ENABLE_ACL
+#if defined(ENABLE_ACL)
   // NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
   // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
   // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
@@ -149,7 +150,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   STATUS_CHECK_FAILURE(CreateTensor(kv_cache_ptrs_tensor, {static_cast<uint64_t>(max_batch_size_ * max_block_num)},
                                     TYPE_POINTER, rank_, MEMORY_HOST));
 #endif
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
+
+  // Create buffer forenable_blocked_multi_token_forwarding_kv.
   STATUS_CHECK_FAILURE(CreateTensor(multi_token_request_block_table,
                                     {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, TYPE_INT32, rank,
                                     MEMORY_DEVICE));
@@ -160,7 +162,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
                                     TYPE_INT64, rank, MEMORY_HOST));
   STATUS_CHECK_FAILURE(
       CreateTensor(input_without_prefix_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
-#endif
 
   // For contiguous memory.
   multi_token_cpu_rotary_pos_.resize(max_token_num_);
@@ -190,11 +191,12 @@ ModelInput::~ModelInput() {
   STATUS_CHECK_FAILURE(DestroyTensor(layers_block_table, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(last_token_index_tensor, rank_));
 #endif
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
+
   STATUS_CHECK_FAILURE(DestroyTensor(multi_token_request_block_table, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(single_token_request_block_table, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(input_without_prefix_uint64_tensor, rank_));
-#endif
+  STATUS_CHECK_FAILURE(DestroyTensor(layer_kv_cache_ptr_tensor, rank_));
+
   EventDestroy(kvcache_offset_event);
   EventDestroy(rotary_embedding_event);
   EventDestroy(input_ids_event);
@@ -234,9 +236,9 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   }
 
   multi_token_request_max_tokens = 0;
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
+
   max_forwarding_tokens = 0;
-#endif
+
   single_token_request_max_tokens = 0;
   multi_token_request_total_seq_len = 0;
   multi_token_request_num = 0;
@@ -339,14 +341,16 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
     PrepareKVCacheBlocks(forward_reqs, 0, multi_token_request_num, multi_token_request_total_block_num);
   }
   PrepareKVCacheBlocks(forward_reqs, multi_token_request_num, batch_size, single_token_request_total_block_num);
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (use_cache) {
-    PrepareKVCacheBlockTable(forward_reqs, 0, multi_token_request_num, multi_token_request_total_block_num,
-                             multi_token_request_block_table);
+
+  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+    if (use_cache) {
+      PrepareKVCacheBlockTable(forward_reqs, 0, multi_token_request_num, multi_token_request_total_block_num,
+                               multi_token_request_block_table);
+    }
+    PrepareKVCacheBlockTable(forward_reqs, multi_token_request_num, batch_size, single_token_request_total_block_num,
+                             single_token_request_block_table);
   }
-  PrepareKVCacheBlockTable(forward_reqs, multi_token_request_num, batch_size, single_token_request_total_block_num,
-                           single_token_request_block_table);
-#endif
+
   PrepareMultiTokenRequestPositionIds(forward_reqs);
   PrepareMultiTokenRequestInputIds(forward_reqs);
   PrepareInputRefit(forward_reqs);
@@ -473,7 +477,6 @@ void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward
   EventRecord(kvcache_offset_event, context_->GetD2HStreams()[rank_]);
 }
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
 void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx,
                                           size_t end_idx, size_t total_block_num, Tensor& block_table) {
   if (end_idx - begin_idx > 0) {
@@ -516,33 +519,32 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
     layer_kv_cache_ptr_tensor.shape = {1 + layer_num_on_node_ * 2};
   }
 
-#  ifdef ENABLE_ACL
+#ifdef ENABLE_ACL
   StreamSynchronize(context_->GetD2HStreams()[rank_]);
-#  endif
+#endif
   EventRecord(kvcache_offset_event, context_->GetD2HStreams()[rank_]);
 }
-#endif
 
 void ModelInput::PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRequest>& forward_reqs) {
   std::fill_n(multi_token_cpu_rotary_mask_.begin(), multi_token_request_total_seq_len, 1);
 
   size_t cpu_rotary_pos_idx = 0;
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-    for (size_t pos = forward_reqs[idx].prefix_cache_len; pos < forward_reqs[idx].forwarding_tokens->size(); ++pos) {
-      multi_token_cpu_rotary_pos_[cpu_rotary_pos_idx++] = pos;
+    if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+      for (size_t pos = forward_reqs[idx].prefix_cache_len; pos < forward_reqs[idx].forwarding_tokens->size(); ++pos) {
+        multi_token_cpu_rotary_pos_[cpu_rotary_pos_idx++] = pos;
+      }
+    } else {
+      const auto& req = forward_reqs[idx];
+      // mask real prefix(exclude flexible cache), now eques kv_cached_token_num
+      std::fill_n(multi_token_cpu_rotary_mask_.begin() + cpu_rotary_pos_idx, req.kv_cached_token_num, 0);
+
+      // Assign rotary positional values
+      std::iota(multi_token_cpu_rotary_pos_.begin() + cpu_rotary_pos_idx,
+                multi_token_cpu_rotary_pos_.begin() + cpu_rotary_pos_idx + req.forwarding_tokens->size(), 0);
+
+      cpu_rotary_pos_idx += req.forwarding_tokens->size();
     }
-#else
-    const auto& req = forward_reqs[idx];
-    // mask real prefix(exclude flexible cache), now eques kv_cached_token_num
-    std::fill_n(multi_token_cpu_rotary_mask_.begin() + cpu_rotary_pos_idx, req.kv_cached_token_num, 0);
-
-    // Assign rotary positional values
-    std::iota(multi_token_cpu_rotary_pos_.begin() + cpu_rotary_pos_idx,
-              multi_token_cpu_rotary_pos_.begin() + cpu_rotary_pos_idx + req.forwarding_tokens->size(), 0);
-
-    cpu_rotary_pos_idx += req.forwarding_tokens->size();
-#endif
   }
 
   MemcpyAsync(rotary_embedding_pos.GetPtr<void>(), multi_token_cpu_rotary_pos_.data(),
@@ -910,17 +912,19 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
   MemcpyAsync(input_prefix_uint64_tensor.GetPtr<void>(), input_prefix_list_uint64.data(),
               input_prefix_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  input_without_prefix_list_uint64.clear();
-  input_without_prefix_list_uint64.resize(input_prefix_list_uint64.size());
-  for (size_t i = 0; i < input_prefix_list_uint64.size(); ++i) {
-    input_without_prefix_list_uint64[i] = input_offset_list_uint64[i] - input_prefix_list_uint64[i];
-    max_forwarding_tokens = std::max(max_forwarding_tokens, input_without_prefix_list_uint64[i]);
+
+  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+    input_without_prefix_list_uint64.clear();
+    input_without_prefix_list_uint64.resize(input_prefix_list_uint64.size());
+    for (size_t i = 0; i < input_prefix_list_uint64.size(); ++i) {
+      input_without_prefix_list_uint64[i] = input_offset_list_uint64[i] - input_prefix_list_uint64[i];
+      max_forwarding_tokens = std::max(max_forwarding_tokens, input_without_prefix_list_uint64[i]);
+    }
+    MemcpyAsync(input_without_prefix_uint64_tensor.GetPtr<void>(), input_without_prefix_list_uint64.data(),
+                input_without_prefix_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
+                context_->GetH2DStreams()[rank_]);
   }
-  MemcpyAsync(input_without_prefix_uint64_tensor.GetPtr<void>(), input_without_prefix_list_uint64.data(),
-              input_without_prefix_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-#endif
+
   EventRecord(input_ids_event, context_->GetH2DStreams()[rank_]);
 
 #ifdef ENABLE_ACL
@@ -933,6 +937,9 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
 void ModelInput::CheckUseCache(const std::vector<ForwardRequest>& forward_reqs) {
   const auto& env = Singleton<Environment>::GetInstance();
   use_cache = env->IsPrefixCachingEnabled() || env->IsFlexibleCachingEnabled();
+
+  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) use_cache = true;
+
   if (use_cache) {
     return;
   }

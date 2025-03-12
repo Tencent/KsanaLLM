@@ -128,7 +128,7 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
 }
 
 Status ScheduleOutputParser::SerializeAsWorkerInferRequest(const std::vector<std::shared_ptr<InferRequest>>& infer_reqs,
-                                                   void* data, size_t& bytes) {
+                                                           void* data, size_t& bytes) {
   size_t offset = 0;
 
   int req_num = infer_reqs.size();

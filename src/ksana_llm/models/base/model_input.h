@@ -36,11 +36,9 @@ class ModelInput {
   int GetKoffsetInBlockLayer();
   int GetVoffsetInBlockLayer();
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-  // Prepare the kv cache block_table.
+  // Prepare the kv cache block_table, for blocked_prefill.
   void PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,
                                 size_t total_block_num, Tensor& block_table);
-#endif
 
   void PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRequest>& forward_reqs);
 
@@ -212,18 +210,18 @@ class ModelInput {
   Tensor kv_cache_ptrs_tensor;
 #endif
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
+  // For blocked_prefill.
   std::vector<int32_t> block_table_host;
   Tensor multi_token_request_block_table, single_token_request_block_table;
   Tensor layer_kv_cache_ptr_tensor;
   std::vector<size_t> input_without_prefix_list_uint64;
   Tensor input_without_prefix_uint64_tensor;
   size_t max_forwarding_tokens = 0;
-#endif
 
  private:
   ModelConfig model_config_;
   PipelineConfig pipeline_config_;
+  AttnBackendConfig attn_backend_config_;
 
   const int rank_;
   std::shared_ptr<Context> context_;

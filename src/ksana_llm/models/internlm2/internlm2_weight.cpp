@@ -9,7 +9,6 @@ template <typename T>
 Internlm2Weight<T>::Internlm2Weight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
     : CommonWeight<T>(model_config, rank, context) {}
 
-
 template <typename T>
 Status Internlm2Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                                std::vector<std::string>& weight_name_list,
@@ -32,7 +31,7 @@ Status Internlm2Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 
     // InternLM2 use Interleaving, we need to de-Interleaving.
     if ((tensor_name.find("self_attn.W_rqkv_pack.weight") != std::string::npos) ||
-       (tensor_name.find("self_attn.qkv_rproj.Plora_B.weight") != std::string::npos)) {
+        (tensor_name.find("self_attn.qkv_rproj.Plora_B.weight") != std::string::npos)) {
       void* weight_ptr;
       size_t weight_size;
       std::tie(weight_ptr, weight_size) = weights_loader->GetTensor(weight_name);
@@ -53,8 +52,8 @@ Status Internlm2Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
       in = in.to(options);
       in = in.view({num_kv_heads, 2 + num_key_value_groups, head_dim, -1});
       auto splits = torch::split(in, {num_key_value_groups, 1, 1}, 1);
-      auto query_states = splits[0].contiguous().view({num_kv_heads * num_key_value_groups * head_dim,
-                                                       weight_shape[1]});
+      auto query_states =
+          splits[0].contiguous().view({num_kv_heads * num_key_value_groups * head_dim, weight_shape[1]});
       auto key_states = splits[1].contiguous().view({num_kv_heads * head_dim, weight_shape[1]});
       auto value_states = splits[2].contiguous().view({num_kv_heads * head_dim, weight_shape[1]});
       in = torch::cat({query_states, key_states, value_states}, 0);
@@ -62,8 +61,8 @@ Status Internlm2Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 
       CommonWeight<T>::PrepareLoadOpMeta(tensor_para_offset, weight_shape, transpose_first, tensor_name);
       if (tensor_name.find("qkv_rproj.Plora_B") != std::string::npos) {
-        CommonWeight<T>::LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type,
-                                           transpose_first, tensor_para_offset, weight_size);
+        CommonWeight<T>::LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first,
+                                           tensor_para_offset, weight_size);
       } else if (tensor_name.find("self_attn.W_rqkv_pack.weight") != std::string::npos) {
         size_t last_underscore = tensor_name.find_last_of('_');
         size_t second_last_underscore = tensor_name.find_last_of('_', last_underscore - 1);
@@ -98,24 +97,19 @@ Status Internlm2Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
   return Status();
 }
 
-
-
 template <typename T>
 Status Internlm2Weight<T>::PermuteLoraWeight(Tensor& last_lora_a_tensor, Tensor& last_lora_b_tensor,
-                                                const int num_layer, const std::string& last_lora_a_proj_name,
-                                                const std::string& last_lora_b_proj_name) {
+                                             const int num_layer, const std::string& last_lora_a_proj_name,
+                                             const std::string& last_lora_b_proj_name) {
   GetBlockManager()->SetDeviceId(rank_);
   for (size_t layer_idx = 0; layer_idx < (size_t)num_layer; ++layer_idx) {
-    std::string lora_a_proj_name =
-        "model.layers." + std::to_string(layer_idx) + last_lora_a_proj_name;
+    std::string lora_a_proj_name = "model.layers." + std::to_string(layer_idx) + last_lora_a_proj_name;
     CommonWeight<T>::CommonPermuteWeight(lora_a_proj_name, last_lora_a_tensor);
-    std::string lora_b_proj_name =
-        "model.layers." + std::to_string(layer_idx) + last_lora_b_proj_name;
+    std::string lora_b_proj_name = "model.layers." + std::to_string(layer_idx) + last_lora_b_proj_name;
     CommonWeight<T>::CommonPermuteWeight(lora_b_proj_name, last_lora_b_tensor);
   }
   return Status();
 }
-
 
 template <typename T>
 void Internlm2Weight<T>::ProcessWeights() {
@@ -124,58 +118,56 @@ void Internlm2Weight<T>::ProcessWeights() {
   if (model_config_.type == "internlmxcomposer2") {
     int num_layer = model_config_.num_layer;
 
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.self_attn.qkv_proj.Plora_A.weight", "empty_qkv_lora_a_tensor");
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.self_attn.qkv_rproj.Plora_B.weight", "empty_qkv_lora_b_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.self_attn.qkv_proj.Plora_A.weight",
+                                               "empty_qkv_lora_a_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.self_attn.qkv_rproj.Plora_B.weight",
+                                               "empty_qkv_lora_b_tensor");
     Tensor& last_qkv_lora_a_tensor = weights_map_["empty_qkv_lora_a_tensor"];
     Tensor& last_qkv_lora_b_tensor = weights_map_["empty_qkv_lora_b_tensor"];
-    PermuteLoraWeight(last_qkv_lora_a_tensor, last_qkv_lora_b_tensor, num_layer,
-                      ".self_attn.qkv_proj.Plora_A.weight", ".self_attn.qkv_rproj.Plora_B.weight");
+    PermuteLoraWeight(last_qkv_lora_a_tensor, last_qkv_lora_b_tensor, num_layer, ".self_attn.qkv_proj.Plora_A.weight",
+                      ".self_attn.qkv_rproj.Plora_B.weight");
     GetBlockManager()->FreeContiguous(last_qkv_lora_a_tensor.GetBlockId());
     GetBlockManager()->FreeContiguous(last_qkv_lora_b_tensor.GetBlockId());
 
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.self_attn.o_proj.Plora_A.weight", "empty_o_lora_a_tensor");
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.self_attn.o_proj.Plora_B.weight", "empty_o_lora_b_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.self_attn.o_proj.Plora_A.weight",
+                                               "empty_o_lora_a_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.self_attn.o_proj.Plora_B.weight",
+                                               "empty_o_lora_b_tensor");
     Tensor& last_o_lora_a_tensor = weights_map_["empty_o_lora_a_tensor"];
     Tensor& last_o_lora_b_tensor = weights_map_["empty_o_lora_b_tensor"];
-    PermuteLoraWeight(last_o_lora_a_tensor, last_o_lora_b_tensor, num_layer,
-                      ".self_attn.o_proj.Plora_A.weight", ".self_attn.o_proj.Plora_B.weight");
+    PermuteLoraWeight(last_o_lora_a_tensor, last_o_lora_b_tensor, num_layer, ".self_attn.o_proj.Plora_A.weight",
+                      ".self_attn.o_proj.Plora_B.weight");
     GetBlockManager()->FreeContiguous(last_o_lora_a_tensor.GetBlockId());
     GetBlockManager()->FreeContiguous(last_o_lora_b_tensor.GetBlockId());
 
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.mlp.down_proj.Plora_A.weight", "empty_down_lora_a_tensor");
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.mlp.down_proj.Plora_B.weight", "empty_down_lora_b_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.down_proj.Plora_A.weight",
+                                               "empty_down_lora_a_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.down_proj.Plora_B.weight",
+                                               "empty_down_lora_b_tensor");
     Tensor& last_down_lora_a_tensor = weights_map_["empty_down_lora_a_tensor"];
     Tensor& last_down_lora_b_tensor = weights_map_["empty_down_lora_b_tensor"];
-    PermuteLoraWeight(last_down_lora_a_tensor, last_down_lora_b_tensor, num_layer,
-                     ".mlp.down_proj.Plora_A.weight", ".mlp.down_proj.Plora_B.weight");
+    PermuteLoraWeight(last_down_lora_a_tensor, last_down_lora_b_tensor, num_layer, ".mlp.down_proj.Plora_A.weight",
+                      ".mlp.down_proj.Plora_B.weight");
     GetBlockManager()->FreeContiguous(last_down_lora_a_tensor.GetBlockId());
     GetBlockManager()->FreeContiguous(last_down_lora_b_tensor.GetBlockId());
 
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.mlp.up_proj.Plora_A.weight", "empty_up_lora_a_tensor");
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.mlp.up_proj.Plora_B.weight", "empty_up_lora_b_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.up_proj.Plora_A.weight", "empty_up_lora_a_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.up_proj.Plora_B.weight", "empty_up_lora_b_tensor");
     Tensor& last_up_lora_a_tensor = weights_map_["empty_up_lora_a_tensor"];
     Tensor& last_up_lora_b_tensor = weights_map_["empty_up_lora_b_tensor"];
-    PermuteLoraWeight(last_up_lora_a_tensor, last_up_lora_b_tensor, num_layer,
-                      ".mlp.up_proj.Plora_A.weight", ".mlp.up_proj.Plora_B.weight");
+    PermuteLoraWeight(last_up_lora_a_tensor, last_up_lora_b_tensor, num_layer, ".mlp.up_proj.Plora_A.weight",
+                      ".mlp.up_proj.Plora_B.weight");
     GetBlockManager()->FreeContiguous(last_up_lora_a_tensor.GetBlockId());
     GetBlockManager()->FreeContiguous(last_up_lora_b_tensor.GetBlockId());
 
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.mlp.gate_proj.Plora_A.weight", "empty_gate_lora_a_tensor");
-    tensor_manager_->CreateTensorWithSameShape(
-        "model.layers.0.mlp.gate_proj.Plora_B.weight", "empty_gate_lora_b_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.gate_proj.Plora_A.weight",
+                                               "empty_gate_lora_a_tensor");
+    tensor_manager_->CreateTensorWithSameShape("model.layers.0.mlp.gate_proj.Plora_B.weight",
+                                               "empty_gate_lora_b_tensor");
     Tensor& last_gate_lora_a_tensor = weights_map_["empty_gate_lora_a_tensor"];
     Tensor& last_gate_lora_b_tensor = weights_map_["empty_gate_lora_b_tensor"];
-    PermuteLoraWeight(last_gate_lora_a_tensor, last_gate_lora_b_tensor, num_layer,
-                      ".mlp.gate_proj.Plora_A.weight", ".mlp.gate_proj.Plora_B.weight");
+    PermuteLoraWeight(last_gate_lora_a_tensor, last_gate_lora_b_tensor, num_layer, ".mlp.gate_proj.Plora_A.weight",
+                      ".mlp.gate_proj.Plora_B.weight");
     GetBlockManager()->FreeContiguous(last_gate_lora_a_tensor.GetBlockId());
     GetBlockManager()->FreeContiguous(last_gate_lora_b_tensor.GetBlockId());
 

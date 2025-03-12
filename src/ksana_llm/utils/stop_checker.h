@@ -11,10 +11,9 @@ namespace ksana_llm {
 class StopChecker {
  public:
   // Do increment stop strings check during generation phase to do early stop
-  bool CheckIncrementalStopStrings(const std::shared_ptr<InferRequest> req,
-    const std::shared_ptr<Tokenizer> tokenizer);
+  bool CheckIncrementalStopStrings(const std::shared_ptr<InferRequest> req, const std::shared_ptr<Tokenizer> tokenizer);
 
-    void CheckCompleteStopStrings(const std::shared_ptr<InferRequest> req, const std::shared_ptr<Tokenizer> tokenizer);
+  void CheckCompleteStopStrings(const std::shared_ptr<InferRequest> req, const std::shared_ptr<Tokenizer> tokenizer);
 };
 
 }  // namespace ksana_llm

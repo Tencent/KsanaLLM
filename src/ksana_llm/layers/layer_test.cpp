@@ -114,11 +114,30 @@ TEST_F(LayerTest, AttentionLayerTest) {
   CreateHalfDataTypeTensor(cos_sin_cache_tensor, {(size_t)rotary_embedding, (size_t)max_position_embeddings},
                            GetDataType<half>());
   EXPECT_TRUE(flash_attention_layer
-                  .Init({static_cast<float>(0), static_cast<bool>(false), static_cast<int>(0), static_cast<int>(1),
-                         static_cast<int>(2048), head_num, kv_head_num, size_per_head, stride_size, static_cast<int>(1),
-                         TYPE_FP16, k_scale, v_scale, rotary_embedding, rope_theta, v_head_dim,
-                         qk_rope_head_dim, qk_nope_head_dim, q_lora_rank, kv_lora_rank, is_neox, PositionEncoding::ROPE,
-                         std::any(cos_sin_cache_tensor.GetPtr<void>()), rope_scaling_factor},
+                  .Init({static_cast<float>(0),
+                         static_cast<bool>(false),
+                         static_cast<int>(0),
+                         static_cast<int>(1),
+                         static_cast<int>(2048),
+                         head_num,
+                         kv_head_num,
+                         size_per_head,
+                         stride_size,
+                         static_cast<int>(1),
+                         TYPE_FP16,
+                         k_scale,
+                         v_scale,
+                         rotary_embedding,
+                         rope_theta,
+                         v_head_dim,
+                         qk_rope_head_dim,
+                         qk_nope_head_dim,
+                         q_lora_rank,
+                         kv_lora_rank,
+                         is_neox,
+                         PositionEncoding::ROPE,
+                         std::any(cos_sin_cache_tensor.GetPtr<void>()),
+                         rope_scaling_factor},
                         context, 0)
                   .OK());
 
@@ -169,7 +188,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
   }
   Memcpy(kv_list.GetPtr<void>(), h_kv_list_ptrs.data(), h_kv_list_ptrs.size() * sizeof(void*), MEMCPY_HOST_TO_DEVICE);
 
-#  if defined(ENABLE_FLASH_ATTN_WITH_CACHE)
+  // For blocke_prefill.
   Tensor layer_kv_cache_ptr_tensor;
   CreateTensor(layer_kv_cache_ptr_tensor, {static_cast<uint64_t>(1 + 2)}, TYPE_INT64, 0, MEMORY_HOST);
   int64_t* kv_cache_block_num = layer_kv_cache_ptr_tensor.GetPtr<int64_t>();
@@ -184,7 +203,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
                MEMORY_DEVICE);
   Memcpy(multi_token_request_block_table.GetPtr<void>(), multi_token_request_block_table_host.data(),
          multi_token_request_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
-#  endif
+
   Tensor empty_q_norm_weight;
   Tensor empty_k_norm_weight;
   EXPECT_TRUE(flash_attention_layer
@@ -207,13 +226,10 @@ TEST_F(LayerTest, AttentionLayerTest) {
                           forward_shape,
                           empty_q_norm_weight,
                           empty_k_norm_weight,
-                          flag_tensor
-#  if defined(ENABLE_FLASH_ATTN_WITH_CACHE)
-                          ,
+                          flag_tensor,
                           layer_kv_cache_ptr_tensor,
                           multi_token_request_block_table,
                           input_len,
-#  endif
                       },
                       output_tensors)
                   .OK());
@@ -234,11 +250,11 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          v_scale,
                          rotary_embedding,
                          rope_theta,
-                         static_cast< uint32_t>(0),
-                         static_cast< uint32_t>(0),
-                         static_cast< uint32_t>(0),
-                         static_cast< uint32_t>(0),
-                         static_cast< uint32_t>(0),
+                         static_cast<uint32_t>(0),
+                         static_cast<uint32_t>(0),
+                         static_cast<uint32_t>(0),
+                         static_cast<uint32_t>(0),
+                         static_cast<uint32_t>(0),
                          is_neox,
                          PositionEncoding::ROPE,
                          std::any(cos_sin_cache_tensor.GetPtr<void>()),
