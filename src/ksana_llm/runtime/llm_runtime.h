@@ -77,7 +77,11 @@ class LlmRuntime {
       std::unordered_map<ModelInstance *, std::unordered_map<InferStage, std::vector<ForwardRequest>>> &grouped_reqs,
       bool epilogue);
 
-  void CollectNewTokens(std::vector<std::shared_ptr<InferRequest>> &reqs);
+  void DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>> &reqs);
+
+  void HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>> &reqs);
+
+  void MTPForward(std::vector<std::shared_ptr<InferRequest>> &reqs);
 
   void GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>> &reqs);
 

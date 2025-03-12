@@ -461,7 +461,7 @@ class FixPrefixTestCase {
           env_simulator_->InitRequest(info.req_id, info.input_token_num, info.expect_output_token_num, info.req, seeds);
     }
 
-    tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 10);
+    tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 20);
   }
 
  private:

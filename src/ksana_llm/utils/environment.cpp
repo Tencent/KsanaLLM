@@ -417,6 +417,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.split_fuse_token_num", 0);
   batch_scheduler_config_.enable_speculative_decoding = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_speculative_decoding", false);
+  batch_scheduler_config_.enable_mtp_module =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_mtp_module", false);
 
   // Read block manager config.
   block_manager_config_.host_allocator_config.block_token_num =
@@ -842,5 +844,7 @@ bool Environment::IsPrefixCachingEnabled() { return cache_manager_config_.enable
 bool Environment::IsFlexibleCachingEnabled() { return cache_manager_config_.min_flexible_cache_num > 0; }
 
 bool Environment::IsSpeculativeDecodingEnabled() { return batch_scheduler_config_.enable_speculative_decoding; }
+
+bool Environment::IsMTPEnabled() { return batch_scheduler_config_.enable_mtp_module; }
 
 }  // namespace ksana_llm

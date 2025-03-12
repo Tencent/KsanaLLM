@@ -117,23 +117,23 @@ bool Trie::DfsDelete(Node* node, const size_t target_node_num) {
 
 void Trie::Prune(const size_t max_nodes) { DfsDelete(&root_, max_nodes); }
 
-void TrieGenerator::GenerateDraft(InferRequest& req) {
-  const size_t usable_length =
-      req.forwarding_tokens.size() - req.forwarding_tokens_draft_num + req.accepted_tokens.size();
+void TrieGenerator::GenerateDraft(const std::vector<int>& input_tokens, int step, int suggested_draft_num,
+                                  std::vector<int>& draft_tokens) {
+  KLLM_CHECK(input_tokens.size() >= 1);
+  const size_t usable_length = input_tokens.size() - 1 /* one generated_token */;
   size_t update_begin = 0;
-  if (req.step > 1 && usable_length + kStepGenerateTokenNum > kMaxDepth) {
+  if (step > 1 && usable_length + kStepGenerateTokenNum > kMaxDepth) {
     update_begin = usable_length - kMaxDepth + kStepGenerateTokenNum;
   }
 
   // TODO(lijiajieli): avoid copy
   thread_local std::vector<int> tokens;
-  tokens.assign(req.forwarding_tokens.begin() + update_begin, req.forwarding_tokens.begin() + usable_length);
-  tokens.emplace_back(req.generated_token);
-
+  KLLM_CHECK(input_tokens.size() >= update_begin);
+  tokens.assign(input_tokens.begin() + update_begin, input_tokens.end());
   Update(tokens, update_begin, tokens.size());
 
   std::vector<size_t> depth_result;  // not use now
-  Predict(tokens, 0, tokens.size(), req.suggested_draft_num, req.draft_tokens, depth_result);
+  Predict(tokens, 0, tokens.size(), suggested_draft_num, draft_tokens, depth_result);
 }
 
 void TrieGenerator::Update(const std::vector<int>& token, const size_t begin, const size_t end) {

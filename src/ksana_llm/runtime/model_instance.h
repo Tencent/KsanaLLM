@@ -53,6 +53,9 @@ class ModelInstance {
   // Get the base ptr of model's logits buf.
   std::vector<float*> GetLogitsPtr();
 
+  // Get the tensors of model's hidden states.
+  std::vector<Tensor> GetHiddenTensors();
+
   const ModelConfig& GetModelConfig() { return model_config_; }
 
   size_t GetMaxTokenNum() { return model_config_.max_token_num; }

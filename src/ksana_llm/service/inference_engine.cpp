@@ -182,6 +182,13 @@ Status InferenceEngine::Initialize() {
     auto draft_generator = std::make_shared<TrieGenerator>();
     llm_runtime_->SetDraftGenerator(draft_generator);
   }
+
+  // create mtp module
+  if (batch_scheduler_config.enable_mtp_module) {
+    // TODO(TJ): create mtp_module
+    // auto mtp_generator = std::make_shared<MTPModule>();
+    // llm_runtime_->SetMTPGenerator(mtp_generator);
+  }
 #endif
 
   batch_manager_->SetBatchScheduler(batch_scheduler_);

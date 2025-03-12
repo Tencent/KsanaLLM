@@ -40,7 +40,9 @@ class TrieGenerator : public DraftGeneratorInterface {
  public:
   TrieGenerator() {}
   ~TrieGenerator() {}
-  void GenerateDraft(InferRequest& req) override;
+
+  void GenerateDraft(const std::vector<int>& input_tokens, int step, int suggested_draft_num,
+                     std::vector<int>& draft_tokens) override;
 
  private:
   void Update(const std::vector<int>& token, const size_t begin, const size_t end);

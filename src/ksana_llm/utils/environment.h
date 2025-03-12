@@ -241,6 +241,7 @@ struct BatchSchedulerConfig {
   size_t split_fuse_token_num = 0;
 
   bool enable_speculative_decoding = false;
+  bool enable_mtp_module = false;
 };
 
 struct AllocatorConfig {
@@ -396,6 +397,8 @@ class Environment {
   bool IsFlexibleCachingEnabled();
 
   bool IsSpeculativeDecodingEnabled();
+
+  bool IsMTPEnabled();
 
   // Get the config of block manager.
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);

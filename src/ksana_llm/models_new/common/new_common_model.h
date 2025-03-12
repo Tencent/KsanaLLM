@@ -56,6 +56,9 @@ struct NewModelRunConfig {
 
   // Use pre-norm or post-norm.
   NewLayerNormPosition layernorm_position = NewLayerNormPosition::PRE_NORM;
+
+  // If prepare return hidden states
+  bool return_hidden_states = false;
 };
 
 // A common implement of transformer based model.
@@ -69,6 +72,8 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   void InitRunConfig(const NewModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
   float* GetLogitsPtr() override;
+
+  Tensor GetHiddenTensor() override;
 
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942

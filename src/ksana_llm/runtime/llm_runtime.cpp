@@ -100,6 +100,7 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.span_context = req_ptr->span_context;
     forward_req.timestamp_in_ms = req_ptr->timestamp_in_ms;
     forward_req.req_ctx = req_ptr->req_ctx;
+    forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
 #if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
     // NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
     // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
@@ -195,6 +196,7 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.prefix_cache_blocks_number = req_ptr->prefix_cache_blocks_number;
     forward_req.is_cudagraph_capture_request = false;
     forward_req.timestamp_in_ms = 0;
+    // forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
 #if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
     uint32_t layer_num = req_ptr->model_instance->GetLayerNum();
     size_t rank_num = req_ptr->kv_cache_blocks.size();
@@ -379,41 +381,98 @@ Status LlmRuntime::Sampling(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   return result_status;
 }
 
-void LlmRuntime::CollectNewTokens(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   for (auto& req : reqs) {
     if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
-      KLLM_LOG_ERROR << fmt::format("req {} sampling_result_tokens.size = {}, draft_tokens.size = {}", req->req_id,
-                                    req->sampling_result_tokens.size(), req->draft_tokens.size());
+      KLLM_LOG_ERROR << fmt::format(
+          "req {} sampling_result_tokens.size = {}, mtp_draft_tokens.size = {}, trie_draft_tokens.size = {}",
+          req->req_id, req->sampling_result_tokens.size(), req->draft_tokens.mtp.size(), req->draft_tokens.trie.size());
       continue;
     }
 
     // Check which tokens are predicted correctly.
     size_t draft_hit_num = 0;
-    for (size_t i = 0; i < req->draft_tokens.size(); ++i) {
-      if (req->sampling_result_tokens[i] != req->draft_tokens[i]) {
+    req->accepted_tokens.clear();
+    std::vector<int> draft_tokens = req->draft_tokens.GetDraftTokens();
+    for (size_t i = 0; i < draft_tokens.size(); ++i) {
+      if (req->sampling_result_tokens[i] != draft_tokens[i]) {
         break;
       }
       // stop if stop token
       if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
-                    req->draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
+                    draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
         break;
       }
       ++draft_hit_num;
     }
-    req->accepted_tokens.swap(req->draft_tokens);
+    req->accepted_tokens.swap(draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);
     req->generated_token = req->sampling_result_tokens[draft_hit_num];  // only kStepGenerateTokenNum(1) token now
     req->sampling_result_tokens.clear();
+    req->draft_tokens.clear();
+  }
+}
+
+void LlmRuntime::HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+  size_t buf_offset_in_bytes = 0;
+  for (auto& req : reqs) {
+    // hidden_states do not contain kvcache tokens, shape: [result_tokens_size, hidden_size]
+    auto hidden_tesnors = req->GetHiddenTensors();
+    KLLM_CHECK_WITH_INFO(hidden_tesnors.size() == 1, "only one model instance now");
+    Tensor& hidden_tesnor = hidden_tesnors[0];
+    auto dtype_bytes = GetTypeSize(hidden_tesnor.dtype);
+    KLLM_CHECK_WITH_INFO(hidden_tesnor.shape.size() == 2,
+                         FormatStr("hidden_tesnor(shape size=%d) must be 2d tensor", hidden_tesnor.shape.size()));
+    int hidden_size = hidden_tesnor.shape[1];
+
+    size_t result_tokens_size = req->forwarding_tokens.size() - req->kv_cached_token_num;
+    size_t accepted_tokens_size = req->accepted_tokens.size();
+    size_t save_hidden_tokens = accepted_tokens_size + 1 /*always has one generated token*/;
+    KLLM_CHECK_WITH_INFO(
+        accepted_tokens_size < result_tokens_size,
+        FormatStr("accepted_tokens_size=%d must < result_tokens_size=%d", accepted_tokens_size, result_tokens_size));
+
+    size_t total_bytes = hidden_tesnor.GetTotalBytes();
+    KLLM_CHECK_WITH_INFO(buf_offset_in_bytes + save_hidden_tokens * hidden_size * dtype_bytes <= total_bytes,
+                         FormatStr("req buffer total size must <= (total_bytes=%d): buf_offset_in_bytes=%d, "
+                                   "save_hidden_tokens=%d, hidden_size=%d, dtype_bytes=%d",
+                                   total_bytes, buf_offset_in_bytes, save_hidden_tokens, hidden_size, dtype_bytes));
+    // get the accepted hidden to the result buffer
+    void* current_ptr_offset = hidden_tesnor.template GetPtr<void>() + buf_offset_in_bytes;
+    std::vector<size_t> accepted_hidden_states_shape = {save_hidden_tokens, hidden_size};
+    Tensor accepted_hidden_states(hidden_tesnor.device, hidden_tesnor.dtype, accepted_hidden_states_shape,
+                                  current_ptr_offset, {hidden_size}, hidden_tesnor.data_format);
+
+    req->accepted_hidden_states = accepted_hidden_states;
+    buf_offset_in_bytes += result_tokens_size * hidden_size * dtype_bytes;
+  }
+}
+
+void LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+  for (auto& req : reqs) {
+    req->draft_tokens.mtp.clear();
+    // TODO(TJ): use mtp module
+    // if (mtp_module_ != nullptr){
+    //   req->draft_tokens.mtp = mtp_module_->Forward(req->generated_token, req->accepted_hidden_states);
+    // }
   }
 }
 
 void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   for (auto& req : reqs) {
-    // TODO(lijiajieli): get draft from MTP result
-
     // generate draft by trie
     if (draft_generator_ != nullptr) {
-      draft_generator_->GenerateDraft(*req);
+      std::vector<int> tokens;
+      tokens.reserve(req->forwarding_tokens.size() - req->forwarding_tokens_draft_num + req->accepted_tokens.size() +
+                     1 /*generated_token*/ + req->draft_tokens.mtp.size());
+
+      tokens.insert(tokens.end(), req->forwarding_tokens.begin(),
+                              req->forwarding_tokens.end() - req->forwarding_tokens_draft_num);
+      tokens.insert(tokens.end(), req->accepted_tokens.begin(), req->accepted_tokens.end());
+      tokens.push_back(req->generated_token);
+      tokens.insert(tokens.end(), req->draft_tokens.mtp.begin(), req->draft_tokens.mtp.end());
+
+      draft_generator_->GenerateDraft(tokens, req->step, req->suggested_draft_num, req->draft_tokens.trie);
     }
   }
 }
@@ -472,8 +531,11 @@ Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
   // Sampling only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
     Sampling(schedule_output->running_reqs);
-    CollectNewTokens(schedule_output->running_reqs);
-    // MTP->Forward(xxx);
+    DraftTokenFilter(schedule_output->running_reqs);
+    if (batch_schedule_config_.enable_mtp_module) {
+      HiddenStateFilter(schedule_output->running_reqs);
+      MTPForward(schedule_output->running_reqs);
+    }
     GenerateDraftToken(schedule_output->running_reqs);
   }
 

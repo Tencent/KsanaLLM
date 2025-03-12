@@ -57,6 +57,8 @@ struct ModelRunConfig {
   bool is_graph_mode = false;
   // Use no_norm or re_norm.
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;
+  // If prepare return hidden states
+  bool return_hidden_states = false;
 };
 
 // A common implement of transformer based model.
@@ -70,6 +72,8 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
   void InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
   float* GetLogitsPtr() override;
+
+  Tensor GetHiddenTensor() override;
 
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942

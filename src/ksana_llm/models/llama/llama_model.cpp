@@ -23,6 +23,11 @@ float* LlamaModel<T>::GetLogitsPtr() {
 }
 
 template <typename T>
+Tensor LlamaModel<T>::GetHiddenTensor() {
+  return common_model_->GetHiddenTensor();
+}
+
+template <typename T>
 Status LlamaModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                               std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
   return common_model_->Forward(base_weight, forward_reqs, epilogue);

@@ -22,29 +22,14 @@ class DraftGeneratorTest : public testing::Test {
 };
 
 TEST_F(DraftGeneratorTest, BasicTest) {
-  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
-  ksana_python_input->model_name = "schedule_output_test";
-  ksana_python_input->input_tokens = {1001, 1003, 1005};
-  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
-  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
-  InferRequest infer_req(request, 0);
-  infer_req.req_id = 123;
-  infer_req.model_name = "schedule_output_test";
-  infer_req.output_tokens = {1001, 1003, 1005};
-  infer_req.infer_stage = InferStage::STAGE_CONTEXT;
-  infer_req.step = 0;
-  infer_req.kv_cache_blocks = {{101, 103, 105}, {101, 103, 105}};
-  infer_req.is_use_prefix_cache = false;
-  infer_req.prefix_cache_len = 10;
-  infer_req.prefix_cache_blocks_number = 12;
-  infer_req.forwarding_tokens_draft_num = 0;
-  infer_req.suggested_draft_num = 16;
-  infer_req.forwarding_tokens = {1001, 1003, 1005, 1, 2, 3};
-  infer_req.generated_token = 2;
+  std::vector<int> input_tokens = {1001, 1003, 1005, 1, 2, 3, 2};
+  int step = 0;
+  int suggested_draft_num = 16;
+  std::vector<int> draft_tokens;
 
   TrieGenerator draft_generator;
-  draft_generator.GenerateDraft(infer_req);
-  EXPECT_EQ(2, infer_req.draft_tokens.size());
-  EXPECT_EQ(3, infer_req.draft_tokens[0]);
-  EXPECT_EQ(2, infer_req.draft_tokens[1]);
+  draft_generator.GenerateDraft(input_tokens, step, suggested_draft_num, draft_tokens);
+  EXPECT_EQ(2, draft_tokens.size());
+  EXPECT_EQ(3, draft_tokens[0]);
+  EXPECT_EQ(2, draft_tokens[1]);
 }

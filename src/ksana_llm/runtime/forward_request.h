@@ -57,6 +57,9 @@ struct ForwardRequest {
   std::vector<float*> logits_buf;
   size_t logits_offset;
 
+  // The accepted hidden states for mtp input
+  Tensor* accepted_hidden_states_ptr = nullptr;
+
   // The kv cache addresses, for every device.
   std::vector<std::vector<void*>> kv_cache_ptrs;
 

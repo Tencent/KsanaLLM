@@ -110,6 +110,14 @@ std::vector<float*> ModelInstance::GetLogitsPtr() {
   return results;
 }
 
+std::vector<Tensor> ModelInstance::GetHiddenTensors() {
+  std::vector<Tensor> results;
+  for (auto& model : models_) {
+    results.emplace_back(model->GetHiddenTensor());
+  }
+  return results;
+}
+
 std::vector<Status> ModelInstance::Forward(std::shared_ptr<WorkerGroup> worker_group, InferStage stage,
                                            std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
   std::vector<Status> results;

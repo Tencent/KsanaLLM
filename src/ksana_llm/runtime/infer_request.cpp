@@ -96,6 +96,7 @@ void InferRequest::NotifyStep() {
 }
 
 std::vector<float *> InferRequest::GetLogitsPtr() { return model_instance->GetLogitsPtr(); }
+std::vector<Tensor> InferRequest::GetHiddenTensors() { return model_instance->GetHiddenTensors(); }
 
 std::vector<std::vector<void *>> InferRequest::GetBlockPtrs() {
   std::vector<std::vector<void *>> block_ptrs;

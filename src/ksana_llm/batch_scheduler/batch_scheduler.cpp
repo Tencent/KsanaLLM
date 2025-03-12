@@ -95,7 +95,10 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
   if (batch_state_->waiting_buffer_queue.size() + infer_request_group.size() >
       batch_scheduler_config_.max_waiting_queue_len) {
     std::shared_ptr<InferRequest>& infer_request = infer_request_group[0];
-    KLLM_LOG_DEBUG << "waiting queue is full, req " << infer_request->req_id << " failed.";
+    KLLM_LOG_ERROR << "waiting queue is full, req " << infer_request->req_id << " failed."
+                   << " waiting queue size: " << batch_state_->waiting_buffer_queue.size()
+                   << ", max_waiting_queue_len: " << batch_scheduler_config_.max_waiting_queue_len
+                   << ", infer_request_group_size: " << infer_request_group.size();
 
     auto finish_status = Status(RET_EXCEED_CAPACITY, "waiting queue is full.");
     infer_request->finish_status = finish_status;

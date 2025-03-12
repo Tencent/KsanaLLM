@@ -29,6 +29,8 @@ class BaseModel {
   // The output logits pointer on device, used by sampler to avoid memory copy.
   virtual float* GetLogitsPtr() = 0;
 
+  virtual Tensor GetHiddenTensor() = 0;
+
   // Implement this method if cuda graph is used.
   virtual Status WarmUpCudaGraph() { return Status(); }
 

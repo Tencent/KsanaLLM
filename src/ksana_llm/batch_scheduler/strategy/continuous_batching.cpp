@@ -351,7 +351,8 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     req->NotifyStep();
 
     // append draft tokens
-    req->forwarding_tokens.insert(req->forwarding_tokens.end(), req->draft_tokens.begin(), req->draft_tokens.end());
+    std::vector<int> draft_tokens = req->draft_tokens.GetDraftTokens();
+    req->forwarding_tokens.insert(req->forwarding_tokens.end(), draft_tokens.begin(), draft_tokens.end());
     req->forwarding_tokens_draft_num = req->draft_tokens.size();
     req->sampling_token_num =
         req->logits_custom_length > 0 ? req->logits_custom_length : req->draft_tokens.size() + kStepGenerateTokenNum;

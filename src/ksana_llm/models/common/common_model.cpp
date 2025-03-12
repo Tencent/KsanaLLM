@@ -46,6 +46,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
   model_run_config_ = model_run_config;
 
+  // Note: better get return_hidden_states flag from RunConfig
+  model_run_config_.return_hidden_states = Singleton<Environment>::GetInstance()->IsMTPEnabled();
+
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
 
   vocab_size_ = model_config_.vocab_size;
@@ -196,7 +199,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
     STATUS_CHECK_FAILURE(CreateTensor(cpu_tokens_emb_tensor_, {model_input_->input_ids.shape[0] * hidden_units},
                                       model_input_->input_ids.dtype, rank_, MemoryDevice::MEMORY_HOST));
   }
-  model_output_ = std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_);
+  model_output_ =
+      std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
+                                    model_run_config_.return_hidden_states, max_token_num * hidden_units, weight_type);
 
   // Model communicator is only required when tp size is greater than 1.
   if (tensor_para_size > 1) {
@@ -265,6 +270,11 @@ template <typename T>
 float* CommonModel<T>::GetLogitsPtr() {
   GetBlockManager()->SetDeviceId(rank_);
   return model_output_->logits_tensor.GetPtr<float>();
+}
+
+template <typename T>
+Tensor CommonModel<T>::GetHiddenTensor() {
+  return model_output_->hidden_states_tensor;
 }
 
 template <typename T>
@@ -1019,6 +1029,13 @@ Status CommonModel<T>::LayerForward(std::shared_ptr<ksana_llm::BaseWeight>& base
 template <typename T>
 Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                               std::vector<ForwardRequest>& forward_reqs) {
+  if (model_run_config_.return_hidden_states && context_->IsStandalone() && context_->IsChief()) {
+    model_output_->hidden_states_tensor.shape = residual_buffer_[0].shape;
+    model_output_->hidden_states_tensor.dtype = residual_buffer_[0].dtype;
+    Memcpy(model_output_->hidden_states_tensor.GetPtr<void>(), residual_buffer_[0].template GetPtr<void>(),
+           residual_buffer_[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
+  }
+
   bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
 
   // Copy to residual_buffer_ if in distributed mode and as master node.
