@@ -39,6 +39,9 @@ class HunyuanLargeTest : public testing::Test {
     env->GetBlockManagerConfig(block_manager_config);
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
+    block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
+    block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
+
     block_manager = new BlockManager(block_manager_config, context_);
     block_manager->PreAllocateBlocks();
     SetBlockManager(block_manager);

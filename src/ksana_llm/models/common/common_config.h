@@ -9,12 +9,13 @@
 namespace ksana_llm {
 
 inline void PrepareCommonModelAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {
-  model_config.head_num = config_json.at("num_attention_heads");
+  // Use llama-7B config as default values
+  model_config.head_num = config_json.value("num_attention_heads", 32);
   model_config.num_key_value_heads = config_json.value("num_key_value_heads", model_config.head_num);
-  model_config.inter_size = config_json.at("intermediate_size");
-  model_config.vocab_size = config_json.at("vocab_size");
-  model_config.num_layer = config_json.at("num_hidden_layers");
-  model_config.hidden_units = config_json.at("hidden_size");
+  model_config.inter_size = config_json.value("intermediate_size", 11008);
+  model_config.vocab_size = config_json.value("vocab_size", 32000);
+  model_config.num_layer = config_json.value("num_hidden_layers", 32);
+  model_config.hidden_units = config_json.value("hidden_size", 4096);
   model_config.rope_theta = config_json.value("rope_theta", 10000.0f);
   model_config.layernorm_eps = config_json.value("rms_norm_eps", 1e-6);
   model_config.layernorm_eps = config_json.value("layer_norm_epsilon", model_config.layernorm_eps);

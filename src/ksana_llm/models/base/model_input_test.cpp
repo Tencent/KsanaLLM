@@ -40,6 +40,8 @@ class ModelInputTest : public testing::Test {
     env->InitializeBlockManagerConfig();
     BlockManagerConfig& block_manager_config = env->block_manager_config_;
     block_manager_config.block_host_memory_factor = 0.0;
+    block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
+    block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
     block_manager_ = std::make_unique<BlockManager>(block_manager_config, context);
     SetBlockManager(block_manager_.get());
 

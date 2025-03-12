@@ -128,6 +128,12 @@ void RandomGPUBuffer(T* data_ptr, size_t n_elems, const float max_val = 1.0f, co
 template <typename T_INPUT, typename T_STEP>
 void InvokeRange(T_INPUT* output, T_INPUT start, int32_t nstep, T_STEP step, cudaStream_t stream);
 
+template <typename T>
+void ResetGPUBufferWithStep(T* data_ptr, size_t n_elems,
+                            const float max_val = 1.0f,
+                            const float min_val = -1.0f,
+                            const float val_step = 0.000001f);
+
 typedef struct __align__(4) {
   half x, y, z, w;
 } half4;

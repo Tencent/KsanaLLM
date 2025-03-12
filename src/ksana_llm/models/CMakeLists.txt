@@ -34,19 +34,6 @@ add_library(models STATIC ${models_SRCS})
 target_link_libraries(models PUBLIC block_manager layers samplers runtime data_hub "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
-file(GLOB_RECURSE models_test_SRCS
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/*test.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/*test.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_mla/*test.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/*test.cpp
-  ${PROJECT_SOURCE_DIR}/tests/test.cpp)
-if(WITH_ACL)
-  # TODO(karlluo): NPU support MLA and MOE
-  list(FILTER models_test_SRCS EXCLUDE REGEX ".*common_mla/.*test.cpp")
-  list(FILTER models_test_SRCS EXCLUDE REGEX ".*common_moe/.*test.cpp")
-endif()
-message(STATUS "models_test_SRCS: ${models_test_SRCS}")
-
 if(WITH_STANDALONE_TEST)
   set(MODELS_TEST_DEPS models runtime data_hub)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
@@ -57,8 +44,13 @@ if(WITH_STANDALONE_TEST)
     set(MODELS_TEST_LIBS "")
   endif()
   # 调用 cpp_test
-  cpp_test(models_test SRCS ${models_test_SRCS} ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(model_input_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/model_input_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  if(WITH_CUDA)
+    cpp_test(common_mla_model_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_mla/common_mla_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(common_moe_model_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/common_moe_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  endif()
 endif()
 
 if(WITH_CUDA)
