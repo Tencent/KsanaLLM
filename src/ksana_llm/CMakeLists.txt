@@ -30,7 +30,6 @@ add_subdirectory(cpp)
 
 add_library(ksana_llm_libs INTERFACE)
 target_link_libraries(ksana_llm_libs INTERFACE
-  kernels
   layers
   layers_pt
   models
@@ -47,6 +46,7 @@ target_link_libraries(ksana_llm_libs INTERFACE
   runtime
   endpoints
   samplers
+  kernels
   profiler
   loguru
   gflags

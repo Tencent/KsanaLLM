@@ -13,6 +13,7 @@
 #include "ksana_llm/periphery/version_reporter.h"
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/runtime/draft_generator/trie_generator.h"
+#include "ksana_llm/runtime/weight_instance.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/ret_code.h"
@@ -143,10 +144,14 @@ Status InferenceEngine::Initialize() {
   // Register model instance.
   for (auto &[model_name, model_config] : model_configs) {
     // Update pipeline_config first, and then load model.
-    std::shared_ptr<ModelInstance> model_instance = std::make_shared<ModelInstance>(model_config, context_);
+    std::shared_ptr<WeightInstanceInterface> weight_instance = std::make_shared<WeightInstance>(model_config, context_);
+    weight_instance->Load();
+    std::shared_ptr<ModelInstance> model_instance =
+        std::make_shared<ModelInstance>(model_config, context_, weight_instance);
     model_instance->Load();
 
     // Register model instance.
+    weight_instances_.push_back(weight_instance);
     model_instances_.push_back(model_instance);
     batch_manager_->RegisterModelInstance(model_instance);
 
@@ -435,6 +440,9 @@ Status InferenceEngine::Stop() {
 
   // Clear model instance.
   ModelInstance::Reset();
+
+  // Clear weights after model instances are cleared
+  weight_instances_.clear();
 
   if (Singleton<Environment>::GetInstance()->IsReportVersion()) {
     KLLM_LOG_INFO << "Stop version reporter.";

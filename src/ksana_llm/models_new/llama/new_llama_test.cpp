@@ -16,7 +16,7 @@
 
 using namespace ksana_llm;
 
-// 定义一个 LlamaTest 类,继承自 testing::Test
+// 定义一个 NewLlamaTest 类,继承自 testing::Test
 class NewLlamaTest : public testing::Test {
  protected:
   void SetUp() override {

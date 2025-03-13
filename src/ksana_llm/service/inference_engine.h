@@ -9,6 +9,7 @@
 #include "ksana_llm/cache_manager/cache_manager_interface.h"
 #include "ksana_llm/distributed/distributed_coordinator.h"
 #include "ksana_llm/runtime/llm_runtime.h"
+#include "ksana_llm/runtime/weight_instance_inferface.h"
 #include "ksana_llm/utils/channel.h"
 #include "ksana_llm/utils/status.h"
 
@@ -76,6 +77,8 @@ class InferenceEngine {
 
   // The model instances this service support.
   std::vector<std::shared_ptr<ModelInstance>> model_instances_;
+
+  std::vector<std::shared_ptr<WeightInstanceInterface>> weight_instances_;
 
   // Whether the handle loop terminated.
   std::atomic<bool> terminated_ = false;
