@@ -79,6 +79,10 @@ Status InferenceEngine::Initialize() {
     Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
     pipeline_config.lower_layer_idx = 0;
     pipeline_config.upper_layer_idx = model_config.num_layer - 1;
+    if (model_config.num_nextn_predict_layers != 0) {
+      pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
+      pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+    }
     Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
     KLLM_LOG_INFO << "InferenceEngine Set layer range:[" << pipeline_config.lower_layer_idx << ", "
                   << pipeline_config.upper_layer_idx << "].";

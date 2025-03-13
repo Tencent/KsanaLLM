@@ -524,6 +524,11 @@ Status ControlChannel::SynchronizeNodeLayers() {
     // update master pipeline config.
     pipeline_config.lower_layer_idx = 0;
     pipeline_config.upper_layer_idx = quotient - 1;
+    // only master node do nextn predict
+    if (model_config.num_nextn_predict_layers != 0) {
+      pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
+      pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+    }
     pipeline_config.downstream_host = rank_data_nodes_[1].host;
     pipeline_config.downstream_port = rank_data_nodes_[1].port;
     env_->SetPipelineConfig(pipeline_config);

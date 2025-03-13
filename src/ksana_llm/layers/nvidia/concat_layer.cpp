@@ -35,9 +35,9 @@ Status ConcatLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::ve
   output.shape = input_a.shape;
   output.shape[concat_dim] = input_a.shape[concat_dim] + input_b.shape[concat_dim];
 
-  const size_t outer_dim_size =
-      std::accumulate(output.shape.begin() + concat_dim + 1, output.shape.end(), 1, std::multiplies<>());
   const size_t inner_dim_size =
+      std::accumulate(output.shape.begin() + concat_dim + 1, output.shape.end(), 1, std::multiplies<>());
+  const size_t outer_dim_size =
       std::accumulate(output.shape.begin(), output.shape.begin() + concat_dim, 1, std::multiplies<>());
   Concat<T>(reinterpret_cast<const void*>(input_a.GetPtr<void>()),
             reinterpret_cast<const void*>(input_b.GetPtr<void>()), input_a.shape[concat_dim], input_b.shape[concat_dim],

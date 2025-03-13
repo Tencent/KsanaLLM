@@ -15,6 +15,7 @@ inline void PrepareCommonModelAttributes(const nlohmann::json &config_json, Mode
   model_config.inter_size = config_json.value("intermediate_size", 11008);
   model_config.vocab_size = config_json.value("vocab_size", 32000);
   model_config.num_layer = config_json.value("num_hidden_layers", 32);
+  model_config.num_nextn_predict_layers = config_json.value("num_nextn_predict_layers", 0);
   model_config.hidden_units = config_json.value("hidden_size", 4096);
   model_config.rope_theta = config_json.value("rope_theta", 10000.0f);
   model_config.layernorm_eps = config_json.value("rms_norm_eps", 1e-6);

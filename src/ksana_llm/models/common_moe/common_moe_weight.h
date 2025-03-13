@@ -37,17 +37,13 @@ class CommonMoeWeight : virtual public CommonWeight<T> {
   using CommonWeight<T>::quant_weight_slover_;
 
   using CommonWeight<T>::pipeline_config_;
+  using CommonWeight<T>::required_layer_idx_;
 
  private:
   Status GetExpertsIdx(const std::string& expert_name);
-
-  Status PermuteGatingWeight(Tensor& last_gating_tensor, const int num_layer);
-
-  Status ConvertShareMLPWeight(const int num_layers, bool is_weight_scale);
-  Status PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor, const int num_layer,
-                               bool is_weight_scale);
-  size_t first_k_dense_replace_;
-  size_t permute_idx_;
+  Status PermuteGatingWeight(Tensor& last_gating_tensor);
+  Status ConvertShareMLPWeight(bool is_weight_scale);
+  Status PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor, bool is_weight_scale);
   int layer_idx_;
   int expert_idx_;
 };

@@ -29,41 +29,40 @@ class QuantWeight {
   bool FilterOutQuantWeight(const std::string& tensor_name);
 
   // Group weight conversion for weight transformation, partitioning, transposition, etc.
-  Status ConvertGroupTensor(int hidden_units, int inter_size, int num_layer);
+  Status ConvertGroupTensor(int hidden_units, int inter_size);
 
   // Load the weight if it is a quantized weight.
   // Currently, for q/k/v, they are loaded separately first,
   // then merged into qkv in ConvertGroupTensor, and finally q/k/v are deleted.
   // This is because weight layout conversion requires individual weight processing.
-  bool LoadQuantWeight(std::string& tensor_name, std::vector<size_t>& weight_shape, DataType& weight_data_type,
+  bool LoadQuantWeight(const std::string& tensor_name, std::vector<size_t>& weight_shape, DataType& weight_data_type,
                        void* weight_ptr);
 
 #ifdef ENABLE_FP8
   // Copy scale from weights_loader_ to weights_map_
-  bool LoadFp8E4m3Scale(std::string& tensor_name, std::vector<size_t>& weight_shape, DataType& weight_data_type,
+  bool LoadFp8E4m3Scale(const std::string& tensor_name, std::vector<size_t>& weight_shape, DataType& weight_data_type,
                         void* weight_ptr);
-  bool LoadMlaFp8E4m3BlockWiseScale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+  bool LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                     DataType& weight_data_type, void* weight_ptr);
-  bool LoadMoeFp8E4m3BlockWiseScale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+  bool LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                     DataType& weight_data_type, void* weight_ptr);
 
-#ifdef ENABLE_FP8_TORCH
-  Status ProcessMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer);
-#endif
+#  ifdef ENABLE_FP8_TORCH
+  Status ProcessMlaFp8E4m3BlockWiseScaleOfWeight();
+#  endif
   // Bind scale to weight
-  Status BindFp8E4m3Scale(const int num_layer, const int num_heads, const int num_kv_heads);
-  Status BindFp8E4m3ScaleOfProjWeight(std::string name, const int num_layer);
-  Status BindFp8E4m3ScaleOfQkvWeight(std::string name, const int num_layer, const int num_heads,
-                                     const int num_kv_heads);
+  Status BindFp8E4m3Scale(const int num_heads, const int num_kv_heads);
+  Status BindFp8E4m3ScaleOfProjWeight(const std::string& name);
+  Status BindFp8E4m3ScaleOfQkvWeight(const std::string& name, const int num_heads, const int num_kv_heads);
   // Bind fp8-blockwise scale to weight
-  Status BindMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer);
-  Status BindMoeFp8E4m3BlockWiseScaleOfWeight(const int num_layer);
+  Status BindMlaFp8E4m3BlockWiseScaleOfWeight();
+  Status BindMoeFp8E4m3BlockWiseScaleOfWeight();
 
   Status GetMaxScaleOfQkv(float* q_scale, float* k_scale, float* v_scale, float* qkv_scale);
 
-  Status ConvertFp8E4m3Tensor(std::string& weight_name, DataType quant_type);
+  Status ConvertFp8E4m3Tensor(const std::string& weight_name, DataType quant_type);
 
-  Status ConvertFp8E4m3(const int num_layer);
+  Status ConvertFp8E4m3();
 #endif
 
  private:

@@ -36,17 +36,17 @@ class CommonMlaWeight : virtual public CommonWeight<T> {
   using CommonWeight<T>::quant_weight_slover_;
 
   using CommonWeight<T>::pipeline_config_;
+  using CommonWeight<T>::required_layer_idx_;
 
  private:
-  Status PermuteQaWeight(Tensor& last_q_a_proj_tensor, const int num_layer, bool is_weight_scale);
-  Status PermuteQbNopeWeight(Tensor& last_q_b_nope_tensor, const int num_layer, bool is_weight_scale);
-  Status PermuteQbRopeWeight(Tensor& last_q_b_rope_tensor, const int num_layer, bool is_weight_scale);
-  Status PermuteKVaLoraWeight(Tensor& last_kv_a_lora_tensor, const int num_layer, bool is_weight_scale);
-  Status PermuteKVaRopeWeight(Tensor& last_kv_a_rope_tensor, const int num_layer, bool is_weight_scale);
-  Status PermuteKVbNopeWeight(Tensor& last_kv_b_nope_tensor, const int num_layer, bool is_weight_scale);
-  Status PermuteVHeadWeight(Tensor& last_v_head_tensor, const int num_layer, bool is_weight_scale);
-
-  Status PermuteMlaWeight(const int num_layers, bool is_weight_scale);
+  Status PermuteQaWeight(Tensor& last_q_a_proj_tensor, bool is_weight_scale);
+  Status PermuteQbNopeWeight(Tensor& last_q_b_nope_tensor, bool is_weight_scale);
+  Status PermuteQbRopeWeight(Tensor& last_q_b_rope_tensor, bool is_weight_scale);
+  Status PermuteKVaLoraWeight(Tensor& last_kv_a_lora_tensor, bool is_weight_scale);
+  Status PermuteKVaRopeWeight(Tensor& last_kv_a_rope_tensor, bool is_weight_scale);
+  Status PermuteKVbNopeWeight(Tensor& last_kv_b_nope_tensor, bool is_weight_scale);
+  Status PermuteVHeadWeight(Tensor& last_v_head_tensor, bool is_weight_scale);
+  Status PermuteMlaWeight(bool is_weight_scale);
 };
 
 }  // namespace ksana_llm

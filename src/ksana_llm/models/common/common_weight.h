@@ -31,9 +31,9 @@ class CommonWeight : public BaseWeight {
   void PrintDebugMessage() override;
 
  protected:
-  Status ConvertCommonTensor(int hidden_units, int inter_size, int num_layer, int vocab_size);
+  Status ConvertCommonTensor(int hidden_units, int inter_size, int vocab_size);
 
-  Status ReshapeQkvTensor(int num_layer);
+  Status ReshapeQkvTensor();
   Status ConvertLmheadTensor();
 
   Status GetModelInfo(const ModelConfig& model_config);
@@ -46,21 +46,20 @@ class CommonWeight : public BaseWeight {
 
   Status PermuteSingleTensorOfQKVWeight(void* src, void* dst, Tensor& q_in_tensor, Tensor& q_out_tensor,
                                         std::vector<size_t>& data_shape, std::vector<size_t>& qkv_dst_shape);
-  Status PermuteQKVWeight(Tensor& last_qkv_tensor, Tensor& q_in_tensor, Tensor& q_out_tensor, const int num_layer);
+  Status PermuteQKVWeight(Tensor& last_qkv_tensor, Tensor& q_in_tensor, Tensor& q_out_tensor);
 
   Status CommonPermuteWeight(const std::string& origin_tensor_name, Tensor& swap_tensor);
 
-  Status ConvertMLPWeight(const int num_layer, bool is_weight_scale);
+  Status ConvertMLPWeight(bool is_weight_scale);
 
-  Status PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const int num_layer,
-                          bool is_weight_scale);
+  Status PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const bool is_weight_scale);
 
-  Status PermuteOutputProjectWeight(Tensor& last_o_proj_tensor, const int num_layer);
+  Status PermuteOutputProjectWeight(Tensor& last_o_proj_tensor);
 
   Status PrepareLoadOpMeta(size_t& tensor_para_offset, std::vector<size_t>& weight_shape, bool& transpose_first,
                            const std::string& tensor_name);
 
-  void ChunkGateWeight(const int num_layer);
+  void ChunkGateWeight();
 
   bool IsPipelineNodeWeight(const std::string& tensor_name);
 
@@ -81,13 +80,15 @@ class CommonWeight : public BaseWeight {
 
   ModelConfig model_config_;
 
-  // The pipeline config, load necessary layers only.
   PipelineConfig pipeline_config_;
+
+  struct {
+    std::unordered_set<int16_t> all, moe, dense;
+  } required_layer_idx_;
 
   std::shared_ptr<TensorManager> tensor_manager_;
 
   std::shared_ptr<QuantWeight<T>> quant_weight_slover_;
-  size_t mlp_permute_idx_ = 0;
 };
 
 }  // namespace ksana_llm

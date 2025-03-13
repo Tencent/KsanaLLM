@@ -147,6 +147,7 @@ struct ModelConfig {
   uint32_t inter_size;
   uint32_t hidden_units;
   uint32_t num_layer;
+  uint32_t num_nextn_predict_layers;
   uint32_t rotary_embedding;
   float rope_theta;
   float layernorm_eps;
@@ -345,6 +346,10 @@ struct PipelineConfig {
   // layer id range.
   int16_t lower_layer_idx = -1;
   int16_t upper_layer_idx = -1;
+
+  // netxn layer id range.
+  int16_t lower_nextn_layer_idx = -1;
+  int16_t upper_nextn_layer_idx = -1;
 
   // The cache block num.
   // All pipeline nodes must be same.

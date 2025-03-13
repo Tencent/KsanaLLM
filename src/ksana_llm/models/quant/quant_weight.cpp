@@ -111,7 +111,7 @@ bool QuantWeight<T>::CheckQuantModel() {
 }
 
 template <typename T>
-bool QuantWeight<T>::LoadQuantWeight(std::string& tensor_name, std::vector<size_t>& weight_shape,
+bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                      DataType& weight_data_type, void* weight_ptr) {
   if (!enable_) {
     return false;
@@ -465,7 +465,7 @@ torch::Tensor QuantWeight<T>::MarlinSortGIdx(torch::Tensor& g_idx) {
 #endif
 
 template <typename T>
-Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size, int num_layer) {
+Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
   if (!enable_) {
     return Status();
   }
@@ -482,7 +482,8 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size, int 
     needed_slove_weights_name.push_back("g_idx");
   }
   for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
-    for (size_t layer_idx = 0; layer_idx < (size_t)num_layer; ++layer_idx) {
+    for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
+         ++layer_idx) {
       std::string q_name = fmt::format("model.layers.{}.self_attn.q_proj.{}", layer_idx, needed_slove_weight_name);
       std::string k_name = fmt::format("model.layers.{}.self_attn.k_proj.{}", layer_idx, needed_slove_weight_name);
       std::string v_name = fmt::format("model.layers.{}.self_attn.v_proj.{}", layer_idx, needed_slove_weight_name);
@@ -522,7 +523,8 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size, int 
     needed_slove_weights_name = {"self_attn.query_key_value", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
                                  "mlp.down_proj"};
     for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
-      for (size_t layer_idx = 0; layer_idx < (size_t)num_layer; ++layer_idx) {
+      for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
+           ++layer_idx) {
         std::string scales_name = fmt::format("model.layers.{}.{}.scales", layer_idx, needed_slove_weight_name);
         std::string qzeros_name = fmt::format("model.layers.{}.{}.qzeros", layer_idx, needed_slove_weight_name);
         std::string zeros_name = fmt::format("model.layers.{}.{}.zeros", layer_idx, needed_slove_weight_name);
@@ -558,7 +560,8 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size, int 
   needed_slove_weights_name = {"self_attn.query_key_value", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
                                "mlp.down_proj"};
   for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
-    for (size_t layer_idx = 0; layer_idx < (size_t)num_layer; ++layer_idx) {
+    for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
+         ++layer_idx) {
       std::string qweight_name = fmt::format("model.layers.{}.{}.qweight", layer_idx, needed_slove_weight_name);
       std::string scales_name = fmt::format("model.layers.{}.{}.scales", layer_idx, needed_slove_weight_name);
       std::string zeros_name = fmt::format("model.layers.{}.{}.zeros", layer_idx, needed_slove_weight_name);
@@ -668,7 +671,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size, int 
 
 #ifdef ENABLE_FP8
 template <typename T>
-Status QuantWeight<T>::ConvertFp8E4m3(const int num_layer) {
+Status QuantWeight<T>::ConvertFp8E4m3() {
   if (!context_->IsGemmFp8Supported()) {
     KLLM_THROW("Cublas is insufficient to support FP8.");
   }
@@ -677,7 +680,8 @@ Status QuantWeight<T>::ConvertFp8E4m3(const int num_layer) {
   GetBlockManager()->SetDeviceId(rank_);
   std::vector<std::string> names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight",
                                     ".self_attn.o_proj.weight", ".self_attn.query_key_value.weight"};
-  for (int layer_idx = 0; layer_idx < num_layer; ++layer_idx) {
+  for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
+       ++layer_idx) {
     for (auto name : names) {
       std::string weight_name = "model.layers." + std::to_string(layer_idx) + name;
       STATUS_CHECK_RETURN(ConvertFp8E4m3Tensor(weight_name, quant_type));
@@ -687,7 +691,7 @@ Status QuantWeight<T>::ConvertFp8E4m3(const int num_layer) {
 }
 
 template <typename T>
-Status QuantWeight<T>::ConvertFp8E4m3Tensor(std::string& weight_name, DataType quant_type) {
+Status QuantWeight<T>::ConvertFp8E4m3Tensor(const std::string& weight_name, DataType quant_type) {
   // replace weight tensor with quantized tensor in weights_map_
   // and add scale tensor to weights_map_
   std::string trans_name = weight_name + "_trans";
@@ -731,7 +735,7 @@ Status QuantWeight<T>::ConvertFp8E4m3Tensor(std::string& weight_name, DataType q
 }
 
 template <typename T>
-bool QuantWeight<T>::LoadFp8E4m3Scale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+bool QuantWeight<T>::LoadFp8E4m3Scale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                       DataType& weight_data_type, void* weight_ptr) {
   GetBlockManager()->SetDeviceId(rank_);
   if (model_config_.quant_config.method != QUANT_FP8_E4M3 || model_config_.quant_config.is_fp8_blockwise) {
@@ -771,7 +775,7 @@ bool QuantWeight<T>::LoadFp8E4m3Scale(std::string& tensor_name, std::vector<size
 }
 
 template <typename T>
-bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                                   DataType& weight_data_type, void* weight_ptr) {
   GetBlockManager()->SetDeviceId(rank_);
   if (model_config_.quant_config.method != QUANT_FP8_E4M3 && !model_config_.quant_config.is_fp8_blockwise) {
@@ -874,7 +878,7 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(std::string& tensor_name, std:
 }
 
 template <typename T>
-bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(std::string& tensor_name, std::vector<size_t>& weight_shape,
+bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                                   DataType& weight_data_type, void* weight_ptr) {
   GetBlockManager()->SetDeviceId(rank_);
   if (model_config_.quant_config.method != QUANT_FP8_E4M3 && !model_config_.quant_config.is_fp8_blockwise) {
@@ -963,9 +967,9 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(std::string& tensor_name, std:
   return true;
 }
 
-#ifdef ENABLE_FP8_TORCH
+#  ifdef ENABLE_FP8_TORCH
 template <typename T>
-Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer) {
+Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
   GetBlockManager()->SetDeviceId(rank_);
   // KLLM_LOG_DEBUG << "dequant output default weight data type: " << weight_data_type_;
   size_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
@@ -1169,26 +1173,26 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight(const int num_lay
   }  // end for loop
   return Status();
 }
-#endif
+#  endif
 
 template <typename T>
-Status QuantWeight<T>::BindFp8E4m3Scale(const int num_layer, const int num_heads, const int num_kv_heads) {
+Status QuantWeight<T>::BindFp8E4m3Scale(const int num_heads, const int num_kv_heads) {
   // KLLM_LOG_INFO << "Start binding scale";
   GetBlockManager()->SetDeviceId(rank_);
   std::vector<std::string> names = {".mlp.gate_proj.", ".mlp.up_proj.", ".mlp.down_proj.", ".self_attn.o_proj."};
   for (auto name : names) {
-    BindFp8E4m3ScaleOfProjWeight(name, num_layer);
+    BindFp8E4m3ScaleOfProjWeight(name);
   }
 
   std::string name = ".self_attn.query_key_value.";
-  BindFp8E4m3ScaleOfQkvWeight(name, num_layer, num_heads, num_kv_heads);
+  BindFp8E4m3ScaleOfQkvWeight(name, num_heads, num_kv_heads);
 
   // KLLM_LOG_INFO << "Success binding scale";
   return Status();
 }
 
 template <typename T>
-Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(std::string name, const int num_layer) {
+Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
   for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
        ++layer_idx) {
     std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
@@ -1220,7 +1224,7 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(std::string name, const int 
 }
 
 template <typename T>
-Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer) {
+Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
   GetBlockManager()->SetDeviceId(rank_);
   // KLLM_LOG_INFO << "Start binding mla scale";
   std::vector<std::string> names = {".self_attn.q_a_proj.",
@@ -1260,7 +1264,7 @@ Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight(const int num_layer)
 }
 
 template <typename T>
-Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight(const int num_layer) {
+Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
   GetBlockManager()->SetDeviceId(rank_);
   // KLLM_LOG_INFO << "Start binding mla scale";
   std::vector<std::string> names = {".mlp.shared_expert.gate_proj.", ".mlp.shared_expert.up_proj.",
@@ -1290,7 +1294,7 @@ Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight(const int num_layer)
 }
 
 template <typename T>
-Status QuantWeight<T>::BindFp8E4m3ScaleOfQkvWeight(std::string name, const int num_layer, const int num_heads,
+Status QuantWeight<T>::BindFp8E4m3ScaleOfQkvWeight(const std::string& name, const int num_heads,
                                                    const int num_kv_heads) {
   for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
        ++layer_idx) {

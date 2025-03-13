@@ -34,7 +34,6 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
   CommonWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
   GetBlockManager()->SetDeviceId(rank_);
   int num_experts = model_config_.moe_config.num_experts;
-  first_k_dense_replace_ = model_config_.moe_config.first_k_dense_replace;
   bool use_vllm_moe = model_config_.moe_config.use_vllm_moe;
   size_t moe_inter_size_per_rank = DivRoundUp(model_config_.moe_config.moe_inter_size, tensor_para_size_);
   size_t hidden_units = model_config_.hidden_units;
@@ -78,11 +77,11 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
           weight_data_type = weight_data_type_;
         } else {
           KLLM_LOG_WARNING << "Weight " << tensor_name << " data type " << weight_data_type << " can't cast to type "
-                          << weight_data_type_;
+                           << weight_data_type_;
         }
       } else if (weight_data_type != TYPE_FP16 && weight_data_type != TYPE_BF16 &&
-                (model_config_.quant_config.method != QUANT_GPTQ || weight_data_type != TYPE_INT32) &&
-                weight_data_type != TYPE_FP8_E4M3) {
+                 (model_config_.quant_config.method != QUANT_GPTQ || weight_data_type != TYPE_INT32) &&
+                 weight_data_type != TYPE_FP8_E4M3) {
         KLLM_LOG_WARNING << "Weight " << tensor_name << " data type is " << weight_data_type;
       }
 
@@ -146,9 +145,9 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 }
 
 template <typename T>
-Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor, const int num_layer) {
+Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor) {
   GetBlockManager()->SetDeviceId(rank_);
-  for (int layer_idx = permute_idx_; layer_idx <= (size_t)pipeline_config_.upper_layer_idx; ++layer_idx) {
+  for (const auto layer_idx : required_layer_idx_.moe) {
     std::string gating_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate.weight";
     CommonWeight<T>::CommonPermuteWeight(gating_name, last_gating_tensor);
   }
@@ -157,9 +156,9 @@ Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor, const
 
 template <typename T>
 Status CommonMoeWeight<T>::PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor,
-                                                 const int num_layer, bool is_weight_scale) {
+                                                 bool is_weight_scale) {
   GetBlockManager()->SetDeviceId(rank_);
-  for (int layer_idx = permute_idx_; layer_idx <= (size_t)pipeline_config_.upper_layer_idx; ++layer_idx) {
+  for (const auto layer_idx : required_layer_idx_.moe) {
     std::string share_down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert.down_proj" +
                                        (is_weight_scale ? ".weight_scale_inv" : ".weight");
     CommonWeight<T>::CommonPermuteWeight(share_down_proj_name, last_share_down_up_tensor);
@@ -179,19 +178,20 @@ Status CommonMoeWeight<T>::PermuteShareMLPWeight(Tensor& last_share_down_up_tens
 }
 
 template <typename T>
-Status CommonMoeWeight<T>::ConvertShareMLPWeight(const int num_layers, bool is_weight_scale) {
-  if (first_k_dense_replace_ <= (size_t)pipeline_config_.upper_layer_idx) {
-    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx_) +
+Status CommonMoeWeight<T>::ConvertShareMLPWeight(bool is_weight_scale) {
+  if (!required_layer_idx_.moe.empty()) {
+    const auto permute_idx = *(required_layer_idx_.moe.begin());  // a random idx, just for shape
+    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) +
                                                    ".mlp.shared_expert.down_proj" +
                                                    (is_weight_scale ? ".weight_scale_inv" : ".weight"),
                                                "empty_share_down_up_tensor");
-    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx_) +
+    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) +
                                                    ".mlp.shared_expert.gate_proj" +
                                                    (is_weight_scale ? ".weight_scale_inv" : ".weight"),
                                                "empty_share_gate_tensor");
     Tensor& last_share_down_up_tensor = weights_map_["empty_share_down_up_tensor"];
     Tensor& last_share_gate_tensor = weights_map_["empty_share_gate_tensor"];
-    PermuteShareMLPWeight(last_share_down_up_tensor, last_share_gate_tensor, num_layers, is_weight_scale);
+    PermuteShareMLPWeight(last_share_down_up_tensor, last_share_gate_tensor, is_weight_scale);
     GetBlockManager()->FreeContiguous(last_share_down_up_tensor.GetBlockId());
     GetBlockManager()->FreeContiguous(last_share_gate_tensor.GetBlockId());
 
@@ -203,19 +203,13 @@ Status CommonMoeWeight<T>::ConvertShareMLPWeight(const int num_layers, bool is_w
 
 template <typename T>
 void CommonMoeWeight<T>::ProcessWeights() {
-  int num_layers = model_config_.num_layer;
-
   // Permute Gating Weight
-  permute_idx_ = (size_t)pipeline_config_.lower_layer_idx;
-  if (first_k_dense_replace_ >= (size_t)pipeline_config_.lower_layer_idx &&
-      first_k_dense_replace_ <= (size_t)pipeline_config_.upper_layer_idx) {
-    permute_idx_ = first_k_dense_replace_;
-  }
-  if (first_k_dense_replace_ <= (size_t)pipeline_config_.upper_layer_idx) {
-    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx_) + ".mlp.gate.weight",
+  if (!required_layer_idx_.moe.empty()) {
+    const auto permute_idx = *(required_layer_idx_.moe.begin());  // a random idx, just for shape
+    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) + ".mlp.gate.weight",
                                                "empty_gating_tensor");
     Tensor& last_gating_tensor = weights_map_["empty_gating_tensor"];
-    PermuteGatingWeight(last_gating_tensor, num_layers);
+    PermuteGatingWeight(last_gating_tensor);
     GetBlockManager()->FreeContiguous(last_gating_tensor.GetBlockId());
     weights_map_.erase("empty_gating_tensor");
   }
@@ -224,12 +218,12 @@ void CommonMoeWeight<T>::ProcessWeights() {
     // Permute Share MLP Weight
     if (model_config_.quant_config.is_fp8_blockwise) {
 #ifdef ENABLE_FP8
-      quant_weight_slover_->BindMoeFp8E4m3BlockWiseScaleOfWeight(num_layers);
+      quant_weight_slover_->BindMoeFp8E4m3BlockWiseScaleOfWeight();
 #else
       KLLM_THROW("Device not support Fp8");
 #endif
     } else {
-      ConvertShareMLPWeight(num_layers, false);
+      ConvertShareMLPWeight(false);
     }
   }
 }
