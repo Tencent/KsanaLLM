@@ -38,27 +38,7 @@ LlamaDecoderLayer<T>::LlamaDecoderLayer(int layer_idx, LayerCreationContext<T>& 
   attentions_ =
       std::make_shared<CommonAttention<T>>(layer_idx, qkv_add_bais, is_neox, creation_context, model_creation_config);
   mlps_ = std::make_shared<CommonMLP<T>>(layer_idx, creation_context, model_creation_config);
-}
-
-template <typename T>
-Status LlamaDecoderLayer<T>::CommonAllReduce(const bool is_multi_token_forward,
-                                             ForwardingContext<T>& forwarding_context_) {
-  // NOTE(karlluo): multiple event in nccl will cause preformance regression
-  // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!forwarding_context_.context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(forwarding_context_.model_output_->compute_ready_event,
-                forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
-    StreamWaitEvent(forwarding_context_.context_->GetCommStreams()[forwarding_context_.rank_],
-                    forwarding_context_.model_output_->compute_ready_event);
-  }
-
-  // Attn AllReduceSum
-  if (forwarding_context_.model_communicator_) {
-    forwarding_context_.model_communicator_->ReduceSum(forwarding_context_.f_buffers_.reduce_buffer_,
-                                                       forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                                       is_multi_token_forward, true);
-  }
-  return Status();
+  tp_comm_ = std::make_shared<TpCommunicator<T>>();
 }
 
 template <typename T>
@@ -80,7 +60,7 @@ Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, Forwardi
                                            forwarding_context_));
 
   // AllReduce Sum
-  CommonAllReduce(is_multi_token_forward, forwarding_context_);  // yy: move out
+  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
 
   // If this is cudagraph request, then graph is replayed, no need to do following steps
   if (forwarding_context_.is_cudagraph_enabled && !is_multi_token_forward &&
@@ -111,7 +91,7 @@ Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, Forwardi
   STATUS_CHECK_RETURN(
       mlps_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_));
   // AllReduce Sum
-  CommonAllReduce(is_multi_token_forward, forwarding_context_);  // yy: move out
+  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
 
   // Mlp residual add
   STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0],

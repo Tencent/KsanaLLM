@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.13)
 
 file(GLOB_RECURSE models_new_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/communicator/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/*.cpp)
 
 list(FILTER models_new_SRCS EXCLUDE REGEX ".*test.cpp")

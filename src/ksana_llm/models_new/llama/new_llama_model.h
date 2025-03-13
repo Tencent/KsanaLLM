@@ -14,6 +14,8 @@
 
 #include "ksana_llm/models_new/common/blocks/common_attention.h"
 #include "ksana_llm/models_new/common/blocks/common_mlp.h"
+#include "ksana_llm/models_new/communicator/tp_communicator.h"
+
 
 namespace ksana_llm {
 
@@ -26,13 +28,10 @@ class LlamaDecoderLayer {
   Status Forward(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
 
  private:
-  // TODO(robertyuan): remove to other place later
-  Status CommonAllReduce(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
-
- private:
   int layer_idx_;
   std::shared_ptr<CommonAttention<T>> attentions_;
   std::shared_ptr<CommonMLP<T>> mlps_;
+  std::shared_ptr<TpCommunicator<T>> tp_comm_;
 
   std::shared_ptr<Add<T>> adds_;
 
