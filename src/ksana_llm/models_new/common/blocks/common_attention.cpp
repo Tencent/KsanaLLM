@@ -24,6 +24,11 @@ CommonAttention<T>::CommonAttention(int layer_idx, bool qkv_add_bais, bool is_ne
   model_creation_config.attn_config.idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
   flash_attentions_ = std::make_shared<FlashAttention<T>>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention<T>>(is_neox, creation_context, model_creation_config.attn_config);
+
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  set_torch_stream_layer_ = std::make_shared<SetTorchStreamLayer<T>>();
+  set_torch_stream_layer_->Init({}, creation_context.context, creation_context.rank);
+#endif
 }
 
 template <typename T>

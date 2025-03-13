@@ -376,11 +376,8 @@ Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_w
       forwarding_context_.model_input_->multi_token_request_total_block_num,
       forwarding_context_.model_input_->single_token_request_num,
       forwarding_context_.model_input_->single_token_request_max_tokens,
-      forwarding_context_.model_input_->single_token_request_total_block_num
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-      ,
-      model_input_->max_forwarding_tokens
-#endif
+      forwarding_context_.model_input_->single_token_request_total_block_num,
+      forwarding_context_.model_input_->max_forwarding_tokens /* blocked_prefill */
   };
 #ifdef ENABLE_ACL
   forwarding_context_.attn_ctx_.forward_shape.shape = {

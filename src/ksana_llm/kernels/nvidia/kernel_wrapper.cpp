@@ -625,6 +625,8 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
   // attn_backend config.
   AttnBackendConfig attn_backend_config;
   Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
+  c10::optional<at::Tensor> null_tensor = c10::nullopt;
+  c10::optional<const at::Tensor> const_null_tensor = c10::nullopt;
 
   // rotary embedding
   torch::Tensor q_tensor = tt[0];
@@ -709,7 +711,9 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
           stream));
     }
   }
+  // vllm-attn apis.
 #  ifdef ENABLE_VLLM_FLASH_ATTN_MINOR_6
+  std::vector<at::Tensor> mha_output;
   if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
     torch::Tensor seqlen_q_tensor = torch::from_blob(without_prefix_offsets, {batch + 1}, int_options);
     auto cache_options = options;
@@ -726,36 +730,38 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
     c10::optional<at::Tensor> block_table =
         torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
-    std::vector<at::Tensor> mha_output = mha_varlen_fwd(
-        q_tmp_tensor, k_cache_tensor, v_cache_tensor, out_tensor, seqlen_q_tensor.to(torch::kInt32),
-        seqlen_tensor.to(torch::kInt32), seqused_k, block_table, alibi_slopes_tensor, max_forwarding_tokens, max_tokens,
-        0.f, 1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
+    mha_output = mha_varlen_fwd(q_tmp_tensor, k_cache_tensor, v_cache_tensor, out_tensor,
+                                seqlen_q_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
+                                block_table, alibi_slopes_tensor, max_forwarding_tokens, max_tokens, 0.f,
+                                1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
   } else {
     c10::optional<at::Tensor> block_table = c10::nullopt;  // batch_size x max_num_blocks_per_seq
-    std::vector<at::Tensor> mha_output = mha_varlen_fwd(
-        q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
-        torch::reshape(tt[2], {total_tokens, num_kv_heads, head_size}), out_tensor, seqlen_tensor.to(torch::kInt32),
-        seqlen_tensor.to(torch::kInt32), seqused_k, block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f,
-        1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
+    mha_output = mha_varlen_fwd(q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
+                                torch::reshape(tt[2], {total_tokens, num_kv_heads, head_size}), out_tensor,
+                                seqlen_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
+                                block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f, 1.0 / sqrt(head_size),
+                                false, is_causal, -1, -1, 0.f, false, c10::nullopt);
   }
 #  endif
 
-#  if defined(ENABLE_FLASH_ATTN_MINOR_4) || defined(ENABLE_FLASH_ATTN_MINOR_5)
+  // flash_attn v.2.4, 2.5.6. and later versions.
+#  if defined(ENABLE_FLASH_ATTN_2)
+#    if defined(ENABLE_FLASH_ATTN_MINNOR_4) || defined(ENABLE_FLASH_ATTN_MINOR_5)
   std::vector<at::Tensor> mha_output =
       mha_varlen_fwd(q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
                      torch::reshape(tt[2], {total_tokens, num_kv_heads, head_size}), out_tensor,
                      seqlen_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k, alibi_slopes_tensor,
                      max_tokens, max_tokens, 0.f, 1.0 / sqrt(head_size), false, is_causal, -1, -1, false, c10::nullopt);
-#  endif
 
-#  ifdef ENABLE_FLASH_ATTN_MINOR_7
-  c10::optional<const at::Tensor> leftpad_k;
-  c10::optional<at::Tensor> block_table = c10::nullopt;
+#    else  // Since v2.7.2.post1, add two more parms, such as block_table_,leftpad_t_.
   std::vector<at::Tensor> mha_output = mha_varlen_fwd(
       q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
-      torch::reshape(v_tensor, {total_tokens, num_kv_heads, head_size}), out_tensor, seqlen_tensor.to(torch::kInt32),
-      seqlen_tensor.to(torch::kInt32), seqused_k, leftpad_k, block_table, alibi_slopes_tensor, max_tokens, max_tokens,
-      0.f, 1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.f, false, c10::nullopt);
+      torch::reshape(tt[2], {total_tokens, num_kv_heads, head_size}), out_tensor, seqlen_tensor.to(torch::kInt32),
+      seqlen_tensor.to(torch::kInt32), seqused_k, const_null_tensor, /* leftpad_k_  */
+      null_tensor,                                                   /* block_table */
+      alibi_slopes_tensor, max_tokens, max_tokens, 0.f, 1.0 / sqrt(head_size), false, is_causal, -1, -1, 0.0, false,
+      c10::nullopt);
+#    endif
 #  endif
 
   if (seqlenq_ngroups_swapped) {
@@ -764,7 +770,8 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     size_t total_size = out_data.numel() * out_data.element_size();
     CUDA_CHECK(cudaMemcpyAsync(out, out_data.data_ptr(), total_size, cudaMemcpyDeviceToDevice, stream));
   }
-#else
+
+#else  // flash_attn v1.x?
   c10::optional<at::Tensor> out_tensor = torch::from_blob(out, {total_tokens, num_heads, head_size}, options);
   flash_attn::mha_varlen_fwd(torch::reshape(q_tensor, {total_tokens, num_heads, head_size}),
                              torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
@@ -924,10 +931,25 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
                     block_table_tensor,   // batch_size x max_num_blocks_per_seq
                     alibi_slopes_tensor,  // num_heads or batch_size x num_heads
                     out_tensor,           // batch_size x seqlen_q x num_heads x head_size
-                    softmax_scale, true, -1, -1,
-                    // 0.0,  // flash-attn-v2.5.6 does not support this parameter.
-                    true, 0);
-#else  // It works for vllm-flash-attn and flash-attn >= v2.6.0
+                    softmax_scale, true, -1, -1, true, 0);
+#elif defined(ENABLE_FLASH_ATTN_2) && defined(ENABLE_FLASH_ATTN_MINOR_7)
+    // add leftpad_k_ param since flash-attn 2.7.2
+    mha_fwd_kvcache(q_tensor,             // batch_size x seqlen_q x num_heads x head_size
+                    k_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
+                    v_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
+                    const_null_tensor,    // k_
+                    const_null_tensor,    // v_
+                    seqlens_k_tensor,     // batch_size
+                    const_null_tensor,    // rotary_cos_: seqlen_ro x (rotary_dim / 2)
+                    const_null_tensor,    // rotary_sin_: seqlen_ro x (rotary_dim / 2)
+                    const_null_tensor,    // cache_batch_idx_: indices to index into the KV cache
+                    const_null_tensor,    // indices that the KV cache starts. [batch_size,], nullptr, default 0
+                    block_table_tensor,   // batch_size x max_num_blocks_per_seq
+                    alibi_slopes_tensor,  // num_heads or batch_size x num_heads
+                    out_tensor,           // batch_size x seqlen_q x num_heads x head_size
+                    softmax_scale, true, -1, -1, 0.0, true, 0);
+
+#else  // It works for vllm-flash-attn and flash-attn >= v2.5.6
     mha_fwd_kvcache(q_tensor,             // batch_size x seqlen_q x num_heads x head_size
                     k_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
                     v_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
@@ -942,6 +964,7 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
                     out_tensor,           // batch_size x seqlen_q x num_heads x head_size
                     softmax_scale, true, -1, -1, 0.0, true, 0);
 #endif
+
   } else {
     const float* alibi_slopes_ptr =
         reinterpret_cast<const float*>(alibi_slopes.has_value() ? alibi_slopes.value() : nullptr);

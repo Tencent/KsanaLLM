@@ -4,6 +4,7 @@
 
 #include "ksana_llm/layers_pt/flash_attention.h"
 #include "ksana_llm/layers/flash_attention_layer.h"
+#include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -55,11 +56,12 @@ template <typename T>
 Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
                                   std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& shared_buffer_,
                                   const AttentionForwardContext& forward_context) {
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching_) {
+  // attn_backend config.
+  AttnBackendConfig attn_backend_config;
+  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
+  if (reuse_prefix_caching_ && !attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
     AddAttentionPrefixCache(hidden_buffer_0_, model_input_, hidden_buffer_1_, shared_buffer_);
   }
-#endif
 
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(flash_attention_layer_->Forward({hidden_buffer_0_[0],
@@ -79,14 +81,10 @@ Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::sh
                                                        forward_context.forward_shape,
                                                        forward_context.query_layernorm_weight, /* for use_qk_norm */
                                                        forward_context.key_layernorm_weight,   /* for use_qk_norm */
-                                                       forward_context.flag_tensor
-#  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                       ,
+                                                       forward_context.flag_tensor,
                                                        model_input_->layer_kv_cache_ptr_tensor,
                                                        model_input_->multi_token_request_block_table,
-                                                       model_input_->input_without_prefix_uint64_tensor
-#  endif
-                                                      },
+                                                       model_input_->input_without_prefix_uint64_tensor},
                                                       hidden_buffer_1_));
 #elif defined(ENABLE_ACL)
 
@@ -99,11 +97,9 @@ Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::sh
 #endif
   std::swap(hidden_buffer_1_, hidden_buffer_0_);
 
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching_) {
+  if (reuse_prefix_caching_ && !attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
     RemoveAttentionPrefixCache(hidden_buffer_0_, model_input_, hidden_buffer_1_, shared_buffer_);
   }
-#endif
 
   return Status();
 }

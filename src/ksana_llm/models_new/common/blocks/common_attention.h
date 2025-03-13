@@ -10,6 +10,7 @@
 #include "ksana_llm/layers_pt/silu_mul.h"
 
 #include "ksana_llm/models_new/common/forwarding_context.h"
+#include "ksana_llm/models_new/common/new_common_model.h"
 
 namespace ksana_llm {
 
@@ -42,6 +43,9 @@ class CommonAttention {
 
   std::shared_ptr<Linear<T>> attn_qkv_projs_;
   std::shared_ptr<Linear<T>> attn_o_projs_;
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  std::shared_ptr<BaseLayer> set_torch_stream_layer_;
+#endif
 };  // namespace ksana_llm
 
 }  // namespace ksana_llm

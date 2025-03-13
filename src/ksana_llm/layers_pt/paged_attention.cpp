@@ -73,12 +73,9 @@ Status PagedAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::sh
          model_input_->kv_cache_offset_tensor, model_input_->rotary_embedding_pos, model_input_->rotary_embedding_mask,
          model_input_->kv_cache_buffer, forward_context.forward_shape, paged_buffer_[0], /* workspace */
          forward_context.query_layernorm_weight,                                         /* for use_qk_norm */
-         forward_context.key_layernorm_weight                                            /* for use_qk_norm */
-#  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-         ,
-         model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table
-#  endif
-        },
+         forward_context.key_layernorm_weight,                                           /* for use_qk_norm */
+         // blocked_multi_token_forwarding_kv
+         model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table},
         hidden_buffer_1_));
     std::swap(hidden_buffer_1_, hidden_buffer_0_);
   }

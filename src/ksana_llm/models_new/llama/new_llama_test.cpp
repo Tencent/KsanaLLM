@@ -138,7 +138,8 @@ class NewLlamaTest : public testing::Test {
     GetBlockManager()->AllocateBlocks(1, block_ids);
     forward.kv_cache_ptrs.resize(1);
     GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
-#if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
+    // blocked_prefill for ENABLE_CUDA
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);

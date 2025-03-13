@@ -446,7 +446,6 @@ TEST_F(LlamaTest, ForwardBlockedPrefillTest) {
 
   TestLlamaForward<bfloat16>();
   const auto &env = Singleton<Environment>::GetInstance();
-  AttnBackendConfig attn2;
 
 #    ifdef ENABLE_FP8
   // fp8 forward
