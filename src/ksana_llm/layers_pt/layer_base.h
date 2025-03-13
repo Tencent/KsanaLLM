@@ -45,9 +45,6 @@ struct AttentionCreationConfig {
   std::shared_ptr<ModelInput> model_input;
   bool reuse_prefix_caching;
 
-  // only for paged attention
-  bool is_cudagraph_enabled;
-
   // For MLA
   uint32_t qk_nope_head_dim;
   uint32_t v_head_dim;

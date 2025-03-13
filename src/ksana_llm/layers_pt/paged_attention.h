@@ -21,7 +21,7 @@ class PagedAttention {
   // TODO(robertyuan): param after output tensor should be removed
   Status Forward(std::vector<Tensor>& input_tensors, std::shared_ptr<ModelInput>& model_input,
                  std::vector<Tensor>& output_tensors, std::vector<Tensor>& paged_buffer_,
-                 std::vector<Tensor>& cuda_graph_input_, const AttentionForwardContext& forward_context);
+                 const AttentionForwardContext& forward_context);
 
  protected:
   std::shared_ptr<BaseLayer> paged_attention_layer_;

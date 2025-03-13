@@ -54,8 +54,6 @@ struct ForwardingBuffers {
   std::vector<Tensor>& gated_buffer_{shared_buffer_};
   std::vector<Tensor>& reduce_buffer_{shared_buffer_};
   std::vector<Tensor>& paged_buffer_{shared_buffer_};
-  std::vector<Tensor> cuda_graph_input_{1};
-  std::vector<Tensor> cuda_graph_output_{1};
 };
 
 // Too many obj, try to clear later
@@ -80,10 +78,5 @@ class ForwardingContext {
 
   // The model communicator.
   std::shared_ptr<ModelCommunicator<T>> model_communicator_;
-
-  bool is_cudagraph_enabled{false};
-#ifdef ENABLE_CUDA
-  std::shared_ptr<CudaGraphRunner> cudagraph_runner;
-#endif
 };
 }  // namespace ksana_llm

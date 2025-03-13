@@ -67,28 +67,6 @@ Status CommonAttention<T>::Forward(const std::vector<Tensor>& attention_input, c
     PagedAttentionForward(forwarding_context_);
   }
 
-#ifdef ENABLE_CUDA
-  if (forwarding_context_.is_cudagraph_enabled) {
-    std::string cudagraph_batch_size =
-        fmt::format("{}_{}", forwarding_context_.model_input_->input_ids.shape[0], layer_idx_);
-    if (forwarding_context_.model_input_->is_cudagraph_capture_request && !is_multi_token_forward &&
-        forwarding_context_.cudagraph_runner->captured_batch_sizes.find(cudagraph_batch_size) ==
-            forwarding_context_.cudagraph_runner->captured_batch_sizes.end()) {
-      KLLM_LOG_DEBUG << "rank: " << forwarding_context_.rank_ << "cudagraph start to capture batch size "
-                     << cudagraph_batch_size;
-      forwarding_context_.cudagraph_runner->BeginCapture(
-          forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_].Get(),
-          forwarding_context_.rank_);
-      forwarding_context_.cudagraph_runner->captured_batch_sizes.insert(cudagraph_batch_size);
-      forwarding_context_.cudagraph_runner->is_capturing_graph = true;
-    }
-    if (!is_multi_token_forward && forwarding_context_.cudagraph_runner->CheckIfGraphExec(cudagraph_batch_size)) {
-      forwarding_context_.cudagraph_runner->LaunchGraph(
-          cudagraph_batch_size, forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_].Get());
-      return Status();
-    }
-  }
-#endif
   // Attn o_proj MatMul
   CommonAttnOut(forwarding_context_);
 
@@ -110,7 +88,7 @@ Status CommonAttention<T>::PagedAttentionForward(ForwardingContext<T>& forwardin
   return paged_attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_.model_input_,
                                     forwarding_context_.f_buffers_.hidden_buffer_1_,
                                     forwarding_context_.f_buffers_.paged_buffer_,
-                                    forwarding_context_.f_buffers_.cuda_graph_input_, forwarding_context_.attn_ctx_);
+                                    forwarding_context_.attn_ctx_);
 }
 
 template <typename T>
@@ -118,22 +96,14 @@ Status CommonAttention<T>::CommonAttnOut(ForwardingContext<T>& forwarding_contex
   if (forwarding_context_.model_communicator_) {
     // Put output to `forwarding_context_.f_buffers_.reduce_buffer_` to ensure that the input for custom reduce sum is
     // always in `forwarding_context_.f_buffers_.reduce_buffer_`.
-    if (forwarding_context_.is_cudagraph_enabled && forwarding_context_.model_input_->is_cudagraph_batchsize_matched) {
-      STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.cuda_graph_input_,
-                                                 forwarding_context_.f_buffers_.reduce_buffer_));
-    } else {
-      STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                                 forwarding_context_.f_buffers_.reduce_buffer_));
-    }
+
+    STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
+                                               forwarding_context_.f_buffers_.reduce_buffer_));
+
   } else {
-    if (forwarding_context_.is_cudagraph_enabled && forwarding_context_.model_input_->is_cudagraph_batchsize_matched) {
-      STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.cuda_graph_input_,
-                                                 forwarding_context_.f_buffers_.cuda_graph_output_));
-    } else {
-      STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                                 forwarding_context_.f_buffers_.hidden_buffer_1_));
-      std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
-    }
+    STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
+                                               forwarding_context_.f_buffers_.hidden_buffer_1_));
+    std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
   }
   return Status();
 }

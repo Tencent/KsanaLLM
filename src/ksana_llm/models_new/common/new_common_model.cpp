@@ -108,19 +108,6 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
 
   float scale_factor = model_config_.rope_scaling_factor_config.factor;
 
-#ifdef ENABLE_CUDA
-  if (Singleton<Environment>::GetInstance()->IsCudagraphEnabled()) {
-    KLLM_LOG_INFO << "rank: " << rank_ << " start to create cudagraph runner";
-    forwarding_context_.cudagraph_runner = std::make_shared<CudaGraphRunner>();
-    forwarding_context_.is_cudagraph_enabled = true;
-    // current only support max_batch_size = 1
-    size_t cudagraph_buffer_size = std::max(2 * vocab_size_pad_, max_token_num * max_dim);
-    STATUS_CHECK_FAILURE(
-        CreateBufferTensor(forwarding_context_.f_buffers_.cuda_graph_input_[0], {cudagraph_buffer_size}, weight_type));
-    STATUS_CHECK_FAILURE(
-        CreateBufferTensor(forwarding_context_.f_buffers_.cuda_graph_output_[0], {cudagraph_buffer_size}, weight_type));
-  }
-#endif
   std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};
   if (possible_rope_types.find(model_config_.rope_scaling_factor_config.type) == possible_rope_types.end() &&
       !model_config_.rope_scaling_factor_config.has_alpha) {
@@ -234,9 +221,6 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   // When dealing with prefix_cache or speculative decoding, it is necessary to
   // first fill in the missing parts
   attn_creation_config.reuse_prefix_caching = prefix_caching_enabled_ || speculative_decoding_enabled_;
-
-  // For paged attention
-  attn_creation_config.is_cudagraph_enabled = forwarding_context_.is_cudagraph_enabled;
 
   // For MLA
   uint32_t qk_nope_head_dim = 0;

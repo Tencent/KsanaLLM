@@ -62,25 +62,10 @@ Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, Forwardi
   // AllReduce Sum
   tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
 
-  // If this is cudagraph request, then graph is replayed, no need to do following steps
-  if (forwarding_context_.is_cudagraph_enabled && !is_multi_token_forward &&
-      forwarding_context_.model_input_->is_cudagraph_batchsize_matched &&
-      !forwarding_context_.model_input_->is_cudagraph_capture_request) {
-    return Status();
-  }
-
   // Attn residual add
-  // Cudagraph capture request requires fixed address I/O tensor
-  if (!forwarding_context_.model_communicator_ && forwarding_context_.is_cudagraph_enabled &&
-      forwarding_context_.model_input_->is_cudagraph_batchsize_matched) {
-    STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.cuda_graph_output_[0],
-                                       forwarding_context_.f_buffers_.residual_buffer_[0],
-                                       forwarding_context_.f_buffers_.residual_buffer_));
-  } else {
-    STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0],
-                                       forwarding_context_.f_buffers_.residual_buffer_[0],
-                                       forwarding_context_.f_buffers_.residual_buffer_));
-  }
+  STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0],
+                                     forwarding_context_.f_buffers_.residual_buffer_[0],
+                                     forwarding_context_.f_buffers_.residual_buffer_));
 
   // Pre mlp layernorm
   // Pre layernorm uses layernorm input for residual connection.
@@ -107,19 +92,6 @@ Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, Forwardi
     CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), forwarding_context_.f_buffers_.residual_buffer_[0],
                            forwarding_context_.rank_, is_prefill);
   }
-
-#ifdef ENABLE_CUDA
-  if (forwarding_context_.is_cudagraph_enabled && forwarding_context_.cudagraph_runner->is_capturing_graph) {
-    cudaGraphExec_t graph_exec = forwarding_context_.cudagraph_runner->EndCapture(
-        forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_].Get(), forwarding_context_.rank_);
-    std::string cudagraph_batch_size =
-        fmt::format("{}_{}", forwarding_context_.model_input_->input_ids.shape[0], layer_idx_);
-    KLLM_LOG_DEBUG << "rank: " << forwarding_context_.rank_ << "cudagraph end to capture batch size "
-                   << cudagraph_batch_size;
-    forwarding_context_.cudagraph_runner->SetGraphInstance(cudagraph_batch_size, graph_exec);
-    forwarding_context_.cudagraph_runner->is_capturing_graph = false;
-  }
-#endif
 
   return Status();
 }
