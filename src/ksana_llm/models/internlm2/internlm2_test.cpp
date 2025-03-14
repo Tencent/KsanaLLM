@@ -126,6 +126,19 @@ class Internlm2Test : public testing::Test {
     Memset(forward.kv_cache_ptrs[0][0], 0, GetBlockManager()->GetBlockSize());
     KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
                                   forward.kv_cache_ptrs[0][0] + (GetBlockManager()->GetBlockSize()));
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
+    // for rank_0
+    forward.atb_kv_cache_base_blk_ids.clear();
+    forward.atb_kv_cache_base_blk_ids.resize(1);
+    // prepare base block ids in rank_0
+    int32_t origin_block_id =
+        (uintptr_t(forward.kv_cache_ptrs[0][0]) - uintptr_t(GetBlockManager()->GetBlockBasePtr())) /
+        (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
+         model_config.size_per_head) /
+        GetTypeSize(block_manager->GetBlockManagerConfig().device_allocator_config.kv_cache_dtype);
+    forward.atb_kv_cache_base_blk_ids[0].push_back(
+        {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
+#endif
     std::vector<ForwardRequest> forward_reqs = {forward};
     EXPECT_TRUE(internlm2->Forward(internlm2_weight, forward_reqs, false).OK());
 

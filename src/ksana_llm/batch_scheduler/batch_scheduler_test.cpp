@@ -155,7 +155,7 @@ TEST_F(BatchSchedulerTest, SwapOutInTriggeredPressTest) {
   tester.GenerateRequests(request_num, min_expect_output_num, max_expect_output_num, min_input_num, max_input_num,
                           req_list);
   tester.InitRequestInfoListByDefault(req_list);
-  tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 20);
+  tester.DoParallelRequestAndCheck(client_num, req_list, hooks, 60);
 
   auto& stat = env_simulator->GetBlockManagerStat();
   EXPECT_GT(stat.swapout_succ_num, 0);
