@@ -23,7 +23,7 @@ if(WITH_ACL)
 endif()
 
 add_library(models_new STATIC ${models_new_SRCS})
-target_link_libraries(models_new PUBLIC models "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+target_link_libraries(models_new PUBLIC layers_pt "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)

@@ -30,10 +30,10 @@ add_subdirectory(cpp)
 
 add_library(ksana_llm_libs INTERFACE)
 target_link_libraries(ksana_llm_libs INTERFACE
-  layers
-  layers_pt
   models
   models_new
+  layers_pt
+  layers
   plugins
   service
   utils
