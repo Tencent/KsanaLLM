@@ -8,6 +8,7 @@
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/add_layer.h"
 #include "ksana_llm/layers/attention_layer.h"
+#include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
 #include "ksana_llm/layers/flash_attention_layer.h"
 #include "ksana_llm/layers/layernorm_layer.h"
@@ -329,6 +330,77 @@ TEST_F(LayerTest, AddLayerTest) {
   for (size_t i = 0; i < output[0].GetElementNumber(); ++i) {
     EXPECT_FLOAT_EQ(output_host[i], input_host[i] + bias_b_host[i % bias_b_elements]);
   }
+#endif
+}
+
+TEST_F(LayerTest, AssembleAcceptedTokensHiddenTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+  using device_type = half;
+
+  // 初始化tensor
+  constexpr int batch_size = 2;
+  constexpr size_t hidden_size = 1;
+  Tensor input, accepted_tokens_idx;
+  std::vector<Tensor> output(1);
+  std::vector<int32_t> input_tokens_host = {2, 3};
+  std::vector<int32_t> accepted_tokens_num_host = {2, 1};
+  std::vector<size_t> accepted_tokens_idx_host;
+  const size_t input_tokens_size = std::accumulate(input_tokens_host.begin(), input_tokens_host.end(), 0);
+  const size_t accepted_tokens_size =
+      std::accumulate(accepted_tokens_num_host.begin(), accepted_tokens_num_host.end(), 0);
+  accepted_tokens_idx_host.reserve(accepted_tokens_size);
+  int32_t input_token_offset = 0;
+  int32_t output_token_offset = 0;
+  std::vector<size_t> input_token_offsets;
+  std::vector<size_t> output_token_offsets;
+  for (int i = 0; i < batch_size; ++i) {
+    for (int j = 0; j < accepted_tokens_num_host[i]; ++j) {
+      accepted_tokens_idx_host.push_back(input_token_offset + j);
+      printf("accepted_tokens_idx_host %d\n", input_token_offset + j);
+    }
+    input_token_offsets.push_back(input_token_offset);
+    output_token_offsets.push_back(output_token_offset);
+    input_token_offset += input_tokens_host[i];
+    output_token_offset += accepted_tokens_num_host[i];
+  }
+
+  CreateTensor(input, {input_tokens_size, hidden_size}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(accepted_tokens_idx, {accepted_tokens_size}, TYPE_UINT64, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(output[0], {accepted_tokens_size, hidden_size}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+
+  // 赋初值并拷贝到device
+  std::vector<dtype> input_host(input.GetElementNumber());
+  std::default_random_engine eng;
+  std::uniform_real_distribution<float> random_range(-1, 1);
+  for (size_t i = 0; i < input.GetElementNumber(); ++i) {
+    input_host[i] = static_cast<dtype>(random_range(eng));
+  }
+  MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemcpyAsync(accepted_tokens_idx.GetPtr<void>(), accepted_tokens_idx_host.data(), accepted_tokens_idx.GetTotalBytes(),
+              MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+
+  AssembleTokensHiddenLayer<device_type> test_layer = AssembleTokensHiddenLayer<device_type>();
+  test_layer.Init({}, context_, kDeviceRank);
+  test_layer.Forward({input, accepted_tokens_idx}, output);
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+
+  // 验证结果
+  std::vector<dtype> output_host(output[0].GetElementNumber());
+  Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (int sample_idx = 0; sample_idx < batch_size; ++sample_idx) {
+    size_t accepted_num = accepted_tokens_num_host[sample_idx];
+    for (size_t h = 0; h < hidden_size * accepted_num; ++h) {
+      size_t in_start_offset = input_token_offsets[sample_idx] * hidden_size;
+      size_t ou_start_offset = output_token_offsets[sample_idx] * hidden_size;
+      EXPECT_FLOAT_EQ(input_host[in_start_offset + h], output_host[ou_start_offset + h]);
+    }
+  }
+
 #endif
 }
 

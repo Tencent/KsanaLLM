@@ -22,7 +22,7 @@ class __attribute__((visibility("hidden"))) Qwen2VLModel : public CommonModel<T>
   Status FlashAttentionForward(const int layer_idx) override;
 
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                 bool epilogue) override;
+                 bool epilogue, RunMode run_mode) override;
 
  private:
   // Get MRotary embedding positions from the input additional tensors.

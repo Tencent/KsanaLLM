@@ -69,9 +69,9 @@ Status Qwen2VLModel<T>::FlashAttentionForward(const int layer_idx) {
 
 template <typename T>
 Status Qwen2VLModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+                                std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   STATUS_CHECK_RETURN(PrepareMRopePos(forward_reqs));
-  return CommonModel<T>::Forward(base_weight, forward_reqs, epilogue);
+  return CommonModel<T>::Forward(base_weight, forward_reqs, epilogue, run_mode);
 }
 
 /**

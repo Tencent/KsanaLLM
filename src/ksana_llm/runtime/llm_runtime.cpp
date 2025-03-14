@@ -222,11 +222,12 @@ void LlmRuntime::BuildForwardRequests(
 
 Status LlmRuntime::RunSerially(
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs,
-    bool epilogue) {
+    bool epilogue, RunMode run_mode) {
   Status result_status = Status();
   for (auto& [model_inst, stage_vec_reqs] : grouped_reqs) {
     for (auto& [stage, vec_req] : stage_vec_reqs) {
-      std::vector<std::future<Status>> inst_results = model_inst->ForwardAsync(worker_group_, stage, vec_req, epilogue);
+      std::vector<std::future<Status>> inst_results =
+          model_inst->ForwardAsync(worker_group_, stage, vec_req, epilogue, run_mode);
       for (auto& worker_result : inst_results) {
         Status status = worker_result.get();
         if (!status.OK()) {
@@ -437,7 +438,7 @@ void LlmRuntime::HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>>& r
                                    total_bytes, buf_offset_in_bytes, save_hidden_tokens, hidden_size, dtype_bytes));
     // get the accepted hidden to the result buffer
     void* current_ptr_offset = hidden_tesnor.template GetPtr<void>() + buf_offset_in_bytes;
-    std::vector<size_t> accepted_hidden_states_shape = {save_hidden_tokens, hidden_size};
+    std::vector<size_t> accepted_hidden_states_shape = {save_hidden_tokens, static_cast<size_t>(hidden_size)};
     Tensor accepted_hidden_states(hidden_tesnor.device, hidden_tesnor.dtype, accepted_hidden_states_shape,
                                   current_ptr_offset, {hidden_size}, hidden_tesnor.data_format);
 
@@ -446,14 +447,12 @@ void LlmRuntime::HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>>& r
   }
 }
 
-void LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs) {
-  for (auto& req : reqs) {
-    req->draft_tokens.mtp.clear();
-    // TODO(TJ): use mtp module
-    // if (mtp_module_ != nullptr){
-    //   req->draft_tokens.mtp = mtp_module_->Forward(req->generated_token, req->accepted_hidden_states);
-    // }
-  }
+Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+  std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
+  BuildForwardRequests(reqs, grouped_reqs);
+  constexpr bool epilogue = false;
+
+  return RunSerially(grouped_reqs, epilogue, RunMode::kNextN);
 }
 
 void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& reqs) {

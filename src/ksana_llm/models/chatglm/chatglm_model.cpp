@@ -30,8 +30,8 @@ Tensor ChatglmModel<T>::GetHiddenTensor() {
 
 template <typename T>
 Status ChatglmModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
-  return common_model_->Forward(base_weight, forward_reqs, epilogue);
+                                std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
+  return common_model_->Forward(base_weight, forward_reqs, epilogue, run_mode);
 }
 
 template class ChatglmModel<float>;

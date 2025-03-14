@@ -15,18 +15,19 @@
 namespace ksana_llm {
 
 Status Worker::Forward(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                       std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+                       std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   // TODO(karlluo): confirm redundant usage
   SetDevice(rank_);
   opentelemetry::trace::StartSpanOptions options;
 
-  return model->Forward(weight, forward_reqs, epilogue);
+  return model->Forward(weight, forward_reqs, epilogue, run_mode);
 }
 
 std::future<Status> Worker::ForwardAsync(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight,
-                                         InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+                                         InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                                         RunMode run_mode) {
   return threadpool_->Submit(
-      [=, &forward_reqs]() -> Status { return Forward(model, weight, stage, forward_reqs, epilogue); });
+      [=, &forward_reqs]() -> Status { return Forward(model, weight, stage, forward_reqs, epilogue, run_mode); });
 }
 
 Status Worker::Sampling(std::shared_ptr<Sampler> sampler, std::vector<SamplingRequest>& sampling_reqs) {

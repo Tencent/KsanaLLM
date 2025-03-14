@@ -153,8 +153,8 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   cpu_emb_lookup_layer_ = std::make_shared<CpuEmbLookupLayer<T>>();
   cpu_emb_lookup_layer_->Init({}, context_, rank_);
 
-  assemble_last_token_layer_ = std::make_shared<AssembleLastTokenLayer<T>>();
-  assemble_last_token_layer_->Init({}, context_, rank_);
+  assemble_tokens_hidden_layer_ = std::make_shared<AssembleTokensHiddenLayer<T>>();
+  assemble_tokens_hidden_layer_->Init({}, context_, rank_);
 
   cast_layer_ = std::make_shared<CastLayer<T>>();
   cast_layer_->Init({}, context_, rank_);
@@ -350,7 +350,7 @@ bool NewCommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs
 
 template <typename T>
 Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                  std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+                                  std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   forwarding_context_.model_input_->ParseFromRequests(forward_reqs);
 
   // create forward shape tensor
@@ -474,11 +474,11 @@ Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_we
 // assemble last token
 // The input is stored in `forwarding_context_.f_buffers_.residual_buffer_`.
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
+  STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
       {forwarding_context_.f_buffers_.residual_buffer_[0], forwarding_context_.model_input_->logits_idx_uint64_tensor},
       forwarding_context_.f_buffers_.hidden_buffer_0_));
 #elif defined(ENABLE_ACL)
-  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
+  STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
       {forwarding_context_.f_buffers_.residual_buffer_[0], forwarding_context_.model_input_->last_token_index_tensor,
        forwarding_context_.model_input_->input_prefix_uint64_tensor},
       forwarding_context_.f_buffers_.hidden_buffer_0_));

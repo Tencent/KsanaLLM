@@ -7,7 +7,7 @@
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "tests/kernels/nvidia/utils/testsuit_base.h"
 
-#include "csrc/kernels/nvidia/assemble_last_token/assemble_last_token.h"
+#include "csrc/kernels/nvidia/assemble_tokens_hidden/assemble_tokens_hidden.h"
 
 #include <iostream>
 
@@ -35,7 +35,7 @@ __global__ void InitInputRefOutputKernel(T* input_ptr, T* ref_output_ptr, const 
   }
 }
 
-class LlamaNvidiaAssembleLastTokenTestSuit : public NvidiaTestSuitBase {
+class LlamaNvidiaAssembleTokensHiddenTestSuit : public NvidiaTestSuitBase {
  public:
   void SetUp() override { NvidiaTestSuitBase::SetUp(); }
 
@@ -104,8 +104,8 @@ class LlamaNvidiaAssembleLastTokenTestSuit : public NvidiaTestSuitBase {
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
 
     for (size_t i = 0; i < warmup_times; ++i) {
-      // Execute AssembleLastToken kernel warmup
-      AssembleLastToken(reinterpret_cast<const T*>(input_meta.data_ptr),
+      // Execute AssembleTokensHidden kernel warmup
+      AssembleTokensHidden(reinterpret_cast<const T*>(input_meta.data_ptr),
                         reinterpret_cast<const size_t*>(ids_index.data_ptr), batch_size, hidden_units,
                         reinterpret_cast<T*>(output_meta.data_ptr), stream);
     }
@@ -113,7 +113,7 @@ class LlamaNvidiaAssembleLastTokenTestSuit : public NvidiaTestSuitBase {
     // Record start event
     CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start_evt, stream));
     for (size_t i = 0; i < profile_run_times; ++i) {
-      AssembleLastToken(reinterpret_cast<const T*>(input_meta.data_ptr),
+      AssembleTokensHidden(reinterpret_cast<const T*>(input_meta.data_ptr),
                         reinterpret_cast<const size_t*>(ids_index.data_ptr), batch_size, hidden_units,
                         reinterpret_cast<T*>(output_meta.data_ptr), stream);
     }
@@ -125,14 +125,14 @@ class LlamaNvidiaAssembleLastTokenTestSuit : public NvidiaTestSuitBase {
     float elapsed_time_ms = 0.0f;
     CHECK_NVIDIA_CUDA_ERROR(cudaEventElapsedTime(&elapsed_time_ms, start_evt, stop_evt));
     elapsed_time_ms /= profile_run_times;
-    std::cout << "AssembleLastToken execution time: " << elapsed_time_ms << " ms" << std::endl;
+    std::cout << "AssembleTokensHidden execution time: " << elapsed_time_ms << " ms" << std::endl;
 
-    // Calculate theoretical performance of AssembleLastToken
+    // Calculate theoretical performance of AssembleTokensHidden
     // Each element requires 2 memory operations (1 read + 1 write)
     size_t bytes_processed =
         sizeof(T) * (input_prompt_token_ids[0].size() + input_prompt_token_ids[1].size() + batch_size) * hidden_units;
     float kernel_bandwidth_gbps = (bytes_processed / (1024.0f * 1024.0f * 1024.0f)) / (elapsed_time_ms / 1000.0f);
-    std::cout << "AssembleLastToken bandwidth: " << kernel_bandwidth_gbps << " GB/s" << std::endl;
+    std::cout << "AssembleTokensHidden bandwidth: " << kernel_bandwidth_gbps << " GB/s" << std::endl;
 
     void* output_half_host;
     void* ref_output_host;
@@ -160,11 +160,11 @@ class LlamaNvidiaAssembleLastTokenTestSuit : public NvidiaTestSuitBase {
   }
 };
 
-TEST_F(LlamaNvidiaAssembleLastTokenTestSuit, FloatCommonTest) { CommonTest<float>(); }
+TEST_F(LlamaNvidiaAssembleTokensHiddenTestSuit, FloatCommonTest) { CommonTest<float>(); }
 
-TEST_F(LlamaNvidiaAssembleLastTokenTestSuit, Float16CommonTest) { CommonTest<half>(); }
+TEST_F(LlamaNvidiaAssembleTokensHiddenTestSuit, Float16CommonTest) { CommonTest<half>(); }
 
-TEST_F(LlamaNvidiaAssembleLastTokenTestSuit, BFloat16CommonTest) { CommonTest<__nv_bfloat16>(); }
+TEST_F(LlamaNvidiaAssembleTokensHiddenTestSuit, BFloat16CommonTest) { CommonTest<__nv_bfloat16>(); }
 
 }  // namespace test
 }  // namespace nvidia

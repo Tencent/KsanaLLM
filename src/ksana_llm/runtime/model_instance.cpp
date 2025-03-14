@@ -151,11 +151,12 @@ std::vector<Status> ModelInstance::Forward(std::shared_ptr<WorkerGroup> worker_g
 
 std::vector<std::future<Status>> ModelInstance::ForwardAsync(std::shared_ptr<WorkerGroup> worker_group,
                                                              InferStage stage,
-                                                             std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+                                                             std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                                                             RunMode run_mode) {
   std::vector<std::future<Status>> results;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     results.push_back(worker_group->GetWorker(worker_id)->ForwardAsync(
-        models_[worker_id], weight_instance_->GetWeight(worker_id), stage, forward_reqs, epilogue));
+        models_[worker_id], weight_instance_->GetWeight(worker_id), stage, forward_reqs, epilogue, run_mode));
   }
   return results;
 }

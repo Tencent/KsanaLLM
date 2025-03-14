@@ -18,8 +18,8 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_embedding flash_attn_kernels
     llm_kernels_nvidia_kernel_layernorm llm_kernels_nvidia_kernel_gemm_wrapper
     llm_kernels_nvidia_kernel_add llm_kernels_nvidia_kernel_activation
-    llm_kernels_nvidia_kernel_assemble_last_token llm_kernels_nvidia_kernel_cast
-    llm_kernels_nvidia_kernel_assemble_last_token llm_kernels_nvidia_kernel_concat
+    llm_kernels_nvidia_kernel_assemble_tokens_hidden llm_kernels_nvidia_kernel_cast
+    llm_kernels_nvidia_kernel_concat
     llm_kernels_nvidia_kernel_rotary_embedding llm_kernels_nvidia_kernel_all_reduce
     llm_kernels_nvidia_kernel_permute llm_kernels_nvidia_kernel_alibi
     llm_kernels_nvidia_kernel_samplers llm_kernels_nvidia_kernel_asymmetric_gemm

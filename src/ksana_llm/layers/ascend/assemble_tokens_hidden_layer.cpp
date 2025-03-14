@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/layers/assemble_last_token_layer.h"
+#include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include <cstdlib>
 
 #include "ksana_llm/kernels/ascend/kernel_wrapper.h"
@@ -12,7 +12,7 @@
 namespace ksana_llm {
 
 template <typename T>
-Status AssembleLastTokenLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context,
+Status AssembleTokensHiddenLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context,
                                        int rank) {
   BaseLayer::Init(parameters, context, rank);
   atb::infer::GatherParam gather_param;
@@ -21,7 +21,7 @@ Status AssembleLastTokenLayer<T>::Init(const std::vector<std::any>& parameters, 
 }
 
 template <typename T>
-Status AssembleLastTokenLayer<T>::Forward(const std::vector<Tensor>& input_tensors,
+Status AssembleTokensHiddenLayer<T>::Forward(const std::vector<Tensor>& input_tensors,
                                           std::vector<Tensor>& output_tensors) {
   output_tensors[0].shape = input_tensors[0].shape;
   output_tensors[0].shape[0] = input_tensors[1].shape[0];
@@ -38,10 +38,10 @@ Status AssembleLastTokenLayer<T>::Forward(const std::vector<Tensor>& input_tenso
   atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
   return Status();
 }
-template class AssembleLastTokenLayer<float>;
-template class AssembleLastTokenLayer<float16>;
+template class AssembleTokensHiddenLayer<float>;
+template class AssembleTokensHiddenLayer<float16>;
 #ifdef ENABLE_BFLOAT16
-template class AssembleLastTokenLayer<bfloat16>;
+template class AssembleTokensHiddenLayer<bfloat16>;
 #endif
 
 }  // namespace ksana_llm

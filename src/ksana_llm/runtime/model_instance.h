@@ -41,7 +41,8 @@ class ModelInstance {
                               std::vector<ForwardRequest>& forward_reqs, bool epilogue);
 
   std::vector<std::future<Status>> ForwardAsync(std::shared_ptr<WorkerGroup> worker_group, InferStage stage,
-                                                std::vector<ForwardRequest>& forward_reqs, bool epilogue);
+                                                std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                                                RunMode run_mode = RunMode::kMain);
 
   // Get  the data type.
   DataType GetWeightDataType() { return model_config_.weight_data_type; }

@@ -5,7 +5,7 @@
 
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
 #include "ksana_llm/layers/add_layer.h"
-#include "ksana_llm/layers/assemble_last_token_layer.h"
+#include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/base_layer.h"
 #include "ksana_llm/layers/cast_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
@@ -78,7 +78,7 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                 bool epilogue) override;
+                 bool epilogue, RunMode run_mode = RunMode::kMain) override;
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
@@ -120,7 +120,7 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   std::shared_ptr<BaseLayer> emb_lookup_layer_;
   std::shared_ptr<BaseLayer> cpu_emb_lookup_layer_;
 
-  std::shared_ptr<BaseLayer> assemble_last_token_layer_;
+  std::shared_ptr<BaseLayer> assemble_tokens_hidden_layer_;
   std::shared_ptr<BaseLayer> cast_layer_;
   std::shared_ptr<BaseLayer> input_refit_layer_;
 #ifdef ENABLE_VLLM_FLASH_ATTN_2

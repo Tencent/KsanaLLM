@@ -2,7 +2,7 @@
  * Copyright 2025 Tencent Inc.  All rights reserved.
  */
 
-#include "csrc/kernels/nvidia/assemble_last_token/assemble_last_token.h"
+#include "csrc/kernels/nvidia/assemble_tokens_hidden/assemble_tokens_hidden.h"
 #include "csrc/kernels/nvidia/common/vec_dtypes.cuh"
 
 using namespace llm_kernels::utils;
@@ -10,20 +10,21 @@ using namespace llm_kernels::utils;
 namespace llm_kernels {
 namespace nvidia {
 
-// AssembleLastTokenKernel optimized with shared memory
+// AssembleTokensHiddenKernel optimized with shared memory
 template <typename T, int BLOCK_SIZE = 256, int ELEMENTS_PER_THREAD = 4>
-__global__ void AssembleLastTokenKernelSharedMem(const T* input, const size_t* logits_idx, const int32_t batch_size,
-                                                 const int32_t hidden_units_num, T* output) {
+__global__ void AssembleTokensHiddenKernelSharedMem(const T* input, const size_t* accepted_tokens_idx,
+                                                    const int32_t accepted_tokens_size, const int32_t hidden_units_num,
+                                                    T* output) {
   // NOTE(karlluo): Declare shared memory to store hidden states for one batch
   // Dynamically allocate shared memory size
   extern __shared__ __align__(sizeof(T)) unsigned char shared_mem[];
   T* shared_data = reinterpret_cast<T*>(shared_mem);
 
   int batch_idx = blockIdx.x;
-  if (batch_idx >= batch_size) {
+  if (batch_idx >= accepted_tokens_size) {
     return;
   }
-  size_t input_offset = logits_idx[batch_idx] * hidden_units_num;
+  size_t input_offset = accepted_tokens_idx[batch_idx] * hidden_units_num;
   size_t output_offset = batch_idx * hidden_units_num;
   const int thread_idx = threadIdx.x;
   const int grid_size = blockDim.x;
@@ -78,17 +79,18 @@ __global__ void AssembleLastTokenKernelSharedMem(const T* input, const size_t* l
   }
 }
 
-// AssembleLastTokenKernel optimized with shared memory and vectorized loading/storing
+// AssembleTokensHiddenKernel optimized with shared memory and vectorized loading/storing
 template <typename T, int VECTOR_SIZE = 4>
-__global__ void AssembleLastTokenKernelVectorized(const T* input, const size_t* logits_idx, const int32_t batch_size,
-                                                  const int32_t hidden_units_num, T* output) {
+__global__ void AssembleTokensHiddenKernelVectorized(const T* input, const size_t* accepted_tokens_idx,
+                                                     const int32_t accepted_tokens_size, const int32_t hidden_units_num,
+                                                     T* output) {
   // NOTE(karlluo): Declare shared memory to store hidden states for one batch
   extern __shared__ __align__(sizeof(T)) unsigned char shared_mem[];
   T* shared_data = reinterpret_cast<T*>(shared_mem);
 
   int batch_idx = blockIdx.x;
-  if (batch_idx >= batch_size) return;
-  size_t input_offset = logits_idx[batch_idx] * hidden_units_num;
+  if (batch_idx >= accepted_tokens_size) return;
+  size_t input_offset = accepted_tokens_idx[batch_idx] * hidden_units_num;
   size_t output_offset = batch_idx * hidden_units_num;
 
   // NOTE(karlluo): Use vectorized loading and storing to improve memory bandwidth utilization
@@ -124,14 +126,14 @@ __global__ void AssembleLastTokenKernelVectorized(const T* input, const size_t* 
 }
 
 template <typename T>
-void AssembleLastToken(const T* input, const size_t* logits_idx, const int32_t batch_size,
+void AssembleTokensHidden(const T* input, const size_t* accepted_tokens_idx, const int32_t accepted_tokens_size,
                        const int32_t hidden_units_num, T* output, cudaStream_t& stream) {
   // NOTE(karlluo): Choose appropriate thread block size and number of elements per thread based on hidden_units_num
   // size
   constexpr int BLOCK_SIZE = 256;
 
   // NOTE(karlluo): Calculate grid and block dimensions
-  dim3 grid(min(static_cast<int32_t>(batch_size), DEFAULT_CUDA_GPU_DEVICE_MAX_BLOCKS_NUM));
+  dim3 grid(min(static_cast<int32_t>(accepted_tokens_size), DEFAULT_CUDA_GPU_DEVICE_MAX_BLOCKS_NUM));
   dim3 block(BLOCK_SIZE);
 
   // NOTE(karlluo): Calculate shared memory size (in bytes)
@@ -140,34 +142,35 @@ void AssembleLastToken(const T* input, const size_t* logits_idx, const int32_t b
   // NOTE(karlluo): Choose appropriate kernel and vectorization size based on hidden_units_num
   if (hidden_units_num >= 1024 && hidden_units_num % 4 == 0) {
     // For larger hidden_units_num divisible by 4, use vectorized kernel
-    AssembleLastTokenKernelVectorized<T, 4>
-        <<<grid, block, shared_mem_size, stream>>>(input, logits_idx, batch_size, hidden_units_num, output);
+    AssembleTokensHiddenKernelVectorized<T, 4><<<grid, block, shared_mem_size, stream>>>(
+        input, accepted_tokens_idx, accepted_tokens_size, hidden_units_num, output);
   } else if (hidden_units_num <= 1024) {
     // For smaller hidden_units_num, each thread processes 4 elements
-    AssembleLastTokenKernelSharedMem<T, BLOCK_SIZE, 4>
-        <<<grid, block, shared_mem_size, stream>>>(input, logits_idx, batch_size, hidden_units_num, output);
+    AssembleTokensHiddenKernelSharedMem<T, BLOCK_SIZE, 4><<<grid, block, shared_mem_size, stream>>>(
+        input, accepted_tokens_idx, accepted_tokens_size, hidden_units_num, output);
   } else if (hidden_units_num <= 4096) {
     // For medium-sized hidden_units_num, each thread processes 8 elements
-    AssembleLastTokenKernelSharedMem<T, BLOCK_SIZE, 8>
-        <<<grid, block, shared_mem_size, stream>>>(input, logits_idx, batch_size, hidden_units_num, output);
+    AssembleTokensHiddenKernelSharedMem<T, BLOCK_SIZE, 8><<<grid, block, shared_mem_size, stream>>>(
+        input, accepted_tokens_idx, accepted_tokens_size, hidden_units_num, output);
   } else {
     // For larger hidden_units_num, each thread processes 16 elements
-    AssembleLastTokenKernelSharedMem<T, BLOCK_SIZE, 16>
-        <<<grid, block, shared_mem_size, stream>>>(input, logits_idx, batch_size, hidden_units_num, output);
+    AssembleTokensHiddenKernelSharedMem<T, BLOCK_SIZE, 16><<<grid, block, shared_mem_size, stream>>>(
+        input, accepted_tokens_idx, accepted_tokens_size, hidden_units_num, output);
   }
 }
 
-#define INSTANTIATE_ASSEMBLE_LAST_TOKEN(T)                                                            \
-  template void AssembleLastToken(const T* input, const size_t* logits_idx, const int32_t batch_size, \
-                                  const int32_t hidden_units_num, T* output, cudaStream_t& stream);
+#define INSTANTIATE_ASSEMBLE_TOKENS_HIDDEN(T)                                                                          \
+  template void AssembleTokensHidden(const T* input, const size_t* accepted_tokens_idx,                             \
+                                     const int32_t accepted_tokens_size, const int32_t hidden_units_num, T* output, \
+                                     cudaStream_t& stream);
 
-INSTANTIATE_ASSEMBLE_LAST_TOKEN(float);
-INSTANTIATE_ASSEMBLE_LAST_TOKEN(half);
+INSTANTIATE_ASSEMBLE_TOKENS_HIDDEN(float);
+INSTANTIATE_ASSEMBLE_TOKENS_HIDDEN(half);
 #ifdef ENABLE_BF16
-INSTANTIATE_ASSEMBLE_LAST_TOKEN(__nv_bfloat16);
+INSTANTIATE_ASSEMBLE_TOKENS_HIDDEN(__nv_bfloat16);
 #endif
 
-#undef INSTANTIATE_ASSEMBLE_LAST_TOKEN
+#undef INSTANTIATE_ASSEMBLE_TOKENS_HIDDEN
 
 }  // namespace nvidia
 }  // namespace llm_kernels

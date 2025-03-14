@@ -176,8 +176,8 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   // create matmul layer
   CreateProjLayer(base_weight);
 
-  assemble_last_token_layer_ = std::make_shared<AssembleLastTokenLayer<T>>();
-  assemble_last_token_layer_->Init({}, context_, rank_);
+  assemble_tokens_hidden_layer_ = std::make_shared<AssembleTokensHiddenLayer<T>>();
+  assemble_tokens_hidden_layer_->Init({}, context_, rank_);
 
   cast_layer_ = std::make_shared<CastLayer<T>>();
   cast_layer_->Init({}, context_, rank_);
@@ -922,7 +922,7 @@ Status CommonModel<T>::CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buf
 
 template <typename T>
 Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                               std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+                               std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   model_input_->ParseFromRequests(forward_reqs);
 
   // Set shape and type of hidden unit.
@@ -1063,10 +1063,10 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
 // assemble last token
 // The input is stored in `residual_buffer_`.
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward({residual_buffer[0], model_input_->logits_idx_uint64_tensor},
-                                                          hidden_buffer_0_));
+  STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
+      {residual_buffer[0], model_input_->logits_idx_uint64_tensor}, hidden_buffer_0_));
 #elif defined(ENABLE_ACL)
-  STATUS_CHECK_RETURN(assemble_last_token_layer_->Forward(
+  STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
       {residual_buffer[0], model_input_->last_token_index_tensor, model_input_->input_prefix_uint64_tensor},
       hidden_buffer_0_));
 #endif

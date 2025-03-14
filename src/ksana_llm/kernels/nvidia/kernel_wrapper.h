@@ -99,7 +99,7 @@ void InvokeGatedActivation(const void* input, const void* bias, const void* gate
                            const int m, const int n, void* output, cudaStream_t stream);
 
 template <typename T>
-void AssembleLastToken(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
+void AssembleTokensHidden(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
                        void* output, cudaStream_t& stream);
 
 template <typename T>

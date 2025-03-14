@@ -19,7 +19,7 @@
 #include "csrc/kernels/nvidia/activation/activation.h"
 #include "csrc/kernels/nvidia/add/add.h"
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
-#include "csrc/kernels/nvidia/assemble_last_token/assemble_last_token.h"
+#include "csrc/kernels/nvidia/assemble_tokens_hidden/assemble_tokens_hidden.h"
 #include "csrc/kernels/nvidia/blockwise_gemm/blockwise_gemm.h"
 #include "csrc/kernels/nvidia/cast/cast.h"
 #include "csrc/kernels/nvidia/concat/concat.h"
@@ -999,15 +999,15 @@ RUN_PAGED_ATTENTION(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp
 #undef RUN_PAGED_ATTENTION
 
 template <typename T>
-void AssembleLastToken(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
+void AssembleTokensHidden(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
                        void* output, cudaStream_t& stream) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::AssembleLastToken<T>(
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::AssembleTokensHidden<T>(
       reinterpret_cast<const T*>(inputs), reinterpret_cast<const size_t*>(logits_idx), batch_size, hidden_units_num,
       reinterpret_cast<T*>(output), stream));
 }
 
 #define ASSEMBEL_LAST_TOKEN(T)                                                                         \
-  template void AssembleLastToken<T>(const void* inputs, const void* logits_idx, const int batch_size, \
+  template void AssembleTokensHidden<T>(const void* inputs, const void* logits_idx, const int batch_size, \
                                      const int hidden_units_num, void* output, cudaStream_t& stream);
 ASSEMBEL_LAST_TOKEN(float);
 ASSEMBEL_LAST_TOKEN(half);

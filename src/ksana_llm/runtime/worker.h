@@ -31,10 +31,11 @@ class Worker {
 
   // The async forward and sampling.
   std::future<Status> ForwardAsync(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight,
-                                   InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue);
+                                   InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                                   RunMode run_mode = RunMode::kMain);
 
   Status Forward(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                 std::vector<ForwardRequest>& forward_reqs, bool epilogue);
+                 std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode = RunMode::kMain);
 
   std::future<Status> SamplingAsync(std::shared_ptr<Sampler> sampler, std::vector<SamplingRequest>& sampling_reqs);
 

@@ -12,7 +12,7 @@
 namespace ksana_llm {
 
 template <typename T>
-class AssembleLastTokenLayer : public BaseLayer {
+class AssembleTokensHiddenLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context, int rank) override;
 

@@ -14,6 +14,11 @@
 
 namespace ksana_llm {
 
+enum class RunMode {
+  kMain,     // default
+  kNextN,    // run MTP next n
+};
+
 class BaseModel {
  public:
   // Disable a default constructor
@@ -22,8 +27,9 @@ class BaseModel {
   virtual ~BaseModel();
 
   // Forward model.
-  virtual Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                         bool epilogue) = 0;
+  virtual Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                         std::vector<ForwardRequest>& forward_reqs,
+                         bool epilogue, RunMode run_mode = RunMode::kMain) = 0;
 
   // The output logits pointer on device, used by sampler to avoid memory copy.
   virtual float* GetLogitsPtr() = 0;

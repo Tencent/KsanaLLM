@@ -70,7 +70,7 @@ class LlmRuntime {
   // Run multi-token and single-token serially in single thread.
   Status RunSerially(
       std::unordered_map<ModelInstance *, std::unordered_map<InferStage, std::vector<ForwardRequest>>> &grouped_reqs,
-      bool epilogue);
+      bool epilogue, RunMode run_mode = RunMode::kMain);
 
   // A assisant of forward.
   Status AuxForward(
@@ -81,7 +81,7 @@ class LlmRuntime {
 
   void HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>> &reqs);
 
-  void MTPForward(std::vector<std::shared_ptr<InferRequest>> &reqs);
+  Status MTPForward(std::vector<std::shared_ptr<InferRequest>> &reqs);
 
   void GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>> &reqs);
 
