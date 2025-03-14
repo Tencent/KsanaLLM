@@ -72,7 +72,7 @@ TEST_F(LlamaNvidiaAssembleAcceptedHiddensTestSuit, HalfCommonTest) {
   //  [[emb7], [emb8], [emb9]]
   size_t total_input_tokens_num = 0;
   size_t total_output_tokens_num = 0;
-  for (int i = 0; i < batch_size; ++i) {
+  for (size_t i = 0; i < batch_size; ++i) {
     total_input_tokens_num += input_prompt_token_ids.at(i).size();
     total_output_tokens_num += accepted_tokens_num_host.at(i);
   }
@@ -85,7 +85,7 @@ TEST_F(LlamaNvidiaAssembleAcceptedHiddensTestSuit, HalfCommonTest) {
 
   std::vector<size_t> prompt_token_offset_host(batch_size, 0ul);
   std::vector<size_t> accepted_tokens_offset_host(batch_size, 0ul);
-  for (int32_t prompt_id = 1; prompt_id < batch_size; ++prompt_id) {
+  for (size_t prompt_id = 1; prompt_id < batch_size; ++prompt_id) {
     prompt_token_offset_host[prompt_id] += input_prompt_token_ids.at(prompt_id - 1).size();
     accepted_tokens_offset_host[prompt_id] += accepted_tokens_num_host.at(prompt_id - 1);
   }

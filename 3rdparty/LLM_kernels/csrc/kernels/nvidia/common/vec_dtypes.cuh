@@ -795,7 +795,7 @@ struct vec_t<nv_bfloat16, vec_size> {
   INFER_INLINE_SPECIFIER nv_bfloat16 &operator[](size_t i) { return ((nv_bfloat16 *)data)[i]; }
   INFER_INLINE_SPECIFIER const nv_bfloat16 &operator[](size_t i) const { return ((const nv_bfloat16 *)data)[i]; }
   INFER_INLINE_SPECIFIER void fill(nv_bfloat16 val) {
-#pragma unoll
+#pragma unroll
     for (size_t i = 0; i < vec_size / 8; ++i) {
       *(nv_bfloat162 *)(&(data[i].x)) = make_bfloat162(val, val);
       *(nv_bfloat162 *)(&(data[i].y)) = make_bfloat162(val, val);
@@ -804,13 +804,13 @@ struct vec_t<nv_bfloat16, vec_size> {
     }
   }
   INFER_INLINE_SPECIFIER void load(const nv_bfloat16 *ptr) {
-#pragma unoll
+#pragma unroll
     for (size_t i = 0; i < vec_size / 8; ++i) {
       data[i] = ((uint4 *)ptr)[i];
     }
   }
   INFER_INLINE_SPECIFIER void store(nv_bfloat16 *ptr) const {
-#pragma unoll
+#pragma unroll
     for (size_t i = 0; i < vec_size / 8; ++i) {
       ((uint4 *)ptr)[i] = data[i];
     }
@@ -829,7 +829,7 @@ struct vec_t<nv_bfloat16, vec_size> {
   }
 
   INFER_INLINE_SPECIFIER static void memcpy(nv_bfloat16 *dst, const nv_bfloat16 *src) {
-#pragma unoll
+#pragma unroll
     for (size_t i = 0; i < vec_size / 8; ++i) {
       ((uint4 *)dst)[i] = ((uint4 *)src)[i];
     }
