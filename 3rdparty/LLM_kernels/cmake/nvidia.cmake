@@ -55,24 +55,33 @@ message(STATUS "CMAKE_CUDA_FLAGS_RELEASE: ${CMAKE_CUDA_FLAGS_RELEASE}")
 # set CUDA related
 set(CUDA_PATH ${CUDA_TOOLKIT_ROOT_DIR})
 list(APPEND CMAKE_MODULE_PATH ${CUDA_PATH}/lib64)
-set(SM_SETS 80 86 89 90)
+set(SM_SETS 80 86 89 90 90a)
+set(IS_SUPPORT_DEEPGEMM "FALSE")
 
 # check if custom define SM
 if(NOT DEFINED SM)
   foreach(SM_NUM IN LISTS SM_SETS)
+    if(SM_NUM VERSION_GREATER_EQUAL "90")
+      set(IS_SUPPORT_DEEPGEMM "TRUE")
+    endif()
+
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_${SM_NUM},code=sm_${SM_NUM}")
     list(APPEND CMAKE_CUDA_ARCHITECTURES ${SM_NUM})
     message(STATUS "Assign GPU architecture (sm=${SM_NUM})")
     message(STATUS "CMAKE_CUDA_FLAGS ${CMAKE_CUDA_FLAGS}")
     string(REGEX MATCHALL "[0-9]" SUB_VER_NUM "${SM_NUM}")
     list(JOIN SUB_VER_NUM "." SM_ARCH_VER)
-    # set(TORCH_CUDA_ARCH_LIST ${SM_ARCH_VER})
     list(APPEND TORCH_CUDA_ARCH_LIST ${SM_ARCH_VER})
   endforeach()
 elseif("${SM}" MATCHES ",")
   # Multiple SM values
   string(REPLACE "," ";" SM_LIST ${SM})
+
   foreach(SM_NUM IN LISTS SM_LIST)
+    if(SM_NUM VERSION_GREATER_EQUAL "90")
+      set(IS_SUPPORT_DEEPGEMM "TRUE")
+    endif()
+
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_${SM_NUM},code=sm_${SM_NUM}")
     list(APPEND CMAKE_CUDA_ARCHITECTURES ${SM_NUM})
     message(STATUS "Assign GPU architecture (sm=${SM_NUM})")
@@ -81,13 +90,16 @@ elseif("${SM}" MATCHES ",")
     list(APPEND TORCH_CUDA_ARCH_LIST ${SM_ARCH_VER})
   endforeach()
 else()
+  if(SM VERSION_GREATER_EQUAL "90")
+    set(IS_SUPPORT_DEEPGEMM "TRUE")
+  endif()
+
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_${SM},code=sm_${SM}")
   list(APPEND CMAKE_CUDA_ARCHITECTURES ${SM})
   message(STATUS "Assign GPU architecture (sm=${SM})")
   message(STATUS "CMAKE_CUDA_FLAGS ${CMAKE_CUDA_FLAGS}")
   string(REGEX MATCHALL "[0-9]" SUB_VER_NUM "${SM}")
   list(JOIN SUB_VER_NUM "." SM_ARCH_VER)
-  # set(TORCH_CUDA_ARCH_LIST ${SM_ARCH_VER})
   list(APPEND TORCH_CUDA_ARCH_LIST ${SM_ARCH_VER})
 endif()
 
@@ -105,6 +117,40 @@ list(GET CUTLASS_VERSION_SUB_LIST 2 CUTLASS_PATCH_VERSION)
 add_definitions("-DCUTLASS_MAJOR_VERSION=${CUTLASS_MAJOR_VERSION}")
 add_definitions("-DCUTLASS_MINOR_VERSION=${CUTLASS_MINOR_VERSION}")
 add_definitions("-DCUTLASS_PATCH_VERSION=${CUTLASS_PATCH_VERSION}")
+
+# setting deep gemm
+if(GIT_FOUND)
+  message(STATUS "IS_SUPPORT_DEEPGEMM ${IS_SUPPORT_DEEPGEMM}")
+
+  if(IS_SUPPORT_DEEPGEMM STREQUAL "TRUE")
+    message(STATUS "Running submodule update to fetch DeepGEMM")
+    execute_process(COMMAND ${GIT_EXECUTABLE} submodule update --init --recursive 3rdparty/DeepGEMM
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+      RESULT_VARIABLE GIT_SUBMOD_RESULT)
+
+    if(NOT GIT_SUBMOD_RESULT EQUAL "0")
+      message(FATAL_ERROR "git submodule update --init --recursive 3rdparty/DeepGEMM failed with ${GIT_SUBMOD_RESULT}, please checkout DeepGEMM submodule")
+    endif()
+
+    execute_process(COMMAND python setup.py develop
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/DeepGEMM
+      RESULT_VARIABLE DEEPGEMM_INSTALL_RESULT)
+
+    if(NOT DEEPGEMM_INSTALL_RESULT EQUAL "0")
+      message(FATAL_ERROR "python setup.py develop under DeepGEMM failed with ${DEEPGEMM_INSTALL_RESULT}, please checkout DeepGEMM install problem")
+    endif()
+
+    execute_process(COMMAND python setup.py install
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/DeepGEMM
+      RESULT_VARIABLE DEEPGEMM_INSTALL_RESULT)
+
+    if(NOT DEEPGEMM_INSTALL_RESULT EQUAL "0")
+      message(FATAL_ERROR "python setup.py install under DeepGEMM failed with ${DEEPGEMM_INSTALL_RESULT}, please checkout DeepGEMM install problem")
+    endif()
+
+    message(STATUS "Prepare DeepGEMM success")
+  endif()
+endif()
 
 set(CUDA_INC_DIRS
   ${CUDA_PATH}/include

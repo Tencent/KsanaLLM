@@ -7,6 +7,9 @@
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <limits.h>
+
+#include <cfloat>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -63,16 +66,25 @@ class GemmFingerprintHasher {
 
 struct GemmAlgoPerformance {
   // latency of GEMM operator on GPU in milliseconds, smaller is better
-  float gpu_elapsed_ms = 0.f;
+  float gpu_elapsed_ms = FLT_MAX;
   // latency of GEMM operator on host in milliseconds, smaller is better
-  float host_elapsed_ms = 0.f;
+  float host_elapsed_ms = FLT_MAX;
   // fluctuating noise value of GEMM operator, smaller is better
-  float gpu_elapsed_noise_ms = 0.f;
-  float host_elapsed_noise_ms = 0.f;
+  float gpu_elapsed_noise_ms = FLT_MAX;
+  float host_elapsed_noise_ms = FLT_MAX;
   // GPU HBM bandwith bigger is better
-  double global_mem_bandwith = 0.f;
+  double global_mem_bandwith = DBL_MIN_EXP;
   // GPU HBM usage bigger is better
-  float global_mem_usage = 0.f;
+  float global_mem_usage = FLT_MIN_EXP;
+};
+
+struct DeepGEMMOpConfig {
+  std::string dynamic_lib_path;
+  uint32_t m = 0;
+  uint32_t n = 0;
+  uint32_t k = 0;
+  uint32_t smem_size = 0;
+  uint32_t num_sms = 0;
 };
 
 struct GemmAlgoInfo {
@@ -80,6 +92,8 @@ struct GemmAlgoInfo {
   GemmOpType gemm_op_type = DEFAULT_GEMM_ALGO;
   // for CUBLASLT
   cublasLtMatmulAlgo_t cublaslt_algo;
+  // for DeepGEMM
+  DeepGEMMOpConfig deepgemm_op_config;
 };
 
 class GPUGemmAlgoHelper {

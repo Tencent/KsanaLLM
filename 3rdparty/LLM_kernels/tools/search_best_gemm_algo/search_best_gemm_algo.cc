@@ -4,8 +4,6 @@
 #include <limits>
 #include <sstream>
 
-#include <thrust/device_vector.h>
-
 #include "gflags/gflags.h"
 
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_algo_map.h"
@@ -34,6 +32,7 @@ DEFINE_bool(input_a_transop, false,
             "whether input A is tranposed, default is false means CUBLAS_OP_N, true means CUBLAS_OP_T");
 DEFINE_bool(input_b_transop, false,
             "whether input B is tranposed, default is false means CUBLAS_OP_N, true means CUBLAS_OP_T");
+DEFINE_uint64(op_type, 0ull, "default 0 refer to cuBlas");
 
 DEFINE_bool(append_mode, true, "whether appending algo result to original output file");
 
@@ -57,10 +56,10 @@ cudaDataType_t SetSearchDataType(const std::string& type_flag) {
   } else if (type_flag == "bf16") {
     return CUDA_R_16BF;
   } else {
-    std::stringstream ss;
-    ss << "Unkown data type " << type_flag;
-    throw std::invalid_argument(ss.str());
+    std::cerr << "Data type " << type_flag << " is not supported." << std::endl;
+    exit(0);
   }
+  return CUDA_R_32F;
 }
 
 cublasOperation_t SetInputTransop(bool type_flag) {
@@ -69,6 +68,34 @@ cublasOperation_t SetInputTransop(bool type_flag) {
   } else {
     return CUBLAS_OP_N;
   }
+}
+
+float GetCublasGPUElapsedTime(const int warmup_rounds, const int tested_rounds, cublasHandle_t& cublas_handle,
+                              cublasLtHandle_t cublaslt_handle, cublasOperation_t trans_b, cublasOperation_t trans_a,
+                              uint64_t n_val, uint64_t m_val, uint64_t k_val, void* b_buffer, int32_t ldb,
+                              cudaDataType_t b_data_type, void* a_buffer, int32_t lda, cudaDataType_t a_data_type,
+                              void* c_buffer, int32_t ldc, cudaDataType_t c_data_type, float alpha, float beta,
+                              cudaDataType_t compute_type, cudaStream_t& stream, cudaEvent_t& start, cudaEvent_t& stop,
+                              void* workspace_ptr = nullptr, cublasLtMatmulAlgo_t* cublaslt_algo = nullptr) {
+  float time_elapsed_ms = 0;
+  for (int i = 0; i < warmup_rounds; ++i) {
+    CHECK_NVIDIA_CUDA_ERROR(llm_kernels::nvidia::InvokeCublasGemm(
+        cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type, a_buffer,
+        lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream, workspace_ptr, cublaslt_algo));
+  }
+  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
+  for (int i = 0; i < tested_rounds; ++i) {
+    CHECK_NVIDIA_CUDA_ERROR(llm_kernels::nvidia::InvokeCublasGemm(
+        cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type, a_buffer,
+        lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream, workspace_ptr, cublaslt_algo));
+  }
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventSynchronize(stop));
+  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventElapsedTime(&time_elapsed_ms, start, stop));
+
+  return time_elapsed_ms;
 }
 
 int main(int argc, char* argv[]) {
@@ -93,10 +120,6 @@ int main(int argc, char* argv[]) {
   cudaDataType_t b_data_type = SetSearchDataType(FLAGS_input_dtype);
   cudaDataType_t c_data_type = SetSearchDataType(FLAGS_output_dtype);
   cudaDataType_t compute_type = SetSearchDataType(FLAGS_inner_compute_dtype);
-
-  if (a_data_type != b_data_type) {
-    throw std::invalid_argument("A data type is not equal to B data type is not supported now.");
-  }
 
   cublasOperation_t trans_a = SetInputTransop(FLAGS_input_a_transop);
   cublasOperation_t trans_b = SetInputTransop(FLAGS_input_b_transop);
@@ -147,93 +170,96 @@ int main(int argc, char* argv[]) {
     gpu_gemm_algo_helper.LoadFromYaml(FLAGS_output_file);
   }
 
+  // NOTE(karlluo): there is 4 situation in this search process.
+  // 1. previous/other library framework GEMM is better, metric is original_time_elapsed_ms
+  // 2. cuBlas default GEMM is better, metric is cublas_default_elapsed_ms
+  // 3. cuBlas heuristic search algo GEMM is better, metric is min_cublas_h_search_elapsed_ms
+  // 4. Ksana custom GEMM is better, metric is min_custom_elapsed_ms(TODO: karlluo)
   for (uint64_t bs_val = left_bs; bs_val <= right_bs; ++bs_val) {
     for (uint64_t m_val = left_m; m_val <= right_m; ++m_val) {
       for (uint64_t n_val = left_n; n_val <= right_n; ++n_val) {
         for (uint64_t k_val = left_k; k_val <= right_k; ++k_val) {
-          std::cout << "searching bs: " << bs_val << ", m: " << m_val << ", n: " << n_val << ", k: " << k_val
+          std::cout << "Searching bs: " << bs_val << ", m: " << m_val << ", n: " << n_val << ", k: " << k_val
                     << std::endl;
 
-          float min_time_elapsed_ms = std::numeric_limits<float>::max();
-          float original_time_elapsed_ms = min_time_elapsed_ms;
-          bool is_get_better_algo = false;
           int32_t lda = (trans_a == CUBLAS_OP_N) ? k_val : m_val;
           int32_t ldb = (trans_b == CUBLAS_OP_N) ? n_val : k_val;
           int32_t ldc = n_val;
 
-          // Step 1. get default infer latency as baseline
-          for (int i = 0; i < warmup_rounds; ++i) {
-            // warmup
-            CHECK_NVIDIA_CUDA_ERROR(llm_kernels::nvidia::InvokeCublasGemm(
-                cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type,
-                a_buffer, lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream, nullptr,
-                nullptr));
-          }
-          CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-          CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
-          for (int i = 0; i < tested_rounds; ++i) {
-            CHECK_NVIDIA_CUDA_ERROR(llm_kernels::nvidia::InvokeCublasGemm(
-                cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type,
-                a_buffer, lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream, nullptr,
-                nullptr));
-          }
-          CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));
-          CHECK_NVIDIA_CUDA_ERROR(cudaEventSynchronize(stop));
-          CHECK_NVIDIA_CUDA_ERROR(cudaEventElapsedTime(&min_time_elapsed_ms, start, stop));
-          CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-          original_time_elapsed_ms = min_time_elapsed_ms;
+          // Get previous/other library framework result
+          llm_kernels::nvidia::GemmAlgoInfo gemm_algo_info =
+              gpu_gemm_algo_helper.GetGemmAlgo(sm, cuda_ver, bs_val, m_val, n_val, k_val, a_data_type, b_data_type,
+                                               c_data_type, compute_type, trans_a, trans_b);
+          std::cout << "Get previous/other library framework GEMM latency: "
+                    << gemm_algo_info.gemm_algo_perf.gpu_elapsed_ms << " ms." << std::endl;
+          float original_time_elapsed_ms = gemm_algo_info.gemm_algo_perf.gpu_elapsed_ms;
 
-          // Step 2. Heuristic search DEFAULT_ALGO_SEARCH_NUM GEMM algo candidates
+          // Get default infer latency as baseline
+          float cublas_default_elapsed_ms =
+              GetCublasGPUElapsedTime(warmup_rounds, tested_rounds, cublas_handle, cublaslt_handle, trans_b, trans_a,
+                                      n_val, m_val, k_val, b_buffer, ldb, b_data_type, a_buffer, lda, a_data_type,
+                                      c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream, start, stop);
+
+          // Heuristic search DEFAULT_ALGO_SEARCH_NUM GEMM algo candidates
+          float min_cublas_h_search_elapsed_ms = cublas_default_elapsed_ms;
           float candidate_algo_time_elapsed_ms = std::numeric_limits<float>::max();
           std::vector<cublasLtMatmulHeuristicResult_t> cublas_algos = llm_kernels::nvidia::HeuristicSearchCublasAlgo(
               cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type, a_buffer, lda,
               a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type,
               llm_kernels::nvidia::GetCublasWorkspaceSize(), llm_kernels::nvidia::DEFAULT_ALGO_SEARCH_NUM);
-          
-          // Step 3. Loop all GEMM algo candidates and get the lowest latency one as the best algo
+          // Loop all GEMM algo candidates and get the lowest latency one as the best algo
           size_t best_algo_idx = 0;
           for (size_t algo_idx = 0; algo_idx < cublas_algos.size(); ++algo_idx) {
-            for (int i = 0; i < warmup_rounds; ++i) {
-              // warmup
-              CHECK_NVIDIA_CUDA_ERROR(llm_kernels::nvidia::InvokeCublasGemm(
-                  cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type,
-                  a_buffer, lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream,
-                  cublas_workspace_buffer_ptr, &(cublas_algos[algo_idx].algo)));
-            }
-            CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-            CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
-            for (int i = 0; i < tested_rounds; ++i) {
-              CHECK_NVIDIA_CUDA_ERROR(llm_kernels::nvidia::InvokeCublasGemm(
-                  cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val, b_buffer, ldb, b_data_type,
-                  a_buffer, lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta, compute_type, stream,
-                  cublas_workspace_buffer_ptr, &(cublas_algos[algo_idx].algo)));
-            }
-            CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));
-            CHECK_NVIDIA_CUDA_ERROR(cudaEventSynchronize(stop));
-            CHECK_NVIDIA_CUDA_ERROR(cudaEventElapsedTime(&candidate_algo_time_elapsed_ms, start, stop));
-            CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+            candidate_algo_time_elapsed_ms = GetCublasGPUElapsedTime(
+                warmup_rounds, tested_rounds, cublas_handle, cublaslt_handle, trans_b, trans_a, n_val, m_val, k_val,
+                b_buffer, ldb, b_data_type, a_buffer, lda, a_data_type, c_buffer, ldc, c_data_type, alpha, beta,
+                compute_type, stream, start, stop, cublas_workspace_buffer_ptr, &(cublas_algos[algo_idx].algo));
 
-            if (candidate_algo_time_elapsed_ms < min_time_elapsed_ms) {
-              is_get_better_algo = true;
-              min_time_elapsed_ms = candidate_algo_time_elapsed_ms;
+            if (candidate_algo_time_elapsed_ms < min_cublas_h_search_elapsed_ms) {
+              min_cublas_h_search_elapsed_ms = candidate_algo_time_elapsed_ms;
               best_algo_idx = algo_idx;
             }
           }
 
-          // Step 4. Record the search result
-          if (is_get_better_algo) {
+          // TODO(karlluo): support Ksana custom GEMM
+          std::vector<float> candidates = {original_time_elapsed_ms, cublas_default_elapsed_ms,
+                                           min_cublas_h_search_elapsed_ms};
+          std::vector<float>::iterator min_candidates_it = std::min_element(candidates.begin(), candidates.end());
+          float min_time_elapsed_ms = *(min_candidates_it);
+          if (min_time_elapsed_ms == min_cublas_h_search_elapsed_ms) {
+            // Case 1: cuBlas heuristic search algo GEMM is better, metric is min_cublas_h_search_elapsed_ms
             llm_kernels::nvidia::GemmAlgoFingerprint gemm_algo_fingerprint{
                 bs_val, m_val, n_val, k_val, trans_a, trans_b, a_data_type, b_data_type, c_data_type, compute_type};
             llm_kernels::nvidia::GemmAlgoInfo algo_info;
             algo_info.gemm_op_type = llm_kernels::nvidia::CUBLASLT_GEMM_ALGO;  // only support cublas from now
             algo_info.cublaslt_algo = cublas_algos[best_algo_idx].algo;
-            // TODO(karlluo): using nvbench for more performance metrics
+            // TODO(karlluo): record for more performance metrics
             algo_info.gemm_algo_perf.gpu_elapsed_ms = min_time_elapsed_ms;
             // TODO(karlluo): support more GEMM algo
             gpu_gemm_algo_helper.AddGemmAlgo(sm, cuda_ver, gemm_algo_fingerprint, algo_info);
-
             std::cout << "original_time_elapsed_ms: " << original_time_elapsed_ms
-                      << ", found best algo min_time_elapsed_ms: " << min_time_elapsed_ms << std::endl;
+                      << ", cublas_default_elapsed_ms: " << cublas_default_elapsed_ms
+                      << ", found best algo min_cublas_h_search_elapsed_ms: " << min_cublas_h_search_elapsed_ms
+                      << std::endl;
+          } else if (min_time_elapsed_ms == cublas_default_elapsed_ms) {
+            // Case 2: cuBlas default GEMM is better, metric is cublas_default_elapsed_ms
+            llm_kernels::nvidia::GemmAlgoFingerprint gemm_algo_fingerprint{
+                bs_val, m_val, n_val, k_val, trans_a, trans_b, a_data_type, b_data_type, c_data_type, compute_type};
+            llm_kernels::nvidia::GemmAlgoInfo algo_info;
+            algo_info.gemm_op_type = llm_kernels::nvidia::DEFAULT_GEMM_ALGO;  // only support cublas from now
+            // TODO(karlluo): record for more performance metrics
+            algo_info.gemm_algo_perf.gpu_elapsed_ms = min_time_elapsed_ms;
+            // TODO(karlluo): support more GEMM algo
+            gpu_gemm_algo_helper.AddGemmAlgo(sm, cuda_ver, gemm_algo_fingerprint, algo_info);
+            std::cout << "original_time_elapsed_ms: " << original_time_elapsed_ms
+                      << ", min_cublas_h_search_elapsed_ms: " << min_cublas_h_search_elapsed_ms
+                      << ", found best algo cublas_default_elapsed_ms: " << cublas_default_elapsed_ms << std::endl;
+          } else {
+            // Case 3: previous/other library framework GEMM is better, metric is original_time_elapsed_ms
+            std::cout << "cublas_default_elapsed_ms: " << cublas_default_elapsed_ms
+                      << ", min_cublas_h_search_elapsed_ms: " << min_cublas_h_search_elapsed_ms
+                      << ", found best algo original_time_elapsed_ms: " << original_time_elapsed_ms
+                      << ", keep original GEMM implement and do not change" << std::endl;
           }
         }
       }

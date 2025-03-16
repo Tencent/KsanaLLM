@@ -8,10 +8,10 @@ endif()
 function(cc_test TARGET_NAME)
   if(WITH_TESTING)
     set(oneValueArgs "")
-    set(multiValueArgs SRCS DEPS ARGS)
+    set(multiValueArgs SRCS DEPS LINK_LIBS ARGS)
     cmake_parse_arguments(cc_test "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
     add_executable(${TARGET_NAME} ${cc_test_SRCS})
-    target_link_libraries(${TARGET_NAME} PRIVATE ${cc_test_DEPS} gtest_main gtest gmock_main gmock -pthread)
+    target_link_libraries(${TARGET_NAME} PRIVATE gtest_main gtest gmock_main gmock -pthread ${cc_test_LINK_LIBS} ${cc_test_DEPS})
     add_dependencies(${TARGET_NAME} ${cc_test_DEPS} gtest_main gtest gmock_main gmock)
     add_test(NAME ${TARGET_NAME}
       COMMAND ${TARGET_NAME} ${cc_test_ARGS}
