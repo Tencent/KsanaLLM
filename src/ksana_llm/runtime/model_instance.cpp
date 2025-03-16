@@ -16,17 +16,18 @@
 #include "ksana_llm/utils/status.h"
 #include "nlohmann/json.hpp"
 
-#include "ksana_llm/models_new/llama/new_llama_model.h"
 #include "ksana_llm/models/baichuan/baichuan_model.h"
 #include "ksana_llm/models/chatglm/chatglm_model.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/gpt/gpt_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/internlm2/internlm2_model.h"
+#include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
+#include "ksana_llm/models_new/llama/new_llama_model.h"
 
 namespace ksana_llm {
 
@@ -71,10 +72,20 @@ void ModelInstance::Load() {
   // unify it to lower case
   std::transform(unified_model_type.begin(), unified_model_type.end(), unified_model_type.begin(),
                  [](unsigned char c) { return std::tolower(c); });
-
+  const char* s_use_old_common_model = std::getenv("USE_OLD_COMMON_MODEL");
+  bool use_new_common_model = true;
+  if (s_use_old_common_model != nullptr && strcmp(s_use_old_common_model, "1") == 0) {
+    use_new_common_model = false;
+  }
   if (unified_model_type.find("llama") != std::string::npos) {
     type = "llama";
-    CreateModelInstance<NewLlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    if (use_new_common_model) {
+      KLLM_LOG_INFO << "create NewLlamaModel";
+      CreateModelInstance<NewLlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    } else {
+      KLLM_LOG_INFO << "create LlamaModel";
+      CreateModelInstance<LlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    }
   } else if (unified_model_type.find("qwen2_moe") != std::string::npos) {
     type = "qwen2_moe";
     CreateModelInstance<Qwen2MoeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
@@ -116,7 +127,13 @@ void ModelInstance::Load() {
         optional_file->GetOptionalFile(model_config_.path, "weight_map", unified_model_type + "_weight_map.json");
     if (weight_map != "") {
       type = "llama";
-      CreateModelInstance<NewLlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+      if (use_new_common_model) {
+        KLLM_LOG_INFO << "create NewLlamaModel";
+        CreateModelInstance<NewLlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+      } else {
+        KLLM_LOG_INFO << "create LlamaModel";
+        CreateModelInstance<LlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+      }
     } else {
       KLLM_THROW(fmt::format("Model type {} is not supported.", unified_model_type));
     }

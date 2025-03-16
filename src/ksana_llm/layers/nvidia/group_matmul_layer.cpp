@@ -92,13 +92,27 @@ Status GroupMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
 
       const size_t warmup_iters = GetEnvAsPositiveInt("QUANT_WARMUP", 2);
       const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
+      static std::mutex g_mtx;
+      static std::unordered_map<std::string, size_t> g_best_conf_idx_map;
       for (size_t m = 1; m <= static_cast<size_t>(model_config_.max_batch_size); m++) {
-        size_t best_config_index = InvokeFpAIntBGroupCutlassGemmConfigProfile<T, llm_kernels::nvidia::WeightType::INT4>(
-            warmup_iters, record_iters, buffer_output.GetPtr<void>(), buffer_input_activation.GetPtr<void>(),
-            buffer_input_weight.GetPtr<void>(), buffer_input_scales.GetPtr<void>(), zeros_ptr,
-            workspace_buffer_->GetPtr<void>(), m, n, k, groupsize_, context_->GetComputeStreams()[rank_].Get());
+        std::lock_guard<std::mutex> guard(g_mtx);
+        std::string index_str =
+            fmt::format("({},{},{})", m, n, k);  // Assumption: same (m,n,k) has same best config index
+        size_t best_config_index = 0;
+        // TODO(robertyuan): Put search logic into a class of config searcher
+        if (g_best_conf_idx_map.find(index_str) == g_best_conf_idx_map.end()) {
+          best_config_index = InvokeFpAIntBGroupCutlassGemmConfigProfile<T, llm_kernels::nvidia::WeightType::INT4>(
+              warmup_iters, record_iters, buffer_output.GetPtr<void>(), buffer_input_activation.GetPtr<void>(),
+              buffer_input_weight.GetPtr<void>(), buffer_input_scales.GetPtr<void>(), zeros_ptr,
+              workspace_buffer_->GetPtr<void>(), m, n, k, groupsize_, context_->GetComputeStreams()[rank_].Get());
+          g_best_conf_idx_map[index_str] = best_config_index;
+          KLLM_LOG_DEBUG << fmt::format("Generate best config index for mnk=({},{},{}) is {}", m, n, k,
+                                        best_config_index);
+        } else {
+          best_config_index = g_best_conf_idx_map[index_str];
+          KLLM_LOG_DEBUG << fmt::format("Reuse best config index for mnk=({},{},{}) is {}", m, n, k, best_config_index);
+        }
         cutlass_config_map_[m] = best_config_index;
-        KLLM_LOG_DEBUG << fmt::format("The best config index for mnk=({},{},{}) is {}", m, n, k, best_config_index);
       }
 
       DestroyTensor(buffer_input_activation, rank_);
