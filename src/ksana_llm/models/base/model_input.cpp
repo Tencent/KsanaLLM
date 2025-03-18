@@ -252,6 +252,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   std::vector<int> src_flexible_token_idx_cpu;
 
   std::vector<uint64_t> flexible_offset_uint64_cpu = {0};
+  total_prefix_len = 0;
   for (const auto& forward_req : forward_reqs) {
     infer_stage = forward_req.infer_stage;
     // Judging whether the current request needs to go through the multi-token forwarding or the single-token
@@ -272,6 +273,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
       flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + forward_req.prefix_cache_len -
                                               forward_req.flexible_cache_len);
       multi_token_request_num++;
+      total_prefix_len += forward_req.prefix_cache_len;
       multi_token_request_total_seq_len += forward_req.forwarding_tokens->size();
     } else {
       single_token_request_num++;
@@ -409,9 +411,8 @@ int ModelInput::GetKoffsetInBlockLayer() {
     // For MLA compress-kv.
     static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
     if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
-      size_t kv_type_size = block_size_ / layer_num_on_node_ /
-                            (model_config_.mla_config.qk_rope_head_dim + model_config_.mla_config.kv_lora_rank);
-      return model_config_.mla_config.kv_lora_rank * kv_type_size;
+      // Merge k&v, k will take all block space.
+      return 0;
     } else {
       return 0;
     }
@@ -426,6 +427,7 @@ int ModelInput::GetVoffsetInBlockLayer() {
     // For MLA compress-kv.
     static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
     if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      // Merge k&v, k will take all block space, v is useless.
       return 0;
     } else {
       return block_size_ / layer_num_on_node_ / 2;
@@ -511,6 +513,13 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
       for (uint32_t base_block_idx = 0; base_block_idx < cur_query_blocks_num; ++base_block_idx) {
         block_table_host[(f_req_idx - begin_idx) * max_num_blocks_per_query + base_block_idx] =
             forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[rank_][base_block_idx];
+      }
+    }
+    static const char *enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      *kv_cache_block_num = *kv_cache_block_num / 2;
+      for (auto& i : block_table_host) {
+        i = i / 2;
       }
     }
     MemcpyAsync(block_table.GetPtr<void>(), block_table_host.data(), block_table_host.size() * sizeof(int32_t),

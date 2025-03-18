@@ -48,7 +48,7 @@ PROMPT_AFFIX_DICT = {
 
 SUPPORTED_MODEL_TYPE = [
     'llama', 'llama-3', 'baichuan', 'qwen', 'vicuna', 'yi', 'chatglm',
-    'empty', 'deepseek_v2', 'deepseek_v3'
+    'empty', 'deepseek_v2', 'deepseek_v3', 'deepseek_r1'
 ]
 
 USER = "user"

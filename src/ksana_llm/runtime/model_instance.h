@@ -27,9 +27,15 @@ class ModelInstance {
  public:
   ModelInstance(const ModelConfig& model_config, std::shared_ptr<Context> context,
                 std::shared_ptr<WeightInstanceInterface>& weight_instance)
-      : model_config_(model_config), context_(context), weight_instance_(weight_instance) {}
+      : model_config_(model_config), context_(context), weight_instance_(weight_instance) {
+    loader_models_threadpool_ = std::make_shared<ThreadPool>(context->GetTensorParallelSize());
+    loader_models_threadpool_->Start();
+  }
 
-  ~ModelInstance() { models_.clear(); }
+  ~ModelInstance() {
+    models_.clear();
+    loader_models_threadpool_->Stop();
+  }
   // Load model with specified model config.
   void Load();
 
@@ -83,6 +89,7 @@ class ModelInstance {
 
   // The base model and weight, shared by all model instances.
   static std::vector<std::shared_ptr<BaseModel>> models_;
+  std::shared_ptr<ThreadPool> loader_models_threadpool_ = nullptr;
 };
 
 }  // namespace ksana_llm

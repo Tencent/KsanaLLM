@@ -90,6 +90,9 @@ cmake-build-debug
 *.run
 *.gz
 d.*
+*.ptx
+*.cubin
+*.json
 !CMakeLists.txt
 !src/ksana_llm/python/ksana_llm
 !src/ksana_llm/python/ksana_plugin

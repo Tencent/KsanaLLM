@@ -341,7 +341,10 @@ size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, cons
 size_t Environment::GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                       const BlockManagerConfig &block_manager_config) {
   if (model_config.type == "deepseek_v2" || model_config.type == "deepseek_v3") {
-    // return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
+    static const char *enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
+    }
     return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
   }
 
@@ -425,6 +428,13 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.block_manager.block_token_num", 16);
   block_manager_config_.device_allocator_config.block_token_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.block_manager.block_token_num", 16);
+
+  static const char *enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
+  if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
+    block_manager_config_.host_allocator_config.block_token_num = 64;
+    block_manager_config_.device_allocator_config.block_token_num = 64;
+    KLLM_LOG_INFO << "ENABLE_FLASH_MLA=1 detected, setting block_token_num to 64 for flash_mla";
+  }
   block_manager_config_.reserved_device_memory_ratio = yaml_reader.GetScalar<float>(
       yaml_reader.GetRootNode(), "setting.block_manager.reserved_device_memory_ratio", 0.01);
   block_manager_config_.lora_deivce_memory_ratio =
@@ -484,6 +494,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   // Read attn backend config.
   attn_backend_config_.enable_blocked_multi_token_forwarding_kv = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.attn_backend.enable_blocked_multi_token_forwarding_kv", false);
+  KLLM_LOG_INFO << "enable_blocked_multi_token_forwarding_kv: "
+                << attn_backend_config_.enable_blocked_multi_token_forwarding_kv;
 
   // Read base model.
   std::string base_model_dir =

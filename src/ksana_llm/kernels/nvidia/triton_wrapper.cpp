@@ -209,8 +209,8 @@ void TritonWrapper::InvokeMlaAttenStage1(void* q, void* k_buffer, void* v_buffer
   int stride_qh = kv_lora_rank + qk_rope_head_dim;
   int stride_buf_kbs = kv_lora_rank + qk_rope_head_dim;
   int stride_buf_kh = kv_lora_rank + qk_rope_head_dim;
-  int stride_buf_vbs = kv_lora_rank;
-  int stride_buf_vh = kv_lora_rank;
+  int stride_buf_vbs = kv_lora_rank + qk_rope_head_dim;
+  int stride_buf_vh = kv_lora_rank + qk_rope_head_dim;
   int stride_mid_ob = num_heads * num_kv_splits * (kv_lora_rank + 1);
   int stride_mid_oh = num_kv_splits * (kv_lora_rank + 1);
   int stride_mid_os = kv_lora_rank + 1;
@@ -265,7 +265,8 @@ void TritonWrapper::InvokeMlaAttenStage1(void* q, void* k_buffer, void* v_buffer
     BLOCK_DPE = 0;
   }
   BLOCK_DV = NextPowerOf2(Lv);
-
+  // KLLM_LOG_DEBUG << "CeilDiv(num_heads, std::min(16, num_heads)) "
+  //                << CeilDiv(num_heads, std::min(16, num_heads));
   std::unordered_map<std::string, std::string> map = {{"input_type", GetComputeType<T>()},
                                                       {"kv_group_num", ConvertToString(num_heads)},
                                                       {"q_head_num", ConvertToString(num_heads)},
@@ -278,7 +279,8 @@ void TritonWrapper::InvokeMlaAttenStage1(void* q, void* k_buffer, void* v_buffer
                                                       {"PAGE_SIZE", ConvertToString(page_size)},
                                                       {"Lk", ConvertToString(Lk)},
                                                       {"Lv", ConvertToString(Lv)}};
-  InvokeTritonKernel(kernel_name, args, map, tokens_num, 1, num_kv_splits, stream);
+  InvokeTritonKernel(kernel_name, args, map, tokens_num, CeilDiv(num_heads, std::min(16, num_heads)),
+                     num_kv_splits, stream);
 }
 
 #define INVOKE_MLA_ATTEN_STAGE1(T)                                                                                 \
@@ -292,6 +294,49 @@ INVOKE_MLA_ATTEN_STAGE1(half);
 INVOKE_MLA_ATTEN_STAGE1(__nv_bfloat16);
 #endif
 #undef INVOKE_MLA_ATTEN_STAGE1
+
+template <typename T>
+void TritonWrapper::InvokeMlaAttenStage2(void* att_stage1, void* b_seqlen, void* output, int tokens_num, int num_heads,
+                                         int kv_lora_rank, cudaStream_t stream) {
+  std::string kernel_name = "decode_softmax_reducev_fwd_kernel";
+  size_t num_kv_splits = 4;
+
+  int stride_mid_ob = num_heads * num_kv_splits * (kv_lora_rank + 1);
+  int stride_mid_oh = num_kv_splits * (kv_lora_rank + 1);
+  int stride_mid_os = kv_lora_rank + 1;
+  int stride_obs = num_heads * kv_lora_rank;
+  int stride_oh = kv_lora_rank;
+
+  void* args[] = {&att_stage1,    &output,        &b_seqlen,   &stride_mid_ob,
+                  &stride_mid_oh, &stride_mid_os, &stride_obs, &stride_oh};
+
+  // KLLM_LOG_DEBUG << "att_stage1 " << att_stage1;
+  // KLLM_LOG_DEBUG << "output " << output;
+  // KLLM_LOG_DEBUG << "b_seqlen " << b_seqlen;
+  // KLLM_LOG_DEBUG << "stride_mid_ob " << stride_mid_ob;
+  // KLLM_LOG_DEBUG << "stride_mid_oh " << stride_mid_oh;
+  // KLLM_LOG_DEBUG << "stride_mid_os " << stride_mid_os;
+  // KLLM_LOG_DEBUG << "stride_obs " << stride_obs;
+  // KLLM_LOG_DEBUG << "stride_oh " << stride_oh;
+  size_t Lv = kv_lora_rank;
+  size_t BLOCK_DV = NextPowerOf2(Lv);
+
+  std::unordered_map<std::string, std::string> map = {{"input_type", GetComputeType<T>()},
+                                                      {"BLOCK_DV", ConvertToString(BLOCK_DV)},
+                                                      {"NUM_KV_SPLITS", ConvertToString(num_kv_splits)},
+                                                      {"Lv", ConvertToString(Lv)}};
+  InvokeTritonKernel(kernel_name, args, map, tokens_num, num_heads, 1, stream);
+}
+
+#define INVOKE_MLA_ATTEN_STAGE2(T)                                                                                     \
+  template void TritonWrapper::InvokeMlaAttenStage2<T>(void* att_stage1, void* b_seqlen, void* output, int tokens_num, \
+                                                       int num_heads, int kv_lora_rank, cudaStream_t stream)
+INVOKE_MLA_ATTEN_STAGE2(float);
+INVOKE_MLA_ATTEN_STAGE2(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_MLA_ATTEN_STAGE2(__nv_bfloat16);
+#endif
+#undef INVOKE_MLA_ATTEN_STAGE2
 
 template <typename T>
 void TritonWrapper::InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scale, void* b_scale, void* topk_weights,

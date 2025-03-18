@@ -6,6 +6,7 @@
 #include <cuda_profiler_api.h>
 
 #include <csignal>
+#include "3rdparty/LLM_kernels/csrc/utils/nvidia/cuda_utils.h"
 
 namespace ksana_llm {
 
@@ -68,12 +69,8 @@ void NvidiaContextExtension<T>::InitCublasHandle(const int worker_id) {
 template <int T>
 void NvidiaContextExtension<T>::InitNcclParam() {
   KLLM_LOG_DEBUG << "Init nvidia nccl param.";
-  reduce_metas_.resize(max_reduce_inputs_num_);
-  reduce_buffers_.resize(base_ptr_->tensor_parallel_size_);
+  reduce_signals_.resize(max_reduce_inputs_num_);
   reduce_inputs_.resize(max_reduce_inputs_num_);
-  for (int i = 0; i < max_reduce_inputs_num_; ++i) {
-    reduce_inputs_[i].resize(base_ptr_->tensor_parallel_size_);
-  }
 
   nccl_uid_ = GenerateNCCLUniqueID();
   nccl_params_.resize(base_ptr_->tensor_parallel_size_);
@@ -113,6 +110,10 @@ void NvidiaContextExtension<T>::Initialize() {
     InitGpuMemoryPool(worker_id);
 
     InitCublasHandle(worker_id);
+
+    if (worker_id != 0 && llm_kernels::utils::GetNvLinkVersion(0, worker_id) == 0) {
+      is_full_nvlink_ = false;
+    }
   }
 
   InitNcclParam();

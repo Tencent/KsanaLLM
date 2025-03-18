@@ -89,6 +89,9 @@ class ModelInput {
   size_t multi_token_request_max_tokens = 0;
   size_t single_token_request_max_tokens = 0;
 
+  // The total prefix length.
+  size_t total_prefix_len = 0;
+
   size_t cudagraph_batch_size = 0;
 
   // current request batchsize matches cudagraph catpure range

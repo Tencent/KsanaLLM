@@ -5,6 +5,7 @@
 #include "ksana_llm/block_manager/block_manager.h"
 
 #include <memory>
+#include <thread>
 #include <string>
 
 #include "ATen/core/interned_strings.h"
@@ -45,10 +46,28 @@ BlockManager::~BlockManager() { KLLM_LOG_DEBUG << "BlockManager destroyed."; }
 
 Status BlockManager::PreAllocateBlocks() {
   host_allocator_->ResetPreAllocatedBlocks(block_manager_config_.host_allocator_config.blocks_num);
-  for (auto& allocator : device_allocators_) {
-    allocator->ResetPreAllocatedBlocks(block_manager_config_.device_allocator_config.blocks_num);
+
+  // 创建线程数组
+  std::vector<std::thread> threads;
+  threads.reserve(device_allocators_.size());
+
+  // 为每个设备分配器创建一个线程
+  for (size_t i = 0; i < device_allocators_.size(); ++i) {
+    threads.emplace_back([this, i]() {
+      // 设置当前线程的设备ID
+      SetDeviceId(device_allocators_[i]->GetDeviceId());
+      // 执行预分配
+      device_allocators_[i]->ResetPreAllocatedBlocks(block_manager_config_.device_allocator_config.blocks_num);
+    });
   }
 
+  // 等待所有线程完成
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  // 恢复到默认设备
+  SetDeviceId(0);
   return Status();
 }
 
@@ -70,29 +89,48 @@ Status BlockManager::ResetPreAllocatedBlocks() {
     device_blocks_num = pipeline_config.device_block_num;
     host_block_num = pipeline_config.host_block_num;
   }
-
+  KLLM_LOG_INFO << "Reset device_blocks_num:" << device_blocks_num << ", host_block_num:" << host_block_num;
+  // 通过环境变量KLLM_MAX_DEVICE_BLOCKS控制device_blocks_num的上限
+  const char* max_blocks_str = std::getenv("KLLM_MAX_DEVICE_BLOCKS");
+  if (max_blocks_str != nullptr) {
+    try {
+      size_t max_device_blocks = std::stoull(max_blocks_str);
+      if (max_device_blocks >= 1 && max_device_blocks <= device_blocks_num) {  // 确保在合理范围内
+        device_blocks_num = max_device_blocks;
+        KLLM_LOG_INFO << "Using custom max device blocks limit: " << max_device_blocks;
+      }
+    } catch (const std::exception& e) {
+    }
+  }
   KLLM_LOG_INFO << "Reset device_blocks_num:" << device_blocks_num << ", host_block_num:" << host_block_num;
 
   KLLM_LOG_INFO << "Start to preallocate host blocks.";
   host_allocator_->ResetPreAllocatedBlocks(host_block_num);
   KLLM_LOG_INFO << "Finish to preallocate host blocks.";
 
-  for (auto& allocator : device_allocators_) {
-    KLLM_LOG_INFO << "Start to preallocate device blocks on " << allocator->GetDeviceId();
-#ifdef ENABLE_ACL
-    int default_device_id = GetDeviceId();
+  // 创建线程数组
+  std::vector<std::thread> threads;
+  threads.reserve(device_allocators_.size());
 
-    if (device_allocators_.size() > 1) {
-      SetDeviceId(allocator->GetDeviceId());
-    }
-#endif
-    allocator->ResetPreAllocatedBlocks(device_blocks_num);
+  // 为每个设备分配器创建一个线程
+  for (size_t i = 0; i < device_allocators_.size(); ++i) {
+    threads.emplace_back([this, i, device_blocks_num]() {
+      auto& allocator = device_allocators_[i];
+      KLLM_LOG_INFO << "Start to preallocate device blocks on " << allocator->GetDeviceId();
+
 #ifdef ENABLE_ACL
-    if (device_allocators_.size() > 1) {
-      SetDeviceId(default_device_id);
-    }
+      SetDeviceId(allocator->GetDeviceId());
 #endif
-    KLLM_LOG_INFO << "Finish to preallocate device blocks on " << allocator->GetDeviceId();
+
+      allocator->ResetPreAllocatedBlocks(device_blocks_num);
+
+      KLLM_LOG_INFO << "Finish to preallocate device blocks on " << allocator->GetDeviceId();
+    });
+  }
+
+  // 等待所有线程完成
+  for (auto& thread : threads) {
+    thread.join();
   }
 
   KLLM_LOG_INFO << "Reset block num finish.";

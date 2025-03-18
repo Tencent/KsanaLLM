@@ -25,35 +25,84 @@ if(NOT Python3_EXECUTABLE)
     REQUIRED)
 endif()
 
-execute_process(
-  WORKING_DIRECTORY ${3RDPARTY_DIR}/cutlass/python/
-  COMMAND ${Python3_EXECUTABLE} setup_library.py develop --user
-  RESULT_VARIABLE _CUTLASS_LIBRARY_SUCCESS)
-
-if(NOT _CUTLASS_LIBRARY_SUCCESS MATCHES 0)
-  message(
-    FATAL_ERROR
-      "Failed to set up the CUTLASS library due to ${_CUTLASS_LIBRARY_SUCCESS}."
-  )
-endif()
-
-set_directory_properties(
-  PROPERTIES CMAKE_CONFIGURE_DEPENDS
-             ${CMAKE_CURRENT_SOURCE_DIR}/python/generate_kernels.py)
+# 获取所有相关目录下的所有文件
+file(GLOB_RECURSE ALL_FILES
+  ${CMAKE_CURRENT_SOURCE_DIR}/*
+  ${3RDPARTY_DIR}/cutlass/python/*
+  ${CMAKE_CURRENT_SOURCE_DIR}/python/*
+)
 
 set(INSTANTIATION_GENERATION_DIR
     ${CMAKE_CURRENT_BINARY_DIR}/cutlass_instantiations)
-execute_process(
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python/
-  COMMAND ${Python3_EXECUTABLE} generate_kernels.py -o
-          ${INSTANTIATION_GENERATION_DIR}
-  RESULT_VARIABLE _KERNEL_GEN_SUCCESS)
+set(MD5_FILE ${INSTANTIATION_GENERATION_DIR}/.md5sums)
 
-if(NOT _KERNEL_GEN_SUCCESS MATCHES 0)
-  message(
-    FATAL_ERROR
-      "Failed to generate CUTLASS kernel instantiations due to ${_KERNEL_GEN_SUCCESS}."
-  )
+# 计算所有文件的组合MD5
+function(calculate_files_md5 files_list output_md5)
+  set(combined_content "")
+  foreach(file ${files_list})
+    if(EXISTS ${file})
+      file(READ ${file} content)
+      string(APPEND combined_content ${content})
+    endif()
+  endforeach()
+  string(MD5 md5sum "${combined_content}")
+  set(${output_md5} ${md5sum} PARENT_SCOPE)
+endfunction()
+
+# 检查是否需要重新生成代码
+set(NEED_REGENERATE TRUE)
+if(EXISTS ${MD5_FILE})
+  # 读取之前保存的MD5值
+  file(READ ${MD5_FILE} PREV_MD5)
+  
+  # 计算当前文件的MD5值
+  calculate_files_md5("${ALL_FILES}" CURRENT_MD5)
+  
+  if(${PREV_MD5} STREQUAL ${CURRENT_MD5})
+    set(NEED_REGENERATE FALSE)
+    message(STATUS "Files MD5 unchanged, skipping regeneration")
+  else()
+    message(STATUS "Files MD5 changed, regenerating")
+    message(STATUS "Previous MD5: ${PREV_MD5}")
+    message(STATUS "Current MD5: ${CURRENT_MD5}")
+  endif()
+endif()
+
+if(NEED_REGENERATE)
+  message(STATUS "Regenerating CUTLASS kernels...")
+  
+  # 设置CUTLASS库
+  execute_process(
+    WORKING_DIRECTORY ${3RDPARTY_DIR}/cutlass/python/
+    COMMAND ${Python3_EXECUTABLE} setup_library.py develop --user
+    RESULT_VARIABLE _CUTLASS_LIBRARY_SUCCESS)
+
+  if(NOT _CUTLASS_LIBRARY_SUCCESS MATCHES 0)
+    message(
+      FATAL_ERROR
+        "Failed to set up the CUTLASS library due to ${_CUTLASS_LIBRARY_SUCCESS}."
+    )
+  endif()
+
+  # 生成内核代码
+  execute_process(
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python/
+    COMMAND ${Python3_EXECUTABLE} generate_kernels.py -o
+            ${INSTANTIATION_GENERATION_DIR}
+    RESULT_VARIABLE _KERNEL_GEN_SUCCESS)
+
+  if(NOT _KERNEL_GEN_SUCCESS MATCHES 0)
+    message(
+      FATAL_ERROR
+        "Failed to generate CUTLASS kernel instantiations due to ${_KERNEL_GEN_SUCCESS}."
+    )
+  endif()
+
+  # 更新MD5值
+  calculate_files_md5("${ALL_FILES}" NEW_MD5)
+  file(WRITE ${MD5_FILE} ${NEW_MD5})
+else()
+  message(STATUS "CUTLASS kernels are up to date, skipping generation")
 endif()
 
 

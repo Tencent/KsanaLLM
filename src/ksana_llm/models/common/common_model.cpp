@@ -936,7 +936,8 @@ Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weig
       model_input_->single_token_request_num,
       model_input_->single_token_request_max_tokens,
       model_input_->single_token_request_total_block_num,
-      model_input_->max_forwarding_tokens  // used for blocked_prefill
+      model_input_->max_forwarding_tokens,  // used for blocked_prefill
+      model_input_->total_prefix_len
   };
 #ifdef ENABLE_ACL
   forward_shape_.shape = {

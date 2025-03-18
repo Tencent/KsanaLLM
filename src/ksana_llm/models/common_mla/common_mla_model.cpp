@@ -124,10 +124,25 @@ Status CommonMlaModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weig
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(q_rope_buffer_[0], {q_rope_buffer_size}, weight_type));
   size_t kv_buffer_size = max_token_num * head_num_per_tp_ * qk_nope_head_dim_;
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(kv_buffer_[0], {kv_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(kv_buffer_2_[0], {kv_buffer_size}, weight_type));
   size_t k_rope_buffer_size = max_token_num * qk_rope_head_dim;
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(k_rope_buffer_[0], {k_rope_buffer_size}, weight_type));
   std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.lower_layer_idx);
+
+  size_t prefill_qkv_buffer_size = max_token_num * head_num_per_tp_ * (qk_nope_head_dim_ + qk_rope_head_dim);
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_q_buffer_, {prefill_qkv_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_k_buffer_, {prefill_qkv_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_v_buffer_, {prefill_qkv_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_o_buffer_, {prefill_qkv_buffer_size}, weight_type));
+
+  size_t prefix_kv_buffer_size = max_token_num * head_num_per_tp_ * kv_lora_rank;
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_kv_buffer_, {prefix_kv_buffer_size}, weight_type));
+
+  size_t prefix_k_up_buffer_size = max_token_num * head_num_per_tp_ * qk_nope_head_dim_;
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_k_up_buffer_, {prefix_k_up_buffer_size}, weight_type));
+
+  size_t prefix_v_up_buffer_size = max_token_num * head_num_per_tp_ * v_head_dim;
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_v_up_buffer_, {prefix_v_up_buffer_size}, weight_type));
+
 #ifdef ENABLE_CUDA
   // q_a不做拆分，在q_b阶段拆分
   attn_q_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
@@ -144,6 +159,11 @@ Status CommonMlaModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weig
       base_weight, layer_prefix + ".self_attn.kv_b_nope_proj.weight", weight_type, input_type, output_type, {});
   attn_v_head_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
       base_weight, layer_prefix + ".self_attn.v_head_proj.weight", weight_type, input_type, output_type, {});
+  // 用于保证workspace的空间开辟
+  attn_w_q_uk_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.w_q_uk.weight",
+                                                              weight_type, input_type, output_type, {});
+  auto attnw_uv_o_layer = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.w_uv_o.weight",
+                                                                 weight_type, input_type, output_type, {});
 
 #endif
 
@@ -260,15 +280,25 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
   -----------decode
   */
   if (decode_tokens) {
-    // 需要修改为吸收后的
-    BaseModel::PushProfileEvent(" decode_tokens q_b_nope_proj");
-    Tensor q_b_lora_proj_weight =
-        base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.q_b_nope_proj.weight", layer_idx));
-    STATUS_CHECK_RETURN(
-        attn_q_b_lora_proj_layer_->Forward({decode_hidden_buffer_1, q_b_lora_proj_weight}, decode_q_buffer_));
-    // decode_q_buffer_[0].SaveToFile(fmt::format("d.{}.q_nope_decode", layer_idx));
-    KLLM_LOG_DEBUG << "decode_q_buffer_[0].shape " << Vector2Str(decode_q_buffer_[0].shape);
-    BaseModel::PopProfileEvent();
+    static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      Tensor attn_w_q_uk_weight =
+          base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_q_uk.weight", layer_idx));
+      BaseModel::PushProfileEvent(" decode_tokens w_q_uk");
+      STATUS_CHECK_RETURN(attn_w_q_uk_layer_->Forward({decode_hidden_buffer_1, attn_w_q_uk_weight}, decode_q_buffer_));
+      // decode_q_buffer_[0].SaveToFile(fmt::format("d.{}.q_nope_decode", layer_idx));
+      KLLM_LOG_DEBUG << "decode_q_buffer_[0].shape " << Vector2Str(decode_q_buffer_[0].shape);
+      BaseModel::PopProfileEvent();
+    } else {
+      BaseModel::PushProfileEvent(" decode_tokens q_b_nope_proj");
+      Tensor q_b_lora_proj_weight =
+          base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.q_b_nope_proj.weight", layer_idx));
+      STATUS_CHECK_RETURN(
+          attn_q_b_lora_proj_layer_->Forward({decode_hidden_buffer_1, q_b_lora_proj_weight}, decode_q_buffer_));
+      // decode_q_buffer_[0].SaveToFile(fmt::format("d.{}.q_nope_decode", layer_idx));
+      KLLM_LOG_DEBUG << "decode_q_buffer_[0].shape " << Vector2Str(decode_q_buffer_[0].shape);
+      BaseModel::PopProfileEvent();
+    }
   }
 
   // DeviceSynchronize();
@@ -308,15 +338,6 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
 template <typename T>
 Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                                 const int layer_idx) {
-  bool reuse_prefix_caching = prefix_caching_enabled_;
-
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching) {
-    // TODO(zakwang): 由于q需要拆分，AddAttentionPrefixCache需要支持两个输入，未支持前需要使用vllm-atten
-    CommonModel<T>::AddAttentionPrefixCache();
-  }
-#endif
-
   Tensor kv_b_nope_proj_weight =
       base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.kv_b_nope_proj.weight", layer_idx));
   Tensor v_head_proj_weight =
@@ -328,9 +349,9 @@ Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseW
   // q_rope_buffer_[0].SaveToFile(fmt::format("d.{}.q_rope_buffer_", layer_idx));
   // kv_buffer_[0].SaveToFile(fmt::format("d.{}.kv_buffer_", layer_idx));
   // k_rope_buffer_[0].SaveToFile(fmt::format("d.{}.k_rope_buffer_", layer_idx));
-    if (model_communicator_) {
-      std::swap(hidden_buffer_1_, reduce_buffer_);
-    }
+  if (model_communicator_) {
+    std::swap(hidden_buffer_1_, reduce_buffer_);
+  }
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(flash_mla_attention_layers_[layer_idx - pipeline_config_.lower_layer_idx]->Forward(
       {hidden_buffer_0_[0],
@@ -363,22 +384,24 @@ Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseW
        kv_buffer_[0],
        k_rope_buffer_[0],
        kv_b_nope_proj_weight,
-       v_head_proj_weight, attn_o_proj_weight},
+       v_head_proj_weight,
+       attn_o_proj_weight,
+       prefix_q_buffer_,
+       prefix_k_buffer_,
+       prefix_v_buffer_,
+       prefix_o_buffer_,
+       prefix_kv_buffer_,
+       prefix_k_up_buffer_,
+       prefix_v_up_buffer_},
       hidden_buffer_1_));
 
-    if (model_communicator_) {
-      std::swap(hidden_buffer_1_, reduce_buffer_);
-    }
+  if (model_communicator_) {
+    std::swap(hidden_buffer_1_, reduce_buffer_);
+  }
 
 #endif
   std::swap(hidden_buffer_1_, hidden_buffer_0_);
   // cos_sin_cache_tensor_.SaveToFile(fmt::format("d.{}.cos_sin_e", layer_idx));
-
-#ifndef ENABLE_FLASH_ATTN_WITH_CACHE
-  if (reuse_prefix_caching) {
-    CommonModel<T>::RemoveAttentionPrefixCache();
-  }
-#endif
 
   return Status();
 }
@@ -396,25 +419,50 @@ Status CommonMlaModel<T>::PagedAttentionForward(std::shared_ptr<ksana_llm::BaseW
   // q_rope_buffer_[0].SaveToFile(fmt::format("d.{}.page_q_rope_buffer_", layer_idx));
   // kv_buffer_[0].SaveToFile(fmt::format("d.{}.page_kv_buffer_", layer_idx));
   // k_rope_buffer_[0].SaveToFile(fmt::format("d.{}.page_k_rope_buffer_", layer_idx));
+
+  Tensor attn_w_q_uk_weight;
+  Tensor attn_w_uv_o_weight;
+
+  static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+  if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+    attn_w_q_uk_weight =
+        base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_q_uk.weight", layer_idx));
+    attn_w_uv_o_weight =
+        base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_uv_o.weight", layer_idx));
+  }
 #ifdef ENABLE_CUDA
   {
     if (model_communicator_) {
       std::swap(hidden_buffer_1_, reduce_buffer_);
     }
     STATUS_CHECK_RETURN(paged_mla_attention_layers_[layer_idx - pipeline_config_.lower_layer_idx]->Forward(
-       {hidden_buffer_0_[0], model_input_->input_length_int32_tensor, model_input_->kv_list,
-        model_input_->kv_cache_offset_tensor, model_input_->rotary_embedding_pos, model_input_->rotary_embedding_mask,
-        model_input_->kv_cache_buffer, forward_shape_, paged_buffer_[0], /* workspace */
-        query_layernorm_weight_,                                         /* for use_qk_norm */
-        key_layernorm_weight_                                            /* for use_qk_norm */
+        {hidden_buffer_0_[0],
+         model_input_->input_length_int32_tensor,
+         model_input_->kv_list,
+         model_input_->kv_cache_offset_tensor,
+         model_input_->rotary_embedding_pos,
+         model_input_->rotary_embedding_mask,
+         model_input_->kv_cache_buffer,
+         forward_shape_,
+         paged_buffer_[0],        /* workspace */
+         query_layernorm_weight_, /* for use_qk_norm */
+         key_layernorm_weight_    /* for use_qk_norm */
 #  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-        ,
-        model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table
+         ,
+         model_input_->layer_kv_cache_ptr_tensor,
+         model_input_->single_token_request_block_table
 #  endif
-        ,
-        decode_q_buffer_[0], q_rope_buffer_[0], kv_buffer_[0], k_rope_buffer_[0],
-        kv_b_nope_proj_weight, v_head_proj_weight, attn_o_proj_weight},
-      hidden_buffer_1_));
+         ,
+         decode_q_buffer_[0],
+         q_rope_buffer_[0],
+         kv_buffer_[0],
+         k_rope_buffer_[0],
+         kv_b_nope_proj_weight,
+         v_head_proj_weight,
+         attn_o_proj_weight,
+         attn_w_q_uk_weight,
+         attn_w_uv_o_weight},
+        hidden_buffer_1_));
     if (model_communicator_) {
       std::swap(hidden_buffer_1_, reduce_buffer_);
     }

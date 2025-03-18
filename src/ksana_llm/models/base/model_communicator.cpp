@@ -4,6 +4,10 @@
 
 #include "ksana_llm/models/base/model_communicator.h"
 
+#ifdef ENABLE_CUDA
+#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
+#endif
+
 namespace ksana_llm {
 
 template <typename T>
@@ -18,30 +22,28 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   nccl_all_gather_layer_ = std::make_shared<NcclAllGatherLayer<T>>();
   nccl_all_gather_layer_->Init({}, context_, rank_);
 
-  // TODO(catheywang): CustomAllReduceSum not supported on more than two PCIe-only GPUs.
-  enable_custom_all_reduce_ &= context->GetTensorParallelSize() == 2;
-  if (enable_custom_all_reduce_) {
-    custom_all_reduce_sum_layer_0_ = std::make_shared<CustomAllReduceSumLayer<T>>();
+  custom_all_reduce_sum_layer_0_ = std::make_shared<CustomAllReduceSumLayer<T>>();
 
-    Event create_reduce_tensor_event;
-    EventCreateWithFlags(&create_reduce_tensor_event, EVENT_DISABLE_TIMING);
+  int tp_size = context_->GetTensorParallelSize();
+  size_t max_size = input->GetTotalBytes();
+  size_t largest_part = max_size / tp_size + max_size % tp_size;
+  size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
+  STATUS_CHECK_FAILURE(CreateTensor(signal_tensor_, {signal_sz}, TYPE_UINT8, rank_, MEMORY_DEVICE));
 
-    constexpr size_t reduce_buffer_size = 256;
-    STATUS_CHECK_FAILURE(CreateTensor(reduce_tensor_, {reduce_buffer_size}, TYPE_UINT8, rank_, MEMORY_DEVICE));
+  // This is a buffer for storing the tuples of pointers pointing to
+  // IPC buffers from all ranks. Each registered tuple has size of
+  // 8*world_size bytes where world_size is at most 8. Allocating 8MB
+  // is enough for 131072 such tuples. The largest model I've seen only
+  // needs less than 10000 of registered tuples.
+  constexpr size_t rank_data_sz = 8 * 1024 * 1024;
+  STATUS_CHECK_FAILURE(CreateTensor(rank_tensor_0_, {rank_data_sz}, TYPE_UINT8, rank_, MEMORY_DEVICE));
 
-    size_t rank_data_sz = context_->GetTensorParallelSize() * 128;
-    STATUS_CHECK_FAILURE(CreateTensor(rank_tensor_0_, {rank_data_sz}, TYPE_UINT8, rank_, MEMORY_DEVICE));
-    EventRecord(create_reduce_tensor_event, context_->GetMemoryManageStreams()[rank_]);
+  custom_all_reduce_sum_layer_0_->Init({input->GetPtr<void>(),
+                                        signal_tensor_.GetPtr<void>(), signal_sz,
+                                        rank_tensor_0_.GetPtr<void>(), rank_data_sz},
+                                        context_, rank_);
 
-    StreamWaitEvent(context_->GetMemoryManageStreams()[rank_], create_reduce_tensor_event);
 
-    MemsetAsync(reduce_tensor_.GetPtr<void>(), 0, reduce_buffer_size, context_->GetMemoryManageStreams()[rank_]);
-
-    custom_all_reduce_sum_layer_0_->Init({reduce_tensor_.GetPtr<void>(), buffer_->GetPtr<void>(),
-                                          rank_tensor_0_.GetPtr<void>(), rank_data_sz, input_->GetPtr<void>(), 0},
-                                         context_, rank_);
-    EventDestroy(create_reduce_tensor_event);
-  }
 #elif defined(ENABLE_ACL)
   hccl_all_reduce_sum_layer_ = std::make_shared<HcclAllReduceSumLayer<T>>();
   hccl_all_reduce_sum_layer_->Init({}, context, rank);
@@ -53,7 +55,7 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
 template <typename T>
 ModelCommunicator<T>::~ModelCommunicator() {
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_FAILURE(DestroyTensor(reduce_tensor_, rank_));
+  STATUS_CHECK_FAILURE(DestroyTensor(signal_tensor_, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(rank_tensor_0_, rank_));
 #endif
 
@@ -89,14 +91,10 @@ template <typename T>
 Status ModelCommunicator<T>::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                        bool is_multi_token_forward, bool use_custom) {
 #ifdef ENABLE_CUDA
-  if (is_multi_token_forward) {
-    STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
+  if (CheckIfUseCustomReduceSum(input_tensors[0].shape[0], use_custom)) {
+    STATUS_CHECK_RETURN(custom_all_reduce_sum_layer_0_->Forward(input_tensors, output_tensors));
   } else {
-    if (CheckIfUseCustomReduceSum(input_tensors[0].shape[0], use_custom)) {
-      STATUS_CHECK_RETURN(custom_all_reduce_sum_layer_0_->Forward(input_tensors, output_tensors));
-    } else {
-      STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
-    }
+    STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
   }
   if (!context_->IsRunContextDecodeAndDecodeSerially()) {
     EventRecord(comm_finish_event_, context_->GetCommStreams()[rank_]);

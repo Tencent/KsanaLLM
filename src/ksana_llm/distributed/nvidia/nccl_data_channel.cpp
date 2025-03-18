@@ -249,7 +249,7 @@ Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit,
       if (hidden_unit->pipeline_para_comm_type == PipelineParallelCommunicationType::SCATTER) {
         NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_ranks_[dev_id],
                             communicators_[hidden_unit->scatter_sender_rank],
-                            context_->GetCommStreams()[dev_id].Get()));
+                            context_->GetCommStreams()[hidden_unit->scatter_sender_rank].Get()));
       } else {
         NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_ranks_[dev_id], communicators_[dev_id],
                             context_->GetCommStreams()[dev_id].Get()));

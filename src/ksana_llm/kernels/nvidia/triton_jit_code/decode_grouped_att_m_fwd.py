@@ -126,7 +126,7 @@ def decode_grouped_att_m_fwd_kernel(
                 offs_n // PAGE_SIZE,
                 mask=offs_n < split_kv_end,
                 other=0,
-            )
+            ).to(tl.int64)
             kv_loc = kv_page_number * PAGE_SIZE + offs_n % PAGE_SIZE
             offs_buf_k = (kv_loc[None, :] * stride_buf_kbs +
                           cur_kv_head * stride_buf_kh + offs_d[:, None])

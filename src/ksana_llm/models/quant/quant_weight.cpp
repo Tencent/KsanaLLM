@@ -1376,6 +1376,67 @@ Status QuantWeight<T>::GetMaxScaleOfQkv(float* q_scale, float* k_scale, float* v
   torch::max_out(qkv_scale_tensor, qkv_scale_tensor, v_scale_tensor);
   return Status();
 }
+
+template <typename T>
+Tensor QuantWeight<T>::DequantMlaFp8E4m3BlockWiseTensor(const std::string& weight_name, bool remove_weight) {
+  GetBlockManager()->SetDeviceId(rank_);
+
+  // 创建dequant权重tensor
+  std::string dequant_weight_name = weight_name + "_dequant";
+  tensor_manager_->AddWeightTensor(dequant_weight_name, weights_map_[weight_name].shape, weight_data_type_);
+
+  // 执行反量化
+  DequantFp8E4m3BlockWise<T>(weights_map_[weight_name].GetPtr<void>(),
+                             weights_map_[weight_name + "_scale_inv"].GetPtr<void>(),
+                             weights_map_[dequant_weight_name].GetPtr<void>(), weights_map_[weight_name].shape[0],
+                             weights_map_[weight_name].shape[1], model_config_.quant_config.weight_block_size[1],
+                             context_->GetMemoryManageStreams()[rank_].Get());
+
+  // 如果需要删除原始权重
+  if (remove_weight) {
+    GetBlockManager()->FreeContiguous(weights_map_[weight_name].GetBlockId());
+    weights_map_.erase(weight_name);
+    GetBlockManager()->FreeContiguous(weights_map_[weight_name + "_scale_inv"].GetBlockId());
+    weights_map_.erase(weight_name + "_scale_inv");
+  }
+
+  return weights_map_[dequant_weight_name];
+}
+
+template <typename T>
+Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_name, bool remove_weight) {
+  GetBlockManager()->SetDeviceId(rank_);
+
+  // 创建quant权重tensor和scale tensor
+  std::string dequant_name = weight_name + "_dequant";  // 输入的权重带_dequant后缀
+  std::string scale_name = weight_name + "_scale_inv";
+  tensor_manager_->AddWeightTensor(weight_name, weights_map_[dequant_name].shape, TYPE_FP8_E4M3);
+
+  size_t scale_shape_0 =
+      DivRoundUp(weights_map_[dequant_name].shape[0], model_config_.quant_config.weight_block_size[0]);
+  size_t scale_shape_1 =
+      DivRoundUp(weights_map_[dequant_name].shape[1], model_config_.quant_config.weight_block_size[1]);
+  tensor_manager_->AddWeightTensor(scale_name, {scale_shape_0, scale_shape_1}, TYPE_FP32);
+
+  // 执行量化
+#  ifdef ENABLE_FP8_TORCH
+  ScaledQuantizeFp8E4m3(
+      static_cast<T*>(weights_map_[dequant_name].GetPtr<void>()), weights_map_[weight_name].GetPtr<void>(),
+      static_cast<float*>(weights_map_[scale_name].GetPtr<void>()), model_config_.quant_config.weight_block_size,
+      weights_map_[dequant_name].shape[0], weights_map_[dequant_name].shape[1], rank_);
+#  endif
+
+  // 如果需要删除原始权重
+  if (remove_weight) {
+    GetBlockManager()->FreeContiguous(weights_map_[dequant_name].GetBlockId());
+    weights_map_.erase(dequant_name);
+  }
+
+  // 绑定scale到量化后的权重
+  weights_map_[weight_name].weight_scales = &weights_map_[scale_name];
+
+  return weights_map_[weight_name];
+}
 #endif
 
 #ifdef ENABLE_CUDA

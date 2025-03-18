@@ -131,5 +131,17 @@ void InvokeRange(T_INPUT* output, T_INPUT start, int32_t nstep, T_STEP step, cud
 template void InvokeRange(uint16_t** output, uint16_t* start, int32_t nstep, int32_t step, cudaStream_t stream);
 template void InvokeRange(int32_t* output, int32_t start, int32_t nstep, int32_t step, cudaStream_t stream);
 
+uint32_t GetNvLinkVersion(uint32_t device_id, uint32_t link_idx) {
+  uint32_t version = 0;
+  CHECK_NVIDIA_CUDA_ERROR(nvmlInit());
+  nvmlDevice_t device;
+  CHECK_NVIDIA_CUDA_ERROR(nvmlDeviceGetHandleByIndex(device_id, &device));
+  if (nvmlDeviceGetNvLinkVersion(device, link_idx, &version) == NVML_ERROR_NOT_SUPPORTED) {
+    return 0;
+  }
+  CHECK_NVIDIA_CUDA_ERROR(nvmlShutdown());
+  return version;
+}
+
 }  // namespace utils
 }  // namespace llm_kernels

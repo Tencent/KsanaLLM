@@ -17,6 +17,9 @@ namespace ksana_llm {
 class LocalEndpointTest : public testing::Test {
  protected:
   void SetUp() override {
+#ifndef ENABLE_CUDA
+    return;
+#endif
     // Parse the yaml config file.
     const auto& env = Singleton<Environment>::GetInstance();
     std::filesystem::path current_path = __FILE__;
@@ -39,6 +42,9 @@ class LocalEndpointTest : public testing::Test {
   }
 
   void TearDown() override {
+#ifndef ENABLE_CUDA
+    return;
+#endif
 #ifdef ENABLE_TOPS
     return;
 #endif

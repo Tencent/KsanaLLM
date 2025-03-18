@@ -20,22 +20,23 @@ Status CustomAllReduceSumLayer<T>::Init(const std::vector<std::any>& parameters,
   }
 
   int parameter_index = 0;
-  void* meta = std::any_cast<void*>(parameters[parameter_index++]);
-  buffer_ = std::any_cast<void*>(parameters[parameter_index++]);
+  void* input = std::any_cast<void*>(parameters[parameter_index++]);
+  void* signal = std::any_cast<void*>(parameters[parameter_index++]);
+  size_t signal_sz = std::any_cast<size_t>(parameters[parameter_index++]);
   rank_data_ = std::any_cast<void*>(parameters[parameter_index++]);
   rank_data_sz_ = std::any_cast<size_t>(parameters[parameter_index++]);
-  void* input = std::any_cast<void*>(parameters[parameter_index++]);
-  int input_index = std::any_cast<int>(parameters[parameter_index++]);
 
-  data_handles_ = context_->ext->GetCustomAllReduceBuffers();
-  data_handles_[rank_] = buffer_;
+  CUDA_CHECK(cudaMemset(signal, 0x0, signal_sz));
+  CUDA_CHECK(cudaMemset(rank_data_, 0x0, rank_data_sz_));
 
-  metas_ = context_->ext->GetCustomAllReduceMetas();
-  metas_[rank_] = meta;
+  signals_ = context_->ext->GetCustomAllReduceSignals();
+  input_handles_ = context_->ext->GetCustomAllReduceInputs();
 
-  // init inputs for custom reduce sum
-  input_handles_ = context_->ext->GetCustomAllReduceInputs(input_index);
+  signals_[rank_] = signal;
   input_handles_[rank_] = input;
+
+  // is full nvlink on each device
+  is_full_nvlink_ = context_->ext->IsFullNvLink();
 
   return Status();
 }
@@ -53,10 +54,11 @@ Status CustomAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tens
     void* input = input_tensors[0].GetPtr<void>();
     void* result = output_tensors[0].GetPtr<void>();
     int data_size = input_tensors[0].GetElementNumber();
-    int tp_size = context_->GetTensorParallelSize();
     if (!is_init_) {
-      CustomAllReduceInit<T>(&reduce_op_, input, metas_, rank_data_, data_handles_, input_handles_, data_size,
-                             rank_data_sz_, tp_size, rank_, *stream);
+      // TODO(jinxcwu): layer的init是卡间串行的，但allreduce的init需要卡间并行，可以考虑并行创建commonmodel
+      int tp_size = context_->GetTensorParallelSize();
+      CustomAllReduceInit<T>(&reduce_op_, signals_, rank_data_, rank_data_sz_, rank_, tp_size, is_full_nvlink_);
+      CustomAllReduceRegisterBuffer<T>(reduce_op_, input_handles_, *stream);
       is_init_ = true;
     }
     CustomAllReduceRun<T>(reduce_op_, input, result, data_size, *stream);

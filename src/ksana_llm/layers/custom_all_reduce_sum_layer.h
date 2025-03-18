@@ -19,7 +19,7 @@ class CustomAllReduceSumLayer : public BaseLayer {
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
 
  private:
-  void** metas_;
+  void** signals_;
   void* buffer_;
   void* rank_data_;
   size_t rank_data_sz_;
@@ -27,6 +27,7 @@ class CustomAllReduceSumLayer : public BaseLayer {
   void** input_handles_;
   void* reduce_op_;
   bool is_init_ = false;
+  bool is_full_nvlink_ = true;
 };
 
 }  // namespace ksana_llm

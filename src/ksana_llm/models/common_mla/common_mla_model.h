@@ -66,8 +66,14 @@ class __attribute__((visibility("hidden"))) CommonMlaModel : virtual public Comm
   std::vector<Tensor> q_rope_buffer_{1};
   std::vector<Tensor> kv_buffer_{1};
 
-  // The kv buffer used for AddAttentionPrefixCache.
-  std::vector<Tensor> kv_buffer_2_{1};
+  // The tensor buffer used for flash attn, used to store qkv data with prefix part.
+  Tensor prefix_q_buffer_;
+  Tensor prefix_k_buffer_;
+  Tensor prefix_v_buffer_;
+  Tensor prefix_o_buffer_;
+  Tensor prefix_kv_buffer_;
+  Tensor prefix_k_up_buffer_;
+  Tensor prefix_v_up_buffer_;
 
   std::vector<Tensor> k_rope_buffer_{1};
   std::vector<Tensor> prefill_q_buffer_{1};
@@ -81,6 +87,7 @@ class __attribute__((visibility("hidden"))) CommonMlaModel : virtual public Comm
   std::shared_ptr<BaseLayer> attn_q_b_rope_proj_layer_;
   std::shared_ptr<BaseLayer> attn_kv_b_nope_proj_layer_;
   std::shared_ptr<BaseLayer> attn_v_head_proj_layer_;
+  std::shared_ptr<BaseLayer> attn_w_q_uk_layer_;
   std::vector<std::shared_ptr<BaseLayer>> flash_mla_attention_layers_;
   std::vector<std::shared_ptr<BaseLayer>> paged_mla_attention_layers_;
   uint32_t qk_nope_head_dim_ = 0;

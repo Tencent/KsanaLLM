@@ -135,7 +135,7 @@ struct BufferMeta {
     }
   }
 
-  void ParseNpyIntro(FILE*& f_ptr, uint32_t& header_len, uint32_t& start_data) {
+  inline void ParseNpyIntro(FILE*& f_ptr, uint32_t& header_len, uint32_t& start_data) {
     const char magic[] =
         "\x93"
         "NUMPY";
@@ -166,7 +166,7 @@ struct BufferMeta {
     start_data = 8 + 2 * npy_major + header_len;
   }
 
-  int32_t ParseNpyHeader(FILE*& f_ptr, uint32_t header_len, std::vector<size_t>& shape) {
+  inline int32_t ParseNpyHeader(FILE*& f_ptr, uint32_t header_len, std::vector<size_t>& shape) {
     char* header_c = (char*)malloc(header_len * sizeof(char));
     size_t n_elems = fread((void*)header_c, sizeof(char), header_len, f_ptr);
     if (n_elems != header_len) {
@@ -207,7 +207,7 @@ struct BufferMeta {
   }
 
   template <typename T>
-  void LoadNpy(const std::string& npy_file, const MemoryType dst_memory = MEMORY_CPU) {
+  inline void LoadNpy(const std::string& npy_file, const MemoryType dst_memory = MEMORY_CPU) {
     std::vector<size_t> loaded_data_shape;
 
     FILE* f_ptr = fopen(npy_file.c_str(), "rb");

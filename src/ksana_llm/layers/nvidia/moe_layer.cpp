@@ -37,7 +37,7 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
   }
   return Status();
 }
-#  define VLLM_FUSED_MOE_CHUNK_SIZE (64 * 1024)
+#  define VLLM_FUSED_MOE_CHUNK_SIZE (32 * 1024)
 
 inline size_t AlignAddress(size_t size) {
   return (size + 255) & (~255);
@@ -56,9 +56,9 @@ size_t MoeLayer<T>::GetWorkSpaceSize() {
     intermediate_cache3_size = AlignAddress(m * expert_topk_ * expert_hidden_size_ * sizeof(T));
     if (use_fp8_w8a8_) {
       a1_q_size = AlignAddress(m * expert_hidden_size_ * sizeof(char));
-      a2_q_size = AlignAddress(m * expert_inter_size_ * 2 * sizeof(char));
+      a2_q_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * 2 * sizeof(char));
       a1_scale_size = AlignAddress(m * expert_hidden_size_ / 128 * sizeof(float));
-      a2_scale_size = AlignAddress(m * expert_inter_size_ * 2 / 128 * sizeof(float));
+      a2_scale_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * 2 / 128 * sizeof(float));
     }
     return topk_weights_ptr_size + topk_ids_ptr_size + intermediate_cache1_size + intermediate_cache2_size +
            intermediate_cache3_size + a1_q_size + a2_q_size + a1_scale_size + a2_scale_size;

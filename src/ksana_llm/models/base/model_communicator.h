@@ -34,9 +34,6 @@ class ModelCommunicator {
                    bool is_multi_token_forward, bool use_custom);
 
  private:
-  // Whether use the custom reduce layer.
-  bool enable_custom_all_reduce_ = true;
-
 #ifdef ENABLE_CUDA
   // The default all reduce layer.
   std::shared_ptr<NcclAllReduceSumLayer<T>> nccl_all_reduce_sum_layer_;
@@ -59,7 +56,7 @@ class ModelCommunicator {
   std::shared_ptr<Context> context_;
 
   // For custom all reduce layer.
-  Tensor reduce_tensor_;
+  Tensor signal_tensor_;
   Tensor rank_tensor_0_;
 
   // Use for custom all reduce layer.
@@ -71,7 +68,7 @@ class ModelCommunicator {
 
  private:
   bool CheckIfUseCustomReduceSum(size_t batch_size, bool use_custom) {
-    return enable_custom_all_reduce_ && use_custom &&
+    return use_custom &&
            context_->GetSupportedCudaGraphCaptureSizes().find(batch_size) ==
                context_->GetSupportedCudaGraphCaptureSizes().end();
   }

@@ -8,6 +8,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
+#include <nvml.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,8 @@ constexpr int32_t DEFAULT_CUDA_QUARTER_WARP_SIZE = 8;
 constexpr int32_t DEFAULT_CUDA_ONE_EIGHTH_WARP_SIZE = 4;
 constexpr int32_t DEFAULT_CUDA_ONE_SIXTEENTH_WARP_SIZE = 2;
 constexpr int32_t DEFAULT_CUDA_ONE_THIRTY_TWO_WARP_SIZE = 1;
+
+static const char* GetErrorCode(nvmlReturn_t error) { return nvmlErrorString(error); }
 
 static const char* GetErrorCode(cudaError_t error) { return cudaGetErrorString(error); }
 
@@ -325,6 +328,8 @@ inline int getDeviceCount() {
   CHECK_NVIDIA_CUDA_ERROR(cudaGetDeviceCount(&count));
   return count;
 }
+
+uint32_t GetNvLinkVersion(uint32_t device_id, uint32_t link_idx);
 
 }  // namespace utils
 }  // namespace llm_kernels

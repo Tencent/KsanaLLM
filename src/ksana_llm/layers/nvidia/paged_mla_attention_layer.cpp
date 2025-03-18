@@ -71,14 +71,14 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   Tensor& out = output_tensors[0];
   out.dtype = query.dtype;
 
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
   int64_t kv_cache_block_num = *(input_tensors[11].GetPtr<int64_t>());
+
+  KLLM_LOG_DEBUG << "kv_cache_block_num " << kv_cache_block_num;
   void** layer_kv_cache_ptr = input_tensors[11].GetPtr<void*>() + 1;
   void* k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
   void* v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
   int32_t* block_table_ptr = input_tensors[12].GetPtr<int32_t>();
   int max_blocks_per_seq = input_tensors[12].shape[1];
-#endif
   // for mla
 
   const Tensor& q_nope_tensor = input_tensors[13];
@@ -131,6 +131,31 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   std::shared_ptr<Tensor>& work_buffer = this->workspace_buffer_;
   void* fp8_work_buffer = work_buffer == nullptr ? nullptr : work_buffer->GetPtr<void>();
 
+  void* w_q_uk_weight = input_tensors[20].GetPtr<void>();
+  // Absorb
+  if (w_q_uk_weight) {
+    KLLM_LOG_DEBUG << "InvokeAbsorbMlaPagedAttention";
+    void* w_q_uk_weight_scale =
+        input_tensors[20].weight_scales == nullptr ? nullptr : input_tensors[20].weight_scales->GetPtr<void>();
+    void* w_uv_o_weight = input_tensors[21].GetPtr<void>();
+    void* w_uv_o_weight_scale =
+        input_tensors[21].weight_scales == nullptr ? nullptr : input_tensors[21].weight_scales->GetPtr<void>();
+
+    InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
+        skipped_context_out_ptr, skipped_context_query_ptr, skipped_q_nope_ptr, skipped_q_pe_ptr,
+        skipped_compressed_kv_ptr, skipped_k_pe_ptr, w_q_uk_weight, nullptr, w_uv_o_weight, w_q_uk_weight_scale,
+        nullptr, w_uv_o_weight_scale, o_proj_dim, fp8_work_buffer, this->context_->ext->GetCublasHandles()[this->rank_],
+        this->context_->ext->GetCublasLtHandles()[this->rank_], k_list, v_list, context_lens.GetPtr<void>(), max_tokens,
+        this->context_->GetComputeStreams()[this->rank_].Get(), skipped_context_cache_offset_ptr, batch_size,
+        this->num_heads_, this->qk_rope_head_dim_, this->qk_nope_head_dim_, this->kv_lora_rank_, this->v_head_dim_,
+        this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_, this->k_scale_,
+        this->v_scale_, batch_size, skipped_context_rotary_embedding_pos_ptr, skipped_context_rotary_embedding_mask_ptr,
+        total_tokens, this->attn_scale_, this->rotary_embedding_cuda_, workspace.GetPtr<void>(), this->layernorm_eps_,
+        this->use_qk_norm_, input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(),
+        workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr,
+        v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
+    return Status();
+  }
   InvokeMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
       skipped_context_out_ptr, skipped_context_query_ptr, skipped_q_nope_ptr, skipped_q_pe_ptr,
       skipped_compressed_kv_ptr, skipped_k_pe_ptr, kv_b_nope_proj_weight,
@@ -144,12 +169,8 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
       batch_size, skipped_context_rotary_embedding_pos_ptr, skipped_context_rotary_embedding_mask_ptr, total_tokens,
       this->attn_scale_, this->rotary_embedding_cuda_, workspace.GetPtr<void>(), this->layernorm_eps_,
       this->use_qk_norm_, input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(),
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
       workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr,
       v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
-#else
-      workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>());
-#endif
 
   return Status();
 }

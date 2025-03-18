@@ -63,6 +63,8 @@ class QuantWeight {
   Status ConvertFp8E4m3Tensor(const std::string& weight_name, DataType quant_type);
 
   Status ConvertFp8E4m3();
+  Tensor DequantMlaFp8E4m3BlockWiseTensor(const std::string& weight_name, bool remove_weight = false);
+  Tensor QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_name, bool remove_weight = false);
 #endif
 
  private:
