@@ -168,6 +168,7 @@ void ContinuousBatchingStrategy::RecomputeRequest(std::shared_ptr<InferRequest> 
   req->infer_stage = InferStage::STAGE_CONTEXT;
   req->step = 0;
   req->kv_cached_token_num = 0;
+  req->prefix_cache_len = 0;
   req->suggested_draft_num = 0;
 }
 
@@ -236,6 +237,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     // Always update cache manager, even if request is finished.
     Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->forwarding_tokens, req->kv_cached_token_num,
                                                         req->kv_cache_blocks);
+    req->prefix_cache_len = req->kv_cached_token_num;
 
     if (req->forwarding_tokens.size() - req->accepted_tokens.size() < req->output_tokens.size()) {
       // When the request actually needs to calculate Multi-Token, insert the request into the waiting queue.
