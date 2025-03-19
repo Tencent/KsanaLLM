@@ -72,9 +72,10 @@ class ModelInstance {
     return (pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1);
   }
 
-  static void Reset() {
+  void Reset() {
     KLLM_LOG_INFO << "ModelInstance::Reset clear models and weights.";
     models_.clear();
+    weight_instance_ = nullptr;
   }
 
  private:
@@ -87,8 +88,8 @@ class ModelInstance {
   std::shared_ptr<Context> context_ = nullptr;
   std::shared_ptr<WeightInstanceInterface> weight_instance_;
 
-  // The base model and weight, shared by all model instances.
-  static std::vector<std::shared_ptr<BaseModel>> models_;
+  // The base modes
+  std::vector<std::shared_ptr<BaseModel>> models_;
   std::shared_ptr<ThreadPool> loader_models_threadpool_ = nullptr;
 };
 

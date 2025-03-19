@@ -65,8 +65,6 @@ void CreateModelInstance(const std::string model_name, ModelConfig& model_config
   }
 }
 
-std::vector<std::shared_ptr<BaseModel>> ModelInstance::models_;
-
 void ModelInstance::Load() {
   std::string unified_model_type = model_config_.type;
   // unify it to lower case

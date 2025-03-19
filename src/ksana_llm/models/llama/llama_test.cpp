@@ -100,7 +100,7 @@ class LlamaTest : public testing::Test {
       std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
       std::vector<std::string> custom_name_list;
 
-      GetCustomNameList(weight_name_list, custom_name_list, model_config.path, model_config.type, model_file_format);
+      GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
 
       llama_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);

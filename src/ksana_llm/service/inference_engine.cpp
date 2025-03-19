@@ -430,6 +430,9 @@ Status InferenceEngine::Stop() {
   // Destroy all model instances.
   KLLM_LOG_INFO << "Destroy model instances.";
   DestroyModelInstance();
+  for (auto model_instance : model_instances_) {
+    model_instance->Reset();
+  }
   model_instances_.clear();
 
   // Clear batch scheduler
@@ -442,8 +445,6 @@ Status InferenceEngine::Stop() {
     DestroyHiddenUnitBufferPool();
   }
 
-  // Clear model instance.
-  ModelInstance::Reset();
 
   // Clear weights after model instances are cleared
   weight_instances_.clear();

@@ -109,8 +109,9 @@ Status DeepSeekV3Model<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_
       // KLLM_LOG_DEBUG <<"";
       // hidden_buffer_0_[0].SaveToFile(fmt::format("d.{}.final_hidden_states_add", layer_idx));
     }
-
+    BaseModel::PushProfileEvent("CommonAllReduce");
     CommonModel<T>::CommonAllReduce(is_multi_token_forward);
+    BaseModel::PopProfileEvent();
     // hidden_buffer_0_[0].SaveToFile(fmt::format("d.{}.final_hidden_states_add_reduce", layer_idx));
     // DeviceSynchronize();
     // KLLM_LOG_DEBUG <<"";

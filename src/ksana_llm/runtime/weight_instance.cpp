@@ -193,7 +193,7 @@ void WeightInstance::LoadWeightsAndModelsMap() {
     }
     std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
     std::vector<std::string> custom_name_list;
-    GetCustomNameList(weight_name_list, custom_name_list, model_config_.path, model_config_.type, model_file_format);
+    GetCustomNameList(model_config_.path, model_config_.type, weight_name_list, custom_name_list, model_file_format);
     if (weight_file_size == 1) {
       CheckTieEmbeddings(custom_name_list);
     }

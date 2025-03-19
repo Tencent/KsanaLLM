@@ -324,7 +324,9 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
   // hidden_buffer_0_[0].SaveToFile(fmt::format("d.{}.attn_final_o", layer_idx));
   // AllReduce Sum
   // reduce_buffer_[0].SaveToFile(fmt::format("d.{}.{}.reb", layer_idx, rank_));
+  BaseModel::PushProfileEvent("CommonAllReduce");
   CommonModel<T>::CommonAllReduce(is_multi_token_forward);
+  BaseModel::PopProfileEvent();
   // hidden_buffer_0_[0].SaveToFile(fmt::format("d.{}.{}.re", layer_idx, rank_));
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layer_->Clear();

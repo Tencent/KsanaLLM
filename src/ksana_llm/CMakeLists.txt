@@ -15,6 +15,7 @@ add_subdirectory(distributed)
 add_subdirectory(endpoints)
 add_subdirectory(kernels)
 add_subdirectory(layers)
+add_subdirectory(model_performance)
 add_subdirectory(layers_pt)
 add_subdirectory(models)
 add_subdirectory(models_new)
@@ -31,6 +32,7 @@ add_subdirectory(cpp)
 add_library(ksana_llm_libs INTERFACE)
 target_link_libraries(ksana_llm_libs INTERFACE
   models
+  model_performance
   models_new
   layers_pt
   layers

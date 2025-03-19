@@ -164,6 +164,17 @@ Inference test with forward(Single round inference without generate sampling)
 python serving_forward_client.py --port 8080
 ```
 
+Test performance of the model
+```bash
+cd ${GIT_PROJECT_REPO_ROOT}/build 
+./bin/run_model_performance ${GIT_PROJECT_REPO_ROOT}/examples/llama7b/ksana_llm_performance_run.yaml 
+
+# enable nsys when using Cuda
+export ENABLE_PROFILE_EVENT=1 # enale profile event like NVTX on Cuda
+nsys profile ./bin/run_model_performance ${GIT_PROJECT_REPO_ROOT}/examples/llama7b/ksana_llm_performance_run.yaml 
+unset ENABLE_PROFILE_EVENT # after using nsys
+```
+
 #### 4.2 Distributed
 
 Distributed execution depends on the following environment variables:

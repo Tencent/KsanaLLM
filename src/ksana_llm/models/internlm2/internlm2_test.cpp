@@ -92,7 +92,7 @@ class Internlm2Test : public testing::Test {
       std::cout << "model_config.path: " << model_config.path << std::endl;
       model_config.path = parent_path / "../../python/weight_map/";
 
-      GetCustomNameList(weight_name_list, custom_name_list, model_config.path, model_config.type, model_file_format);
+      GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
 
       internlm2_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
