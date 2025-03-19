@@ -53,23 +53,23 @@ TopkSampling::~TopkSampling() {
 }
 
 Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
-                                 SamplingDevideParameter sampling_devide_parameter, const ModelConfig* model_config,
+                                 SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config,
                                  Stream& stream) {
-  if (sampling_devide_parameter.device_topKs == nullptr) {
+  if (sampling_device_parameter.device_topKs == nullptr) {
 #ifdef ENABLE_CUDA
-    ArgMax(logits, sampling_devide_parameter.bs, sampling_devide_parameter.vocab_size_padded, output_token, stream);
+    ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream);
 #elif defined(ENABLE_ACL)
-    ArgMax(logits, sampling_devide_parameter.bs, sampling_devide_parameter.vocab_size_padded, output_token, stream,
+    ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream,
            atb_executors_ptr_);
 #endif
   } else {
 #ifdef ENABLE_CUDA
     CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invokeBatchTopKSampling(
-        workspace_, workspace_size_, logits, sampling_devide_parameter.device_output_tokens_ptrs, nullptr, nullptr,
-        nullptr, nullptr, nullptr, sampling_devide_parameter.device_curandstates, sampling_devide_parameter.max_topK,
-        sampling_devide_parameter.device_topKs, 1.0, sampling_devide_parameter.device_topPs,
-        static_cast<int>(sampling_devide_parameter.vocab_size_padded), nullptr, nullptr, stream.Get(),
-        static_cast<int>(sampling_devide_parameter.bs), 0, nullptr, false, sampling_devide_parameter.logits_softmax));
+        workspace_, workspace_size_, logits, sampling_device_parameter.device_output_tokens_ptrs, nullptr, nullptr,
+        nullptr, nullptr, nullptr, sampling_device_parameter.device_curandstates, sampling_device_parameter.max_topK,
+        sampling_device_parameter.device_topKs, 1.0, sampling_device_parameter.device_topPs,
+        static_cast<int>(sampling_device_parameter.vocab_size_padded), nullptr, nullptr, stream.Get(),
+        static_cast<int>(sampling_device_parameter.bs), 0, nullptr, false, sampling_device_parameter.logits_softmax));
 #else
     KLLM_THROW("Not support topk > 1 in Ascend NPU.");
 #endif

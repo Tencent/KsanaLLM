@@ -18,13 +18,13 @@ class Sampler {
   ~Sampler();
   Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                                 SamplingDevideParameter& sampling_devide_parameter, Stream& stream);
+                                 SamplingDeviceParameter& sampling_device_parameter, Stream& stream);
 
-  void SamplingParameterToDevide(bool use_top_k, bool use_top_p, bool use_temperature,
-                                 SamplingDevideParameter& sampling_devide_parameter, Stream& stream);
+  void SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use_temperature,
+                                 SamplingDeviceParameter& sampling_device_parameter, Stream& stream);
 
-  Status PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
-                                         SamplingDevideParameter& sampling_devide_parameter, float*& device_logits,
+  Status PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
+                                         SamplingDeviceParameter& sampling_device_parameter, float*& device_logits,
                                          Stream& stream);
 
   // Copies the probabilities from the logits buffer to the output vector for each sampling request.

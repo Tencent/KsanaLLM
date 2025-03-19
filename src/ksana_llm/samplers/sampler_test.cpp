@@ -162,8 +162,8 @@ TEST_F(SamplerTest, TemperatureAutoVerifyTest) {
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
   float *device_logits = nullptr;
-  SamplingDevideParameter sampling_devide_parameter;
-  sampler_->PrepareDevideLogitsAndParameter(sample_reqs, sampling_devide_parameter, device_logits,
+  SamplingDeviceParameter sampling_device_parameter;
+  sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
                                             context_->GetComputeStreams()[device_id_]);
 
   std::vector<float> temperature_cpu = sampler_->GetHostTemperatures();

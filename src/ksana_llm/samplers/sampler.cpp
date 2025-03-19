@@ -203,7 +203,7 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
 }
 
 Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                                        SamplingDevideParameter& sampling_devide_parameter, Stream& stream) {
+                                        SamplingDeviceParameter& sampling_device_parameter, Stream& stream) {
   for (auto& sampling_req : sampling_reqs) {
     auto& logprobs_num = sampling_req.sampling_config->logprobs_num;
     if (logprobs_num == 0) {
@@ -215,10 +215,10 @@ Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_r
     std::vector<int64_t> token_ids(logprobs_num);
 #ifdef ENABLE_CUDA
     auto& offset = sampling_req.logits_offset;
-    auto& vocab_size = sampling_devide_parameter.vocab_size_padded;
-    float* device_temperatures_ptr = sampling_devide_parameter.device_temperatures == nullptr
+    auto& vocab_size = sampling_device_parameter.vocab_size_padded;
+    float* device_temperatures_ptr = sampling_device_parameter.device_temperatures == nullptr
                                          ? nullptr
-                                         : sampling_devide_parameter.device_temperatures + offset;
+                                         : sampling_device_parameter.device_temperatures + offset;
     CalcLogprobs(device_logits + (offset * vocab_size), device_temperatures_ptr, vocab_size, 1,
                  sampling_req.sampling_config->logprobs_num, logprobs.data(), token_ids.data());
 #endif
@@ -274,50 +274,50 @@ std::function<void()> Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sam
 }
 
 // Transfer sampling parameters to the device
-void Sampler::SamplingParameterToDevide(bool use_top_k, bool use_top_p, bool use_temperature,
-                                        SamplingDevideParameter& sampling_devide_parameter, Stream& stream) {
+void Sampler::SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use_temperature,
+                                        SamplingDeviceParameter& sampling_device_parameter, Stream& stream) {
   if (use_top_k) {
-    MemcpyAsync(device_topKs_, host_topKs_.data(), sizeof(int) * sampling_devide_parameter.bs, MEMCPY_HOST_TO_DEVICE,
+    MemcpyAsync(device_topKs_, host_topKs_.data(), sizeof(int) * sampling_device_parameter.bs, MEMCPY_HOST_TO_DEVICE,
                 stream);
-    sampling_devide_parameter.device_topKs = device_topKs_;
-    sampling_devide_parameter.device_output_tokens_ptrs = device_output_tokens_ptrs_;
-    sampling_devide_parameter.device_curandstates = device_curandstates_;
+    sampling_device_parameter.device_topKs = device_topKs_;
+    sampling_device_parameter.device_output_tokens_ptrs = device_output_tokens_ptrs_;
+    sampling_device_parameter.device_curandstates = device_curandstates_;
   }
   if (use_top_p) {
-    MemcpyAsync(device_topPs_, host_topPs_.data(), sizeof(float) * sampling_devide_parameter.bs, MEMCPY_HOST_TO_DEVICE,
+    MemcpyAsync(device_topPs_, host_topPs_.data(), sizeof(float) * sampling_device_parameter.bs, MEMCPY_HOST_TO_DEVICE,
                 stream);
-    sampling_devide_parameter.device_topPs = device_topPs_;
+    sampling_device_parameter.device_topPs = device_topPs_;
   }
   if (use_temperature) {
-    MemcpyAsync(device_temperatures_, host_temperatures_.data(), sizeof(float) * sampling_devide_parameter.bs,
+    MemcpyAsync(device_temperatures_, host_temperatures_.data(), sizeof(float) * sampling_device_parameter.bs,
                 MEMCPY_HOST_TO_DEVICE, stream);
-    sampling_devide_parameter.device_temperatures = device_temperatures_;
+    sampling_device_parameter.device_temperatures = device_temperatures_;
   }
 }
 
-Status Sampler::PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
-                                                SamplingDevideParameter& sampling_devide_parameter,
+Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
+                                                SamplingDeviceParameter& sampling_device_parameter,
                                                 float*& device_logits, Stream& stream) {
   bool use_top_k = false;
   bool use_top_p = false;
   bool use_temperature = false;
-  sampling_devide_parameter.logits_softmax = false;
-  sampling_devide_parameter.do_sampling = false;
+  sampling_device_parameter.logits_softmax = false;
+  sampling_device_parameter.do_sampling = false;
 
   for (size_t req_index = 0; req_index < sampling_reqs.size(); ++req_index) {
     const auto& sampling_req = sampling_reqs[req_index];
     SamplingConfig* sampling_config = sampling_req.sampling_config;
     STATUS_CHECK_RETURN(sampling_config->VerifyArgs());
-    sampling_devide_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
-    sampling_devide_parameter.do_sampling |= sampling_req.logits_custom_length == 0;
+    sampling_device_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
+    sampling_device_parameter.do_sampling |= sampling_req.logits_custom_length == 0;
     // In cases of logits_custom_length and speculative decoding, a single request may correspond to multiple logits
-    sampling_devide_parameter.bs += sampling_req.sampling_token_num;
+    sampling_device_parameter.bs += sampling_req.sampling_token_num;
     float* logits = sampling_req.logits_buf[rank_];
     if (device_logits != logits && device_logits != nullptr) {
       return Status(RET_SEGMENT_FAULT, "sampling for different logits not implemented");
     }
     device_logits = logits;
-    sampling_devide_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
+    sampling_device_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
     const size_t offset = sampling_req.logits_offset;
     if (offset >= batch_schedule_config_.max_batch_size) {
       return Status(RET_SEGMENT_FAULT, "sampling check sampling_req.logits_offset >= max_batch_size");
@@ -327,8 +327,8 @@ Status Sampler::PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sa
       host_topPs_[offset + sampling_index] = sampling_config->topp;
       host_temperatures_[offset + sampling_index] = sampling_config->temperature;
     }
-    if (sampling_devide_parameter.max_topK < sampling_config->topk) {
-      sampling_devide_parameter.max_topK = sampling_config->topk;
+    if (sampling_device_parameter.max_topK < sampling_config->topk) {
+      sampling_device_parameter.max_topK = sampling_config->topk;
     }
     use_top_k |= sampling_config->topk > 1;
     use_top_p |= sampling_config->topp != 1.0f;
@@ -353,8 +353,8 @@ Status Sampler::PrepareDevideLogitsAndParameter(std::vector<SamplingRequest>& sa
   }
 
   // top_p and temperature are applyed on the logits after softmax.
-  sampling_devide_parameter.logits_softmax |= use_top_p | use_temperature;
-  SamplingParameterToDevide(use_top_k, use_top_p, use_temperature, sampling_devide_parameter, stream);
+  sampling_device_parameter.logits_softmax |= use_top_p | use_temperature;
+  SamplingParameterToDevice(use_top_k, use_top_p, use_temperature, sampling_device_parameter, stream);
   return Status();
 }
 
@@ -364,26 +364,26 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
   }
 
   float* device_logits = nullptr;
-  SamplingDevideParameter sampling_devide_parameter;
-  STATUS_CHECK_RETURN(PrepareDevideLogitsAndParameter(sampling_reqs, sampling_devide_parameter, device_logits, stream));
+  SamplingDeviceParameter sampling_device_parameter;
+  STATUS_CHECK_RETURN(PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits, stream));
 
-  SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_devide_parameter, stream);
+  SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream);
   // Apply softmax on logits.
-  if (sampling_devide_parameter.logits_softmax) {
+  if (sampling_device_parameter.logits_softmax) {
 #ifdef ENABLE_CUDA
     CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invokeAddBiasSoftMax<float>(
-        device_logits, nullptr, sampling_devide_parameter.device_temperatures, nullptr, nullptr, nullptr, nullptr,
-        sampling_devide_parameter.bs, 0, 1, sampling_devide_parameter.vocab_size_padded,
-        sampling_devide_parameter.vocab_size_padded, false, true, stream.Get()));
+        device_logits, nullptr, sampling_device_parameter.device_temperatures, nullptr, nullptr, nullptr, nullptr,
+        sampling_device_parameter.bs, 0, 1, sampling_device_parameter.vocab_size_padded,
+        sampling_device_parameter.vocab_size_padded, false, true, stream.Get()));
 #else
     KLLM_THROW("Softmax is not supported on NPU.");
 #endif
   }
   // Get the next tokens based on logits and the sampling parameters.
-  if (sampling_devide_parameter.do_sampling) {
+  if (sampling_device_parameter.do_sampling) {
     STATUS_CHECK_RETURN(topk_sampling_->Forward(device_logits, device_output_tokens_, nullptr,
-                                                sampling_devide_parameter, nullptr, stream));
-    MemcpyAsync(host_output_tokens_.data(), device_output_tokens_, sizeof(uint32_t) * sampling_devide_parameter.bs,
+                                                sampling_device_parameter, nullptr, stream));
+    MemcpyAsync(host_output_tokens_.data(), device_output_tokens_, sizeof(uint32_t) * sampling_device_parameter.bs,
                 MEMCPY_DEVICE_TO_HOST, stream);
   }
   std::vector<std::vector<float>> probs_output(sampling_reqs.size());
