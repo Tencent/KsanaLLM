@@ -164,7 +164,7 @@ set(GEMM_SWIGLU_SM90_SRC_CU
     ${CMAKE_CURRENT_SOURCE_DIR}/fused_gated_gemm/gemm_swiglu_e4m3.cu)
 add_library(gemm_swiglu_sm90_src STATIC ${GEMM_SWIGLU_SM90_SRC_CU})
 foreach(target_name
-        fpA_intB_gemm_src;moe_gemm_src;fb_gemm_src;gemm_swiglu_sm90_src)
+        fpA_intB_gemm_src;moe_gemm_src;fb_gemm_src;gemm_swiglu_sm90_src;llm_kernels_nvidia_kernel_asymmetric_gemm)
   set_property(TARGET ${target_name} PROPERTY POSITION_INDEPENDENT_CODE ON)
   set_property(TARGET ${target_name} PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 
@@ -173,7 +173,25 @@ foreach(target_name
   # are not forward compatible. As a result, it does not make sense to embed PTX
   # into the binary anyway.
   
-  # TODO(winminkong): define CMAKE_CUDA_ARCHITECTURES_ORIG and support sm90(COMPILE_HOPPER_TMA_GEMMS)
+  # support sm90(COMPILE_HOPPER_TMA_GEMMS)
+  if("90" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG
+     OR "90-real" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG
+     OR "90-real" IN_LIST CMAKE_CUDA_ARCHITECTURES_NATIVE)
+
+    message(STATUS "MANUALLY APPENDING FLAG TO COMPILE FOR SM_90a.")
+    target_compile_options(
+      ${target_name}
+      PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_90a,code=sm_90a>)
+    
+    find_package(CUDAToolkit REQUIRED)
+
+    # Hopper kernels require cuda lib for TMA APIs
+    target_link_libraries(${target_name} PRIVATE cuda)
+
+    # No kernels should be parsed, unless hopper is specified. This is a build
+    # time improvement
+    target_compile_definitions(${target_name} PRIVATE COMPILE_HOPPER_TMA_GEMMS)
+  endif()
 
   # Suppress GCC note: the ABI for passing parameters with 64-byte alignment has
   # changed in GCC 4.6 This note appears for kernels using TMA and clutters the
