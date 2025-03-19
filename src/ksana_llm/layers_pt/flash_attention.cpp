@@ -55,7 +55,8 @@ FlashAttention<T>::~FlashAttention() {}
 template <typename T>
 Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
                                   std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& shared_buffer_,
-                                  const AttentionForwardContext& forward_context) {
+                                  const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
+                                  Tensor key_layernorm_weight) {
   // attn_backend config.
   AttnBackendConfig attn_backend_config;
   Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
@@ -79,8 +80,8 @@ Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::sh
                                                        model_input_->src_flexible_token_idx_tensor,
                                                        model_input_->flexible_offset_uint64_tensor,
                                                        forward_context.forward_shape,
-                                                       forward_context.query_layernorm_weight, /* for use_qk_norm */
-                                                       forward_context.key_layernorm_weight,   /* for use_qk_norm */
+                                                       query_layernorm_weight, /* for use_qk_norm */
+                                                       key_layernorm_weight,   /* for use_qk_norm */
                                                        forward_context.flag_tensor,
                                                        model_input_->layer_kv_cache_ptr_tensor,
                                                        model_input_->multi_token_request_block_table,

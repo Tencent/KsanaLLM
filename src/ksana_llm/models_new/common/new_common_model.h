@@ -97,6 +97,15 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
 
   // Execute the lm head, and generate the logits.
   Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs);
+  // Get a reference for hidden buffer.
+  std::vector<Tensor>& GetHiddenUnitBufferRef();
+
+ protected:
+  // Get hidden state from previous pipeline block
+  std::vector<Tensor>& GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_);
+
+  // Set hidden state, it will be send  to next pipeline block
+  void SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_);
 
  public:
   using BaseModel::context_;
@@ -140,11 +149,12 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   // Vocab size aligned and padded with tensor_para_size
   size_t vocab_size_pad_;
 
-  size_t qkv_pitch_;
-  size_t q_pitch_;
-  size_t kv_pitch_;
-
   ForwardingContext<T> forwarding_context_;
+
+  // Be a replacement of residual_buffer_, for distributed mode only.
+  std::vector<Tensor> local_residual_buffer_{1};
+  std::vector<Tensor> distributed_device_buffer_;
+  std::vector<Tensor> distributed_device_buffer_prefill_;
 
   Tensor cos_sin_cache_tensor_;
   Tensor cpu_input_tokens_tensor_;

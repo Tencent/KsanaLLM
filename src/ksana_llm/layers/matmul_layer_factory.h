@@ -136,10 +136,10 @@ class MatMulLayerFactory {
     return CreateLayer(base_weight, weight_name, input_type, output_type, init_params, QUANT_NONE);
   }
 
-  std::shared_ptr<BaseLayer> AutoCreateLayer(std::shared_ptr<BaseWeight> base_weight,
-                                             std::vector<std::string> weight_names, DataType weight_type,
-                                             DataType input_type, DataType output_type,
-                                             const std::vector<std::any>& init_params) {
+  std::shared_ptr<BaseLayer> AutoCreateMoeLayer(std::shared_ptr<BaseWeight> base_weight,
+                                                std::vector<std::string> weight_names, DataType weight_type,
+                                                DataType input_type, DataType output_type,
+                                                const std::vector<std::any>& init_params) {
     // moe layer   (weight_names[0]: up_gate_experts, weight_names[1]: down_experts)
     std::vector<std::any> moe_matmul_param = init_params;
     moe_matmul_param.push_back(model_config_.max_scheduler_token_num);

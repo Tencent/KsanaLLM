@@ -16,7 +16,6 @@
 #include "ksana_llm/models_new/common/blocks/common_mlp.h"
 #include "ksana_llm/models_new/communicator/tp_communicator.h"
 
-
 namespace ksana_llm {
 
 template <typename T>
@@ -25,7 +24,8 @@ class LlamaDecoderLayer {
   LlamaDecoderLayer<T>(int layer_idx, LayerCreationContext<T>& creation_context,
                        ModelCreationConfig& model_creation_config);
   ~LlamaDecoderLayer() {}
-  Status Forward(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
+  Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
+                 ForwardingContext<T>& forwarding_context_);
 
  private:
   int layer_idx_;
@@ -34,6 +34,10 @@ class LlamaDecoderLayer {
   std::shared_ptr<TpCommunicator<T>> tp_comm_;
 
   std::shared_ptr<Add<T>> adds_;
+
+  bool add_qkv_bais_;
+  Tensor qkv_bais_;
+  std::shared_ptr<Linear<T>> attn_qkv_projs_;
 
   std::shared_ptr<Layernorm<T>> input_layernorms_;
   std::shared_ptr<Layernorm<T>> post_attention_layernorms_;
@@ -51,6 +55,10 @@ class __attribute__((visibility("hidden"))) NewLlamaModel : public NewCommonMode
 
   // Execute the forward of specific layers.
   Status LayerForward(ForwardingContext<T>& forwarding_context_);
+
+ protected:
+  using NewCommonModel<T>::GetHiddenUnitBuffer;
+  using NewCommonModel<T>::SetHiddenUnitBuffer;
 
  private:
   std::map<int, std::shared_ptr<LlamaDecoderLayer<T>>> decoder_layers_;

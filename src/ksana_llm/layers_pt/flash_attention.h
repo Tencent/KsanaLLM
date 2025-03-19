@@ -21,7 +21,8 @@ class FlashAttention {
   // TODO(robertyuan): param after output tensor should be removed
   Status Forward(std::vector<Tensor>& input_tensors, std::shared_ptr<ModelInput>& model_input,
                  std::vector<Tensor>& output_tensors, std::vector<Tensor>& shared_buffer_,
-                 const AttentionForwardContext& forward_context);
+                 const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
+                 Tensor key_layernorm_weight);
 
  private:
   Status AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,

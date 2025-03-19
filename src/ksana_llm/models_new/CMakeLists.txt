@@ -6,7 +6,9 @@ cmake_minimum_required(VERSION 3.13)
 file(GLOB_RECURSE models_new_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/communicator/*.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/*.cpp)
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/*.cpp  
+)
 
 list(FILTER models_new_SRCS EXCLUDE REGEX ".*test.cpp")
 
@@ -38,5 +40,9 @@ if(WITH_STANDALONE_TEST)
   # 调用 cpp_test
   cpp_test(new_llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/new_llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(fake_llama_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/fake_llama_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})  
+
+ if(WITH_CUDA)
+  cpp_test(new_hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/new_hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+ endif()
 endif()
 

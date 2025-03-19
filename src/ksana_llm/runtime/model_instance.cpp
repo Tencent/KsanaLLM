@@ -27,6 +27,8 @@
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
+
+#include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
 #include "ksana_llm/models_new/llama/new_llama_model.h"
 
 namespace ksana_llm {
@@ -112,7 +114,13 @@ void ModelInstance::Load() {
     CreateModelInstance<Internlm2Model>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     type = "hunyuan";
-    CreateModelInstance<HunyuanLargeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    if (use_new_common_model) {
+      KLLM_LOG_INFO << "create NewHunyuanLargeModel";
+      CreateModelInstance<NewHunyuanLargeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    } else {
+      KLLM_LOG_INFO << "create HunyuanLargeModel";
+      CreateModelInstance<HunyuanLargeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    }
   } else if (unified_model_type.find("deepseek_v3") != std::string::npos ||
              unified_model_type.find("deepseek_v2") != std::string::npos) {
     type = "deepseek_v3";

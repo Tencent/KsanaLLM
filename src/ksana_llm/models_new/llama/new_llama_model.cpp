@@ -33,27 +33,37 @@ LlamaDecoderLayer<T>::LlamaDecoderLayer(int layer_idx, LayerCreationContext<T>& 
 
   adds_ = std::make_shared<Add<T>>(creation_context);
 
-  bool qkv_add_bais = false;
+  add_qkv_bais_ = false;
+
+  attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context);
+  if (add_qkv_bais_) {
+    qkv_bais_ = creation_context.base_weight->GetModelWeights(layer_prefix + ".self_attn.query_key_value.bias");
+  }
   bool is_neox = true;
+  bool use_qk_norm = false;
   attentions_ =
-      std::make_shared<CommonAttention<T>>(layer_idx, qkv_add_bais, is_neox, creation_context, model_creation_config);
+      std::make_shared<CommonAttention<T>>(layer_idx, is_neox, use_qk_norm, creation_context, model_creation_config);
   mlps_ = std::make_shared<CommonMLP<T>>(layer_idx, creation_context, model_creation_config);
   tp_comm_ = std::make_shared<TpCommunicator<T>>();
 }
 
 template <typename T>
-Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
-  // Copy to forwarding_context_.f_buffers_.residual_buffer_ if first layer and not chief.
-  if (!forwarding_context_.context_->IsChief() && layer_idx_ == forwarding_context_.pipeline_config_.lower_layer_idx) {
-    bool is_prefill = forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
-    CopyFromHiddenUnitBuffer(forwarding_context_.f_buffers_.residual_buffer_[0], GetCurrentHiddenUnitBuffer(),
-                             forwarding_context_.rank_, is_prefill);
-  }
-
+Status LlamaDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
+                                     ForwardingContext<T>& forwarding_context_) {
   // Pre attn layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  input_layernorms_->Forward(forwarding_context_.f_buffers_.residual_buffer_,
-                             forwarding_context_.f_buffers_.hidden_buffer_0_);
+  input_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+
+  // Attn proj MatMul
+  STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
+                                               forwarding_context_.f_buffers_.hidden_buffer_1_));
+
+  if (add_qkv_bais_) {
+    STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_1_[0], qkv_bais_,
+                                       forwarding_context_.f_buffers_.hidden_buffer_1_));
+  }
+
+  std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
 
   // Common attention
   STATUS_CHECK_RETURN(attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward,
@@ -63,14 +73,12 @@ Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, Forwardi
   tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
 
   // Attn residual add
-  STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0],
-                                     forwarding_context_.f_buffers_.residual_buffer_[0],
-                                     forwarding_context_.f_buffers_.residual_buffer_));
+  STATUS_CHECK_RETURN(
+      adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   // Pre mlp layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  post_attention_layernorms_->Forward(forwarding_context_.f_buffers_.residual_buffer_,
-                                      forwarding_context_.f_buffers_.hidden_buffer_0_);
+  post_attention_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
 
   // Common mlp
   STATUS_CHECK_RETURN(
@@ -79,19 +87,8 @@ Status LlamaDecoderLayer<T>::Forward(const bool is_multi_token_forward, Forwardi
   tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0],
-                                     forwarding_context_.f_buffers_.residual_buffer_[0],
-                                     forwarding_context_.f_buffers_.residual_buffer_));
-
-  // Copy to hidden_unit_buffer if last layer and not standalone.
-  if (!forwarding_context_.context_->IsStandalone() &&
-      layer_idx_ == forwarding_context_.pipeline_config_.upper_layer_idx) {
-    // Must sync before memcpy.
-    bool is_prefill = forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
-    StreamSynchronize(forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
-    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), forwarding_context_.f_buffers_.residual_buffer_[0],
-                           forwarding_context_.rank_, is_prefill);
-  }
+  STATUS_CHECK_RETURN(
+      adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   return Status();
 }
@@ -129,10 +126,15 @@ Status NewLlamaModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
 template <typename T>
 Status NewLlamaModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
+
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_);
   for (int layer_idx = forwarding_context_.pipeline_config_.lower_layer_idx;
        layer_idx <= forwarding_context_.pipeline_config_.upper_layer_idx; ++layer_idx) {
-    STATUS_CHECK_RETURN(decoder_layers_[layer_idx]->Forward(is_multi_token_forward, forwarding_context_));
+    STATUS_CHECK_RETURN(
+        decoder_layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context_));
   }
+  SetHiddenUnitBuffer(residual_buffer, forwarding_context_);
+
   return Status();
 }
 

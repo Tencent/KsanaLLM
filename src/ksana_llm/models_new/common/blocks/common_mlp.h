@@ -15,10 +15,16 @@ template <typename T>
 class CommonMLP {
  public:
   CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
+  CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
+            std::vector<std::string>& weight_names);
   ~CommonMLP() {}
 
   Status Forward(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
                  ForwardingContext<T>& forwarding_context_);
+
+ private:
+  void InitLayers(int layer_idx, LayerCreationContext<T>& creation_context,
+                  ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names);
 
  private:
   std::shared_ptr<Add<T>> adds_;

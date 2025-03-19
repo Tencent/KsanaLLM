@@ -71,10 +71,6 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   int max_position_embeddings = model_config_.max_position_embeddings;
   float rope_theta = model_config_.rope_theta;
 
-  qkv_pitch_ = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head * sizeof(T);
-  q_pitch_ = head_num_per_tp * size_per_head * sizeof(T);
-  kv_pitch_ = num_kv_heads_per_tp * size_per_head * sizeof(T);
-
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
 
@@ -101,8 +97,7 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
       CreateBufferTensor(forwarding_context_.f_buffers_.hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(
       CreateBufferTensor(forwarding_context_.f_buffers_.hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(
-      CreateBufferTensor(forwarding_context_.f_buffers_.residual_buffer_[0], {residual_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CreateBufferTensor(local_residual_buffer_[0], {residual_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(
       CreateBufferTensor(forwarding_context_.f_buffers_.shared_buffer_[0], {shared_buffer_size}, weight_type));
 
@@ -263,8 +258,9 @@ Status NewCommonModel<T>::EmbedTokensUseCpu(Tensor& embedding_weight, std::vecto
   memcpy(input_tokens_ptr, forwarding_context_.model_input_->input_ids_cpu.data(),
          forwarding_context_.model_input_->input_ids_cpu.size() * sizeof(int));
   cpu_input_tokens_tensor_.shape = {forwarding_context_.model_input_->input_ids_cpu.size()};
-  cpu_emb_lookup_layer_->Forward({cpu_input_tokens_tensor_, cpu_tokens_emb_tensor_, embedding_weight},
-                                 forwarding_context_.f_buffers_.residual_buffer_);
+
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
+  cpu_emb_lookup_layer_->Forward({cpu_input_tokens_tensor_, cpu_tokens_emb_tensor_, embedding_weight}, residual_buffer);
   return Status();
 }
 
@@ -273,10 +269,11 @@ Status NewCommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
   // Wait the computation of input_ids.
   StreamWaitEvent(context_->GetComputeStreams()[rank_], forwarding_context_.model_input_->input_ids_event);
 
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   STATUS_CHECK_RETURN(emb_lookup_layer_->Forward(
       {forwarding_context_.model_input_->input_ids, forwarding_context_.model_input_->input_offset_uint64_tensor,
        forwarding_context_.model_input_->input_prefix_uint64_tensor, embedding_weight},
-      forwarding_context_.f_buffers_.residual_buffer_));
+      residual_buffer));
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
@@ -287,8 +284,7 @@ Status NewCommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
 
   if (forwarding_context_.model_communicator_) {
     forwarding_context_.model_communicator_->AllGather(
-        {forwarding_context_.f_buffers_.residual_buffer_[0], forwarding_context_.f_buffers_.hidden_buffer_1_[0]},
-        forwarding_context_.f_buffers_.residual_buffer_);
+        {residual_buffer[0], forwarding_context_.f_buffers_.hidden_buffer_1_[0]}, residual_buffer);
   }
   return Status();
 }
@@ -349,6 +345,59 @@ bool NewCommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs
 }
 
 template <typename T>
+std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBufferRef() {
+  if (context_->IsStandalone()) {
+    return local_residual_buffer_;
+  }
+
+#ifdef ENABLE_ACL
+  if (model_input_->infer_stage == InferStage::STAGE_CONTEXT) {
+    if (distributed_device_buffer_prefill_.empty()) {
+      HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer();
+      distributed_device_buffer_prefill_.push_back(device_buffer->prefill_tensors[rank_]);
+    }
+
+    return distributed_device_buffer_prefill_;
+  } else {
+#endif
+    HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer();
+    if (distributed_device_buffer_.empty()) {
+      distributed_device_buffer_.push_back(device_buffer->tensors[rank_]);
+    }
+
+    return distributed_device_buffer_;
+#ifdef ENABLE_ACL
+  }
+#endif
+}
+
+template <typename T>
+std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_) {
+  // Copy to residual_buffer_ if first layer and not chief.
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
+  if (!forwarding_context_.context_->IsChief()) {
+    Status status = RecvHiddenUnits(forwarding_context_.rank_ == 0);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << status.ToString();
+    }
+    bool is_prefill = forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
+    CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer(), forwarding_context_.rank_, is_prefill);
+  }
+  return residual_buffer;
+}
+
+template <typename T>
+void NewCommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer,
+                                            ForwardingContext<T>& forwarding_context_) {
+  // Copy to hidden_unit_buffer if not standalone.
+  if (!forwarding_context_.context_->IsStandalone()) {
+    bool is_prefill = forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
+    StreamSynchronize(forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), residual_buffer[0], forwarding_context_.rank_, is_prefill);
+  }
+}
+
+template <typename T>
 Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                   std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   forwarding_context_.model_input_->ParseFromRequests(forward_reqs);
@@ -396,7 +445,7 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
 
   // CPU embedding lookup
-  // The output is stored in `forwarding_context_.f_buffers_.residual_buffer_` for residual connection in common
+  // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
   Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
   if (embedding_weight.device == MemoryDevice::MEMORY_HOST) {
@@ -409,7 +458,7 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
   }
 
   // GPU embedding lookup
-  // The output is stored in `forwarding_context_.f_buffers_.residual_buffer_` for residual connection in common
+  // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
   if (embedding_weight.device == MemoryDevice::MEMORY_DEVICE) {
     EmbedTokensUseGpu(embedding_weight);
@@ -417,9 +466,10 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
 
   // refit input needs to be processed only in the multi-token forwarding.
   if (is_multi_token_forward) {
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
     input_refit_layer_->Forward({forwarding_context_.model_input_->cpu_input_refit_tensor.pos_pair_tensor,
                                  forwarding_context_.model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
-                                forwarding_context_.f_buffers_.residual_buffer_);
+                                residual_buffer);
   }
 
   return Status();
@@ -428,27 +478,19 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
 template <typename T>
 Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                  std::vector<ForwardRequest>& forward_reqs) {
+  // Copy to residual_buffer if in distributed mode and as master node.
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_);
   if (model_run_config_.return_hidden_states && context_->IsStandalone() && context_->IsChief()) {
-    forwarding_context_.model_output_->hidden_states_tensor.shape =
-        forwarding_context_.f_buffers_.residual_buffer_[0].shape;
-    forwarding_context_.model_output_->hidden_states_tensor.dtype =
-        forwarding_context_.f_buffers_.residual_buffer_[0].dtype;
+    forwarding_context_.model_output_->hidden_states_tensor.shape = residual_buffer[0].shape;
+    forwarding_context_.model_output_->hidden_states_tensor.dtype = residual_buffer[0].dtype;
     Memcpy(forwarding_context_.model_output_->hidden_states_tensor.template GetPtr<void>(),
-           forwarding_context_.f_buffers_.residual_buffer_[0].template GetPtr<void>(),
-           forwarding_context_.f_buffers_.residual_buffer_[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
+           residual_buffer[0].template GetPtr<void>(), residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
   }
 
   bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
 
-  // Copy to forwarding_context_.f_buffers_.residual_buffer_ if in distributed mode and as master node.
-  if (!context_->IsStandalone() && context_->IsChief()) {
-    bool is_prefill = forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
-    CopyFromHiddenUnitBuffer(forwarding_context_.f_buffers_.residual_buffer_[0], GetCurrentHiddenUnitBuffer(), rank_,
-                             is_prefill);
-  }
-
   if (is_multi_token_forward) {
-    if (UpdateResponse(forward_reqs, forwarding_context_.f_buffers_.residual_buffer_[0], "transformer")) {
+    if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();
       return Status();
@@ -457,14 +499,13 @@ Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_we
 
   // final norm
   // Only pre norm model performs final norm.
-  // Both input and output are in `forwarding_context_.f_buffers_.residual_buffer_`.
+  // Both input and output are in `residual_buffer`.
   if (lm_head_prenorm_) {
-    lm_head_prenorm_->Forward(forwarding_context_.f_buffers_.residual_buffer_,
-                              forwarding_context_.f_buffers_.residual_buffer_);
+    lm_head_prenorm_->Forward(residual_buffer, residual_buffer);
   }
 
   if (is_multi_token_forward) {
-    if (UpdateResponse(forward_reqs, forwarding_context_.f_buffers_.residual_buffer_[0], "layernorm")) {
+    if (UpdateResponse(forward_reqs, residual_buffer[0], "layernorm")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();
       return Status();
@@ -472,14 +513,14 @@ Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_we
   }
 
 // assemble last token
-// The input is stored in `forwarding_context_.f_buffers_.residual_buffer_`.
+// The input is stored in `residual_buffer`.
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
-      {forwarding_context_.f_buffers_.residual_buffer_[0], forwarding_context_.model_input_->logits_idx_uint64_tensor},
+      {residual_buffer[0], forwarding_context_.model_input_->logits_idx_uint64_tensor},
       forwarding_context_.f_buffers_.hidden_buffer_0_));
 #elif defined(ENABLE_ACL)
   STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
-      {forwarding_context_.f_buffers_.residual_buffer_[0], forwarding_context_.model_input_->last_token_index_tensor,
+      {residual_buffer[0], forwarding_context_.model_input_->last_token_index_tensor,
        forwarding_context_.model_input_->input_prefix_uint64_tensor},
       forwarding_context_.f_buffers_.hidden_buffer_0_));
 #endif

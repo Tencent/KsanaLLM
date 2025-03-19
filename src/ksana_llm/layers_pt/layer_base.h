@@ -65,8 +65,6 @@ struct ModelCreationConfig {
 
 // Temp, remove later
 struct AttentionForwardContext {
-  Tensor query_layernorm_weight;  // Not inited, any body using it?
-  Tensor key_layernorm_weight;    // Not inited, any body using it?
   Tensor forward_shape;
   Tensor flag_tensor;
 };

@@ -22,7 +22,7 @@ void CommonMoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
 
   std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_layer_idx);
   if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
-    moe_layer_ = matmul_layer_factory_->AutoCreateLayer(
+    moe_layer_ = matmul_layer_factory_->AutoCreateMoeLayer(
         base_weight,
         std::vector<std::string>{layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                  layer_prefix + ".mlp.experts.down_proj.weight"},

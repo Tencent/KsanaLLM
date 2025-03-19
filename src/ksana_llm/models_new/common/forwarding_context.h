@@ -49,7 +49,6 @@ struct ForwardingBuffers {
    */
   std::vector<Tensor> hidden_buffer_0_{1};
   std::vector<Tensor> hidden_buffer_1_{1};
-  std::vector<Tensor> residual_buffer_{1};
   std::vector<Tensor> shared_buffer_{1};
   std::vector<Tensor>& gated_buffer_{shared_buffer_};
   std::vector<Tensor>& reduce_buffer_{shared_buffer_};

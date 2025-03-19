@@ -52,14 +52,15 @@ PagedAttention<T>::~PagedAttention() {}
 template <typename T>
 Status PagedAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
                                   std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& paged_buffer_,
-                                  const AttentionForwardContext& forward_context) {
+                                  const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
+                                  Tensor key_layernorm_weight) {
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(paged_attention_layer_->Forward(
       {hidden_buffer_0_[0], model_input_->input_length_int32_tensor, model_input_->kv_list,
        model_input_->kv_cache_offset_tensor, model_input_->rotary_embedding_pos, model_input_->rotary_embedding_mask,
        model_input_->kv_cache_buffer, forward_context.forward_shape, paged_buffer_[0], /* workspace */
-       forward_context.query_layernorm_weight,                                         /* for use_qk_norm */
-       forward_context.key_layernorm_weight,                                           /* for use_qk_norm */
+       query_layernorm_weight,                                                         /* for use_qk_norm */
+       key_layernorm_weight,                                                           /* for use_qk_norm */
        // blocked_multi_token_forwarding_kv
        model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table},
       hidden_buffer_1_));

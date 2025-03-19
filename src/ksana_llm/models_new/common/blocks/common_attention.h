@@ -17,7 +17,7 @@ namespace ksana_llm {
 template <typename T>
 class CommonAttention {
  public:
-  CommonAttention(int layer_idx, bool qkv_add_bais, bool is_neox, LayerCreationContext<T>& creation_context,
+  CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, LayerCreationContext<T>& creation_context,
                   ModelCreationConfig& model_creation_config);
 
   Status Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,
@@ -35,13 +35,9 @@ class CommonAttention {
   std::shared_ptr<FlashAttention<T>> flash_attentions_;
   std::shared_ptr<PagedAttention<T>> paged_attentions_;
 
-  bool add_qkv_bais_;
-  Tensor qkv_bais_;
+  Tensor query_layernorm_weight_;
+  Tensor key_layernorm_weight_;
 
-  std::shared_ptr<Add<T>> adds_;
-  std::shared_ptr<SiluMul<T>> silu_muls_;
-
-  std::shared_ptr<Linear<T>> attn_qkv_projs_;
   std::shared_ptr<Linear<T>> attn_o_projs_;
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   std::shared_ptr<BaseLayer> set_torch_stream_layer_;

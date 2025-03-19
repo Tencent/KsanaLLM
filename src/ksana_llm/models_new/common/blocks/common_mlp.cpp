@@ -9,11 +9,23 @@ namespace ksana_llm {
 template <typename T>
 CommonMLP<T>::CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context,
                         ModelCreationConfig& model_creation_config) {
-  std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+  std::vector<std::string> weight_names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"};
+  InitLayers(layer_idx, creation_context, model_creation_config, weight_names);
+}
 
-  mlp_gate_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.weight", creation_context);
-  mlp_up_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.weight", creation_context);
-  mlp_down_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.weight", creation_context);
+template <typename T>
+CommonMLP<T>::CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context,
+                        ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
+  InitLayers(layer_idx, creation_context, model_creation_config, weight_names);
+}
+
+template <typename T>
+void CommonMLP<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creation_context,
+                              ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
+  std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+  mlp_gate_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[0], creation_context);
+  mlp_up_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[1], creation_context);
+  mlp_down_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[2], creation_context);
 
   adds_ = std::make_shared<Add<T>>(creation_context);
   silu_muls_ = std::make_shared<SiluMul<T>>(creation_context);
