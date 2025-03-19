@@ -59,6 +59,8 @@ class ModelInput {
   void PrepareImgMask(size_t pos_num);
 
   void PrepareCudagraphParams(const std::vector<ForwardRequest>& forward_reqs);
+  void PrepareFlashMla();
+
 #endif
 
 #ifdef ENABLE_ACL
@@ -170,6 +172,10 @@ class ModelInput {
   Tensor dst_flexible_token_idx_tensor;
   Tensor src_flexible_token_idx_tensor;
   Tensor flexible_offset_uint64_tensor;
+
+  // MLA metadata tensors
+  Tensor tile_scheduler_metadata_tensor;
+  Tensor num_splits_tensor;
 
   // Tensors to hold pairs(pos, data_length) and embeddings ptr of positions for input_refit on the CPU.
   InputRefitCPUTensor cpu_input_refit_tensor;

@@ -1922,10 +1922,11 @@ void InvokeAbsorbMlaPagedAttention(
     int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads,
     int stride_size, int block_size, float k_scale, float v_scale, int batch, void* rotary_embedding_pos,
     void* rotary_embedding_mask, int total_tokens, float attn_scale,
-    std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr,
-    float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,
-    const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,
-    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq) {
+    std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
+    void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps, bool use_qk_norm,
+    void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
+    void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,
+    int max_blocks_per_seq) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -1999,8 +2000,9 @@ void InvokeAbsorbMlaPagedAttention(
   if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
     llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
         static_cast<SCALAR_T*>(q_tensor.data_ptr()), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, attn_scale,
-        block_table_ptr, context_lens_ptr, output_ptr /*workspace*/, hidden_buffer_0, total_tokens, num_heads,
-        kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank, kv_cache_block_num, stream);
+        block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, output_ptr /*workspace*/,
+        hidden_buffer_0, total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
+        kv_cache_block_num, stream);
   } else {
     float softmax_scale = attn_scale;
     Singleton<TritonWrapper>::GetInstance()->InvokeMlaAttenStage1<SCALAR_T>(
@@ -2044,20 +2046,21 @@ void InvokeAbsorbMlaPagedAttention(
   }
 }
 
-#define RUN_ABSORB_MLA_PAGED_ATTENTION(SCALAR_T, CACHE_T, KV_DTYPE)                                                  \
-  template void InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(                                          \
-      void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* compressed_kv_ptr,            \
-      void* k_pe_ptr, void* w_q_uk_weight, void* w_q_r_weight, void* w_uv_o_weight, void* w_q_uk_weight_scale,       \
-      void* w_q_r_weight_scale, void* w_uv_o_weight_scale, size_t w_uv_o_dim, void* workspace,                       \
-      cublasHandle_t& cublas_handles, cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs,                     \
-      void** value_cache_ptrs, void* context_lens_ptr, int max_context_len, cudaStream_t stream,                     \
-      void* cache_offsets_ptr, int seqs_num, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim,              \
-      int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads, int stride_size, int block_size,            \
-      float k_scale, float v_scale, int batch, void* rotary_embedding_pos, void* rotary_embedding_mask,              \
-      int total_tokens, float attn_scale,                                                                            \
-      std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr, \
-      float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,   \
-      const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
+#define RUN_ABSORB_MLA_PAGED_ATTENTION(SCALAR_T, CACHE_T, KV_DTYPE)                                            \
+  template void InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(                                    \
+      void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* compressed_kv_ptr,      \
+      void* k_pe_ptr, void* w_q_uk_weight, void* w_q_r_weight, void* w_uv_o_weight, void* w_q_uk_weight_scale, \
+      void* w_q_r_weight_scale, void* w_uv_o_weight_scale, size_t w_uv_o_dim, void* workspace,                 \
+      cublasHandle_t& cublas_handles, cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs,               \
+      void** value_cache_ptrs, void* context_lens_ptr, int max_context_len, cudaStream_t stream,               \
+      void* cache_offsets_ptr, int seqs_num, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim,        \
+      int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads, int stride_size, int block_size,      \
+      float k_scale, float v_scale, int batch, void* rotary_embedding_pos, void* rotary_embedding_mask,        \
+      int total_tokens, float attn_scale,                                                                      \
+      std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,                \
+      void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps,       \
+      bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,                  \
+      const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,     \
       int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq)
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);

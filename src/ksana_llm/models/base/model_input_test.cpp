@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <random>
 
+#ifdef ENABLE_CUDA
+#include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#endif
 #include "ksana_llm/models/base/model_input.h"
 #include "ksana_llm/models/common/common_model.h"
 #include "tests/test.h"
@@ -36,6 +39,9 @@ class ModelInputTest : public testing::Test {
     ModelConfig model_config;
     env->GetModelConfig("", model_config);
 
+    // 修改kv_lora_rank为512
+    model_config.mla_config.kv_lora_rank = 512;
+
     // Initialize the block manager.
     env->InitializeBlockManagerConfig();
     BlockManagerConfig& block_manager_config = env->block_manager_config_;
@@ -55,7 +61,7 @@ class ModelInputTest : public testing::Test {
     std::srand(0);
   }
 
-  void TearDown() override {}
+  void TearDown() override { unsetenv("ENABLE_FLASH_MLA"); }
 
  private:
   std::unique_ptr<BlockManager> block_manager_;
@@ -213,5 +219,77 @@ TEST_F(ModelInputTest, CheckUseCacheTest) {
   model_input_->CheckUseCache(forward_reqs);
   EXPECT_TRUE(model_input_->use_cache);
 }
+
+#ifdef ENABLE_CUDA
+TEST_F(ModelInputTest, PrepareFlashMlaTest) {
+  // 保存原始环境变量值
+  const char* original_env = std::getenv("ENABLE_FLASH_MLA");
+  std::string original_env_value = original_env ? original_env : "";
+
+  // 测试用例1: 当model_config_.mla_config.kv_lora_rank为0时，PrepareFlashMla应该直接返回
+  model_input_->model_config_.mla_config.kv_lora_rank = 0;
+  model_input_->single_token_request_num = 5;
+  model_input_->PrepareFlashMla();
+  // 由于方法直接返回，没有明确的状态变化可以验证，这里我们只是确保方法不会崩溃
+
+  // 测试用例2: 当single_token_request_num为0时，PrepareFlashMla应该直接返回
+  model_input_->model_config_.mla_config.kv_lora_rank = 10;
+  model_input_->single_token_request_num = 0;
+  model_input_->PrepareFlashMla();
+  // 同样，这里我们只是确保方法不会崩溃
+
+  // 测试用例3: 当环境变量ENABLE_FLASH_MLA不是"1"时，PrepareFlashMla不应执行任何操作
+  model_input_->model_config_.mla_config.kv_lora_rank = 10;
+  model_input_->single_token_request_num = 5;
+
+  // 设置环境变量为"0"
+  setenv("ENABLE_FLASH_MLA", "0", 1);
+
+  MemsetAsync(model_input_->num_splits_tensor.GetPtr<void>(), sizeof(int), 0,
+              model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+
+  model_input_->PrepareFlashMla();
+  // 这里我们只是确保方法不会崩溃
+
+  // 测试用例4: 当环境变量ENABLE_FLASH_MLA是"1"且满足其他条件时，PrepareFlashMla应该执行相应操作
+  // 设置环境变量为"1"
+  setenv("ENABLE_FLASH_MLA", "1", 1);
+
+  // 准备测试数据
+  model_input_->model_config_.mla_config.kv_lora_rank = 512;
+  model_input_->single_token_request_num = 4;
+  model_input_->model_config_.head_num = 16;
+  model_input_->model_config_.tensor_para_size = 1;
+
+  // 创建输入长度张量
+  std::vector<int> input_lengths = {0, 20, 30, 40, 50};
+  MemcpyAsync(model_input_->input_length_int32_tensor.GetPtr<void>(), input_lengths.data(),
+              input_lengths.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
+              model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+
+  // 执行PrepareFlashMla
+  model_input_->PrepareFlashMla();
+
+  // 从GPU复制数据回CPU并打印
+  llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+  GetNumSmParts(flash_mla_workspace_map, 16, 1, 0, 0);
+  if (flash_mla_workspace_map.num_sm_parts > 1) {
+    int num_splits_cpu;
+
+    MemcpyAsync(&num_splits_cpu, model_input_->num_splits_tensor.GetPtr<void>(), sizeof(int), MEMCPY_DEVICE_TO_HOST,
+                model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+
+    // 同步流以确保复制完成
+    StreamSynchronize(model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+    // 恢复原始环境变量
+    if (original_env) {
+      setenv("ENABLE_FLASH_MLA", original_env_value.c_str(), 1);
+    } else {
+      unsetenv("ENABLE_FLASH_MLA");
+    }
+    EXPECT_EQ(num_splits_cpu, 0);
+  }
+}
+#endif
 
 }  // namespace ksana_llm

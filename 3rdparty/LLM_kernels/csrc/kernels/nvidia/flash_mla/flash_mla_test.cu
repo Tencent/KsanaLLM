@@ -74,9 +74,9 @@ TEST_F(LlamaNvidiaFlashMlaTestSuit, FlashMlaKernelTest) {
   // detail see ApplyWorkspaceBuffer
   void* workspace = CreateFlashMlaTensor<float>({4096});
 
-  InvokeFlashMla<half>(reinterpret_cast<half*>(q), reinterpret_cast<half*>(k_buffer), v_buffer, sm_scale,
-                       req_to_token, b_seqlen, workspace, attn_out, batch, num_heads, kv_lora_rank, qk_rope_head_dim, 
-                       page_size, max_blocks_per_seq, 0, block_num, stream);
+  InvokeFlashMla<half>(reinterpret_cast<half*>(q), reinterpret_cast<half*>(k_buffer), v_buffer, sm_scale, req_to_token,
+                       b_seqlen, nullptr, nullptr, workspace, attn_out, batch, num_heads, kv_lora_rank,
+                       qk_rope_head_dim, page_size, max_blocks_per_seq, 0, block_num, stream);
 }
 
 }  // namespace test

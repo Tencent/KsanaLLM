@@ -7,6 +7,9 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/torch.h>
 
+#ifdef ENABLE_CUDA
+#include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#endif
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/singleton.h"
@@ -86,6 +89,20 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
                                     rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(src_flexible_token_idx_tensor, {max_token_num_ * max_batch_size_}, TYPE_INT32,
                                     rank_, MEMORY_DEVICE));
+#ifdef ENABLE_CUDA
+  // 为MLA元数据分配内存
+  if (model_config_.mla_config.kv_lora_rank > 0) {
+    llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+    GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, 0);
+    size_t tile_scheduler_metadata_tensor_num =
+        flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
+    KLLM_LOG_INFO << "num_sm_parts: " << flash_mla_workspace_map.num_sm_parts;
+    STATUS_CHECK_FAILURE(CreateTensor(tile_scheduler_metadata_tensor, {tile_scheduler_metadata_tensor_num}, TYPE_INT32,
+                                      rank_, MEMORY_DEVICE));
+    // 目前仅仅用在decode阶段，所以只需要分配一个batch的内存即可
+    STATUS_CHECK_FAILURE(CreateTensor(num_splits_tensor, {max_batch_size_ + 1}, TYPE_INT32, rank_, MEMORY_DEVICE));
+  }
+#endif
 
   CreateVLTensors();
 
@@ -181,7 +198,11 @@ ModelInput::~ModelInput() {
   STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_buffer, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_offset_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(kv_list, rank_));
-
+  // 销毁MLA元数据张量
+  if (model_config_.mla_config.kv_lora_rank > 0) {
+    STATUS_CHECK_FAILURE(DestroyTensor(tile_scheduler_metadata_tensor, rank_));
+    STATUS_CHECK_FAILURE(DestroyTensor(num_splits_tensor, rank_));
+  }
   DestroyVLTensors();
 
 #ifdef ENABLE_ACL
@@ -915,6 +936,11 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
   MemcpyAsync(input_length_int32_tensor.GetPtr<void>(), input_length_list_int32.data(),
               input_length_list_int32.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
+
+#ifdef ENABLE_CUDA
+  PrepareFlashMla();
+#endif
+
   MemcpyAsync(input_offset_uint64_tensor.GetPtr<void>(), input_offset_list_uint64.data(),
               input_offset_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
@@ -986,5 +1012,27 @@ void ModelInput::PrepareImgMask(size_t pos_num) {
   MemcpyAsync(im_mask.GetPtr<void>(), mask.data(), input_ids.shape[0] * sizeof(T), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
 }
+
+void ModelInput::PrepareFlashMla() {
+  if (model_config_.mla_config.kv_lora_rank == 0 || single_token_request_num == 0) {
+    return;
+  }
+  static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
+  if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
+    Stream stream = context_->GetH2DStreams()[rank_];
+    int head_num = model_config_.head_num;
+    int tensor_para_size = model_config_.tensor_para_size;
+    int head_num_per_tp = head_num / tensor_para_size;
+    llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+    GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, stream.Get());
+    size_t tile_scheduler_metadata_tensor_num =
+        flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
+    flash_mla_workspace_map.tile_scheduler_metadata_ptr = tile_scheduler_metadata_tensor.GetPtr<int>();
+    flash_mla_workspace_map.num_splits_ptr = num_splits_tensor.GetPtr<int>();
+    InvokeGetMlaMetadata(input_length_int32_tensor.GetPtr<int>(), flash_mla_workspace_map, single_token_request_num,
+                         stream.Get());
+  }
+}
+
 #endif
 }  // namespace ksana_llm

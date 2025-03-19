@@ -463,7 +463,9 @@ Status CommonMlaModel<T>::PagedAttentionForward(std::shared_ptr<ksana_llm::BaseW
          v_head_proj_weight,
          attn_o_proj_weight,
          attn_w_q_uk_weight,
-         attn_w_uv_o_weight},
+         attn_w_uv_o_weight,
+         model_input_->tile_scheduler_metadata_tensor,
+         model_input_->num_splits_tensor},
         hidden_buffer_1_));
     if (model_communicator_) {
       std::swap(hidden_buffer_1_, reduce_buffer_);

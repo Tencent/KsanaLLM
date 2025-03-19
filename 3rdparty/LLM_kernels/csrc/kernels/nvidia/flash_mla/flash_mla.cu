@@ -123,8 +123,9 @@ void InvokeGetMlaMetadata(int* b_seqlen, FlashMlaWorkspaceMap& workspace_param, 
 
 template <typename T>
 void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* block_table_ptr, void* b_seqlen,
-                    void* workspace, void* att_out, int tokens_num, int num_heads, int kv_lora_rank,
-                    int qk_rope_head_dim, int page_size, int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream) {
+                    void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace, void* att_out,
+                    int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size,
+                    int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream) {
   FlashMlaWorkspaceMap workspace_param = {};
 
   // q [tokens_num, seqlen_q_ori, num_heads_ori, head_size]
@@ -163,10 +164,14 @@ void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* blo
 
   // softmax_lse_accum [tokens_num, num_sm_parts, num_heads, seqlen_q] Float
   // out_accum [tokens_num + num_sm_parts, num_heads, seqlen_q, head_size_v] Float
-
   GetNumSmParts(workspace_param, seqlen_q_ori * num_heads_ori / num_heads_k, num_heads_k, rank, stream);
   ApplyWorkspaceBuffer(workspace, workspace_param, tokens_num, num_heads, seqlen_q, head_size_v);
-  InvokeGetMlaMetadata(reinterpret_cast<int*>(b_seqlen), workspace_param, tokens_num, stream);
+  if (tile_scheduler_metadata_ptr == nullptr || num_splits_ptr== nullptr) {
+    InvokeGetMlaMetadata(reinterpret_cast<int*>(b_seqlen), workspace_param, tokens_num, stream);
+  } else {
+    workspace_param.tile_scheduler_metadata_ptr = reinterpret_cast<int*>(tile_scheduler_metadata_ptr);
+    workspace_param.num_splits_ptr = reinterpret_cast<int*>(num_splits_ptr);
+  }
 
   Flash_fwd_mla_params params = {};
   params.b = tokens_num;
@@ -219,11 +224,12 @@ void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* blo
   }
 }
 
-#define INVOKE_FLASH_MLA(T)                                                                                   \
-  template void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* block_table_ptr,      \
-                               void* b_seqlen, void* workspace, void* att_out, int tokens_num, int num_heads, \
-                               int kv_lora_rank, int qk_rope_head_dim, int page_size, int max_blocks_per_seq, \
-                               int rank, size_t block_num, cudaStream_t stream)
+#  define INVOKE_FLASH_MLA(T)                                                                                     \
+    template void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* block_table_ptr,        \
+                                 void* b_seqlen, void* tile_scheduler_metadata_ptr, void* num_splits_ptr,         \
+                                 void* workspace, void* att_out, int tokens_num, int num_heads, int kv_lora_rank, \
+                                 int qk_rope_head_dim, int page_size, int max_blocks_per_seq, int rank,           \
+                                 size_t block_num, cudaStream_t stream)
 INVOKE_FLASH_MLA(half);
 INVOKE_FLASH_MLA(float);
 INVOKE_FLASH_MLA(__nv_bfloat16);
@@ -245,17 +251,22 @@ INVOKE_FLASH_MLA(__nv_bfloat16);
 namespace llm_kernels {
 namespace nvidia {
 
+void InvokeGetMlaMetadata(int* b_seqlen, FlashMlaWorkspaceMap& workspace_param, int tokens_num, cudaStream_t stream) {}
+void GetNumSmParts(FlashMlaWorkspaceMap& workspace_param, const int num_heads_per_head_k, const int num_heads_k,
+                   int rank, cudaStream_t stream) {}
+
 template <typename T>
 void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* block_table_ptr, void* b_seqlen,
-                    void* workspace, void* att_out, int tokens_num, int num_heads, int kv_lora_rank,
-                    int qk_rope_head_dim, int page_size, int max_blocks_per_seq, int rank, size_t block_num,
-                    cudaStream_t stream) {}
+                    void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace, void* att_out,
+                    int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size,
+                    int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream) {}
 
-#  define INVOKE_FLASH_MLA(T)                                                                                   \
-    template void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* block_table_ptr,      \
-                               void* b_seqlen, void* workspace, void* att_out, int tokens_num, int num_heads, \
-                               int kv_lora_rank, int qk_rope_head_dim, int page_size, int max_blocks_per_seq, \
-                               int rank, size_t block_num, cudaStream_t stream)
+#  define INVOKE_FLASH_MLA(T)                                                                                     \
+    template void InvokeFlashMla(T* q, T* k_buffer, void* v_buffer, float sm_scale, void* block_table_ptr,        \
+                                 void* b_seqlen, void* tile_scheduler_metadata_ptr, void* num_splits_ptr,         \
+                                 void* workspace, void* att_out, int tokens_num, int num_heads, int kv_lora_rank, \
+                                 int qk_rope_head_dim, int page_size, int max_blocks_per_seq, int rank,           \
+                                 size_t block_num, cudaStream_t stream)
 INVOKE_FLASH_MLA(half);
 INVOKE_FLASH_MLA(float);
 INVOKE_FLASH_MLA(__nv_bfloat16);

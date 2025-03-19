@@ -94,14 +94,18 @@ struct FlashMlaWorkspaceMap {
   float* softmax_lse_ptr;
   float* softmax_lse_accum_ptr;
   float* out_accum_ptr;
-  int num_sm_parts;
+  int num_sm_parts = 1;
 };
+
+void InvokeGetMlaMetadata(int *b_seqlen, FlashMlaWorkspaceMap &workspace_param, int tokens_num, cudaStream_t stream);
+void GetNumSmParts(FlashMlaWorkspaceMap &workspace_param, const int num_heads_per_head_k, const int num_heads_k,
+                   int rank, cudaStream_t stream);
 
 template <typename T>
 void InvokeFlashMla(T *q, T *k_buffer, void *v_buffer, float sm_scale, void *block_table_ptr, void *b_seqlen,
-                    void *workspace, void *att_out, int tokens_num, int num_heads, int kv_lora_rank,
-                    int qk_rope_head_dim, int page_size, int max_blocks_per_seq, int rank, size_t block_num,
-                    cudaStream_t stream);
+                    void *tile_scheduler_metadata_ptr, void *num_splits_ptr, void *workspace, void *att_out,
+                    int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size,
+                    int max_blocks_per_seq, int rank, size_t block_num, cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels
