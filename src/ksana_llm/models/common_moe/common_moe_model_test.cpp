@@ -196,6 +196,7 @@ class MoeTest : public testing::Test {
     origin_stderr_verbosity = loguru::g_stderr_verbosity;
     loguru::g_stderr_verbosity = loguru::Verbosity_MAX;
     context_ = std::make_shared<Context>(1, 1);
+
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -207,6 +208,8 @@ class MoeTest : public testing::Test {
                      std::filesystem::absolute(
                          parent_path / "../../../../examples/deepseekv2/")
                          .string());
+
+    std::filesystem::current_path(parent_path / "../../../../build/");
     env->GetModelConfig("", model_config);
     model_config.max_batch_size = 5;
     model_config.max_token_num = 20;
