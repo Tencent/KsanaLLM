@@ -278,58 +278,11 @@ void InvokeMoeCutlassGemm(void const* input_activations_void, void* gating_outpu
       gating_output, {static_cast<int64_t>(num_rows), static_cast<int64_t>(num_experts)}, origin_options);
   gating_tensor = gating_tensor.to(torch::kFloat32);
 
-  // TODO(winminkong) : 修复MoeGemm Core
-  // auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T>();
-  // moe_gemm.Gemm(input_activations_void, gating_output, fc1_expert_weights_void, fc2_expert_weights_void,
-  //               num_rows, hidden_size, inter_size, num_experts, topk, workspace_ptr, final_output_void,
-  //               token_topk_final_scales_void, expanded_source_row_to_expanded_dest_row, expert_for_source_row,
-  //               tp_size, rank, use_lora, best_config_index, NT, stream);
-
-  torch::Tensor bias_tensor;
-  if (use_e_score_correction_bias_) {
-    auto fp32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
-    bias_tensor = torch::from_blob(e_score_correction_bias_void, {static_cast<int64_t>(num_experts)}, fp32_options);
-  }
-  torch::Tensor noaux_tc_gating_tensor =
-      NoauxTc(scoring_func_, norm_topk_prob_, use_e_score_correction_bias_, gating_tensor, bias_tensor, topk,
-              num_expert_group_, expert_groups_topk_)
-          .contiguous();
-  torch::Tensor input =
-      torch::from_blob(const_cast<void*>(input_activations_void),
-                       {static_cast<int64_t>(num_rows), static_cast<int64_t>(hidden_size)}, origin_options);
-
-  torch::Tensor w1 = torch::from_blob(const_cast<void*>(fc1_expert_weights_void),
-                                      {static_cast<int64_t>(num_experts), static_cast<int64_t>(2),
-                                       static_cast<int64_t>(inter_size), static_cast<int64_t>(hidden_size)},
-                                      origin_options);
-  auto split_tensors = torch::split(w1, 1, 1);
-  torch::Tensor tensor1 = split_tensors[0];
-  torch::Tensor tensor2 = split_tensors[1];
-  if (use_vllm_moe_) {
-    tensor1 = split_tensors[1];
-    tensor2 = split_tensors[0];
-  }
-  torch::Tensor tensor1_squeezed = tensor1.squeeze(1);
-  torch::Tensor tensor2_squeezed = tensor2.squeeze(1);
-  torch::Tensor up = tensor1_squeezed.permute({0, 2, 1});
-  torch::Tensor gate = tensor2_squeezed.permute({0, 2, 1});
-
-  torch::Tensor w2 = torch::from_blob(
-      const_cast<void*>(fc2_expert_weights_void),
-      {static_cast<int64_t>(num_experts), static_cast<int64_t>(hidden_size), static_cast<int64_t>(inter_size)},
-      origin_options);
-  torch::Tensor down = w2.permute({0, 2, 1});
-  for (int i = 0; i < num_rows; i++) {
-    torch::Tensor sliced_gating_tensor = noaux_tc_gating_tensor.slice(0, i, i + 1).clone();
-    torch::Tensor sliced_input = input.slice(0, i, i + 1).clone();
-    auto ans = compute_moe(sliced_input, sliced_gating_tensor, gate, up, down, topk, num_experts);
-
-    ans = ans * routed_scaling_factor_;
-    ans = ans.to(GetTorchDataType<T>()).clone();
-
-    CUDA_CHECK(cudaMemcpyAsync(final_output_void + i * hidden_size * sizeof(T), ans.data_ptr(), hidden_size * sizeof(T),
-                               cudaMemcpyDeviceToDevice, stream));
-  }
+  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T>();
+  moe_gemm.Gemm(input_activations_void, gating_tensor.data_ptr(), fc1_expert_weights_void, fc2_expert_weights_void,
+                num_rows, hidden_size, inter_size, num_experts, topk, workspace_ptr, final_output_void,
+                token_topk_final_scales_void, expanded_source_row_to_expanded_dest_row, expert_for_source_row, tp_size,
+                rank, use_lora, best_config_index, NT, stream);
 }
 #define INVOKE_MOE_CUTLASS_GEMM(T, NT)                                                                                 \
   template void InvokeMoeCutlassGemm<T, NT>(                                                                           \

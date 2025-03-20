@@ -153,9 +153,7 @@ class HunyuanLargeTest : public testing::Test {
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
 #ifdef ENABLE_CUDA
-    // TODO(winminkong): 修复MoeGemm Core
-    // EXPECT_TRUE((milliseconds / rounds) < 35);
-    EXPECT_TRUE((milliseconds / rounds) < 135);
+    EXPECT_TRUE((milliseconds / rounds) < 35);
 #else
     // NOTE(karlluo): ACL inference is slower than CUDA
     EXPECT_TRUE((milliseconds / rounds) < 300) << "milliseconds / " << rounds << " is: " << milliseconds / rounds;
