@@ -990,6 +990,22 @@ CONCAT(__nv_bfloat16);
 #endif
 #undef CONCAT
 
+template <typename T>
+void Expand(void* input, void* output, const int m, const int expand_size, const int n, const size_t stride,
+            cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeExpand<T>(
+      reinterpret_cast<const T*>(input), reinterpret_cast<T*>(output), m, expand_size, n, stride, stream));
+}
+#define INVOKE_EXPAND(T)                                                                              \
+  template void Expand<T>(void* input, void* output, const int m, const int expand_size, const int n, \
+                          const size_t stride, cudaStream_t stream)
+INVOKE_EXPAND(float);
+INVOKE_EXPAND(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_EXPAND(__nv_bfloat16);
+#endif
+#undef INVOKE_EXPAND
+
 // ptr: 指向所维护的CustomAllreduce算子的指针
 // signals: 所有GPU共享的中间结果的指针数组
 // rank_data & rank_data_sz: 当前GPU的中间结果数据
@@ -1344,7 +1360,6 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                            reinterpret_cast<const void*>(kv_b_nope_proj_weight), hidden_buffer_0, stream, nullptr,
                            nullptr);
   }
-  torch::Tensor k_nope_tensor = torch::from_blob(hidden_buffer_0, {total_tokens, num_heads, qk_nope_head_dim}, options);
   // 2. v_head_proj
   if (v_head_weight_scale != nullptr) {
     void* a_q = workspace;
@@ -1357,10 +1372,6 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                            reinterpret_cast<const void*>(compressed_kv_ptr),
                            reinterpret_cast<const void*>(v_head_proj_weight), out, stream, nullptr, nullptr);
   }
-  torch::Tensor v_tensor = torch::from_blob(out, {total_tokens, num_heads, v_head_dim}, options);
-  torch::Tensor q_nope_tensor = torch::from_blob(q_nope_ptr, {total_tokens, num_heads, qk_nope_head_dim}, options);
-  torch::Tensor q_pe_tensor = torch::from_blob(q_pe_ptr, {total_tokens, num_heads, qk_rope_head_dim}, options);
-  torch::Tensor k_pe_tensor = torch::from_blob(k_pe_ptr, {total_tokens, 1, qk_rope_head_dim}, options);
 
   if (flexible_len != 0) {
     // 暂时先不支持灵活cache，先不做处理
@@ -1377,40 +1388,81 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
 
     rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(rotary_embedding_pos),
                                     reinterpret_cast<int64_t*>(rotary_embedding_mask),
-                                    reinterpret_cast<SCALAR_T*>(q_pe_tensor.data_ptr()),
-                                    reinterpret_cast<SCALAR_T*>(k_pe_tensor.data_ptr()), total_tokens, stream);
+                                    reinterpret_cast<SCALAR_T*>(q_pe_ptr),
+                                    reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
 
-  // 合并 q_nope和q_pe
-  torch::Tensor q_tensor;
-  try {
-    q_tensor = torch::cat({q_nope_tensor, q_pe_tensor}, -1);
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in MlaAttenVarlen q_tensor cat: " << e.what();
-  }
+  /*
+  Input Parameters:
+    q_nope : q_nope_ptr       [total_tokens, num_heads, qk_nope_head_dim]
+    k_nope : hidden_buffer_0  [total_tokens, num_heads, qk_nope_head_dim]
+    q_pe   : q_pe_ptr         [total_tokens, num_heads, qk_rope_head_dim]
+    k_pe   : k_pe_ptr         [total_tokens, 1, qk_rope_head_dim]
+    v_pe   : out              [total_tokens, num_heads, v_head_dim]
 
-  // 合并 k_nope和k_pe
-  torch::Tensor k_pe_tensor_expanded = k_pe_tensor.expand({total_tokens, num_heads, qk_rope_head_dim});
-  torch::Tensor k_tensor;
-  try {
-    k_tensor = torch::cat({k_nope_tensor, k_pe_tensor_expanded}, -1);
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in MlaAttenVarlen k_tensor cat: " << e.what();
-  }
+  Intermediate Tensors:
+    k_pe_expanded : k_pe_expanded_ptr  [total_tokens, num_heads, qk_rope_head_dim]
+    v_pad         : v_pad_ptr          [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim - v_head_dim]
+    q_tensor      : q_tensor_ptr       [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]
+    k_tensor      : k_tensor_ptr       [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]
+    v_tensor      : v_tensor_ptr       [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]
+
+  Memory Buffer Allocation:
+    hidden_buffer_0 : [k_nope][q_tensor][k_tensor]
+    out             : [v_pe][k_pe_expanded][v_pad][v_tensor]
+  */
+
+  size_t qk_combined_size =
+      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim) * sizeof(SCALAR_T);
+  size_t v_tensor_size = total_tokens * num_heads * v_head_dim * sizeof(SCALAR_T);
+  size_t k_pe_expanded_size =
+      total_tokens * num_heads * qk_rope_head_dim * sizeof(SCALAR_T);
+  size_t v_pad_size =
+      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim - v_head_dim) * sizeof(SCALAR_T);
+  size_t k_nope_size = total_tokens * num_heads * qk_nope_head_dim * sizeof(SCALAR_T);
+
+  size_t q_tensor_offset = (k_nope_size + 1023) & ~(1023);
+  size_t k_tensor_offset = (q_tensor_offset + qk_combined_size + 1023) & ~(1023);
+  size_t k_pe_expanded_offset = (v_tensor_size + 1023) & ~(1023);
+  size_t v_pad_offset = (k_pe_expanded_offset + k_pe_expanded_size + 1023) & ~(1023);
+  size_t v_tensor_offset = (v_pad_offset + v_pad_size + 1023) & ~(1023);
+
+  void* q_tensor_ptr = static_cast<char*>(hidden_buffer_0) + q_tensor_offset;
+  void* k_tensor_ptr = static_cast<char*>(hidden_buffer_0) + k_tensor_offset;
+  void* k_pe_expanded_ptr = static_cast<char*>(out) + k_pe_expanded_offset;
+  void* v_pad_ptr = static_cast<char*>(out) + v_pad_offset;
+  void* v_tensor_ptr = static_cast<char*>(out) + v_tensor_offset;
+
+  torch::Tensor q_tensor = torch::from_blob(
+      q_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+  torch::Tensor k_tensor = torch::from_blob(
+      k_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+  torch::Tensor v_tensor = torch::from_blob(
+      v_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+
+  const size_t outer_dim_size = total_tokens * num_heads;
+  const size_t inner_dim_size = 1;
+
+  // cat(q_nope, q_pe)
+  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr,
+                   qk_nope_head_dim, qk_rope_head_dim,
+                   outer_dim_size, inner_dim_size,
+                   q_tensor.data_ptr(), stream);
+
+  // cat(k_nope, k_pe)
+  Expand<SCALAR_T>(k_pe_ptr, k_pe_expanded_ptr, total_tokens, num_heads, qk_rope_head_dim, 0, stream);
+  Concat<SCALAR_T>(hidden_buffer_0, k_pe_expanded_ptr,
+                   qk_nope_head_dim, qk_rope_head_dim,
+                   outer_dim_size, inner_dim_size,
+                   k_tensor.data_ptr(), stream);
 
   // pad v
-  try {
-    v_tensor = torch::nn::functional::pad(
-        v_tensor,
-        torch::nn::functional::PadFuncOptions({0, qk_nope_head_dim + qk_rope_head_dim - v_head_dim}).value(0));
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in MlaAttenVarlen k_tensor cat: " << e.what();
-  }
-  // if (v_tensor.is_contiguous() == false) {
-  // KLLM_LOG_DEBUG << "v_tensor is not contiguous";
-  // v_tensor = v_tensor.contiguous();
-  // }
+  CUDA_CHECK(cudaMemsetAsync(v_pad_ptr, 0, v_pad_size, stream));
+  Concat<SCALAR_T>(out, v_pad_ptr,
+                   qk_nope_head_dim, qk_rope_head_dim,
+                   outer_dim_size, inner_dim_size,
+                   v_tensor.data_ptr(), stream);
 
   if (use_cache) {
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
@@ -1692,7 +1744,6 @@ void InvokeMlaPagedAttention(
                            reinterpret_cast<const void*>(kv_b_nope_proj_weight), hidden_buffer_0, stream, nullptr,
                            nullptr);
   }
-  torch::Tensor k_nope_tensor = torch::from_blob(hidden_buffer_0, {total_tokens, num_heads, qk_nope_head_dim}, options);
   // 2. v_head_proj
   if (v_head_weight_scale != nullptr) {
     SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
@@ -1709,49 +1760,76 @@ void InvokeMlaPagedAttention(
                            reinterpret_cast<const void*>(compressed_kv_ptr),
                            reinterpret_cast<const void*>(v_head_proj_weight), output_ptr, stream, nullptr, nullptr);
   }
-  torch::Tensor v_tensor = torch::from_blob(output_ptr, {total_tokens, num_heads, v_head_dim}, options);
-
-  torch::Tensor q_nope_tensor = torch::from_blob(q_nope_ptr, {total_tokens, num_heads, qk_nope_head_dim}, options);
-  torch::Tensor q_pe_tensor = torch::from_blob(q_pe_ptr, {total_tokens, num_heads, qk_rope_head_dim}, options);
-  torch::Tensor k_pe_tensor = torch::from_blob(k_pe_ptr, {total_tokens, 1, qk_rope_head_dim}, options);
 
   if (rotary_embedding_cuda.has_value()) {
     rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(rotary_embedding_pos),
                                     reinterpret_cast<int64_t*>(rotary_embedding_mask),
-                                    reinterpret_cast<SCALAR_T*>(q_pe_tensor.data_ptr()),
-                                    reinterpret_cast<SCALAR_T*>(k_pe_tensor.data_ptr()), total_tokens, stream);
+                                    reinterpret_cast<SCALAR_T*>(q_pe_ptr),
+                                    reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
+  /*
+  Input Parameters:
+    q_nope : q_nope_ptr       [total_tokens, num_heads, qk_nope_head_dim]
+    k_nope : hidden_buffer_0  [total_tokens, num_heads, qk_nope_head_dim]
+    q_pe   : q_pe_ptr         [total_tokens, num_heads, qk_rope_head_dim]
+    k_pe   : k_pe_ptr         [total_tokens, 1, qk_rope_head_dim]
+    v_pe   : output_ptr       [total_tokens, num_heads, v_head_dim]
 
-  // 合并 q_nope和q_pe
-  torch::Tensor q_tensor;
-  try {
-    q_tensor = torch::cat({q_nope_tensor, q_pe_tensor}, -1);
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in InvokeMlaPagedAttention q_tensor cat: " << e.what();
-  }
+  Intermediate Tensors:
+    k_pe_expanded : k_pe_expanded_ptr  [total_tokens, num_heads, qk_rope_head_dim]
+    v_pad         : v_pad_ptr          [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim - v_head_dim]
+    q_tensor      : q_tensor_ptr       [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]
+    k_tensor      : k_tensor_ptr       [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]
+    v_tensor      : v_tensor_ptr       [total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim]
 
-  // 合并 k_nope和k_pe
-  torch::Tensor k_pe_tensor_expanded = k_pe_tensor.expand({total_tokens, num_heads, qk_rope_head_dim});
-  torch::Tensor k_tensor;
-  try {
-    k_tensor = torch::cat({k_nope_tensor, k_pe_tensor_expanded}, -1);
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in InvokeMlaPagedAttention k_tensor cat: " << e.what();
-  }
+  Memory Buffer Allocation:
+    hidden_buffer_0 : [k_nope][q_tensor][k_tensor]
+    out             : [v_pe][k_pe_expanded][v_pad][v_tensor]
+  */
+  size_t qk_combined_size =
+      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim) * sizeof(SCALAR_T);
+  size_t v_tensor_size = total_tokens * num_heads * v_head_dim * sizeof(SCALAR_T);
+  size_t k_pe_expanded_size =
+      total_tokens * num_heads * qk_rope_head_dim * sizeof(SCALAR_T);
+  size_t v_pad_size =
+      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim - v_head_dim) * sizeof(SCALAR_T);
+  size_t k_nope_size = total_tokens * num_heads * qk_nope_head_dim * sizeof(SCALAR_T);
+
+  size_t q_tensor_offset = (k_nope_size + 1023) & ~(1023);
+  size_t k_tensor_offset = (q_tensor_offset + qk_combined_size + 1023) & ~(1023);
+  size_t k_pe_expanded_offset = (v_tensor_size + 1023) & ~(1023);
+  size_t v_pad_offset = (k_pe_expanded_offset + k_pe_expanded_size + 1023) & ~(1023);
+  size_t v_tensor_offset = (v_pad_offset + v_pad_size + 1023) & ~(1023);
+
+  void* q_tensor_ptr = static_cast<char*>(hidden_buffer_0) + q_tensor_offset;
+  void* k_tensor_ptr = static_cast<char*>(hidden_buffer_0) + k_tensor_offset;
+  void* k_pe_expanded_ptr = static_cast<char*>(output_ptr) + k_pe_expanded_offset;
+  void* v_pad_ptr = static_cast<char*>(output_ptr) + v_pad_offset;
+  void* v_tensor_ptr = static_cast<char*>(output_ptr) + v_tensor_offset;
+
+  const size_t outer_dim_size = total_tokens * num_heads;
+  const size_t inner_dim_size = 1;
+
+  // cat(q_nope, q_pe)
+  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr,
+                   qk_nope_head_dim, qk_rope_head_dim,
+                   outer_dim_size, inner_dim_size,
+                   q_tensor_ptr, stream);
+
+  // cat(k_nope, k_pe)
+  Expand<SCALAR_T>(k_pe_ptr, k_pe_expanded_ptr, total_tokens, num_heads, qk_rope_head_dim, 0, stream);
+  Concat<SCALAR_T>(hidden_buffer_0, k_pe_expanded_ptr,
+                   qk_nope_head_dim, qk_rope_head_dim,
+                   outer_dim_size, inner_dim_size,
+                   k_tensor_ptr, stream);
 
   // pad v
-  try {
-    v_tensor = torch::nn::functional::pad(
-        v_tensor,
-        torch::nn::functional::PadFuncOptions({0, qk_nope_head_dim + qk_rope_head_dim - v_head_dim}).value(0));
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in MlaAttenVarlen k_tensor cat: " << e.what();
-  }
-
-  // void* q_tensor_ptr = q_tensor.data_ptr();
-  void* k_tensor_ptr = k_tensor.data_ptr();
-  void* v_tensor_ptr = v_tensor.data_ptr();
+  CUDA_CHECK(cudaMemsetAsync(v_pad_ptr, 0, v_pad_size, stream));
+  Concat<SCALAR_T>(output_ptr, v_pad_ptr,
+                   qk_nope_head_dim, qk_rope_head_dim,
+                   outer_dim_size, inner_dim_size,
+                   v_tensor_ptr, stream);
 
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
@@ -1780,6 +1858,8 @@ void InvokeMlaPagedAttention(
       torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
   c10::optional<const at::Tensor> seqlens_k_tensor =
       c10::optional<const at::Tensor>(torch::from_blob(context_lens_ptr, {batch}, int32_options));
+  torch::Tensor q_tensor = torch::from_blob(
+      q_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
   q_tensor = q_tensor.reshape({batch, 1, num_heads, head_size});
   c10::optional<at::Tensor> out_tensor = torch::from_blob(output_ptr, {batch, 1, num_heads, head_size}, options);
   float softmax_scale = attn_scale;
@@ -1804,7 +1884,6 @@ void InvokeMlaPagedAttention(
                   out_tensor,           // batch_size x seqlen_q x num_heads x head_size
                   softmax_scale, true, -1, -1, 0.0, true, 0);
 #else
-  void* q_tensor_ptr = q_tensor.data_ptr();
   const float* alibi_slopes_ptr =
       reinterpret_cast<const float*>(alibi_slopes.has_value() ? alibi_slopes.value() : nullptr);
   // 可能会有softmax_scale的问题（也不调用）
@@ -1886,45 +1965,50 @@ void InvokeAbsorbMlaPagedAttention(
   head_size = qk_nope_head_dim + qk_rope_head_dim;
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
 
-  torch::Tensor v_tensor = torch::from_blob(compressed_kv_ptr, {total_tokens, kv_lora_rank}, options);
-
-  torch::Tensor q_nope_tensor = torch::from_blob(q_nope_ptr, {total_tokens, num_heads, kv_lora_rank}, options);
-  torch::Tensor q_pe_tensor = torch::from_blob(q_pe_ptr, {total_tokens, num_heads, qk_rope_head_dim}, options);
-
-  torch::Tensor k_pe_tensor = torch::from_blob(k_pe_ptr, {total_tokens, qk_rope_head_dim}, options);
-
   if (rotary_embedding_cuda.has_value()) {
     rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(rotary_embedding_pos),
                                     reinterpret_cast<int64_t*>(rotary_embedding_mask),
-                                    reinterpret_cast<SCALAR_T*>(q_pe_tensor.data_ptr()),
-                                    reinterpret_cast<SCALAR_T*>(k_pe_tensor.data_ptr()), total_tokens, stream);
+                                    reinterpret_cast<SCALAR_T*>(q_pe_ptr),
+                                    reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
+  /*
+  Input Parameters:
+    v_tensor : compressed_kv_ptr  [total_tokens, kv_lora_rank]
+    q_nope   : q_nope_ptr         [total_tokens, num_heads, kv_lora_rank]
+    q_pe     : q_pe_ptr           [total_tokens, num_heads, qk_rope_head_dim]
+    k_pe     : k_pe_ptr           [total_tokens, qk_rope_head_dim]
 
-  torch::Tensor q_tensor;
-  try {
-    q_tensor = torch::cat({q_nope_tensor, q_pe_tensor}, -1);
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in InvokeAbsorbMlaPagedAttention q_tensor cat: " << e.what();
-  }
+  Intermediate Tensors:
+    q_tensor      : q_tensor_ptr       [total_tokens, num_heads, kv_lora_rank + qk_rope_head_dim]
+    k_tensor      : k_tensor_ptr       [total_tokens, kv_lora_rank + qk_rope_head_dim]
+    o_states      : hidden_buffer_0    [total_tokens, num_heads, kv_lora_rank]
 
-  void* k_pe_tensor_ptr = k_pe_tensor.data_ptr();
-  void* v_tensor_ptr = v_tensor.data_ptr();
+  Memory Buffer Allocation(Take the maximum value):
+    hidden_buffer_0 : [o_states][q_tensor][k_tensor]
+  */
+  size_t q_tensor_size = total_tokens * num_heads * (kv_lora_rank + qk_rope_head_dim) * sizeof(SCALAR_T);
+  size_t q_tensor_offset = (q_tensor_size + 1023) & ~(1023);
+  size_t k_tensor_offset = (q_tensor_offset + q_tensor_size + 1023) & ~(1023);
 
+  void* q_tensor_ptr = static_cast<char*>(hidden_buffer_0) + q_tensor_offset;
+  void* k_tensor_ptr = static_cast<char*>(hidden_buffer_0) + k_tensor_offset;
 
-  torch::Tensor k_tensor;
-  try {
-    k_tensor = torch::cat({v_tensor, k_pe_tensor}, -1);
-  } catch (const c10::Error& e) {
-    KLLM_LOG_ERROR << "torch error in MlaAttenVarlen k_tensor cat: " << e.what();
-  }
-  // SaveTorchTensor(k_tensor,fmt::format("d.{}.p_k_tensor", debug_index));
-  // SaveTorchTensor(k_pe_tensor,fmt::format("d.{}.p_k_pe_tensor", debug_index));
-  // SaveTorchTensor(v_tensor,fmt::format("d.{}.p_v_tensor", debug_index));
-  // SaveTorchTensor(q_nope_tensor,fmt::format("d.{}.p_q_nope_tensor", debug_index));
-  // SaveTorchTensor(q_pe_tensor,fmt::format("d.{}.p_q_pe_tensor", debug_index));
-  // SaveTorchTensor(q_tensor,fmt::format("d.{}.p_q_tensor", debug_index));
-  void* k_tensor_ptr = k_tensor.data_ptr();
+  const size_t outer_q_dim_size = total_tokens * num_heads;
+  const size_t outer_k_dim_size = total_tokens;
+  const size_t inner_dim_size = 1;
+
+  // cat(q_nope, q_pe)
+  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr,
+                   kv_lora_rank, qk_rope_head_dim,
+                   outer_q_dim_size, inner_dim_size,
+                   q_tensor_ptr, stream);
+
+  // cat(v, k_pe)
+  Concat<SCALAR_T>(compressed_kv_ptr, k_pe_ptr,
+                   kv_lora_rank, qk_rope_head_dim,
+                   outer_k_dim_size, inner_dim_size,
+                   k_tensor_ptr, stream);
 
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
       reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(k_tensor_ptr), key_cache_ptrs,
@@ -1937,8 +2021,6 @@ void InvokeAbsorbMlaPagedAttention(
     // cache_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8);
     KLLM_THROW("FlashAttention not support fp8 kv cache");
   }
-
-  // q_tensor = q_tensor.reshape({batch, 1, num_heads, head_size});
 
   {
     auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
@@ -1953,14 +2035,14 @@ void InvokeAbsorbMlaPagedAttention(
   static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
   if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
     llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
-        static_cast<SCALAR_T*>(q_tensor.data_ptr()), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, attn_scale,
+        static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, attn_scale,
         block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, output_ptr /*workspace*/,
         hidden_buffer_0, total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
         kv_cache_block_num, stream);
   } else {
     float softmax_scale = attn_scale;
     Singleton<TritonWrapper>::GetInstance()->InvokeMlaAttenStage1<SCALAR_T>(
-        q_tensor.data_ptr(), k_cache_ptr, k_cache_ptr, softmax_scale, block_table_ptr, context_lens_ptr, output_ptr,
+        q_tensor_ptr, k_cache_ptr, k_cache_ptr, softmax_scale, block_table_ptr, context_lens_ptr, output_ptr,
         total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, stream);
     // {
     //   KLLM_LOG_DEBUG << "";

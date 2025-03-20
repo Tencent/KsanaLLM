@@ -90,8 +90,17 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
   if (model_config_.use_mla) {
     uint32_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
+    uint32_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
     uint32_t v_head_dim = model_config_.mla_config.v_head_dim;
+    uint32_t kv_lora_rank = model_config_.mla_config.kv_lora_rank;
+
     max_dim = std::max(std::max(max_dim, head_num_per_tp * v_head_dim), head_num_per_tp * qk_nope_head_dim);
+
+    size_t mla_attn_wrapper_size = std::max((qk_nope_head_dim * 3 + qk_rope_head_dim * 2),
+                                            (v_head_dim + qk_nope_head_dim  + qk_rope_head_dim * 3));
+    size_t mla_absorb_size = (kv_lora_rank  + qk_rope_head_dim) * 2;
+    max_dim = std::max(max_dim, head_num_per_tp * mla_attn_wrapper_size);
+    max_dim = std::max(max_dim, head_num_per_tp * mla_absorb_size);
     KLLM_LOG_INFO << fmt::format("inter_size_per_tp = {}, head_num_per_tp = {}, v_head_dim = {}, qk_nope_head_dim = {}",
                                  inter_size_per_tp, head_num_per_tp, v_head_dim, qk_nope_head_dim);
   }
