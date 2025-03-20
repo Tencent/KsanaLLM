@@ -111,6 +111,10 @@ void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, co
                      const int32_t total_tokens, const int32_t num_heads, const int32_t num_kv_heads,
                      const int32_t head_size, const int64_t* mask, cudaStream_t stream);
 
+template <typename T>
+void Expand(void* input, void* output, const int m, const int expand_size, const int n, const size_t stride,
+            cudaStream_t stream);
+
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,
                  std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,

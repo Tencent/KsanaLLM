@@ -24,6 +24,7 @@
 #include "csrc/kernels/nvidia/cast/cast.h"
 #include "csrc/kernels/nvidia/concat/concat.h"
 #include "csrc/kernels/nvidia/embedding/embedding.h"
+#include "csrc/kernels/nvidia/expand/expand.h"
 #include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"

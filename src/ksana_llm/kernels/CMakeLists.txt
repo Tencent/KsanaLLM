@@ -26,7 +26,7 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_gptq_marlin llm_kernels_nvidia_kernel_weight_only_batched_gemv
     llm_kernels_nvidia_kernel_mixture_of_experts llm_kernels_nvidia_kernel_moe
     llm_kernels_nvidia_kernel_blockwise_gemm llm_kernels_nvidia_utils
-    llm_kernels_nvidia_kernel_flash_mla)
+    llm_kernels_nvidia_kernel_flash_mla llm_kernels_nvidia_kernel_expand)
 
   file(GLOB_RECURSE nvidia_kernels_test_SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/kernels/nvidia/*test.cpp)
 endif()

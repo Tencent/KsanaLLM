@@ -2,6 +2,7 @@
 
 add_subdirectory(gemm_wrapper)
 add_subdirectory(embedding)
+add_subdirectory(expand)
 add_subdirectory(layernorm)
 add_subdirectory(paged_attention)
 add_subdirectory(rotary_embedding)
