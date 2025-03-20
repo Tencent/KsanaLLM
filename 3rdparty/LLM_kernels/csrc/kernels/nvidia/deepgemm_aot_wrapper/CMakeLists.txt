@@ -11,4 +11,4 @@ set_property(TARGET llm_kernels_nvidia_kernel_deepgemm_aot_wrapper PROPERTY CUDA
 # for test
 file(GLOB_RECURSE DEEPGEMM_AOT_WRAPPER_TEST_SRCS *test.cc)
 message(STATUS "DEEPGEMM_AOT_WRAPPER_TEST_SRCS ${DEEPGEMM_AOT_WRAPPER_TEST_SRCS}")
-cc_test(llm_kernels_nvidia_kernel_deepgemm_aot_wrapper_test SRCS ${DEEPGEMM_AOT_WRAPPER_TEST_SRCS} DEPS llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_deepgemm_aot_wrapper LINK_LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${PYTHON_LIBRARY})
+cc_test(llm_kernels_nvidia_kernel_deepgemm_aot_wrapper_test SRCS ${DEEPGEMM_AOT_WRAPPER_TEST_SRCS} DEPS llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_deepgemm_aot_wrapper LINKS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${PYTHON_LIBRARY})
