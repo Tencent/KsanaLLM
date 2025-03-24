@@ -1,0 +1,127 @@
+/* Copyright 2024 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "ksana_llm/models_new/common/blocks/cross_layer_attention.h"
+
+namespace ksana_llm {
+
+template <typename T>
+CrossLayerAttention<T>::CrossLayerAttention(int layer_idx, int cla_share_factor, ClaBuffers& cla_buffers,
+                                            LayerCreationContext<T>& creation_context,
+                                            ModelCreationConfig& model_creation_config)
+    : layer_idx_(layer_idx), cla_share_factor_(cla_share_factor), cla_buffers_(cla_buffers) {
+  std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+
+  // Attention related blocks
+  if (cla_share_factor_ != 0 && (layer_idx % cla_share_factor_ == 0)) {
+    attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context);
+  } else {
+    // Cla only do q_proj for odd layers when cla_share_factor=2
+    attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.q_proj.weight", creation_context);
+  }
+
+  bool is_neox = true;
+  bool use_qk_norm = true;
+  attentions_ =
+      std::make_shared<CommonAttention<T>>(layer_idx, is_neox, use_qk_norm, creation_context, model_creation_config);
+
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  set_torch_stream_layer_ = std::make_shared<SetTorchStreamLayer<T>>();
+  set_torch_stream_layer_->Init({}, creation_context.context, creation_context.rank);
+#endif
+
+  // Init variable for QKVClaBufferCopy
+  if (cla_share_factor_) {
+    auto& model_config = model_creation_config.attn_config.model_config;
+    int size_per_head = model_config.size_per_head;
+    int tensor_para_size = model_config.tensor_para_size;
+    int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
+    int head_num_per_tp = model_creation_config.attn_config.head_num_per_tp;
+    qkv_pitch_ = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head * sizeof(T);
+    q_pitch_ = head_num_per_tp * size_per_head * sizeof(T);
+    kv_pitch_ = num_kv_heads_per_tp * size_per_head * sizeof(T);
+  }
+}
+
+template <typename T>
+Status CrossLayerAttention<T>::QKVClaBufferCopy(ForwardingContext<T>& forwarding_context_) {
+  if (cla_share_factor_ == 0) {
+    return Status();
+  }
+  size_t total_tokens = forwarding_context_.f_buffers_.hidden_buffer_0_[0].shape[0];
+  Tensor& cla_k_tensor = cla_buffers_.cla_k_buffer_[0];
+  Tensor& cla_v_tensor = cla_buffers_.cla_v_buffer_[0];
+  Tensor& hidden_tensor_0 = forwarding_context_.f_buffers_.hidden_buffer_0_[0];
+  Tensor& hidden_tensor_1 = forwarding_context_.f_buffers_.hidden_buffer_1_[0];
+  if (layer_idx_ % cla_share_factor_ == 0) {
+    // qkv -> cla_k, cla_v
+    Memcpy2DAsync(cla_k_tensor.GetPtr<void>(), kv_pitch_, hidden_tensor_0.GetPtr<void>() + q_pitch_, qkv_pitch_,
+                  kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+    Memcpy2DAsync(cla_v_tensor.GetPtr<void>(), kv_pitch_, hidden_tensor_0.GetPtr<void>() + q_pitch_ + kv_pitch_,
+                  qkv_pitch_, kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+  } else {
+    // q, cla_k, cla_v -> qkv
+    Memcpy2DAsync(hidden_tensor_1.GetPtr<void>(), qkv_pitch_, hidden_tensor_0.GetPtr<void>(), q_pitch_, q_pitch_,
+                  total_tokens, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+    Memcpy2DAsync(hidden_tensor_1.GetPtr<void>() + q_pitch_, qkv_pitch_, cla_k_tensor.GetPtr<void>(), kv_pitch_,
+                  kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+    Memcpy2DAsync(hidden_tensor_1.GetPtr<void>() + q_pitch_ + kv_pitch_, qkv_pitch_, cla_v_tensor.GetPtr<void>(),
+                  kv_pitch_, kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+    std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  }
+  return Status();
+}
+
+template <typename T>
+Status CrossLayerAttention<T>::Forward(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  std::vector<Tensor> empty_tensors;
+  set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
+#endif
+  attn_qkv_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
+                           forwarding_context_.f_buffers_.hidden_buffer_1_);
+  std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  // For cla
+  QKVClaBufferCopy(forwarding_context_);
+
+  attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
+
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  set_torch_stream_layer_->Clear();
+#endif
+  return Status();
+}
+
+template <typename T>
+Status CrossLayerAttention<T>::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
+                                             ClaBuffers& cla_buffers) {
+  auto& model_config = attn_config.model_config;
+  DataType weight_type = model_config.weight_data_type;
+
+  size_t max_token_num = model_config.max_scheduler_token_num;
+  int size_per_head = model_config.size_per_head;
+  int tensor_para_size = model_config.tensor_para_size;
+  int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
+  int cla_buffer_size = max_token_num * num_kv_heads_per_tp * size_per_head;
+
+  // Init buffer to pass kv to next layer
+  STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(cla_buffers.cla_k_buffer_[0],
+                                                      {static_cast<size_t>(cla_buffer_size)}, weight_type));
+  STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(cla_buffers.cla_v_buffer_[0],
+                                                      {static_cast<size_t>(cla_buffer_size)}, weight_type));
+
+  return Status();
+}
+
+template class CrossLayerAttention<float>;
+template class CrossLayerAttention<float16>;
+#ifdef ENABLE_BFLOAT16
+template class CrossLayerAttention<bfloat16>;
+#endif
+}  // namespace ksana_llm
