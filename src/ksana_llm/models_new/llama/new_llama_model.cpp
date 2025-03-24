@@ -33,16 +33,12 @@ LlamaDecoderLayer<T>::LlamaDecoderLayer(int layer_idx, LayerCreationContext<T>& 
 
   adds_ = std::make_shared<Add<T>>(creation_context);
 
-  add_qkv_bais_ = false;
-
-  attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context);
-  if (add_qkv_bais_) {
-    qkv_bais_ = creation_context.base_weight->GetModelWeights(layer_prefix + ".self_attn.query_key_value.bias");
-  }
   bool is_neox = true;
+  bool add_qkv_bias = false;
   bool use_qk_norm = false;
-  attentions_ =
-      std::make_shared<CommonAttention<T>>(layer_idx, is_neox, use_qk_norm, creation_context, model_creation_config);
+
+  mha_ = std::make_shared<MultiHeadAttention<T>>(layer_idx, is_neox, add_qkv_bias, use_qk_norm, creation_context,
+                                                 model_creation_config);
   mlps_ = std::make_shared<CommonMLP<T>>(layer_idx, creation_context, model_creation_config);
   tp_comm_ = std::make_shared<TpCommunicator<T>>();
 }
@@ -54,20 +50,8 @@ Status LlamaDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const
   // Pre layernorm uses layernorm input for residual connection.
   input_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
 
-  // Attn proj MatMul
-  STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                               forwarding_context_.f_buffers_.hidden_buffer_1_));
-
-  if (add_qkv_bais_) {
-    STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_1_[0], qkv_bais_,
-                                       forwarding_context_.f_buffers_.hidden_buffer_1_));
-  }
-
-  std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
-
-  // Common attention
-  STATUS_CHECK_RETURN(attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward,
-                                           forwarding_context_));
+  // MultiHeadAttention
+  STATUS_CHECK_RETURN(mha_->Forward(is_multi_token_forward, forwarding_context_));
 
   // AllReduce Sum
   tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
