@@ -23,6 +23,8 @@ NewCommonModel<T>::NewCommonModel(const ModelConfig& model_config, const int ran
   model_config_ = model_config;
   context_ = context;
   rank_ = rank;
+  GetBufferManager()->SetRank(rank_);
+  GetPerfProfiler()->SetRank(rank_);
 
   // auto create matmul layers
   matmul_layer_factory_ =
@@ -53,6 +55,7 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   forwarding_context_.pipeline_config_ = pipeline_config_;  // remove later
   forwarding_context_.context_ = context_;
   forwarding_context_.rank_ = rank_;
+  forwarding_context_.perf_profiler_ = GetPerfProfiler();
 
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
 
@@ -217,18 +220,6 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   // first fill in the missing parts
   attn_creation_config.reuse_prefix_caching = prefix_caching_enabled_ || speculative_decoding_enabled_;
 
-  // For MLA
-  uint32_t qk_nope_head_dim = 0;
-  uint32_t qk_rope_head_dim = 0;
-  uint32_t v_head_dim = 0;
-  uint32_t q_lora_rank = 0;
-  uint32_t kv_lora_rank = 0;
-  attn_creation_config.qk_nope_head_dim = qk_nope_head_dim;
-  attn_creation_config.qk_rope_head_dim = qk_rope_head_dim;
-  attn_creation_config.v_head_dim = v_head_dim;
-  attn_creation_config.q_lora_rank = q_lora_rank;
-  attn_creation_config.kv_lora_rank = kv_lora_rank;
-
   // create matmul layer
   CreateLayers(creation_context, model_creation_config);
 
@@ -351,7 +342,7 @@ std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBufferRef() {
   }
 
 #ifdef ENABLE_ACL
-  if (model_input_->infer_stage == InferStage::STAGE_CONTEXT) {
+  if (forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT) {
     if (distributed_device_buffer_prefill_.empty()) {
       HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer();
       distributed_device_buffer_prefill_.push_back(device_buffer->prefill_tensors[rank_]);

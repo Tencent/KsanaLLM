@@ -162,8 +162,6 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
 
   std::shared_ptr<Tensor> shared_matmul_workspace_buffer_ = nullptr;
 
-  std::shared_ptr<ModelInput> model_input_;
-
  protected:
   bool IsPrefixCachingComputationReuse();
 

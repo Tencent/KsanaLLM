@@ -22,9 +22,14 @@ template <typename T>
 Linear<T>::~Linear() {}
 
 template <typename T>
-Status Linear<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  STATUS_CHECK_RETURN(proj_layer_->Forward({input_tensors[0], weight_}, output_tensors));
+Status Linear<T>::Forward(Tensor input_tensor, std::vector<Tensor>& output_tensors) {
+  STATUS_CHECK_RETURN(proj_layer_->Forward({input_tensor, weight_}, output_tensors));
   return Status();
+}
+
+template <typename T>
+Status Linear<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
+  return Forward(input_tensors[0], output_tensors);
 }
 
 template class Linear<float>;

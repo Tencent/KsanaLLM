@@ -23,6 +23,8 @@ CommonModel<T>::CommonModel(const ModelConfig& model_config, const int rank, std
   model_config_ = model_config;
   context_ = context;
   rank_ = rank;
+  GetBufferManager()->SetRank(rank_);
+  GetPerfProfiler()->SetRank(rank_);
 
   // auto create matmul layers
   matmul_layer_factory_ =

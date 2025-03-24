@@ -16,7 +16,9 @@ class Linear {
   Linear(const std::string& weight_name, const LayerCreationContext<T>& creation_context);
 
   ~Linear();
+  Status Forward(Tensor input_tensor, std::vector<Tensor>& output_tensors);
 
+  // TODO(robertyuan): Remove later
   Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
 
  protected:

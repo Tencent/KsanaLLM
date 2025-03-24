@@ -7,6 +7,8 @@
 
 #include "ksana_llm/layers_pt/layer_base.h"
 #include "ksana_llm/utils/tensor.h"
+#include "ksana_llm/utils/perf_profiler.h"
+
 
 #include "ksana_llm/models/base/model_communicator.h"
 #include "ksana_llm/models/base/model_input.h"
@@ -77,5 +79,7 @@ class ForwardingContext {
 
   // The model communicator.
   std::shared_ptr<ModelCommunicator<T>> model_communicator_;
+
+  PerfProfiler* perf_profiler_;
 };
 }  // namespace ksana_llm

@@ -11,6 +11,7 @@ template <typename T>
 PagedAttention<T>::PagedAttention(bool is_neox, const LayerCreationContext<T>& creation_context,
                                   const AttentionCreationConfig& attn_config) {
   paged_attention_layer_ = CreateAttentionLayer<T, PagedAttentionLayer>(attn_config.data_type);
+  uint32_t zero = 0;
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.model_config.layernorm_eps);  // for q k layernorm
   attention_param.push_back(attn_config.model_config.use_qk_norm);
@@ -29,11 +30,13 @@ PagedAttention<T>::PagedAttention(bool is_neox, const LayerCreationContext<T>& c
       attn_config.model_config.v_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
   attention_param.push_back(attn_config.rotary_embedding);
   attention_param.push_back(attn_config.rope_theta);
-  attention_param.push_back(attn_config.qk_rope_head_dim);
-  attention_param.push_back(attn_config.qk_nope_head_dim);
-  attention_param.push_back(attn_config.q_lora_rank);
-  attention_param.push_back(attn_config.kv_lora_rank);
-  attention_param.push_back(attn_config.v_head_dim);
+  // new add for mla
+  attention_param.push_back(zero);
+  attention_param.push_back(zero);
+  attention_param.push_back(zero);
+  attention_param.push_back(zero);
+  attention_param.push_back(zero);
+  // end new add for mla
   attention_param.push_back(is_neox);
   attention_param.push_back(attn_config.position_encoding);
   attention_param.push_back(attn_config.cos_sin_cache_ptr);

@@ -43,6 +43,7 @@ if(WITH_STANDALONE_TEST)
 
  if(WITH_CUDA)
   cpp_test(new_hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/new_hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(new_common_mla_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/blocks/common_mla_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
  endif()
 endif()
 
