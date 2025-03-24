@@ -66,11 +66,18 @@ class ModelCommunicator {
   // Whether the communication is finished.
   Event comm_finish_event_;
 
+  bool use_cuda_graph_ = false;
+
+  int tp_size_ = 1;
+
+  bool is_full_nvlink_ = false;
+
  private:
   bool CheckIfUseCustomReduceSum(size_t batch_size, bool use_custom) {
-    return use_custom &&
-           context_->GetSupportedCudaGraphCaptureSizes().find(batch_size) ==
-               context_->GetSupportedCudaGraphCaptureSizes().end();
+    return use_custom && (tp_size_ == 2 || is_full_nvlink_) &&
+            (!use_cuda_graph_ || (use_cuda_graph_ &&
+              context_->GetSupportedCudaGraphCaptureSizes().find(batch_size) ==
+              context_->GetSupportedCudaGraphCaptureSizes().end()));
   }
 };
 

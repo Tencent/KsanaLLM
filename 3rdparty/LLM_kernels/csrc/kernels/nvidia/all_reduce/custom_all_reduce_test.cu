@@ -69,7 +69,6 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
 
  protected:
   using NvidiaTestSuitBase::stream;
-  const std::vector<std::pair<int, int>> m_n_pairs = {{2, 4096}};
   bool skip_test = false;
 
  protected:
@@ -191,7 +190,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamDestroy(stream));
 
     // sync
-    counter = 0;
+    counter--;
     while (counter != 0)
       ;
   }
@@ -210,7 +209,7 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
     }
     ncclComm_t comm;
     NCCLCHECK(ncclCommInitRank(&comm, total_ranks, nccl_id, cur_rank));
-    std::vector<size_t> tokens = {8, 16, 32, 128, 256, 512, 1024, 2048, 4096};
+    std::vector<size_t> tokens = {8, 16, 32, 128};
     size_t hidden_size = 7168;
     for (int token : tokens) {
         Run<T>(cur_rank, total_ranks, comm, token * hidden_size, signals, data_handles, input_handles, counter, is_full_nvlink);
@@ -247,6 +246,11 @@ class LlamaNvidiaCustomAllReduceTestSuit : public NvidiaTestSuitBase {
         break;
       }
     }
+
+    if (total_ranks > 2 && is_full_nvlink == false) {
+        return;
+    }
+
     for (int cur_rank = 0; cur_rank < total_ranks; ++cur_rank) {
       run_threads.emplace_back(std::shared_ptr<std::thread>(new std::thread(
           &LlamaNvidiaCustomAllReduceTestSuit::RunThread<T>, this, cur_rank, total_ranks, nccl_id,

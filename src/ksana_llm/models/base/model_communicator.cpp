@@ -3,6 +3,8 @@
 ==============================================================================*/
 
 #include "ksana_llm/models/base/model_communicator.h"
+#include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/singleton.h"
 
 #ifdef ENABLE_CUDA
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
@@ -24,9 +26,13 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
 
   custom_all_reduce_sum_layer_0_ = std::make_shared<CustomAllReduceSumLayer<T>>();
 
-  int tp_size = context_->GetTensorParallelSize();
+  use_cuda_graph_ = Singleton<Environment>::GetInstance()->IsCudagraphEnabled();
+
+  is_full_nvlink_ = context_->ext->IsFullNvLink();
+
+  tp_size_ = context_->GetTensorParallelSize();
   size_t max_size = input->GetTotalBytes();
-  size_t largest_part = max_size / tp_size + max_size % tp_size;
+  size_t largest_part = max_size / tp_size_ + max_size % tp_size_;
   size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
   STATUS_CHECK_FAILURE(CreateTensor(signal_tensor_, {signal_sz}, TYPE_UINT8, rank_, MEMORY_DEVICE));
 
