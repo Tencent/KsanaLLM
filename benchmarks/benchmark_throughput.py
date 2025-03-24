@@ -306,8 +306,17 @@ def args_config():
     parser.add_argument('--encoder_no_repeat_ngram_size',
                         type=int,
                         default=0,
-                        help="If set to int > 0, all ngrams of that size that occur in the \
-                             `encoder_input_ids` cannot occur in the `decoder_input_ids`")
+                        help="If set to int > 0, all ngrams of that size that occur in the               \
+                             `encoder_input_ids` cannot occur in the `decoder_input_ids`.                \
+                              if encoder_no_repeat_ngram_size > input_token_size + generated_token_size, \
+                              the argument will be ignored.")
+    parser.add_argument('--decoder_no_repeat_ngram_size',
+                        type=int,
+                        default=0,
+                        help="If set to int > 0, all ngrams of that size that occur in the  \
+                             `decoder_input_ids` cannot occur in the next generated tokens. \
+                              if decoder_no_repeat_ngram_size > generated_token_size,       \
+                              the argument will be ignored.")
     parser.add_argument('--length_penalty',
                         type=float,
                         default=1.0,
@@ -468,6 +477,7 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
                 "repetition_penalty": args.repetition_penalty,
                 "no_repeat_ngram_size": args.no_repeat_ngram_size,
                 "encoder_no_repeat_ngram_size": args.encoder_no_repeat_ngram_size,
+                "decoder_no_repeat_ngram_size": args.decoder_no_repeat_ngram_size,
                 "logprobs": args.logprobs,
                 "max_new_tokens": args.max_new_tokens,
                 "stop_token_ids": args.stop_token_ids,

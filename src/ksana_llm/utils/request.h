@@ -53,6 +53,7 @@ struct SamplingConfig {
   // The parameter for no_repeat_ngram_size.
   int no_repeat_ngram_size = 0;
   int encoder_no_repeat_ngram_size = 0;
+  int decoder_no_repeat_ngram_size = 0;
 
   // In generation phasse, when stop strings are meet, the request will be stopped and truncated
   std::vector<std::string> stop_strings;

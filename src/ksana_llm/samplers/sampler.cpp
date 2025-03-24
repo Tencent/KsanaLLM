@@ -148,9 +148,10 @@ void Sampler::NoRepeatNgramProcessor(float* logits, const int ngram_size, const 
                                      Stream& stream) {
   int cur_output_size = output_tokens->size();
   if (ngram_size > cur_output_size) {
-    KLLM_THROW(
+    KLLM_LOG_WARNING <<
         fmt::format("The no_repeat_ngram_size must be less than the number of tokens output by the Forward. {} < {}",
-                    ngram_size, cur_output_size));
+                    ngram_size, cur_output_size);
+    return;
   }
   if (input_tokens_size == cur_output_size) {
     KLLM_LOG_DEBUG << "for input and output tokens no repeat ngram sample";
@@ -170,13 +171,32 @@ void Sampler::EncoderNoRepeatNgramProcessor(float* logits, const int ngram_size,
                                             const int vocab_size, Stream& stream) {
   int cur_output_size = output_tokens->size();
   if (ngram_size > cur_output_size) {
-    KLLM_THROW(fmt::format(
+    KLLM_LOG_WARNING << fmt::format(
         "The encoder_no_repeat_ngram_size must be less than the number of tokens output by the Forward. {} < {}",
-        ngram_size, cur_output_size));
+        ngram_size, cur_output_size);
+    return;
   }
   if (input_tokens_size == cur_output_size) {
     KLLM_LOG_DEBUG << "for input tokens no repeat ngram sample";
     GetNgrams(ngram_size, cur_output_size, output_tokens, ngram_dict);
+  }
+  BanRepeatTokens(logits, ngram_size, cur_output_size, output_tokens, ngram_dict, vocab_size, stream);
+}
+
+void Sampler::DecoderNoRepeatNgramProcessor(float* logits, const int ngram_size, const int input_tokens_size,
+                                            const std::vector<int>* output_tokens, NgramDict* ngram_dict,
+                                            const int vocab_size, Stream& stream) {
+  int cur_output_size = output_tokens->size();
+  if (ngram_size > cur_output_size - input_tokens_size) {
+    KLLM_LOG_WARNING << fmt::format(
+        "The decoder_no_repeat_ngram_size must be less than the number of tokens output by the Forward. {} < {}",
+        ngram_size, cur_output_size-input_tokens_size);
+    return;
+  } else {
+    std::vector<int> sub_ngram(output_tokens->end() - ngram_size, output_tokens->end());
+    std::vector<int> ngram_excluding_last(sub_ngram.begin(), sub_ngram.end() - 1);
+    int last_elem = sub_ngram.back();
+    (*ngram_dict)[ngram_excluding_last].push_back(last_elem);
   }
   BanRepeatTokens(logits, ngram_size, cur_output_size, output_tokens, ngram_dict, vocab_size, stream);
 }
@@ -347,6 +367,10 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
                              sampling_req.forwarding_tokens, sampling_req.ngram_dict, vocab_size, stream);
     } else if (sampling_config->encoder_no_repeat_ngram_size > 0) {
       EncoderNoRepeatNgramProcessor(logits + req_index * vocab_size, sampling_config->encoder_no_repeat_ngram_size,
+                                    input_tokens_size, sampling_req.forwarding_tokens, sampling_req.ngram_dict,
+                                    vocab_size, stream);
+    } else if (sampling_config->decoder_no_repeat_ngram_size > 0) {
+      DecoderNoRepeatNgramProcessor(logits + req_index * vocab_size, sampling_config->decoder_no_repeat_ngram_size,
                                     input_tokens_size, sampling_req.forwarding_tokens, sampling_req.ngram_dict,
                                     vocab_size, stream);
     }

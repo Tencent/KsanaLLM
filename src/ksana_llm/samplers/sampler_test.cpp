@@ -17,6 +17,7 @@ class SamplerTest : public testing::Test {
         : Sampler(batch_scheduler_config, rank, context) {}
 
     std::vector<float> GetHostTemperatures() const { return host_temperatures_; }
+    std::vector<float> GetNorepeatNgrams() const { return norepeat_ngrams_; }
   };
 
  protected:
@@ -54,6 +55,7 @@ class SamplerTest : public testing::Test {
     sampling_config_.repetition_penalty = 1;
     sampling_config_.no_repeat_ngram_size = 0;
     sampling_config_.encoder_no_repeat_ngram_size = 0;
+    sampling_config_.decoder_no_repeat_ngram_size = 0;
     sampling_config_.stop_token_ids = {};
     sampling_config_.max_new_tokens = 1024;
     sampling_config_.logprobs_num = 0;
@@ -91,6 +93,20 @@ class SamplerTest : public testing::Test {
     StreamSynchronize(context_->GetH2DStreams()[device_id_]);
   }
 
+  void SetupNoRepeatInputs() {
+    vocab_size_ = 6;
+    ngram_size_ = 1;
+    output_tokens_ = {1, 2, 3, 4, 5};
+    ngram_logits_buf_cpu_.resize(vocab_size_, 0.0f);
+    SetLogitsBuf(ngram_logits_buf_cpu_);
+  }
+
+  void VerifyNoRepeatNgrams(const std::vector<float>& expected_ngrams) {
+    std::vector<float> norepeat_ngrams = sampler_->GetNorepeatNgrams();
+    EXPECT_EQ(norepeat_ngrams[5], expected_ngrams[0]);
+    EXPECT_EQ(norepeat_ngrams[6], expected_ngrams[1]);
+  }
+
  protected:
   // Parameters used for create the sampler_
   int device_id_ = 0;
@@ -109,7 +125,59 @@ class SamplerTest : public testing::Test {
   std::vector<std::vector<std::pair<int, float>>> logprobs_;
   ModelConfig model_config_;
   SamplingConfig sampling_config_;
+
+  // Parameters used for no_repeat test
+  int ngram_size_;
+  std::vector<int> output_tokens_;
+  std::vector<float> ngram_logits_buf_cpu_;
 };
+
+TEST_F(SamplerTest, DecoderNoRepeatNgramProcessorTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+  SetupNoRepeatInputs();
+  int input_token_size = output_tokens_.size();
+
+  // Test decoder_no_repeat_ngram_size = 1
+  sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+                                          &output_tokens_, &ngram_dict_, vocab_size_,
+                                          context_->GetComputeStreams()[device_id_]);
+  VerifyNoRepeatNgrams({0, 0});
+
+  output_tokens_.push_back(6);
+  sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+                                          &output_tokens_, &ngram_dict_, vocab_size_,
+                                          context_->GetComputeStreams()[device_id_]);
+  VerifyNoRepeatNgrams({0, -std::numeric_limits<float>::infinity()});
+}
+
+TEST_F(SamplerTest, NoRepeatNgramProcessorTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+  SetupNoRepeatInputs();
+  int input_token_size = output_tokens_.size();
+
+  // Test encoder_no_repeat_ngram_size = 1
+  sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+                                          &output_tokens_, &ngram_dict_, vocab_size_,
+                                          context_->GetComputeStreams()[device_id_]);
+  VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
+
+
+  output_tokens_.push_back(6);
+  sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+                                          &output_tokens_, &ngram_dict_, vocab_size_,
+                                          context_->GetComputeStreams()[device_id_]);
+  VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
+
+  // Test no_repeat_ngram_size = 1
+  sampler_->NoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+                                          &output_tokens_, &ngram_dict_, vocab_size_,
+                                          context_->GetComputeStreams()[device_id_]);
+  VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
+}
 
 TEST_F(SamplerTest, ArgMaxSamplerTest) {
 #ifdef ENABLE_TOPS

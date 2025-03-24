@@ -22,9 +22,11 @@ Status SamplingConfig::VerifyArgs() {
   if (topk < 1 || topk > 1024) {
     return Status(RET_INVALID_ARGUMENT, fmt::format("topk should be between 1 and 1024, but {} was provided", topk));
   }
-  if (no_repeat_ngram_size > 0 && encoder_no_repeat_ngram_size > 0) {
+  if ((encoder_no_repeat_ngram_size > 0)
+      + (decoder_no_repeat_ngram_size > 0) + (no_repeat_ngram_size > 0) > 1) {
     return Status(RET_INVALID_ARGUMENT,
-                  "no_repeat_ngram_size and encoder_no_repeat_ngram_size can not be used at the same time");
+                  "no_repeat_ngram_size/encoder_no_repeat_ngram_size/decoder_no_repeat_ngram_size"
+                  " can not be used at the same time");
   }
   return Status();
 }

@@ -52,6 +52,10 @@ class Sampler {
                                      const std::vector<int>* output_tokens, NgramDict* ngram_dict, const int vocab_size,
                                      Stream& stream);
 
+  void DecoderNoRepeatNgramProcessor(float* logits, const int ngram_size, const int input_tokens_size,
+                                     const std::vector<int>* output_tokens, NgramDict* ngram_dict, const int vocab_size,
+                                     Stream& stream);
+
  private:
   BatchSchedulerConfig batch_schedule_config_;
   int rank_;

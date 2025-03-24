@@ -215,6 +215,8 @@ class KsanaLLMEngine:
                                                 "no_repeat_ngram_size", 0),
             encoder_no_repeat_ngram_size=_get_sampling_value(sampling_config,
                                                 "encoder_no_repeat_ngram_size", 0),
+            decoder_no_repeat_ngram_size=_get_sampling_value(sampling_config,
+                                                "decoder_no_repeat_ngram_size", 0),
             num_beams=_get_sampling_value(sampling_config,
                                                 "num_beams", 1),
             num_return_sequences=_get_sampling_value(sampling_config,
@@ -297,6 +299,9 @@ class KsanaLLMEngine:
         )
         sampling_config.encoder_no_repeat_ngram_size = _get_generation_value(
             generation_config, "encoder_no_repeat_ngram_size", 0
+        )
+        sampling_config.decoder_no_repeat_ngram_size = _get_generation_value(
+            generation_config, "decoder_no_repeat_ngram_size", 0
         )
         sampling_config.length_penalty = _get_generation_value(
             generation_config, "length_penalty", 1.0
