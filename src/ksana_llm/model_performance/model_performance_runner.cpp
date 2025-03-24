@@ -183,7 +183,7 @@ void ModelPerformanceRunner::InitRequests() {
       req.forwarding_tokens = &input_ids_vec_[req_id];
       std::generate(req.forwarding_tokens->begin(), req.forwarding_tokens->end(), [&]() { return dis(gen); });
       req.infer_stage = InferStage::STAGE_CONTEXT;
-      req.kv_cached_token_num = 0;
+      req.kv_cached_token_num = multi_token_cached_token_num_;
     } else {  // single_token_request
       input_ids_vec_[req_id].resize(single_token_request_cached_token_num_ + 1);
       req.forwarding_tokens = &input_ids_vec_[req_id];
@@ -238,6 +238,8 @@ Status ModelPerformanceRunner::ParsePerformanceRunnerConfig(const std::string& c
       32);
   multi_token_request_num_ = yaml_reader.GetScalar<size_t>(
       yaml_reader.GetRootNode(), "model_performance_runner_config.input_config.multi_token_request_num", 4);
+  multi_token_cached_token_num_ = yaml_reader.GetScalar<size_t>(
+      yaml_reader.GetRootNode(), "model_performance_runner_config.input_config.multi_token_cached_token_num", 0);
   multi_token_request_token_num_ = yaml_reader.GetScalar<size_t>(
       yaml_reader.GetRootNode(), "model_performance_runner_config.input_config.multi_token_request_token_num", 32);
 

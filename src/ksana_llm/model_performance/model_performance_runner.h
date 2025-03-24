@@ -43,6 +43,7 @@ class ModelPerformanceRunner {
   size_t single_token_request_num_ = 0;
   size_t single_token_request_cached_token_num_ = 0;
   size_t multi_token_request_num_ = 0;
+  size_t multi_token_cached_token_num_ = 0;
   size_t multi_token_request_token_num_ = 0;
 
   // runner_config

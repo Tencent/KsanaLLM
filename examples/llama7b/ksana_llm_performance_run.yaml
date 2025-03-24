@@ -32,6 +32,8 @@ model_performance_runner_config:
     single_token_request_cached_token_num: 32
     # context请求的个数
     multi_token_request_num: 2
+    # contex请求已经存在的kv cache的长度
+    multi_token_cached_token_num: 30
     # 每条context请求的长度
     multi_token_request_token_num: 32
   runner_config:
