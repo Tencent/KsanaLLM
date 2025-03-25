@@ -7,7 +7,6 @@
 
 #include "ksana_llm/models_new/communicator/tp_communicator.h"
 #include "ksana_llm/modules/attention/common_attention.h"
-#include "ksana_llm/modules/ffn/common_mlp.h"
 
 #include "ksana_llm/modules/basic/moe.h"
 

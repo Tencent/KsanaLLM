@@ -2,26 +2,26 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/modules/ffn/common_mlp.h"
+#include "ksana_llm/modules/ffn/two_layered_ffn.h"
 
 namespace ksana_llm {
 
 template <typename T>
-CommonMLP<T>::CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context,
-                        ModelCreationConfig& model_creation_config) {
+TwoLayeredFFN<T>::TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context,
+                                ModelCreationConfig& model_creation_config) {
   std::vector<std::string> weight_names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"};
   InitLayers(layer_idx, creation_context, model_creation_config, weight_names);
 }
 
 template <typename T>
-CommonMLP<T>::CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context,
-                        ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
+TwoLayeredFFN<T>::TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context,
+                                ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
   InitLayers(layer_idx, creation_context, model_creation_config, weight_names);
 }
 
 template <typename T>
-void CommonMLP<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creation_context,
-                              ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
+void TwoLayeredFFN<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creation_context,
+                                  ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   mlp_gate_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[0], creation_context);
   mlp_up_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[1], creation_context);
@@ -32,8 +32,8 @@ void CommonMLP<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creation_c
 }
 
 template <typename T>
-Status CommonMLP<T>::Forward(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
-                             ForwardingContext<T>& forwarding_context_) {
+Status TwoLayeredFFN<T>::Forward(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
+                                 ForwardingContext<T>& forwarding_context_) {
   // Mlp gate_proj MatMul
   STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(mlp_input, forwarding_context_.f_buffers_.hidden_buffer_1_));
   // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
@@ -61,10 +61,10 @@ Status CommonMLP<T>::Forward(const std::vector<Tensor>& mlp_input, const bool is
   return Status();
 }
 
-template class CommonMLP<float>;
-template class CommonMLP<float16>;
+template class TwoLayeredFFN<float>;
+template class TwoLayeredFFN<float16>;
 #ifdef ENABLE_BFLOAT16
-template class CommonMLP<bfloat16>;
+template class TwoLayeredFFN<bfloat16>;
 #endif
 
 }  // namespace ksana_llm

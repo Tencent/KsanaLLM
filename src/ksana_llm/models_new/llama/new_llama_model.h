@@ -14,7 +14,7 @@
 
 #include "ksana_llm/models_new/communicator/tp_communicator.h"
 #include "ksana_llm/modules/attention/multihead_attention.h"
-#include "ksana_llm/modules/ffn/common_mlp.h"
+#include "ksana_llm/modules/ffn/two_layered_ffn.h"
 
 namespace ksana_llm {
 
@@ -30,7 +30,7 @@ class LlamaDecoderLayer {
  private:
   int layer_idx_;
   std::shared_ptr<MultiHeadAttention<T>> mha_;
-  std::shared_ptr<CommonMLP<T>> mlps_;
+  std::shared_ptr<TwoLayeredFFN<T>> mlps_;
   std::shared_ptr<TpCommunicator<T>> tp_comm_;
 
   std::shared_ptr<Add<T>> adds_;

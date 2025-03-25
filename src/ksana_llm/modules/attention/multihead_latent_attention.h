@@ -39,10 +39,10 @@ struct MlaBuffers {
 };
 
 template <typename T>
-class CommonMla {
+class MultiHeadLatentAttention {
  public:
-  CommonMla(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
-            MlaBuffers& mla_buffers);
+  MultiHeadLatentAttention(int layer_idx, LayerCreationContext<T>& creation_context,
+                           ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
 
   Status Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,
                  ForwardingContext<T>& forwarding_context_);

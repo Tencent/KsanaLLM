@@ -35,7 +35,7 @@ if(WITH_STANDALONE_TEST)
     set(MODELS_TEST_LIBS  samplers ${kernels_ascend_LIBS})
   endif()
  if(WITH_CUDA)
-  cpp_test(common_mla_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/modules/attention/common_mla_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(module_mla_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/modules/attention/multihead_latent_attention_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
  endif()
 endif()
 

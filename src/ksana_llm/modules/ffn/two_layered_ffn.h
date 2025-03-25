@@ -12,12 +12,12 @@
 namespace ksana_llm {
 
 template <typename T>
-class CommonMLP {
+class TwoLayeredFFN {
  public:
-  CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
-  CommonMLP(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
-            std::vector<std::string>& weight_names);
-  ~CommonMLP() {}
+  TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
+  TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
+                std::vector<std::string>& weight_names);
+  ~TwoLayeredFFN() {}
 
   Status Forward(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
                  ForwardingContext<T>& forwarding_context_);

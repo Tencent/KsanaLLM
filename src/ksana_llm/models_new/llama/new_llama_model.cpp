@@ -39,7 +39,7 @@ LlamaDecoderLayer<T>::LlamaDecoderLayer(int layer_idx, LayerCreationContext<T>& 
 
   mha_ = std::make_shared<MultiHeadAttention<T>>(layer_idx, is_neox, add_qkv_bias, use_qk_norm, creation_context,
                                                  model_creation_config);
-  mlps_ = std::make_shared<CommonMLP<T>>(layer_idx, creation_context, model_creation_config);
+  mlps_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config);
   tp_comm_ = std::make_shared<TpCommunicator<T>>();
 }
 

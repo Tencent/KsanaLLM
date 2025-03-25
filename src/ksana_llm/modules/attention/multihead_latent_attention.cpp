@@ -2,21 +2,22 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/modules/attention/common_mla.h"
+#include "ksana_llm/modules/attention/multihead_latent_attention.h"
 
 #include "ksana_llm/utils/common_tensor.h"
 
 namespace ksana_llm {
 
 template <typename T>
-uint32_t CommonMla<T>::qk_nope_head_dim_ = 0;
+uint32_t MultiHeadLatentAttention<T>::qk_nope_head_dim_ = 0;
 
 template <typename T>
-int CommonMla<T>::head_num_per_tp_ = 0;
+int MultiHeadLatentAttention<T>::head_num_per_tp_ = 0;
 
 template <typename T>
-CommonMla<T>::CommonMla(int layer_idx, LayerCreationContext<T>& creation_context,
-                        ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers)
+MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, LayerCreationContext<T>& creation_context,
+                                                      ModelCreationConfig& model_creation_config,
+                                                      MlaBuffers& mla_buffers)
     : layer_idx_(layer_idx), mla_buffers_(mla_buffers) {
   bool is_neox = true;
 
@@ -59,8 +60,8 @@ CommonMla<T>::CommonMla(int layer_idx, LayerCreationContext<T>& creation_context
 }
 
 template <typename T>
-Status CommonMla<T>::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
-                                   MlaBuffers& mla_buffers) {
+Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
+                                                  MlaBuffers& mla_buffers) {
   DataType weight_type = attn_config.model_config.weight_data_type;
 
   size_t max_token_num = attn_config.model_config.max_scheduler_token_num;
@@ -111,8 +112,9 @@ Status CommonMla<T>::CreateBuffers(BufferManager* buffer_mgr, const AttentionCre
 }
 
 template <typename T>
-Status CommonMla<T>::Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,
-                             ForwardingContext<T>& forwarding_context_) {
+Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention_input,
+                                            const bool is_multi_token_forward,
+                                            ForwardingContext<T>& forwarding_context_) {
   size_t seq_len = attention_input[0].shape[0];
   size_t hidden_units = attention_input[0].shape[1];
   forwarding_context_.perf_profiler_->PushProfileEvent(
@@ -250,7 +252,7 @@ Status CommonMla<T>::Forward(const std::vector<Tensor>& attention_input, const b
 }
 
 template <typename T>
-Status CommonMla<T>::FlashAttentionForward(ForwardingContext<T>& forwarding_context_) {
+Status MultiHeadLatentAttention<T>::FlashAttentionForward(ForwardingContext<T>& forwarding_context_) {
   // TODO(robertyuan): swap with reduce_buffer_ needs optimize.
   if (forwarding_context_.model_communicator_) {
     std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.reduce_buffer_);
@@ -274,7 +276,7 @@ Status CommonMla<T>::FlashAttentionForward(ForwardingContext<T>& forwarding_cont
 }
 
 template <typename T>
-Status CommonMla<T>::PagedAttentionForward(ForwardingContext<T>& forwarding_context_) {
+Status MultiHeadLatentAttention<T>::PagedAttentionForward(ForwardingContext<T>& forwarding_context_) {
   // TODO(robertyuan): swap with reduce_buffer_ needs optimize.
   if (forwarding_context_.model_communicator_) {
     std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.reduce_buffer_);
@@ -294,10 +296,10 @@ Status CommonMla<T>::PagedAttentionForward(ForwardingContext<T>& forwarding_cont
   return Status();
 }
 
-template class CommonMla<float>;
-template class CommonMla<float16>;
+template class MultiHeadLatentAttention<float>;
+template class MultiHeadLatentAttention<float16>;
 #ifdef ENABLE_BFLOAT16
-template class CommonMla<bfloat16>;
+template class MultiHeadLatentAttention<bfloat16>;
 #endif
 
 }  // namespace ksana_llm

@@ -7,7 +7,7 @@
 
 #include "ksana_llm/models_new/communicator/tp_communicator.h"
 #include "ksana_llm/modules/attention/cross_layer_attention.h"
-#include "ksana_llm/modules/ffn/common_mlp.h"
+#include "ksana_llm/modules/ffn/two_layered_ffn.h"
 
 #include "ksana_llm/modules/basic/moe.h"
 
@@ -35,7 +35,7 @@ class HunyuanDecoderLayer {
 
   std::shared_ptr<CrossLayerAttention<T>> cla_;
 
-  std::shared_ptr<CommonMLP<T>> shared_mlps_;
+  std::shared_ptr<TwoLayeredFFN<T>> shared_mlps_;
   std::shared_ptr<MoE<T>> moes_;
   std::shared_ptr<Linear<T>> expert_gates_;
   std::shared_ptr<TpCommunicator<T>> tp_comm_;

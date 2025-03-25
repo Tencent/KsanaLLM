@@ -8,7 +8,7 @@
 #include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/models/common_mla/common_mla_weight.h"
-#include "ksana_llm/modules/attention/common_mla.h"
+#include "ksana_llm/modules/attention/multihead_latent_attention.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
@@ -34,7 +34,7 @@ GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
 #undef GET_KSANA_DATA_TYPE
 
 template <typename T>
-class __attribute__((visibility("hidden"))) CommonMlaTestModel : public NewCommonModel<T> {
+class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : public NewCommonModel<T> {
  public:
   using NewCommonModel<T>::model_config_;
 
@@ -42,11 +42,11 @@ class __attribute__((visibility("hidden"))) CommonMlaTestModel : public NewCommo
 
   using NewCommonModel<T>::cast_layer_;
 
-  std::shared_ptr<CommonMla<T>> mla_;
+  std::shared_ptr<MultiHeadLatentAttention<T>> mla_;
   MlaBuffers mla_buffers_;
 
-  CommonMlaTestModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                     std::shared_ptr<BaseWeight> base_weight)
+  MultiHeadLatentAttentionTestModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+                                    std::shared_ptr<BaseWeight> base_weight)
       : NewCommonModel<T>(model_config, rank, context) {
     NewModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
@@ -54,9 +54,11 @@ class __attribute__((visibility("hidden"))) CommonMlaTestModel : public NewCommo
   }
 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) {
-    CommonMla<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config, mla_buffers_);
+    MultiHeadLatentAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
+                                               mla_buffers_);
     int layer_idx = 0;
-    mla_ = std::make_shared<CommonMla<T>>(layer_idx, creation_context, model_creation_config, mla_buffers_);
+    mla_ =
+        std::make_shared<MultiHeadLatentAttention<T>>(layer_idx, creation_context, model_creation_config, mla_buffers_);
     return Status();
   }
 
@@ -112,12 +114,12 @@ class __attribute__((visibility("hidden"))) CommonMlaTestModel : public NewCommo
 };
 
 template <typename T>
-class __attribute__((visibility("hidden"))) CommonMlaTestWeight : public CommonMlaWeight<T> {
+class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestWeight : public CommonMlaWeight<T> {
  public:
   using CommonWeight<T>::weights_map_;
   using CommonWeight<T>::tensor_manager_;
 
-  CommonMlaTestWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
+  MultiHeadLatentAttentionTestWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
       : CommonWeight<T>(model_config, rank, context), CommonMlaWeight<T>(model_config, rank, context) {}
 
   void AddWeight(int device_id = 0) {
@@ -198,12 +200,12 @@ class MlaTest : public testing::Test {
   template <typename weight_data_type>
   void TestMlaForward(int device_id = 0) {
     SetDevice(device_id);
-    std::shared_ptr<CommonMlaTestWeight<weight_data_type>> base_weight =
-        std::make_shared<CommonMlaTestWeight<weight_data_type>>(model_config, 0, context_);
+    std::shared_ptr<MultiHeadLatentAttentionTestWeight<weight_data_type>> base_weight =
+        std::make_shared<MultiHeadLatentAttentionTestWeight<weight_data_type>>(model_config, 0, context_);
     base_weight->AddWeight();
     std::shared_ptr<ksana_llm::BaseWeight> bs1 = base_weight;
-    std::shared_ptr<CommonMlaTestModel<weight_data_type>> test_mla_model =
-        std::make_shared<CommonMlaTestModel<weight_data_type>>(model_config, 0, context_, bs1);
+    std::shared_ptr<MultiHeadLatentAttentionTestModel<weight_data_type>> test_mla_model =
+        std::make_shared<MultiHeadLatentAttentionTestModel<weight_data_type>>(model_config, 0, context_, bs1);
 
     // ContextDecode
     SamplingConfig sampling_config;
