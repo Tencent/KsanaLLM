@@ -311,7 +311,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -956,15 +956,15 @@ RUN_PAGED_ATTENTION(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp
 
 template <typename T>
 void AssembleTokensHidden(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
-                       void* output, cudaStream_t& stream) {
+                          void* output, cudaStream_t& stream) {
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::AssembleTokensHidden<T>(
       reinterpret_cast<const T*>(inputs), reinterpret_cast<const size_t*>(logits_idx), batch_size, hidden_units_num,
       reinterpret_cast<T*>(output), stream));
 }
 
-#define ASSEMBEL_LAST_TOKEN(T)                                                                         \
+#define ASSEMBEL_LAST_TOKEN(T)                                                                            \
   template void AssembleTokensHidden<T>(const void* inputs, const void* logits_idx, const int batch_size, \
-                                     const int hidden_units_num, void* output, cudaStream_t& stream);
+                                        const int hidden_units_num, void* output, cudaStream_t& stream);
 ASSEMBEL_LAST_TOKEN(float);
 ASSEMBEL_LAST_TOKEN(half);
 #ifdef ENABLE_BFLOAT16
@@ -1010,15 +1010,15 @@ INVOKE_EXPAND(__nv_bfloat16);
 // signals: 所有GPU共享的中间结果的指针数组
 // rank_data & rank_data_sz: 当前GPU的中间结果数据
 template <typename T>
-void CustomAllReduceInit(void** ptr, void** signals, void* rank_data, size_t rank_data_sz,
-                        int cur_rank, int total_ranks, bool is_full_nvlink) {
-  *ptr = new llm_kernels::nvidia::CustomAllreduce((llm_kernels::nvidia::Signal**)signals, rank_data,
-                                                  rank_data_sz, cur_rank, total_ranks, is_full_nvlink);
+void CustomAllReduceInit(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank,
+                         int total_ranks, bool is_full_nvlink) {
+  *ptr = new llm_kernels::nvidia::CustomAllreduce((llm_kernels::nvidia::Signal**)signals, rank_data, rank_data_sz,
+                                                  cur_rank, total_ranks, is_full_nvlink);
 }
 
-#define CUSTOM_ALL_REDUCE_INIT(T)                                                                                     \
-  template void CustomAllReduceInit<T>(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, \
-    int cur_rank, int total_ranks, bool is_full_nvlink);
+#define CUSTOM_ALL_REDUCE_INIT(T)                                                                                      \
+  template void CustomAllReduceInit<T>(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank, \
+                                       int total_ranks, bool is_full_nvlink);
 CUSTOM_ALL_REDUCE_INIT(float);
 CUSTOM_ALL_REDUCE_INIT(half);
 #ifdef ENABLE_BFLOAT16
@@ -1269,14 +1269,14 @@ INSTANTIATE_FP8_E4M3_QUANTIZE(__nv_bfloat16);
 #  endif
 #  undef INSTANTIATE_FP8_E4M3_QUANTIZE
 
-#  define INVOKE_FP8_QUANTIZED_MATMUL(T, CUDA_TYPE)                                                                   \
-    template <>                                                                                                       \
-    void Fp8QuantizedMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,   \
-                               const void* a_ptr, const void* a_scale, const void* b_ptr, const void* b_scale,        \
-                               T* c_ptr, cudaStream_t& stream, void* workspace) {                                     \
-      CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                               \
-          cublas_handle, cublaslt_handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, b_ptr, k, CUDA_R_8F_E4M3, a_ptr, k,      \
-          CUDA_R_8F_E4M3, c_ptr, n, CUDA_TYPE, 1.0f, 0.f, CUDA_R_32F, stream, workspace, nullptr, a_scale, b_scale)); \
+#  define INVOKE_FP8_QUANTIZED_MATMUL(T, CUDA_TYPE)                                                                    \
+    template <>                                                                                                        \
+    void Fp8QuantizedMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,    \
+                               const void* a_ptr, const void* a_scale, const void* b_ptr, const void* b_scale,         \
+                               T* c_ptr, cudaStream_t& stream, cublasLtMatmulAlgo_t* cublaslt_algo, void* workspace) { \
+      CUDA_CHECK(llm_kernels::nvidia::InvokeCublasGemm(                                                                \
+          cublas_handle, cublaslt_handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, b_ptr, k, CUDA_R_8F_E4M3, a_ptr, k,       \
+          CUDA_R_8F_E4M3, c_ptr, n, CUDA_TYPE, 1.0f, 0.f, CUDA_R_32F, stream, workspace, nullptr, a_scale, b_scale));  \
     }
 
 INVOKE_FP8_QUANTIZED_MATMUL(float, CUDA_R_32F);
@@ -1386,10 +1386,9 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       KLLM_THROW("Not support flexible length cache.");
     }
 
-    rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(rotary_embedding_pos),
-                                    reinterpret_cast<int64_t*>(rotary_embedding_mask),
-                                    reinterpret_cast<SCALAR_T*>(q_pe_ptr),
-                                    reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
+    rotary_embedding_cuda->SetInput(
+        reinterpret_cast<int64_t*>(rotary_embedding_pos), reinterpret_cast<int64_t*>(rotary_embedding_mask),
+        reinterpret_cast<SCALAR_T*>(q_pe_ptr), reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
 
@@ -1413,13 +1412,10 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
     out             : [v_pe][k_pe_expanded][v_pad][v_tensor]
   */
 
-  size_t qk_combined_size =
-      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim) * sizeof(SCALAR_T);
+  size_t qk_combined_size = total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim) * sizeof(SCALAR_T);
   size_t v_tensor_size = total_tokens * num_heads * v_head_dim * sizeof(SCALAR_T);
-  size_t k_pe_expanded_size =
-      total_tokens * num_heads * qk_rope_head_dim * sizeof(SCALAR_T);
-  size_t v_pad_size =
-      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim - v_head_dim) * sizeof(SCALAR_T);
+  size_t k_pe_expanded_size = total_tokens * num_heads * qk_rope_head_dim * sizeof(SCALAR_T);
+  size_t v_pad_size = total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim - v_head_dim) * sizeof(SCALAR_T);
   size_t k_nope_size = total_tokens * num_heads * qk_nope_head_dim * sizeof(SCALAR_T);
 
   size_t q_tensor_offset = (k_nope_size + 1023) & ~(1023);
@@ -1434,34 +1430,28 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   void* v_pad_ptr = static_cast<char*>(out) + v_pad_offset;
   void* v_tensor_ptr = static_cast<char*>(out) + v_tensor_offset;
 
-  torch::Tensor q_tensor = torch::from_blob(
-      q_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
-  torch::Tensor k_tensor = torch::from_blob(
-      k_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
-  torch::Tensor v_tensor = torch::from_blob(
-      v_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+  torch::Tensor q_tensor =
+      torch::from_blob(q_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+  torch::Tensor k_tensor =
+      torch::from_blob(k_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+  torch::Tensor v_tensor =
+      torch::from_blob(v_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
 
   const size_t outer_dim_size = total_tokens * num_heads;
   const size_t inner_dim_size = 1;
 
   // cat(q_nope, q_pe)
-  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr,
-                   qk_nope_head_dim, qk_rope_head_dim,
-                   outer_dim_size, inner_dim_size,
+  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr, qk_nope_head_dim, qk_rope_head_dim, outer_dim_size, inner_dim_size,
                    q_tensor.data_ptr(), stream);
 
   // cat(k_nope, k_pe)
   Expand<SCALAR_T>(k_pe_ptr, k_pe_expanded_ptr, total_tokens, num_heads, qk_rope_head_dim, 0, stream);
-  Concat<SCALAR_T>(hidden_buffer_0, k_pe_expanded_ptr,
-                   qk_nope_head_dim, qk_rope_head_dim,
-                   outer_dim_size, inner_dim_size,
-                   k_tensor.data_ptr(), stream);
+  Concat<SCALAR_T>(hidden_buffer_0, k_pe_expanded_ptr, qk_nope_head_dim, qk_rope_head_dim, outer_dim_size,
+                   inner_dim_size, k_tensor.data_ptr(), stream);
 
   // pad v
   CUDA_CHECK(cudaMemsetAsync(v_pad_ptr, 0, v_pad_size, stream));
-  Concat<SCALAR_T>(out, v_pad_ptr,
-                   qk_nope_head_dim, qk_rope_head_dim,
-                   outer_dim_size, inner_dim_size,
+  Concat<SCALAR_T>(out, v_pad_ptr, qk_nope_head_dim, qk_rope_head_dim, outer_dim_size, inner_dim_size,
                    v_tensor.data_ptr(), stream);
 
   if (use_cache) {
@@ -1762,10 +1752,9 @@ void InvokeMlaPagedAttention(
   }
 
   if (rotary_embedding_cuda.has_value()) {
-    rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(rotary_embedding_pos),
-                                    reinterpret_cast<int64_t*>(rotary_embedding_mask),
-                                    reinterpret_cast<SCALAR_T*>(q_pe_ptr),
-                                    reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
+    rotary_embedding_cuda->SetInput(
+        reinterpret_cast<int64_t*>(rotary_embedding_pos), reinterpret_cast<int64_t*>(rotary_embedding_mask),
+        reinterpret_cast<SCALAR_T*>(q_pe_ptr), reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
   /*
@@ -1787,13 +1776,10 @@ void InvokeMlaPagedAttention(
     hidden_buffer_0 : [k_nope][q_tensor][k_tensor]
     out             : [v_pe][k_pe_expanded][v_pad][v_tensor]
   */
-  size_t qk_combined_size =
-      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim) * sizeof(SCALAR_T);
+  size_t qk_combined_size = total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim) * sizeof(SCALAR_T);
   size_t v_tensor_size = total_tokens * num_heads * v_head_dim * sizeof(SCALAR_T);
-  size_t k_pe_expanded_size =
-      total_tokens * num_heads * qk_rope_head_dim * sizeof(SCALAR_T);
-  size_t v_pad_size =
-      total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim - v_head_dim) * sizeof(SCALAR_T);
+  size_t k_pe_expanded_size = total_tokens * num_heads * qk_rope_head_dim * sizeof(SCALAR_T);
+  size_t v_pad_size = total_tokens * num_heads * (qk_nope_head_dim + qk_rope_head_dim - v_head_dim) * sizeof(SCALAR_T);
   size_t k_nope_size = total_tokens * num_heads * qk_nope_head_dim * sizeof(SCALAR_T);
 
   size_t q_tensor_offset = (k_nope_size + 1023) & ~(1023);
@@ -1812,23 +1798,17 @@ void InvokeMlaPagedAttention(
   const size_t inner_dim_size = 1;
 
   // cat(q_nope, q_pe)
-  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr,
-                   qk_nope_head_dim, qk_rope_head_dim,
-                   outer_dim_size, inner_dim_size,
+  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr, qk_nope_head_dim, qk_rope_head_dim, outer_dim_size, inner_dim_size,
                    q_tensor_ptr, stream);
 
   // cat(k_nope, k_pe)
   Expand<SCALAR_T>(k_pe_ptr, k_pe_expanded_ptr, total_tokens, num_heads, qk_rope_head_dim, 0, stream);
-  Concat<SCALAR_T>(hidden_buffer_0, k_pe_expanded_ptr,
-                   qk_nope_head_dim, qk_rope_head_dim,
-                   outer_dim_size, inner_dim_size,
-                   k_tensor_ptr, stream);
+  Concat<SCALAR_T>(hidden_buffer_0, k_pe_expanded_ptr, qk_nope_head_dim, qk_rope_head_dim, outer_dim_size,
+                   inner_dim_size, k_tensor_ptr, stream);
 
   // pad v
   CUDA_CHECK(cudaMemsetAsync(v_pad_ptr, 0, v_pad_size, stream));
-  Concat<SCALAR_T>(output_ptr, v_pad_ptr,
-                   qk_nope_head_dim, qk_rope_head_dim,
-                   outer_dim_size, inner_dim_size,
+  Concat<SCALAR_T>(output_ptr, v_pad_ptr, qk_nope_head_dim, qk_rope_head_dim, outer_dim_size, inner_dim_size,
                    v_tensor_ptr, stream);
 
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
@@ -1858,8 +1838,8 @@ void InvokeMlaPagedAttention(
       torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
   c10::optional<const at::Tensor> seqlens_k_tensor =
       c10::optional<const at::Tensor>(torch::from_blob(context_lens_ptr, {batch}, int32_options));
-  torch::Tensor q_tensor = torch::from_blob(
-      q_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
+  torch::Tensor q_tensor =
+      torch::from_blob(q_tensor_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
   q_tensor = q_tensor.reshape({batch, 1, num_heads, head_size});
   c10::optional<at::Tensor> out_tensor = torch::from_blob(output_ptr, {batch, 1, num_heads, head_size}, options);
   float softmax_scale = attn_scale;
@@ -1966,10 +1946,9 @@ void InvokeAbsorbMlaPagedAttention(
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
 
   if (rotary_embedding_cuda.has_value()) {
-    rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(rotary_embedding_pos),
-                                    reinterpret_cast<int64_t*>(rotary_embedding_mask),
-                                    reinterpret_cast<SCALAR_T*>(q_pe_ptr),
-                                    reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
+    rotary_embedding_cuda->SetInput(
+        reinterpret_cast<int64_t*>(rotary_embedding_pos), reinterpret_cast<int64_t*>(rotary_embedding_mask),
+        reinterpret_cast<SCALAR_T*>(q_pe_ptr), reinterpret_cast<SCALAR_T*>(k_pe_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
   /*
@@ -1999,15 +1978,11 @@ void InvokeAbsorbMlaPagedAttention(
   const size_t inner_dim_size = 1;
 
   // cat(q_nope, q_pe)
-  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr,
-                   kv_lora_rank, qk_rope_head_dim,
-                   outer_q_dim_size, inner_dim_size,
-                   q_tensor_ptr, stream);
+  Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr, kv_lora_rank, qk_rope_head_dim, outer_q_dim_size, inner_dim_size, q_tensor_ptr,
+                   stream);
 
   // cat(v, k_pe)
-  Concat<SCALAR_T>(compressed_kv_ptr, k_pe_ptr,
-                   kv_lora_rank, qk_rope_head_dim,
-                   outer_k_dim_size, inner_dim_size,
+  Concat<SCALAR_T>(compressed_kv_ptr, k_pe_ptr, kv_lora_rank, qk_rope_head_dim, outer_k_dim_size, inner_dim_size,
                    k_tensor_ptr, stream);
 
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(

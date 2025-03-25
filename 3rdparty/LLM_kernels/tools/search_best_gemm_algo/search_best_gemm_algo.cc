@@ -22,9 +22,9 @@ DEFINE_uint64(m, 0ull, "m to search, priority is higher than max_m");
 DEFINE_uint64(n, 0ull, "n to search, priority is higher than max_n");
 DEFINE_uint64(k, 0ull, "k to search, priority is higher than max_k");
 
-DEFINE_string(input_dtype, "fp16", "input data type, default is fp16, option: fp32, fp16, bf16");
-DEFINE_string(output_dtype, "fp16", "output data type, default is fp16, option: fp32, fp16, bf16");
-DEFINE_string(inner_compute_dtype, "fp32", "inner compute buffer data type, default is fp16, option: fp32, fp16, bf16");
+DEFINE_string(input_dtype, "fp16", "input data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
+DEFINE_string(output_dtype, "fp16", "output data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
+DEFINE_string(inner_compute_dtype, "fp32", "inner compute buffer data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
 
 DEFINE_string(output_file, "gemm_algo_map.yaml", "output the search result");
 
@@ -55,6 +55,8 @@ cudaDataType_t SetSearchDataType(const std::string& type_flag) {
     return CUDA_R_32F;
   } else if (type_flag == "bf16") {
     return CUDA_R_16BF;
+  } else if (type_flag == "fp8_e4m3") {
+    return CUDA_R_8F_E4M3;
   } else {
     std::cerr << "Data type " << type_flag << " is not supported." << std::endl;
     exit(0);

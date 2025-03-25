@@ -100,12 +100,11 @@ void InvokeGatedActivation(const void* input, const void* bias, const void* gate
 
 template <typename T>
 void AssembleTokensHidden(const void* inputs, const void* logits_idx, const int batch_size, const int hidden_units_num,
-                       void* output, cudaStream_t& stream);
+                          void* output, cudaStream_t& stream);
 
 template <typename T>
 void Concat(const void* input_a, const void* input_b, size_t concat_size_a, size_t concat_size_b, size_t outer_dim_size,
             size_t inner_dim_size, void* output, cudaStream_t& stream);
-
 
 template <typename T>
 void InvokeQKRmsNorm(void* qkv_ptr, const void* q_gamma, const void* k_gamma, const float layernorm_eps,
@@ -189,7 +188,7 @@ void Fp8E4m3Quantize(int num_channels, int channel_size, const T* input_ptr, voi
 template <typename T>
 void Fp8QuantizedMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int m, int n, int k,
                         const void* a_ptr, const void* a_scale, const void* b_ptr, const void* b_scale, T* c_ptr,
-                        cudaStream_t& stream, void* workspace);
+                        cudaStream_t& stream, cublasLtMatmulAlgo_t* cublaslt_algo, void* workspace);
 
 void RescaleFp8E4m3(void* input, void* output, size_t n, const float* input_scale, const float* output_scale,
                     cudaStream_t& stream);
@@ -197,8 +196,8 @@ template <typename T>
 void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale, std::vector<size_t> group_shape, int m, int n, int rank);
 
 template <typename T>
-void DequantFp8E4m3BlockWise(const void* d_data, const void* d_s, void* d_output, int m, int n,
-                             int block_size, cudaStream_t& stream);
+void DequantFp8E4m3BlockWise(const void* d_data, const void* d_s, void* d_output, int m, int n, int block_size,
+                             cudaStream_t& stream);
 
 #endif
 
