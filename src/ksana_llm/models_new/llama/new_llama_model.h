@@ -10,11 +10,11 @@
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/utils.h"
 
-#include "ksana_llm/layers_pt/add.h"
+#include "ksana_llm/modules/basic/add.h"
 
-#include "ksana_llm/models_new/common/blocks/common_mlp.h"
-#include "ksana_llm/models_new/common/blocks/multihead_attention.h"
 #include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/modules/attention/multihead_attention.h"
+#include "ksana_llm/modules/ffn/common_mlp.h"
 
 namespace ksana_llm {
 

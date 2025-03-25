@@ -36,10 +36,10 @@
 #  include "ksana_llm/runtime/cuda_graph_runner.h"
 #endif
 
-#include "ksana_llm/models_new/common/forwarding_context.h"
+#include "ksana_llm/modules/forwarding_context.h"
 
-#include "ksana_llm/layers_pt/layernorm.h"
-#include "ksana_llm/layers_pt/linear.h"
+#include "ksana_llm/modules/basic/layernorm.h"
+#include "ksana_llm/modules/basic/linear.h"
 
 namespace ksana_llm {
 

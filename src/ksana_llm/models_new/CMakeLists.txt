@@ -25,7 +25,7 @@ if(WITH_ACL)
 endif()
 
 add_library(models_new STATIC ${models_new_SRCS})
-target_link_libraries(models_new PUBLIC layers_pt "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+target_link_libraries(models_new PUBLIC modules "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)
@@ -43,7 +43,6 @@ if(WITH_STANDALONE_TEST)
 
  if(WITH_CUDA)
   cpp_test(new_hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/new_hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-  cpp_test(new_common_mla_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/blocks/common_mla_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
  endif()
 endif()
 

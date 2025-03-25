@@ -5,11 +5,11 @@
 
 #include "ksana_llm/models_new/common/new_common_model.h"
 
-#include "ksana_llm/models_new/common/blocks/common_mlp.h"
-#include "ksana_llm/models_new/common/blocks/cross_layer_attention.h"
 #include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/modules/attention/cross_layer_attention.h"
+#include "ksana_llm/modules/ffn/common_mlp.h"
 
-#include "ksana_llm/layers_pt/moe.h"
+#include "ksana_llm/modules/basic/moe.h"
 
 namespace ksana_llm {
 

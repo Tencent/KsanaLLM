@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models_new/common/forwarding_context.h"
+#include "ksana_llm/modules/forwarding_context.h"
 
 namespace ksana_llm {
 
