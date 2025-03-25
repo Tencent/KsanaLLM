@@ -147,7 +147,7 @@ struct ModelConfig {
   uint32_t inter_size;
   uint32_t hidden_units;
   uint32_t num_layer;
-  uint32_t num_nextn_predict_layers;
+  uint32_t num_nextn_predict_layers = 0;
   uint32_t rotary_embedding;
   float rope_theta;
   float layernorm_eps;
