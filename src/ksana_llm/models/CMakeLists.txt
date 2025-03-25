@@ -50,6 +50,11 @@ if(WITH_STANDALONE_TEST)
   if(WITH_CUDA)
     cpp_test(common_mla_model_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_mla/common_mla_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(common_moe_model_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/common_moe_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+
+    if(DEFINED SM AND "${SM}" STREQUAL "90a")
+    cpp_test(deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    endif()
+
   endif()
 endif()
 

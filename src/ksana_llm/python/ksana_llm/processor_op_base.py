@@ -34,9 +34,9 @@ PROMPT_AFFIX_DICT = {
     "yi":
     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n",
     "deepseek_v2":
-    "User: %s\n\nAssistant:",
+    "<｜begin▁of▁sentence｜>User: %s\n\nAssistant:",
     "deepseek_v3":
-    "<｜User｜>%s<｜Assistant｜>",
+    "<｜begin▁of▁sentence｜><｜User｜>%s<｜Assistant｜>",
     "deepseek_r1":
     "<｜begin▁of▁sentence｜><｜User｜>%s<｜Assistant｜><think>\n",
     "chatglm":

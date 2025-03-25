@@ -444,6 +444,11 @@ class Environment {
     attn_backend_config = attn_backend_config_;
     return Status();
   }
+
+  void SetAttnBackendConfig(const AttnBackendConfig &attn_backend_config) {
+    attn_backend_config_ = attn_backend_config;
+  }
+
   // Calculate block size via model configs.
   Status InitializeBlockManagerConfig();
 
