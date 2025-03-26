@@ -46,7 +46,7 @@ class LlmRuntime {
 
  private:
   // Execute the forward.
-  Status Forward(std::vector<std::shared_ptr<InferRequest>> &reqs, bool epilogue);
+  Status Forward(std::vector<std::shared_ptr<InferRequest>> &reqs, bool epilogue, RunMode run_mode = RunMode::kMain);
 
   // Execute the forward, for distributed worker node.
   Status Forward(std::vector<std::shared_ptr<WorkerInferRequest>> &reqs, bool epilogue);
@@ -70,8 +70,8 @@ class LlmRuntime {
 
   // Reorder the infer_request list, placing the requests from the Multi-Token Forwarding at the front
   // and the requests from the Single-Token Forwarding at the back.
-  void ReorderInferRequests(std::vector<std::shared_ptr<InferRequest>> &reqs);
-  void ReorderInferRequests(std::vector<std::shared_ptr<WorkerInferRequest>> &reqs);
+  template <typename T>
+  void ReorderInferRequests(std::vector<std::shared_ptr<T>> &reqs);
 
   // Run multi-token and single-token serially in single thread.
   Status RunSerially(
@@ -81,13 +81,11 @@ class LlmRuntime {
   // A assisant of forward.
   Status AuxForward(
       std::unordered_map<ModelInstance *, std::unordered_map<InferStage, std::vector<ForwardRequest>>> &grouped_reqs,
-      bool epilogue);
+      bool epilogue, RunMode run_mode = RunMode::kMain);
 
   void DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>> &reqs);
 
-  void HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>> &reqs);
-
-  Status MTPForward(std::vector<std::shared_ptr<InferRequest>> &reqs);
+  Status MTPForward(std::vector<std::shared_ptr<InferRequest>> &reqs, const bool epilogue);
 
   void GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>> &reqs);
 

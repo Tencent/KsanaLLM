@@ -56,7 +56,7 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     DataType weight_data_type = weights_loader->GetTensorDataType(weight_name);
     std::vector<size_t> weight_shape = weights_loader->GetTensorShape(weight_name);
 #ifdef ENABLE_FP8
-    if (quant_weight_slover_->LoadMoeFp8E4m3BlockWiseScale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
+    if (quant_weight_solver_->LoadMoeFp8E4m3BlockWiseScale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
       continue;
     }
 #endif
@@ -218,7 +218,7 @@ void CommonMoeWeight<T>::ProcessWeights() {
     // Permute Share MLP Weight
     if (model_config_.quant_config.is_fp8_blockwise) {
 #ifdef ENABLE_FP8
-      quant_weight_slover_->BindMoeFp8E4m3BlockWiseScaleOfWeight();
+      quant_weight_solver_->BindMoeFp8E4m3BlockWiseScaleOfWeight();
 #else
       KLLM_THROW("Device not support Fp8");
 #endif

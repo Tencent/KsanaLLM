@@ -290,6 +290,8 @@ Status ControlChannel::ProcessLayerRequest(NodeInfo* node_info, Packet* req_pack
   // update pipeline config.
   pipeline_config.lower_layer_idx = layer_req->lower_layer_idx;
   pipeline_config.upper_layer_idx = layer_req->upper_layer_idx;
+  pipeline_config.lower_nextn_layer_idx = layer_req->lower_nextn_layer_idx;
+  pipeline_config.upper_nextn_layer_idx = layer_req->upper_nextn_layer_idx;
   pipeline_config.downstream_host = layer_req->downstream_host;
   pipeline_config.downstream_port = layer_req->downstream_port;
   memcpy(pipeline_config.nccl_unique_id, layer_req->nccl_unique_id, sizeof(layer_req->nccl_unique_id));
@@ -511,10 +513,9 @@ Status ControlChannel::AddNode() {
 Status ControlChannel::SynchronizeNodeLayers() {
   ModelConfig model_config;
   env_->GetModelConfig("", model_config);
-  int num_layer = model_config.num_layer;
-
-  int quotient = num_layer / world_size_;
-  int remainder = num_layer % world_size_;
+  const int num_layer = model_config.num_layer;
+  const int quotient = num_layer / world_size_;
+  const int remainder = num_layer % world_size_;
 
   // For master node.
   if (node_rank_ == 0) {
@@ -525,7 +526,7 @@ Status ControlChannel::SynchronizeNodeLayers() {
     pipeline_config.lower_layer_idx = 0;
     pipeline_config.upper_layer_idx = quotient - 1;
     // only master node do nextn predict
-    if (model_config.num_nextn_predict_layers != 0) {
+    if (model_config.num_nextn_predict_layers != 0 && env_->IsMTPEnabled()) {
       pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
       pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
     }
@@ -533,9 +534,11 @@ Status ControlChannel::SynchronizeNodeLayers() {
     pipeline_config.downstream_port = rank_data_nodes_[1].port;
     env_->SetPipelineConfig(pipeline_config);
 
-    KLLM_LOG_INFO << "ControlChannel set node " << node_rank_ << ", data downstream endpoint "
-                  << pipeline_config.downstream_host << ":" << pipeline_config.downstream_port << ", layer range ["
-                  << pipeline_config.lower_layer_idx << ", " << pipeline_config.upper_layer_idx << "].";
+    KLLM_LOG_INFO << "ControlChannel set master node " << node_rank_ << ", data downstream endpoint "
+                  << pipeline_config.downstream_host << ":" << pipeline_config.downstream_port
+                  << ", normal layer range [" << pipeline_config.lower_layer_idx << ", "
+                  << pipeline_config.upper_layer_idx << "], nextn layer range ["
+                  << pipeline_config.lower_nextn_layer_idx << ", " << pipeline_config.upper_nextn_layer_idx << "].";
 
     // Send to every node.
     int padding = 0;
@@ -544,8 +547,8 @@ Status ControlChannel::SynchronizeNodeLayers() {
         ++padding;
       }
 
-      int lower_layer_idx = node_rank * quotient + padding;
-      int upper_layer_idx = (node_rank + 1) * quotient - 1 + padding;
+      const int lower_layer_idx = node_rank * quotient + padding;
+      const int upper_layer_idx = (node_rank + 1) * quotient - 1 + padding;
 
       Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
       if (req_packet == nullptr) {
@@ -555,6 +558,9 @@ Status ControlChannel::SynchronizeNodeLayers() {
       AllocateLayerRequest* layer_req = reinterpret_cast<AllocateLayerRequest*>(req_packet->body);
       layer_req->lower_layer_idx = lower_layer_idx;
       layer_req->upper_layer_idx = upper_layer_idx;
+      // only master node do nextn predict
+      layer_req->lower_nextn_layer_idx = -1;
+      layer_req->upper_nextn_layer_idx = -1;
 
       // post-data_node
       if (node_rank == world_size_ - 1) {
@@ -567,7 +573,7 @@ Status ControlChannel::SynchronizeNodeLayers() {
 
       // Broadcast nccl unique_id for all nodes.
       memcpy(layer_req->nccl_unique_id, pipeline_config.nccl_unique_id, sizeof(pipeline_config.nccl_unique_id));
-      KLLM_LOG_INFO << "ControlChannel set node " << node_rank << ", data downstream endpoint "
+      KLLM_LOG_INFO << "ControlChannel set worker node " << node_rank << ", data downstream endpoint "
                     << layer_req->downstream_host << ":" << layer_req->downstream_port << ", layer range ["
                     << lower_layer_idx << ", " << upper_layer_idx << "].";
       Status status = raw_socket_->Send(rank_nodes_[node_rank], req_packet);

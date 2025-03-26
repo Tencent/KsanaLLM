@@ -29,10 +29,10 @@ class DeepSeekV3Weight : public CommonMlaWeight<T>, public CommonMoeWeight<T> {
   using CommonWeight<T>::moe_weight_data_type_;
   using CommonWeight<T>::weights_map_;
   using CommonWeight<T>::weights_data_type_map_;
-  using CommonWeight<T>::quant_weight_slover_;
+  using CommonWeight<T>::quant_weight_solver_;
 
   using CommonWeight<T>::model_config_;
-  using CommonWeight<T>::pipeline_config_;
+  using CommonWeight<T>::required_layer_idx_;
 
   using CommonWeight<T>::tensor_manager_;
 };

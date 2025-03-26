@@ -93,7 +93,7 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
 
     // output_tokens
     serialized_bytes += sizeof(int);
-    serialized_bytes += req->output_tokens.size() * sizeof(int);
+    serialized_bytes += req->forwarding_tokens.size() * sizeof(int);
 
     // infer_stage
     serialized_bytes += sizeof(InferStage);

@@ -95,8 +95,15 @@ void InferRequest::NotifyStep() {
   }
 }
 
+std::vector<int> InferRequest::GetVerifiedTokens() {
+  std::vector<int> tokens = forwarding_tokens;
+  tokens.resize(forwarding_tokens.size() - forwarding_tokens_draft_num);
+  tokens.insert(tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
+  tokens.emplace_back(generated_token);
+  return tokens;
+}
+
 std::vector<float *> InferRequest::GetLogitsPtr() { return model_instance->GetLogitsPtr(); }
-std::vector<Tensor> InferRequest::GetHiddenTensors() { return model_instance->GetHiddenTensors(); }
 
 std::vector<std::vector<void *>> InferRequest::GetBlockPtrs() {
   std::vector<std::vector<void *>> block_ptrs;

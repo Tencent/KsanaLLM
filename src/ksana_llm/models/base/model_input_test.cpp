@@ -11,7 +11,7 @@
 #include <random>
 
 #ifdef ENABLE_CUDA
-#include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
 #include "ksana_llm/models/base/model_input.h"
 #include "ksana_llm/models/common/common_model.h"
@@ -63,9 +63,8 @@ class ModelInputTest : public testing::Test {
 
   void TearDown() override { unsetenv("ENABLE_FLASH_MLA"); }
 
- private:
+ protected:
   std::unique_ptr<BlockManager> block_manager_;
-
   std::unique_ptr<ModelInput> model_input_;
 };
 
@@ -292,4 +291,52 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
 }
 #endif
 
+#ifdef ENABLE_CUDA
+TEST_F(ModelInputTest, PrepareNetxnGatherIdxTest) {
+  auto RandomNum = [](const size_t min, const size_t max) {
+    static std::default_random_engine random_engine;
+    return std::uniform_int_distribution<size_t>(min, max)(random_engine);
+  };
+
+  constexpr size_t kReqNum = 10;
+  constexpr size_t kMaxReqLen = 1024;
+
+  std::vector<ForwardRequest> forward_reqs(kReqNum);
+  std::vector<std::vector<int>> req_tokens(kReqNum);
+  for (size_t i = 0; i < kReqNum; ++i) {
+    req_tokens[i].resize(RandomNum(0, kMaxReqLen));
+    forward_reqs[i].forwarding_tokens = &req_tokens[i];
+    forward_reqs[i].kv_cached_token_num = RandomNum(0, req_tokens[i].size());
+  }
+
+  model_input_->input_ids_offsets.assign(1, 0);
+  model_input_->PrepareNetxnGatherIdx(forward_reqs, RunMode::kMain);
+
+  EXPECT_EQ(model_input_->input_ids_offsets.size(), forward_reqs.size() + 1);
+  size_t total_len = 0;
+  for (size_t i = 0; i < forward_reqs.size(); ++i) {
+    total_len += forward_reqs[i].forwarding_tokens->size() - forward_reqs[i].kv_cached_token_num;
+    EXPECT_EQ(total_len, model_input_->input_ids_offsets[i + 1]);
+  }
+
+  model_input_->PrepareNetxnGatherIdx(forward_reqs, RunMode::kNextN);
+  EXPECT_EQ(model_input_->nextn_hidden_idx_uint64_tensor.shape.size(), 1);
+  EXPECT_EQ(model_input_->nextn_hidden_idx_uint64_tensor.shape[0], total_len);
+
+  std::vector<size_t> host_idx_result(total_len);
+  Memcpy(host_idx_result.data(), model_input_->nextn_hidden_idx_uint64_tensor.GetPtr<void>(),
+         total_len * sizeof(size_t), MEMCPY_DEVICE_TO_HOST);
+  size_t result_i = 0, counter_i = 0;
+  for (size_t i = 0; i < forward_reqs.size(); ++i) {
+    const auto& req = forward_reqs[i];
+    for (size_t token_i = 0; token_i < req.forwarding_tokens->size(); ++token_i) {
+      if (token_i < req.kv_cached_token_num) {
+        continue;
+      }
+      EXPECT_EQ(host_idx_result[result_i++], counter_i++);
+    }
+  }
+  EXPECT_EQ(host_idx_result.size(), result_i);
+}
+#endif
 }  // namespace ksana_llm

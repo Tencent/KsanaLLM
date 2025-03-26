@@ -148,9 +148,9 @@ void Sampler::NoRepeatNgramProcessor(float* logits, const int ngram_size, const 
                                      Stream& stream) {
   int cur_output_size = output_tokens->size();
   if (ngram_size > cur_output_size) {
-    KLLM_LOG_WARNING <<
-        fmt::format("The no_repeat_ngram_size must be less than the number of tokens output by the Forward. {} < {}",
-                    ngram_size, cur_output_size);
+    KLLM_LOG_WARNING << fmt::format(
+        "The no_repeat_ngram_size must be less than the number of tokens output by the Forward. {} < {}", ngram_size,
+        cur_output_size);
     return;
   }
   if (input_tokens_size == cur_output_size) {
@@ -190,7 +190,7 @@ void Sampler::DecoderNoRepeatNgramProcessor(float* logits, const int ngram_size,
   if (ngram_size > cur_output_size - input_tokens_size) {
     KLLM_LOG_WARNING << fmt::format(
         "The decoder_no_repeat_ngram_size must be less than the number of tokens output by the Forward. {} < {}",
-        ngram_size, cur_output_size-input_tokens_size);
+        ngram_size, cur_output_size - input_tokens_size);
     return;
   } else {
     std::vector<int> sub_ngram(output_tokens->end() - ngram_size, output_tokens->end());

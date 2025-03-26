@@ -64,7 +64,7 @@ CommonWeight<T>::CommonWeight(const ModelConfig& model_config, int rank, std::sh
     KLLM_THROW(fmt::format("Load model config file error."));
   }
   tensor_manager_ = std::make_shared<TensorManager>(rank, weights_map_);
-  quant_weight_slover_ = std::make_shared<QuantWeight<T>>(model_config, rank, context, weights_map_);
+  quant_weight_solver_ = std::make_shared<QuantWeight<T>>(model_config, rank, context, weights_map_);
 
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
@@ -202,7 +202,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
 
     KLLM_LOG_DEBUG << "Start load weight:" << weight_name;
     // filter out some weight
-    if (quant_weight_slover_->FilterOutQuantWeight(tensor_name)) {
+    if (quant_weight_solver_->FilterOutQuantWeight(tensor_name)) {
       continue;
     }
 
@@ -228,7 +228,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
     DataType weight_data_type = weights_loader->GetTensorDataType(weight_name);
 
 #ifdef ENABLE_FP8
-    if (quant_weight_slover_->LoadFp8E4m3Scale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
+    if (quant_weight_solver_->LoadFp8E4m3Scale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
       continue;
     }
 #endif
@@ -290,7 +290,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
 
     STATUS_CHECK_RETURN(PrepareLoadOpMeta(tensor_para_offset, weight_shape, transpose_first, tensor_name));
 
-    if (quant_weight_slover_->LoadQuantWeight(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
+    if (quant_weight_solver_->LoadQuantWeight(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
       continue;
     }
 
@@ -618,6 +618,25 @@ Status CommonWeight<T>::ConvertLmheadTensor() {
 }
 
 template <typename T>
+Status CommonWeight<T>::ConvertNextnProjTensor() {
+  if (pipeline_config_.lower_nextn_layer_idx < static_cast<int>(model_config_.num_layer)) {
+    return Status();
+  }
+
+  for (auto layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
+       ++layer_idx) {
+    const std::string tensor_name = fmt::format("model.layers.{}.eh_proj.weight", layer_idx);
+    const std::string empty_tensor_name = fmt::format("empty_{}", tensor_name);
+    tensor_manager_->CreateTensorWithSameShape(tensor_name, empty_tensor_name);
+    Tensor& transpose_tensor = weights_map_[empty_tensor_name];
+    CommonPermuteWeight(tensor_name, transpose_tensor);
+    GetBlockManager()->FreeContiguous(transpose_tensor.GetBlockId());
+    weights_map_.erase(empty_tensor_name);
+  }
+  return Status();
+}
+
+template <typename T>
 Status CommonWeight<T>::ReshapeQkvTensor() {
   if (!model_config_.use_mla) {
     for (const auto layer_idx : required_layer_idx_.all) {
@@ -743,14 +762,15 @@ void CommonWeight<T>::ProcessWeights() {
     }
   }
 
-  if (quant_weight_slover_->IsEnable()) {
-    quant_weight_slover_->ConvertGroupTensor(hidden_units, inter_size);
+  if (quant_weight_solver_->IsEnable()) {
+    quant_weight_solver_->ConvertGroupTensor(hidden_units, inter_size);
   } else if (model_config_.is_quant &&
              (model_config_.quant_config.method == QUANT_FP8_E4M3 ||
               model_config_.quant_config.method == QUANT_BLOCK_FP8_E4M3) &&
              model_config_.quant_config.is_checkpoint_fp8_serialized) {
     ReshapeQkvTensor();
     ConvertLmheadTensor();
+    ConvertNextnProjTensor();
   } else {  // roll back to common weight slover
     ConvertCommonTensor(hidden_units, inter_size, vocab_size);
   }
@@ -791,14 +811,14 @@ void CommonWeight<T>::ProcessWeights() {
 
   // The chatglm model does not contain up_proj.weight, but its gate_proj.weight includes up_proj.weight.
   // We need chunk them for the convenience of later decoding.
-  if (!quant_weight_slover_->IsEnable() && model_config_.type == "chatglm") {
+  if (!quant_weight_solver_->IsEnable() && model_config_.type == "chatglm") {
     ChunkGateWeight();
   }
 
   if (model_config_.is_quant && model_config_.quant_config.method == QUANT_FP8_E4M3) {
     if (model_config_.quant_config.is_checkpoint_fp8_serialized == false) {
 #ifdef ENABLE_FP8
-      quant_weight_slover_->ConvertFp8E4m3();
+      quant_weight_solver_->ConvertFp8E4m3();
 #else
       KLLM_THROW("Device not support Fp8");
 #endif
@@ -807,7 +827,7 @@ void CommonWeight<T>::ProcessWeights() {
       int num_kv_heads = model_config_.num_key_value_heads;
 #ifdef ENABLE_FP8
       if (!model_config_.quant_config.is_fp8_blockwise) {
-        quant_weight_slover_->BindFp8E4m3Scale(head_num, num_kv_heads);
+        quant_weight_solver_->BindFp8E4m3Scale(head_num, num_kv_heads);
       }
 #else
       KLLM_THROW("Device not support Fp8");

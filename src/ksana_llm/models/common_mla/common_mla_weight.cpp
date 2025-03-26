@@ -34,7 +34,7 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     DataType weight_data_type = weights_loader->GetTensorDataType(weight_name);
     std::vector<size_t> weight_shape = weights_loader->GetTensorShape(weight_name);
 #ifdef ENABLE_FP8
-    if (quant_weight_slover_->LoadMlaFp8E4m3BlockWiseScale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
+    if (quant_weight_solver_->LoadMlaFp8E4m3BlockWiseScale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
       continue;
     }
 #endif
@@ -345,9 +345,9 @@ void CommonMlaWeight<T>::ProcessWeights() {
   if (model_config_.quant_config.is_fp8_blockwise) {
 #ifdef ENABLE_FP8
 #  ifdef ENABLE_FP8_TORCH
-    quant_weight_slover_->ProcessMlaFp8E4m3BlockWiseScaleOfWeight();
+    quant_weight_solver_->ProcessMlaFp8E4m3BlockWiseScaleOfWeight();
 #  endif
-    quant_weight_slover_->BindMlaFp8E4m3BlockWiseScaleOfWeight();
+    quant_weight_solver_->BindMlaFp8E4m3BlockWiseScaleOfWeight();
 #else
     KLLM_THROW("Device not support Fp8");
 #endif

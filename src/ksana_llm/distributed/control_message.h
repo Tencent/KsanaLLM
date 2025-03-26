@@ -25,6 +25,9 @@ struct AllocateLayerRequest {
   uint16_t lower_layer_idx;
   uint16_t upper_layer_idx;
 
+  int16_t lower_nextn_layer_idx;
+  int16_t upper_nextn_layer_idx;
+
   char downstream_host[16];
   uint16_t downstream_port;
 

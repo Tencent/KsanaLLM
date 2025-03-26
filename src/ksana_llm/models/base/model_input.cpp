@@ -8,7 +8,7 @@
 #include <torch/torch.h>
 
 #ifdef ENABLE_CUDA
-#include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/environment.h"
@@ -26,6 +26,10 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   max_batch_size_ = model_config_.max_batch_size;
   max_token_num_ = model_config.max_scheduler_token_num;  // max step token num
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+    KLLM_LOG_INFO << "ModelInput add next n, now layer: " << layer_num_on_node_;
+  }
 
   int head_num = model_config.head_num;
   int tensor_para_size = model_config.tensor_para_size;
@@ -76,6 +80,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   STATUS_CHECK_FAILURE(
       CreateTensor(flexible_offset_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(logits_idx_uint64_tensor, {max_batch_size_}, TYPE_UINT64, rank_, MEMORY_DEVICE));
+  STATUS_CHECK_FAILURE(
+      CreateTensor(nextn_hidden_idx_uint64_tensor, {max_token_num_}, TYPE_UINT64, rank_, MEMORY_DEVICE));
 
   STATUS_CHECK_FAILURE(CreateTensor(cpu_input_refit_tensor.pos_pair_tensor, {input_ids.shape[0], 2}, TYPE_INT64, rank_,
                                     MemoryDevice::MEMORY_HOST));
@@ -193,6 +199,7 @@ ModelInput::~ModelInput() {
   STATUS_CHECK_FAILURE(DestroyTensor(input_length_int32_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(input_prefix_uint64_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(logits_idx_uint64_tensor, rank_));
+  STATUS_CHECK_FAILURE(DestroyTensor(nextn_hidden_idx_uint64_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(rotary_embedding_pos, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(rotary_embedding_mask, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_buffer, rank_));
@@ -246,7 +253,7 @@ void ModelInput::DestroyVLTensors() {
   }
 }
 
-void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs) {
+void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   // NOTE(karlluo): check batch size
   batch_size = forward_reqs.size();
   if (batch_size == 0) {
@@ -265,6 +272,11 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   multi_token_request_num = 0;
   single_token_request_num = 0;
   total_sampling_token_num_ = 0;
+
+  if (run_mode == RunMode::kMain) {
+    input_ids_offsets.assign(1, 0);
+  }
+
   std::vector<int> dst_flexible_kv_cache_id_cpu;
   std::vector<int> src_flexible_kv_cache_id_cpu;
   std::vector<void*> dst_flexible_kv_cache_cpu;
@@ -381,6 +393,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareSingleTokenRequestInputIds(forward_reqs);
 
   PrepareVLRequest(forward_reqs);
+  PrepareNetxnGatherIdx(forward_reqs, run_mode);
 
 #ifdef ENABLE_CUDA
   PrepareCudagraphParams(forward_reqs);
@@ -407,6 +420,32 @@ void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_req
 #endif
     }
   }
+}
+
+void ModelInput::PrepareNetxnGatherIdx(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
+  std::vector<size_t> mtp_hidden_gather_idx;
+  for (size_t i = 0; i < forward_reqs.size(); ++i) {
+    const auto& req = forward_reqs[i];
+    const size_t input_ids_len = req.forwarding_tokens->size() - req.kv_cached_token_num;
+    if (run_mode == RunMode::kMain) {  // record len before nextn
+      input_ids_offsets.emplace_back(input_ids_offsets.back() + input_ids_len);
+    } else {  // calc gather idx while nextn
+      const size_t begin_idx = input_ids_offsets[i];
+      for (size_t idx = begin_idx; idx < begin_idx + input_ids_len; ++idx) {
+        mtp_hidden_gather_idx.emplace_back(idx);
+      }
+    }
+  }
+
+  if (run_mode == RunMode::kMain) {
+    return;
+  }
+
+  nextn_hidden_idx_uint64_tensor.shape = {mtp_hidden_gather_idx.size()};
+  MemcpyAsync(nextn_hidden_idx_uint64_tensor.GetPtr<void>(), mtp_hidden_gather_idx.data(),
+              mtp_hidden_gather_idx.size() * sizeof(decltype(mtp_hidden_gather_idx)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
+  KLLM_LOG_DEBUG << "input_ids_offsets: " << input_ids_offsets << ", mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
 }
 
 #ifdef ENABLE_CUDA
@@ -536,7 +575,7 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
             forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[rank_][base_block_idx];
       }
     }
-    static const char *enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+    static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
     if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
       *kv_cache_block_num = *kv_cache_block_num / 2;
       for (auto& i : block_table_host) {
@@ -869,9 +908,9 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
     if (req.draft_token_num != 0) {
       // In the case of speculative decoding, logits are required for both the last token and the predicted token
       std::iota(logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx,
-                logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx + req.draft_token_num + 1,
-                input_ids_cpu.size() - req.draft_token_num - 1);
-      logits_idx_list_uint64_idx += req.draft_token_num + 1;
+                logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx + req.sampling_token_num,
+                input_ids_cpu.size() - req.sampling_token_num);
+      logits_idx_list_uint64_idx += req.sampling_token_num;
     } else if (req.logits_custom_length > 0) {  // Specify the range of logits required
       use_logits_custom_length = true;
       for (auto [l, r] : req.request_target->at("logits").slice_pos) {
@@ -897,7 +936,6 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
             logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx + single_token_request_num,
             input_ids_cpu.size());
   logits_idx_list_uint64_idx += single_token_request_num;
-
   input_offset_uint64_tensor.shape = {batch_size + 1};
   input_offset_uint64_tensor.dtype = TYPE_UINT64;
   logits_idx_uint64_tensor.shape = {logits_idx_list_uint64.size()};
@@ -919,6 +957,7 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
     const auto& req_input = *(forward_reqs[idx].forwarding_tokens);
     const size_t length = req_input.size();
     input_ids_cpu.emplace_back(req_input.back());
+
     single_token_request_max_tokens = std::max(single_token_request_max_tokens, length);
     input_length_list_int32[idx - multi_token_request_num] = static_cast<int>(length);
     input_offset_list_uint64.push_back(input_offset_list_uint64.back() + 1);

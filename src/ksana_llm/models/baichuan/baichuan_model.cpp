@@ -27,11 +27,6 @@ float* BaichuanModel<T>::GetLogitsPtr() {
 }
 
 template <typename T>
-Tensor BaichuanModel<T>::GetHiddenTensor() {
-  return common_model_->GetHiddenTensor();
-}
-
-template <typename T>
 Status BaichuanModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                  std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   return common_model_->Forward(base_weight, forward_reqs, epilogue, run_mode);

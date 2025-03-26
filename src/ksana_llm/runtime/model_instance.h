@@ -56,9 +56,6 @@ class ModelInstance {
   // Get the base ptr of model's logits buf.
   std::vector<float*> GetLogitsPtr();
 
-  // Get the tensors of model's hidden states.
-  std::vector<Tensor> GetHiddenTensors();
-
   const ModelConfig& GetModelConfig() { return model_config_; }
 
   size_t GetMaxTokenNum() { return model_config_.max_token_num; }
@@ -69,7 +66,11 @@ class ModelInstance {
       Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
       initialized = true;
     }
-    return (pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1);
+    uint32_t layer_num = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+      layer_num += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+    }
+    return layer_num;
   }
 
   void Reset() {

@@ -168,8 +168,8 @@ void ContinuousBatchingStrategy::RecomputeRequest(std::shared_ptr<InferRequest> 
   req->infer_stage = InferStage::STAGE_CONTEXT;
   req->step = 0;
   req->kv_cached_token_num = 0;
-  req->prefix_cache_len = 0;
   req->suggested_draft_num = 0;
+  req->prefix_cache_len = 0;
 }
 
 void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, Status req_status) {
@@ -233,11 +233,11 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
                                   req->accepted_tokens.size());
     // current token has kv_cache
     req->kv_cached_token_num = req->forwarding_tokens.size();
+    req->prefix_cache_len = req->kv_cached_token_num;
 
     // Always update cache manager, even if request is finished.
     Status status = cache_manager_->UpdateRequestTokens(req->req_id, req->forwarding_tokens, req->kv_cached_token_num,
                                                         req->kv_cache_blocks);
-    req->prefix_cache_len = req->kv_cached_token_num;
 
     if (req->forwarding_tokens.size() - req->accepted_tokens.size() < req->output_tokens.size()) {
       // When the request actually needs to calculate Multi-Token, insert the request into the waiting queue.
@@ -358,7 +358,9 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     req->forwarding_tokens_draft_num = req->draft_tokens.size();
     req->sampling_token_num =
         req->logits_custom_length > 0 ? req->logits_custom_length : req->draft_tokens.size() + kStepGenerateTokenNum;
-
+    KLLM_LOG_DEBUG << "forwarding_tokens: " << req->forwarding_tokens << ", kv_cache_num: " << req->kv_cached_token_num
+                   << ", draft_size: " << req->draft_tokens.size()
+                   << ", sampling_token_num: " << req->sampling_token_num;
     total_needed_block_num += cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
     ++it;

@@ -5,6 +5,7 @@
 
 #include <vector>
 
+#include "ksana_llm/models/base/base_model.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/utils/environment.h"
@@ -25,7 +26,7 @@ class ModelInput {
   ~ModelInput();
 
   // Parse forward request.
-  void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs);
+  void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
  private:
   // Prepare the kv cache blocks, in CSR format.
@@ -53,6 +54,7 @@ class ModelInput {
   void CreateVLTensors();
   void DestroyVLTensors();
   void PrepareVLRequest(const std::vector<ForwardRequest>& forward_reqs);
+  void PrepareNetxnGatherIdx(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode);
 
 #ifdef ENABLE_CUDA
   template <typename T>
@@ -60,7 +62,6 @@ class ModelInput {
 
   void PrepareCudagraphParams(const std::vector<ForwardRequest>& forward_reqs);
   void PrepareFlashMla();
-
 #endif
 
 #ifdef ENABLE_ACL
@@ -156,6 +157,8 @@ class ModelInput {
   // than one logit. In the standard case, only the last logit of each request needs to be retrieved
   Tensor logits_idx_uint64_tensor;
 
+  Tensor nextn_hidden_idx_uint64_tensor;
+
   // Input offset sequence and input prefix sequence on the CPU
   // TODO(lijiajieli): The input_offset_list_uint64 is redundant and can potentially be removed, keeping only one
   // instance
@@ -246,6 +249,9 @@ class ModelInput {
   std::vector<int64_t> multi_token_cpu_rotary_mask_;
   std::vector<int64_t> single_token_cpu_rotary_pos_;
   std::vector<int64_t> single_token_cpu_rotary_mask_;
+
+  // for nextn layer(MTP), record input_ids len before nextn layer
+  std::vector<size_t> input_ids_offsets;
 };
 
 }  // namespace ksana_llm

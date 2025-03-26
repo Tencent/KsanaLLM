@@ -161,19 +161,17 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   }
   InvokeMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
       skipped_context_out_ptr, skipped_context_query_ptr, skipped_q_nope_ptr, skipped_q_pe_ptr,
-      skipped_compressed_kv_ptr, skipped_k_pe_ptr, kv_b_nope_proj_weight,
-      v_head_proj_weight, o_proj_weight, kv_b_nope_weight_scale,
-      v_head_weight_scale, o_weight_scale, o_proj_dim, fp8_work_buffer,
-      this->context_->ext->GetCublasHandles()[this->rank_],
-      this->context_->ext->GetCublasLtHandles()[this->rank_], k_list, v_list, context_lens.GetPtr<void>(), max_tokens,
-      this->context_->GetComputeStreams()[this->rank_].Get(), skipped_context_cache_offset_ptr, batch_size,
-      this->num_heads_, this->qk_rope_head_dim_, this->qk_nope_head_dim_, this->kv_lora_rank_, this->v_head_dim_,
-      this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_, this->k_scale_, this->v_scale_,
-      batch_size, skipped_context_rotary_embedding_pos_ptr, skipped_context_rotary_embedding_mask_ptr, total_tokens,
-      this->attn_scale_, this->rotary_embedding_cuda_, workspace.GetPtr<void>(), this->layernorm_eps_,
-      this->use_qk_norm_, input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(),
-      workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr,
-      v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
+      skipped_compressed_kv_ptr, skipped_k_pe_ptr, kv_b_nope_proj_weight, v_head_proj_weight, o_proj_weight,
+      kv_b_nope_weight_scale, v_head_weight_scale, o_weight_scale, o_proj_dim, fp8_work_buffer,
+      this->context_->ext->GetCublasHandles()[this->rank_], this->context_->ext->GetCublasLtHandles()[this->rank_],
+      k_list, v_list, context_lens.GetPtr<void>(), max_tokens, this->context_->GetComputeStreams()[this->rank_].Get(),
+      skipped_context_cache_offset_ptr, batch_size, this->num_heads_, this->qk_rope_head_dim_, this->qk_nope_head_dim_,
+      this->kv_lora_rank_, this->v_head_dim_, this->head_size_, this->num_kv_heads_, this->stride_size_,
+      this->block_token_num_, this->k_scale_, this->v_scale_, batch_size, skipped_context_rotary_embedding_pos_ptr,
+      skipped_context_rotary_embedding_mask_ptr, total_tokens, this->attn_scale_, this->rotary_embedding_cuda_,
+      workspace.GetPtr<void>(), this->layernorm_eps_, this->use_qk_norm_, input_tensors[9].GetPtr<void>(),
+      input_tensors[10].GetPtr<void>(), workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_,
+      qkv_workspace.GetPtr<void>(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
 
   return Status();
 }

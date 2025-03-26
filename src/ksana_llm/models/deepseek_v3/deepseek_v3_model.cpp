@@ -98,6 +98,7 @@ Status DeepSeekV3Model<T>::CommonMlp(const int layer_idx, std::shared_ptr<ksana_
     // Add moe output and share_expert output
     if (model_communicator_) {
       STATUS_CHECK_RETURN(add_layer_->Forward({reduce_buffer_[0], moe_buffer_[0]}, reduce_buffer_));
+
       // DeviceSynchronize();
       // KLLM_LOG_DEBUG <<"";
       // reduce_buffer_[0].SaveToFile(fmt::format("d.{}.final_hidden_states_add", layer_idx));

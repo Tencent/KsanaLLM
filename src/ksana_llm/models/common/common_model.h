@@ -8,6 +8,7 @@
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/base_layer.h"
 #include "ksana_llm/layers/cast_layer.h"
+#include "ksana_llm/layers/concat_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
 #include "ksana_llm/layers/flash_attention_layer.h"
 #include "ksana_llm/layers/group_matmul_layer.h"
@@ -73,8 +74,6 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
 
   float* GetLogitsPtr() override;
 
-  Tensor GetHiddenTensor() override;
-
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
@@ -90,6 +89,8 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
 
   // Execute the forward of specific layers.
   Status LayerForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight);
+
+  Status MultiTokenPredictForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight);
 
   // Execute the lm head, and generate the logits.
   Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs);
@@ -149,6 +150,8 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
   std::shared_ptr<BaseLayer> mlp_up_proj_layer_;
   std::shared_ptr<BaseLayer> mlp_down_proj_layer_;
   std::shared_ptr<BaseLayer> lm_head_proj_layer_;
+  std::shared_ptr<BaseLayer> mtp_concat_layer_;
+  std::shared_ptr<BaseLayer> mtp_proj_layer_;
 
 #ifdef ENABLE_CUDA
   std::shared_ptr<CudaGraphRunner> cudagraph_runner;
@@ -165,6 +168,7 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
 
   // Whether cudagraph is enabled
   bool is_cudagraph_enabled = false;
+  RunMode run_mode_;
 
   size_t qkv_pitch_;
   size_t q_pitch_;
@@ -201,6 +205,7 @@ class __attribute__((visibility("hidden"))) CommonModel : virtual public BaseMod
   std::vector<Tensor> hidden_buffer_0_{1};
   std::vector<Tensor> hidden_buffer_1_{1};
   std::vector<Tensor> residual_buffer_{1};
+  std::vector<Tensor> mtp_hidden_buffer_{1};
   std::vector<Tensor> shared_buffer_{1};
   std::vector<Tensor>& gated_buffer_{shared_buffer_};
   std::vector<Tensor>& reduce_buffer_{shared_buffer_};

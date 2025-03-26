@@ -35,6 +35,7 @@ class CommonWeight : public BaseWeight {
 
   Status ReshapeQkvTensor();
   Status ConvertLmheadTensor();
+  Status ConvertNextnProjTensor();
 
   Status GetModelInfo(const ModelConfig& model_config);
 
@@ -88,7 +89,7 @@ class CommonWeight : public BaseWeight {
 
   std::shared_ptr<TensorManager> tensor_manager_;
 
-  std::shared_ptr<QuantWeight<T>> quant_weight_slover_;
+  std::shared_ptr<QuantWeight<T>> quant_weight_solver_;
 };
 
 }  // namespace ksana_llm

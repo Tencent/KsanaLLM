@@ -20,8 +20,6 @@ class __attribute__((visibility("hidden"))) QwenModel : public BaseModel {
 
   float* GetLogitsPtr();
 
-  Tensor GetHiddenTensor() override;
-
   // Forward model.
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
                  bool epilogue, RunMode run_mode);

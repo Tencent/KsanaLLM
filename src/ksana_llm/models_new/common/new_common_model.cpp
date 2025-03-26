@@ -58,6 +58,9 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   forwarding_context_.perf_profiler_ = GetPerfProfiler();
 
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+  }
 
   vocab_size_ = model_config_.vocab_size;
   vocab_size_pad_ =
@@ -178,9 +181,8 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
         CreateTensor(cpu_tokens_emb_tensor_, {forwarding_context_.model_input_->input_ids.shape[0] * hidden_units},
                      forwarding_context_.model_input_->input_ids.dtype, rank_, MemoryDevice::MEMORY_HOST));
   }
-  forwarding_context_.model_output_ =
-      std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
-                                    model_run_config_.return_hidden_states, max_token_num * hidden_units, weight_type);
+  forwarding_context_.model_output_ = std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
+                                                                    max_token_num * hidden_units, weight_type);
 
   // Model communicator is only required when tp size is greater than 1.
   if (tensor_para_size > 1) {
@@ -236,11 +238,6 @@ template <typename T>
 float* NewCommonModel<T>::GetLogitsPtr() {
   GetBlockManager()->SetDeviceId(rank_);
   return ((Tensor)forwarding_context_.model_output_->logits_tensor).GetPtr<float>();
-}
-
-template <typename T>
-Tensor NewCommonModel<T>::GetHiddenTensor() {
-  return forwarding_context_.model_output_->hidden_states_tensor;
 }
 
 template <typename T>
@@ -391,7 +388,7 @@ void NewCommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer
 template <typename T>
 Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                   std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
-  forwarding_context_.model_input_->ParseFromRequests(forward_reqs);
+  forwarding_context_.model_input_->ParseFromRequests(forward_reqs, run_mode);
 
   // create forward shape tensor
   forwarding_context_.attn_ctx_.forward_shape.shape = {
@@ -414,16 +411,18 @@ Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_w
   // Pass the `use_cache` flag to `flag_tensor_`.
   ((Tensor)forwarding_context_.attn_ctx_.flag_tensor).GetPtr<bool>()[0] = forwarding_context_.model_input_->use_cache;
 
-  if (!epilogue) {
+  if (!epilogue && run_mode == RunMode::kMain) {
     if (context_->IsChief()) {
       LookupEmbedding(base_weight, forward_reqs);
     }
-
     LayerForward(forwarding_context_);
   }
 
   // Invode lm head only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
+    if (run_mode == RunMode::kNextN) {
+      // TODO(lijiajieli): Support MultiTokenPredictForward(base_weight);
+    }
     LmHead(base_weight, forward_reqs);
   }
 
@@ -469,16 +468,8 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
 template <typename T>
 Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                  std::vector<ForwardRequest>& forward_reqs) {
-  // Copy to residual_buffer if in distributed mode and as master node.
+  const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_);
-  if (model_run_config_.return_hidden_states && context_->IsStandalone() && context_->IsChief()) {
-    forwarding_context_.model_output_->hidden_states_tensor.shape = residual_buffer[0].shape;
-    forwarding_context_.model_output_->hidden_states_tensor.dtype = residual_buffer[0].dtype;
-    Memcpy(forwarding_context_.model_output_->hidden_states_tensor.template GetPtr<void>(),
-           residual_buffer[0].template GetPtr<void>(), residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
-  }
-
-  bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
 
   if (is_multi_token_forward) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {

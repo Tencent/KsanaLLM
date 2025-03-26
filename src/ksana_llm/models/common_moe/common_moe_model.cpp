@@ -20,8 +20,10 @@ void CommonMoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
   DataType input_type = weight_type;
   DataType output_type = weight_type;
 
-  std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_layer_idx);
-  if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
+  const bool exist_nextn = pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer);
+  const std::string layer_prefix = fmt::format(
+      "model.layers.{}", exist_nextn ? pipeline_config_.upper_nextn_layer_idx : pipeline_config_.upper_layer_idx);
+  if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx || exist_nextn) {
     moe_layer_ = matmul_layer_factory_->AutoCreateMoeLayer(
         base_weight,
         std::vector<std::string>{layer_prefix + ".mlp.experts.up_gate_proj.weight",
@@ -47,8 +49,10 @@ Status CommonMoeModel<T>::CreateShareProjLayer(std::shared_ptr<BaseWeight>& base
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
 
 #ifdef ENABLE_CUDA
-  std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_layer_idx);
-  if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx) {
+  const bool exist_nextn = pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer);
+  const std::string layer_prefix = fmt::format(
+      "model.layers.{}", exist_nextn ? pipeline_config_.upper_nextn_layer_idx : pipeline_config_.upper_layer_idx);
+  if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx || exist_nextn) {
     share_expert_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
         base_weight, layer_prefix + ".mlp.shared_expert.gate_proj.weight", weight_type, input_type, output_type, {});
 

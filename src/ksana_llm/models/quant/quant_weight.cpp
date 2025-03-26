@@ -55,9 +55,33 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   tensor_para_size_ = model_config.tensor_para_size;
   weight_data_type_ = model_config.weight_data_type;
 
-  Singleton<Environment>::GetInstance()->GetPipelineConfig(quant_pipeline_config_);
-  KLLM_LOG_INFO << "QuantWeight IsChief:" << context_->IsChief() << ", layer:["
-                << quant_pipeline_config_.lower_layer_idx << ", " << quant_pipeline_config_.upper_layer_idx << "].";
+  PipelineConfig pipeline_config;
+  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
+
+  // extract required layer idx
+  for (auto idx = pipeline_config.lower_layer_idx; idx <= pipeline_config.upper_layer_idx; ++idx) {
+    required_layer_idx_.all.emplace(idx);
+  }
+  KLLM_LOG_INFO << "QuantWeight IsChief:" << context_->IsChief() << ", layer:[" << pipeline_config.lower_layer_idx
+                << ", " << pipeline_config.upper_layer_idx << "].";
+
+  // add nextn predict layers
+  if (static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
+    for (auto idx = pipeline_config.lower_nextn_layer_idx; idx <= pipeline_config.upper_nextn_layer_idx; ++idx) {
+      required_layer_idx_.all.emplace(idx);
+    }
+    KLLM_LOG_INFO << "QuantWeight IsChief:" << context_->IsChief() << ", nextn layer:["
+                  << pipeline_config.lower_nextn_layer_idx << ", " << pipeline_config.upper_nextn_layer_idx << "].";
+  }
+
+  // extract dense and moe layer idx
+  for (const auto idx : required_layer_idx_.all) {
+    if (!model_config_.is_moe || idx < model_config_.moe_config.first_k_dense_replace) {
+      required_layer_idx_.dense.emplace(idx);
+    } else {
+      required_layer_idx_.moe.emplace(idx);
+    }
+  }
 }
 
 template <typename T>
@@ -482,8 +506,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
     needed_slove_weights_name.push_back("g_idx");
   }
   for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
-    for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-         ++layer_idx) {
+    for (const auto layer_idx : required_layer_idx_.all) {
       std::string q_name = fmt::format("model.layers.{}.self_attn.q_proj.{}", layer_idx, needed_slove_weight_name);
       std::string k_name = fmt::format("model.layers.{}.self_attn.k_proj.{}", layer_idx, needed_slove_weight_name);
       std::string v_name = fmt::format("model.layers.{}.self_attn.v_proj.{}", layer_idx, needed_slove_weight_name);
@@ -523,8 +546,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
     needed_slove_weights_name = {"self_attn.query_key_value", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
                                  "mlp.down_proj"};
     for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
-      for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-           ++layer_idx) {
+      for (const auto layer_idx : required_layer_idx_.all) {
         std::string scales_name = fmt::format("model.layers.{}.{}.scales", layer_idx, needed_slove_weight_name);
         std::string qzeros_name = fmt::format("model.layers.{}.{}.qzeros", layer_idx, needed_slove_weight_name);
         std::string zeros_name = fmt::format("model.layers.{}.{}.zeros", layer_idx, needed_slove_weight_name);
@@ -560,8 +582,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
   needed_slove_weights_name = {"self_attn.query_key_value", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
                                "mlp.down_proj"};
   for (std::string& needed_slove_weight_name : needed_slove_weights_name) {
-    for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-         ++layer_idx) {
+    for (const auto layer_idx : required_layer_idx_.all) {
       std::string qweight_name = fmt::format("model.layers.{}.{}.qweight", layer_idx, needed_slove_weight_name);
       std::string scales_name = fmt::format("model.layers.{}.{}.scales", layer_idx, needed_slove_weight_name);
       std::string zeros_name = fmt::format("model.layers.{}.{}.zeros", layer_idx, needed_slove_weight_name);
@@ -680,8 +701,7 @@ Status QuantWeight<T>::ConvertFp8E4m3() {
   GetBlockManager()->SetDeviceId(rank_);
   std::vector<std::string> names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight",
                                     ".self_attn.o_proj.weight", ".self_attn.query_key_value.weight"};
-  for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-       ++layer_idx) {
+  for (const auto layer_idx : required_layer_idx_.all) {
     for (auto name : names) {
       std::string weight_name = "model.layers." + std::to_string(layer_idx) + name;
       STATUS_CHECK_RETURN(ConvertFp8E4m3Tensor(weight_name, quant_type));
@@ -976,8 +996,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
   size_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
   size_t v_head_dim = model_config_.mla_config.v_head_dim;
   size_t head_num_tp = DivRoundUp(model_config_.head_num, tensor_para_size_);
-  for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-       ++layer_idx) {
+  for (const auto layer_idx : required_layer_idx_.all) {
     // Process q_b_proj
     std::string weight_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_proj.weight";
     std::string weight_scale_name =
@@ -1193,8 +1212,7 @@ Status QuantWeight<T>::BindFp8E4m3Scale(const int num_heads, const int num_kv_he
 
 template <typename T>
 Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
-  for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-       ++layer_idx) {
+  for (const auto layer_idx : required_layer_idx_.all) {
     std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
     std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale";
     std::string input_scale_name = "model.layers." + std::to_string(layer_idx) + name + "input_scale";
@@ -1227,31 +1245,23 @@ template <typename T>
 Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
   GetBlockManager()->SetDeviceId(rank_);
   // KLLM_LOG_INFO << "Start binding mla scale";
-  std::vector<std::string> names = {".self_attn.q_a_proj.",
-                                    ".self_attn.q_b_nope_proj.",
-                                    ".self_attn.q_b_rope_proj.",
-                                    ".self_attn.kv_a_lora_proj.",
-                                    ".self_attn.kv_a_rope_proj.",
-                                    ".self_attn.kv_b_nope_proj.",
-                                    ".self_attn.v_head_proj.",
-                                    ".self_attn.o_proj.",
-                                    ".mlp.gate_proj.",
-                                    ".mlp.up_proj.",
-                                    ".mlp.down_proj."};
-  int max_layer_idx = quant_pipeline_config_.upper_layer_idx;
+  const std::vector<std::string> names = {".self_attn.q_a_proj.",
+                                          ".self_attn.q_b_nope_proj.",
+                                          ".self_attn.q_b_rope_proj.",
+                                          ".self_attn.kv_a_lora_proj.",
+                                          ".self_attn.kv_a_rope_proj.",
+                                          ".self_attn.kv_b_nope_proj.",
+                                          ".self_attn.v_head_proj.",
+                                          ".self_attn.o_proj.",
+                                          ".mlp.gate_proj.",
+                                          ".mlp.up_proj.",
+                                          ".mlp.down_proj."};
   for (auto name : names) {
-    if (name.find(".mlp.") != std::string::npos && model_config_.moe_config.first_k_dense_replace != 0) {
-      if ((model_config_.moe_config.first_k_dense_replace - 1) >= quant_pipeline_config_.lower_layer_idx &&
-          (model_config_.moe_config.first_k_dense_replace - 1) <= quant_pipeline_config_.upper_layer_idx) {
-        max_layer_idx = (model_config_.moe_config.first_k_dense_replace - 1);
-      }
-      if ((model_config_.moe_config.first_k_dense_replace - 1) < quant_pipeline_config_.lower_layer_idx) {
-        break;
-      }
-    }
-    for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= max_layer_idx; ++layer_idx) {
-      std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
-      std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale_inv";
+    const auto& layer_range =
+        name.find(".mlp.") == std::string::npos ? required_layer_idx_.all : required_layer_idx_.dense;
+    for (const auto layer_idx : layer_range) {
+      const std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
+      const std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale_inv";
       if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
         // KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
         weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
@@ -1267,26 +1277,18 @@ template <typename T>
 Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
   GetBlockManager()->SetDeviceId(rank_);
   // KLLM_LOG_INFO << "Start binding mla scale";
-  std::vector<std::string> names = {".mlp.shared_expert.gate_proj.", ".mlp.shared_expert.up_proj.",
-                                    ".mlp.shared_expert.down_proj.", ".mlp.experts.down_proj.",
-                                    ".mlp.experts.up_gate_proj."};
-  int min_layer_idx = quant_pipeline_config_.lower_layer_idx;
-  if (model_config_.moe_config.first_k_dense_replace >= quant_pipeline_config_.lower_layer_idx &&
-      model_config_.moe_config.first_k_dense_replace <= quant_pipeline_config_.upper_layer_idx) {
-    min_layer_idx = model_config_.moe_config.first_k_dense_replace;
-  }
-
-  if (model_config_.moe_config.first_k_dense_replace <= (size_t)quant_pipeline_config_.upper_layer_idx) {
-    for (auto name : names) {
-      for (int layer_idx = min_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx; ++layer_idx) {
-        std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
-        std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale_inv";
-        if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
-          KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
-          weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
-        } else {
-          KLLM_THROW("Bind error: Not find scale: " + weight_scale_name);
-        }
+  const std::vector<std::string> names = {".mlp.shared_expert.gate_proj.", ".mlp.shared_expert.up_proj.",
+                                          ".mlp.shared_expert.down_proj.", ".mlp.experts.down_proj.",
+                                          ".mlp.experts.up_gate_proj."};
+  for (auto name : names) {
+    for (const auto layer_idx : required_layer_idx_.moe) {
+      const std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
+      const std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale_inv";
+      if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
+        KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
+        weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
+      } else {
+        KLLM_THROW("Bind error: Not find scale: " + weight_scale_name);
       }
     }
   }
@@ -1296,8 +1298,7 @@ Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
 template <typename T>
 Status QuantWeight<T>::BindFp8E4m3ScaleOfQkvWeight(const std::string& name, const int num_heads,
                                                    const int num_kv_heads) {
-  for (int layer_idx = quant_pipeline_config_.lower_layer_idx; layer_idx <= quant_pipeline_config_.upper_layer_idx;
-       ++layer_idx) {
+  for (const auto layer_idx : required_layer_idx_.all) {
     std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
     std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale";
     std::string input_scale_name = "model.layers." + std::to_string(layer_idx) + name + "input_scale";

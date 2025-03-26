@@ -298,14 +298,19 @@ void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
 
 size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                        const BlockManagerConfig &block_manager_config) {
-  size_t node_layer_num = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
-  size_t token_size =
-      node_layer_num * (model_config.num_key_value_heads / model_config.tensor_para_size) * model_config.size_per_head;
-  size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
-  size_t block_dtype_size = 0ul;
-  block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
+  const bool predict_nextn =
+      static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
+  const size_t node_nextn_layer_num =
+      predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
+  const size_t node_layer_num =
+      pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
 
-  size_t cache_block_size = token_size * block_token_num * 2 * block_dtype_size;
+  const size_t token_size =
+      node_layer_num * (model_config.num_key_value_heads / model_config.tensor_para_size) * model_config.size_per_head;
+  const size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
+  const size_t block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
+
+  const size_t cache_block_size = token_size * block_token_num * 2 * block_dtype_size;
   KLLM_LOG_INFO << fmt::format("Init block num for key or value: ({} / {}) * ({} / {}) * {} = {}", node_layer_num, 1,
                                model_config.num_key_value_heads, model_config.tensor_para_size,
                                model_config.size_per_head, token_size);
@@ -319,16 +324,20 @@ size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const Pi
 
 size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                            const BlockManagerConfig &block_manager_config) {
-  size_t node_layer_num = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
+  const bool predict_nextn =
+      static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
+  const size_t node_nextn_layer_num =
+      predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
+  const size_t node_layer_num =
+      pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
 
   // For MLA, compressed of kv-cache is (kv_lora_rank + qk_rope_head_dim), and it have only one head.
-  size_t token_size =
+  const size_t token_size =
       node_layer_num * (model_config.mla_config.kv_lora_rank + model_config.mla_config.qk_rope_head_dim);
-  size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
-  size_t block_dtype_size = 0ul;
-  block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
+  const size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
+  const size_t block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
 
-  size_t cache_block_size = token_size * block_token_num * block_dtype_size;
+  const size_t cache_block_size = token_size * block_token_num * block_dtype_size;
   KLLM_LOG_INFO << fmt::format(
       "Init cache block size, node_layer_num:{}, kv_lora_rank:{}, qk_rope_head_dim:{}, block_token_num:{}, "
       "cache_block_size:{}.",
@@ -755,8 +764,10 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
   model_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
   model_config.max_batch_size = batch_scheduler_config_.max_batch_size;
   model_config.max_scheduler_token_num = batch_scheduler_config_.max_step_tokens;
-  model_config.k_scales = std::vector<float>(model_config.num_layer, 1.0f);  // default k scale value
-  model_config.v_scales = std::vector<float>(model_config.num_layer, 1.0f);  // default v scale value
+  model_config.k_scales = std::vector<float>(model_config.num_layer + model_config.num_nextn_predict_layers,
+                                             1.0f);  // default k scale value
+  model_config.v_scales = std::vector<float>(model_config.num_layer + model_config.num_nextn_predict_layers,
+                                             1.0f);  // default v scale value
   model_configs_[model_config.name] = model_config;
 
   KLLM_LOG_DEBUG << fmt::format("Load model {} from config file: {} success.", model_config.name, model_config.path);

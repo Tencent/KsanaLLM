@@ -227,69 +227,49 @@ Status LlmRuntime::RunSerially(
   return result_status;
 }
 
-void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+template <typename T>
+void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<T>>& reqs) {
   // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
   // the requests are first sorted to utilize contiguous space for accelerated inference.
   // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
-  std::sort(reqs.begin(), reqs.end(),
-            [](const std::shared_ptr<InferRequest>& a, const std::shared_ptr<InferRequest>& b) {
-              int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
-              int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
-              if (a_token_num != b_token_num) {
-                return a_token_num > b_token_num;
-              }
-              if (a->kv_cached_token_num != b->kv_cached_token_num) {
-                return a->kv_cached_token_num < b->kv_cached_token_num;
-              }
-              return a->req_id < b->req_id;
-            });
+  std::sort(reqs.begin(), reqs.end(), [](const auto& a, const auto& b) {
+    const int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
+    const int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
+    if (a_token_num != b_token_num) {
+      return a_token_num > b_token_num;
+    }
+    if (a->kv_cached_token_num != b->kv_cached_token_num) {
+      return a->kv_cached_token_num < b->kv_cached_token_num;
+    }
+    return a->req_id < b->req_id;
+  });
 }
 
-void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<WorkerInferRequest>>& reqs) {
-  // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
-  // the requests are first sorted to utilize contiguous space for accelerated inference.
-  // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
-  std::sort(reqs.begin(), reqs.end(),
-            [](const std::shared_ptr<WorkerInferRequest>& a, const std::shared_ptr<WorkerInferRequest>& b) {
-              int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
-              int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
-              if (a_token_num != b_token_num) {
-                return a_token_num > b_token_num;
-              }
-              if (a->kv_cached_token_num != b->kv_cached_token_num) {
-                return a->kv_cached_token_num < b->kv_cached_token_num;
-              }
-              return a->req_id < b->req_id;
-            });
-}
-
-Status LlmRuntime::Forward(std::vector<std::shared_ptr<InferRequest>>& reqs, bool epilogue) {
+Status LlmRuntime::Forward(std::vector<std::shared_ptr<InferRequest>>& reqs, bool epilogue, RunMode run_mode) {
   std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
   BuildForwardRequests(reqs, grouped_reqs);
-
-  return AuxForward(grouped_reqs, epilogue);
+  return AuxForward(grouped_reqs, epilogue, run_mode);
 }
 
 Status LlmRuntime::Forward(std::vector<std::shared_ptr<WorkerInferRequest>>& reqs, bool epilogue) {
   std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
   BuildForwardRequests(reqs, grouped_reqs);
-
   return AuxForward(grouped_reqs, epilogue);
 }
 
 Status LlmRuntime::AuxForward(
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs,
-    bool epilogue) {
+    bool epilogue, RunMode run_mode) {
   // context decode and decode run serially in single thread
   if (context_->IsRunContextDecodeAndDecodeSerially()) {
     // Wait all instances done and check status.
-    return RunSerially(grouped_reqs, epilogue);
+    return RunSerially(grouped_reqs, epilogue, run_mode);
   }
 
   std::vector<std::vector<std::future<Status>>> results;
   for (auto& [model_inst, stage_vec_reqs] : grouped_reqs) {
     for (auto& [stage, vec_req] : stage_vec_reqs) {
-      results.push_back(model_inst->ForwardAsync(worker_group_, stage, vec_req, epilogue));
+      results.push_back(model_inst->ForwardAsync(worker_group_, stage, vec_req, epilogue, run_mode));
     }
   }
 
@@ -392,6 +372,7 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
       }
       ++draft_hit_num;
     }
+    KLLM_LOG_DEBUG << "draft accepted: " << draft_hit_num << " / " << req->draft_tokens.size();
     req->accepted_tokens.swap(draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);
     req->generated_token = req->sampling_result_tokens[draft_hit_num];  // only kStepGenerateTokenNum(1) token now
@@ -400,65 +381,51 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
   }
 }
 
-void LlmRuntime::HiddenStateFilter(std::vector<std::shared_ptr<InferRequest>>& reqs) {
-  size_t buf_offset_in_bytes = 0;
-  for (auto& req : reqs) {
-    // hidden_states do not contain kvcache tokens, shape: [result_tokens_size, hidden_size]
-    auto hidden_tesnors = req->GetHiddenTensors();
-    KLLM_CHECK_WITH_INFO(hidden_tesnors.size() == 1, "only one model instance now");
-    Tensor& hidden_tesnor = hidden_tesnors[0];
-    auto dtype_bytes = GetTypeSize(hidden_tesnor.dtype);
-    KLLM_CHECK_WITH_INFO(hidden_tesnor.shape.size() == 2,
-                         FormatStr("hidden_tesnor(shape size=%d) must be 2d tensor", hidden_tesnor.shape.size()));
-    int hidden_size = hidden_tesnor.shape[1];
-
-    size_t result_tokens_size = req->forwarding_tokens.size() - req->kv_cached_token_num;
-    size_t accepted_tokens_size = req->accepted_tokens.size();
-    size_t save_hidden_tokens = accepted_tokens_size + 1 /*always has one generated token*/;
-    KLLM_CHECK_WITH_INFO(
-        accepted_tokens_size < result_tokens_size,
-        FormatStr("accepted_tokens_size=%d must < result_tokens_size=%d", accepted_tokens_size, result_tokens_size));
-
-    size_t total_bytes = hidden_tesnor.GetTotalBytes();
-    KLLM_CHECK_WITH_INFO(buf_offset_in_bytes + save_hidden_tokens * hidden_size * dtype_bytes <= total_bytes,
-                         FormatStr("req buffer total size must <= (total_bytes=%d): buf_offset_in_bytes=%d, "
-                                   "save_hidden_tokens=%d, hidden_size=%d, dtype_bytes=%d",
-                                   total_bytes, buf_offset_in_bytes, save_hidden_tokens, hidden_size, dtype_bytes));
-    // get the accepted hidden to the result buffer
-    void* current_ptr_offset = hidden_tesnor.template GetPtr<void>() + buf_offset_in_bytes;
-    std::vector<size_t> accepted_hidden_states_shape = {save_hidden_tokens, static_cast<size_t>(hidden_size)};
-    Tensor accepted_hidden_states(hidden_tesnor.device, hidden_tesnor.dtype, accepted_hidden_states_shape,
-                                  current_ptr_offset, {hidden_size}, hidden_tesnor.data_format);
-
-    req->accepted_hidden_states = accepted_hidden_states;
-    buf_offset_in_bytes += result_tokens_size * hidden_size * dtype_bytes;
+Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, const bool epilogue) {
+  if (!batch_schedule_config_.enable_mtp_module || !context_->IsChief()) {
+    return Status();
   }
-}
 
-Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs) {
-  std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
-  BuildForwardRequests(reqs, grouped_reqs);
-  constexpr bool epilogue = false;
+  std::vector<int> first_tokens(reqs.size());  // store req first token
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    auto& req = reqs[i];
+    auto mtp_forward_token = req->GetVerifiedTokens();
+    first_tokens[i] = mtp_forward_token.front();
+    mtp_forward_token.erase(mtp_forward_token.begin());
 
-  return RunSerially(grouped_reqs, epilogue, RunMode::kNextN);
+    req->forwarding_tokens = std::move(mtp_forward_token);
+    req->forwarding_tokens_draft_num = req->accepted_tokens.size();  // already removed wrong token
+    req->sampling_token_num = kStepGenerateTokenNum;
+  }
+
+  ReorderInferRequests(reqs);
+  Forward(reqs, epilogue, RunMode::kNextN);
+  Sampling(reqs);
+
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    auto& req = reqs[i];
+    req->forwarding_tokens.resize(req->forwarding_tokens.size() - kStepGenerateTokenNum);
+    req->forwarding_tokens.insert(req->forwarding_tokens.begin(), first_tokens[i]);
+    req->draft_tokens.mtp = std::move(req->sampling_result_tokens);
+  }
+  return Status();
 }
 
 void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+  if (draft_generator_ == nullptr) {
+    return;
+  }
+
   for (auto& req : reqs) {
-    // generate draft by trie
-    if (draft_generator_ != nullptr) {
-      std::vector<int> tokens;
-      tokens.reserve(req->forwarding_tokens.size() - req->forwarding_tokens_draft_num + req->accepted_tokens.size() +
-                     1 /*generated_token*/ + req->draft_tokens.mtp.size());
-
-      tokens.insert(tokens.end(), req->forwarding_tokens.begin(),
-                    req->forwarding_tokens.end() - req->forwarding_tokens_draft_num);
-      tokens.insert(tokens.end(), req->accepted_tokens.begin(), req->accepted_tokens.end());
-      tokens.push_back(req->generated_token);
-      tokens.insert(tokens.end(), req->draft_tokens.mtp.begin(), req->draft_tokens.mtp.end());
-
-      draft_generator_->GenerateDraft(tokens, req->step, req->suggested_draft_num, req->draft_tokens.trie);
-    }
+    std::vector<int> tokens;
+    tokens.reserve(req->forwarding_tokens.size() - req->forwarding_tokens_draft_num + req->accepted_tokens.size() +
+                   kStepGenerateTokenNum + req->draft_tokens.mtp.size());
+    tokens.insert(tokens.end(), req->forwarding_tokens.begin(),
+                  req->forwarding_tokens.end() - req->forwarding_tokens_draft_num);
+    tokens.insert(tokens.end(), req->accepted_tokens.begin(), req->accepted_tokens.end());
+    tokens.emplace_back(req->generated_token);
+    tokens.insert(tokens.end(), req->draft_tokens.mtp.begin(), req->draft_tokens.mtp.end());
+    draft_generator_->GenerateDraft(tokens, req->step, req->suggested_draft_num, req->draft_tokens.trie);
   }
 }
 
@@ -517,10 +484,7 @@ Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
   if (context_->IsStandalone() || epilogue) {
     Sampling(schedule_output->running_reqs);
     DraftTokenFilter(schedule_output->running_reqs);
-    if (batch_schedule_config_.enable_mtp_module) {
-      HiddenStateFilter(schedule_output->running_reqs);
-      MTPForward(schedule_output->running_reqs);
-    }
+    MTPForward(schedule_output->running_reqs, epilogue);
     GenerateDraftToken(schedule_output->running_reqs);
   }
 

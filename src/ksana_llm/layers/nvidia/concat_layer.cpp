@@ -27,8 +27,10 @@ Status ConcatLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::ve
     if (i == concat_dim) {
       continue;
     }
-    KLLM_CHECK_WITH_INFO(input_a.shape[i] == input_b.shape[i],
-                         "The shapes of all dimensions except the concatenation dimension must be identical.");
+    KLLM_CHECK_WITH_INFO(
+        input_a.shape[i] == input_b.shape[i],
+        fmt::format("The shapes of all dimensions except the concatenation dimension must be identical. {} vs {}",
+                    input_a.ToString(), input_b.ToString()));
   }
 
   output.dtype = input_a.dtype;

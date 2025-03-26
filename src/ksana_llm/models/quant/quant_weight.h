@@ -117,8 +117,9 @@ class QuantWeight {
 
   int tensor_para_size_ = 1;
 
-  // The pipeline config, load necessary layers only.
-  PipelineConfig quant_pipeline_config_;
+  struct {
+    std::unordered_set<int16_t> all, moe, dense;
+  } required_layer_idx_;
 
   // weight is quantized in checkpoint
   bool enable_ = false;

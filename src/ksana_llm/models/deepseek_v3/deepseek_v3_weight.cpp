@@ -54,8 +54,7 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
     // "qk_nope_head_dim": 128,
     // "qk_rope_head_dim": 64,
     // "v_head_dim": 128,
-    for (size_t layer_idx = (size_t)pipeline_config_.lower_layer_idx;
-         layer_idx <= (size_t)pipeline_config_.upper_layer_idx; ++layer_idx) {
+    for (const auto layer_idx : required_layer_idx_.all) {
       // // W_QR
       // Tensor q_b_rope_proj_weight =
       //     weights_map_[fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", layer_idx)]; // (2048, 1024)
@@ -88,10 +87,10 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
         q = q_b_lora_proj_weight.shape[1];
         h = attn_o_proj_weight.shape[0];
         is_dequant = "_dequant";
-        q_b_lora_proj_weight = quant_weight_slover_->DequantMlaFp8E4m3BlockWiseTensor(q_b_lora_proj_name);
-        kv_b_nope_proj_weight = quant_weight_slover_->DequantMlaFp8E4m3BlockWiseTensor(kv_b_nope_proj_name);
-        v_head_proj_weight = quant_weight_slover_->DequantMlaFp8E4m3BlockWiseTensor(v_head_proj_name);
-        attn_o_proj_weight = quant_weight_slover_->DequantMlaFp8E4m3BlockWiseTensor(attn_o_proj_name);
+        q_b_lora_proj_weight = quant_weight_solver_->DequantMlaFp8E4m3BlockWiseTensor(q_b_lora_proj_name);
+        kv_b_nope_proj_weight = quant_weight_solver_->DequantMlaFp8E4m3BlockWiseTensor(kv_b_nope_proj_name);
+        v_head_proj_weight = quant_weight_solver_->DequantMlaFp8E4m3BlockWiseTensor(v_head_proj_name);
+        attn_o_proj_weight = quant_weight_solver_->DequantMlaFp8E4m3BlockWiseTensor(attn_o_proj_name);
         transpose_matrix = true;
       }
       std::string w_q_uk_name = fmt::format("model.layers.{}.self_attn.w_q_uk.weight", layer_idx);
@@ -115,8 +114,8 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
         std::swap(w_uv_o_weight.shape[0], w_uv_o_weight.shape[1]);
         // w_q_uk_weight.SaveToFile("d.w_q_uk_d");
         // w_uv_o_weight.SaveToFile("d.w_uv_o_d");
-        Tensor quant_w_q_uk_weight = quant_weight_slover_->QuantMlaFp8E4m3BlockWiseTensor(w_q_uk_name);
-        Tensor quant_w_uv_o_weight = quant_weight_slover_->QuantMlaFp8E4m3BlockWiseTensor(w_uv_o_name);
+        Tensor quant_w_q_uk_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_q_uk_name);
+        Tensor quant_w_uv_o_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_uv_o_name);
         for (auto it = weights_map_.begin(); it != weights_map_.end();) {
           if (it->first.find(is_dequant) != std::string::npos) {
             GetBlockManager()->FreeContiguous(it->second.GetBlockId());

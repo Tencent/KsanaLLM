@@ -72,11 +72,10 @@ std::string TensorT<T>::ToString() const {
 template <int T>
 std::string TensorT<T>::GetNumpyType() const {
   static const std::unordered_map<DataType, std::string> type_map{
-      {TYPE_INVALID, "x"}, {TYPE_BOOL, "?"},    {TYPE_BYTES, "b"},   {TYPE_UINT8, "u1"},
-      {TYPE_UINT16, "u2"}, {TYPE_UINT32, "u4"}, {TYPE_UINT64, "u8"}, {TYPE_POINTER, "u8"},
-      {TYPE_INT8, "i1"},   {TYPE_INT16, "i2"},  {TYPE_INT32, "i4"},  {TYPE_INT64, "i8"},
-      {TYPE_FP16, "f2"},   {TYPE_BF16, "f4"},   {TYPE_FP32, "f4"},   {TYPE_FP64, "f8"},
-      {TYPE_FP8_E4M3, "f4"}, {TYPE_FP8_E5M2, "f4"}};
+      {TYPE_INVALID, "x"}, {TYPE_BOOL, "?"},      {TYPE_BYTES, "b"},    {TYPE_UINT8, "u1"}, {TYPE_UINT16, "u2"},
+      {TYPE_UINT32, "u4"}, {TYPE_UINT64, "u8"},   {TYPE_POINTER, "u8"}, {TYPE_INT8, "i1"},  {TYPE_INT16, "i2"},
+      {TYPE_INT32, "i4"},  {TYPE_INT64, "i8"},    {TYPE_FP16, "f2"},    {TYPE_BF16, "f4"},  {TYPE_FP32, "f4"},
+      {TYPE_FP64, "f8"},   {TYPE_FP8_E4M3, "f4"}, {TYPE_FP8_E5M2, "f4"}};
   return type_map.count(dtype) ? type_map.at(dtype) : "x";
 }
 
@@ -102,14 +101,14 @@ c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type) {
     case TYPE_UINT8:
       torch_type = torch::kUInt8;
       break;
-#ifdef ENABLE_FP8_TORCH
+#  ifdef ENABLE_FP8_TORCH
     case TYPE_FP8_E4M3:
       torch_type = torch::kFloat8_e4m3fn;
       break;
     case TYPE_FP8_E5M2:
       torch_type = torch::kFloat8_e5m2;
       break;
-#endif
+#  endif
 #endif
     default:
       break;
@@ -134,48 +133,80 @@ void CastToFloat32Cpu(void* input, size_t len, const DataType& data_type, const 
 
 template <int T>
 void TensorT<T>::Fill(float f) {
-    DeviceSynchronize();
-    int device_rank;
-    GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
-    auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype));
-    void* tensor_data_ptr = GetPtr<void>();
-    torch::Tensor cast_tensor = torch::from_blob(tensor_data_ptr, {GetElementNumber()}, options);
-    cast_tensor.fill_(f);
-    DeviceSynchronize();
+  DeviceSynchronize();
+  int device_rank;
+  GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype));
+  void* tensor_data_ptr = GetPtr<void>();
+  torch::Tensor cast_tensor = torch::from_blob(tensor_data_ptr, {GetElementNumber()}, options);
+  cast_tensor.fill_(f);
+  DeviceSynchronize();
 }
 
 template <int T>
 void TensorT<T>::AssignFromVector(const std::vector<float>& f_vector) {
-    DeviceSynchronize();
-    int device_rank;
-    GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
+  DeviceSynchronize();
+  int device_rank;
+  GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
 
-    // 检查向量长度与Tensor元素数量是否匹配
-    if (f_vector.size() != GetElementNumber()) {
-      KLLM_LOG_ERROR << "Vector size does not match tensor element count";
-      return;
+  // 检查向量长度与Tensor元素数量是否匹配
+  if (f_vector.size() != GetElementNumber()) {
+    KLLM_LOG_ERROR << "Vector size does not match tensor element count";
+    return;
+  }
+
+  // 创建CPU端的Tensor并拷贝数据
+  torch::Tensor cpu_tensor =
+      torch::from_blob(const_cast<float*>(f_vector.data()), {static_cast<int64_t>(f_vector.size())}, torch::kFloat32);
+
+  // 创建目标GPU Tensor的options
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype));
+
+  // 将数据拷贝到GPU Tensor
+  void* tensor_data_ptr = GetPtr<void>();
+  torch::Tensor gpu_tensor = torch::from_blob(tensor_data_ptr, {GetElementNumber()}, options);
+  gpu_tensor.copy_(cpu_tensor.to(options.device()));
+
+  DeviceSynchronize();
+}
+
+template <int T>
+void TensorT<T>::Print(const std::string& name) const {
+  std::vector<float> cpu_fp32_data(GetElementNumber());
+  DeviceSynchronize();
+  CastToFloat32Cpu(GetPtr<void>(), GetElementNumber(), dtype, device, reinterpret_cast<void*>(cpu_fp32_data.data()));
+  if (shape.size() != 2) {
+    KLLM_LOG_DEBUG << "Tensor::Print shape(" << shape << ") not support now";
+    return;
+  }
+  const size_t row = shape[0], col = shape[1];
+  bool row_skip = false, col_skip = false;
+  std::string result = ToString();
+  result += ", name = <" + name + "> data: \n";
+  constexpr size_t kShowNum = 3;
+  for (size_t i = 0; i < row; ++i) {
+    if (i >= kShowNum && i < row - kShowNum) {
+      if (!row_skip) {
+        row_skip = true;
+        result += "...\n";
+      }
+      continue;
     }
 
-    // 创建CPU端的Tensor并拷贝数据
-    torch::Tensor cpu_tensor = torch::from_blob(
-        const_cast<float*>(f_vector.data()),
-        {static_cast<int64_t>(f_vector.size())},
-        torch::kFloat32);
-
-    // 创建目标GPU Tensor的options
-    auto options = torch::TensorOptions()
-        .device(torch::kCUDA, device_rank)
-        .dtype(GetTorchTypeFromDataType(dtype));
-
-    // 将数据拷贝到GPU Tensor
-    void* tensor_data_ptr = GetPtr<void>();
-    torch::Tensor gpu_tensor = torch::from_blob(
-        tensor_data_ptr,
-        {GetElementNumber()},
-        options);
-    gpu_tensor.copy_(cpu_tensor.to(options.device()));
-
-    DeviceSynchronize();
+    for (size_t j = 0; j < col; ++j) {
+      if (j >= kShowNum && j < col - kShowNum) {
+        if (!col_skip) {
+          col_skip = true;
+          result += " ... ";
+        }
+        continue;
+      }
+      result += std::to_string(cpu_fp32_data[i * col + j]) + ", ";
+    }
+    col_skip = false;
+    result += "\n";
+  }
+  KLLM_LOG_DEBUG << result;
 }
 
 template <int T>

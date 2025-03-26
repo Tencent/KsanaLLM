@@ -14,7 +14,7 @@ namespace ksana_llm {
 class ModelOutput {
  public:
   ModelOutput(size_t max_batch_size, size_t vocab_size, int rank, std::shared_ptr<Context> context,
-              bool return_hidden_states, size_t max_hidden_buffer_size, const DataType hidden_dtype);
+              size_t max_hidden_buffer_size, const DataType hidden_dtype);
   ~ModelOutput();
 
  public:
@@ -24,16 +24,12 @@ class ModelOutput {
   // Store logist result, shape: [max_batch_size, vocab_size], dtype: float
   Tensor logits_tensor;
 
-  // Store hidden result before lm head, shape: [max_batch_size, hidden_size]
-  Tensor hidden_states_tensor;
-
  private:
   int rank_;
   std::shared_ptr<Context> context_;
 
   size_t max_batch_size_;
   size_t vocab_size_;
-  bool return_hidden_states_;
 };
 
 }  // namespace ksana_llm

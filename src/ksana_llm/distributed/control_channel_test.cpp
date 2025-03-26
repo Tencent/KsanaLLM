@@ -91,10 +91,8 @@ TEST_F(ControlChannelTest, TestControlChannel) {
   size_t worker_device_block_num;
   size_t worker_host_block_num;
 
-  uint16_t master_lower_layer_idx;
-  uint16_t master_upper_layer_idx;
-  uint16_t worker_lower_layer_idx;
-  uint16_t worker_upper_layer_idx;
+  int16_t master_lower_layer_idx, master_upper_layer_idx, master_nextn_lower_layer_idx, master_nextn_upper_layer_idx;
+  int16_t worker_lower_layer_idx, worker_upper_layer_idx, worker_nextn_lower_layer_idx, worker_nextn_upper_layer_idx;
 
   // master node.
   auto master_fn = [&]() {
@@ -123,6 +121,8 @@ TEST_F(ControlChannelTest, TestControlChannel) {
 
     master_lower_layer_idx = pipeline_config.lower_layer_idx;
     master_upper_layer_idx = pipeline_config.upper_layer_idx;
+    master_nextn_lower_layer_idx = pipeline_config.lower_nextn_layer_idx;
+    master_nextn_upper_layer_idx = pipeline_config.upper_nextn_layer_idx;
   };
   std::thread master_thread = std::thread(master_fn);
 
@@ -156,6 +156,8 @@ TEST_F(ControlChannelTest, TestControlChannel) {
 
     worker_lower_layer_idx = pipeline_config.lower_layer_idx;
     worker_upper_layer_idx = pipeline_config.upper_layer_idx;
+    worker_nextn_lower_layer_idx = pipeline_config.lower_nextn_layer_idx;
+    worker_nextn_upper_layer_idx = pipeline_config.upper_nextn_layer_idx;
   };
   std::thread worker_thread = std::thread(worker_fn);
 
@@ -165,8 +167,12 @@ TEST_F(ControlChannelTest, TestControlChannel) {
   // Check layer range.
   EXPECT_EQ(master_lower_layer_idx, 0);
   EXPECT_EQ(master_upper_layer_idx, 15);
+  EXPECT_EQ(master_nextn_lower_layer_idx, -1);
+  EXPECT_EQ(master_nextn_upper_layer_idx, -1);
   EXPECT_EQ(worker_lower_layer_idx, 16);
   EXPECT_EQ(worker_upper_layer_idx, 31);
+  EXPECT_EQ(worker_nextn_lower_layer_idx, -1);
+  EXPECT_EQ(worker_nextn_upper_layer_idx, -1);
 
   // Check block num result.
   EXPECT_EQ(master_device_block_num, 6);

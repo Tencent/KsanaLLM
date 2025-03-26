@@ -107,6 +107,8 @@ class TensorT {
   // Save to npy format file
   void SaveToFile(const std::string& file_path);
 
+  void Print(const std::string& name = "") const;
+
   // Load npy format file to tensor
   void LoadFromFile(const std::string& file_path);
 

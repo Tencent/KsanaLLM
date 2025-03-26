@@ -33,7 +33,7 @@ class CommonMlaWeight : virtual public CommonWeight<T> {
 
   using CommonWeight<T>::tensor_manager_;
 
-  using CommonWeight<T>::quant_weight_slover_;
+  using CommonWeight<T>::quant_weight_solver_;
 
   using CommonWeight<T>::pipeline_config_;
   using CommonWeight<T>::required_layer_idx_;

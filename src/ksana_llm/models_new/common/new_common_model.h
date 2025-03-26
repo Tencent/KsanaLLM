@@ -73,8 +73,6 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
 
   float* GetLogitsPtr() override;
 
-  Tensor GetHiddenTensor() override;
-
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
@@ -97,6 +95,7 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
 
   // Execute the lm head, and generate the logits.
   Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs);
+
   // Get a reference for hidden buffer.
   std::vector<Tensor>& GetHiddenUnitBufferRef();
 

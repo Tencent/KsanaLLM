@@ -10,9 +10,9 @@
 #include <vector>
 
 #include "ksana_llm/profiler/reporter.h"
+#include "ksana_llm/runtime/draft_generator/draft_tokens.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/runtime/model_instance.h"
-#include "ksana_llm/runtime/draft_generator/draft_tokens.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/request.h"
@@ -44,11 +44,10 @@ class InferRequest {
   // Get logits ptr on every device, that is, output of forward and input of sampling.
   std::vector<float *> GetLogitsPtr();
 
-  // Get models' hidden states tensors, that is, output of forward and input of mtp module.
-  std::vector<Tensor> GetHiddenTensors();
-
   // Get addr ptr of blocks.
   std::vector<std::vector<void *>> GetBlockPtrs();
+
+  std::vector<int> GetVerifiedTokens();
 
  public:
   // The req id of the user's request.

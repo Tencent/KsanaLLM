@@ -19,6 +19,9 @@ void CommonMlaModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
 
   // CommonModel<T>::InitRunConfig(model_run_config, base_weight);
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+  }
 
   vocab_size_ = model_config_.vocab_size;
   vocab_size_pad_ =
@@ -64,8 +67,14 @@ void CommonMlaModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
     attention_param.push_back(stride_size);
     attention_param.push_back(tensor_para_size);
     attention_param.push_back(GetBlockManager()->GetDtype());
-    attention_param.push_back(model_config_.k_scales[idx + pipeline_config_.lower_layer_idx]);
-    attention_param.push_back(model_config_.v_scales[idx + pipeline_config_.lower_layer_idx]);
+    // TODO(lijiajieli): optimize, use map record idx -> layer_idx
+    size_t scale_idx = idx + pipeline_config_.lower_layer_idx;
+    if (scale_idx >= (pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1)) {
+      scale_idx = scale_idx - (pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1) +
+                  pipeline_config_.lower_nextn_layer_idx;
+    }
+    attention_param.push_back(model_config_.k_scales[scale_idx]);
+    attention_param.push_back(model_config_.v_scales[scale_idx]);
     attention_param.push_back(rotary_embedding);
     attention_param.push_back(rope_theta);
     // new add for mla
@@ -355,47 +364,52 @@ Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseW
     std::swap(hidden_buffer_1_, reduce_buffer_);
   }
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(flash_mla_attention_layers_[layer_idx - pipeline_config_.lower_layer_idx]->Forward(
-      {hidden_buffer_0_[0],
-       model_input_->input_offset_uint64_tensor,
-       model_input_->kv_list,
-       model_input_->input_prefix_uint64_tensor,
-       model_input_->kv_cache_offset_tensor,
-       model_input_->rotary_embedding_pos,
-       model_input_->rotary_embedding_mask,
-       model_input_->flexible_rotary_embedding_pos,
-       model_input_->flexible_rotary_embedding_mask,
-       model_input_->dst_flexible_kv_cache_tensor,
-       model_input_->src_flexible_kv_cache_tensor,
-       model_input_->dst_flexible_token_idx_tensor,
-       model_input_->src_flexible_token_idx_tensor,
-       model_input_->flexible_offset_uint64_tensor,
-       forward_shape_,
-       query_layernorm_weight_, /* for use_qk_norm */
-       key_layernorm_weight_,   /* for use_qk_norm */
-       flag_tensor_
+  size_t layer_offset = layer_idx - pipeline_config_.lower_layer_idx;
+  if (layer_idx >= model_config_.num_layer) {
+    layer_offset =
+        pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + layer_idx - model_config_.num_layer + 1;
+  }
+  STATUS_CHECK_RETURN(
+      flash_mla_attention_layers_[layer_offset]->Forward({hidden_buffer_0_[0],
+                                                          model_input_->input_offset_uint64_tensor,
+                                                          model_input_->kv_list,
+                                                          model_input_->input_prefix_uint64_tensor,
+                                                          model_input_->kv_cache_offset_tensor,
+                                                          model_input_->rotary_embedding_pos,
+                                                          model_input_->rotary_embedding_mask,
+                                                          model_input_->flexible_rotary_embedding_pos,
+                                                          model_input_->flexible_rotary_embedding_mask,
+                                                          model_input_->dst_flexible_kv_cache_tensor,
+                                                          model_input_->src_flexible_kv_cache_tensor,
+                                                          model_input_->dst_flexible_token_idx_tensor,
+                                                          model_input_->src_flexible_token_idx_tensor,
+                                                          model_input_->flexible_offset_uint64_tensor,
+                                                          forward_shape_,
+                                                          query_layernorm_weight_, /* for use_qk_norm */
+                                                          key_layernorm_weight_,   /* for use_qk_norm */
+                                                          flag_tensor_
 #  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-       ,
-       model_input_->layer_kv_cache_ptr_tensor,
-       model_input_->multi_token_request_block_table,
-       model_input_->input_without_prefix_uint64_tensor
+                                                          ,
+                                                          model_input_->layer_kv_cache_ptr_tensor,
+                                                          model_input_->multi_token_request_block_table,
+                                                          model_input_->input_without_prefix_uint64_tensor
 #  endif
-       ,
-       prefill_q_buffer_[0],
-       q_rope_buffer_[0],
-       kv_buffer_[0],
-       k_rope_buffer_[0],
-       kv_b_nope_proj_weight,
-       v_head_proj_weight,
-       attn_o_proj_weight,
-       prefix_q_buffer_,
-       prefix_k_buffer_,
-       prefix_v_buffer_,
-       prefix_o_buffer_,
-       prefix_kv_buffer_,
-       prefix_k_up_buffer_,
-       prefix_v_up_buffer_},
-      hidden_buffer_1_));
+                                                          ,
+                                                          prefill_q_buffer_[0],
+                                                          q_rope_buffer_[0],
+                                                          kv_buffer_[0],
+                                                          k_rope_buffer_[0],
+                                                          kv_b_nope_proj_weight,
+                                                          v_head_proj_weight,
+                                                          attn_o_proj_weight,
+                                                          prefix_q_buffer_,
+                                                          prefix_k_buffer_,
+                                                          prefix_v_buffer_,
+                                                          prefix_o_buffer_,
+                                                          prefix_kv_buffer_,
+                                                          prefix_k_up_buffer_,
+                                                          prefix_v_up_buffer_},
+                                                         hidden_buffer_1_));
 
   if (model_communicator_) {
     std::swap(hidden_buffer_1_, reduce_buffer_);
@@ -437,36 +451,42 @@ Status CommonMlaModel<T>::PagedAttentionForward(std::shared_ptr<ksana_llm::BaseW
     if (model_communicator_) {
       std::swap(hidden_buffer_1_, reduce_buffer_);
     }
-    STATUS_CHECK_RETURN(paged_mla_attention_layers_[layer_idx - pipeline_config_.lower_layer_idx]->Forward(
-        {hidden_buffer_0_[0],
-         model_input_->input_length_int32_tensor,
-         model_input_->kv_list,
-         model_input_->kv_cache_offset_tensor,
-         model_input_->rotary_embedding_pos,
-         model_input_->rotary_embedding_mask,
-         model_input_->kv_cache_buffer,
-         forward_shape_,
-         paged_buffer_[0],        /* workspace */
-         query_layernorm_weight_, /* for use_qk_norm */
-         key_layernorm_weight_    /* for use_qk_norm */
+
+    size_t layer_offset = layer_idx - pipeline_config_.lower_layer_idx;
+    if (layer_idx >= model_config_.num_layer) {
+      layer_offset =
+          pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + layer_idx - model_config_.num_layer + 1;
+    }
+    STATUS_CHECK_RETURN(
+        paged_mla_attention_layers_[layer_offset]->Forward({hidden_buffer_0_[0],
+                                                            model_input_->input_length_int32_tensor,
+                                                            model_input_->kv_list,
+                                                            model_input_->kv_cache_offset_tensor,
+                                                            model_input_->rotary_embedding_pos,
+                                                            model_input_->rotary_embedding_mask,
+                                                            model_input_->kv_cache_buffer,
+                                                            forward_shape_,
+                                                            paged_buffer_[0],        /* workspace */
+                                                            query_layernorm_weight_, /* for use_qk_norm */
+                                                            key_layernorm_weight_    /* for use_qk_norm */
 #  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-         ,
-         model_input_->layer_kv_cache_ptr_tensor,
-         model_input_->single_token_request_block_table
+                                                            ,
+                                                            model_input_->layer_kv_cache_ptr_tensor,
+                                                            model_input_->single_token_request_block_table
 #  endif
-         ,
-         decode_q_buffer_[0],
-         q_rope_buffer_[0],
-         kv_buffer_[0],
-         k_rope_buffer_[0],
-         kv_b_nope_proj_weight,
-         v_head_proj_weight,
-         attn_o_proj_weight,
-         attn_w_q_uk_weight,
-         attn_w_uv_o_weight,
-         model_input_->tile_scheduler_metadata_tensor,
-         model_input_->num_splits_tensor},
-        hidden_buffer_1_));
+                                                            ,
+                                                            decode_q_buffer_[0],
+                                                            q_rope_buffer_[0],
+                                                            kv_buffer_[0],
+                                                            k_rope_buffer_[0],
+                                                            kv_b_nope_proj_weight,
+                                                            v_head_proj_weight,
+                                                            attn_o_proj_weight,
+                                                            attn_w_q_uk_weight,
+                                                            attn_w_uv_o_weight,
+                                                            model_input_->tile_scheduler_metadata_tensor,
+                                                            model_input_->num_splits_tensor},
+                                                           hidden_buffer_1_));
     if (model_communicator_) {
       std::swap(hidden_buffer_1_, reduce_buffer_);
     }

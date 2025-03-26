@@ -53,6 +53,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   model_run_config_.return_hidden_states = Singleton<Environment>::GetInstance()->IsMTPEnabled();
 
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+  }
 
   vocab_size_ = model_config_.vocab_size;
   vocab_size_pad_ =
@@ -118,6 +121,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   STATUS_CHECK_FAILURE(CreateBufferTensor(hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CreateBufferTensor(hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CreateBufferTensor(shared_buffer_[0], {shared_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CreateBufferTensor(mtp_hidden_buffer_[0], {2 * max_token_num, hidden_units}, weight_type));
 
   // For distributed mode, the device buffer is used directly.
   if (context_->IsStandalone()) {
@@ -196,6 +200,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   input_refit_layer_ = std::make_shared<InputRefitLayer<T>>();
   input_refit_layer_->Init({}, context_, rank_);
 
+  mtp_concat_layer_ = std::make_shared<ConcatLayer<T>>();
+  mtp_concat_layer_->Init({size_t{1}}, context_, rank_);
+
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layer_ = std::make_shared<SetTorchStreamLayer<T>>();
   set_torch_stream_layer_->Init({}, context_, rank_);
@@ -211,9 +218,8 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
     STATUS_CHECK_FAILURE(CreateTensor(cpu_tokens_emb_tensor_, {model_input_->input_ids.shape[0] * hidden_units},
                                       model_input_->input_ids.dtype, rank_, MemoryDevice::MEMORY_HOST));
   }
-  model_output_ =
-      std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
-                                    model_run_config_.return_hidden_states, max_token_num * hidden_units, weight_type);
+  model_output_ = std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_, residual_buffer_size,
+                                                weight_type);
 
   // Model communicator is only required when tp size is greater than 1.
   if (tensor_para_size > 1) {
@@ -285,11 +291,6 @@ float* CommonModel<T>::GetLogitsPtr() {
 }
 
 template <typename T>
-Tensor CommonModel<T>::GetHiddenTensor() {
-  return model_output_->hidden_states_tensor;
-}
-
-template <typename T>
 Status CommonModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weight) {
   DataType weight_type = model_config_.weight_data_type;
   DataType input_type = weight_type;
@@ -317,6 +318,13 @@ Status CommonModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weight)
     mlp_down_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.down_proj.weight",
                                                                   weight_type, input_type, output_type, {});
   }
+
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    mtp_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
+        base_weight, fmt::format("model.layers.{}.eh_proj.weight", pipeline_config_.lower_nextn_layer_idx), weight_type,
+        input_type, output_type, {});
+  }
+
   if (context_->IsChief()) {
     lm_head_proj_layer_ =
         matmul_layer_factory_->AutoCreateLayer(base_weight, "lm_head.weight", weight_type, input_type, output_type, {});
@@ -934,7 +942,8 @@ Status CommonModel<T>::CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buf
 template <typename T>
 Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
-  model_input_->ParseFromRequests(forward_reqs);
+  model_input_->ParseFromRequests(forward_reqs, run_mode);
+  run_mode_ = run_mode;
 
   // Set shape and type of hidden unit.
   SetHiddenUnitMeta({model_input_->input_ids.shape[0], model_config_.hidden_units}, model_config_.weight_data_type);
@@ -950,6 +959,7 @@ Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weig
       model_input_->max_forwarding_tokens,  // used for blocked_prefill
       model_input_->total_prefix_len
   };
+
 #ifdef ENABLE_ACL
   forward_shape_.shape = {
       std::max(model_input_->multi_token_request_num, model_input_->single_token_request_num),
@@ -959,16 +969,18 @@ Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weig
   // Pass the `use_cache` flag to `flag_tensor_`.
   flag_tensor_.GetPtr<bool>()[0] = model_input_->use_cache;
 
-  if (!epilogue) {
+  if (!epilogue && run_mode == RunMode::kMain) {
     if (context_->IsChief()) {
       LookupEmbedding(base_weight, forward_reqs);
     }
-
     LayerForward(base_weight);
   }
 
   // Invode lm head only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
+    if (run_mode == RunMode::kNextN) {
+      MultiTokenPredictForward(base_weight);
+    }
     LmHead(base_weight, forward_reqs);
   }
 
@@ -1012,7 +1024,6 @@ Status CommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& b
 template <typename T>
 Status CommonModel<T>::LayerForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight) {
   const bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
-
   if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
     for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(CommonDecoderPreNorm(layer_idx, base_weight, is_multi_token_forward));
@@ -1027,20 +1038,60 @@ Status CommonModel<T>::LayerForward(std::shared_ptr<ksana_llm::BaseWeight>& base
 }
 
 template <typename T>
-Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                              std::vector<ForwardRequest>& forward_reqs) {
-  if (model_run_config_.return_hidden_states && context_->IsStandalone() && context_->IsChief()) {
-    model_output_->hidden_states_tensor.shape = residual_buffer_[0].shape;
-    model_output_->hidden_states_tensor.dtype = residual_buffer_[0].dtype;
-    Memcpy(model_output_->hidden_states_tensor.GetPtr<void>(), residual_buffer_[0].template GetPtr<void>(),
-           residual_buffer_[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
+Status CommonModel<T>::MultiTokenPredictForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight) {
+  const size_t layer_idx = pipeline_config_.lower_nextn_layer_idx;
+  if (static_cast<int>(layer_idx) < model_config_.num_layer) {
+    return Status();
+  }
+  KLLM_CHECK(pipeline_config_.lower_nextn_layer_idx == pipeline_config_.upper_nextn_layer_idx);  // only 1 layer now
+
+  // gather last token hidden
+  STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
+      {mtp_hidden_buffer_[0], model_input_->nextn_hidden_idx_uint64_tensor}, mtp_hidden_buffer_));
+
+  // last token hidden norm
+  LayerNormForward(fmt::format("model.layers.{}.hnorm.weight", layer_idx), base_weight, mtp_hidden_buffer_,
+                   mtp_hidden_buffer_);
+
+  // get embedding, store in residual_buffer_
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
+  const Tensor& embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
+
+  // only support gpu lookup
+  STATUS_CHECK_RETURN(emb_lookup_layer_->Forward({model_input_->input_ids, model_input_->input_offset_uint64_tensor,
+                                                  model_input_->input_prefix_uint64_tensor, embedding_weight},
+                                                 residual_buffer));
+  if (model_communicator_) {
+    model_communicator_->AllGather({residual_buffer[0], hidden_buffer_1_[0]}, residual_buffer);
   }
 
-  bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
+  // Embedding Norm
+  LayerNormForward(fmt::format("model.layers.{}.enorm.weight", layer_idx), base_weight, residual_buffer,
+                   residual_buffer);
 
+  // concat embedding_norm and hidden norm
+  mtp_concat_layer_->Forward({residual_buffer[0], mtp_hidden_buffer_[0]}, mtp_hidden_buffer_);
+
+  // linear, no bias. hidden_units * 2 -> hidden_units
+  const Tensor& eh_proj_weight = base_weight->GetModelWeights(fmt::format("model.layers.{}.eh_proj.weight", layer_idx));
+  STATUS_CHECK_RETURN(mtp_proj_layer_->Forward({mtp_hidden_buffer_[0], eh_proj_weight}, residual_buffer));
+
+  if (model_communicator_) {
+    model_communicator_->AllGather({residual_buffer[0], mtp_hidden_buffer_[0]}, residual_buffer);
+  }
+
+  const bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
+  CommonDecoderPreNorm(layer_idx, base_weight, is_multi_token_forward);
+  return Status();
+}
+
+template <typename T>
+Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                              std::vector<ForwardRequest>& forward_reqs) {
+  const bool is_multi_token_forward = model_input_->multi_token_request_num > 0;
   // Copy to residual_buffer_ if in distributed mode and as master node.
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
-  if (!context_->IsStandalone() && context_->IsChief()) {
+  if (!context_->IsStandalone() && context_->IsChief() && run_mode_ == RunMode::kMain) {
     Status status = RecvHiddenUnits(rank_ == 0);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();
@@ -1049,7 +1100,15 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
     CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer());
   }
 
-  if (is_multi_token_forward) {
+  // save hidden result if enable MTP model
+  if (model_run_config_.return_hidden_states && context_->IsChief() && run_mode_ == RunMode::kMain) {
+    mtp_hidden_buffer_[0].shape = residual_buffer[0].shape;
+    mtp_hidden_buffer_[0].dtype = residual_buffer[0].dtype;
+    MemcpyAsync(mtp_hidden_buffer_[0].GetPtr<void>(), residual_buffer[0].GetPtr<void>(),
+                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
+  }
+
+  if (is_multi_token_forward && run_mode_ == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();
@@ -1064,7 +1123,7 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
     LayerNormForward("model.norm.weight", base_weight, residual_buffer, residual_buffer);
   }
 
-  if (is_multi_token_forward) {
+  if (is_multi_token_forward && run_mode_ == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "layernorm")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();

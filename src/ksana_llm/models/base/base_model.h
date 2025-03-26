@@ -17,8 +17,8 @@
 namespace ksana_llm {
 
 enum class RunMode {
-  kMain,     // default
-  kNextN,    // run MTP next n
+  kMain,   // default
+  kNextN,  // run MTP next n
 };
 
 class BaseModel {
@@ -29,14 +29,11 @@ class BaseModel {
   virtual ~BaseModel();
 
   // Forward model.
-  virtual Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                         std::vector<ForwardRequest>& forward_reqs,
+  virtual Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
                          bool epilogue, RunMode run_mode = RunMode::kMain) = 0;
 
   // The output logits pointer on device, used by sampler to avoid memory copy.
   virtual float* GetLogitsPtr() = 0;
-
-  virtual Tensor GetHiddenTensor() = 0;
 
   // Implement this method if cuda graph is used.
   virtual Status WarmUpCudaGraph() { return Status(); }
