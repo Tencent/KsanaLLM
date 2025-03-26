@@ -100,7 +100,7 @@ python $DIR/decode_softmax_reducev_fwd.py \
 
 # Fused MOE
 #   BFP16
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -114,7 +114,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "False" \
     --use_int8_w8a16 "False"
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -129,7 +129,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False" \
     --m 300
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -143,7 +143,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "False" \
     --use_int8_w8a16 "False"
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -158,7 +158,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False" \
     --m 300
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -173,7 +173,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False" \
     --n 2048
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -189,7 +189,7 @@ python $DIR/triton_fused_moe.py \
     --m 300
 
 #   FP16
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -203,7 +203,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "False" \
     --use_int8_w8a16 "False"
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -218,7 +218,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False" \
     --m 300
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -232,7 +232,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "False" \
     --use_int8_w8a16 "False"
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -247,7 +247,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False" \
     --m 300
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -262,7 +262,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False" \
     --n 2048
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 0 \
     --group_k 0 \
@@ -278,7 +278,7 @@ python $DIR/triton_fused_moe.py \
     --m 300
 
 #   FP8-BFP16
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 128 \
     --group_k 128 \
@@ -292,7 +292,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "True" \
     --use_int8_w8a16 "False"
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 128 \
     --group_k 128 \
@@ -306,7 +306,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "True" \
     --use_int8_w8a16 "False"
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 128 \
     --group_k 128 \
@@ -321,7 +321,7 @@ python $DIR/triton_fused_moe.py \
     --use_int8_w8a16 "False"
 
 #   FP8-FP16
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 128 \
     --group_k 128 \
@@ -335,7 +335,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "True" \
     --use_int8_w8a16 "False" 
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 128 \
     --group_k 128 \
@@ -349,7 +349,7 @@ python $DIR/triton_fused_moe.py \
     --use_fp8_w8a8 "True" \
     --use_int8_w8a16 "False" 
 
-python $DIR/triton_fused_moe.py \
+python $DIR/fused_moe.py \
     --output_dir $output_dir \
     --group_n 128 \
     --group_k 128 \

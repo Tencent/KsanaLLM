@@ -22,8 +22,12 @@
 
 import argparse
 import os
-import json
+import sys
 import torch
+import json
+import logging
+
+logging.basicConfig(format='%(levelname)s:%(message)s', level=logging.DEBUG)
 
 os.environ["PATH"] = "/usr/local/nvidia/lib64:" + os.environ["PATH"]
 
@@ -32,13 +36,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import triton
 import triton.language as tl
 
-#@triton.jit(do_not_specialize=["N", "K", "EM", "num_valid_tokens", "stride_am", \
-#                               "stride_ak", "stride_be", "stride_bk", "stride_bn", \
-#                               "stride_cm", "stride_cn", "stride_asm", "stride_ask", \
-#                               "stride_bse", "stride_bsk", "stride_bsn"])
+
 @triton.jit
 def fused_moe_kernel(
-    # Pointers to matrices
         a_ptr,
         b_ptr,
         c_ptr,
@@ -53,22 +53,6 @@ def fused_moe_kernel(
         K,
         EM,
         num_valid_tokens,
-        # The stride variables represent how much to increase the ptr by when
-        # moving by 1 element in a particular dimension. E.g. `stride_am` is
-        # how much to increase `a_ptr` by to get the element one row down
-        # (A has M rows).
-        #stride_am,
-        #stride_ak,
-        #stride_be,
-        #stride_bk,
-        #stride_bn,
-        #stride_cm,
-        #stride_cn,
-        #stride_asm,
-        #stride_ask,
-        #stride_bse,
-        #stride_bsk,
-        #stride_bsn,
         # Block size for block-wise quantization
         group_n: tl.constexpr,
         group_k: tl.constexpr,
@@ -111,8 +95,6 @@ def fused_moe_kernel(
     # -----------------------------------------------------------
     # Map program ids `pid` to the block of C it should compute.
     # This is done in a grouped ordering to promote L2 data reuse.
-    tl.static_print(group_n)
-    tl.static_print(group_k)
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -140,11 +122,11 @@ def fused_moe_kernel(
     offs_bn = (pid_n * BLOCK_SIZE_N +
                tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = a_ptr + (offs_token[:, None] // top_k * K +
-                      offs_k[None, :])
+    a_ptrs = a_ptr + (offs_token[:, None] // top_k * K + offs_k[None, :])
 
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
-    b_ptrs = b_ptr + off_experts * N * K + (offs_k[:, None] + offs_bn[None, :] * K)
+    b_ptrs = b_ptr + off_experts * N * K + (offs_k[:, None] +
+                                            offs_bn[None, :] * K)
     if use_int8_w8a16:
         b_scale_ptrs = b_scale_ptr + off_experts * N // 128 * K // 128 + offs_bn[
             None, :] * K // 128
@@ -165,20 +147,16 @@ def fused_moe_kernel(
     # of fp32 values for higher accuracy.
     # `accumulator` will be converted back to fp16 after the loop.
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    # tl.device_print("========================== 1.05 =======================================")
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         # Load the next block of A and B, generate a mask by checking the
         # K dimension.
-        # tl.device_print("========================== 1.1 =======================================")
         a = tl.load(a_ptrs,
                     mask=token_mask[:, None] &
                     (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                     other=0.0)
-        # tl.device_print("========================== 1.2 =======================================")
         b = tl.load(b_ptrs,
                     mask=offs_k[:, None] < K - k * BLOCK_SIZE_K,
                     other=0.0)
-        # tl.device_print("========================== 1.3 =======================================")
         # We accumulate along the K dimension.
         if use_int8_w8a16:
             accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
@@ -197,12 +175,9 @@ def fused_moe_kernel(
                 accumulator = tl.dot(a, b, acc=accumulator)
         else:
             accumulator += tl.dot(a, b)
-        # tl.device_print("========================== 1.4 =======================================")
         # Advance the ptrs to the next K block.
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
-        # tl.device_print("========================== 1.5 add", BLOCK_SIZE_K, stride_ak, stride_bk)
-    # tl.device_print("========================== 2 =======================================")
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token,
                              mask=token_mask,
@@ -222,29 +197,29 @@ def fused_moe_kernel(
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = c_ptr + N * offs_token[:, None] + offs_cn[None, :]
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    # tl.device_print("========================== 3 =======================================")
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
+
 def fused_moe(
-      A: torch.Tensor,
-      B: torch.Tensor,
-      C: torch.Tensor,
-      A_scale: torch.Tensor,
-      B_scale: torch.Tensor,
-      topk_weights: torch.Tensor,
-      topk_ids: torch.Tensor,
-      sorted_token_ids: torch.Tensor,
-      expert_ids: torch.Tensor,
-      num_tokens_post_padded: torch.Tensor,
-      mul_routed_weight: bool,
-      top_k: int,
-      config: Dict[str, Any],
-      compute_type: tl.dtype,
-      use_fp8_w8a8: bool,
-      use_int8_w8a16: bool,
-      block_shape: List[int],
-    ):
-    EM = sorted_token_ids.shape[0] 
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    mul_routed_weight: bool,
+    top_k: int,
+    config: Dict[str, Any],
+    compute_type: tl.dtype,
+    use_fp8_w8a8: bool,
+    use_int8_w8a16: bool,
+    block_shape: List[int],
+):
+    EM = sorted_token_ids.shape[0]
     if A.shape[0] < config["BLOCK_SIZE_M"]:
         EM = min(sorted_token_ids.shape[0],
                  A.shape[0] * top_k * config['BLOCK_SIZE_M'])
@@ -252,46 +227,30 @@ def fused_moe(
     grid = lambda META: (triton.cdiv(EM, META['BLOCK_SIZE_M']) * triton.cdiv(
         B.shape[1], META['BLOCK_SIZE_N']), )
     kernel = fused_moe_kernel[grid](
-                 A,
-                 B,
-                 C,
-                 A_scale,
-                 B_scale,
-                 topk_weights,
-                 sorted_token_ids,
-                 expert_ids,
-                 num_tokens_post_padded,
-                 B.shape[1],
-                 A.shape[1],
-                 EM,
-                 topk_ids.numel(),
-                 #A.stride(0),
-                 #A.stride(1),
-                 #B.stride(0),
-                 #B.stride(2),
-                 #B.stride(1),
-                 #C.stride(1),
-                 #C.stride(2),
-                 #A_scale.stride(0)
-                 #if A_scale is not None and A_scale.ndim == 2 else 0,
-                 #A_scale.stride(1)
-                 #if A_scale is not None and A_scale.ndim == 2 else 0,
-                 #B_scale.stride(0)
-                 #if B_scale is not None and B_scale.ndim >= 2 else 0,
-                 #B_scale.stride(2)
-                 #if B_scale is not None and B_scale.ndim == 3 else 0,
-                 #B_scale.stride(1)
-                 #if B_scale is not None and B_scale.ndim >= 2 else 0,
-                 0 if block_shape is None else block_shape[0],
-                 0 if block_shape is None else block_shape[1],
-                 MUL_ROUTED_WEIGHT=mul_routed_weight,
-                 top_k=top_k,
-                 compute_type=compute_type,
-                 use_fp8_w8a8=use_fp8_w8a8,
-                 use_int8_w8a16=use_int8_w8a16,
-                 **config,
-             )
+        A,
+        B,
+        C,
+        A_scale,
+        B_scale,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        B.shape[1],
+        A.shape[1],
+        EM,
+        topk_ids.numel(),
+        0 if block_shape is None else block_shape[0],
+        0 if block_shape is None else block_shape[1],
+        MUL_ROUTED_WEIGHT=mul_routed_weight,
+        top_k=top_k,
+        compute_type=compute_type,
+        use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a16=use_int8_w8a16,
+        **config,
+    )
     return C, kernel
+
 
 def str_to_bool(value):
     if value.lower() in ('true', 't', 'yes', 'y', '1'):
@@ -299,7 +258,9 @@ def str_to_bool(value):
     elif value.lower() in ('false', 'f', 'no', 'n', '0'):
         return False
     else:
-        raise argparse.ArgumentTypeError('Invalid boolean value: {}'.format(value))
+        raise argparse.ArgumentTypeError(
+            'Invalid boolean value: {}'.format(value))
+
 
 def args_config():
     parser = argparse.ArgumentParser()
@@ -311,7 +272,9 @@ def args_config():
     parser.add_argument('--GROUP_SIZE_M', type=int, required=True)
     parser.add_argument('--MUL_ROUTED_WEIGHT', type=str_to_bool, required=True)
     parser.add_argument('--top_k', type=int, required=True)
-    parser.add_argument('--compute_type', type=str, required=True,
+    parser.add_argument('--compute_type',
+                        type=str,
+                        required=True,
                         choices=["FP16", "BF16"])
     parser.add_argument('--use_fp8_w8a8', type=str_to_bool, required=True)
     parser.add_argument('--use_int8_w8a16', type=str_to_bool, required=True)
@@ -320,6 +283,7 @@ def args_config():
     parser.add_argument('--n', type=int, default=4096)
     parser.add_argument('--num_experts', type=int, default=256)
     parser.add_argument('--output_dir', type=str, default="./")
+    parser.add_argument("--tune", action="store_true")
     args = parser.parse_args()
     if args.compute_type == "FP16":
         args.torch_dtype = torch.float16
@@ -330,73 +294,75 @@ def args_config():
     return args
 
 
-if __name__ == "__main__":
-    torch.manual_seed(0)
-    args = args_config()
+def performance_fused_moe(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    mul_routed_weight: bool,
+    top_k: int,
+    config: Dict[str, Any],
+    compute_type: tl.dtype,
+    use_fp8_w8a8: bool,
+    use_int8_w8a16: bool,
+    block_shape: List[int],
+):
+    # for generate the jit code
+    output_tensor, kernel = fused_moe(A, B, C, A_scale, B_scale, topk_weights,
+                                      topk_ids, sorted_token_ids, expert_ids,
+                                      num_tokens_post_padded,
+                                      mul_routed_weight, topk, config,
+                                      compute_type, use_fp8_w8a8,
+                                      use_int8_w8a16, block_shape)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(10):
+            fused_moe(A, B, C, A_scale, B_scale, topk_weights, topk_ids,
+                      sorted_token_ids, expert_ids, num_tokens_post_padded,
+                      mul_routed_weight, topk, config, compute_type,
+                      use_fp8_w8a8, use_int8_w8a16, block_shape)
+    torch.cuda.synchronize()
+    # Warmup
+    for _ in range(5):
+        graph.replay()
+    torch.cuda.synchronize()
 
-    # 基础配置
-    m = args.m
-    k = args.k
-    n = args.n
-    num_experts = args.num_experts
-    topk = args.top_k
-    mul_routed_weight = args.MUL_ROUTED_WEIGHT
-    config = {"BLOCK_SIZE_M": args.BLOCK_SIZE_M, "BLOCK_SIZE_N": args.BLOCK_SIZE_N,
-              "BLOCK_SIZE_K": args.BLOCK_SIZE_K, "GROUP_SIZE_M": args.GROUP_SIZE_M}
-    compute_type = args.triton_compute_type
-    block_shape = [args.group_n, args.group_k]
-    use_fp8_w8a8 = args.use_fp8_w8a8
-    use_int8_w8a16 = args.use_int8_w8a16
+    start_event = torch.cuda.Event(enable_timing=True)
+    end_event = torch.cuda.Event(enable_timing=True)
+    latencies: List[float] = []
 
-    numel = m * topk
-    em = numel + num_experts * (config["BLOCK_SIZE_M"] - 1)
-    max_num_m_blocks = (em + config["BLOCK_SIZE_M"] - 1) // config["BLOCK_SIZE_M"]
+    for i in range(num_iters):
+        torch.cuda.synchronize()
 
-    if args.use_fp8_w8a8:
-        input_dtype = torch.float8_e4m3fn
-    else:
-        input_dtype = args.torch_dtype
+        start_event.record()
+        graph.replay()
+        end_event.record()
+        end_event.synchronize()
+        latencies.append(start_event.elapsed_time(end_event))
+    kernel_time = sum(latencies) / (num_iters) * 1000  # us
+    graph.reset()
 
-    # 开辟空间
-    A = torch.empty([m, k], device='cuda', dtype=input_dtype)
-    B = torch.empty([num_experts, n, k], device='cuda', dtype=input_dtype)
-    C = torch.rand([m, topk, n], device='cuda', dtype=args.torch_dtype)
-    A_scale = torch.empty([m, k // 128], device='cuda', dtype=torch.float32)
-    B_scale = torch.empty([num_experts, n // 128, k // 128], device='cuda', dtype=torch.float32)
-    topk_weights = torch.rand([m, topk], device='cuda', dtype=torch.float32)
-    topk_ids = torch.randint(size=[m, topk], low=0, high=100,
-                             device='cuda', dtype=torch.int32)
-    sorted_token_ids = torch.randint(size=[em], low=0, high=100,
-                                     device='cuda', dtype=torch.int32)
-    expert_ids = torch.randint(size=[max_num_m_blocks], low=0, high=100,
-                               device='cuda', dtype=torch.int32)
-    num_tokens_post_padded = torch.randint(size=[1], low=0, high=1,
-                                           device='cuda', dtype=torch.int32)
+    return kernel, kernel_time, output_tensor
 
-    output_triton, kernel = fused_moe(A, B, C, A_scale, B_scale, topk_weights, topk_ids,
-                                      sorted_token_ids, expert_ids,
-                                      num_tokens_post_padded, mul_routed_weight, topk,
-                                      config, compute_type, use_fp8_w8a8, use_int8_w8a16,
-                                      block_shape)
-    kernel_name = "fused_moe_kernel" + \
-                  f"_group_n_{args.group_n}" + \
-                  f"_group_k_{args.group_k}" + \
-                  f"_BLOCK_SIZE_M_{args.BLOCK_SIZE_M}" + \
-                  f"_BLOCK_SIZE_N_{args.BLOCK_SIZE_N}" + \
-                  f"_BLOCK_SIZE_K_{args.BLOCK_SIZE_K}" + \
-                  f"_GROUP_SIZE_M_{args.GROUP_SIZE_M}" + \
-                  f"_MUL_ROUTED_WEIGHT_{args.MUL_ROUTED_WEIGHT}" + \
-                  f"_top_k_{args.top_k}" + \
-                  f"_compute_type_{args.compute_type}" + \
-                  f"_use_fp8_w8a8_{args.use_fp8_w8a8}" + \
-                  f"_use_int8_w8a16_{args.use_int8_w8a16}"
 
-    with open(f"{args.output_dir}/{kernel_name}.cubin", "wb") as _f:
+def dump_kernel(kernel, output_dir, kernel_name, config):
+    with open(f"{output_dir}/{kernel_name}.cubin", "wb") as _f:
         _f.write(kernel.asm['cubin'])
-    with open(f"{args.output_dir}/{kernel_name}.json", "w") as _f:
+    with open(f"{output_dir}/{kernel_name}.json", "w") as _f:
         json_dict = {"shm_size": kernel.metadata.shared}
+        if config.get("num_warps", None) is not None and config.get(
+                "num_stages", None) is not None:
+            json_dict["num_warps"] = config["num_warps"]
+            json_dict["num_stages"] = config["num_stages"]
         _f.write(json.dumps(json_dict))
-    with open(f"{args.output_dir}/{kernel_name}.ptx", "w") as _f:
+    with open(f"{output_dir}/{kernel_name}.ptx", "w") as _f:
         SHM_SIZE = 0
         try:
             SHM_SIZE = kernel.metadata["shared"]
@@ -410,5 +376,142 @@ if __name__ == "__main__":
         print("//shared_memory:", SHM_SIZE, end=", ", file=_f)
         print("kernel_name:", KERNEL_NAME, file=_f)
         print(kernel.asm['ptx'], file=_f)
-        print(kernel.metadata.shared)
-    exit(0)
+
+
+if __name__ == "__main__":
+    torch.manual_seed(0)
+    args = args_config()
+
+    m = args.m
+    k = args.k
+    n = args.n
+    num_experts = args.num_experts
+    topk = args.top_k
+    mul_routed_weight = args.MUL_ROUTED_WEIGHT
+    compute_type = args.triton_compute_type
+    block_shape = [args.group_n, args.group_k]
+    use_fp8_w8a8 = args.use_fp8_w8a8
+    use_int8_w8a16 = args.use_int8_w8a16
+    numel = m * topk
+    num_iters = 100
+
+    config = {
+        "BLOCK_SIZE_M": args.BLOCK_SIZE_M,
+        "BLOCK_SIZE_N": args.BLOCK_SIZE_N,
+        "BLOCK_SIZE_K": args.BLOCK_SIZE_K,
+        "GROUP_SIZE_M": args.GROUP_SIZE_M
+    }
+
+    em = numel + num_experts * (config["BLOCK_SIZE_M"] - 1)
+    max_num_m_blocks = (em + config["BLOCK_SIZE_M"] -
+                        1) // config["BLOCK_SIZE_M"]
+
+    if args.use_fp8_w8a8:
+        input_dtype = torch.float8_e4m3fn
+    else:
+        input_dtype = args.torch_dtype
+
+    A = torch.empty([m, k], device='cuda', dtype=input_dtype)
+    B = torch.empty([num_experts, n, k], device='cuda', dtype=input_dtype)
+    C = torch.rand([m, topk, n], device='cuda', dtype=args.torch_dtype)
+    A_scale = torch.empty([m, k // 128], device='cuda', dtype=torch.float32)
+    B_scale = torch.empty([num_experts, n // 128, k // 128],
+                          device='cuda',
+                          dtype=torch.float32)
+    topk_weights = torch.rand([m, topk], device='cuda', dtype=torch.float32)
+    topk_ids = torch.randint(size=[m, topk],
+                             low=0,
+                             high=100,
+                             device='cuda',
+                             dtype=torch.int32)
+    sorted_token_ids = torch.randint(size=[em],
+                                     low=0,
+                                     high=100,
+                                     device='cuda',
+                                     dtype=torch.int32)
+    expert_ids = torch.randint(size=[max_num_m_blocks],
+                               low=0,
+                               high=100,
+                               device='cuda',
+                               dtype=torch.int32)
+    num_tokens_post_padded = torch.randint(size=[1],
+                                           low=0,
+                                           high=1,
+                                           device='cuda',
+                                           dtype=torch.int32)
+
+    # NOTE(karlluo): set best config as the best config
+    candidate_configs = {
+        "configs": [],
+        "default": {
+            "config": config,
+            "kernel_time": 0.0,  # us
+            "kernel": None,
+        }
+    }
+
+    default_kernel, kernel_time, output_tensor = performance_fused_moe(
+        A, B, C, A_scale, B_scale, topk_weights, topk_ids, sorted_token_ids,
+        expert_ids, num_tokens_post_padded, mul_routed_weight, topk, config,
+        compute_type, use_fp8_w8a8, use_int8_w8a16, block_shape)
+    candidate_configs["default"]["kernel_time"] = kernel_time
+    candidate_configs["default"]["kernel"] = default_kernel
+
+    for num_warps in [1, 2, 4, 8]:
+        for num_stages in [2, 3, 4, 5]:
+            opt_config = {"num_warps": num_warps, "num_stages": num_stages}
+            opt_config.update(config)
+
+            kernel, kernel_time, output_tensor = performance_fused_moe(
+                A, B, C, A_scale, B_scale, topk_weights, topk_ids,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                mul_routed_weight, topk, opt_config, compute_type,
+                use_fp8_w8a8, use_int8_w8a16, block_shape)
+            candidate_configs["configs"].append({
+                "config": opt_config,
+                "kernel_time": kernel_time,
+                "kernel": kernel
+            })
+
+    opt_best_kernel_time = sys.float_info.max
+    opt_best_kerenl_config = None
+    opt_best_kernel = None
+    for config in candidate_configs["configs"]:
+        if opt_best_kernel_time > config["kernel_time"]:
+            opt_best_kernel_time = config["kernel_time"]
+            opt_best_kerenl_config = config
+            opt_best_kernel = config["kernel"]
+
+    kernel_name = "fused_moe_kernel" + \
+                  f"_group_n_{args.group_n}" + \
+                  f"_group_k_{args.group_k}" + \
+                  f"_BLOCK_SIZE_M_{args.BLOCK_SIZE_M}" + \
+                  f"_BLOCK_SIZE_N_{args.BLOCK_SIZE_N}" + \
+                  f"_BLOCK_SIZE_K_{args.BLOCK_SIZE_K}" + \
+                  f"_GROUP_SIZE_M_{args.GROUP_SIZE_M}" + \
+                  f"_MUL_ROUTED_WEIGHT_{args.MUL_ROUTED_WEIGHT}" + \
+                  f"_top_k_{args.top_k}" + \
+                  f"_compute_type_{args.compute_type}" + \
+                  f"_use_fp8_w8a8_{args.use_fp8_w8a8}" + \
+                  f"_use_int8_w8a16_{args.use_int8_w8a16}"
+    # dump default kernel name
+    dump_kernel(default_kernel, args.output_dir, kernel_name,
+                candidate_configs["default"]["config"])
+
+    if opt_best_kernel_time > candidate_configs["default"]["kernel_time"]:
+        opt_best_kernel_time = sys.float_info.max
+        opt_best_kerenl_config = None
+
+    if opt_best_kerenl_config is not None and args.tune:
+        dump_kernel(opt_best_kernel, args.output_dir, kernel_name,
+                    opt_best_kerenl_config)
+        logging.info("Found best config after tuning")
+        logging.info(opt_best_kerenl_config)
+        logging.info(f"Tuned best config average latency: {opt_best_kernel_time} us")
+        logging.info(f"Default config average latency: {candidate_configs['default']['kernel_time']} us")
+    else:
+        logging.info("Using default config")
+        logging.info(candidate_configs["default"]["config"])
+        logging.info(
+            f"Average latency: {candidate_configs['default']['kernel_time']} us"
+        )

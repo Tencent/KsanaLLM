@@ -56,5 +56,4 @@ if __name__ == "__main__":
         print("//shared_memory:", SHM_SIZE, end=", ", file=_f)
         print("kernel_name:", KERNEL_NAME, file=_f)
         print(kernel.asm['ptx'], file=_f)
-        print(kernel.metadata.shared)
     exit(0)

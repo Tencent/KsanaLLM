@@ -25,6 +25,7 @@ struct TritonKernel {
   int block_y;
   int block_z;
   int num_warps;
+  int num_stages;
   std::string kernel_name;
   CUmodule module;
   CUfunction kernel;
@@ -56,24 +57,7 @@ class TritonWrapper {
                             int a_scale_stride1, int b_scale_stride0, int b_scale_stride2, int b_scale_stride1,
                             int block_shape0, int block_shape1, bool mul_routed_weight, int topk, bool use_fp8_w8a8,
                             bool use_int8_w8a16, std::unordered_map<std::string, int> config, cudaStream_t stream);
-  /*
-    CUresult InvokeMoeAlignBlockSizeStage1(void* curr_topk_ids, int32_t* token_cnts, int num_experts, int numel,
-                                           int tokens_per_thread);
 
-    CUresult InvokeMoeAlignBlockSizeStage2(int32_t* token_cnts, int num_experts);
-
-    CUresult InvokeMoeAlignBlockSizeStage3(int32_t* num_tokens_post_pad, int32_t* token_cnts, int32_t* cumsum,
-                                           int num_experts, int block_size);
-
-    CUresult InvokeMoeAlignBlockSizeStage4(void* topk_ids, int32_t* sorted_ids, int32_t* expert_ids, int32_t*
-    token_cnts, int32_t* cumsum, int num_experts, int block_size, int numel, int tokens_per_thread);
-
-    template <typename T>
-    CUresult InvokeWeightDequant(void* input, float* scale, T* output, int m, int n, cudaStream_t stream);
-
-    CUresult InvokeGenerateScale(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
-                                 cudaStream_t stream);
-  */
  private:
   std::optional<std::string> ConstructKernelName(const std::string& kernel_base_name,
                                                  const std::unordered_map<std::string, std::string>& map);

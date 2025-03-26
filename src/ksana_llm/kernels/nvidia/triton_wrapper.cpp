@@ -104,6 +104,7 @@ std::optional<std::shared_ptr<TritonKernel>> TritonWrapper::LoadTritonKernelJson
     return std::nullopt;
   }
   kernel->num_warps = json_data.value("num_warps", 4);
+  kernel->num_stages = json_data.value("num_stages", 2);
   kernel->block_x = kernel->num_warps * 32;
   kernel->block_y = 1;
   kernel->block_z = 1;
@@ -265,8 +266,6 @@ void TritonWrapper::InvokeMlaAttenStage1(void* q, void* k_buffer, void* v_buffer
     BLOCK_DPE = 0;
   }
   BLOCK_DV = NextPowerOf2(Lv);
-  // KLLM_LOG_DEBUG << "CeilDiv(num_heads, std::min(16, num_heads)) "
-  //                << CeilDiv(num_heads, std::min(16, num_heads));
   std::unordered_map<std::string, std::string> map = {{"input_type", GetComputeType<T>()},
                                                       {"kv_group_num", ConvertToString(num_heads)},
                                                       {"q_head_num", ConvertToString(num_heads)},
@@ -362,18 +361,6 @@ void TritonWrapper::InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scal
                   &k,
                   &max_num_tokens_padded,
                   &numel,
-                  // &a_stride0,
-                  // &a_stride1,
-                  // &b_stride0,
-                  // &b_stride2,
-                  // &b_stride1,
-                  // &c_stride1,
-                  // &c_stride2,
-                  // &a_scale_stride0,
-                  // &a_scale_stride1,
-                  // &b_scale_stride0,
-                  // &b_scale_stride2,
-                  // &b_scale_stride1
                   };
   std::unordered_map<std::string, std::string> map = {{"group_n", ConvertToString(block_shape0)},
                                                       {"group_k", ConvertToString(block_shape1)},
@@ -403,173 +390,5 @@ INVOKE_FUSED_MOE_KERNEL(half);
 INVOKE_FUSED_MOE_KERNEL(__nv_bfloat16);
 #endif
 #undef INVOKE_FUSED_MOE_KERNEL
-
-/*
-CUresult TritonWrapper::InvokeGenerateScale(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
-                                            cudaStream_t stream) {
-  return CUDA_SUCCESS;
-}
-
-//
-CUresult TritonWrapper::InvokeMoeAlignBlockSizeStage1(void* curr_topk_ids, int32_t* token_cnts, int num_experts,
-                                                      int numel, int tokens_per_thread) {
-  TritonKernel kernel;
-  kernel.shm_size = 0;
-  kernel.kernel_name = "moe_align_block_size_stage1";
-  dim3 block(tokens_per_thread, 1, 1);
-  dim3 grid(num_experts, 1, 1);
-  kernel.num_warps = 4;
-  // 默认参数暂时都记录在这里,后续看情况对外开放
-  void* args[5] = {&curr_topk_ids, &token_cnts, &num_experts, &numel, &tokens_per_thread};
-  CUresult result = LoadTritonKernelFromFile("./triton_moe_align_block_size_stage1_kernel.cubin", kernel);
-  if (result != CUDA_SUCCESS) {
-    KLLM_LOG_ERROR << "Could not load kernel ./triton_moe_align_block_size_stage1_kernel.cubin";
-    return result;
-  }
-  result = InvokeTritonKernel(kernel, grid, block, args, nullptr, nullptr);
-  if (result != CUDA_SUCCESS) {
-    KLLM_LOG_ERROR << "Invoke kernel ./triton_moe_align_block_size_stage1_kernel.ptx faild";
-  }
-  return CUDA_SUCCESS;
-}
-
-// function: prefix_sum on aix = 0
-// token_cnts[num_expert+1][expert]
-// for i in range(1, num_experts+1)
-//   token_cnts[i][j] += token_cnts[i+1][j]
-CUresult TritonWrapper::InvokeMoeAlignBlockSizeStage2(int32_t* token_cnts, int num_experts) {
-  TritonKernel kernel;
-  kernel.shm_size = 0;
-  kernel.kernel_name = "moe_align_block_size_stage2";
-  // block size 与生成的 ptx 有关,请不要随意配置
-  uint32_t block_size = num_experts;
-  kernel.grid_x = num_experts;
-
-  // num_warps 与生成的 ptx 有关,请不要随意配置
-  kernel.num_warps = CeilDiv(block_size, 32);
-  dim3 block(block_size, 1, 1);
-  dim3 grid(kernel.grid_x, 1, 1);
-
-  // 默认参数暂时都记录在这里,后续看情况对外开放
-  void* args[2] = {&token_cnts, &num_experts};
-  CUresult result = LoadTritonKernelFromFile("./triton_moe_align_block_size_stage2_kernel.cubin", kernel);
-  if (result != CUDA_SUCCESS) {
-    KLLM_LOG_ERROR << "Could not load kernel ./triton_moe_align_block_size_stage2_kernel.cubin";
-    return result;
-  }
-
-  result = InvokeTritonKernel(kernel, grid, block, args, nullptr, nullptr);
-  if (result != CUDA_SUCCESS) {
-    KLLM_LOG_ERROR << "Invoke kernel ./triton_wrapper_scale_kernel.ptx faild";
-  }
-  return CUDA_SUCCESS;
-}
-
-//
-// num_tokens_post_pad[1],
-// token_cnts[num_expert+1][num_expert]
-// cumsum[num_expert+1]
-// prefix_sum: 计算block_size数目
-// for i in range(1, num_experts+1)
-//  token_cnt = token_cnts[num_exper+1][i-1];
-//  last_cumsum += (token_cnt  + block_size -1) / block_size * block_size
-//  cumsum[i] = last_cumsum
-//
-CUresult TritonWrapper::InvokeMoeAlignBlockSizeStage3(int32_t* num_tokens_post_pad, int32_t* token_cnts,
-                                                      int32_t* cumsum, int num_experts, int block_size) {
- TritonKernel kernel;
- kernel.shm_size = 0;
- kernel.kernel_name = "moe_align_block_size_stage3";
-
- // block size 与生成的 ptx 有关,请不要随意配置
- kernel.grid_x = 1;
-
- // num_warps 与生成的 ptx 有关,请不要随意配置
- kernel.num_warps = 4;
- dim3 block(block_size, 1, 1);
- dim3 grid(kernel.grid_x, 1, 1);
-
- // 默认参数暂时都记录在这里,后续看情况对外开放
- void* args[5] = {&num_tokens_post_pad, &token_cnts, &cumsum, &num_experts, &block_size};
- CUresult result = LoadTritonKernelFromFile("./triton_moe_align_block_size_stage3_kernel.cubin", kernel);
- if (result != CUDA_SUCCESS) {
-   KLLM_LOG_ERROR << "Could not load kernel ./triton_moe_align_block_size_stage3_kernel.cubin";
-   return result;
- }
-
- result = InvokeTritonKernel(kernel, grid, block, args, nullptr, nullptr);
- if (result != CUDA_SUCCESS) {
-   KLLM_LOG_ERROR << "Invoke kernel ./triton_wrapper_scale_kernel.ptx faild";
- }
-  return CUDA_SUCCESS;
-}
-
-CUresult TritonWrapper::InvokeMoeAlignBlockSizeStage4(void* topk_ids, int32_t* sorted_ids, int32_t* expert_ids,
-                                                      int32_t* token_cnts, int32_t* cumsum, int num_experts,
-                                                      int block_size, int numel, int tokens_per_thread) {
-    TritonKernel kernel;
-    kernel.shm_size = 0;
-    kernel.kernel_name = "moe_align_block_size_stage4";
-
-    // block size 与生成的 ptx 有关,请不要随意配置
-    kernel.grid_x = num_experts;
-
-    // num_warps 与生成的 ptx 有关,请不要随意配置
-    kernel.num_warps = 4;  // minimum is 4.
-    dim3 block(tokens_per_thread, 1, 1);
-    dim3 grid(num_experts, 1, 1);
-
-    // 默认参数暂时都记录在这里,后续看情况对外开放
-    void* args[9] = {&topk_ids,    &sorted_ids, &expert_ids, &token_cnts,       &cumsum,
-                     &num_experts, &block_size, &numel,      &tokens_per_thread};
-    CUresult result = LoadTritonKernelFromFile("./triton_moe_align_block_size_stage4_kernel.cubin", kernel);
-    if (result != CUDA_SUCCESS) {
-      KLLM_LOG_ERROR << "Could not load kernel ./triton_moe_align_block_size_stage4_kernel.cubin";
-      return result;
-    }
-
-    result = InvokeTritonKernel(kernel, grid, block, args, nullptr, nullptr);
-    if (result != CUDA_SUCCESS) {
-      KLLM_LOG_ERROR << "Invoke kernel triton_moe_align_block_size_stage4_kernel.cubin faild";
-    }
-  return CUDA_SUCCESS;
-}
-
-template <typename T>
-CUresult TritonWrapper::InvokeWeightDequant(void* input, float* scale, T* output, int m, int n, cudaStream_t stream) {
-    // input [m, n], dtype = FP8_E4M3
-    // scale [m / 128, n / 128], dtype = float
-    // output [m, n], dtype = T(half/bfp16)
-    TritonKernel kernel;
-    kernel.shm_size = 0;
-    kernel.kernel_name = "weight_dequant_kernel";
-    dim3 block(128, 1);
-    dim3 grid(CeilDiv(m, 128), CeilDiv(n, 128), 1);
-    kernel.num_warps = 4;
-
-    void* args[] = {&input, &scale, &output, &m, &n};
-    // void* args[] = {&input, &output, &m, &n};
-    CUresult result = LoadTritonKernelFromFile("./triton_weight_dequant_kernel.ptx", kernel);
-    if (result != CUDA_SUCCESS) {
-      KLLM_LOG_ERROR << "Could not load kernel ./triton_weight_dequant_kernel.cubin";
-      return result;
-    }
-    // CUDA_CHECK_LAST_ERROR(cudaStreamSynchronize(stream));
-    result = InvokeTritonKernel(kernel, grid, block, args, stream, nullptr);
-    if (result != CUDA_SUCCESS) {
-      KLLM_LOG_ERROR << "Invoke kernel ./triton_weight_dequant_kernel.cubin faild";
-    }
-  return CUDA_SUCCESS;
-}
-#define WEIGHT_DEQUANT(T)                                                                                     \
-  template CUresult TritonWrapper::InvokeWeightDequant<T>(void* input, float* scale, T* output, int m, int n, \
-                                                          cudaStream_t stream)
-WEIGHT_DEQUANT(float);
-WEIGHT_DEQUANT(half);
-#ifdef ENABLE_BFLOAT16
-WEIGHT_DEQUANT(__nv_bfloat16);
-#endif
-#undef WEIGHT_DEQUANT
-*/
 
 }  // namespace ksana_llm
