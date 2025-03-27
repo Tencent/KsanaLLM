@@ -372,7 +372,8 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
       }
       ++draft_hit_num;
     }
-    KLLM_LOG_DEBUG << "draft accepted: " << draft_hit_num << " / " << req->draft_tokens.size();
+    KLLM_LOG_DEBUG << "draft accepted: " << draft_hit_num << " / " << req->draft_tokens.size()
+                   << ". samp: " << req->sampling_result_tokens << ", draft: " << draft_tokens;
     req->accepted_tokens.swap(draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);
     req->generated_token = req->sampling_result_tokens[draft_hit_num];  // only kStepGenerateTokenNum(1) token now
@@ -386,9 +387,34 @@ Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, 
     return Status();
   }
 
-  std::vector<int> first_tokens(reqs.size());  // store req first token
-  for (size_t i = 0; i < reqs.size(); ++i) {
-    auto& req = reqs[i];
+  // select mtp req
+  constexpr size_t kCompressKvMaxMtpLen = 1024;
+  static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+
+  std::vector<std::shared_ptr<InferRequest>> mtp_reqs;
+  mtp_reqs.reserve(reqs.size());
+  for (const auto& req : reqs) {
+    if (req->suggested_draft_num == 0) {
+      continue;
+    }
+    if (req->mtp_kv_cached_token_num != req->kv_cached_token_num) {
+      continue;
+    }
+    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") &&
+        req->forwarding_tokens.size() > kCompressKvMaxMtpLen) {
+      continue;
+    }
+    mtp_reqs.emplace_back(req);
+  }
+
+  if (mtp_reqs.empty()) {
+    KLLM_LOG_DEBUG << "skip mtp forward";
+    return Status();
+  }
+
+  std::vector<int> first_tokens(mtp_reqs.size());  // store req first token
+  for (size_t i = 0; i < mtp_reqs.size(); ++i) {
+    auto& req = mtp_reqs[i];
     auto mtp_forward_token = req->GetVerifiedTokens();
     first_tokens[i] = mtp_forward_token.front();
     mtp_forward_token.erase(mtp_forward_token.begin());
@@ -396,17 +422,21 @@ Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, 
     req->forwarding_tokens = std::move(mtp_forward_token);
     req->forwarding_tokens_draft_num = req->accepted_tokens.size();  // already removed wrong token
     req->sampling_token_num = kStepGenerateTokenNum;
+    req->kv_cached_token_num = req->mtp_kv_cached_token_num;
+    req->prefix_cache_len = req->kv_cached_token_num;
   }
 
-  ReorderInferRequests(reqs);
-  Forward(reqs, epilogue, RunMode::kNextN);
-  Sampling(reqs);
+  ReorderInferRequests(mtp_reqs);
+  Forward(mtp_reqs, epilogue, RunMode::kNextN);
+  Sampling(mtp_reqs);
 
-  for (size_t i = 0; i < reqs.size(); ++i) {
-    auto& req = reqs[i];
+  for (size_t i = 0; i < mtp_reqs.size(); ++i) {
+    auto& req = mtp_reqs[i];
     req->forwarding_tokens.resize(req->forwarding_tokens.size() - kStepGenerateTokenNum);
     req->forwarding_tokens.insert(req->forwarding_tokens.begin(), first_tokens[i]);
     req->draft_tokens.mtp = std::move(req->sampling_result_tokens);
+
+    req->mtp_kv_cached_token_num = req->forwarding_tokens.size();
   }
   return Status();
 }

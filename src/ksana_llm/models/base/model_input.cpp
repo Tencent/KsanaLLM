@@ -274,7 +274,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   total_sampling_token_num_ = 0;
 
   if (run_mode == RunMode::kMain) {
-    input_ids_offsets.assign(1, 0);
+    mtp_id_to_pos.clear();
   }
 
   std::vector<int> dst_flexible_kv_cache_id_cpu;
@@ -424,13 +424,16 @@ void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_req
 
 void ModelInput::PrepareNetxnGatherIdx(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   std::vector<size_t> mtp_hidden_gather_idx;
+  size_t total_len = 0;
   for (size_t i = 0; i < forward_reqs.size(); ++i) {
     const auto& req = forward_reqs[i];
-    const size_t input_ids_len = req.forwarding_tokens->size() - req.kv_cached_token_num;
+    const size_t input_ids_len =
+        req.forwarding_tokens->size() - std::max(req.kv_cached_token_num, req.prefix_cache_len);
     if (run_mode == RunMode::kMain) {  // record len before nextn
-      input_ids_offsets.emplace_back(input_ids_offsets.back() + input_ids_len);
+      mtp_id_to_pos[req.req_id] = total_len;
+      total_len += input_ids_len;
     } else {  // calc gather idx while nextn
-      const size_t begin_idx = input_ids_offsets[i];
+      const size_t begin_idx = mtp_id_to_pos[req.req_id];
       for (size_t idx = begin_idx; idx < begin_idx + input_ids_len; ++idx) {
         mtp_hidden_gather_idx.emplace_back(idx);
       }
@@ -445,7 +448,7 @@ void ModelInput::PrepareNetxnGatherIdx(const std::vector<ForwardRequest>& forwar
   MemcpyAsync(nextn_hidden_idx_uint64_tensor.GetPtr<void>(), mtp_hidden_gather_idx.data(),
               mtp_hidden_gather_idx.size() * sizeof(decltype(mtp_hidden_gather_idx)::value_type), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
-  KLLM_LOG_DEBUG << "input_ids_offsets: " << input_ids_offsets << ", mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
+  KLLM_LOG_DEBUG << "mtp_hidden_gather_idx: " << mtp_hidden_gather_idx;
 }
 
 #ifdef ENABLE_CUDA

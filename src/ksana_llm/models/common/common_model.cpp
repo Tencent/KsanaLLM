@@ -101,9 +101,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
     max_dim = std::max(std::max(max_dim, head_num_per_tp * v_head_dim), head_num_per_tp * qk_nope_head_dim);
 
-    size_t mla_attn_wrapper_size = std::max((qk_nope_head_dim * 3 + qk_rope_head_dim * 2),
-                                            (v_head_dim + qk_nope_head_dim  + qk_rope_head_dim * 3));
-    size_t mla_absorb_size = (kv_lora_rank  + qk_rope_head_dim) * 2;
+    size_t mla_attn_wrapper_size =
+        std::max((qk_nope_head_dim * 3 + qk_rope_head_dim * 2), (v_head_dim + qk_nope_head_dim + qk_rope_head_dim * 3));
+    size_t mla_absorb_size = (kv_lora_rank + qk_rope_head_dim) * 2;
     max_dim = std::max(max_dim, head_num_per_tp * mla_attn_wrapper_size);
     max_dim = std::max(max_dim, head_num_per_tp * mla_absorb_size);
     KLLM_LOG_INFO << fmt::format("inter_size_per_tp = {}, head_num_per_tp = {}, v_head_dim = {}, qk_nope_head_dim = {}",
@@ -949,16 +949,14 @@ Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weig
   SetHiddenUnitMeta({model_input_->input_ids.shape[0], model_config_.hidden_units}, model_config_.weight_data_type);
 
   // create forward shape tensor
-  forward_shape_.shape = {
-      model_input_->multi_token_request_num,
-      model_input_->multi_token_request_max_tokens,
-      model_input_->multi_token_request_total_block_num,
-      model_input_->single_token_request_num,
-      model_input_->single_token_request_max_tokens,
-      model_input_->single_token_request_total_block_num,
-      model_input_->max_forwarding_tokens,  // used for blocked_prefill
-      model_input_->total_prefix_len
-  };
+  forward_shape_.shape = {model_input_->multi_token_request_num,
+                          model_input_->multi_token_request_max_tokens,
+                          model_input_->multi_token_request_total_block_num,
+                          model_input_->single_token_request_num,
+                          model_input_->single_token_request_max_tokens,
+                          model_input_->single_token_request_total_block_num,
+                          model_input_->max_forwarding_tokens,  // used for blocked_prefill
+                          model_input_->total_prefix_len};
 
 #ifdef ENABLE_ACL
   forward_shape_.shape = {
@@ -1045,18 +1043,18 @@ Status CommonModel<T>::MultiTokenPredictForward(std::shared_ptr<ksana_llm::BaseW
   }
   KLLM_CHECK(pipeline_config_.lower_nextn_layer_idx == pipeline_config_.upper_nextn_layer_idx);  // only 1 layer now
 
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
+
   // gather last token hidden
   STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
-      {mtp_hidden_buffer_[0], model_input_->nextn_hidden_idx_uint64_tensor}, mtp_hidden_buffer_));
+      {mtp_hidden_buffer_[0], model_input_->nextn_hidden_idx_uint64_tensor}, residual_buffer));
 
   // last token hidden norm
-  LayerNormForward(fmt::format("model.layers.{}.hnorm.weight", layer_idx), base_weight, mtp_hidden_buffer_,
+  LayerNormForward(fmt::format("model.layers.{}.hnorm.weight", layer_idx), base_weight, residual_buffer,
                    mtp_hidden_buffer_);
 
   // get embedding, store in residual_buffer_
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   const Tensor& embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
-
   // only support gpu lookup
   STATUS_CHECK_RETURN(emb_lookup_layer_->Forward({model_input_->input_ids, model_input_->input_offset_uint64_tensor,
                                                   model_input_->input_prefix_uint64_tensor, embedding_weight},
@@ -1070,11 +1068,11 @@ Status CommonModel<T>::MultiTokenPredictForward(std::shared_ptr<ksana_llm::BaseW
                    residual_buffer);
 
   // concat embedding_norm and hidden norm
-  mtp_concat_layer_->Forward({residual_buffer[0], mtp_hidden_buffer_[0]}, mtp_hidden_buffer_);
+  mtp_concat_layer_->Forward({residual_buffer[0], mtp_hidden_buffer_[0]}, shared_buffer_);
 
   // linear, no bias. hidden_units * 2 -> hidden_units
   const Tensor& eh_proj_weight = base_weight->GetModelWeights(fmt::format("model.layers.{}.eh_proj.weight", layer_idx));
-  STATUS_CHECK_RETURN(mtp_proj_layer_->Forward({mtp_hidden_buffer_[0], eh_proj_weight}, residual_buffer));
+  STATUS_CHECK_RETURN(mtp_proj_layer_->Forward({shared_buffer_[0], eh_proj_weight}, residual_buffer));
 
   if (model_communicator_) {
     model_communicator_->AllGather({residual_buffer[0], mtp_hidden_buffer_[0]}, residual_buffer);

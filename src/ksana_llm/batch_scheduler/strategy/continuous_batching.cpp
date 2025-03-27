@@ -148,11 +148,7 @@ void ContinuousBatchingStrategy::ProcessStructuredOutput(std::shared_ptr<InferRe
 void ContinuousBatchingStrategy::DetermineDraftNum(std::shared_ptr<InferRequest> req) {
   // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
   req->suggested_draft_num = 0;
-  if (!batch_state_->waiting_queue.empty()) {
-    return;
-  }
-
-  constexpr size_t kDraftBatchSizeThreshold = 32;
+  constexpr size_t kDraftBatchSizeThreshold = 16;
   const size_t running_bs = batch_state_->schedule_output->running_reqs.size();
   if (running_bs >= kDraftBatchSizeThreshold) {
     return;
@@ -820,7 +816,9 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
               batch_state_->schedule_output->running_reqs.begin() + decode_request_num, req);
         } else {
           req->kv_cached_token_num = shared_token_num;
-          batch_state_->schedule_output->running_reqs.push_back(req);
+          req->mtp_kv_cached_token_num = req->kv_cached_token_num;
+          batch_state_->schedule_output->running_reqs.emplace_back(req);
+          DetermineDraftNum(req);
         }
 
         it = batch_state_->waiting_queue.erase(it);
