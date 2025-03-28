@@ -8,6 +8,7 @@ file(GLOB_RECURSE models_new_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/communicator/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/*.cpp  
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/deepseek_v3/*.cpp  
 )
 
 list(FILTER models_new_SRCS EXCLUDE REGEX ".*test.cpp")
@@ -43,6 +44,10 @@ if(WITH_STANDALONE_TEST)
 
  if(WITH_CUDA)
   cpp_test(new_hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/new_hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+
+  if(DEFINED SM AND "${SM}" STREQUAL "90a")
+  cpp_test(new_deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/deepseek_v3/new_deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  endif()
  endif()
 endif()
 

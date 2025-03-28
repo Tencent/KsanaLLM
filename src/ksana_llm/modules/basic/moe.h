@@ -16,13 +16,24 @@ class MoE {
   MoE(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
       const LayerCreationContext<T>& creation_context, MoeScaleNormMode moe_scale_norm_mode);
 
+  MoE(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
+      const std::string& e_score_correction_bias_weight_name, const LayerCreationContext<T>& creation_context,
+      MoeScaleNormMode moe_scale_norm_mode);
+
   ~MoE();
 
   Status Forward(Tensor hidden_states, Tensor gating_output, std::vector<Tensor>& output_tensors);
+
+ private:
+  void Init(const std::string& up_gate_proj_weight_name, const std::string& down_proj_weight_name,
+            const LayerCreationContext<T>& creation_context, MoeScaleNormMode moe_scale_norm_mode);
 
  protected:
   std::shared_ptr<BaseLayer> moe_layer_;
   Tensor up_gate_proj_weight_;
   Tensor down_proj_weight_;
+
+  bool use_e_score_correction_bias_;
+  Tensor e_score_correction_bias_weight_;
 };
 }  // namespace ksana_llm

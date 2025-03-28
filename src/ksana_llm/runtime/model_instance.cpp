@@ -18,7 +18,6 @@
 
 #include "ksana_llm/models/baichuan/baichuan_model.h"
 #include "ksana_llm/models/chatglm/chatglm_model.h"
-#include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/gpt/gpt_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/internlm2/internlm2_model.h"
@@ -29,6 +28,7 @@
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
 
 #include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
+#include "ksana_llm/models_new/deepseek_v3/new_deepseek_v3_model.h"
 #include "ksana_llm/models_new/llama/new_llama_model.h"
 
 namespace ksana_llm {
@@ -125,7 +125,7 @@ void ModelInstance::Load() {
              unified_model_type.find("deepseek_v2") != std::string::npos) {
     type = "deepseek_v3";
     // deepseek v2 and v3 share a weight and model build process
-    CreateModelInstance<DeepSeekV3Model>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    CreateModelInstance<NewDeepSeekV3Model>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else {
     // Optional weights map
     auto optional_file = Singleton<OptionalFile>::GetInstance();

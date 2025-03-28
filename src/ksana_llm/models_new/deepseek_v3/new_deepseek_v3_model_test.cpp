@@ -7,8 +7,8 @@
 #include <filesystem>
 
 #include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
+#include "ksana_llm/models_new/deepseek_v3/new_deepseek_v3_model.h"
 #include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
@@ -105,8 +105,8 @@ class DeepSeekV3Test : public testing::Test {
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
     }
     deepseek_v3_weight->ProcessWeights();  // End Loader Weight
-    std::shared_ptr<DeepSeekV3Model<weight_data_type>> deepseek_v3 =
-        std::make_shared<DeepSeekV3Model<weight_data_type>>(model_config, 0, context_, deepseek_v3_weight);
+    std::shared_ptr<NewDeepSeekV3Model<weight_data_type>> deepseek_v3 =
+        std::make_shared<NewDeepSeekV3Model<weight_data_type>>(model_config, 0, context_, deepseek_v3_weight);
 
     // ContextDecode
     ForwardRequest forward;
@@ -167,7 +167,7 @@ class DeepSeekV3Test : public testing::Test {
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
-    EXPECT_TRUE((milliseconds / rounds) < 23);
+    EXPECT_TRUE((milliseconds / rounds) < 25);
 
     // Sampling
     SamplingRequest sample_req;

@@ -15,12 +15,11 @@ template <typename T>
 int MultiHeadLatentAttention<T>::head_num_per_tp_ = 0;
 
 template <typename T>
-MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, LayerCreationContext<T>& creation_context,
+MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neox,
+                                                      LayerCreationContext<T>& creation_context,
                                                       ModelCreationConfig& model_creation_config,
                                                       MlaBuffers& mla_buffers)
     : layer_idx_(layer_idx), mla_buffers_(mla_buffers) {
-  bool is_neox = true;
-
   auto& attn_config = model_creation_config.attn_config;
   const char* env_enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
   enable_compressed_kv_ = (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "1") == 0);

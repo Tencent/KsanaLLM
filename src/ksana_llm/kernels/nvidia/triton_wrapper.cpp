@@ -16,15 +16,15 @@ namespace fs = std::filesystem;
 
 namespace ksana_llm {
 
-#define CUDA_CHECK_WITH_LOG(call)                 \
-  do {                                            \
-    CUresult err = call;                          \
-    if (err != CUDA_SUCCESS) {                    \
-      const char* errStr;                         \
-      cuGetErrorString(err, &errStr);             \
-      KLLM_LOG_ERROR << "CUDA Error: " << errStr; \
-      exit(EXIT_FAILURE);                         \
-    }                                             \
+#define CUDA_CHECK_WITH_LOG(call, info)                              \
+  do {                                                               \
+    CUresult err = call;                                             \
+    if (err != CUDA_SUCCESS) {                                       \
+      const char* errStr;                                            \
+      cuGetErrorString(err, &errStr);                                \
+      KLLM_LOG_ERROR << "CUDA Error: " << errStr << ", info:" << info; \
+      abort();                                            \
+    }                                                                \
   } while (0)
 
 inline size_t CeilDiv(size_t a, size_t b) { return (a + b - 1) / b; }
@@ -118,11 +118,14 @@ CUresult TritonWrapper::LoadTritonKernelFromFile(const std::string& file_path,
                                                  std::shared_ptr<TritonKernel>& triton_kernel) {
   fs::path file_full_path = fs::absolute(fs::path(file_path));
   KLLM_LOG_INFO << fmt::format("Try to load kernel {} from {}", triton_kernel->kernel_name, file_full_path.c_str());
-  CUDA_CHECK_WITH_LOG(cuModuleLoad(&triton_kernel->module, file_full_path.c_str()));
+  CUDA_CHECK_WITH_LOG(cuModuleLoad(&triton_kernel->module, file_full_path.c_str()),
+                      fmt::format("cuModuleLoad failed. filename: {} ", file_full_path.c_str()));
   CUDA_CHECK_WITH_LOG(
-      cuModuleGetFunction(&triton_kernel->kernel, triton_kernel->module, triton_kernel->kernel_name.c_str()));
+      cuModuleGetFunction(&triton_kernel->kernel, triton_kernel->module, triton_kernel->kernel_name.c_str()),
+      fmt::format("cuModuleGetFunction failed. kernel name: {} ", triton_kernel->kernel_name.c_str()));
   CUDA_CHECK_WITH_LOG(cuFuncSetAttribute(triton_kernel->kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                         triton_kernel->shm_size));
+                                         triton_kernel->shm_size),
+                      fmt::format("cuFuncSetAttribute failed. shm_size: {} ", triton_kernel->shm_size));
   KLLM_LOG_INFO << fmt::format("Load triton kernel from {} successd.", file_full_path.c_str());
   return CUDA_SUCCESS;
 }
@@ -155,12 +158,18 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
     kernel_map_[kernel_stream_name] = *triton_kernel;
   }
   kernel = kernel_map_[kernel_stream_name];
-  CUDA_CHECK_WITH_LOG(cuLaunchKernel(kernel->kernel, grid_x, grid_y, grid_z,                  // Grid dimensions
-                                     kernel->block_x, kernel->block_y, kernel->block_z,       // Block dimensions
-                                     kernel->shm_size,                                        // Shared memory size
-                                     stream,                                                  // Stream
-                                     args,                                                    // Kernel parameters
-                                     nullptr));                                               // Extra options
+  CUDA_CHECK_WITH_LOG(
+      cuLaunchKernel(kernel->kernel, grid_x, grid_y, grid_z,             // Grid dimensions
+                     kernel->block_x, kernel->block_y, kernel->block_z,  // Block dimensions
+                     kernel->shm_size,                                   // Shared memory size
+                     stream,                                             // Stream
+                     args,                                               // Kernel parameters
+                     nullptr),
+      fmt::format(
+          "cuLaunchKernel failed. kernel_stream_name: {}, grid_x={} ,grid_y={}, grid_z={}, "
+          "kernel->block_x={}, kernel->block_y={}, kernel->block_z={}, kernel->shm_size={}",
+          kernel_stream_name, grid_x, grid_y, grid_z, kernel->block_x, kernel->block_y, kernel->block_z,
+          kernel->shm_size));  // Extra options
 }
 
 template <typename T>

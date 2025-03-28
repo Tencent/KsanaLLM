@@ -41,7 +41,7 @@ struct MlaBuffers {
 template <typename T>
 class MultiHeadLatentAttention {
  public:
-  MultiHeadLatentAttention(int layer_idx, LayerCreationContext<T>& creation_context,
+  MultiHeadLatentAttention(int layer_idx, bool is_neox, LayerCreationContext<T>& creation_context,
                            ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
 
   Status Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,

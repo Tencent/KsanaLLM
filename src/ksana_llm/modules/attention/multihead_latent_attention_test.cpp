@@ -56,9 +56,10 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) {
     MultiHeadLatentAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                                mla_buffers_);
+    bool is_neox = true;
     int layer_idx = 0;
-    mla_ =
-        std::make_shared<MultiHeadLatentAttention<T>>(layer_idx, creation_context, model_creation_config, mla_buffers_);
+    mla_ = std::make_shared<MultiHeadLatentAttention<T>>(layer_idx, is_neox, creation_context, model_creation_config,
+                                                         mla_buffers_);
     return Status();
   }
 
