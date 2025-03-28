@@ -71,27 +71,26 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
   template <typename T>
   void TestInvokeDeepSeekV3GroupedTopkFunction() {
     // Create input data
+    // same config with DS-V3
     const int tokens_num = 4;
-    const int num_experts = 8;
-    const int topk = 2;
-    const int num_expert_group = 2;
-    const int topk_group = 1;
+    const int num_experts = 256;
+    const int topk = 8;
+    const int num_expert_group = 8;
+    const int topk_group = 4;
+    const float routed_scaling_factor = 2.5f;
 
-    // Create special gating output where experts in the first group have significantly higher scores than the second
-    // group
     std::vector<float> h_gating_output(tokens_num * num_experts, 0.0f);
-    for (int i = 0; i < tokens_num; ++i) {
-      // First group experts have high scores
-      for (int j = 0; j < num_experts / num_expert_group; ++j) {
-        h_gating_output[i * num_experts + j] = 1.0f + j;
-      }
-      // Second group experts have low scores
-      for (int j = num_experts / num_expert_group; j < num_experts; ++j) {
-        h_gating_output[i * num_experts + j] = -1.0f - j;
-      }
+    std::mt19937 generator(42);  // fixed seed
+    std::uniform_real_distribution<float> distribution(-0.99, 0.99);
+    for (size_t i = 0; i < h_gating_output.size(); ++i) {
+      h_gating_output[i] = distribution(generator);
     }
 
-    std::vector<float> h_e_bias(num_experts, 0.0f);  // Zero bias for all experts
+    std::vector<float> h_e_bias(num_experts, 0.0f);  // bias for all experts
+    std::uniform_real_distribution<float> bias_distribution(-0.01, -0.001);
+    for (size_t i = 0; i < h_e_bias.size(); ++i) {
+      h_e_bias[i] = bias_distribution(generator);
+    }
 
     // Allocate device memory
     void* d_gating_output = AllocateDeviceMemory(tokens_num * num_experts * sizeof(T));
@@ -104,7 +103,7 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
     CopyToDevice<float>(h_e_bias, d_e_bias, num_experts);
 
     // Call the function under test
-    InvokeDeepSeekV3GroupedTopk<T>(d_gating_output, d_e_bias, d_topk_weights, d_topk_ids, tokens_num, num_experts, topk,
+    InvokeDeepSeekV3GroupedTopk<T>(d_gating_output, d_e_bias, routed_scaling_factor, d_topk_weights, d_topk_ids, tokens_num, num_experts, topk,
                                    num_expert_group, topk_group, stream);
 
     // Synchronize stream
@@ -117,21 +116,16 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
     CopyFromDevice(d_topk_weights, h_topk_weights, tokens_num * topk);
     CopyFromDeviceInt(d_topk_ids, h_topk_ids, tokens_num * topk);
 
-    // Verify all selected experts are from the first group
-    for (int i = 0; i < tokens_num * topk; ++i) {
-      EXPECT_LT(h_topk_ids[i], num_experts / num_expert_group);
-    }
-
     std::vector<int32_t> ref_topk_ids(tokens_num * topk);
     std::vector<float> ref_topk_weights(tokens_num * topk);
     RunDeepSeekV3GroupedTopkRef<T>(
-        reinterpret_cast<void*>(h_gating_output.data()), reinterpret_cast<void*>(h_e_bias.data()),
+        reinterpret_cast<void*>(h_gating_output.data()), reinterpret_cast<void*>(h_e_bias.data()), routed_scaling_factor,
         reinterpret_cast<void*>(ref_topk_weights.data()), reinterpret_cast<void*>(ref_topk_ids.data()), tokens_num,
         num_experts, topk, num_expert_group, topk_group);
 
     for (int b_idx = 0; b_idx < tokens_num; ++b_idx) {
       for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-        EXPECT_EQ(h_topk_weights[b_idx * topk + topk_idx], ref_topk_weights[b_idx * topk + topk_idx])
+        EXPECT_NEAR(h_topk_weights[b_idx * topk + topk_idx], ref_topk_weights[b_idx * topk + topk_idx], 5e-6)
             << "Topk weights value error true value: " << ref_topk_weights[b_idx * topk + topk_idx]
             << " vs our value: " << h_topk_weights[b_idx * topk + topk_idx];
       }
@@ -148,7 +142,7 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
     size_t warmup_times = 10;
     size_t test_times = 50;
     for (size_t run_it = 0; run_it < warmup_times; ++run_it) {
-      InvokeDeepSeekV3GroupedTopk<T>(d_gating_output, d_e_bias, d_topk_weights, d_topk_ids, tokens_num, num_experts,
+      InvokeDeepSeekV3GroupedTopk<T>(d_gating_output, d_e_bias, routed_scaling_factor, d_topk_weights, d_topk_ids, tokens_num, num_experts,
                                      topk, num_expert_group, topk_group, stream);
     }
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -160,7 +154,7 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
     CHECK_NVIDIA_CUDA_ERROR(cudaEventCreate(&stop));
     CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
     for (size_t run_it = 0; run_it < test_times; ++run_it) {
-      InvokeDeepSeekV3GroupedTopk<T>(d_gating_output, d_e_bias, d_topk_weights, d_topk_ids, tokens_num, num_experts,
+      InvokeDeepSeekV3GroupedTopk<T>(d_gating_output, d_e_bias, routed_scaling_factor, d_topk_weights, d_topk_ids, tokens_num, num_experts,
                                      topk, num_expert_group, topk_group, stream);
     }
     CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));

@@ -139,9 +139,9 @@ __device__ void GetTopKIndices(const float* data, int* indices, int n, int k) {
 }
 
 template <typename T>
-__global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* e_bias, float* topk_weights,
-                                           int32_t* topk_ids, int num_expert_group, int experts_per_group,
-                                           int topk_group, int topk) {
+__global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* e_bias, float routed_scaling_factor,
+                                           float* topk_weights, int32_t* topk_ids, int num_expert_group,
+                                           int experts_per_group, int topk_group, int topk) {
   // NOTE(karlluo): refer
   // https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L923 memory refer
   // range:
@@ -171,16 +171,22 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
   __syncthreads();
 
   // NOTE(karlluo): for original py code: group_scores = scores.view(num_token, num_expert_group, -1).max(dim=-1).values
+  // NOTE(rockcao): But here refer to https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/modeling_deepseek.py#L441,
+  // we using scores.view(num_token, num_expert_group, -1).topk(2, -1).sum(-1)
   // [num_token, num_expert_group] get each expert group's max val
   // TODO(karlluo): optimized with shuffle/ballot instruction
   if (threadIdx.x % experts_per_group == 0) {
-    float group_max_val = -INFINITY;
+    float group_max_val_1 = -INFINITY;
+    float group_max_val_2 = -INFINITY;
     for (uint32_t expert_idx_in_group = 0; expert_idx_in_group < experts_per_group; ++expert_idx_in_group) {
-      if (buf[threadIdx.x + expert_idx_in_group + num_experts] > group_max_val) {
-        group_max_val = buf[threadIdx.x + expert_idx_in_group + num_experts];
+      if (buf[threadIdx.x + expert_idx_in_group + num_experts] > group_max_val_1) {
+        group_max_val_2 = group_max_val_1;
+        group_max_val_1 = buf[threadIdx.x + expert_idx_in_group + num_experts];
+      } else if (buf[threadIdx.x + expert_idx_in_group + num_experts] > group_max_val_2) {
+        group_max_val_2 = buf[threadIdx.x + expert_idx_in_group + num_experts];
       }
     }
-    buf[buf_offset + group_idx] = group_max_val;
+    buf[buf_offset + group_idx] = group_max_val_1 + group_max_val_2;
   }
   __syncthreads();
 
@@ -224,17 +230,17 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
   for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
     expert_sum_val += topk_weights[blockIdx.x * topk + topk_idx];
   }
-
   for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-    topk_weights[blockIdx.x * topk + topk_idx] /= expert_sum_val;
+    topk_weights[blockIdx.x * topk + topk_idx] =
+        topk_weights[blockIdx.x * topk + topk_idx] / expert_sum_val * routed_scaling_factor;
   }
 }
 
 // Main function: Implementation of grouped_topk
 template <typename T>
-void DeepSeekV3GroupedTopkCudaKernel(const T* gating_output, const float* e_bias, float* topk_weights,
-                                     int32_t* topk_ids, int tokens_num, int num_experts, int topk, int num_expert_group,
-                                     int topk_group, cudaStream_t stream) {
+void DeepSeekV3GroupedTopkCudaKernel(const T* gating_output, const float* e_bias, float routed_scaling_factor,
+                                     float* topk_weights, int32_t* topk_ids, int tokens_num, int num_experts, int topk,
+                                     int num_expert_group, int topk_group, cudaStream_t stream) {
   // NOTE(karlluo): Calculate the number of experts per group
   int experts_per_group = (num_experts + num_expert_group - 1) / num_expert_group;
 
@@ -250,23 +256,24 @@ void DeepSeekV3GroupedTopkCudaKernel(const T* gating_output, const float* e_bias
   size_t each_token_shm_buf_size = (3 * num_experts + num_expert_group) * sizeof(float) + topk_group * sizeof(int32_t);
 
   FusedDSV3GroupedTopkKernel<T><<<grid_size, block_size, each_token_shm_buf_size, stream>>>(
-      gating_output, e_bias, topk_weights, topk_ids, num_expert_group, experts_per_group, topk_group, topk);
+      gating_output, e_bias, routed_scaling_factor, topk_weights, topk_ids, num_expert_group, experts_per_group, topk_group, topk);
 }
 
 // Wrapper function for external calls
 template <typename T>
-void InvokeDeepSeekV3GroupedTopk(void* gating_output, void* e_bias, void* topk_weights_ptr, void* topk_ids_ptr,
+void InvokeDeepSeekV3GroupedTopk(void* gating_output, void* e_bias, float routed_scaling_factor, void* topk_weights_ptr, void* topk_ids_ptr,
                                  int tokens_num, int num_experts, int topk, int num_expert_group, int topk_group,
                                  cudaStream_t stream) {
   DeepSeekV3GroupedTopkCudaKernel<T>(static_cast<const T*>(gating_output), static_cast<const float*>(e_bias),
-                                     static_cast<float*>(topk_weights_ptr), static_cast<int32_t*>(topk_ids_ptr),
-                                     tokens_num, num_experts, topk, num_expert_group, topk_group, stream);
+                                     routed_scaling_factor, static_cast<float*>(topk_weights_ptr),
+                                     static_cast<int32_t*>(topk_ids_ptr), tokens_num, num_experts, topk,
+                                     num_expert_group, topk_group, stream);
 }
 
-#define INVOKE_DEEPSEEK_V3_GROUPED_TOPK(T)                                                                    \
-  template void InvokeDeepSeekV3GroupedTopk<T>(void* gating_output, void* e_bias, void* topk_weights_ptr,     \
-                                               void* topk_ids_ptr, int tokens_num, int num_experts, int topk, \
-                                               int num_expert_group, int topk_group, cudaStream_t stream)
+#define INVOKE_DEEPSEEK_V3_GROUPED_TOPK(T)                                                                        \
+  template void InvokeDeepSeekV3GroupedTopk<T>(                                                                   \
+      void* gating_output, void* e_bias, float routed_scaling_factor, void* topk_weights_ptr, void* topk_ids_ptr, \
+      int tokens_num, int num_experts, int topk, int num_expert_group, int topk_group, cudaStream_t stream)
 
 INVOKE_DEEPSEEK_V3_GROUPED_TOPK(float);
 INVOKE_DEEPSEEK_V3_GROUPED_TOPK(half);

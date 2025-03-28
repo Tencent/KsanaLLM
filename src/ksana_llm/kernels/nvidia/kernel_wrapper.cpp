@@ -27,6 +27,7 @@
 #include "csrc/kernels/nvidia/expand/expand.h"
 #include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
+#include "csrc/kernels/nvidia/grouped_topk/grouped_topk.h"
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"
 #include "csrc/kernels/nvidia/moe/moe.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy.h"
@@ -2160,6 +2161,14 @@ template <typename T>
 void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, int num_experts,
                        int topk, bool renormalize, int num_expert_group, int topk_group, std::string scoring_func,
                        void* e_bias, float routed_scaling_factor, int rank, cudaStream_t stream) {
+  bool is_enable_fused_grouped_moe = (scoring_func == "sigmoid" && e_bias != nullptr && renormalize);
+  if (is_enable_fused_grouped_moe) {
+    llm_kernels::nvidia::InvokeDeepSeekV3GroupedTopk<T>(gating_output, e_bias, routed_scaling_factor, topk_weights_ptr,
+                                                        topk_ids_ptr, num_rows, num_experts, topk, num_expert_group,
+                                                        topk_group, stream);
+    return;
+  }
+
   auto origin_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>());
   torch::Tensor gating_tensor = torch::from_blob(
       gating_output, {static_cast<int64_t>(num_rows), static_cast<int64_t>(num_experts)}, origin_options);

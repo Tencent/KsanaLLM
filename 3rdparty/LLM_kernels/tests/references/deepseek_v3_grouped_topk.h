@@ -129,8 +129,9 @@ void GetTopKIndices(const float* data, int* indices, int n, int k) {
 }
 
 template <typename T>
-void RunDeepSeekV3GroupedTopkRef(void* gating_output, void* e_bias, void* topk_weights_ptr, void* topk_ids_ptr,
-                                 int tokens_num, int num_experts, int topk, int num_expert_group, int topk_group) {
+void RunDeepSeekV3GroupedTopkRef(void* gating_output, void* e_bias, float routed_scaling_factor, void* topk_weights_ptr,
+                                 void* topk_ids_ptr, int tokens_num, int num_experts, int topk, int num_expert_group,
+                                 int topk_group) {
   std::vector<float> original_scores((tokens_num * num_experts), 0.0f);
   float* gating_output_f_ptr = reinterpret_cast<float*>(gating_output);
   float* e_bias_f_ptr = reinterpret_cast<float*>(e_bias);
@@ -150,17 +151,24 @@ void RunDeepSeekV3GroupedTopkRef(void* gating_output, void* e_bias, void* topk_w
     }
   }
 
+  // groups_scores = scores.topk(2, -1)).sum(-1);
   int experts_per_group = (num_experts + num_expert_group - 1) / num_expert_group;
+  assert(experts_per_group >= 2);
   std::vector<float> groups_scores((tokens_num * num_expert_group), 0.0f);
   for (int token_idx = 0; token_idx < tokens_num; ++token_idx) {
     for (int g_expert_idx = 0; g_expert_idx < num_expert_group; ++g_expert_idx) {
-      float max_val = -INFINITY;
+      float max1 = -INFINITY;
+      float max2 = -INFINITY;
       for (int expert_idx = 0; expert_idx < experts_per_group; ++expert_idx) {
-        if (max_val < scores[token_idx * num_experts + g_expert_idx * experts_per_group + expert_idx]) {
-          max_val = scores[token_idx * num_experts + g_expert_idx * experts_per_group + expert_idx];
+        float cur_score = scores[token_idx * num_experts + g_expert_idx * experts_per_group + expert_idx];
+        if (cur_score > max1) {
+          max2 = max1;
+          max1 = cur_score;
+        } else if (cur_score > max2) {
+          max2 = cur_score;
         }
       }
-      groups_scores[token_idx * num_expert_group + g_expert_idx] = max_val;
+      groups_scores[token_idx * num_expert_group + g_expert_idx] = max1 + max2;
     }
   }
 
@@ -212,7 +220,8 @@ void RunDeepSeekV3GroupedTopkRef(void* gating_output, void* e_bias, void* topk_w
       expert_sum_val += topk_weights_f_ptr[token_idx * topk + topk_idx];
     }
     for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-      topk_weights_f_ptr[token_idx * topk + topk_idx] /= expert_sum_val;
+      topk_weights_f_ptr[token_idx * topk + topk_idx] =
+          topk_weights_f_ptr[token_idx * topk + topk_idx] / expert_sum_val * routed_scaling_factor;
     }
   }
 }

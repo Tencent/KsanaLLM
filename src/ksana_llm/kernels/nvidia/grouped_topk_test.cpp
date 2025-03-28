@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+#include <random>
 
 #include "ksana_llm/kernels/grouped_topk.h"
 #include "tests/references/deepseek_v3_grouped_topk.h"
@@ -69,27 +70,21 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
 
   template <typename T>
   void TestInvokeGroupedTopk(const std::string& scoring_func, const bool renormalize, const bool has_bias) {
+    // same config with DS-V3
     const int tokens_num = 4;
-    const int num_experts = 8;
-    const int topk = 2;
-    const int num_expert_group = 2;
-    const int topk_group = 1;
-
-    const float routed_scaling_factor = 1.0f;
+    const int num_experts = 256;
+    const int topk = 8;
+    const int num_expert_group = 8;
+    const int topk_group = 4;
+    const float routed_scaling_factor = 2.5f;
     const int rank = 0;
-    // Create special gating output where experts in the first group have significantly higher scores than the second
-    // group
+
     void* d_gating_output = AllocateDeviceMemory(tokens_num * num_experts * sizeof(T));
     std::vector<float> h_gating_output(tokens_num * num_experts, 0.0f);
-    for (int i = 0; i < tokens_num; ++i) {
-      // First group experts have high scores
-      for (int j = 0; j < num_experts / num_expert_group; ++j) {
-        h_gating_output[i * num_experts + j] = 1.0f + j;
-      }
-      // Second group experts have low scores
-      for (int j = num_experts / num_expert_group; j < num_experts; ++j) {
-        h_gating_output[i * num_experts + j] = -1.0f - j;
-      }
+    std::mt19937 generator(42);
+    std::uniform_real_distribution<float> distribution(-0.99, 0.99);
+    for (size_t i = 0; i < h_gating_output.size(); ++i) {
+      h_gating_output[i] = distribution(generator);
     }
     CopyToDevice<T>(h_gating_output, d_gating_output, tokens_num * num_experts);
 
@@ -103,18 +98,17 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     // Create expert bias, ensuring e_bias is not a null pointer
     void* e_bias = nullptr;
     std::vector<float> h_e_bias(num_experts, 0.0f);
+    torch::Tensor e_bias_tensor;
     if (has_bias) {
       auto options = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kFloat32);
-      // torch::Tensor e_bias_tensor = torch::rand({num_experts}, options) * 0.1f - 0.05f;  // Small random bias values
-      torch::Tensor e_bias_tensor = torch::zeros({num_experts}, options);
+      e_bias_tensor = torch::rand({num_experts}, options) * 0.1f - 0.05f;  // Small random bias values
       e_bias = e_bias_tensor.data_ptr();
       CUDA_CHECK(cudaMemcpy(h_e_bias.data(), e_bias, num_experts * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
     // Call the function under test
-    InvokeGroupedTopk<float>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
-                             renormalize, num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor,
-                             rank, stream);
+    InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk, renormalize,
+                         num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, rank, stream);
 
     // Synchronize stream to ensure operation completion
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -135,8 +129,8 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
 
     llm_kernels::nvidia::test::RunDeepSeekV3GroupedTopkRef<T>(
         reinterpret_cast<void*>(h_gating_output.data()), reinterpret_cast<void*>(h_e_bias.data()),
-        reinterpret_cast<void*>(ref_topk_weights.data()), reinterpret_cast<void*>(ref_topk_ids.data()), tokens_num,
-        num_experts, topk, num_expert_group, topk_group);
+        routed_scaling_factor, reinterpret_cast<void*>(ref_topk_weights.data()),
+        reinterpret_cast<void*>(ref_topk_ids.data()), tokens_num, num_experts, topk, num_expert_group, topk_group);
 
     for (int b_idx = 0; b_idx < tokens_num; ++b_idx) {
       // current result
@@ -150,13 +144,14 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
 
       float sum_val = 0.0f;
       for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-        EXPECT_EQ(h_topk_weghts_vec[topk_idx], ref_topk_weghts_vec[topk_idx])
+        EXPECT_NEAR(h_topk_weghts_vec[topk_idx], ref_topk_weghts_vec[topk_idx], 3e-4)
             << "Topk weights value error true value: " << ref_topk_weghts_vec[topk_idx]
             << " vs our value: " << h_topk_weghts_vec[topk_idx];
         sum_val += h_topk_weghts_vec[topk_idx];
       }
 
-      EXPECT_EQ(sum_val, 1.0f) << "topk weights sum should be 1.0f, but get topk weights sum val: " << sum_val;
+      EXPECT_NEAR(sum_val, routed_scaling_factor, 3e-4) << fmt::format(
+          "topk weights sum should be {}, but get topk weights sum val: {}", routed_scaling_factor, sum_val);
     }
 
     for (int b_idx = 0; b_idx < tokens_num; ++b_idx) {
@@ -179,7 +174,7 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     size_t warmup_times = 10;
     size_t test_times = 50;
     for (size_t run_it = 0; run_it < warmup_times; ++run_it) {
-      InvokeGroupedTopk<float>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
+      InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
                                renormalize, num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor,
                                rank, stream);
     }
@@ -192,7 +187,7 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start));
     for (size_t run_it = 0; run_it < test_times; ++run_it) {
-      InvokeGroupedTopk<float>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
+      InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
                                renormalize, num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor,
                                rank, stream);
     }
@@ -215,14 +210,14 @@ TEST_F(InvokeGroupedTopkTestSuit, TestFloatWithExpertBiasSigmoid) {
   TestInvokeGroupedTopk<float>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
 }
 
-// // Test with half precision, expert bias, and sigmoid activation function
-// TEST_F(InvokeGroupedTopkTestSuit, TestHalfWithExpertBiasSigmoid) {
-//   TestInvokeGroupedTopk<half>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
-// }
+// Test with half precision, expert bias, and sigmoid activation function
+TEST_F(InvokeGroupedTopkTestSuit, TestHalfWithExpertBiasSigmoid) {
+  TestInvokeGroupedTopk<half>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
+}
 
-// #ifdef ENABLE_BFLOAT16
-// // Test with bfloat16 precision, expert bias, and sigmoid activation function
-// TEST_F(InvokeGroupedTopkTestSuit, TestBF16WithExpertBiasSigmoid) {
-//   TestInvokeGroupedTopk<__nv_bfloat16>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
-// }
-// #endif
+#ifdef ENABLE_BFLOAT16
+// Test with bfloat16 precision, expert bias, and sigmoid activation function
+TEST_F(InvokeGroupedTopkTestSuit, TestBF16WithExpertBiasSigmoid) {
+  TestInvokeGroupedTopk<__nv_bfloat16>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
+}
+#endif
