@@ -1,13 +1,10 @@
 #!/bin/bash
+DIR=$1
+OUTPUT_DIR=$2
 
-DIR=$(dirname $(readlink -f $0))
-output_dir="./triton_kernel_files"
-mkdir -p $output_dir
-
-# Fused MOE
 #   BFP16
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 64 \
@@ -21,7 +18,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 16 \
@@ -36,7 +33,7 @@ python $DIR/fused_moe.py \
     --m 300 --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 64 \
@@ -50,7 +47,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 16 \
@@ -65,7 +62,7 @@ python $DIR/fused_moe.py \
     --m 300 --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 64 \
@@ -80,7 +77,7 @@ python $DIR/fused_moe.py \
     --n 2048 --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 16 \
@@ -96,7 +93,7 @@ python $DIR/fused_moe.py \
 
 #   FP16
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 64 \
@@ -110,7 +107,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 16 \
@@ -125,7 +122,7 @@ python $DIR/fused_moe.py \
     --m 300 --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 64 \
@@ -139,7 +136,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 16 \
@@ -154,7 +151,7 @@ python $DIR/fused_moe.py \
     --m 300 --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 64 \
@@ -169,7 +166,7 @@ python $DIR/fused_moe.py \
     --n 2048 --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 0 \
     --group_k 0 \
     --BLOCK_SIZE_M 16 \
@@ -185,7 +182,7 @@ python $DIR/fused_moe.py \
 
 #   FP8-BFP16
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 128 \
     --group_k 128 \
     --BLOCK_SIZE_M 64 \
@@ -199,7 +196,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 128 \
     --group_k 128 \
     --BLOCK_SIZE_M 64 \
@@ -213,7 +210,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 128 \
     --group_k 128 \
     --BLOCK_SIZE_M 64 \
@@ -228,7 +225,7 @@ python $DIR/fused_moe.py \
 
 #   FP8-FP16
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 128 \
     --group_k 128 \
     --BLOCK_SIZE_M 64 \
@@ -242,7 +239,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 128 \
     --group_k 128 \
     --BLOCK_SIZE_M 64 \
@@ -256,7 +253,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" --tune
 
 python $DIR/fused_moe.py \
-    --output_dir $output_dir \
+    --output_dir $OUTPUT_DIR \
     --group_n 128 \
     --group_k 128 \
     --BLOCK_SIZE_M 64 \
@@ -268,6 +265,3 @@ python $DIR/fused_moe.py \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
     --use_int8_w8a16 "False" --tune
-# end Fused MOE
-
-echo "All triton kernel has been generated in "$output_dir

@@ -2004,9 +2004,6 @@ void InvokeAbsorbMlaPagedAttention(
     torch::Tensor seqlens_k_tensor = torch::from_blob(context_lens_ptr, {batch}, int32_options);
     KLLM_LOG_DEBUG << k_cache_ptr;
     torch::Tensor k_cache_tensor = torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, 1, 576}, options);
-    // SaveTorchTensor(k_cache_tensor, fmt::format("d.{}.p_k_cache_tensor", debug_index));
-    // SaveTorchTensor(block_table_tensor, fmt::format("d.{}.p_block_table_tensor", debug_index));
-    // SaveTorchTensor(seqlens_k_tensor, fmt::format("d.{}.p_seqlens_k_tensor", debug_index));
   }
   static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
   if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
@@ -2020,28 +2017,9 @@ void InvokeAbsorbMlaPagedAttention(
     Singleton<TritonWrapper>::GetInstance()->InvokeMlaAttenStage1<SCALAR_T>(
         q_tensor_ptr, k_cache_ptr, k_cache_ptr, softmax_scale, block_table_ptr, context_lens_ptr, output_ptr,
         total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, stream);
-    // {
-    //   KLLM_LOG_DEBUG << "";
-    //   DeviceSynchronize();
-    //   std::vector<size_t> tmp_output_shape = {total_tokens, num_heads, 4, kv_lora_rank + 1};
-    //   Tensor tmp_output_tensor(MEMORY_DEVICE, TYPE_FP32, tmp_output_shape, output_ptr);
-    //   tmp_output_tensor.SaveToFile(fmt::format("d.{}.t_atten", debug_index));
-    // }
     Singleton<TritonWrapper>::GetInstance()->InvokeMlaAttenStage2<SCALAR_T>(
         output_ptr, context_lens_ptr, hidden_buffer_0, total_tokens, num_heads, kv_lora_rank, stream);
   }
-  // {
-  // KLLM_LOG_DEBUG << "";
-  // DeviceSynchronize();
-  //  std::vector<size_t> tmp_output_shape = {total_tokens, num_heads, kv_lora_rank};
-  //   Tensor tmp_output_tensor(MEMORY_DEVICE, GetDataTypeFromTorchType(GetTorchDataType<SCALAR_T>()), tmp_output_shape,
-  //   hidden_buffer_0) ; tmp_output_tensor.SaveToFile(fmt::format("d.{}.t_atten2", debug_index));
-  // }
-
-  // KLLM_LOG_DEBUG << "";
-  // DeviceSynchronize();
-
-  // 3. o_proj
   if (w_uv_o_weight_scale != nullptr) {
     SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
     void* a_q = workspace;
@@ -2112,9 +2090,6 @@ void MlaAbsorbWeight(void* w_q, void* w_uk, void* w_uv, void* w_o, void* w_q_uk,
     // Perform einsum with reshaped tensors
     auto w_q_uk_tmp = torch::einsum("ndq,ndl -> nlq", {w_q_tensor, w_uk_tensor}).contiguous();
     auto w_uv_o_tmp = torch::einsum("ndl,hnd -> hnl", {w_uv_tensor, w_o_tensor}).contiguous();
-
-    // SaveTorchTensor(w_q_uk_tmp,"d.w_q_uk_tmp");
-    // SaveTorchTensor(w_uv_o_tmp,"d.w_uv_o_tmp");
     CUDA_CHECK(cudaMemcpyAsync(w_q_uk, w_q_uk_tmp.data_ptr(), q * n * l * sizeof(T), cudaMemcpyDeviceToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(w_uv_o, w_uv_o_tmp.data_ptr(), n * l * h * sizeof(T), cudaMemcpyDeviceToDevice, stream));
   } else {
@@ -2127,16 +2102,9 @@ void MlaAbsorbWeight(void* w_q, void* w_uk, void* w_uv, void* w_o, void* w_q_uk,
         torch::from_blob(w_uv, {static_cast<int64_t>(l), static_cast<int64_t>(n), static_cast<int64_t>(d)}, options);
     torch::Tensor w_o_tensor =
         torch::from_blob(w_o, {static_cast<int64_t>(n), static_cast<int64_t>(d), static_cast<int64_t>(h)}, options);
-
-    // KLLM_LOG_DEBUG << "w_q_tensor[0] " << w_q_tensor[0];
-    // KLLM_LOG_DEBUG << "w_uk_tensor[0] " << w_uk_tensor[0];
     auto w_q_uk_tmp = torch::einsum("qnd,lnd -> qnl", {w_q_tensor, w_uk_tensor}).contiguous();
-    // KLLM_LOG_DEBUG << "w_q_uk_tmp[0] " << w_q_uk_tmp[0];
     CUDA_CHECK(cudaMemcpyAsync(w_q_uk, w_q_uk_tmp.data_ptr(), q * n * l * sizeof(T), cudaMemcpyDeviceToDevice, stream));
-    // SaveTorchTensor(w_uv_tensor,"d.w_uv");
-    // SaveTorchTensor(w_o_tensor,"d.w_o");
     auto w_uv_o_tmp = torch::einsum("lnd,ndh -> nlh", {w_uv_tensor, w_o_tensor}).contiguous();
-    // SaveTorchTensor(w_uv_o_tmp,"d.w_uv_o_tmp");
     CUDA_CHECK(cudaMemcpyAsync(w_uv_o, w_uv_o_tmp.data_ptr(), n * l * h * sizeof(T), cudaMemcpyDeviceToDevice, stream));
   }
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
@@ -2222,7 +2190,6 @@ void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_i
   topk_weights = topk_weights * routed_scaling_factor;
   torch::Tensor output_topk_weights = topk_weights.cuda().to(torch::kFloat32).clone();
   torch::Tensor output_topk_ids = topk_ids.cuda().to(torch::kInt32).clone();
-  // DeviceSynchronize();
 
   CUDA_CHECK(cudaMemcpyAsync(topk_weights_ptr, output_topk_weights.data_ptr(), topk_weights.numel() * sizeof(float),
                              cudaMemcpyDeviceToDevice, stream));
@@ -2270,8 +2237,6 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
   if (use_fp8_w8a8) {
     // https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L688
     // TODO(zakwang) :这里有个假定,即 block_shape 不为 None
-    // int block_k = block_shape[1];
-    // KLLM_LOG_ERROR << fmt::format("Chunk = {}, M = {} K = {} N = {}", chunk_num_tokens, m, k, n);
     Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_scale, chunk_num_tokens, k, false,
                                                                             stream);
     a = a_q;
@@ -2307,18 +2272,6 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                     void* topk_weights_ptr, void* topk_ids_ptr, float routed_scaling_factor, void* output_hidden_states,
                     void* intermediate_cache1, void* intermediate_cache2, void* intermediate_cache3, int num_tokens,
                     int num_experts, int hidden_size, int inter_size, int rank, cudaStream_t stream) {
-  // hidden_states [num_tokens, hidden_size] dtype = T
-  // gating_output [num_tokens, num_experts]
-  // w1 [num_experts, inter_size * 2, hidden_size]
-  // w2 [num_experts, hidden_size, inter_size]
-  // topk_ids [num_tokens, topk]
-  // topk_weights [num_tokens, topk]
-  // M = min(num_tokens, CHUNK_SIZE)
-  // N = inter_size * 2
-  // intermediate_cache1 [M, topk, N]
-  // intermediate_cache2 [M * topk, N // 2]
-  // intermediate_cache3 [M, topk, hidden_size]
-
   // a1_q, a2_q: FP8  需要将 FP16 输入量化成 FP8 + FLOAT32,这两个是两个对应空间
 
   // debug_index++;
@@ -2382,15 +2335,11 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     torch::Tensor expert_ids = torch::empty({max_num_m_blocks}, int32_options);
     expert_ids.fill_(0);
     torch::Tensor num_tokens_post_pad = torch::empty({1}, int32_options);
-
-    // DeviceSynchronize();
     if (num_experts >= 224) {
       torch::Tensor cumsum = torch::zeros({num_experts + 1}, int32_options);
       if (use_triton) {
-        // moe_align_block_size_triton
         torch::Tensor token_cnts = torch::empty({num_experts + 1, num_experts}, int32_options);
         int tokens_per_thread = (numel + num_experts - 1) / num_experts;
-        // DeviceSynchronize();
       } else {
         llm_kernels::nvidia::InvokeSglMoeAlignBlockSize<int32_t>(
             reinterpret_cast<int32_t*>(curr_topk_ids), sorted_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),
@@ -2443,7 +2392,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                 tokens_in_chunk * topk, numel, tokens_in_chunk * topk, inter_size, hidden_size,
                                 max_num_tokens_padded, config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16,
                                 block_shape, stream);
-    // KLLM_LOG_DEBUG << "";
+
     void* curr_out_hidden_states = output_hidden_states + sizeof(T) * chunk_size * hidden_size * i;
     llm_kernels::nvidia::InvokeMoeSum<T>(intermediate_cache3, curr_out_hidden_states, tokens_in_chunk, hidden_size,
                                          topk, stream);
@@ -2497,14 +2446,6 @@ void ScaledQuantize(void* x, void* output, float* scale, std::vector<int> group_
   torch::Tensor output_tensor = torch::from_blob(output, {m, n}, origin_options);
   output_tensor.copy_(x_scl_sat.to(GetTorchDataType<T>()).contiguous());
 }
-
-//   FUSEDMOE(float);
-//   FUSEDMOE(half);
-// #ifdef ENABLE_BFLOAT16
-//   FUSEDMOE(__nv_bfloat16);
-// #endif
-// #undef FUSEDMOE
-//
 
 #ifdef ENABLE_FP8
 // Adapted from
@@ -2568,10 +2509,6 @@ void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale2, std::vector<size_t
   x_tensor_scaled = x_tensor_scaled.to(torch::kFloat8_e4m3fn).contiguous();
   CUDA_CHECK(cudaMemcpy(output, x_tensor_scaled.data_ptr(), m * n, cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(scale2, scale.data_ptr(), block_m * block_n * sizeof(float), cudaMemcpyDeviceToHost));
-  // torch::Tensor x_tensor_scaled_fp32 =  x_tensor_scaled.to(torch::kFloat);
-  // // std::cout << __LINE__  << "====== \n" << " x_tensor_scaled_fp32 " << x_tensor_scaled_fp32 << std::endl;
-  // CUDA_CHECK(cudaMemcpy(output, x_tensor_scaled_fp32.data_ptr() , m * n * sizeof(T),
-  //                              cudaMemcpyDeviceToHost));
 }
 
 #    define SCALED_QUANTIZE_FP8_E4M3(T)                                                                          \

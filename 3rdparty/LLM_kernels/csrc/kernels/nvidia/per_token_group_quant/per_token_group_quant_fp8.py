@@ -168,12 +168,8 @@ def per_token_group_quant_fp8(
     fp8_max = finfo.max
 
     x_q = torch.empty_like(x, device=x.device, dtype=dtype)
-    M = x.numel() // group_size   # 
-    N = group_size                # 128
-    # shape = x.shape[:-1] + (x.shape[-1] // group_size, )
-    # x_s = torch.empty(shape, device=x.device, dtype=torch.float32)
-    # x_s 需要permute
-    
+    M = x.numel() // group_size  #
+    N = group_size  # 128
     if column_major_scales:
         shape = (x.shape[-1] // group_size, ) + x.shape[:-1]
         x_s = torch.empty(shape, device=x.device,
@@ -204,7 +200,7 @@ def per_token_group_quant_fp8(
             num_stages=num_stages,
         )
     else:
-        no_use_param0=0
+        no_use_param0 = 0
         kernel = _per_token_group_quant_fp8[(M, )](
             x,
             x_q,
@@ -230,12 +226,15 @@ def str_to_bool(value):
     elif value.lower() in ('false', 'f', 'no', 'n', '0'):
         return False
     else:
-        raise argparse.ArgumentTypeError('Invalid boolean value: {}'.format(value))
+        raise argparse.ArgumentTypeError(
+            'Invalid boolean value: {}'.format(value))
 
 
 def args_config():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--compute_type', type=str, required=True,
+    parser.add_argument('--compute_type',
+                        type=str,
+                        required=True,
                         choices=["FP16", "BF16"])
     parser.add_argument('--group_size', type=int, required=True)
     parser.add_argument('--colmajor', type=str_to_bool, required=True)
@@ -283,5 +282,4 @@ if __name__ == "__main__":
         print("//shared_memory:", SHM_SIZE, end=", ", file=_f)
         print("kernel_name:", KERNEL_NAME, file=_f)
         print(kernel.asm['ptx'], file=_f)
-        print(kernel.metadata.shared)
     exit(0)

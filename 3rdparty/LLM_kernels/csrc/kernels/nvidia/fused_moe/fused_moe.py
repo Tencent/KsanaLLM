@@ -278,7 +278,7 @@ def args_config():
                         choices=["FP16", "BF16"])
     parser.add_argument('--use_fp8_w8a8', type=str_to_bool, required=True)
     parser.add_argument('--use_int8_w8a16', type=str_to_bool, required=True)
-    parser.add_argument('--m', type=int, default=4)
+    parser.add_argument('--m', type=int, default=128)
     parser.add_argument('--k', type=int, default=7168)
     parser.add_argument('--n', type=int, default=4096)
     parser.add_argument('--num_experts', type=int, default=256)
@@ -357,10 +357,10 @@ def dump_kernel(kernel, output_dir, kernel_name, config):
         _f.write(kernel.asm['cubin'])
     with open(f"{output_dir}/{kernel_name}.json", "w") as _f:
         json_dict = {"shm_size": kernel.metadata.shared}
-        if config.get("num_warps", None) is not None and config.get(
+        if config.get("config", {}).get("num_warps", None) is not None and config.get("config", {}).get(
                 "num_stages", None) is not None:
-            json_dict["num_warps"] = config["num_warps"]
-            json_dict["num_stages"] = config["num_stages"]
+            json_dict["num_warps"] = config.get("config").get("num_warps")
+            json_dict["num_stages"] = config.get("config").get("num_stages")
         _f.write(json.dumps(json_dict))
     with open(f"{output_dir}/{kernel_name}.ptx", "w") as _f:
         SHM_SIZE = 0
@@ -379,7 +379,7 @@ def dump_kernel(kernel, output_dir, kernel_name, config):
 
 
 if __name__ == "__main__":
-    torch.manual_seed(0)
+    torch.manual_seed(42)
     args = args_config()
 
     m = args.m
@@ -393,7 +393,7 @@ if __name__ == "__main__":
     use_fp8_w8a8 = args.use_fp8_w8a8
     use_int8_w8a16 = args.use_int8_w8a16
     numel = m * topk
-    num_iters = 100
+    num_iters = 20
 
     config = {
         "BLOCK_SIZE_M": args.BLOCK_SIZE_M,
@@ -411,27 +411,27 @@ if __name__ == "__main__":
     else:
         input_dtype = args.torch_dtype
 
-    A = torch.empty([m, k], device='cuda', dtype=input_dtype)
-    B = torch.empty([num_experts, n, k], device='cuda', dtype=input_dtype)
+    A = torch.rand([m, k], device='cuda', dtype=torch.float32).to(input_dtype)
+    B = torch.rand([num_experts, n, k], device='cuda', dtype=torch.float32).to(input_dtype)
     C = torch.rand([m, topk, n], device='cuda', dtype=args.torch_dtype)
-    A_scale = torch.empty([m, k // 128], device='cuda', dtype=torch.float32)
-    B_scale = torch.empty([num_experts, n // 128, k // 128],
+    A_scale = torch.rand([m, k // 128], device='cuda', dtype=torch.float32)
+    B_scale = torch.rand([num_experts, n // 128, k // 128],
                           device='cuda',
                           dtype=torch.float32)
     topk_weights = torch.rand([m, topk], device='cuda', dtype=torch.float32)
     topk_ids = torch.randint(size=[m, topk],
                              low=0,
-                             high=100,
+                             high=num_experts,
                              device='cuda',
                              dtype=torch.int32)
     sorted_token_ids = torch.randint(size=[em],
                                      low=0,
-                                     high=100,
+                                     high=num_experts,
                                      device='cuda',
                                      dtype=torch.int32)
     expert_ids = torch.randint(size=[max_num_m_blocks],
                                low=0,
-                               high=100,
+                               high=num_experts,
                                device='cuda',
                                dtype=torch.int32)
     num_tokens_post_padded = torch.randint(size=[1],
@@ -457,8 +457,8 @@ if __name__ == "__main__":
     candidate_configs["default"]["kernel_time"] = kernel_time
     candidate_configs["default"]["kernel"] = default_kernel
 
-    for num_warps in [1, 2, 4, 8]:
-        for num_stages in [2, 3, 4, 5]:
+    for num_warps in [4, 8]:
+        for num_stages in [2, 4, 8]:
             opt_config = {"num_warps": num_warps, "num_stages": num_stages}
             opt_config.update(config)
 
@@ -515,3 +515,4 @@ if __name__ == "__main__":
         logging.info(
             f"Average latency: {candidate_configs['default']['kernel_time']} us"
         )
+    exit(0)

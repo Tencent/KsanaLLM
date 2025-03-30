@@ -22,6 +22,8 @@ if(NOT DEFINED SM)
   execute_process(COMMAND python ${PROJECT_SOURCE_DIR}/tools/get_nvidia_gpu_properties.py OUTPUT_VARIABLE SM OUTPUT_STRIP_TRAILING_WHITESPACE)
 endif()
 
+execute_process(COMMAND mkdir -p ${CMAKE_BINARY_DIR}/triton_kernel_files)
+
 # fetch 3rdparty
 if(GIT_FOUND)
   message(STATUS "Running submodule update to fetch cutlass")

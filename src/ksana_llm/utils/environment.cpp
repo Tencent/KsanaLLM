@@ -389,9 +389,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   // the previous task, device0 on node0 sends data to device0 on node1, and device1 on node0 sends data to device1 on
   // node1. The "scatter" mode is the scatter mode. When node0 completes the inference of the previous task, device0 on
   // node0 sends data to device0, device1, device2, etc., on node1.
-  std::string pp_comm_type_str =
-      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(),
-                                         "setting.global.pipeline_para_comm_type", "default");
+  std::string pp_comm_type_str = yaml_reader.GetScalar<std::string>(
+      yaml_reader.GetRootNode(), "setting.global.pipeline_para_comm_type", "default");
   if (pp_comm_type_str == "scatter") {
     PipelineConfig pipeline_config;
     Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);

@@ -38,6 +38,8 @@ class TritonWrapper {
   TritonWrapper();
   ~TritonWrapper() = default;
 
+  void SetKernelsDir(const std::string& kernels_dir);
+
   template <typename T>
   void InvokePerTokenGroupQuantFP8(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
                                    cudaStream_t stream);
@@ -72,6 +74,8 @@ class TritonWrapper {
                           size_t grid_z, cudaStream_t stream);
 
   std::unordered_map<std::string, std::vector<std::string>> kernel_key_map_;
+
+  std::string kernels_dir_;
 };
 
 }  // namespace ksana_llm

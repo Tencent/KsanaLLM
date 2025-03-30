@@ -16,15 +16,15 @@ namespace fs = std::filesystem;
 
 namespace ksana_llm {
 
-#define CUDA_CHECK_WITH_LOG(call, info)                              \
-  do {                                                               \
-    CUresult err = call;                                             \
-    if (err != CUDA_SUCCESS) {                                       \
-      const char* errStr;                                            \
-      cuGetErrorString(err, &errStr);                                \
+#define CUDA_CHECK_WITH_LOG(call, info)                                \
+  do {                                                                 \
+    CUresult err = call;                                               \
+    if (err != CUDA_SUCCESS) {                                         \
+      const char* errStr;                                              \
+      cuGetErrorString(err, &errStr);                                  \
       KLLM_LOG_ERROR << "CUDA Error: " << errStr << ", info:" << info; \
-      abort();                                            \
-    }                                                                \
+      abort();                                                         \
+    }                                                                  \
   } while (0)
 
 inline size_t CeilDiv(size_t a, size_t b) { return (a + b - 1) / b; }
@@ -64,10 +64,14 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["_per_token_group_quant_fp8_colmajor"] = {"compute_type", "group_size", "colmajor"};
 
   kernel_key_map_["decode_grouped_att_m_fwd_kernel"] = {"kv_group_num", "q_head_num", "BLOCK_DMODEL", "BLOCK_DPE",
-                                                        "BLOCK_DV", "BLOCK_N", "BLOCK_H", "NUM_KV_SPLITS", "PAGE_SIZE",
-                                                        "Lk", "Lv", "input_type"};
+                                                        "BLOCK_DV",     "BLOCK_N",    "BLOCK_H",      "NUM_KV_SPLITS",
+                                                        "PAGE_SIZE",    "Lk",         "Lv",           "input_type"};
   kernel_key_map_["decode_softmax_reducev_fwd_kernel"] = {"BLOCK_DV", "NUM_KV_SPLITS", "Lv", "input_type"};
+
+  kernels_dir_ = "./triton_kernel_files";
 }
+
+void TritonWrapper::SetKernelsDir(const std::string& kernels_dir) { kernels_dir_ = kernels_dir; }
 
 std::optional<std::string> TritonWrapper::ConstructKernelName(const std::string& kernel_base_name,
                                                               const std::unordered_map<std::string, std::string>& map) {
@@ -142,14 +146,14 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
   std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, *reinterpret_cast<int64_t*>(stream));
   std::shared_ptr<TritonKernel> kernel;
   if (kernel_map_.find(kernel_stream_name) == kernel_map_.end()) {
-    std::string config_path = fmt::format("./triton_kernel_files/{}.json", *kernel_name);
+    std::string config_path = fmt::format("{}/{}.json", kernels_dir_, *kernel_name);
     auto triton_kernel = LoadTritonKernelJsonFile(config_path, kernel_base_name);
     if (!triton_kernel) {
       KLLM_LOG_ERROR << fmt::format("Failed to load triton kernel json file. {}", config_path);
       return;
     }
 
-    std::string cubin_path = fmt::format("./triton_kernel_files/{}.cubin", *kernel_name);
+    std::string cubin_path = fmt::format("{}/{}.cubin", kernels_dir_, *kernel_name);
     CUresult result = LoadTritonKernelFromFile(cubin_path, *triton_kernel);
     if (result != CUDA_SUCCESS) {
       KLLM_LOG_ERROR << fmt::format("Could not load kernel {}", cubin_path);
@@ -165,11 +169,10 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
                      stream,                                             // Stream
                      args,                                               // Kernel parameters
                      nullptr),
-      fmt::format(
-          "cuLaunchKernel failed. kernel_stream_name: {}, grid_x={} ,grid_y={}, grid_z={}, "
-          "kernel->block_x={}, kernel->block_y={}, kernel->block_z={}, kernel->shm_size={}",
-          kernel_stream_name, grid_x, grid_y, grid_z, kernel->block_x, kernel->block_y, kernel->block_z,
-          kernel->shm_size));  // Extra options
+      fmt::format("cuLaunchKernel failed. kernel_stream_name: {}, grid_x={} ,grid_y={}, grid_z={}, "
+                  "kernel->block_x={}, kernel->block_y={}, kernel->block_z={}, kernel->shm_size={}",
+                  kernel_stream_name, grid_x, grid_y, grid_z, kernel->block_x, kernel->block_y, kernel->block_z,
+                  kernel->shm_size));  // Extra options
 }
 
 template <typename T>
@@ -224,23 +227,6 @@ void TritonWrapper::InvokeMlaAttenStage1(void* q, void* k_buffer, void* v_buffer
   int stride_mid_ob = num_heads * num_kv_splits * (kv_lora_rank + 1);
   int stride_mid_oh = num_kv_splits * (kv_lora_rank + 1);
   int stride_mid_os = kv_lora_rank + 1;
-  // KLLM_LOG_DEBUG << "q " << q;
-  // KLLM_LOG_DEBUG << "k_buffer " << k_buffer;
-  // KLLM_LOG_DEBUG << "v_buffer " << v_buffer;
-  // KLLM_LOG_DEBUG << "sm_scale " << sm_scale;
-  // KLLM_LOG_DEBUG << "req_to_tokens " << req_to_tokens;
-  // KLLM_LOG_DEBUG << "b_seqlen " << b_seqlen;
-  // KLLM_LOG_DEBUG << "att_out " << att_out;
-  // KLLM_LOG_DEBUG << "stride_req_to_tokens_b " << stride_req_to_tokens_b;
-  // KLLM_LOG_DEBUG << "stride_qbs " << stride_qbs;
-  // KLLM_LOG_DEBUG << "stride_qh " << stride_qh;
-  // KLLM_LOG_DEBUG << "stride_buf_kbs " << stride_buf_kbs;
-  // KLLM_LOG_DEBUG << "stride_buf_kh " << stride_buf_kh;
-  // KLLM_LOG_DEBUG << "stride_buf_vbs " << stride_buf_vbs;
-  // KLLM_LOG_DEBUG << "stride_buf_vh " << stride_buf_vh;
-  // KLLM_LOG_DEBUG << "stride_mid_ob " << stride_mid_ob;
-  // KLLM_LOG_DEBUG << "stride_mid_oh " << stride_mid_oh;
-  // KLLM_LOG_DEBUG << "stride_mid_os " << stride_mid_os;
   void* args[] = {&q,
                   &k_buffer,
                   &v_buffer,
@@ -287,12 +273,12 @@ void TritonWrapper::InvokeMlaAttenStage1(void* q, void* k_buffer, void* v_buffer
                                                       {"PAGE_SIZE", ConvertToString(page_size)},
                                                       {"Lk", ConvertToString(Lk)},
                                                       {"Lv", ConvertToString(Lv)}};
-  InvokeTritonKernel(kernel_name, args, map, tokens_num, CeilDiv(num_heads, std::min(16, num_heads)),
-                     num_kv_splits, stream);
+  InvokeTritonKernel(kernel_name, args, map, tokens_num, CeilDiv(num_heads, std::min(16, num_heads)), num_kv_splits,
+                     stream);
 }
 
 #define INVOKE_MLA_ATTEN_STAGE1(T)                                                                                 \
-  template void TritonWrapper::InvokeMlaAttenStage1<T>(                                                               \
+  template void TritonWrapper::InvokeMlaAttenStage1<T>(                                                            \
       void* q, void* k_buffer, void* v_buffer, float sm_scale, void* req_to_tokens, void* b_seqlen, void* att_out, \
       int tokens_num, int num_heads, int kv_lora_rank, int qk_rope_head_dim, int page_size, int max_tokens,        \
       cudaStream_t stream)
@@ -357,20 +343,21 @@ void TritonWrapper::InvokeFusedMoeKernel(void* a, void* b, void* c, void* a_scal
                                          std::unordered_map<std::string, int> config, cudaStream_t stream) {
   std::string kernel_name = "fused_moe_kernel";
 
-  void* args[] = {&a,
-                  &b,
-                  &c,
-                  &a_scale,
-                  &b_scale,
-                  &topk_weights,
-                  &sorted_token_ids,
-                  &expert_ids,
-                  &num_tokens_post_padded,
-                  &n,
-                  &k,
-                  &max_num_tokens_padded,
-                  &numel,
-                  };
+  void* args[] = {
+      &a,
+      &b,
+      &c,
+      &a_scale,
+      &b_scale,
+      &topk_weights,
+      &sorted_token_ids,
+      &expert_ids,
+      &num_tokens_post_padded,
+      &n,
+      &k,
+      &max_num_tokens_padded,
+      &numel,
+  };
   std::unordered_map<std::string, std::string> map = {{"group_n", ConvertToString(block_shape0)},
                                                       {"group_k", ConvertToString(block_shape1)},
                                                       {"BLOCK_SIZE_M", ConvertToString(config["block_size_m"])},

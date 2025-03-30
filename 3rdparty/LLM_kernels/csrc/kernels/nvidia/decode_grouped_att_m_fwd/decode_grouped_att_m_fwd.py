@@ -40,7 +40,6 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import triton
 import triton.language as tl
 
-is_hip_ = False
 
 @triton.jit()
 def decode_grouped_att_m_fwd_kernel(
@@ -191,6 +190,7 @@ def decode_grouped_att_m_fwd_kernel(
             mask=mask_h,
         )
 
+
 def decode_grouped_att_m_fwd(
     q,
     k_buffer,
@@ -206,10 +206,6 @@ def decode_grouped_att_m_fwd(
     BLOCK = 32
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
-
-    # [TODO] work around shmem limit on MI3xx
-    # if is_hip_ and Lk >= 576:
-    #     BLOCK = 16
 
     if Lk == 576:
         BLOCK_DMODEL = 512
@@ -234,40 +230,6 @@ def decode_grouped_att_m_fwd(
     )
 
     extra_kargs = {}
-    # if is_hip_:
-    #     # https://rocm.docs.amd.com/en/docs-6.2.0/how-to/llm-fine-tuning-optimization/optimizing-triton-kernel.html
-    #     # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
-    #     extra_kargs = {
-    #         "waves_per_eu": 4,
-    #         "matrix_instr_nonkdim": 16,
-    #         "kpack": 2
-    #     }
-    # print("kv_group_num", kv_group_num)
-    # print("q_head_num", head_num)
-    # print("BLOCK_DMODEL", BLOCK_DMODEL)
-    # print("BLOCK_DPE", BLOCK_DPE)
-    # print("BLOCK_DV", BLOCK_DV)
-    # print("BLOCK_N", BLOCK)
-    # print("BLOCK_H", BLOCK_H)
-    # print("NUM_KV_SPLITS", NUM_KV_SPLITS)
-    # print("PAGE_SIZE", page_size)
-    # print("logit_cap", logit_cap)
-    # print("num_warps", 4)
-    # print("num_stages", 2)
-    # print("Lk", Lk)
-    # print("Lv", Lv)
-
-
-    # print("Req_to_tokens.stride(0)",Req_to_tokens.stride(0))
-    # print("q.stride(0)",q.stride(0))
-    # print("q.stride(1)",q.stride(1))
-    # print("k_buffer.stride(-3)",k_buffer.stride(-3))
-    # print("k_buffer.stride(-2)",k_buffer.stride(-2))
-    # print("v_buffer.stride(-3)",v_buffer.stride(-3))
-    # print("v_buffer.stride(-2)",v_buffer.stride(-2))
-    # print("att_out.stride(0)",att_out.stride(0))
-    # print("att_out.stride(1)",att_out.stride(1))
-    # print("att_out.stride(2)",att_out.stride(2))
     kernel = decode_grouped_att_m_fwd_kernel[grid](
         q,
         k_buffer,
@@ -304,13 +266,16 @@ def decode_grouped_att_m_fwd(
     )
     return att_out, kernel
 
+
 def str_to_bool(value):
     if value.lower() in ('true', 't', 'yes', 'y', '1'):
         return True
     elif value.lower() in ('false', 'f', 'no', 'n', '0'):
         return False
     else:
-        raise argparse.ArgumentTypeError('Invalid boolean value: {}'.format(value))
+        raise argparse.ArgumentTypeError(
+            'Invalid boolean value: {}'.format(value))
+
 
 def args_config():
     parser = argparse.ArgumentParser()
@@ -325,7 +290,9 @@ def args_config():
     parser.add_argument('--PAGE_SIZE', type=int, default=16)
     parser.add_argument('--Lk', type=int, default=576)
     parser.add_argument('--Lv', type=int, default=512)
-    parser.add_argument('--input_type', type=str, required=True,
+    parser.add_argument('--input_type',
+                        type=str,
+                        required=True,
                         choices=["FP16", "BF16"])
 
     parser.add_argument('--output_dir', type=str, default="./")
@@ -343,8 +310,8 @@ if __name__ == "__main__":
     num_kv_splits = args.NUM_KV_SPLITS
     batch = 1
     num_heads = args.kv_group_num
-    kv_lora_rank =  args.BLOCK_DMODEL
-    qk_rope_head_dim =  args.BLOCK_DPE
+    kv_lora_rank = args.BLOCK_DMODEL
+    qk_rope_head_dim = args.BLOCK_DPE
     sm_scale = 0.1147213867929261
     page_size = args.PAGE_SIZE
     logit_cap = 0.0
@@ -352,43 +319,29 @@ if __name__ == "__main__":
     max_blocks_per_seq = 2
     input_type = args.torch_dtype
 
-    # 开辟空间
-
-    # q = torch.from_numpy(np.load('q.npy')).cuda().to(input_type)
-    # print("q.shape", q.shape, q.dtype)
-    q = torch.zeros([batch, num_heads, kv_lora_rank + qk_rope_head_dim], device='cuda', dtype=input_type)
-    # print("q.shape", q.shape, q.dtype)
-    # k_buffer = torch.from_numpy(np.load('k_buffer.npy')).cuda().to(input_type)
-    # print("k_buffer.shape", k_buffer.shape, k_buffer.dtype)
-    k_buffer = torch.zeros([block_num, page_size, 1, kv_lora_rank + qk_rope_head_dim], device='cuda', dtype=input_type)
-    # print("k_buffer.shape", k_buffer.shape, k_buffer.dtype)
-    # v_buffer = torch.from_numpy(np.load('v_buffer.npy')).cuda().to(input_type)
-    # print("v_buffer.shape", v_buffer.shape, v_buffer.dtype)
-    v_buffer = torch.zeros([block_num, page_size, 1, kv_lora_rank], device='cuda', dtype=input_type)
-    # print("v_buffer.shape", v_buffer.shape, v_buffer.dtype)
-    # req_to_token = torch.from_numpy(np.load('req_to_token.npy')).cuda()
-    # print("req_to_token.shape", req_to_token.shape, req_to_token.dtype)
-    req_to_token = torch.zeros([batch, max_blocks_per_seq], device='cuda', dtype=torch.int32)
-    # print("req_to_token.shape", req_to_token.shape, req_to_token.dtype)
-    # b_seq_len = torch.from_numpy(np.load('b_seq_len.npy')).cuda()
-    # print("b_seq_len.shape", b_seq_len.shape, b_seq_len.dtype)
+    q = torch.zeros([batch, num_heads, kv_lora_rank + qk_rope_head_dim],
+                    device='cuda',
+                    dtype=input_type)
+    k_buffer = torch.zeros(
+        [block_num, page_size, 1, kv_lora_rank + qk_rope_head_dim],
+        device='cuda',
+        dtype=input_type)
+    v_buffer = torch.zeros([block_num, page_size, 1, kv_lora_rank],
+                           device='cuda',
+                           dtype=input_type)
+    req_to_token = torch.zeros([batch, max_blocks_per_seq],
+                               device='cuda',
+                               dtype=torch.int32)
     b_seq_len = torch.zeros([batch], device='cuda', dtype=torch.int32)
-    # print("b_seq_len.shape", b_seq_len.shape, b_seq_len.dtype)
-    att_out = torch.zeros([batch, num_heads, num_kv_splits, kv_lora_rank + 1], device='cuda', dtype=torch.float32)
+    att_out = torch.zeros([batch, num_heads, num_kv_splits, kv_lora_rank + 1],
+                          device='cuda',
+                          dtype=torch.float32)
 
-    output_triton, kernel = decode_grouped_att_m_fwd(
-        q,
-        k_buffer,
-        v_buffer,
-        att_out,
-        req_to_token,
-        b_seq_len,
-        num_kv_splits,
-        sm_scale,
-        page_size,
-        logit_cap)
-    # print("output_triton.shape ", output_triton.shape)
-    # print("output_triton ", output_triton)
+    output_triton, kernel = decode_grouped_att_m_fwd(q, k_buffer, v_buffer,
+                                                     att_out, req_to_token,
+                                                     b_seq_len, num_kv_splits,
+                                                     sm_scale, page_size,
+                                                     logit_cap)
 
     kernel_name = "decode_grouped_att_m_fwd_kernel" + \
                   f"_kv_group_num_{args.kv_group_num}" + \
@@ -403,7 +356,6 @@ if __name__ == "__main__":
                   f"_Lk_{args.Lk}" + \
                   f"_Lv_{args.Lv}" + \
                   f"_input_type_{args.input_type}"
-
 
     with open(f"{args.output_dir}/{kernel_name}.cubin", "wb") as _f:
         _f.write(kernel.asm['cubin'])
@@ -424,5 +376,4 @@ if __name__ == "__main__":
         print("//shared_memory:", SHM_SIZE, end=", ", file=_f)
         print("kernel_name:", KERNEL_NAME, file=_f)
         print(kernel.asm['ptx'], file=_f)
-        print(kernel.metadata.shared)
     exit(0)
