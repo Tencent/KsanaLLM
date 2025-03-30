@@ -250,8 +250,8 @@ class ModelInput {
   std::vector<int64_t> single_token_cpu_rotary_pos_;
   std::vector<int64_t> single_token_cpu_rotary_mask_;
 
-  // for nextn layer(MTP), record req begin idx before nextn layer
-  std::unordered_map<size_t, size_t> mtp_id_to_pos;
+  // for nextn layer(MTP), record each req's first token index in hidden output
+  std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
 };
 
 }  // namespace ksana_llm

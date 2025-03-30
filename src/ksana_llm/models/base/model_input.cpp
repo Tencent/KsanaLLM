@@ -274,7 +274,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   total_sampling_token_num_ = 0;
 
   if (run_mode == RunMode::kMain) {
-    mtp_id_to_pos.clear();
+    mtp_req_id_to_pos_.clear();
   }
 
   std::vector<int> dst_flexible_kv_cache_id_cpu;
@@ -430,10 +430,10 @@ void ModelInput::PrepareNetxnGatherIdx(const std::vector<ForwardRequest>& forwar
     const size_t input_ids_len =
         req.forwarding_tokens->size() - std::max(req.kv_cached_token_num, req.prefix_cache_len);
     if (run_mode == RunMode::kMain) {  // record len before nextn
-      mtp_id_to_pos[req.req_id] = total_len;
+      mtp_req_id_to_pos_[req.req_id] = total_len;
       total_len += input_ids_len;
     } else {  // calc gather idx while nextn
-      const size_t begin_idx = mtp_id_to_pos[req.req_id];
+      const size_t begin_idx = mtp_req_id_to_pos_[req.req_id];
       for (size_t idx = begin_idx; idx < begin_idx + input_ids_len; ++idx) {
         mtp_hidden_gather_idx.emplace_back(idx);
       }

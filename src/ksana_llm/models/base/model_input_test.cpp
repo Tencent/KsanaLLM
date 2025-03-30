@@ -310,13 +310,13 @@ TEST_F(ModelInputTest, PrepareNetxnGatherIdxTest) {
     forward_reqs[i].req_id = i;
   }
 
-  model_input_->mtp_id_to_pos.clear();
+  model_input_->mtp_req_id_to_pos_.clear();
   model_input_->PrepareNetxnGatherIdx(forward_reqs, RunMode::kMain);
 
-  EXPECT_EQ(model_input_->mtp_id_to_pos.size(), forward_reqs.size());
+  EXPECT_EQ(model_input_->mtp_req_id_to_pos_.size(), forward_reqs.size());
   size_t total_len = 0;
   for (size_t i = 0; i < forward_reqs.size(); ++i) {
-    EXPECT_EQ(total_len, model_input_->mtp_id_to_pos[forward_reqs[i].req_id]);
+    EXPECT_EQ(total_len, model_input_->mtp_req_id_to_pos_[forward_reqs[i].req_id]);
     total_len += forward_reqs[i].forwarding_tokens->size() - forward_reqs[i].kv_cached_token_num;
   }
 
