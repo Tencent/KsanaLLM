@@ -62,7 +62,7 @@ void CreateWeightInstance(const std::string model_name, ModelConfig& model_confi
   }
 }
 
-void WeightInstance::Load() {
+void WeightInstance::CreateWeightInstances() {
   std::string unified_model_type = model_config_.type;
   // unify it to lower case
   std::transform(unified_model_type.begin(), unified_model_type.end(), unified_model_type.begin(),
@@ -104,8 +104,15 @@ void WeightInstance::Load() {
       KLLM_THROW(fmt::format("Model type {} is not supported.", unified_model_type));
     }
   }
+}
 
-  LoadWeightsAndModelsMap();
+void WeightInstance::Load() {
+  CreateWeightInstances();
+  bool loaded_from_cache = false;
+  LoadWeightsAndModelsMap(loaded_from_cache);
+  if (loaded_from_cache) {
+    KLLM_LOG_INFO << "Model was loaded from cache";
+  }
 }
 
 void WeightInstance::SetEmbeddingsConfig() {
@@ -176,7 +183,62 @@ void WeightInstance::CheckTieEmbeddings(std::vector<std::string>& custom_name_li
   }
 }
 
-void WeightInstance::LoadWeightsAndModelsMap() {
+void WeightInstance::LoadWeightsAndModelsMap(bool& loaded_from_cache) {
+  if (std::getenv("ENABLE_MODEL_CACHE") != nullptr) {
+    loaded_from_cache = TryToLoadWeightsFromCache();
+  }
+  if (!loaded_from_cache) {
+    LoadWeights();
+  }
+  if (std::getenv("ENABLE_MODEL_CACHE") != nullptr && !loaded_from_cache) {
+    SaveWeightsToCache();
+  }
+  ProcessWeights();
+}
+
+bool WeightInstance::SaveWeightsToCache() {
+  KLLM_LOG_INFO << "rockstart ro save";
+  std::vector<std::future<void>> save_weight_tasks;
+
+  for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
+    save_weight_tasks.push_back(loader_weight_threadpool_->Submit([worker_id, this]() {
+      StreamSynchronize(this->context_->GetMemoryManageStreams()[worker_id]);
+      this->weights_[worker_id]->SaveWeightsToCacheFolder();
+      StreamSynchronize(this->context_->GetMemoryManageStreams()[worker_id]);
+      return;
+    }));
+  }
+  for (auto&& save_weight_task : save_weight_tasks) {
+    save_weight_task.get();
+  }
+  KLLM_LOG_INFO << "rock end ro save rock";
+  return true;
+}
+
+bool WeightInstance::TryToLoadWeightsFromCache() {
+  auto start_time = std::chrono::high_resolution_clock::now();
+  std::vector<std::future<bool>> load_weight_tasks;
+  for (size_t worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
+    load_weight_tasks.push_back(loader_weight_threadpool_->Submit([worker_id, this]() {
+      bool res = this->weights_[worker_id]->TryToLoadWeightsFromCache();
+      StreamSynchronize(this->context_->GetMemoryManageStreams()[worker_id]);
+      return res;
+    }));
+  }
+  bool is_succss = true;
+  for (auto&& load_weight_task : load_weight_tasks) {
+    is_succss = is_succss && load_weight_task.get();
+  }
+  std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start_time;
+  KLLM_LOG_INFO << fmt::format("load cache cost: {} seconds", elapsed.count());
+  if (is_succss) {
+    KLLM_LOG_INFO << "Load model from cache successfully";
+  }
+  return is_succss;
+}
+
+void WeightInstance::LoadWeights() {
+  auto start_time = std::chrono::high_resolution_clock::now();
   ModelFileFormat model_file_format;
   std::vector<std::string> weights_file_list = SearchLocalPath(model_config_.path, model_file_format);
   int weight_file_size = weights_file_list.size();
@@ -212,6 +274,12 @@ void WeightInstance::LoadWeightsAndModelsMap() {
       get_weight_task.get();
     }
   }
+  std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start_time;
+  KLLM_LOG_INFO << fmt::format("load cost: {} seconds", elapsed.count());
+}
+
+void WeightInstance::ProcessWeights() {
+  auto start_time = std::chrono::high_resolution_clock::now();
   std::vector<std::future<void>> process_weight_tasks;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     process_weight_tasks.push_back(loader_weight_threadpool_->Submit([worker_id, this]() {
@@ -222,6 +290,8 @@ void WeightInstance::LoadWeightsAndModelsMap() {
   for (auto&& process_weight_task : process_weight_tasks) {
     process_weight_task.get();
   }
+  std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start_time;
+  KLLM_LOG_INFO << fmt::format("process cost: {} seconds", elapsed.count());
 }
 
 }  // namespace ksana_llm

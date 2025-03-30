@@ -22,17 +22,17 @@ class DeepSeekV3Weight : public CommonMlaWeight<T>, public CommonMoeWeight<T> {
   void ProcessWeights() override;
 
  protected:
-  using CommonWeight<T>::context_;
-  using CommonWeight<T>::rank_;
+  using BaseWeight::context_;
+  using BaseWeight::rank_;
   using CommonWeight<T>::tensor_para_size_;
 
   using CommonWeight<T>::moe_weight_data_type_;
-  using CommonWeight<T>::weights_map_;
-  using CommonWeight<T>::weights_data_type_map_;
+  using BaseWeight::weights_map_;
+  using BaseWeight::weights_data_type_map_;
   using CommonWeight<T>::quant_weight_solver_;
 
   using CommonWeight<T>::model_config_;
-  using CommonWeight<T>::required_layer_idx_;
+  using BaseWeight::required_layer_idx_;
 
   using CommonWeight<T>::tensor_manager_;
 };

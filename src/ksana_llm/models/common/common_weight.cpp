@@ -11,8 +11,9 @@
 #include <torch/nn/functional/normalization.h>
 #include <torch/torch.h>
 #include <cstdlib>
-
+#include <filesystem>
 #include <regex>
+
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/singleton.h"
@@ -32,6 +33,7 @@
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/optional_file.h"
+#include "ksana_llm/utils/safetensors_file_saver.h"
 
 namespace ksana_llm {
 
@@ -57,7 +59,7 @@ CommonWeight<T>::~CommonWeight() {
 
 template <typename T>
 CommonWeight<T>::CommonWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : context_(context), model_config_(model_config) {
+    :BaseWeight(model_config, rank, context) {
   model_path_ = model_config.path;
   rank_ = rank;
   if (!GetModelInfo(model_config).OK()) {
@@ -65,33 +67,6 @@ CommonWeight<T>::CommonWeight(const ModelConfig& model_config, int rank, std::sh
   }
   tensor_manager_ = std::make_shared<TensorManager>(rank, weights_map_);
   quant_weight_solver_ = std::make_shared<QuantWeight<T>>(model_config, rank, context, weights_map_);
-
-  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
-
-  // extract required layer idx
-  for (auto idx = pipeline_config_.lower_layer_idx; idx <= pipeline_config_.upper_layer_idx; ++idx) {
-    required_layer_idx_.all.emplace(idx);
-  }
-  KLLM_LOG_INFO << "CommonWeight IsChief:" << context_->IsChief() << ", layer:[" << pipeline_config_.lower_layer_idx
-                << ", " << pipeline_config_.upper_layer_idx << "].";
-
-  // add nextn predict layers
-  if (static_cast<int>(pipeline_config_.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
-    for (auto idx = pipeline_config_.lower_nextn_layer_idx; idx <= pipeline_config_.upper_nextn_layer_idx; ++idx) {
-      required_layer_idx_.all.emplace(idx);
-    }
-    KLLM_LOG_INFO << "CommonWeight IsChief:" << context_->IsChief() << ", nextn layer:["
-                  << pipeline_config_.lower_nextn_layer_idx << ", " << pipeline_config_.upper_nextn_layer_idx << "].";
-  }
-
-  // extract dense and moe layer idx
-  for (const auto idx : required_layer_idx_.all) {
-    if (!model_config_.is_moe || idx < model_config_.moe_config.first_k_dense_replace) {
-      required_layer_idx_.dense.emplace(idx);
-    } else {
-      required_layer_idx_.moe.emplace(idx);
-    }
-  }
 }
 
 int CheckQKVWeight(const std::string& str, const int head_num, const int num_kv_heads) {
@@ -159,24 +134,6 @@ Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vecto
 }
 
 template <typename T>
-bool CommonWeight<T>::IsPipelineNodeWeight(const std::string& tensor_name) {
-  // Start get layer_idx
-  int layer_idx = 0;
-  std::regex re("\\d+");
-  std::smatch match;
-  if (std::regex_search(tensor_name, match, re)) {
-    std::string layer_idx_str = match.str(0);
-    layer_idx = std::stoi(layer_idx_str);
-  }  // End get layer_idx
-  if (required_layer_idx_.all.find(layer_idx) != required_layer_idx_.all.end()) {
-    KLLM_LOG_DEBUG << "The weight named " << tensor_name << " layer idx : " << layer_idx << " loaders on node_rank "
-                   << pipeline_config_.node_rank;
-    return true;
-  }
-  return false;
-}
-
-template <typename T>
 Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                             std::vector<std::string>& weight_name_list,
                                             std::vector<std::string>& custom_name_list) {
@@ -196,7 +153,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
     std::string& tensor_name = custom_name_list[idx];
     std::string& weight_name = weight_name_list[idx];
 
-    if (!IsPipelineNodeWeight(tensor_name)) {
+    if (!BaseWeight::IsPipelineNodeWeight(tensor_name)) {
       continue;
     }
 

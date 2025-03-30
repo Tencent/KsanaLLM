@@ -45,7 +45,17 @@ class WeightInstance : public WeightInstanceInterface {
 
   void CheckTieEmbeddings(std::vector<std::string>& custom_name_list);
 
-  void LoadWeightsAndModelsMap();
+  void CreateWeightInstances();
+
+  void LoadWeightsAndModelsMap(bool& loaded_from_cache);
+
+  void LoadWeights();
+
+  void ProcessWeights();
+
+  bool TryToLoadWeightsFromCache();
+
+  bool SaveWeightsToCache();
 
  private:
   // The model config.

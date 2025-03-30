@@ -24,7 +24,7 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     std::string& tensor_name = custom_name_list[idx];
     std::string& weight_name = weight_name_list[idx];
 
-    if (!CommonWeight<T>::IsPipelineNodeWeight(tensor_name)) {
+    if (!BaseWeight::IsPipelineNodeWeight(tensor_name)) {
       continue;
     }
 

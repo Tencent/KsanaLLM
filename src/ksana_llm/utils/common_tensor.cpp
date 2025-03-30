@@ -316,6 +316,46 @@ void TensorT<T>::LoadFromFile(const std::string& file_path) {
   fclose(f_ptr);
 }
 
+template <int T>
+bool TensorT<T>::Equal(const TensorT<T>& other) const {
+  if (dtype != other.dtype) {
+    return false;
+  }
+  if (GetTotalBytes() != other.GetTotalBytes()) {
+    return false;
+  }
+  if (device != other.device) {
+    return false;
+  }
+  size_t tensor_size = GetTotalBytes();
+  void* host_data_a;
+  void* host_data_b;
+  bool need_free = false;
+  if (device == MEMORY_HOST) {
+    host_data_a = GetPtr<void>();
+    host_data_b = other.GetPtr<void>();
+  } else {
+    host_data_a = malloc(tensor_size);
+    host_data_b = malloc(tensor_size);
+    if (!host_data_a || !host_data_b) {
+      free(host_data_a);
+      free(host_data_b);
+      KLLM_THROW("Failed to allocate memory on host to compare");
+    }
+    Memcpy(host_data_a, GetPtr<void>(), tensor_size, MEMCPY_DEVICE_TO_HOST);
+    Memcpy(host_data_b, other.GetPtr<void>(), tensor_size, MEMCPY_DEVICE_TO_HOST);
+    need_free = true;
+  }
+
+  bool is_equal = (memcmp(host_data_a, host_data_b, tensor_size) == 0);
+  if (need_free) {
+    free(host_data_a);
+    free(host_data_b);
+  }
+
+  return is_equal;
+}
+
 template class TensorT<ACTIVE_DEVICE_TYPE>;
 
 template float* TensorT<ACTIVE_DEVICE_TYPE>::GetPtr<float>() const;

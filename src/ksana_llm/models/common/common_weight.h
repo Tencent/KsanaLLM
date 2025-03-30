@@ -62,32 +62,17 @@ class CommonWeight : public BaseWeight {
 
   void ChunkGateWeight();
 
-  bool IsPipelineNodeWeight(const std::string& tensor_name);
-
   bool IsLoaded();
   bool weights_had_loaded_ = false;
 
-  std::unordered_map<std::string, Tensor> weights_map_;
-  std::unordered_map<std::string, DataType> weights_data_type_map_;
+  using BaseWeight::weights_map_;
+  using BaseWeight::weights_data_type_map_;
 
   std::string model_path_ = "";
-  int rank_ = 0;
   int tensor_para_size_ = 1;
   std::string model_name_ = "";
   DataType weight_data_type_ = TYPE_FP16;
   DataType moe_weight_data_type_ = TYPE_FP16;
-
-  std::shared_ptr<Context> context_{nullptr};
-
-  ModelConfig model_config_;
-
-  PipelineConfig pipeline_config_;
-
-  struct {
-    std::unordered_set<int16_t> all, moe, dense;
-  } required_layer_idx_;
-
-  std::shared_ptr<TensorManager> tensor_manager_;
 
   std::shared_ptr<QuantWeight<T>> quant_weight_solver_;
 };

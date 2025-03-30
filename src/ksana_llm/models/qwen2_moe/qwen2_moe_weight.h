@@ -20,10 +20,10 @@ class Qwen2MoeWeight : public CommonMoeWeight<T> {
   void ProcessWeights() override;
 
  protected:
-  using CommonWeight<T>::rank_;
+  using BaseWeight::rank_;
 
-  using CommonWeight<T>::weights_map_;
-  using CommonWeight<T>::model_config_;
+  using BaseWeight::weights_map_;
+  using BaseWeight::model_config_;
 
   using CommonWeight<T>::tensor_manager_;
 

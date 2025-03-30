@@ -104,6 +104,8 @@ class TensorT {
 
   void AssignFromVector(const std::vector<float>& f_vector);
 
+  bool Equal(const TensorT<T>& other) const;
+
   // Save to npy format file
   void SaveToFile(const std::string& file_path);
 
