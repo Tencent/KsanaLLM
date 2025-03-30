@@ -1142,12 +1142,12 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
   if (tensor.dtype == DataType::TYPE_BF16 && target_dtype == DataType::TYPE_FP16) {
 #ifdef ENABLE_BFLOAT16
     CUDA_CHECK_LAST_ERROR(
-        llm_kernels::nvidia::BFP16ToFP16(tensor.GetPtr<void>(), tensor.GetElementNumber(), stream.Get()));
+        llm_kernels::nvidia::BFloat16ToHalf(tensor.GetPtr<void>(), tensor.GetElementNumber(), stream.Get()));
 #endif
   } else if (tensor.dtype == DataType::TYPE_FP16 && target_dtype == DataType::TYPE_BF16) {
 #ifdef ENABLE_BFLOAT16
     CUDA_CHECK_LAST_ERROR(
-        llm_kernels::nvidia::FP16ToBFP16(tensor.GetPtr<void>(), tensor.GetElementNumber(), stream.Get()));
+        llm_kernels::nvidia::HalfToBFloat16(tensor.GetPtr<void>(), tensor.GetElementNumber(), stream.Get()));
 #endif
   } else if (tensor.dtype == target_dtype) {
     // No need to convert
