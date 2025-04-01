@@ -62,14 +62,10 @@ Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_b
   if (is_prefill) {
     tensor.shape = device_buffer->prefill_tensors[rank_].shape;
     tensor.dtype = device_buffer->prefill_tensors[rank_].dtype;
-    Memcpy(tensor.GetPtr<void>(), device_buffer->prefill_tensors[rank_].template GetPtr<void>(),
-           device_buffer->prefill_tensors[rank_].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
   } else {
 #endif
     tensor.shape = device_buffer->tensors[rank_].shape;
     tensor.dtype = device_buffer->tensors[rank_].dtype;
-    Memcpy(tensor.GetPtr<void>(), device_buffer->tensors[rank_].template GetPtr<void>(),
-           device_buffer->tensors[rank_].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
 #ifdef ENABLE_ACL
   }
 #endif

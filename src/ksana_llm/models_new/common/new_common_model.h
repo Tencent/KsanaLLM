@@ -101,7 +101,7 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
 
  protected:
   // Get hidden state from previous pipeline block
-  std::vector<Tensor>& GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_);
+  std::vector<Tensor>& GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_, bool do_recv);
 
   // Set hidden state, it will be send  to next pipeline block
   void SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_);

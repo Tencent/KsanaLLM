@@ -103,9 +103,13 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
       CreateBufferTensor(forwarding_context_.f_buffers_.hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(
       CreateBufferTensor(forwarding_context_.f_buffers_.hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(CreateBufferTensor(local_residual_buffer_[0], {residual_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(
       CreateBufferTensor(forwarding_context_.f_buffers_.shared_buffer_[0], {shared_buffer_size}, weight_type));
+
+  // For distributed mode, the device buffer is used directly.
+  if (context_->IsStandalone()) {
+    STATUS_CHECK_FAILURE(CreateBufferTensor(local_residual_buffer_[0], {residual_buffer_size}, weight_type));
+  }
 
   float scale_factor = model_config_.rope_scaling_factor_config.factor;
 
@@ -114,6 +118,9 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
       !model_config_.rope_scaling_factor_config.has_alpha) {
     if (model_config_.rope_scaling_factor_config.type == "yarn") {
       max_position_embeddings = model_config_.rope_scaling_factor_config.original_max_position_embeddings;
+      if (model_config_.rope_scaling_factor_config.use_deepseek_yarn) {
+        rotary_embedding = model_config_.mla_config.qk_rope_head_dim;
+      }
     }
     STATUS_CHECK_FAILURE(
         CreateBufferTensor(cos_sin_cache_tensor_,
@@ -360,10 +367,10 @@ std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBufferRef() {
 }
 
 template <typename T>
-std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_) {
+std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_, bool do_recv) {
   // Copy to residual_buffer_ if first layer and not chief.
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
-  if (!forwarding_context_.context_->IsChief()) {
+  if (do_recv) {
     Status status = RecvHiddenUnits(forwarding_context_.rank_ == 0);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();
@@ -390,6 +397,10 @@ Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_w
                                   std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   forwarding_context_.model_input_->ParseFromRequests(forward_reqs, run_mode);
 
+  // Set shape and type of hidden unit.
+  SetHiddenUnitMeta({forwarding_context_.model_input_->input_ids.shape[0], model_config_.hidden_units},
+                    model_config_.weight_data_type);
+
   // create forward shape tensor
   forwarding_context_.attn_ctx_.forward_shape.shape = {
       forwarding_context_.model_input_->multi_token_request_num,
@@ -399,8 +410,8 @@ Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_w
       forwarding_context_.model_input_->single_token_request_max_tokens,
       forwarding_context_.model_input_->single_token_request_total_block_num,
       forwarding_context_.model_input_->max_forwarding_tokens,  // used for blocked_prefill
-      forwarding_context_.model_input_->total_prefix_len
-  };
+      forwarding_context_.model_input_->total_prefix_len};
+
 #ifdef ENABLE_ACL
   forwarding_context_.attn_ctx_.forward_shape.shape = {
       std::max(forwarding_context_.model_input_->multi_token_request_num,
@@ -470,7 +481,8 @@ template <typename T>
 Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                  std::vector<ForwardRequest>& forward_reqs) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_);
+  std::vector<Tensor>& residual_buffer =
+      GetHiddenUnitBuffer(forwarding_context_, !context_->IsStandalone() && context_->IsChief());
 
   if (is_multi_token_forward) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {

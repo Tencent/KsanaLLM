@@ -133,7 +133,8 @@ template <typename T>
 Status NewHunyuanLargeModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
 
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_);
+  std::vector<Tensor>& residual_buffer =
+      GetHiddenUnitBuffer(forwarding_context_, !forwarding_context_.context_->IsChief());
   for (int layer_idx = forwarding_context_.pipeline_config_.lower_layer_idx;
        layer_idx <= forwarding_context_.pipeline_config_.upper_layer_idx; ++layer_idx) {
     STATUS_CHECK_RETURN(
