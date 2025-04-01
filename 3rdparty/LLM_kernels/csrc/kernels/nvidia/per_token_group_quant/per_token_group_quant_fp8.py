@@ -266,7 +266,9 @@ if __name__ == "__main__":
     with open(f"{args.output_dir}/{kernel_name}.cubin", "wb") as _f:
         _f.write(kernel.asm['cubin'])
     with open(f"{args.output_dir}/{kernel_name}.json", "w") as _f:
-        json_dict = {"shm_size": kernel.metadata.shared}
+        json_dict = {"shm_size": kernel.metadata.shared,
+                     "num_warps": kernel.metadata.num_warps,
+                     "num_stages": kernel.metadata.num_stages}
         _f.write(json.dumps(json_dict))
     with open(f"{args.output_dir}/{kernel_name}.ptx", "w") as _f:
         SHM_SIZE = 0

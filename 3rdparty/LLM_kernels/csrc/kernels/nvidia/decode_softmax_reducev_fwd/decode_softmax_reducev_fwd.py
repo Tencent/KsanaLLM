@@ -111,19 +111,6 @@ def decode_softmax_reducev_fwd(
     NUM_KV_SPLITS = num_kv_splits
 
     extra_kargs = {}
-    # if is_hip_:
-    #     # https://rocm.docs.amd.com/en/docs-6.2.0/how-to/llm-fine-tuning-optimization/optimizing-triton-kernel.html
-    #     # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
-    #     extra_kargs = {
-    #         "waves_per_eu": 4,
-    #         "matrix_instr_nonkdim": 16,
-    #         "kpack": 2
-    #     }
-    print("logits.stride(0)",logits.stride(0))
-    print("logits.stride(1)",logits.stride(1))
-    print("logits.stride(2)",logits.stride(2))
-    print("o.stride(0)",o.stride(0))
-    print("o.stride(1)",o.stride(1))
     grid = (batch, head_num)
     kernel = decode_softmax_reducev_fwd_kernel[grid](
         logits,
@@ -178,24 +165,11 @@ if __name__ == "__main__":
     num_heads = 16
     kv_lora_rank = 512
 
-    # b_seq_len = torch.from_numpy(np.load('b_seq_len.npy')).cuda()
-    # print("b_seq_len.shape", b_seq_len.shape, b_seq_len.dtype)
     b_seq_len = torch.zeros([batch], device='cuda', dtype=torch.int32)
-    # print("b_seq_len.shape", b_seq_len.shape, b_seq_len.dtype)
-
-    # attn_logits = torch.from_numpy(np.load('attn_logits.npy')).cuda()
-    # print("attn_logits.shape", attn_logits.shape, attn_logits.dtype)
     attn_logits = torch.zeros([batch, num_heads, num_kv_splits, kv_lora_rank + 1], device='cuda', dtype=torch.float32)
-    # print("attn_logits.shape", attn_logits.shape, attn_logits.dtype)
-
-    # o = torch.from_numpy(np.load('o.npy')).cuda()
-    # print("o.shape", o.shape, o.dtype)
     o = torch.zeros([batch, num_heads, kv_lora_rank], device='cuda', dtype=input_type)
-    # print("o.shape", o.shape, o.dtype)
     output_triton, kernel = decode_softmax_reducev_fwd(attn_logits, batch, num_heads, o, args.Lv, b_seq_len,
                                 num_kv_splits)
-    # print("output_triton.shape ", output_triton.shape)
-    # print("output_triton ", output_triton)
 
     kernel_name = "decode_softmax_reducev_fwd_kernel" + \
                   f"_BLOCK_DV_{args.BLOCK_DV}" + \
@@ -207,7 +181,9 @@ if __name__ == "__main__":
     with open(f"{args.output_dir}/{kernel_name}.cubin", "wb") as _f:
         _f.write(kernel.asm['cubin'])
     with open(f"{args.output_dir}/{kernel_name}.json", "w") as _f:
-        json_dict = {"shm_size": kernel.metadata.shared}
+        json_dict = {"shm_size": kernel.metadata.shared,
+                     "num_warps": kernel.metadata.num_warps,
+                     "num_stages": kernel.metadata.num_stages}
         _f.write(json.dumps(json_dict))
     with open(f"{args.output_dir}/{kernel_name}.ptx", "w") as _f:
         SHM_SIZE = 0
