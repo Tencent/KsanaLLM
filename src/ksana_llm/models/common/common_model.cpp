@@ -299,35 +299,40 @@ Status CommonModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weight)
   std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.lower_layer_idx);
   if (!model_config_.use_mla) {
     attn_qkv_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, layer_prefix + ".self_attn.query_key_value.weight", weight_type, input_type, output_type, {});
+        base_weight, layer_prefix + ".self_attn.query_key_value.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
   }
-  attn_o_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.o_proj.weight",
-                                                              weight_type, input_type, output_type, {});
+  attn_o_proj_layer_ =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.o_proj.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
 
   if (!model_config_.is_moe ||
       (static_cast<int16_t>(model_config_.moe_config.first_k_dense_replace) - 1) >= pipeline_config_.lower_layer_idx) {
-    mlp_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.gate_proj.weight",
-                                                                  weight_type, input_type, output_type, {});
+    mlp_gate_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.gate_proj.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
     // Only gated activation has up_proj.
     if (base_weight->GetModelWeights(layer_prefix + ".mlp.up_proj.weight").GetBlockId() >= 0) {
-      mlp_up_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.up_proj.weight",
-                                                                  weight_type, input_type, output_type, {});
+      mlp_up_proj_layer_ =
+          matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.up_proj.weight", weight_type,
+                                                 input_type, output_type, model_config_.quant_config.backend, {});
     } else {
       mlp_up_proj_layer_ = nullptr;
     }
-    mlp_down_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.down_proj.weight",
-                                                                  weight_type, input_type, output_type, {});
+    mlp_down_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.down_proj.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
   }
 
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
     mtp_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
         base_weight, fmt::format("model.layers.{}.eh_proj.weight", pipeline_config_.lower_nextn_layer_idx), weight_type,
-        input_type, output_type, {});
+        input_type, output_type, model_config_.quant_config.backend, {});
   }
 
   if (context_->IsChief()) {
-    lm_head_proj_layer_ =
-        matmul_layer_factory_->AutoCreateLayer(base_weight, "lm_head.weight", weight_type, input_type, output_type, {});
+    lm_head_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, "lm_head.weight", weight_type, input_type,
+                                                                 output_type, model_config_.quant_config.backend, {});
   }
 
 #ifdef ENABLE_ACL

@@ -5,8 +5,10 @@
 
 #include "ksana_llm/layers/base_layer.h"
 #include "ksana_llm/layers/blockwise_matmul_layer.h"
+#include "ksana_llm/layers/cutlass_matmul_layer.h"
 #include "ksana_llm/layers/fp8_matmul_layer.h"
-#include "ksana_llm/layers/group_matmul_layer.h"
+#include "ksana_llm/layers/machete_matmul_layer.h"
+#include "ksana_llm/layers/marlin_matmul_layer.h"
 #include "ksana_llm/layers/matmul_layer.h"
 #include "ksana_llm/layers/moe_layer.h"
 #include "ksana_llm/models/base/base_weight.h"
@@ -24,45 +26,62 @@ class MatMulLayerFactory {
     model_config_ = model_config;
     workspace_buffer_ = workspace_buffer;
 
-    builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, QUANT_NONE}] = &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
-    builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, QUANT_NONE}] = &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
-    builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, QUANT_NONE}] = &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
+    builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, QUANT_NONE, NONE_QUANT}] =
+        &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
+    builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, QUANT_NONE, NONE_QUANT}] =
+        &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
+    builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, QUANT_NONE, NONE_QUANT}] =
+        &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
 #ifdef ENABLE_CUDA
-    if (model_config_.is_moe) {
-      builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, MOE_QUANT_NONE}] = &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
-      builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, MOE_QUANT_NONE}] = &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
-      builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, MOE_QUANT_NONE}] = &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_GPTQ, CUTLASS_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<CutlassMatMulLayer<T, TYPE_I4_GROUP>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_AWQ, CUTLASS_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<CutlassMatMulLayer<T, TYPE_I4_GROUP>>;
 
-      #ifdef ENABLE_FP8
+    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_GPTQ, MARLIN_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MarlinMatMulLayer<T, TYPE_I4_GROUP>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_AWQ, MARLIN_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MarlinMatMulLayer<T, TYPE_I4_GROUP>>;
+
+    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_GPTQ, MACHETE_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MacheteMatMulLayer<T, TYPE_I4_GROUP>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_AWQ, MACHETE_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MacheteMatMulLayer<T, TYPE_I4_GROUP>>;
+
+    if (model_config_.is_moe) {
+      builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, MOE_QUANT_NONE, NONE_QUANT}] =
+          &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
+      builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, MOE_QUANT_NONE, NONE_QUANT}] =
+          &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
+      builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, MOE_QUANT_NONE, NONE_QUANT}] =
+          &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
+
+#  ifdef ENABLE_FP8
       // TODO(winminkong): 封装fp8_blockwise moe layer 替换 MoeLayer
-      builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, MOE_QUANT_BLOCK_FP8_E4M3}] =
+      builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, MOE_QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
-      builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, MOE_QUANT_BLOCK_FP8_E4M3}] =
+      builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, MOE_QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
-      builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, MOE_QUANT_BLOCK_FP8_E4M3}] =
+      builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, MOE_QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
-      #endif
+#  endif
     }
 #endif
 #ifdef ENABLE_FP8
-    builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, QUANT_FP8_E4M3}] =
+    builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, QUANT_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<Fp8MatMulLayer<T>>;
-    builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, QUANT_FP8_E4M3}] =
+    builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, QUANT_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<Fp8MatMulLayer<T>>;
-    builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, QUANT_FP8_E4M3}] =
+    builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, QUANT_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<Fp8MatMulLayer<T>>;
 
-    builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, QUANT_BLOCK_FP8_E4M3}] =
+    builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<BlockwiseMatMulLayer<T>>;
-    builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, QUANT_BLOCK_FP8_E4M3}] =
+    builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<BlockwiseMatMulLayer<T>>;
-    builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, QUANT_BLOCK_FP8_E4M3}] =
+    builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<BlockwiseMatMulLayer<T>>;
 #endif
-    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_GPTQ}] =
-        &MatMulLayerFactory<T>::BuildLayer<GroupMatMulLayer<T, TYPE_I4_GROUP>>;
-    builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_AWQ}] =
-        &MatMulLayerFactory<T>::BuildLayer<GroupMatMulLayer<T, TYPE_I4_GROUP>>;
   }
   ~MatMulLayerFactory() {
     if (workspace_buffer_) {
@@ -76,7 +95,7 @@ class MatMulLayerFactory {
   }
   std::shared_ptr<BaseLayer> AutoCreateLayer(std::shared_ptr<BaseWeight> base_weight, std::string weight_name,
                                              DataType weight_type, DataType input_type, DataType output_type,
-                                             const std::vector<std::any>& init_params) {
+                                             GroupQuantBackend backend, const std::vector<std::any>& init_params) {
     // gptq layer
     if (model_config_.is_quant &&
         (model_config_.quant_config.method == QUANT_GPTQ || model_config_.quant_config.method == QUANT_AWQ)) {
@@ -98,16 +117,15 @@ class MatMulLayerFactory {
       for (const auto& kn : kn_pairs) {
         if (weight_name.find(kn.first) != std::string::npos) {
           std::vector<std::any> group_matmul_param;
-          group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.method == QUANT_AWQ));
-          group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.desc_act));
-          group_matmul_param.push_back(static_cast<bool>(std::get<2>(kn.second)));
-          group_matmul_param.push_back(static_cast<GroupQuantBackend>(model_config_.quant_config.backend));
-          group_matmul_param.push_back(model_config_.max_scheduler_token_num);
-          group_matmul_param.push_back(std::get<1>(kn.second));
-          group_matmul_param.push_back(std::get<0>(kn.second));
-          group_matmul_param.push_back(model_config_.quant_config.group_size);
-          group_matmul_param.push_back(true);
-          return CreateLayer(TYPE_I4_GROUP, input_type, output_type, group_matmul_param, QUANT_GPTQ);
+          group_matmul_param.push_back(model_config_.max_scheduler_token_num);                              // m
+          group_matmul_param.push_back(std::get<1>(kn.second));                                             // n
+          group_matmul_param.push_back(std::get<0>(kn.second));                                             // k
+          group_matmul_param.push_back(model_config_.quant_config.group_size);                              // groupsize
+          group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.method == QUANT_AWQ));  // awq
+          group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.desc_act));             // gptq desc
+          group_matmul_param.push_back(static_cast<bool>(std::get<2>(kn.second)));                          // k full
+          group_matmul_param.push_back(true);                                                               // cuda gemv
+          return CreateLayer(TYPE_I4_GROUP, input_type, output_type, group_matmul_param, QUANT_GPTQ, backend);
         }
       }
     }
@@ -122,18 +140,19 @@ class MatMulLayerFactory {
         fp8_blockwise_matmul_params.push_back(base_weight->GetModelWeights(weight_name).shape[1]);
         // block_k size
         fp8_blockwise_matmul_params.push_back(model_config_.quant_config.weight_block_size[1]);
-        return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_blockwise_matmul_params, QUANT_BLOCK_FP8_E4M3);
+        return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_blockwise_matmul_params, QUANT_BLOCK_FP8_E4M3,
+                           NONE_QUANT);
       } else {
         std::vector<std::any> fp8_matmul_params;
         // max_m_
         fp8_matmul_params.push_back(model_config_.max_scheduler_token_num);
         // weight is [n, k], k is shape[1]
         fp8_matmul_params.push_back(base_weight->GetModelWeights(weight_name).shape[1]);
-        return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_matmul_params, QUANT_FP8_E4M3);
+        return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_matmul_params, QUANT_FP8_E4M3, NONE_QUANT);
       }
     }
     // default layer
-    return CreateLayer(base_weight, weight_name, input_type, output_type, init_params, QUANT_NONE);
+    return CreateLayer(base_weight, weight_name, input_type, output_type, init_params, QUANT_NONE, NONE_QUANT);
   }
 
   std::shared_ptr<BaseLayer> AutoCreateMoeLayer(std::shared_ptr<BaseWeight> base_weight,
@@ -171,7 +190,7 @@ class MatMulLayerFactory {
     moe_matmul_param.push_back(model_config_.moe_config.routed_scaling_factor);          // routed_scaling_factor
     moe_matmul_param.push_back(model_config_.moe_config.use_e_score_correction_bias);    // use_e_score_correction_bias
     // TODO(winminkong): 修改为 model_config_.quant_config.method 判断
-    moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise);             // use_fp8_w8a8
+    moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise);  // use_fp8_w8a8
 
     weight_type = base_weight->GetModelWeights(weight_names[0]).dtype;
     DataType down_weight_type = base_weight->GetModelWeights(weight_names[1]).dtype;
@@ -181,25 +200,28 @@ class MatMulLayerFactory {
           down_weight_type, weight_type));
     }
     if (weight_type == TYPE_FP8_E4M3 && model_config_.quant_config.is_fp8_blockwise) {
-      return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, moe_matmul_param, MOE_QUANT_BLOCK_FP8_E4M3);
+      return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, moe_matmul_param, MOE_QUANT_BLOCK_FP8_E4M3,
+                         NONE_QUANT);
     }
-    return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_NONE);
+    return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_NONE, NONE_QUANT);
   }
 
   std::shared_ptr<BaseLayer> CreateLayer(std::shared_ptr<BaseWeight> base_weight, std::string weight_name,
                                          DataType input_type, DataType output_type,
-                                         const std::vector<std::any>& init_params, QuantMode quant_mode = QUANT_NONE) {
+                                         const std::vector<std::any>& init_params, QuantMode quant_mode = QUANT_NONE,
+                                         GroupQuantBackend backend = NONE_QUANT) {
     KLLM_LOG_DEBUG << fmt::format("weight_name: {}", weight_name);
     DataType weight_type = base_weight->GetModelWeights(weight_name).dtype;
     // deepseek v3
     if (weight_type == TYPE_INVALID) {
       weight_type = input_type;
     }
-    return CreateLayer(weight_type, input_type, output_type, init_params, quant_mode);
+    return CreateLayer(weight_type, input_type, output_type, init_params, quant_mode, backend);
   }
   std::shared_ptr<BaseLayer> CreateLayer(DataType weight_type, DataType input_type, DataType output_type,
-                                         const std::vector<std::any>& init_params, QuantMode quant_mode = QUANT_NONE) {
-    auto it = builder_map_.find({weight_type, input_type, output_type, quant_mode});
+                                         const std::vector<std::any>& init_params, QuantMode quant_mode = QUANT_NONE,
+                                         GroupQuantBackend backend = NONE_QUANT) {
+    auto it = builder_map_.find({weight_type, input_type, output_type, quant_mode, backend});
     if (it != builder_map_.end()) {
       std::shared_ptr<BaseLayer> layer = (this->*(it->second))();
       layer->Init(init_params, context_, rank_);
@@ -221,17 +243,15 @@ class MatMulLayerFactory {
       layer->SetWorkSpaceBuffer(workspace_buffer_);
 
       layer->Preprocess(model_config_);
-       KLLM_LOG_DEBUG << "return layer";
+      KLLM_LOG_DEBUG << "return layer";
       return layer;
     } else {
-      KLLM_THROW(fmt::format("Not support weight_type {}, input_type {}, output_type {}, quant_mode {}.", weight_type,
-                             input_type, output_type, quant_mode));
+      KLLM_THROW(fmt::format("Not support weight_type {}, input_type {}, output_type {}, quant_mode {}, backend {}.",
+                             weight_type, input_type, output_type, quant_mode, backend));
     }
   }
 
-  std::shared_ptr<Tensor> GetWorkspaceBuffer() const {
-    return workspace_buffer_;
-  }
+  std::shared_ptr<Tensor> GetWorkspaceBuffer() const { return workspace_buffer_; }
 
  private:
   std::shared_ptr<Context> context_;
@@ -239,8 +259,8 @@ class MatMulLayerFactory {
   std::shared_ptr<Tensor> workspace_buffer_ = nullptr;
   ModelConfig model_config_;
 
-  // std::map<std::tuple<weight_type, input_type, output_type, quant_mode>, BuildLayerFunc>
-  std::map<std::tuple<DataType, DataType, DataType, QuantMode>, BuildLayerFunc> builder_map_;
+  // std::map<std::tuple<weight_type, input_type, output_type, quant_mode, backend>, BuildLayerFunc>
+  std::map<std::tuple<DataType, DataType, DataType, QuantMode, GroupQuantBackend>, BuildLayerFunc> builder_map_;
 };
 
 }  // namespace ksana_llm

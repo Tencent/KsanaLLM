@@ -45,26 +45,36 @@ void Internlm2Model<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
     STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(plora_a_buffer_[0], {hidden_buffer_size}, weight_type));
     STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(plora_b_buffer_[0], {hidden_buffer_size}, weight_type));
 
-    mlp_up_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.up_proj.Plora_A.weight", weight_type, input_type, output_type, {});
-    mlp_up_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.up_proj.Plora_B.weight", weight_type, input_type, output_type, {});
-    mlp_down_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.down_proj.Plora_A.weight", weight_type, input_type, output_type, {});
-    mlp_down_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.down_proj.Plora_B.weight", weight_type, input_type, output_type, {});
-    mlp_gate_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.gate_proj.Plora_A.weight", weight_type, input_type, output_type, {});
-    mlp_gate_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.gate_proj.Plora_B.weight", weight_type, input_type, output_type, {});
+    mlp_up_lora_a_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.up_proj.Plora_A.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
+    mlp_up_lora_b_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.up_proj.Plora_B.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
+    mlp_down_lora_a_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.down_proj.Plora_A.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
+    mlp_down_lora_b_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.down_proj.Plora_B.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
+    mlp_gate_lora_a_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.gate_proj.Plora_A.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
+    mlp_gate_lora_b_proj_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.gate_proj.Plora_B.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
     attn_qkv_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.self_attn.qkv_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+        base_weight, "model.layers.0.self_attn.qkv_proj.Plora_A.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
     attn_qkv_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.self_attn.qkv_rproj.Plora_B.weight", weight_type, input_type, output_type, {});
+        base_weight, "model.layers.0.self_attn.qkv_rproj.Plora_B.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
     attn_o_lora_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.self_attn.o_proj.Plora_A.weight", weight_type, input_type, output_type, {});
+        base_weight, "model.layers.0.self_attn.o_proj.Plora_A.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
     attn_o_lora_b_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.self_attn.o_proj.Plora_B.weight", weight_type, input_type, output_type, {});
+        base_weight, "model.layers.0.self_attn.o_proj.Plora_B.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
 
     mlp_up_lora_a_proj_layer_->Init({}, context_, rank_);
     mlp_up_lora_b_proj_layer_->Init({}, context_, rank_);

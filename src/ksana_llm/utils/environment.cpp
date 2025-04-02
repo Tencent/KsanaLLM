@@ -113,7 +113,7 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
   if (model_config.quant_config.method == QUANT_GPTQ && model_config.quant_config.desc_act == true) {
     model_config.quant_config.backend = MARLIN_BACKEND;
     KLLM_LOG_INFO << "Using MARLIN Quant Backend, only support MARLIN backend in desc_act mode";
-  } else {
+  } else if (model_config.quant_config.method == QUANT_GPTQ || model_config.quant_config.method == QUANT_AWQ) {
     if (yaml_gptq_backend == "cutlass") {
       model_config.quant_config.backend = CUTLASS_BACKEND;
       KLLM_LOG_INFO << "Using CUTLASS Quant Backend";
@@ -123,6 +123,8 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
     } else {
       KLLM_THROW(fmt::format("Not support quant backend {}.", yaml_gptq_backend));
     }
+  } else {
+    KLLM_LOG_INFO << "Not using any Quant Backend";
   }
 }
 

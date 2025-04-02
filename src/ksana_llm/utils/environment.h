@@ -48,7 +48,7 @@ enum QuantMode {
   MOE_QUANT_BLOCK_FP8_E4M3
 };
 
-enum GroupQuantBackend { CUTLASS_BACKEND, MARLIN_BACKEND };
+enum GroupQuantBackend { NONE_QUANT, CUTLASS_BACKEND, MARLIN_BACKEND, MACHETE_BACKEND };
 
 enum class PipelineParallelCommunicationType {
   DEFAULT = 0,  // send and recevie
@@ -72,7 +72,7 @@ struct QuantConfig {
   // (gptq) The desc act mode
   bool desc_act = false;
 
-  GroupQuantBackend backend = CUTLASS_BACKEND;
+  GroupQuantBackend backend = NONE_QUANT;
 
   // (fp8) Whether weight_scale shape is empty.
   bool is_fp8_blockwise = false;

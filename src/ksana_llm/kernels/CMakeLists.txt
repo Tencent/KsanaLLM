@@ -27,7 +27,7 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_mixture_of_experts llm_kernels_nvidia_kernel_moe
     llm_kernels_nvidia_kernel_blockwise_gemm llm_kernels_nvidia_utils
     llm_kernels_nvidia_kernel_flash_mla llm_kernels_nvidia_kernel_expand
-    llm_kernels_nvidia_kernel_grouped_topk)
+    llm_kernels_nvidia_kernel_grouped_topk llm_kernels_nvidia_kernel_machete)
 
   file(GLOB_RECURSE nvidia_kernels_test_SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/kernels/nvidia/*test.cpp)
 endif()

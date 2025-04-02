@@ -2,60 +2,114 @@
  * Copyright 2024 Tencent Inc.  All rights reserved.
  */
 
-#include "machete_wrapper.h"
 #include "machete_mm_launcher.cuh"
 #include "machete_prepack_launcher.cuh"
+#include "machete_wrapper.h"
 
 namespace llm_kernels {
 namespace nvidia {
 namespace machete {
 
-std::vector<std::string> machete_supported_schedules(
-    machete::ScalarType a_type,
-    machete::ScalarType b_type,
-    std::optional<machete::ScalarType> maybe_group_scales_type,
-    std::optional<machete::ScalarType> maybe_group_zeros_type) {
+__global__ void unpackInt4x2Kernel(const uint8_t* packed, float* unpacked, size_t len, int8_t zero) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < len) {
+    unpacked[2 * idx] = static_cast<float>(static_cast<int8_t>(packed[idx] % 16) - zero);
+    unpacked[2 * idx + 1] = static_cast<float>(static_cast<int8_t>(packed[idx] / 16) - zero);
+  }
+}
+
+void unpackInt4x2(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len, const size_t bits) {
+  const int8_t zero = static_cast<int8_t>(std::pow(2, bits - 1));
+  int threadsPerBlock = 128;
+  int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
+  unpackInt4x2Kernel<<<blocksPerGrid, threadsPerBlock, 0, stream>>>(packed, unpacked, len, zero);
+}
+
+__global__ void unpackScaleKernel(const float* packed, float* unpacked, size_t packedRows, size_t n, size_t groupsize) {
+  size_t i = blockIdx.x;
+  size_t j = blockIdx.y;
+  size_t g = threadIdx.x;
+  if (i < packedRows && j < n && g < groupsize) {
+    size_t unpackedIndex = (i * groupsize + g) * n + j;
+    size_t packedIndex = i * n + j;
+    unpacked[unpackedIndex] = packed[packedIndex];
+  }
+}
+
+void unpackScale(cudaStream_t stream, const float* packed, float* unpacked, size_t k, size_t n, size_t groupsize) {
+  size_t packedRows = k / groupsize;
+  dim3 blockSize(groupsize);
+  dim3 gridSize(packedRows, n);
+  unpackScaleKernel<<<gridSize, blockSize, 0, stream>>>(packed, unpacked, packedRows, n, groupsize);
+}
+
+__global__ void elementwiseMulKernel(const float* A, const float* B, float* C, size_t len) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < len) {
+    C[idx] = A[idx] * B[idx];
+  }
+}
+
+void elementwiseMul(cudaStream_t stream, const float* A, const float* B, float* C, size_t len) {
+  size_t blockSize = 128;
+  size_t gridSize = (len + blockSize - 1) / blockSize;
+  elementwiseMulKernel<<<gridSize, blockSize, 0, stream>>>(A, B, C, len);
+}
+
+std::vector<std::string> machete_supported_schedules(machete::ScalarType a_type, machete::ScalarType b_type,
+                                                     std::optional<machete::ScalarType> maybe_group_scales_type,
+                                                     std::optional<machete::ScalarType> maybe_group_zeros_type) {
 #if defined(ENABLE_MACHETE)
-  return supported_schedules_dispatch({
-      .a_type = a_type,
-      .b_type = b_type,
-      .maybe_group_scales_type = maybe_group_scales_type,
-      .maybe_group_zeros_type = maybe_group_zeros_type,
-      .maybe_channel_scales_type = std::nullopt,
-      .maybe_token_scales_type = std::nullopt,
-      .maybe_out_type = std::nullopt});
+  return supported_schedules_dispatch({.a_type = a_type,
+                                       .b_type = b_type,
+                                       .maybe_group_scales_type = maybe_group_scales_type,
+                                       .maybe_group_zeros_type = maybe_group_zeros_type,
+                                       .maybe_channel_scales_type = std::nullopt,
+                                       .maybe_token_scales_type = std::nullopt,
+                                       .maybe_out_type = std::nullopt});
 #else
   std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
   return {};
 #endif
 }
 
-void machete_gemm(int64_t& workspace_size, void* workspace, cudaStream_t stream,
-        int M, int N, int K,
-        const void* Aptr, const void* Bptr, void* Dptr,
-        machete::ScalarType const& a_type,
-        machete::ScalarType const& b_type,
-        std::optional<void*> const& maybe_group_scales_ptr,
-        std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
-        std::optional<machete::ScalarType> const& maybe_group_scales_type,
-        std::optional<void*> const& maybe_group_zeros_ptr,
-        std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
-        std::optional<machete::ScalarType> const& maybe_group_zeros_type,
-        std::optional<int64_t> maybe_group_size,
-        std::optional<std::string> maybe_schedule) {
+void machete_gemm(int64_t& workspace_size, void* workspace, cudaStream_t stream, int M, int N, int K, const void* Aptr,
+                  const void* Bptr, void* Dptr, machete::ScalarType const& a_type, machete::ScalarType const& b_type,
+                  std::optional<void*> const& maybe_group_scales_ptr,
+                  std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+                  std::optional<machete::ScalarType> const& maybe_group_scales_type,
+                  std::optional<void*> const& maybe_group_zeros_ptr,
+                  std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+                  std::optional<machete::ScalarType> const& maybe_group_zeros_type,
+                  std::optional<int64_t> maybe_group_size, std::optional<std::string> maybe_schedule) {
 #if defined(ENABLE_MACHETE)
-  mm_dispatch({.workspace_size = workspace_size, .workspace = workspace,
+  mm_dispatch({.workspace_size = workspace_size,
+               .workspace = workspace,
                .stream = stream,
-               .M = M, .N = N, .K = K,
-               .Aptr = Aptr, .A_shape = {static_cast<size_t>(M), static_cast<size_t>(K)},
+               .M = M,
+               .N = N,
+               .K = K,
+               .Aptr = Aptr,
+               .A_shape = {static_cast<size_t>(M), static_cast<size_t>(K)},
                .Bptr = Bptr,
-               .Dptr = Dptr, .D_shape = {static_cast<size_t>(M), static_cast<size_t>(N)},
-               .a_type = a_type, .b_type = b_type, .maybe_out_type = std::nullopt,
-               .maybe_group_scales_ptr = maybe_group_scales_ptr, .maybe_group_scales_shape = maybe_group_scales_shape, .maybe_group_scales_type = maybe_group_scales_type,
-               .maybe_group_zeros_ptr = maybe_group_zeros_ptr, .maybe_group_zeros_shape = maybe_group_zeros_shape, .maybe_group_zeros_type = maybe_group_zeros_type,
+               .Dptr = Dptr,
+               .D_shape = {static_cast<size_t>(M), static_cast<size_t>(N)},
+               .a_type = a_type,
+               .b_type = b_type,
+               .maybe_out_type = std::nullopt,
+               .maybe_group_scales_ptr = maybe_group_scales_ptr,
+               .maybe_group_scales_shape = maybe_group_scales_shape,
+               .maybe_group_scales_type = maybe_group_scales_type,
+               .maybe_group_zeros_ptr = maybe_group_zeros_ptr,
+               .maybe_group_zeros_shape = maybe_group_zeros_shape,
+               .maybe_group_zeros_type = maybe_group_zeros_type,
                .maybe_group_size = maybe_group_size,
-               .maybe_channel_scales_ptr = std::nullopt, .maybe_channel_scales_numel = std::nullopt, .maybe_channel_scales_type = std::nullopt,
-               .maybe_token_scales_ptr = std::nullopt, .maybe_token_scales_numel = std::nullopt, .maybe_token_scales_type = std::nullopt,
+               .maybe_channel_scales_ptr = std::nullopt,
+               .maybe_channel_scales_numel = std::nullopt,
+               .maybe_channel_scales_type = std::nullopt,
+               .maybe_token_scales_ptr = std::nullopt,
+               .maybe_token_scales_numel = std::nullopt,
+               .maybe_token_scales_type = std::nullopt,
                .maybe_schedule = maybe_schedule});
 #else
   std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
@@ -63,14 +117,15 @@ void machete_gemm(int64_t& workspace_size, void* workspace, cudaStream_t stream,
 }
 
 void machete_prepack_weight(const void* B_ptr, const std::vector<size_t>& B_shape, void* out_ptr,
-               ScalarType const& a_type, ScalarType const& b_type,
-               std::optional<ScalarType> const& maybe_group_scales_type, cudaStream_t stream) {
+                            ScalarType const& a_type, ScalarType const& b_type,
+                            std::optional<ScalarType> const& maybe_group_scales_type, cudaStream_t stream) {
 #if defined(ENABLE_MACHETE)
   prepack_B_dispatch({.B_ptr = B_ptr,
                       .B_shape = B_shape,
                       .a_type = a_type,
                       .b_type = b_type,
-                      .maybe_group_scales_type = maybe_group_scales_type}, out_ptr, stream);
+                      .maybe_group_scales_type = maybe_group_scales_type},
+                     out_ptr, stream);
 #else
   std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
 #endif

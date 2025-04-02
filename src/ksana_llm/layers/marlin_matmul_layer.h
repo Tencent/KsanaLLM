@@ -8,14 +8,23 @@
 
 namespace ksana_llm {
 
+/**
+ * @brief MarlinMatMulLayer
+ *
+ * @note 适用范围和限制：
+ * - 仅支持NVIDIA GPU且SM架构 >= 80
+ * - 矩阵计算的输出维度N最小为64
+ * - 已支持GPTQ和AWQ的Int4量化
+ * - Int8量化暂未开放
+ * - 支持desc操作
+ * - 目前只支持half的激活类型
+ */
 template <typename T, DataType WT>
-class GroupMatMulLayer : public BaseLayer {
+class MarlinMatMulLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context, int rank) override;
 
   virtual size_t GetWorkSpaceSize() override;
-
-  virtual Status Preprocess(const ModelConfig& model_config_) override;
 
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
 
@@ -24,22 +33,16 @@ class GroupMatMulLayer : public BaseLayer {
   bool is_gptq_desc_;
   // Whether the K-dimension of the weights is complete. If the weights split in the K dimension, is_k_full_ = false
   bool is_k_full_;
-  GroupQuantBackend backend_;
 
   size_t max_m_, max_n_, max_k_;
   size_t groupsize_;
 
-  // Marlin parameter
   size_t marlin_workspace_size_;
   size_t marlin_input_tmp_size_;
   size_t marlin_output_tmp_size_;
   size_t marlin_workspace_offset_;
   size_t marlin_input_tmp_offset_;
   size_t marlin_output_tmp_offset_;
-
-  // Cutlass parameter
-  bool cutlass_use_gemv_cuda_core_;
-  std::vector<size_t> cutlass_config_map_;
 };
 
 }  // namespace ksana_llm

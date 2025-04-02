@@ -30,8 +30,9 @@ void CommonMoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, st
                                  layer_prefix + ".mlp.experts.down_proj.weight"},
         weight_type, input_type, output_type, {model_run_config.moe_scale_norm_mode});
 
-    expert_gating_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.gate.weight",
-                                                                  weight_type, input_type, output_type, {});
+    expert_gating_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".mlp.gate.weight", weight_type, input_type,
+                                               output_type, model_config_.quant_config.backend, {});
   }
 #endif
 
@@ -54,13 +55,16 @@ Status CommonMoeModel<T>::CreateShareProjLayer(std::shared_ptr<BaseWeight>& base
       "model.layers.{}", exist_nextn ? pipeline_config_.upper_nextn_layer_idx : pipeline_config_.upper_layer_idx);
   if (model_config_.moe_config.first_k_dense_replace <= pipeline_config_.upper_layer_idx || exist_nextn) {
     share_expert_gate_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, layer_prefix + ".mlp.shared_expert.gate_proj.weight", weight_type, input_type, output_type, {});
+        base_weight, layer_prefix + ".mlp.shared_expert.gate_proj.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
 
     share_expert_up_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, layer_prefix + ".mlp.shared_expert.up_proj.weight", weight_type, input_type, output_type, {});
+        base_weight, layer_prefix + ".mlp.shared_expert.up_proj.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
 
     share_expert_down_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, layer_prefix + ".mlp.shared_expert.down_proj.weight", weight_type, input_type, output_type, {});
+        base_weight, layer_prefix + ".mlp.shared_expert.down_proj.weight", weight_type, input_type, output_type,
+        model_config_.quant_config.backend, {});
   }
 #endif
   return Status();

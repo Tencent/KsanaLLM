@@ -18,6 +18,8 @@ class CustomAllReduceSumLayer : public BaseLayer {
 
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
 
+  void Clear() { delete reduce_op_; }
+
  private:
   void** signals_;
   void* buffer_;

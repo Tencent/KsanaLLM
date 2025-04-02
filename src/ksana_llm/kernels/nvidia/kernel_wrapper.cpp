@@ -50,6 +50,54 @@
 
 namespace ksana_llm {
 
+void InvokeGPTQUnpackInt4x2(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len,
+                            const size_t bits) {
+  llm_kernels::nvidia::machete::unpackInt4x2(stream, packed, unpacked, len, bits);
+}
+
+void InvokeGPTQUnpackScale(cudaStream_t stream, const float* packed, float* unpacked, size_t k, size_t n,
+                           size_t groupsize) {
+  llm_kernels::nvidia::machete::unpackScale(stream, packed, unpacked, k, n, groupsize);
+}
+
+void InvokeGPTQElementwiseMul(cudaStream_t stream, const float* A, const float* B, float* C, size_t len) {
+  llm_kernels::nvidia::machete::elementwiseMul(stream, A, B, C, len);
+}
+
+std::vector<std::string> GetMacheteSupportedSchedules(
+    llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_scales_type,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_zeros_type) {
+  return llm_kernels::nvidia::machete::machete_supported_schedules(a_type, b_type, maybe_group_scales_type,
+                                                                   maybe_group_zeros_type);
+}
+
+void InvokeMacheteGemm(int64_t& workspace_size, void* workspace, cudaStream_t stream, int M, int N, int K,
+                       const void* Aptr, const void* Bptr, void* Dptr,
+                       llm_kernels::nvidia::machete::ScalarType const& a_type,
+                       llm_kernels::nvidia::machete::ScalarType const& b_type,
+                       std::optional<void*> const& maybe_group_scales_ptr,
+                       std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+                       std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+                       std::optional<void*> const& maybe_group_zeros_ptr,
+                       std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+                       std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_zeros_type,
+                       std::optional<int64_t> maybe_group_size, std::optional<std::string> maybe_schedule) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::machete::machete_gemm(
+      workspace_size, workspace, stream, M, N, K, Aptr, Bptr, Dptr, a_type, b_type, maybe_group_scales_ptr,
+      maybe_group_scales_shape, maybe_group_scales_type, maybe_group_zeros_ptr, maybe_group_zeros_shape,
+      maybe_group_zeros_type, maybe_group_size, maybe_schedule));
+}
+
+void InvokeMachetePrepackWeight(const void* B_ptr, const std::vector<size_t>& B_shape, void* out_ptr,
+                                llm_kernels::nvidia::machete::ScalarType const& a_type,
+                                llm_kernels::nvidia::machete::ScalarType const& b_type,
+                                std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+                                cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::machete::machete_prepack_weight(B_ptr, B_shape, out_ptr, a_type, b_type,
+                                                                             maybe_group_scales_type, stream));
+}
+
 int GetMarlinReduceMaxM(int prob_m, int max_par) {
   return llm_kernels::nvidia::marlin::determine_reduce_max_m(prob_m, max_par);
 }
@@ -1160,7 +1208,10 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
 
 Status Permute(Tensor& input_tensor, Tensor& output_tensor, const std::vector<size_t>& permutation, Stream& stream,
                void* workspace_ptr) {
-  if (input_tensor.dtype == TYPE_FP32) {
+  if (input_tensor.dtype == TYPE_INT32) {
+    InvokePermute<int32_t>(input_tensor.GetPtr<void>(), output_tensor.GetPtr<void>(), input_tensor.shape, permutation,
+                           stream.Get());
+  } else if (input_tensor.dtype == TYPE_FP32) {
     InvokePermute<float>(input_tensor.GetPtr<void>(), output_tensor.GetPtr<void>(), input_tensor.shape, permutation,
                          stream.Get());
   } else if (input_tensor.dtype == TYPE_FP16) {

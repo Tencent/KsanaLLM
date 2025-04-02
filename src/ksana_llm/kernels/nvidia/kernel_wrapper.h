@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "csrc/kernels/nvidia/asymmetric_gemm/asymmetric_gemm_wrapper.h"
+#include "csrc/kernels/nvidia/machete/machete_wrapper.h"
 #include "csrc/kernels/nvidia/mixture_of_experts/moe_wrapper.h"
 #include "csrc/kernels/nvidia/rotary_embedding/rotary_embedding.h"
 #include "csrc/kernels/nvidia/weight_only_batched_gemv/weight_only_gemv_wrapper.h"
@@ -19,6 +20,37 @@
 #include "ksana_llm/utils/nvidia/nccl_utils.h"
 
 namespace ksana_llm {
+
+void InvokeGPTQUnpackInt4x2(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len,
+                            const size_t bits);
+
+void InvokeGPTQUnpackScale(cudaStream_t stream, const float* packed, float* unpacked, size_t k, size_t n,
+                           size_t groupsize);
+
+void InvokeGPTQElementwiseMul(cudaStream_t stream, const float* A, const float* B, float* C, size_t len);
+
+std::vector<std::string> GetMacheteSupportedSchedules(
+    llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_scales_type,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_zeros_type);
+
+void InvokeMacheteGemm(int64_t& workspace_size, void* workspace, cudaStream_t stream, int M, int N, int K,
+                       const void* Aptr, const void* Bptr, void* Dptr,
+                       llm_kernels::nvidia::machete::ScalarType const& a_type,
+                       llm_kernels::nvidia::machete::ScalarType const& b_type,
+                       std::optional<void*> const& maybe_group_scales_ptr,
+                       std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+                       std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+                       std::optional<void*> const& maybe_group_zeros_ptr,
+                       std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+                       std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_zeros_type,
+                       std::optional<int64_t> maybe_group_size, std::optional<std::string> maybe_schedule);
+
+void InvokeMachetePrepackWeight(const void* B_ptr, const std::vector<size_t>& B_shape, void* out_ptr,
+                                llm_kernels::nvidia::machete::ScalarType const& a_type,
+                                llm_kernels::nvidia::machete::ScalarType const& b_type,
+                                std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+                                cudaStream_t stream);
 
 int GetMarlinReduceMaxM(int prob_m, int max_par);
 

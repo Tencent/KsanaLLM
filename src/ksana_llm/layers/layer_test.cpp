@@ -7,17 +7,25 @@
 #include "3rdparty/half/include/half.hpp"
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/add_layer.h"
-#include "ksana_llm/layers/attention_layer.h"
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
+#include "ksana_llm/layers/attention_layer.h"
+#include "ksana_llm/layers/cutlass_matmul_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
 #include "ksana_llm/layers/flash_attention_layer.h"
 #include "ksana_llm/layers/layernorm_layer.h"
+#include "ksana_llm/layers/machete_matmul_layer.h"
 #include "ksana_llm/layers/matmul_layer.h"
 #include "ksana_llm/layers/nccl_all_reduce_sum_layer.h"
 #include "ksana_llm/layers/paged_attention_layer.h"
 #include "ksana_llm/layers/silu_mul_layer.h"
 #include "ksana_llm/utils/common_device.h"
 #include "test.h"
+
+#ifdef ENABLE_CUDA
+#  include "csrc/kernels/nvidia/cast/cast.h"
+#  include "csrc/kernels/nvidia/permute/permute.h"
+#  include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#endif
 
 namespace ksana_llm {
 
@@ -34,7 +42,7 @@ class LayerTest : public testing::Test {
     model_config.vocab_size = 32000;
     model_config.tensor_para_size = 1;
     model_config.layernorm_eps = 1e-6;
-    model_config.max_batch_size = 4;
+    model_config.max_batch_size = 128;
     model_config.max_token_num = 1024;
     model_config.rotary_embedding = 128;
     model_config.max_position_embeddings = 2048;
@@ -400,6 +408,356 @@ TEST_F(LayerTest, AssembleAcceptedTokensHiddenTest) {
       EXPECT_FLOAT_EQ(input_host[in_start_offset + h], output_host[ou_start_offset + h]);
     }
   }
+
+#endif
+}
+
+TEST_F(LayerTest, MacheteMatMulLayerTest) {
+#ifdef ENABLE_CUDA
+
+  if (context_->ext->GetComputeCapacity() != 90) {
+    return;
+  }
+
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+  using device_type = half;
+  cublasHandle_t cublas_handle;
+  cublasLtHandle_t cublaslt_handle;
+  cublasCreate(&cublas_handle);
+  cublasLtCreate(&cublaslt_handle);
+
+  // 初始化参数
+  const size_t max_m = 1024;
+  const size_t max_n = 8192;
+  const size_t max_k = 28672;
+  const size_t groupsize = 128;
+  const bool is_awq = false;
+  const bool is_gptq_desc = false;
+  const bool is_k_full = false;
+  const bool cutlass_use_gemv_cuda_core = false;
+
+  // 创建MacheteMatMulLayer实例
+  MacheteMatMulLayer<device_type, TYPE_I4_GROUP> machete_matmul_layer;
+  machete_matmul_layer.Init(
+      {max_m, max_n, max_k, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core}, context_,
+      kDeviceRank);
+
+  // 获取工作空间大小并分配
+  size_t workspace_size = machete_matmul_layer.GetWorkSpaceSize();
+  std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
+  {
+    Tensor& tensor = *workspace_buffer;
+    CreateTensor(tensor, {workspace_size}, TYPE_INT8, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+    machete_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
+  }
+
+  // 准备输入张量
+  const size_t m = 96;  // 实际使用的m值，小于max_m
+  const size_t bits = 4;
+  const size_t pack_factor = 32 / bits;
+
+  // 创建输入数据
+  Tensor input_activation;
+  Tensor weight;
+  Tensor scales;
+  CreateTensor(input_activation, {m, max_k}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(weight, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(scales, {max_k / groupsize, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+
+  // 赋初值并拷贝到device，必要的步骤
+  {
+    std::default_random_engine eng;
+    std::uniform_real_distribution<float> random_range(-1, 1);
+
+    std::vector<dtype> input_activation_host(input_activation.GetElementNumber());
+    for (size_t i = 0; i < input_activation.GetElementNumber(); ++i) {
+      input_activation_host[i] = static_cast<dtype>(random_range(eng));
+    }
+    MemcpyAsync(input_activation.GetPtr<void>(), input_activation_host.data(), input_activation.GetTotalBytes(),
+                MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[kDeviceRank]);
+
+    std::vector<dtype> scales_host(scales.GetElementNumber());
+    for (size_t i = 0; i < scales.GetElementNumber(); ++i) {
+      scales_host[i] = static_cast<dtype>(random_range(eng));
+    }
+    MemcpyAsync(scales.GetPtr<void>(), scales_host.data(), scales.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->GetMemoryManageStreams()[kDeviceRank]);
+
+    std::vector<int32_t> weight_host(weight.GetElementNumber());
+    for (size_t i = 0; i < weight.GetElementNumber(); ++i) {
+      weight_host[i] = static_cast<int32_t>(1000 * random_range(eng));
+    }
+    MemcpyAsync(weight.GetPtr<void>(), weight_host.data(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context_->GetMemoryManageStreams()[kDeviceRank]);
+
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  }
+
+  // 权重预处理
+  Tensor weightT;
+  Tensor weightPrePack;
+  CreateTensor(weightT, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(weightPrePack, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  llm_kernels::nvidia::InvokePermute<2ul, sizeof(int32_t)>(weight.GetPtr<void>(), weightT.GetPtr<void>(),
+                                                           {max_k / pack_factor, max_n}, {1, 0},
+                                                           context_->GetComputeStreams()[kDeviceRank].Get());
+  llm_kernels::nvidia::machete::machete_prepack_weight(
+      weightT.GetPtr<void>(), {max_k / pack_factor, max_n}, weightPrePack.GetPtr<void>(),
+      llm_kernels::nvidia::machete::kHalf, llm_kernels::nvidia::machete::kU4B8, llm_kernels::nvidia::machete::kHalf,
+      context_->GetComputeStreams()[kDeviceRank].Get());
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+
+  // 绑定scale
+  weightPrePack.scales = &scales;
+
+  // 执行默认矩阵计算
+  Tensor output0;
+  CreateTensor(output0, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  int64_t default_duration = 0;
+  {
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto begin_time = std::chrono::high_resolution_clock::now();
+    std::vector<Tensor> output_tensors = {output0};
+    for (size_t it = 0; it < 100; it++) {
+      machete_matmul_layer.Forward({input_activation, weightPrePack}, output_tensors);
+    }
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto end_time = std::chrono::high_resolution_clock::now();
+    default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
+  }
+
+  machete_matmul_layer.Preprocess(model_config);
+
+  // 执行最优矩阵计算
+  Tensor output1;
+  CreateTensor(output1, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  int64_t best_duration = 0;
+  {
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto begin_time = std::chrono::high_resolution_clock::now();
+    std::vector<Tensor> output_tensors = {output1};
+    for (size_t it = 0; it < 100; it++) {
+      machete_matmul_layer.Forward({input_activation, weightPrePack}, output_tensors);
+    }
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto end_time = std::chrono::high_resolution_clock::now();
+    best_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
+  }
+
+  printf("MacheteMatMulLayerTest default time: %ld ms, best time: %ld ms\n", default_duration, best_duration);
+  EXPECT_TRUE((best_duration < default_duration) ||
+              (std::abs(best_duration - default_duration) <
+               0.01 * best_duration));  // 最优配置有可能刚好只默认配置，因此要允许1%的误差，不能强制小于
+
+  // 按照GPTQ计算逻辑计算基准结果
+  Tensor d_WT;
+  Tensor d_unpackedWT;
+  Tensor d_unpackedW;
+  Tensor d_S;
+  Tensor d_unpacked_S;
+  Tensor d_WS;
+  Tensor d_A;
+  Tensor d_O;
+  Tensor d_OO;
+  CreateTensor(d_WT, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_unpackedWT, {max_k * max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_unpackedW, {max_k * max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_S, {max_k / groupsize, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_unpacked_S, {max_k, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_WS, {max_k, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_A, {m, max_k}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_O, {m, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(d_OO, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+
+  float alpha = 1.0f;
+  float beta = 0.0f;
+
+  llm_kernels::nvidia::InvokePermute<2ul, sizeof(int32_t)>(weight.GetPtr<void>(), d_WT.GetPtr<void>(),
+                                                           {max_k / pack_factor, max_n}, {1, 0},
+                                                           context_->GetComputeStreams()[kDeviceRank].Get());
+  llm_kernels::nvidia::machete::unpackInt4x2(
+      context_->GetComputeStreams()[kDeviceRank].Get(), reinterpret_cast<const uint8_t*>(d_WT.GetPtr<void>()),
+      reinterpret_cast<float*>(d_unpackedWT.GetPtr<void>()), max_k * max_n / 2, bits);
+  llm_kernels::nvidia::InvokePermute<2ul, sizeof(float)>(d_unpackedWT.GetPtr<void>(), d_unpackedW.GetPtr<void>(),
+                                                         {max_n, max_k}, {1, 0},
+                                                         context_->GetComputeStreams()[kDeviceRank].Get());
+  llm_kernels::nvidia::HalfToFloat(reinterpret_cast<half*>(scales.GetPtr<void>()), max_k / groupsize * max_n,
+                                   reinterpret_cast<float*>(d_S.GetPtr<void>()),
+                                   context_->GetComputeStreams()[kDeviceRank].Get());
+  llm_kernels::nvidia::machete::unpackScale(
+      context_->GetComputeStreams()[kDeviceRank].Get(), reinterpret_cast<const float*>(d_S.GetPtr<void>()),
+      reinterpret_cast<float*>(d_unpacked_S.GetPtr<void>()), max_k, max_n, groupsize);
+  llm_kernels::nvidia::machete::elementwiseMul(context_->GetComputeStreams()[kDeviceRank].Get(),
+                                               reinterpret_cast<float*>(d_unpackedW.GetPtr<void>()),
+                                               reinterpret_cast<float*>(d_unpacked_S.GetPtr<void>()),
+                                               reinterpret_cast<float*>(d_WS.GetPtr<void>()), max_k * max_n);
+  llm_kernels::nvidia::HalfToFloat(reinterpret_cast<half*>(input_activation.GetPtr<void>()), m * max_k,
+                                   reinterpret_cast<float*>(d_A.GetPtr<void>()),
+                                   context_->GetComputeStreams()[kDeviceRank].Get());
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, max_n, m, max_k, (const void*)&alpha, d_WS.GetPtr<void>(),
+               CUDA_R_32F, max_n, d_A.GetPtr<void>(), CUDA_R_32F, max_k, (const void*)&beta, d_O.GetPtr<void>(),
+               CUDA_R_32F, max_n, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  llm_kernels::nvidia::FloatToHalf(reinterpret_cast<float*>(d_O.GetPtr<void>()), m * max_n,
+                                   reinterpret_cast<half*>(d_OO.GetPtr<void>()),
+                                   context_->GetComputeStreams()[kDeviceRank].Get());
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+
+  // 验证输出形状
+  EXPECT_EQ(output0.shape[0], m);
+  EXPECT_EQ(output0.shape[1], max_n);
+  EXPECT_EQ(output1.shape[0], m);
+  EXPECT_EQ(output1.shape[1], max_n);
+
+  // 验证结果
+  std::vector<dtype> output_host(d_OO.GetElementNumber());
+  std::vector<dtype> output0_host(output0.GetElementNumber());
+  std::vector<dtype> output1_host(output1.GetElementNumber());
+  Memcpy(output_host.data(), d_OO.GetPtr<void>(), d_OO.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(output0_host.data(), output0.GetPtr<void>(), output0.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(output1_host.data(), output1.GetPtr<void>(), output1.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (size_t idx = 0; idx < m * max_n; idx++) {
+    EXPECT_NEAR(output_host[idx], output0_host[idx], 1.0);  // 算出来的结果数量级较大，不能用EXPECT_FLOAT_EQ完全比较
+    EXPECT_NEAR(output_host[idx], output1_host[idx], 1.0);
+  }
+
+  cublasDestroy(cublas_handle);
+  cublasLtDestroy(cublaslt_handle);
+
+  {
+    Tensor& tensor = *workspace_buffer;
+    DestroyTensor(tensor, kDeviceRank);
+  }
+  DestroyTensor(input_activation, kDeviceRank);
+  DestroyTensor(weight, kDeviceRank);
+  DestroyTensor(scales, kDeviceRank);
+  DestroyTensor(weightT, kDeviceRank);
+  DestroyTensor(weightPrePack, kDeviceRank);
+  DestroyTensor(output0, kDeviceRank);
+  DestroyTensor(output1, kDeviceRank);
+  DestroyTensor(d_WT, kDeviceRank);
+  DestroyTensor(d_unpackedWT, kDeviceRank);
+  DestroyTensor(d_unpackedW, kDeviceRank);
+  DestroyTensor(d_S, kDeviceRank);
+  DestroyTensor(d_unpacked_S, kDeviceRank);
+  DestroyTensor(d_WS, kDeviceRank);
+  DestroyTensor(d_A, kDeviceRank);
+  DestroyTensor(d_O, kDeviceRank);
+  DestroyTensor(d_OO, kDeviceRank);
+
+#endif
+}
+
+TEST_F(LayerTest, CutlassMatMulLayerTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+  using device_type = half;
+
+  // 初始化参数
+  const size_t max_m = 1024;
+  const size_t max_n = 8192;
+  const size_t max_k = 28672;
+  const size_t groupsize = 128;
+  const bool is_awq = false;
+  const bool is_gptq_desc = false;
+  const bool is_k_full = false;
+  const bool cutlass_use_gemv_cuda_core = true;
+
+  // 创建CutlassMatMulLayer实例
+  CutlassMatMulLayer<device_type, TYPE_I4_GROUP> cutlass_matmul_layer;
+  cutlass_matmul_layer.Init(
+      {max_m, max_n, max_k, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core}, context_,
+      kDeviceRank);
+
+  // 获取工作空间大小并分配
+  size_t workspace_size = cutlass_matmul_layer.GetWorkSpaceSize();
+  std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
+  {
+    Tensor& tensor = *workspace_buffer;
+    CreateTensor(tensor, {workspace_size}, TYPE_INT8, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+    cutlass_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
+  }
+
+  // 准备输入张量
+  const size_t m = 96;  // 实际使用的m值，小于max_m
+  const size_t bits = 4;
+  const size_t pack_factor = 32 / bits;
+
+  Tensor input_activation;
+  Tensor output0;
+  Tensor output1;
+  Tensor weight;
+  Tensor scales;
+  CreateTensor(input_activation, {m, max_k}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(output0, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(output1, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(weight, {max_k, max_n / 2}, TYPE_UINT8, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  CreateTensor(scales, {max_k / groupsize, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  weight.scales = &scales;
+
+  // 执行默认矩阵计算
+  int64_t default_duration = 0;
+  {
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto begin_time = std::chrono::high_resolution_clock::now();
+    std::vector<Tensor> output_tensors = {output0};
+    for (size_t it = 0; it < 100; it++) {
+      cutlass_matmul_layer.Forward({input_activation, weight}, output_tensors);
+    }
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto end_time = std::chrono::high_resolution_clock::now();
+    default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
+  }
+
+  cutlass_matmul_layer.Preprocess(model_config);
+  // 执行最优矩阵计算
+  int64_t best_duration = 0;
+  {
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto begin_time = std::chrono::high_resolution_clock::now();
+    std::vector<Tensor> output_tensors = {output1};
+    for (size_t it = 0; it < 100; it++) {
+      cutlass_matmul_layer.Forward({input_activation, weight}, output_tensors);
+    }
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto end_time = std::chrono::high_resolution_clock::now();
+    best_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
+  }
+
+  printf("CutlassMatMulLayerTest default time: %ld ms, best time: %ld ms\n", default_duration, best_duration);
+  EXPECT_TRUE((best_duration < default_duration) ||
+              (std::abs(best_duration - default_duration) <
+               0.01 * best_duration));  // 最优配置有可能刚好只默认配置，因此要允许1%的误差，不能强制小于
+
+  // 验证输出形状
+  EXPECT_EQ(output0.shape[0], m);
+  EXPECT_EQ(output0.shape[1], max_n);
+  EXPECT_EQ(output1.shape[0], m);
+  EXPECT_EQ(output1.shape[1], max_n);
+
+  // 验证结果
+  std::vector<dtype> output0_host(output0.GetElementNumber());
+  std::vector<dtype> output1_host(output1.GetElementNumber());
+  Memcpy(output0_host.data(), output0.GetPtr<void>(), output0.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(output1_host.data(), output1.GetPtr<void>(), output1.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (size_t idx = 0; idx < m * max_n; idx++) {
+    EXPECT_FLOAT_EQ(output0_host[idx], output1_host[idx]);
+  }
+
+  {
+    Tensor& tensor = *workspace_buffer;
+    DestroyTensor(tensor, kDeviceRank);
+  }
+  DestroyTensor(input_activation, kDeviceRank);
+  DestroyTensor(output0, kDeviceRank);
+  DestroyTensor(output1, kDeviceRank);
+  DestroyTensor(weight, kDeviceRank);
+  DestroyTensor(scales, kDeviceRank);
 
 #endif
 }

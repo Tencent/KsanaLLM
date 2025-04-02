@@ -33,8 +33,9 @@ void Qwen2MoeModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std
     if (model_config_.has_shared_experts) {
       CommonMoeModel<T>::CreateShareProjLayer(base_weight);
     }
-    share_expert_gating_layer_ = matmul_layer_factory_->AutoCreateLayer(
-        base_weight, "model.layers.0.mlp.shared_expert_gate.weight", weight_type, input_type, output_type, {});
+    share_expert_gating_layer_ =
+        matmul_layer_factory_->AutoCreateLayer(base_weight, "model.layers.0.mlp.shared_expert_gate.weight", weight_type,
+                                               input_type, output_type, model_config_.quant_config.backend, {});
     sigmoid_layer_ = std::make_shared<SigmoidLayer<T>>();
     sigmoid_layer_->Init({}, context_, rank_);
     mul_layer_ = std::make_shared<MulLayer<T>>();

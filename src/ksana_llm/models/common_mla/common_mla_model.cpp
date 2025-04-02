@@ -154,25 +154,34 @@ Status CommonMlaModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weig
 
 #ifdef ENABLE_CUDA
   // q_a不做拆分，在q_b阶段拆分
-  attn_q_a_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.q_a_proj.weight", weight_type, input_type, output_type, {});
+  attn_q_a_proj_layer_ =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.q_a_proj.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
   attn_kv_a_lora_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.kv_a_lora_proj.weight", weight_type, input_type, output_type, {});
+      base_weight, layer_prefix + ".self_attn.kv_a_lora_proj.weight", weight_type, input_type, output_type,
+      model_config_.quant_config.backend, {});
   attn_kv_a_rope_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.kv_a_rope_proj.weight", weight_type, input_type, output_type, {});
-  attn_q_b_lora_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.q_b_nope_proj.weight", weight_type, input_type, output_type, {});
-  attn_q_b_rope_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.q_b_rope_proj.weight", weight_type, input_type, output_type, {});
+      base_weight, layer_prefix + ".self_attn.kv_a_rope_proj.weight", weight_type, input_type, output_type,
+      model_config_.quant_config.backend, {});
+  attn_q_b_lora_proj_layer_ =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.q_b_nope_proj.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
+  attn_q_b_rope_proj_layer_ =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.q_b_rope_proj.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
   attn_kv_b_nope_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.kv_b_nope_proj.weight", weight_type, input_type, output_type, {});
-  attn_v_head_proj_layer_ = matmul_layer_factory_->AutoCreateLayer(
-      base_weight, layer_prefix + ".self_attn.v_head_proj.weight", weight_type, input_type, output_type, {});
+      base_weight, layer_prefix + ".self_attn.kv_b_nope_proj.weight", weight_type, input_type, output_type,
+      model_config_.quant_config.backend, {});
+  attn_v_head_proj_layer_ =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.v_head_proj.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
   // 用于保证workspace的空间开辟
-  attn_w_q_uk_layer_ = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.w_q_uk.weight",
-                                                              weight_type, input_type, output_type, {});
-  auto attnw_uv_o_layer = matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.w_uv_o.weight",
-                                                                 weight_type, input_type, output_type, {});
+  attn_w_q_uk_layer_ =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.w_q_uk.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
+  auto attnw_uv_o_layer =
+      matmul_layer_factory_->AutoCreateLayer(base_weight, layer_prefix + ".self_attn.w_uv_o.weight", weight_type,
+                                             input_type, output_type, model_config_.quant_config.backend, {});
 
 #endif
 
