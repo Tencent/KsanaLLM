@@ -28,6 +28,13 @@
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_weight.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_weight.h"
 
+#include "ksana_llm/utils/gguf_file_tensor_loader.h"
+#include "ksana_llm/utils/pytorch_file_tensor_loader.h"
+#include "ksana_llm/utils/safetensors_file_tensor_loader.h"
+
+#include "ksana_llm/model_loader/config_parser/model_config_parser.h"
+#include "ksana_llm/model_loader/weight_loader/model_weight_loader.h"
+
 namespace ksana_llm {
 
 // Create the object and return a shared pointer.
@@ -54,7 +61,7 @@ std::shared_ptr<BaseWeight> CreateModelWeight(int rank, ModelConfig& model_confi
 
 template <template <class> class WeightType>
 void CreateWeightInstance(const std::string model_name, ModelConfig& model_config, std::shared_ptr<Context>& context,
-                         std::vector<std::shared_ptr<BaseWeight>>& weights) {
+                          std::vector<std::shared_ptr<BaseWeight>>& weights) {
   KLLM_LOG_INFO << "Start to init model instance " << model_name;
   for (int worker_id = 0; worker_id < context->GetTensorParallelSize(); ++worker_id) {
     KLLM_LOG_INFO << "Start to create empty model weight on device " << worker_id;
@@ -107,6 +114,27 @@ void WeightInstance::CreateWeightInstances() {
 }
 
 void WeightInstance::Load() {
+  static const char* enable_new_loader = std::getenv("ENABLE_NEW_LOADER");
+  bool use_new_loader = (enable_new_loader != nullptr && strcmp(enable_new_loader, "1") == 0);
+  if (use_new_loader) {
+    ModelConfigParser model_config_parser;
+
+    std::shared_ptr<BaseModelConfig> model_config;
+    Status status = model_config_parser.ParseModelConfig(model_config_.path, model_config);
+    STATUS_CHECK_FAILURE(status);
+
+    ModelWeightLoader weight_loader(Singleton<Environment>::GetInstance(), context_);
+
+    std::vector<std::shared_ptr<ModelWeight>> dev_weights;
+    status = weight_loader.LoadWeights(model_config, dev_weights);
+    STATUS_CHECK_FAILURE(status);
+
+    for (auto weight : dev_weights) {
+      weights_.push_back(weight);
+    }
+    return;
+  }
+
   CreateWeightInstances();
   bool loaded_from_cache = false;
   LoadWeightsAndModelsMap(loaded_from_cache);

@@ -18,6 +18,7 @@ option(WITH_STANDALONE_TEST "Enable standalone testing" OFF)
 option(WITH_EVENT_RECORD "Enable event record" OFF)
 option(WITH_VLLM_FLASH_ATTN "Enable vllm-flash-attn" OFF)
 option(WITH_CLEAR_CACHE "Enable clear prefix cache" OFF)
+option(WITH_LIGHTLY_CI_TEST "Enable lightly ci test" ON)
 
 if(WITH_CLEAR_CACHE)
   add_definitions("-DCLEAR_CACHE")

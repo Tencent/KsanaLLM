@@ -219,7 +219,6 @@ void TensorT<T>::Print(const std::string& name) const {
 template <int T>
 void TensorT<T>::SaveToFile(const std::string& file_path) {
   std::string full_file_path = file_path;
-  full_file_path = "/tmp/" + full_file_path;
   KLLM_LOG_DEBUG << fmt::format("Save {} To File {}", ToString(), full_file_path);
 
   size_t total_size = GetTotalBytes();

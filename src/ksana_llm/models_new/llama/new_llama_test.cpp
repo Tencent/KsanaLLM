@@ -16,6 +16,10 @@
 #include "ksana_llm/models_new/common/model_test_helper.h"
 
 
+#include "ksana_llm/utils/gguf_file_tensor_loader.h"
+#include "ksana_llm/utils/pytorch_file_tensor_loader.h"
+#include "ksana_llm/utils/safetensors_file_tensor_loader.h"
+
 using namespace ksana_llm;
 
 // 定义一个 NewLlamaTest 类,继承自 testing::Test

@@ -3,10 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/utils/environment.h"
-#include "ksana_llm/utils/gguf_file_tensor_loader.h"
-#include "ksana_llm/utils/pytorch_file_tensor_loader.h"
-#include "ksana_llm/utils/safetensors_file_tensor_loader.h"
+#include "ksana_llm/utils/base_file_tensor_loader.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
 #include "ksana_llm/utils/tensor_manager.h"

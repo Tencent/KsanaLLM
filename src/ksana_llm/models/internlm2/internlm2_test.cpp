@@ -15,6 +15,10 @@
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
 
+#include "ksana_llm/utils/gguf_file_tensor_loader.h"
+#include "ksana_llm/utils/pytorch_file_tensor_loader.h"
+#include "ksana_llm/utils/safetensors_file_tensor_loader.h"
+
 using namespace ksana_llm;
 
 class Internlm2Test : public testing::Test {

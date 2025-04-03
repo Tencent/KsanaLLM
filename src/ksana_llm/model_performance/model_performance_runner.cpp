@@ -3,6 +3,10 @@
 ==============================================================================*/
 #include "ksana_llm/model_performance/model_performance_runner.h"
 
+#include <pybind11/embed.h>
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+
 #include <algorithm>
 #include <filesystem>
 #include <random>
@@ -11,6 +15,8 @@
 #include "ksana_llm/runtime/weight_instance.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/yaml_reader.h"
+
+namespace py = pybind11;
 
 namespace ksana_llm {
 
