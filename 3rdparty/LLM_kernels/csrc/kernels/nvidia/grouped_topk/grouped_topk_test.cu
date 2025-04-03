@@ -72,7 +72,7 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
   void TestInvokeDeepSeekV3GroupedTopkFunction() {
     // Create input data
     // same config with DS-V3
-    const int tokens_num = 4;
+    const int tokens_num = 2048;
     const int num_experts = 256;
     const int topk = 8;
     const int num_expert_group = 8;

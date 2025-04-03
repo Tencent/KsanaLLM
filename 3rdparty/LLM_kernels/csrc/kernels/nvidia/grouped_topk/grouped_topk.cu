@@ -225,14 +225,17 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
       topk_weights[blockIdx.x * topk + topk_idx] = buf[threadIdx.x];
     }
   }
+  __syncthreads();
 
-  float expert_sum_val = 0.0f;
-  for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-    expert_sum_val += topk_weights[blockIdx.x * topk + topk_idx];
-  }
-  for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-    topk_weights[blockIdx.x * topk + topk_idx] =
-        topk_weights[blockIdx.x * topk + topk_idx] / expert_sum_val * routed_scaling_factor;
+  if (threadIdx.x == 0) {
+    float expert_sum_val = 0.0f;
+    for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
+      expert_sum_val += topk_weights[blockIdx.x * topk + topk_idx];
+    }
+    for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
+      topk_weights[blockIdx.x * topk + topk_idx] =
+          topk_weights[blockIdx.x * topk + topk_idx] / expert_sum_val * routed_scaling_factor;
+    }
   }
 }
 

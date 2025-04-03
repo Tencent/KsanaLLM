@@ -71,7 +71,7 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
   template <typename T>
   void TestInvokeGroupedTopk(const std::string& scoring_func, const bool renormalize, const bool has_bias) {
     // same config with DS-V3
-    const int tokens_num = 4;
+    const int tokens_num = 2048;
     const int num_experts = 256;
     const int topk = 8;
     const int num_expert_group = 8;
