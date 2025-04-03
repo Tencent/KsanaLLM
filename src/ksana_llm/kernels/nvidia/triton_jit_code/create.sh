@@ -333,7 +333,7 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" 
+    --use_int8_w8a16 "False"
 
 python $DIR/fused_moe.py \
     --output_dir $output_dir \
@@ -347,7 +347,7 @@ python $DIR/fused_moe.py \
     --top_k 6 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" 
+    --use_int8_w8a16 "False"
 
 python $DIR/fused_moe.py \
     --output_dir $output_dir \
@@ -368,25 +368,21 @@ python $DIR/fused_moe.py \
 python $DIR/triton_per_token_group_quant_fp8.py \
     --output_dir $output_dir \
     --compute_type "FP16" \
-    --group_size 128 \
     --colmajor "True"
 
 python $DIR/triton_per_token_group_quant_fp8.py \
     --output_dir $output_dir \
     --compute_type "FP16" \
-    --group_size 128 \
     --colmajor "False"
 
 python $DIR/triton_per_token_group_quant_fp8.py \
     --output_dir $output_dir \
     --compute_type "BF16" \
-    --group_size 128 \
     --colmajor "True"
 
 python $DIR/triton_per_token_group_quant_fp8.py \
     --output_dir $output_dir \
     --compute_type "BF16" \
-    --group_size 128 \
     --colmajor "False"
 # end Per Token Group Quant FP8
 

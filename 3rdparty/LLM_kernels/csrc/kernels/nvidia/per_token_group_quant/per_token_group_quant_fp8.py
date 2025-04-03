@@ -33,23 +33,21 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["group_size", "y_num_columns", "y_row_stride", \
-                               "no_use_param0", "eps"])
+@triton.jit
 def _per_token_group_quant_fp8(
     # Pointers to inputs and output
     y_ptr,
     y_q_ptr,
     y_s_ptr,
-    group_size,
+    group_size: tl.constexpr,
     # Num columns of y
     y_num_columns,
-    y_row_stride,
-    no_use_param0,
+    # y_row_stride,
     # Avoid to divide zero
-    eps,
+    eps: tl.constexpr,
     # Information for float8
-    fp8_min,
-    fp8_max,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
     # Meta-parameters
     BLOCK: tl.constexpr,
 ):
@@ -64,7 +62,7 @@ def _per_token_group_quant_fp8(
     row = g_id // groups_per_row
     row_g_id = g_id % groups_per_row
 
-    y_ptr += (row * y_row_stride) + (row_g_id * group_size)
+    y_ptr += (row * y_num_columns) + (row_g_id * group_size)
     y_q_ptr += g_id * group_size
     y_s_ptr += g_id
 
@@ -81,24 +79,23 @@ def _per_token_group_quant_fp8(
     tl.store(y_s_ptr, y_s)
 
 
-@triton.jit(do_not_specialize=["group_size", "y_num_columns", "y_row_stride", \
-                               "y_s_col_stride", "eps"])
+@triton.jit
 def _per_token_group_quant_fp8_colmajor(
     # Pointers to inputs and output
     y_ptr,
     y_q_ptr,
     y_s_ptr,
-    group_size,
+    group_size: tl.constexpr,
     # Num columns of y
     y_num_columns,
-    y_row_stride,
+    # y_row_stride,
     # Stride from one column to the next of y_s
     y_s_col_stride,
     # Avoid to divide zero
-    eps,
+    eps: tl.constexpr,
     # Information for float8
-    fp8_min,
-    fp8_max,
+    fp8_min: tl.constexpr,
+    fp8_max: tl.constexpr,
     # Meta-parameters
     BLOCK: tl.constexpr,
 ):
@@ -113,7 +110,7 @@ def _per_token_group_quant_fp8_colmajor(
     row = g_id // groups_per_row
     row_g_id = g_id % groups_per_row
 
-    y_ptr += (row * y_row_stride) + (row_g_id * group_size)
+    y_ptr += (row * y_num_columns) + (row_g_id * group_size)
     y_q_ptr += g_id * group_size
 
     # Convert g_id the flattened block coordinate to 2D so we can index
@@ -163,9 +160,11 @@ def per_token_group_quant_fp8(
         f"by `group_size` {group_size}")
     assert x.is_contiguous(), "`x` must be contiguous"
 
-    finfo = torch.finfo(dtype)
-    fp8_min = finfo.min
-    fp8_max = finfo.max
+    # finfo = torch.finfo(dtype)
+    # fp8_min = finfo.min
+    # fp8_max = finfo.max
+    fp8_min = -448.0
+    fp8_max = 448.0
 
     x_q = torch.empty_like(x, device=x.device, dtype=dtype)
     M = x.numel() // group_size  #
@@ -190,29 +189,27 @@ def per_token_group_quant_fp8(
             x_s,
             group_size,
             x.shape[1],
-            x.stride(0),
+            # x.stride(0),
             x_s.stride(1),
             eps,
-            fp8_min=fp8_min,
-            fp8_max=fp8_max,
-            BLOCK=BLOCK,
+            fp8_min,
+            fp8_max,
+            BLOCK,
             num_warps=num_warps,
             num_stages=num_stages,
         )
     else:
-        no_use_param0 = 0
         kernel = _per_token_group_quant_fp8[(M, )](
             x,
             x_q,
             x_s,
             group_size,
             x.shape[1],
-            x.stride(0),
-            no_use_param0,
+            # x.stride(0),
             eps,
-            fp8_min=fp8_min,
-            fp8_max=fp8_max,
-            BLOCK=BLOCK,
+            fp8_min,
+            fp8_max,
+            BLOCK,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -236,7 +233,6 @@ def args_config():
                         type=str,
                         required=True,
                         choices=["FP16", "BF16"])
-    parser.add_argument('--group_size', type=int, required=True)
     parser.add_argument('--colmajor', type=str_to_bool, required=True)
     parser.add_argument('--output_dir', type=str, default="./")
     args = parser.parse_args()
@@ -255,12 +251,11 @@ if __name__ == "__main__":
     data = torch.rand([66, 2560], device='cuda', dtype=args.torch_dtype)
 
     output_triton_a, output_triton_b, kernel = per_token_group_quant_fp8( \
-        data, group_size=args.group_size, column_major_scales=args.colmajor)
+        data, group_size=128, column_major_scales=args.colmajor)
 
     kernel_name = "_per_token_group_quant_fp8" + \
                   ("_colmajor" if args.colmajor else "") + \
                   f"_compute_type_{args.compute_type}" + \
-                  f"_group_size_{args.group_size}" + \
                   f"_colmajor_{args.colmajor}"
 
     with open(f"{args.output_dir}/{kernel_name}.cubin", "wb") as _f:

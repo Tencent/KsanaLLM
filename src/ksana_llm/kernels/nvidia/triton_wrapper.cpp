@@ -60,8 +60,8 @@ TritonWrapper::TritonWrapper() {
   kernel_key_map_["fused_moe_kernel"] = {"group_n",      "group_k",      "BLOCK_SIZE_M",      "BLOCK_SIZE_N",
                                          "BLOCK_SIZE_K", "GROUP_SIZE_M", "MUL_ROUTED_WEIGHT", "top_k",
                                          "compute_type", "use_fp8_w8a8", "use_int8_w8a16"};
-  kernel_key_map_["_per_token_group_quant_fp8"] = {"compute_type", "group_size", "colmajor"};
-  kernel_key_map_["_per_token_group_quant_fp8_colmajor"] = {"compute_type", "group_size", "colmajor"};
+  kernel_key_map_["_per_token_group_quant_fp8"] = {"compute_type", "colmajor"};
+  kernel_key_map_["_per_token_group_quant_fp8_colmajor"] = {"compute_type", "colmajor"};
 
   kernel_key_map_["decode_grouped_att_m_fwd_kernel"] = {"kv_group_num", "q_head_num", "BLOCK_DMODEL", "BLOCK_DPE",
                                                         "BLOCK_DV",     "BLOCK_N",    "BLOCK_H",      "NUM_KV_SPLITS",
@@ -178,18 +178,18 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
 template <typename T>
 void TritonWrapper::InvokePerTokenGroupQuantFP8(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
                                                 cudaStream_t stream) {
-  std::string kernel_name = col_major_scale ? "_per_token_group_quant_fp8_colmajor" : "_per_token_group_quant_fp8";
-
-  uint32_t group_size = 128;
-  float eps = 1e-10;
-  float fp8_min = -448.f;
-  float fp8_max = 448.f;
-  void* args[10] = {&d_data, &d_q, &d_s, &group_size, &n, &n, &m, &eps, &fp8_min, &fp8_max};
-
   std::unordered_map<std::string, std::string> map = {
-      {"compute_type", GetComputeType<T>()}, {"group_size", "128"}, {"colmajor", ConvertToString(col_major_scale)}};
+      {"compute_type", GetComputeType<T>()}, {"colmajor", ConvertToString(col_major_scale)}};
   size_t grid_x = CeilDiv(static_cast<size_t>(m) * n, 128);
-  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  if (col_major_scale) {
+    std::string kernel_name = "_per_token_group_quant_fp8_colmajor";
+    void* args[5] = {&d_data, &d_q, &d_s, &n, &m};
+    InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  } else {
+    std::string kernel_name = "_per_token_group_quant_fp8";
+    void* args[4] = {&d_data, &d_q, &d_s, &n};
+    InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+  }
 }
 #define INVOKE_PER_TOKEN_GROUP_QUANT_FP8(T)                                                                     \
   template void TritonWrapper::InvokePerTokenGroupQuantFP8<T>(void* d_data, void* d_q, void* d_s, int m, int n, \
