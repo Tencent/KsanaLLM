@@ -16,6 +16,7 @@
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/status.h"
+#include "ksana_llm/utils/logger.h"
 
 namespace ksana_llm {
 constexpr size_t kStepGenerateTokenNum = 1;  // The number of tokens that the model generated at each step
@@ -368,6 +369,28 @@ struct PipelineConfig {
   char nccl_unique_id[128];
 
   PipelineParallelCommunicationType pipeline_para_comm_type = PipelineParallelCommunicationType::DEFAULT;
+
+  void SetDistributeRelatedConfig() {
+    const char *master_host_env = std::getenv("MASTER_HOST");
+    const char *master_port_env = std::getenv("MASTER_PORT");
+    const char *world_size_env = std::getenv("WORLD_SIZE");
+    const char *node_rank_env = std::getenv("NODE_RANK");
+
+    world_size = world_size_env ? std::stoi(world_size_env) : 1;
+    node_rank = node_rank_env ? std::stoi(node_rank_env) : 0;
+    if (world_size > 1) {
+      if (!master_host_env || !master_port_env) {
+        throw std::runtime_error(
+            "The environment variable MASTER_HOST and MASTER_PORT must be set in distributed mode.");
+      }
+    }
+
+    master_host = master_host_env ? master_host_env : "";
+    master_port = master_port_env ? std::stoi(master_port_env) : 0;
+
+    KLLM_LOG_INFO << "Initialize pipeline config, master_host:" << master_host << ", master_port:" << master_port
+                  << ", world_size:" << world_size << ", node_rank:" << node_rank;
+  }
 };
 
 // The config of attention backend.

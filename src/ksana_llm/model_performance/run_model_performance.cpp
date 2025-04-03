@@ -16,7 +16,7 @@ int main(int argc, char *argv[]) {
     std::cout << "using demo config: " << config_path << std::endl;
   } else {
     std::cout << "Invalid number of arguments. Please provide the path of one config" << std::endl;
-    return 0;
+    return 1;
   }
 
   std::shared_ptr<ksana_llm::ModelPerformanceRunner> model_performance_runner =

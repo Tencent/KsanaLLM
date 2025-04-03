@@ -4,10 +4,6 @@
 
 #include "ksana_llm/models/base/base_model.h"
 
-#ifdef ENABLE_CUDA
-#  include "nvToolsExt.h"
-#endif
-
 namespace ksana_llm {
 
 BaseModel::BaseModel() {}
