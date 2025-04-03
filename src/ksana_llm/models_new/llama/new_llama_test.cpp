@@ -13,6 +13,8 @@
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
 #include "tests/test.h"
+#include "ksana_llm/models_new/common/model_test_helper.h"
+
 
 using namespace ksana_llm;
 
@@ -120,39 +122,14 @@ class NewLlamaTest : public testing::Test {
     // ContextDecode
     ForwardRequest forward;
     std::vector<int> input_ids = {233, 1681};
-    forward.forwarding_tokens = &input_ids;
-    forward.sampling_config = &sampling_config;
-    forward.draft_token_num = 0;
-    std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
-    forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
+    ForwardRequestBuilderForTest request_builder(model_config);
+    request_builder.CreateForwardRequest(1, forward, input_ids);
+
+    // TODO(robertyuan): these settings are used in Sampling, should be removed from ForwardRequest
     forward.logits_buf.resize(1);
     forward.logits_buf[0] = llama->GetLogitsPtr();
-    forward.logits_offset = 0;
-    std::vector<int> input_refit_pos;
-    std::vector<std::vector<float>> input_refit_embedding;
-    EmbeddingSlice embedding_slice;
-    embedding_slice.pos = input_refit_pos;
-    embedding_slice.embeddings = input_refit_embedding;
-    forward.input_refit_embedding = &embedding_slice;
-    std::vector<int> block_ids;
-    GetBlockManager()->AllocateBlocks(1, block_ids);
-    forward.kv_cache_ptrs.resize(1);
-    GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
-    // blocked_prefill for ENABLE_CUDA
-#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
-    // for rank_0
-    forward.atb_kv_cache_base_blk_ids.clear();
-    forward.atb_kv_cache_base_blk_ids.resize(1);
-    // prepare base block ids in rank_0
-    int32_t origin_block_id =
-        (uintptr_t(forward.kv_cache_ptrs[0][0]) - uintptr_t(GetBlockManager()->GetBlockBasePtr())) /
-        (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
-         model_config.size_per_head) /
-        GetTypeSize(block_manager->GetBlockManagerConfig().device_allocator_config.kv_cache_dtype);
-    forward.atb_kv_cache_base_blk_ids[0].push_back(
-        {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
-#endif
-    Memset(forward.kv_cache_ptrs[0][0], 0, GetBlockManager()->GetBlockSize());
+    forward.sampling_config = &sampling_config;
+
     KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
                                   forward.kv_cache_ptrs[0][0] + (GetBlockManager()->GetBlockSize()));
     std::vector<ForwardRequest> forward_reqs = {forward};

@@ -16,21 +16,20 @@
 #include "ksana_llm/utils/status.h"
 #include "nlohmann/json.hpp"
 
-#include "ksana_llm/models/baichuan/baichuan_model.h"
-#include "ksana_llm/models/chatglm/chatglm_model.h"
 #include "ksana_llm/models/gpt/gpt_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/internlm2/internlm2_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
-#include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 #include "ksana_llm/models/qwen2_vl/qwen2_vl_model.h"
 
-#include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
+#include "ksana_llm/models_new/baichuan/new_baichuan_model.h"
+#include "ksana_llm/models_new/chatglm/new_chatglm_model.h"
 #include "ksana_llm/models_new/deepseek_v3/new_deepseek_v3_model.h"
+#include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
 #include "ksana_llm/models_new/llama/new_llama_model.h"
-
+#include "ksana_llm/models_new/qwen/new_qwen_model.h"
 namespace ksana_llm {
 
 // Create the object and return a shared pointer.
@@ -94,13 +93,13 @@ void ModelInstance::Load() {
     CreateModelInstance<Qwen2VLModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("qwen") != std::string::npos) {
     type = "qwen";
-    CreateModelInstance<QwenModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    CreateModelInstance<NewQwenModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("baichuan") != std::string::npos) {
     type = "baichuan";
-    CreateModelInstance<BaichuanModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    CreateModelInstance<NewBaichuanModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("chatglm") != std::string::npos) {
     type = "chatglm";
-    CreateModelInstance<ChatglmModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+    CreateModelInstance<NewChatglmModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("gpt") != std::string::npos ||
              unified_model_type.find("fairseq-transformer") != std::string::npos) {
     type = "gpt";

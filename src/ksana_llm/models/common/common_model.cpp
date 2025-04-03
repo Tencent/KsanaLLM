@@ -1043,7 +1043,7 @@ Status CommonModel<T>::LayerForward(std::shared_ptr<ksana_llm::BaseWeight>& base
 template <typename T>
 Status CommonModel<T>::MultiTokenPredictForward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight) {
   const size_t layer_idx = pipeline_config_.lower_nextn_layer_idx;
-  if (static_cast<int>(layer_idx) < model_config_.num_layer) {
+  if (static_cast<int>(layer_idx) < static_cast<int>(model_config_.num_layer)) {
     return Status();
   }
   KLLM_CHECK(pipeline_config_.lower_nextn_layer_idx == pipeline_config_.upper_nextn_layer_idx);  // only 1 layer now

@@ -7,8 +7,11 @@ file(GLOB_RECURSE models_new_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/communicator/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/*.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/*.cpp  
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/deepseek_v3/*.cpp  
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/*.cpp 
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/deepseek_v3/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/qwen/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/baichuan/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/chatglm/*.cpp
 )
 
 list(FILTER models_new_SRCS EXCLUDE REGEX ".*test.cpp")
@@ -26,7 +29,7 @@ if(WITH_ACL)
 endif()
 
 add_library(models_new STATIC ${models_new_SRCS})
-target_link_libraries(models_new PUBLIC modules "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+target_link_libraries(models_new PUBLIC modules model_base "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)
@@ -40,7 +43,7 @@ if(WITH_STANDALONE_TEST)
   endif()
   # 调用 cpp_test
   cpp_test(new_llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/new_llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-  cpp_test(fake_llama_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/llama/fake_llama_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})  
+  cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})  
 
  if(WITH_CUDA)
   cpp_test(new_hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models_new/hunyuan_large/new_hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

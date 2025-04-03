@@ -38,6 +38,10 @@ class LlmRuntime {
   // epilogue is used only for distributed master node, to process lm head and sampler.
   Status Step(ScheduleOutput *schedule_output, bool epilogue);
 
+  // TODO(robertyuan): move static funtions to other place
+  static void BuildForwardRequestFromInferRequest(ForwardRequest &forward_req, std::shared_ptr<InferRequest> &infer_req,
+                                                  uint32_t layer_num, std::vector<float *> logits_buf);
+
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
   // Build ATB KV cache block ids
   static void BuildATBKVCacheBlkIds(uint32_t layer_num, const std::vector<std::vector<int>> &device_block_ids,

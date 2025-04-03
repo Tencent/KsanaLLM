@@ -5,7 +5,7 @@
 
 #include <memory>
 
-#include "ksana_llm/modules/basic/layer_base.h"
+#include "ksana_llm/models/base/layer_creation_context.h"
 
 namespace ksana_llm {
 

@@ -171,6 +171,13 @@ void TensorT<T>::AssignFromVector(const std::vector<float>& f_vector) {
 }
 
 template <int T>
+void TensorT<T>::CastToVector(std::vector<float>& f_vector) {
+  f_vector.resize(GetElementNumber());
+  DeviceSynchronize();
+  CastToFloat32Cpu(GetPtr<void>(), GetElementNumber(), dtype, device, reinterpret_cast<void*>(f_vector.data()));
+}
+
+template <int T>
 void TensorT<T>::Print(const std::string& name) const {
   std::vector<float> cpu_fp32_data(GetElementNumber());
   DeviceSynchronize();

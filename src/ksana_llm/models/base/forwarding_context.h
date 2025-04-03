@@ -5,10 +5,9 @@
 
 #include <vector>
 
-#include "ksana_llm/modules/basic/layer_base.h"
-#include "ksana_llm/utils/tensor.h"
+#include "ksana_llm/models/base/layer_creation_context.h"
 #include "ksana_llm/utils/perf_profiler.h"
-
+#include "ksana_llm/utils/tensor.h"
 
 #include "ksana_llm/models/base/model_communicator.h"
 #include "ksana_llm/models/base/model_input.h"
@@ -62,9 +61,20 @@ template <typename T>
 class ForwardingContext {
  public:
   ~ForwardingContext() {}
+  void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
+            const PipelineConfig& pipeline_config, BufferManager* buffer_mgr, PerfProfiler* perf_profiler);
+
+  void UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
+
+  void UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs);
 
  public:
   ForwardingBuffers f_buffers_;
+
+  /*
+   * These variables must be set through functions, do not set them
+   * TODO(robertyuan): change to Get functions
+   */
   AttentionForwardContext attn_ctx_;
 
   std::shared_ptr<Context> context_;
@@ -81,5 +91,18 @@ class ForwardingContext {
   std::shared_ptr<ModelCommunicator<T>> model_communicator_;
 
   PerfProfiler* perf_profiler_;
+
+  std::vector<Tensor> local_residual_buffer_{1};
+
+  Tensor& GetCosSinCacheTensor() { return cos_sin_cache_tensor_; }
+
+ private:
+  // The original vocab size of the model
+  size_t vocab_size_;
+
+  // Vocab size aligned and padded with tensor_para_size
+  size_t vocab_size_pad_;
+
+  Tensor cos_sin_cache_tensor_;
 };
 }  // namespace ksana_llm

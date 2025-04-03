@@ -18,6 +18,7 @@ add_subdirectory(layers)
 add_subdirectory(model_performance)
 add_subdirectory(modules)
 add_subdirectory(models)
+add_subdirectory(models/base)
 add_subdirectory(models_new)
 add_subdirectory(plugins)
 add_subdirectory(data_hub)
@@ -35,6 +36,7 @@ target_link_libraries(ksana_llm_libs INTERFACE
   model_performance
   models_new
   modules
+  model_base
   layers
   plugins
   service

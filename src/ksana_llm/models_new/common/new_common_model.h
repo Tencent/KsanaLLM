@@ -35,7 +35,7 @@
 #  include "ksana_llm/runtime/cuda_graph_runner.h"
 #endif
 
-#include "ksana_llm/modules/forwarding_context.h"
+#include "ksana_llm/models/base/forwarding_context.h"
 
 #include "ksana_llm/modules/basic/layernorm.h"
 #include "ksana_llm/modules/basic/linear.h"
@@ -134,27 +134,23 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   std::shared_ptr<BaseLayer> set_torch_stream_layer_;
 #endif
 
-  std::shared_ptr<MatMulLayerFactory<T>> matmul_layer_factory_;
   std::shared_ptr<Linear<T>> lm_head_;
   std::shared_ptr<Layernorm<T>> lm_head_prenorm_{nullptr};
 
   // The layer number of the model on current node.
   int layer_num_on_node_;
 
-  // The original vocab size of the model
-  size_t vocab_size_;
-
-  // Vocab size aligned and padded with tensor_para_size
-  size_t vocab_size_pad_;
+  // TODO(robertyuan): layer_creation_context_ should be deleted after layer creation.
+  // However, matmul_layer_factory will delete the buffer during destroying.
+  // Fix this after CommonModel is deleted.
+  LayerCreationContext<T> layer_creation_context_;
 
   ForwardingContext<T> forwarding_context_;
 
   // Be a replacement of residual_buffer_, for distributed mode only.
-  std::vector<Tensor> local_residual_buffer_{1};
   std::vector<Tensor> distributed_device_buffer_;
   std::vector<Tensor> distributed_device_buffer_prefill_;
 
-  Tensor cos_sin_cache_tensor_;
   Tensor cpu_input_tokens_tensor_;
   Tensor cpu_tokens_emb_tensor_;
 

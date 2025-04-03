@@ -771,7 +771,10 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
                                              1.0f);  // default v scale value
   model_configs_[model_config.name] = model_config;
 
-  KLLM_LOG_DEBUG << fmt::format("Load model {} from config file: {} success.", model_config.name, model_config.path);
+  KLLM_LOG_INFO << fmt::format(
+      "Load model {} from config file: {} success. num_layer={}, hidden_units={}, head_num={}, vocab_size={}",
+      model_config.name, model_config.path, model_config.num_layer, model_config.hidden_units, model_config.head_num,
+      model_config.vocab_size);
   return Status();
 }
 

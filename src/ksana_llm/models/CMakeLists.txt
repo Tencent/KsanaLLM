@@ -4,7 +4,6 @@
 cmake_minimum_required(VERSION 3.13)
 
 file(GLOB_RECURSE models_SRCS
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/*.cpp
@@ -31,7 +30,7 @@ if(WITH_CUDA)
 endif()
 
 add_library(models STATIC ${models_SRCS})
-target_link_libraries(models PUBLIC block_manager layers samplers data_hub "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+target_link_libraries(models PUBLIC model_base block_manager layers samplers data_hub "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)
@@ -44,7 +43,6 @@ if(WITH_STANDALONE_TEST)
     set(MODELS_TEST_LIBS "")
   endif()
   # 调用 cpp_test
-  cpp_test(model_input_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/model_input_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   if(WITH_CUDA)

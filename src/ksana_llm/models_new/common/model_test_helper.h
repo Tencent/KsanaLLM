@@ -1,0 +1,200 @@
+/* Copyright 2024 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include "ksana_llm/models/base/buffer_manager.h"
+#include "ksana_llm/models/base/forwarding_context.h"
+#include "ksana_llm/models/base/layer_creation_context.h"
+#include "ksana_llm/utils/perf_profiler.h"
+
+#include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/models_new/common/model_interface.h"
+#include "ksana_llm/runtime/llm_runtime.h"
+
+namespace ksana_llm {
+
+template <typename T>
+class FakeModel {
+ public:
+  FakeModel(std::shared_ptr<ModelInterface<T>> model, std::shared_ptr<Context> context, const int rank,
+            ModelConfig& model_config, PipelineConfig pipeline_config, std::shared_ptr<BaseWeight> base_weight,
+            bool reuse_prefix_config)  // TODO(robertyuan): reuse_prefix_config is a weird param
+      : model_(model),
+        context_(context),
+        rank_(rank),
+        head_num_(model_config.head_num),
+        size_per_head_(model_config.size_per_head) {
+    GetBlockManager()->SetDeviceId(rank_);
+    buffer_mgr_.SetRank(rank_);
+    perf_profiler_.SetRank(rank_);
+
+    forwarding_context_.Init(context, rank, model_config, pipeline_config, &buffer_mgr_, &perf_profiler_);
+    // Initialize instances for each layer.
+    layer_creation_context_.Init(base_weight, shared_matmul_workspace_buffer_, context, rank, pipeline_config,
+                                 model_config);
+
+    Tensor& residual_buffer_tensor = forwarding_context_.local_residual_buffer_[0];
+    STATUS_CHECK_FAILURE(buffer_mgr_.CreateBufferTensor(
+        host_residual_buffer_tensor_, {residual_buffer_tensor.GetElementNumber()}, residual_buffer_tensor.dtype));
+
+    ModelCreationConfig model_creation_config;
+    // Flash Attention requires the input shape to match the actual token length.
+    // When dealing with prefix_cache or speculative decoding, it is necessary to
+    // first fill in the missing parts
+    int layer_num_on_node = model_config.num_layer / model_config.tensor_para_size;
+    NewModelRunConfig model_run_config;
+    model_->GetModelRunConfig(model_run_config, model_config);
+    model_creation_config.Init(model_config, forwarding_context_.GetCosSinCacheTensor(),
+                               model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,
+                               forwarding_context_.model_input_);
+
+    model_->CreateLayers(layer_creation_context_, model_creation_config);
+  }
+
+  ~FakeModel() = default;
+
+  Status Forward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode = RunMode::kMain) {
+    forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
+    LookupEmbedding();
+    model_->Forward(forwarding_context_.local_residual_buffer_, forwarding_context_);
+    forwarding_context_.UpdateAfterForward(forward_reqs);
+    return Status();
+  }
+
+  Status GetOutputToCPU(std::vector<float>& cpu_fp32_data) {
+    // TODO(robertyuan): implement
+    cpu_fp32_data.resize(forwarding_context_.local_residual_buffer_[0].GetElementNumber());
+    return Status();
+  }
+
+ protected:
+  virtual void FakeEmbeddingResults(std::vector<int>& input_ids_cpu, std::vector<float>& residual_buffer_vector,
+                                    size_t head_num, size_t size_per_head) {
+    size_t input_ids_num = input_ids_cpu.size();
+    // Fake embedding output
+    float token_id_step = 0.001;
+    float head_emb_step = 0.01;
+    residual_buffer_vector.resize(input_ids_num * head_num * size_per_head);
+    for (size_t idx = 0; idx < input_ids_num; idx++) {
+      size_t idx_offset = idx * head_num * size_per_head;
+      float token_id_value = input_ids_cpu[idx] * token_id_step;
+      for (size_t head_idx = 0; head_idx < head_num; head_idx++) {
+        size_t head_offset = head_idx * size_per_head;
+        for (size_t emb_idx = 0; emb_idx < size_per_head; emb_idx++) {
+          residual_buffer_vector[idx_offset + head_offset + emb_idx] = token_id_value + emb_idx * head_emb_step;
+        }
+      }
+    }
+  }
+
+ private:
+  Status LookupEmbedding() {
+    std::vector<int> input_ids_cpu;
+    std::vector<float> residual_buffer_vector;
+    Tensor& input_ids = forwarding_context_.model_input_->input_ids;
+    size_t input_ids_num = input_ids.GetElementNumber();
+
+    // Fetch input ids from device
+    input_ids_cpu.resize(input_ids_num);
+    MemcpyAsync(input_ids_cpu.data(), input_ids.GetPtr<void>(), input_ids_cpu.size() * sizeof(int),
+                MEMCPY_DEVICE_TO_HOST, context_->GetD2HStreams()[rank_]);
+    DeviceSynchronize();
+
+    FakeEmbeddingResults(input_ids_cpu, residual_buffer_vector, head_num_, size_per_head_);
+
+    forwarding_context_.local_residual_buffer_[0].shape = {input_ids_num, head_num_ * size_per_head_};
+    // forwarding_context_.local_residual_buffer_[0].AssignFromVector(residual_buffer_vector);
+    return Status();
+  }
+
+ private:
+  std::shared_ptr<ModelInterface<T>> model_;
+  std::shared_ptr<Context> context_;
+  int rank_;
+
+  LayerCreationContext<T> layer_creation_context_;
+
+  ForwardingContext<T> forwarding_context_;
+  std::shared_ptr<Tensor> shared_matmul_workspace_buffer_ = nullptr;
+
+  size_t head_num_;
+  uint32_t size_per_head_;
+
+  BufferManager buffer_mgr_;
+  PerfProfiler perf_profiler_;
+
+  Tensor host_residual_buffer_tensor_;
+};
+
+class ForwardRequestBuilderForTest {
+ public:
+  explicit ForwardRequestBuilderForTest(const ModelConfig& model_config)
+      : layer_num_(model_config.num_layer),
+        block_token_num_(model_config.block_token_num),
+        tensor_para_size_(model_config.tensor_para_size) {}
+  ~ForwardRequestBuilderForTest() { Destroy(); }
+
+  void CreateForwardRequest(int req_id, ForwardRequest& forward_req, const std::vector<int>& input_ids) {
+    KLLM_CHECK_WITH_INFO(reqs_.find(req_id) == reqs_.end(), FormatStr("req_id: {} exists ", req_id));
+
+    // fake KsanaPythonInput and req_ctx to create Request
+    std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
+    ksana_python_input->sampling_config.num_beams = 0;
+    ksana_python_input->sampling_config.num_return_sequences = 1;
+    python_inputs_[req_id] = ksana_python_input;
+
+    auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>(
+        std::unordered_map<std::string, std::string>{{"key1", "value1"}, {"key2", "value2"}});
+
+    std::shared_ptr<Request> req = std::make_shared<Request>(ksana_python_input, req_ctx);
+    req->req_id = req_id;
+    req->input_tokens = input_ids;
+
+    reqs_[req_id] = req;
+    std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, 0);
+    infer_req->infer_stage = InferStage::STAGE_CONTEXT;  // This should be no need
+
+    // Idealy, forward() related to these two variables.
+    infer_req->forwarding_tokens = req->input_tokens;
+    infer_req->kv_cached_token_num = 0;
+
+    // alloc kv cache
+    infer_req->kv_cache_blocks.resize(tensor_para_size_);
+    int use_block_num = (input_ids.size() + block_token_num_ - 1) / block_token_num_;
+    for (int rank = 0; rank < tensor_para_size_; ++rank) {
+      GetBlockManager()->SetDeviceId(rank);
+      // Alloc block without sharing
+      // TODO(robertyuan): support prefix caching
+      KLLM_CHECK_WITH_INFO(GetBlockManager()->AllocateBlocks(use_block_num, infer_req->kv_cache_blocks[rank]).OK(),
+                           "faild to allocate blocks");
+    }
+
+    infer_reqs_[req_id] = infer_req;
+    std::vector<float*> logits_buf;  // TODO(robertyuan): this buffer seems useless, but it refs to model_instance
+    LlmRuntime::BuildForwardRequestFromInferRequest(forward_req, infer_req, layer_num_, logits_buf);
+  }
+
+ private:
+  void Destroy() {
+    for (const auto& pair : infer_reqs_) {
+      auto& infer_req = pair.second;
+      // release blocks
+      for (int rank = 0; rank < tensor_para_size_; ++rank) {
+        std::vector<int> block_ids;
+        GetBlockManager()->SetDeviceId(rank);
+        KLLM_CHECK_WITH_INFO(GetBlockManager()->FreeBlocks(infer_req->kv_cache_blocks[rank]).OK(),
+                             "faild to free blocks");
+      }
+    }
+  }
+
+ private:
+  uint32_t layer_num_;
+  size_t block_token_num_;
+  int tensor_para_size_;
+  std::map<int, std::shared_ptr<KsanaPythonInput>> python_inputs_;
+  std::map<int, std::shared_ptr<Request>> reqs_;
+  std::map<int, std::shared_ptr<InferRequest>> infer_reqs_;
+};
+}  // namespace ksana_llm

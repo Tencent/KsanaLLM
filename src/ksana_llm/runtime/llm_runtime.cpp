@@ -73,38 +73,44 @@ void LlmRuntime::BuildForwardRequests(
     }
 
     ForwardRequest forward_req;
-    forward_req.req_id = req_ptr->req_id;
-    forward_req.infer_stage = req_ptr->infer_stage;
-    forward_req.step = req_ptr->step;
-    forward_req.kv_cached_token_num = req_ptr->kv_cached_token_num;
-    forward_req.logits_custom_length = req_ptr->logits_custom_length;
-    forward_req.sampling_token_num = req_ptr->sampling_token_num;
-    forward_req.kv_cache_ptrs = req_ptr->GetBlockPtrs();
-    forward_req.logits_buf = req_ptr->GetLogitsPtr();
-    forward_req.logits_offset = req_ptr->logits_offset;
-    forward_req.request_target = &req_ptr->request_target;
-    forward_req.response = &req_ptr->response;
-    forward_req.draft_token_num = req_ptr->draft_tokens.size();
-    forward_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
-    forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
-    forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
-    forward_req.mrotary_embedding_pos_offset = &(req_ptr->mrotary_embedding_pos_offset);
-    forward_req.is_use_prefix_cache = req_ptr->is_use_prefix_cache;
-    forward_req.flexible_cache_len = req_ptr->flexible_cached_copy_tasks.size();
-    forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
-    forward_req.prefix_cache_blocks_number = req_ptr->prefix_cache_blocks_number;
-    forward_req.is_cudagraph_capture_request = req_ptr->is_cudagraph_capture_request;
-    forward_req.sampling_config = &(req_ptr->sampling_config);
-    forward_req.span_context = req_ptr->span_context;
-    forward_req.timestamp_in_ms = req_ptr->timestamp_in_ms;
-    forward_req.req_ctx = req_ptr->req_ctx;
-#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
-    forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
-    uint32_t layer_num = req_ptr->model_instance->GetLayerNum();
-    BuildATBKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids);
-#endif
+    BuildForwardRequestFromInferRequest(forward_req, req_ptr, req_ptr->model_instance->GetLayerNum(),
+                                        req_ptr->GetLogitsPtr());
     grouped_reqs[key][grouped_stage].push_back(forward_req);
   }
+}
+
+void LlmRuntime::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req,
+                                                     std::shared_ptr<InferRequest>& req_ptr, uint32_t layer_num,
+                                                     std::vector<float*> logits_buf) {
+  forward_req.req_id = req_ptr->req_id;
+  forward_req.infer_stage = req_ptr->infer_stage;
+  forward_req.step = req_ptr->step;
+  forward_req.kv_cached_token_num = req_ptr->kv_cached_token_num;
+  forward_req.logits_custom_length = req_ptr->logits_custom_length;
+  forward_req.sampling_token_num = req_ptr->sampling_token_num;
+  forward_req.kv_cache_ptrs = req_ptr->GetBlockPtrs();
+  forward_req.logits_buf = logits_buf;
+  forward_req.logits_offset = req_ptr->logits_offset;
+  forward_req.request_target = &req_ptr->request_target;
+  forward_req.response = &req_ptr->response;
+  forward_req.draft_token_num = req_ptr->draft_tokens.size();
+  forward_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
+  forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
+  forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
+  forward_req.mrotary_embedding_pos_offset = &(req_ptr->mrotary_embedding_pos_offset);
+  forward_req.is_use_prefix_cache = req_ptr->is_use_prefix_cache;
+  forward_req.flexible_cache_len = req_ptr->flexible_cached_copy_tasks.size();
+  forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
+  forward_req.prefix_cache_blocks_number = req_ptr->prefix_cache_blocks_number;
+  forward_req.is_cudagraph_capture_request = req_ptr->is_cudagraph_capture_request;
+  forward_req.sampling_config = &(req_ptr->sampling_config);
+  forward_req.span_context = req_ptr->span_context;
+  forward_req.timestamp_in_ms = req_ptr->timestamp_in_ms;
+  forward_req.req_ctx = req_ptr->req_ctx;
+#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
+  forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
+  BuildATBKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids);
+#endif
 }
 
 void LlmRuntime::BuildForwardRequests(

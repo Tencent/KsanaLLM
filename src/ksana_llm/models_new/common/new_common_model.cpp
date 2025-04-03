@@ -26,10 +26,6 @@ NewCommonModel<T>::NewCommonModel(const ModelConfig& model_config, const int ran
   GetBufferManager()->SetRank(rank_);
   GetPerfProfiler()->SetRank(rank_);
 
-  // auto create matmul layers
-  matmul_layer_factory_ =
-      std::make_shared<MatMulLayerFactory<T>>(shared_matmul_workspace_buffer_, model_config_, rank_, context_);
-
   KLLM_LOG_DEBUG << "Working mode info, is_standalone:" << context_->IsStandalone()
                  << ", is_chief:" << context_->IsChief();
 }
@@ -52,102 +48,23 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   // Note: better get return_hidden_states flag from RunConfig
   model_run_config_.return_hidden_states = Singleton<Environment>::GetInstance()->IsMTPEnabled();
 
-  forwarding_context_.pipeline_config_ = pipeline_config_;  // remove later
-  forwarding_context_.context_ = context_;
-  forwarding_context_.rank_ = rank_;
-  forwarding_context_.perf_profiler_ = GetPerfProfiler();
+  forwarding_context_.Init(context_, rank_, model_config_, pipeline_config_, GetBufferManager(), GetPerfProfiler());
 
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
     layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
   }
 
-  vocab_size_ = model_config_.vocab_size;
-  vocab_size_pad_ =
-      DivRoundUp(model_config_.vocab_size, model_config_.tensor_para_size) * model_config_.tensor_para_size;
-
   int head_num = model_config_.head_num;
   int size_per_head = model_config_.size_per_head;
   int hidden_units = size_per_head * head_num;
-  int tensor_para_size = model_config_.tensor_para_size;
-  int rotary_embedding = model_config_.rotary_embedding;
-  int head_num_per_tp = head_num / tensor_para_size;
-  int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;
-  int stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
-  int max_position_embeddings = model_config_.max_position_embeddings;
-  float rope_theta = model_config_.rope_theta;
 
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
 
-  size_t max_token_num = model_config_.max_scheduler_token_num;
-  size_t max_batch_size = model_config_.max_batch_size;
-  KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
-                                model_config_.max_batch_size, model_config_.max_token_num, max_token_num);
-
-  int inter_size_per_tp = model_config_.inter_size / tensor_para_size;
-  if (model_config_.has_shared_experts) {
-    inter_size_per_tp = model_config_.moe_config.shared_expert_inter_size / tensor_para_size;
-  }
-  int max_dim =
-      std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
-  size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
-
-  size_t residual_buffer_size = max_token_num * hidden_units;
-  // `forwarding_context_.f_buffers_.shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
-  size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
-
-  DataType weight_type = model_config_.weight_data_type;
-  // TODO(karlluo): all create tensor used dynamic memory pool
-  STATUS_CHECK_FAILURE(
-      CreateBufferTensor(forwarding_context_.f_buffers_.hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(
-      CreateBufferTensor(forwarding_context_.f_buffers_.hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(
-      CreateBufferTensor(forwarding_context_.f_buffers_.shared_buffer_[0], {shared_buffer_size}, weight_type));
-
-  // For distributed mode, the device buffer is used directly.
-  if (context_->IsStandalone()) {
-    STATUS_CHECK_FAILURE(CreateBufferTensor(local_residual_buffer_[0], {residual_buffer_size}, weight_type));
-  }
-
-  float scale_factor = model_config_.rope_scaling_factor_config.factor;
-
-  std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};
-  if (possible_rope_types.find(model_config_.rope_scaling_factor_config.type) == possible_rope_types.end() &&
-      !model_config_.rope_scaling_factor_config.has_alpha) {
-    if (model_config_.rope_scaling_factor_config.type == "yarn") {
-      max_position_embeddings = model_config_.rope_scaling_factor_config.original_max_position_embeddings;
-      if (model_config_.rope_scaling_factor_config.use_deepseek_yarn) {
-        rotary_embedding = model_config_.mla_config.qk_rope_head_dim;
-      }
-    }
-    STATUS_CHECK_FAILURE(
-        CreateBufferTensor(cos_sin_cache_tensor_,
-                           {static_cast<size_t>(rotary_embedding),
-                            static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
-                           weight_type));
-  } else {
-    STATUS_CHECK_FAILURE(CreateBufferTensor(
-        cos_sin_cache_tensor_, {static_cast<size_t>(rotary_embedding), static_cast<size_t>(max_position_embeddings)},
-        weight_type));
-  }
-
-  // TODO(karlluo): we needn't tensor's shape to transfer attribute
-  STATUS_CHECK_FAILURE(CreateBufferTensor(forwarding_context_.attn_ctx_.forward_shape, {1}, TYPE_INT32));
-
-  KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
-
   // Initialize instances for each layer.
-  LayerCreationContext<T> creation_context;
-  creation_context.base_weight = base_weight;
-  creation_context.matmul_layer_factory = matmul_layer_factory_;
-  creation_context.context = context_;
-  creation_context.rank = rank_;
-  creation_context.weight_type = model_config_.weight_data_type;
-  creation_context.input_type = model_config_.weight_data_type;
-  creation_context.output_type = model_config_.weight_data_type;
-  creation_context.pipeline_config = pipeline_config_;
+  layer_creation_context_.Init(base_weight, shared_matmul_workspace_buffer_, context_, rank_, pipeline_config_,
+                               model_config_);
 
   emb_lookup_layer_ = std::make_shared<EmbLookupLayer<T>>();
   if (model_run_config_.position_encoding == PositionEncoding::LEARNED_ABSOLUTE) {
@@ -175,11 +92,6 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   set_torch_stream_layer_->Init({}, context_, rank_);
 #endif
 
-  forwarding_context_.model_input_ = std::make_shared<ModelInput>(model_config_, rank_, context_);
-
-  STATUS_CHECK_FAILURE(
-      CreateTensor(forwarding_context_.attn_ctx_.flag_tensor, {1}, TYPE_BOOL, rank_, MemoryDevice::MEMORY_HOST));
-
   if (Singleton<Environment>::GetInstance()->EmbedTokensUseCpu()) {
     STATUS_CHECK_FAILURE(CreateTensor(cpu_input_tokens_tensor_, forwarding_context_.model_input_->input_ids.shape,
                                       forwarding_context_.model_input_->input_ids.dtype, rank_,
@@ -188,55 +100,26 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
         CreateTensor(cpu_tokens_emb_tensor_, {forwarding_context_.model_input_->input_ids.shape[0] * hidden_units},
                      forwarding_context_.model_input_->input_ids.dtype, rank_, MemoryDevice::MEMORY_HOST));
   }
-  forwarding_context_.model_output_ = std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
-                                                                    max_token_num * hidden_units, weight_type);
 
-  // Model communicator is only required when tp size is greater than 1.
-  if (tensor_para_size > 1) {
-    // Currently, custom all reduce is only enabled when `tp == 2`, so the
-    // `forwarding_context_.f_buffers_.hidden_buffer_0_` will not be used.
-    forwarding_context_.model_communicator_ = std::make_shared<ModelCommunicator<T>>(
-        /* buffer */ &forwarding_context_.f_buffers_.hidden_buffer_0_[0],
-        /* input */ &forwarding_context_.f_buffers_.reduce_buffer_[0], rank_, context_);
-  } else {
-    forwarding_context_.model_communicator_ = nullptr;
-  }
+  KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
 
   ModelCreationConfig model_creation_config;
-
-  model_creation_config.layernorm_config.layernorm_eps = model_config_.layernorm_eps;
-
-  void* cos_sin_cache_ptr = cos_sin_cache_tensor_.GetPtr<void>();
-  AttentionCreationConfig& attn_creation_config = model_creation_config.attn_config;
-  attn_creation_config.layer_num_on_node = layer_num_on_node_;
-  attn_creation_config.model_config = model_config_;
-  attn_creation_config.max_position_embeddings = max_position_embeddings;
-  attn_creation_config.head_num_per_tp = head_num_per_tp;
-  attn_creation_config.num_kv_heads_per_tp = num_kv_heads_per_tp;
-  attn_creation_config.size_per_head = size_per_head;
-  attn_creation_config.stride_size = stride_size;
-  attn_creation_config.tensor_para_size = tensor_para_size;
-  attn_creation_config.data_type = GetBlockManager()->GetDtype();
-  attn_creation_config.rotary_embedding = rotary_embedding;
-  attn_creation_config.rope_theta = rope_theta;
-  attn_creation_config.position_encoding = model_run_config_.position_encoding;
-  attn_creation_config.cos_sin_cache_ptr = std::any(cos_sin_cache_ptr);
-  attn_creation_config.max_batch_size = max_batch_size;
-
-  attn_creation_config.model_input = forwarding_context_.model_input_;
   // Flash Attention requires the input shape to match the actual token length.
   // When dealing with prefix_cache or speculative decoding, it is necessary to
   // first fill in the missing parts
-  attn_creation_config.reuse_prefix_caching = prefix_caching_enabled_ || speculative_decoding_enabled_;
+  bool reuse_prefix_config = prefix_caching_enabled_ || speculative_decoding_enabled_;
+  model_creation_config.Init(model_config_, forwarding_context_.GetCosSinCacheTensor(),
+                             model_run_config_.position_encoding, reuse_prefix_config, layer_num_on_node_,
+                             forwarding_context_.model_input_);
 
   // create matmul layer
-  CreateLayers(creation_context, model_creation_config);
+  CreateLayers(layer_creation_context_, model_creation_config);
 
   if (context_->IsChief()) {
-    lm_head_ = std::make_shared<Linear<T>>("lm_head.weight", creation_context);
+    lm_head_ = std::make_shared<Linear<T>>("lm_head.weight", layer_creation_context_);
     if (model_run_config_.layernorm_position == NewLayerNormPosition::PRE_NORM) {
       lm_head_prenorm_ =
-          std::make_shared<Layernorm<T>>("model.norm.weight", model_config_.layernorm_eps, creation_context);
+          std::make_shared<Layernorm<T>>("model.norm.weight", model_config_.layernorm_eps, layer_creation_context_);
     }
   }
 }
@@ -342,7 +225,7 @@ bool NewCommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs
 template <typename T>
 std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBufferRef() {
   if (context_->IsStandalone()) {
-    return local_residual_buffer_;
+    return forwarding_context_.local_residual_buffer_;
   }
 
 #ifdef ENABLE_ACL
@@ -395,33 +278,11 @@ void NewCommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer
 template <typename T>
 Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                   std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
-  forwarding_context_.model_input_->ParseFromRequests(forward_reqs, run_mode);
+  forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
 
   // Set shape and type of hidden unit.
   SetHiddenUnitMeta({forwarding_context_.model_input_->input_ids.shape[0], model_config_.hidden_units},
-                    model_config_.weight_data_type);
-
-  // create forward shape tensor
-  forwarding_context_.attn_ctx_.forward_shape.shape = {
-      forwarding_context_.model_input_->multi_token_request_num,
-      forwarding_context_.model_input_->multi_token_request_max_tokens,
-      forwarding_context_.model_input_->multi_token_request_total_block_num,
-      forwarding_context_.model_input_->single_token_request_num,
-      forwarding_context_.model_input_->single_token_request_max_tokens,
-      forwarding_context_.model_input_->single_token_request_total_block_num,
-      forwarding_context_.model_input_->max_forwarding_tokens,  // used for blocked_prefill
-      forwarding_context_.model_input_->total_prefix_len};
-
-#ifdef ENABLE_ACL
-  forwarding_context_.attn_ctx_.forward_shape.shape = {
-      std::max(forwarding_context_.model_input_->multi_token_request_num,
-               forwarding_context_.model_input_->single_token_request_num),
-      std::max(forwarding_context_.model_input_->multi_token_request_max_tokens,
-               forwarding_context_.model_input_->single_token_request_max_tokens),
-      static_cast<size_t>(forwarding_context_.model_input_->kv_cache_offset_list.back())};
-#endif
-  // Pass the `use_cache` flag to `flag_tensor_`.
-  ((Tensor)forwarding_context_.attn_ctx_.flag_tensor).GetPtr<bool>()[0] = forwarding_context_.model_input_->use_cache;
+    model_config_.weight_data_type);
 
   if (!epilogue && run_mode == RunMode::kMain) {
     if (context_->IsChief()) {
@@ -538,9 +399,8 @@ Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_we
         forwarding_context_.f_buffers_.hidden_buffer_0_);
   }
 
-  // Cast to float & Copy to logits buffer
-  forwarding_context_.attn_ctx_.forward_shape.shape = {forward_reqs[0].logits_offset * vocab_size_ * sizeof(float),
-                                                       vocab_size_, vocab_size_pad_};
+  forwarding_context_.UpdateAfterForward(forward_reqs);
+
   std::vector<Tensor> logits_buffer{forwarding_context_.model_output_->logits_tensor};
   STATUS_CHECK_RETURN(cast_layer_->Forward(
       {forwarding_context_.f_buffers_.hidden_buffer_0_[0], forwarding_context_.attn_ctx_.forward_shape},
