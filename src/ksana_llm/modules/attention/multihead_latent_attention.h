@@ -82,9 +82,6 @@ class MultiHeadLatentAttention {
   std::shared_ptr<Layernorm<T>> kv_a_layernorms_;
   std::shared_ptr<Layernorm<T>> q_a_layernorms_;
 
-  // remove outside after deepseek merged
-  std::shared_ptr<TpCommunicator<T>> tp_comm_;
-
   bool enable_compressed_kv_;
 };
 

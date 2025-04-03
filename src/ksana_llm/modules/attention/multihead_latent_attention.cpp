@@ -54,8 +54,6 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
   set_torch_stream_layers_ = std::make_shared<SetTorchStreamLayer<T>>();
   set_torch_stream_layers_->Init({}, creation_context.context, creation_context.rank);
 #endif
-
-  tp_comm_ = std::make_shared<TpCommunicator<T>>();
 }
 
 template <typename T>
@@ -238,10 +236,6 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
     forwarding_context_.perf_profiler_->PopProfileEvent();
   }
 
-  // AllReduce Sum
-  forwarding_context_.perf_profiler_->PushProfileEvent("CommonAllReduce");
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
-  forwarding_context_.perf_profiler_->PopProfileEvent();
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layers_->Clear();
 #endif
