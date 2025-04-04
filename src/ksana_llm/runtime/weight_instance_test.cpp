@@ -2,7 +2,6 @@
 
 ==============================================================================*/
 #include "ksana_llm/runtime/weight_instance.h"
-
 #include "tests/test.h"
 
 namespace ksana_llm {
