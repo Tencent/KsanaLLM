@@ -46,7 +46,8 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   model_run_config_ = model_run_config;
 
   // Note: better get return_hidden_states flag from RunConfig
-  model_run_config_.return_hidden_states = Singleton<Environment>::GetInstance()->IsMTPEnabled();
+  model_run_config_.return_hidden_states =
+      pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer);
 
   forwarding_context_.Init(context_, rank_, model_config_, pipeline_config_, GetBufferManager(), GetPerfProfiler());
 
@@ -277,26 +278,23 @@ void NewCommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer
 
 template <typename T>
 Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                  std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
+                                  std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
   forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
 
   // Set shape and type of hidden unit.
   SetHiddenUnitMeta({forwarding_context_.model_input_->input_ids.shape[0], model_config_.hidden_units},
-    model_config_.weight_data_type);
+                    model_config_.weight_data_type);
 
-  if (!epilogue && run_mode == RunMode::kMain) {
+  if (!epilogue || run_mode == RunMode::kNextN) {
     if (context_->IsChief()) {
       LookupEmbedding(base_weight, forward_reqs);
     }
-    LayerForward(forwarding_context_);
+    LayerForward(forwarding_context_, run_mode);
   }
 
   // Invode lm head only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
-    if (run_mode == RunMode::kNextN) {
-      // TODO(lijiajieli): Support MultiTokenPredictForward(base_weight);
-    }
-    LmHead(base_weight, forward_reqs);
+    LmHead(base_weight, forward_reqs, run_mode);
   }
 
   return Status();
@@ -304,9 +302,7 @@ Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_w
 
 template <typename T>
 Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                          std::vector<ForwardRequest>& forward_reqs) {
-  const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
-
+                                          std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   // CPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
@@ -328,7 +324,8 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
   }
 
   // refit input needs to be processed only in the multi-token forwarding.
-  if (is_multi_token_forward) {
+  const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
+  if (is_multi_token_forward && run_mode == RunMode::kMain) {
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
     input_refit_layer_->Forward({forwarding_context_.model_input_->cpu_input_refit_tensor.pos_pair_tensor,
                                  forwarding_context_.model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
@@ -340,12 +337,21 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
 
 template <typename T>
 Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                 std::vector<ForwardRequest>& forward_reqs) {
+                                 std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context_, !context_->IsStandalone() && context_->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(
+      forwarding_context_, !context_->IsStandalone() && context_->IsChief() && run_mode == RunMode::kMain);
 
-  if (is_multi_token_forward) {
+  // save hidden result if enable MTP model
+  if (model_run_config_.return_hidden_states && context_->IsChief() && run_mode == RunMode::kMain) {
+    forwarding_context_.f_buffers_.mtp_hidden_buffer_[0].shape = residual_buffer[0].shape;
+    forwarding_context_.f_buffers_.mtp_hidden_buffer_[0].dtype = residual_buffer[0].dtype;
+    MemcpyAsync(forwarding_context_.f_buffers_.mtp_hidden_buffer_[0].template GetPtr<void>(),
+                residual_buffer[0].template GetPtr<void>(), residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->GetComputeStreams()[rank_]);
+  }
+
+  if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "transformer")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();
@@ -360,7 +366,7 @@ Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_we
     lm_head_prenorm_->Forward(residual_buffer, residual_buffer);
   }
 
-  if (is_multi_token_forward) {
+  if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, residual_buffer[0], "layernorm")) {
       StreamSynchronize(context_->GetComputeStreams()[rank_]);
       input_refit_layer_->Clear();

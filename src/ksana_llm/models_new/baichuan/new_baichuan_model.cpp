@@ -35,7 +35,7 @@ Status NewBaichuanModel<T>::CreateLayers(LayerCreationContext<T>& creation_conte
 }
 
 template <typename T>
-Status NewBaichuanModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_) {
+Status NewBaichuanModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
 
   std::vector<Tensor>& residual_buffer =

@@ -8,7 +8,7 @@
 namespace ksana_llm {
 
 template <typename T>
-PagedMlaAttention<T>::PagedMlaAttention(bool is_neox, bool enable_compressed_kv,
+PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, bool enable_compressed_kv,
                                         const LayerCreationContext<T>& creation_context,
                                         const AttentionCreationConfig& attn_config) {
   uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
@@ -16,8 +16,6 @@ PagedMlaAttention<T>::PagedMlaAttention(bool is_neox, bool enable_compressed_kv,
   uint32_t q_lora_rank = attn_config.model_config.mla_config.q_lora_rank;
   uint32_t kv_lora_rank = attn_config.model_config.mla_config.kv_lora_rank;
   uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
-
-  int layer_idx = attn_config.idx + creation_context.pipeline_config.lower_layer_idx;
 
   paged_mla_attention_layer_ = CreateAttentionLayer<T, PagedMlaAttentionLayer>(GetBlockManager()->GetDtype());
   // NOTE(karlluo): acsends's image g++ is 9.4.0, it do not support convert

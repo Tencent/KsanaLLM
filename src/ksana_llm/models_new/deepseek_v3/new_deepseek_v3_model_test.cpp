@@ -38,7 +38,8 @@ class DeepSeekV3Test : public testing::Test {
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
     env->batch_scheduler_config_.max_token_len = 256;
-    env->ParseModelConfig("/model/deepseek_v3", "/model/deepseek_v3");
+    env->batch_scheduler_config_.enable_mtp_module = true;
+    env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp", "/model/DeepSeek-R1-17832-fix-mtp");
     env->GetModelConfig("", model_config);
     AttnBackendConfig attn_backend_config;
     attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
@@ -48,7 +49,7 @@ class DeepSeekV3Test : public testing::Test {
     env->GetBlockManagerConfig(block_manager_config);
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
-    block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
+    block_manager_config.device_allocator_config.blocks_num = 32;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
 
     block_manager = new BlockManager(block_manager_config, context_);
@@ -83,7 +84,7 @@ class DeepSeekV3Test : public testing::Test {
     Event start;
     Event stop;
     float milliseconds = 0;
-    int rounds = 10;
+    constexpr int rounds = 10;
     EventCreate(&start);
     EventCreate(&stop);
 
@@ -144,10 +145,11 @@ class DeepSeekV3Test : public testing::Test {
     std::vector<int> block_ids;
     int use_block_num = (input_ids.size() + model_config.block_token_num - 1) / model_config.block_token_num;
     GetBlockManager()->AllocateBlocks(use_block_num, block_ids);
-    forward.kv_cache_ptrs.resize(use_block_num);
+    forward.kv_cache_ptrs.resize(1);  // rank num = 1
     GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 
-    LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer, {block_ids}, forward.atb_kv_cache_base_blk_ids);
+    LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
+                                      forward.atb_kv_cache_base_blk_ids);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward.kv_cache_ptrs[0][block_idx], 0, GetBlockManager()->GetBlockSize());
       KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][block_idx],
@@ -208,8 +210,8 @@ class DeepSeekV3Test : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(3648, generated_tokens0[0]);
-    EXPECT_EQ(3648, generated_tokens1[0]);
+    EXPECT_EQ(13550, generated_tokens0[0]);
+    EXPECT_EQ(13550, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -221,8 +223,8 @@ class DeepSeekV3Test : public testing::Test {
     // Decode
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(303, generated_tokens0[0]);
-    EXPECT_EQ(303, generated_tokens1[0]);
+    EXPECT_EQ(13550, generated_tokens0[0]);
+    EXPECT_EQ(13550, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -243,8 +245,30 @@ class DeepSeekV3Test : public testing::Test {
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
-
     EXPECT_TRUE((milliseconds / rounds) < 11);
+
+    // MTP
+    for (auto &forward_req : multi_forward_reqs) {
+      forward_req.infer_stage = InferStage::STAGE_CONTEXT;
+      forward_req.kv_cached_token_num = 0;
+    }
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN).OK());
+    sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
+    EXPECT_EQ(5120, generated_tokens0[0]);
+    EXPECT_EQ(5120, generated_tokens1[0]);
+    generated_tokens0.clear();
+    generated_tokens1.clear();
+
+    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    for (int i = 0; i < rounds; ++i) {
+      deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN);
+    }
+    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventSynchronize(stop);
+    EventElapsedTime(&milliseconds, start, stop);
+    std::cout << "prefill mtp milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
+    EXPECT_TRUE((milliseconds / rounds) < 11);
+
     deepseek_v3.reset();
     deepseek_v3_weight.reset();
 

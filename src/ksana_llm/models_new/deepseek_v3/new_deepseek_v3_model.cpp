@@ -1,8 +1,12 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 
 #include "ksana_llm/models_new/deepseek_v3/new_deepseek_v3_model.h"
+
+#include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
+#include "ksana_llm/layers/concat_layer.h"
+#include "ksana_llm/layers/emb_lookup_layer.h"
 
 namespace ksana_llm {
 
@@ -137,6 +141,62 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(const std::vector<Tensor>& mlp_input
   return Status();
 }
 
+template <typename T>
+DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext<T>& creation_context,
+                                          ModelCreationConfig& model_creation_config,
+                                          std::shared_ptr<DeepSeekV3DecoderLayer<T>> decoder_layer) {
+  enorm_ =
+      std::make_shared<Layernorm<T>>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
+                                     model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+  hnorm_ =
+      std::make_shared<Layernorm<T>>(fmt::format("model.layers.{}.hnorm.weight", layer_idx),
+                                     model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+
+  concat_layer_ = std::make_shared<ConcatLayer<T>>();
+  concat_layer_->Init({size_t{1}}, creation_context.context, creation_context.rank);
+
+  gather_layer_ = std::make_shared<AssembleTokensHiddenLayer<T>>();
+  gather_layer_->Init({}, creation_context.context, creation_context.rank);
+
+  emb_lookup_layer_ = std::make_shared<EmbLookupLayer<T>>();
+  emb_lookup_layer_->Init({}, creation_context.context, creation_context.rank);
+
+  eh_proj_ = std::make_shared<Linear<T>>(fmt::format("model.layers.{}.eh_proj.weight", layer_idx), creation_context);
+
+  decoder_layer_ = decoder_layer;
+
+  tp_comm_ = std::make_shared<TpCommunicator<T>>();
+}
+
+template <typename T>
+Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_) {
+  auto& mtp_hidden_buffer = forwarding_context_.f_buffers_.mtp_hidden_buffer_;
+  auto& shared_buffer = forwarding_context_.f_buffers_.shared_buffer_;
+  const auto& model_input = forwarding_context_.model_input_;
+
+  // Embedding Norm
+  enorm_->Forward(residual_buffer, residual_buffer);
+
+  // gather last token hidden
+  STATUS_CHECK_RETURN(gather_layer_->Forward(
+      {mtp_hidden_buffer[0], forwarding_context_.model_input_->nextn_hidden_idx_uint64_tensor}, shared_buffer));
+
+  // last token hidden norm
+  hnorm_->Forward(shared_buffer, mtp_hidden_buffer);
+
+  // concat embedding_norm and hidden norm
+  concat_layer_->Forward({residual_buffer[0], mtp_hidden_buffer[0]}, shared_buffer);
+
+  // linear, no bias. hidden_units * 2 -> hidden_units
+  STATUS_CHECK_RETURN(eh_proj_->Forward(shared_buffer[0], residual_buffer));
+  tp_comm_->AllGather(residual_buffer[0], mtp_hidden_buffer[0], forwarding_context_);
+
+  const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
+  STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context_));
+
+  return Status();
+}
+
 /**********************************************************
  * NewDeepSeekV3Model
  ***********************************************************/
@@ -157,32 +217,52 @@ Status NewDeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_con
                                            ModelCreationConfig& model_creation_config) {
   MultiHeadLatentAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                              mla_buffers_);
-  DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
-  size_t max_token_num = model_creation_config.attn_config.model_config.max_scheduler_token_num;
-  size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
+  const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
+  const size_t max_token_num = model_creation_config.attn_config.model_config.max_scheduler_token_num;
+  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
   STATUS_CHECK_FAILURE(NewCommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; ++layer_idx) {
-    bool is_moe = (layer_idx >= first_k_dense_replace_);
+    const bool is_moe = layer_idx >= first_k_dense_replace_;
     layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer<T>>(layer_idx, is_moe, creation_context,
                                                                      model_creation_config, mla_buffers_, moe_buffer_);
+  }
+
+  if (creation_context.pipeline_config.lower_nextn_layer_idx >=
+      static_cast<int>(model_creation_config.attn_config.model_config.num_layer)) {
+    for (int layer_idx = creation_context.pipeline_config.lower_nextn_layer_idx;
+         layer_idx <= creation_context.pipeline_config.upper_nextn_layer_idx; ++layer_idx) {
+      const bool is_moe = layer_idx >= first_k_dense_replace_;
+      layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer<T>>(
+          layer_idx, is_moe, creation_context, model_creation_config, mla_buffers_, moe_buffer_);
+
+      // create nextn layer, give decoder layer
+      nextn_layers_[layer_idx] = std::make_shared<DeepSeekV3MtpLayer<T>>(layer_idx, creation_context,
+                                                                         model_creation_config, layers_[layer_idx]);
+    }
   }
   return Status();
 }
 
 template <typename T>
-Status NewDeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context_) {
+Status NewDeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
+  const bool need_recv = !forwarding_context_.context_->IsChief() && run_mode == RunMode::kMain;
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_, need_recv);
 
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context_, !forwarding_context_.context_->IsChief());
-
-  for (int layer_idx = forwarding_context_.pipeline_config_.lower_layer_idx;
-       layer_idx <= forwarding_context_.pipeline_config_.upper_layer_idx; ++layer_idx) {
-    STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context_));
+  if (run_mode == RunMode::kMain) {
+    for (int layer_idx = forwarding_context_.pipeline_config_.lower_layer_idx;
+         layer_idx <= forwarding_context_.pipeline_config_.upper_layer_idx; ++layer_idx) {
+      STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context_));
+    }
+    SetHiddenUnitBuffer(residual_buffer, forwarding_context_);
+  } else if (run_mode == RunMode::kNextN && !nextn_layers_.empty()) {
+    for (int layer_idx = forwarding_context_.pipeline_config_.lower_nextn_layer_idx;
+         layer_idx <= forwarding_context_.pipeline_config_.upper_nextn_layer_idx; ++layer_idx) {
+      STATUS_CHECK_RETURN(nextn_layers_[layer_idx]->Forward(residual_buffer, forwarding_context_));
+    }
   }
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context_);
 
   return Status();
 }

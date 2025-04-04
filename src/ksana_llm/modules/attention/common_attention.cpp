@@ -22,6 +22,11 @@ CommonAttention<T>::CommonAttention(int layer_idx, bool is_neox, bool use_qk_nor
   }
 
   model_creation_config.attn_config.idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
+  if (layer_idx >= model_creation_config.attn_config.model_config.num_layer) {
+    model_creation_config.attn_config.idx = creation_context.pipeline_config.upper_layer_idx -
+                                            creation_context.pipeline_config.lower_layer_idx + layer_idx -
+                                            model_creation_config.attn_config.model_config.num_layer + 1;
+  }
   flash_attentions_ = std::make_shared<FlashAttention<T>>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention<T>>(is_neox, creation_context, model_creation_config.attn_config);
 }

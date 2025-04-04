@@ -54,6 +54,7 @@ struct ForwardingBuffers {
   std::vector<Tensor>& gated_buffer_{shared_buffer_};
   std::vector<Tensor>& reduce_buffer_{shared_buffer_};
   std::vector<Tensor>& paged_buffer_{shared_buffer_};
+  std::vector<Tensor> mtp_hidden_buffer_{1};
 };
 
 // Too many obj, try to clear later

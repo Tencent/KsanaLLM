@@ -31,7 +31,7 @@ class NewLlamaModel : public NewCommonModel<T> {
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
-  Status LayerForward(ForwardingContext<T>& forwarding_context_) override;
+  Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
   using NewCommonModel<T>::GetHiddenUnitBuffer;

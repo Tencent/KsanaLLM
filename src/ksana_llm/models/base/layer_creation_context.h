@@ -42,6 +42,8 @@ struct AttentionCreationConfig {
   PositionEncoding position_encoding;
   std::any cos_sin_cache_ptr;
   size_t max_batch_size;
+
+  // Caution: idx is an offset of total layer num in current node, not same as layer_id in distributed mode.
   int idx;  // TODO(robertyuan): this param is strange, try to remove later
 
   // Only for flash attention. need to remove later

@@ -802,7 +802,11 @@ Status Environment::InitializeBlockManagerConfig() {
 
   if (pipeline_config_.lower_layer_idx < 0 || pipeline_config_.upper_layer_idx < 0) {
     pipeline_config_.lower_layer_idx = 0;
-    pipeline_config_.upper_layer_idx = model_configs_.begin()->second.num_layer - 1;
+    pipeline_config_.upper_layer_idx = model_config.num_layer - 1;
+    if (model_config.num_nextn_predict_layers != 0 && batch_scheduler_config_.enable_mtp_module) {
+      pipeline_config_.lower_nextn_layer_idx = model_config.num_layer;
+      pipeline_config_.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+    }
   }
 
   // Determine block size.

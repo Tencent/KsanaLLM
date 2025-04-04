@@ -39,19 +39,25 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   }
   int max_dim =
       std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
-  size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
+  const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
 
-  size_t residual_buffer_size = max_token_num * hidden_units;
+  const size_t residual_buffer_size = max_token_num * hidden_units;
   // `f_buffers_.shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
-  size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
+  const size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
 
-  DataType weight_type = model_config.weight_data_type;
+  const DataType weight_type = model_config.weight_data_type;
   // TODO(karlluo): all create tensor used dynamic memory pool
   STATUS_CHECK_FAILURE(
       buffer_mgr->CreateBufferTensor(f_buffers_.hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(
       buffer_mgr->CreateBufferTensor(f_buffers_.hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(f_buffers_.shared_buffer_[0], {shared_buffer_size}, weight_type));
+
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer)) {
+    // mtp_hidden_buffer_ will used across main forward and nextn forward
+    STATUS_CHECK_FAILURE(
+        buffer_mgr->CreateBufferTensor(f_buffers_.mtp_hidden_buffer_[0], {2 * residual_buffer_size}, weight_type));
+  }
 
   // For distributed mode, the device buffer is used directly.
   if (context_->IsStandalone()) {

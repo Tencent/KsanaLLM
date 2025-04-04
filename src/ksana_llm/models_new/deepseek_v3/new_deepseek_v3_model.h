@@ -1,4 +1,4 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 #pragma once
@@ -51,6 +51,29 @@ class DeepSeekV3DecoderLayer {
 };
 
 template <typename T>
+class DeepSeekV3MtpLayer {
+ public:
+  DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext<T>& creation_context,
+                     ModelCreationConfig& model_creation_config,
+                     std::shared_ptr<DeepSeekV3DecoderLayer<T>> decoder_layer);
+
+  ~DeepSeekV3MtpLayer() = default;
+
+  Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_);
+
+ private:
+  std::shared_ptr<Layernorm<T>> enorm_;
+  std::shared_ptr<Layernorm<T>> hnorm_;
+  std::shared_ptr<BaseLayer> concat_layer_;
+  std::shared_ptr<Linear<T>> eh_proj_;
+  std::shared_ptr<BaseLayer> gather_layer_;
+  std::shared_ptr<BaseLayer> emb_lookup_layer_;
+  std::shared_ptr<DeepSeekV3DecoderLayer<T>> decoder_layer_;
+
+  std::shared_ptr<TpCommunicator<T>> tp_comm_;
+};
+
+template <typename T>
 class __attribute__((visibility("hidden"))) NewDeepSeekV3Model : public NewCommonModel<T> {
  public:
   NewDeepSeekV3Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
@@ -58,13 +81,14 @@ class __attribute__((visibility("hidden"))) NewDeepSeekV3Model : public NewCommo
 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
 
-  Status LayerForward(ForwardingContext<T>& forwarding_context_) override;
+  Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
   using NewCommonModel<T>::GetHiddenUnitBuffer;
   using NewCommonModel<T>::SetHiddenUnitBuffer;
 
   std::map<int, std::shared_ptr<DeepSeekV3DecoderLayer<T>>> layers_;
+  std::map<int, std::shared_ptr<DeepSeekV3MtpLayer<T>>> nextn_layers_;
 
   int first_k_dense_replace_;
   MlaBuffers mla_buffers_;

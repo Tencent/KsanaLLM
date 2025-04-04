@@ -13,8 +13,8 @@ template <typename T>
 class PagedMlaAttention {
  public:
   // Disable a default constructor
-  PagedMlaAttention(bool is_neox, bool enable_compress_kv, const LayerCreationContext<T>& creation_context,
-                    const AttentionCreationConfig& attn_config);
+  PagedMlaAttention(const size_t layer_idx, bool is_neox, bool enable_compress_kv,
+                    const LayerCreationContext<T>& creation_context, const AttentionCreationConfig& attn_config);
 
   ~PagedMlaAttention() = default;
 

@@ -63,7 +63,7 @@ Status NewLlamaModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
 }
 
 template <typename T>
-Status NewLlamaModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_) {
+Status NewLlamaModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
   std::vector<Tensor>& residual_buffer =
       GetHiddenUnitBuffer(forwarding_context_, !forwarding_context_.context_->IsChief());
   STATUS_CHECK_RETURN(llama_.Forward(residual_buffer, forwarding_context_));

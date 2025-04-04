@@ -53,7 +53,7 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
     NewCommonModel<T>::InitRunConfig(model_run_config, base_weight);
   }
 
-  Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) {
+  Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override {
     MultiHeadLatentAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                                mla_buffers_);
     bool is_neox = true;
@@ -63,7 +63,9 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
     return Status();
   }
 
-  Status LayerForward(ForwardingContext<T>& forwarding_context_) override { return Status(); }
+  Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override {
+    return Status();
+  }
 
   Status CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                          const bool is_multi_token_forward, const std::vector<ForwardRequest>& forward_reqs) {

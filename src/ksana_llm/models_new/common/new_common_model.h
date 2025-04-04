@@ -75,7 +75,7 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                 bool epilogue, RunMode run_mode = RunMode::kMain) override;
+                 bool epilogue, const RunMode run_mode = RunMode::kMain) override;
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
@@ -86,14 +86,15 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
 
  private:
   // Execute the embedding lookup.
-  Status LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                         std::vector<ForwardRequest>& forward_reqs);
+  Status LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                         const RunMode run_mode = RunMode::kMain);
 
   // Execute the forward of specific layers.
-  virtual Status LayerForward(ForwardingContext<T>& forwarding_context_) = 0;
+  virtual Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) = 0;
 
   // Execute the lm head, and generate the logits.
-  Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs);
+  Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                RunMode run_mode);
 
   // Get a reference for hidden buffer.
   std::vector<Tensor>& GetHiddenUnitBufferRef();

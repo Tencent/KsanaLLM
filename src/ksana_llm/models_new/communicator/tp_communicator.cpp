@@ -28,6 +28,19 @@ Status TpCommunicator<T>::AllReduce(const bool is_multi_token_forward, Forwardin
   return Status();
 }
 
+template <typename T>
+Status TpCommunicator<T>::AllGather(Tensor& gather_tensor, Tensor& buffer, ForwardingContext<T>& forwarding_context_) {
+  if (!forwarding_context_.model_communicator_) {
+    return Status();
+  }
+
+  std::vector<Tensor> input{gather_tensor, buffer};
+  std::vector<Tensor> output{gather_tensor};
+  forwarding_context_.model_communicator_->AllGather(input, output);
+  gather_tensor = std::move(output[0]);
+  return Status();
+}
+
 template class TpCommunicator<float>;
 template class TpCommunicator<float16>;
 #ifdef ENABLE_BFLOAT16
