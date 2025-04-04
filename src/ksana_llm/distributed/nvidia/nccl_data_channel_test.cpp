@@ -127,6 +127,8 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
 
     hidden_unit_buffer_pool_->PutToSendQueue(dev_hidden_unit);
 
+    CUDA_CHECK(cudaDeviceSynchronize());
+
     nccl_data_channel_.reset();
 
   } else {
@@ -160,6 +162,8 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
 
     // Recv from upstream
     HiddenUnitDeviceBuffer* dev_hidden_unit = hidden_unit_buffer_pool_->GetFromDeviceRecvQueue();
+
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     Tensor& tensor = dev_hidden_unit->tensors[0];
     std::vector<float> buffer_data(8, 0.0);

@@ -37,6 +37,8 @@ class DataHubTest : public testing::Test {
 };
 
 TEST_F(DataHubTest, TestDataHub) {
+  int rank = 0;
+  bool is_prefill = false;
   InitializeScheduleOutputPool();
   InitializeHiddenUnitBufferPool();
 
@@ -80,6 +82,12 @@ TEST_F(DataHubTest, TestDataHub) {
 
   send_thread.join();
   EXPECT_EQ(send_dev_hidden_unit->schedule_id, SCHEDULE_ID);
+
+  Tensor tmp_tensor;
+  CreateTensor(tmp_tensor, GetCurrentHiddenUnitBuffer()->tensors[rank].shape,
+               GetCurrentHiddenUnitBuffer()->tensors[rank].dtype, rank, MemoryDevice::MEMORY_DEVICE);
+  CopyFromHiddenUnitBuffer(tmp_tensor, GetCurrentHiddenUnitBuffer(), rank, is_prefill);
+  CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), tmp_tensor, rank, is_prefill);
 
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(dev_hidden_unit);
   GetScheduleOutputPool()->FreeScheduleOutput(schedule_output);

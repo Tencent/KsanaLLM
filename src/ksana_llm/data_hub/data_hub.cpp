@@ -57,15 +57,15 @@ void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer) {
 
 HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer() { return g_hidden_unit_buffer; }
 
-Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank_, bool is_prefill) {
+Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank, bool is_prefill) {
 #ifdef ENABLE_ACL
   if (is_prefill) {
-    tensor.shape = device_buffer->prefill_tensors[rank_].shape;
-    tensor.dtype = device_buffer->prefill_tensors[rank_].dtype;
+    tensor.shape = device_buffer->prefill_tensors[rank].shape;
+    tensor.dtype = device_buffer->prefill_tensors[rank].dtype;
   } else {
 #endif
-    tensor.shape = device_buffer->tensors[rank_].shape;
-    tensor.dtype = device_buffer->tensors[rank_].dtype;
+    tensor.shape = device_buffer->tensors[rank].shape;
+    tensor.dtype = device_buffer->tensors[rank].dtype;
 #ifdef ENABLE_ACL
   }
 #endif
@@ -73,21 +73,21 @@ Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_b
   return Status();
 }
 
-Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& tensor, int rank_, bool is_prefill) {
+Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& tensor, int rank, bool is_prefill) {
 #ifdef ENABLE_ACL
   if (is_prefill) {
-    device_buffer->prefill_tensors[rank_].shape = tensor.shape;
-    device_buffer->prefill_tensors[rank_].dtype = tensor.dtype;
+    device_buffer->prefill_tensors[rank].shape = tensor.shape;
+    device_buffer->prefill_tensors[rank].dtype = tensor.dtype;
 
-    Memcpy(device_buffer->prefill_tensors[rank_].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
+    Memcpy(device_buffer->prefill_tensors[rank].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
            MEMCPY_DEVICE_TO_DEVICE);
     device_buffer->prefill_enabled = true;
   } else {
 #endif
-    device_buffer->tensors[rank_].shape = tensor.shape;
-    device_buffer->tensors[rank_].dtype = tensor.dtype;
+    device_buffer->tensors[rank].shape = tensor.shape;
+    device_buffer->tensors[rank].dtype = tensor.dtype;
 
-    Memcpy(device_buffer->tensors[rank_].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
+    Memcpy(device_buffer->tensors[rank].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
            MEMCPY_DEVICE_TO_DEVICE);
 #ifdef ENABLE_ACL
     device_buffer->decode_enabled = true;

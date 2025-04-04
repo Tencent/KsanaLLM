@@ -225,8 +225,9 @@ Status NcclDataChannel::GetNcclDataType(DataType dtype, ncclDataType_t& nccl_dty
 }
 
 Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit, bool is_send) {
+  int devs_num = static_cast<int>(hidden_unit->tensors.size());
   ncclGroupStart();
-  for (int dev_id = 0; dev_id < hidden_unit->tensors.size(); ++dev_id) {
+  for (int dev_id = 0; dev_id < devs_num; ++dev_id) {
     CUDA_CHECK(cudaSetDevice(dev_id));
 
     DataType data_type;
@@ -249,28 +250,22 @@ Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit,
       if (hidden_unit->pipeline_para_comm_type == PipelineParallelCommunicationType::SCATTER) {
         NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_ranks_[dev_id],
                             communicators_[hidden_unit->scatter_sender_rank],
-                            context_->GetCommStreams()[hidden_unit->scatter_sender_rank].Get()));
+                            context_->GetComputeStreams()[hidden_unit->scatter_sender_rank].Get()));
       } else {
         NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_ranks_[dev_id], communicators_[dev_id],
-                            context_->GetCommStreams()[dev_id].Get()));
+                            context_->GetComputeStreams()[dev_id].Get()));
       }
     } else {
       if (hidden_unit->pipeline_para_comm_type == PipelineParallelCommunicationType::SCATTER) {
         NCCL_CHECK(ncclRecv(tensor.GetPtr<void>(), count, nccl_dtype, upstream_ranks_[hidden_unit->scatter_sender_rank],
-                            communicators_[dev_id], context_->GetCommStreams()[dev_id].Get()));
+                            communicators_[dev_id], context_->GetComputeStreams()[dev_id].Get()));
       } else {
         NCCL_CHECK(ncclRecv(tensor.GetPtr<void>(), count, nccl_dtype, upstream_ranks_[dev_id], communicators_[dev_id],
-                            context_->GetCommStreams()[dev_id].Get()));
+                            context_->GetComputeStreams()[dev_id].Get()));
       }
     }
   }
   ncclGroupEnd();
-
-  // Wait finished.
-  for (int dev_id = 0; dev_id < hidden_unit->tensors.size(); ++dev_id) {
-    CUDA_CHECK(cudaSetDevice(dev_id));
-    CUDA_CHECK(cudaStreamSynchronize(context_->GetCommStreams()[dev_id].Get()));
-  }
 
   return Status();
 }
