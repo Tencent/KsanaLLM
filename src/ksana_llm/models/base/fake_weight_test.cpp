@@ -31,58 +31,6 @@ class FakeWeightTest : public testing::Test {
   std::shared_ptr<Context> context_{nullptr};
   int rank_ = 0;
   ModelConfig model_config_;
-
-  void ValueRangeCheckTest(DataType dtype) {
-    const MemoryDevice memory_device = MEMORY_HOST;  // only test host based tensors.
-    FakeWeight fake_weight(context_, rank_);
-    KLLM_LOG_INFO << "DataType: " << dtype;
-    // 创建测试权重
-    const size_t elements = 100;
-    const std::string weight_name = fmt::format("test_{}", dtype);
-    ASSERT_TRUE(fake_weight.CreateWeight(weight_name, {elements}, dtype, memory_device));
-
-    // 获取权重指针
-    Tensor weight = fake_weight.GetModelWeights(weight_name);
-    float max_val = 1.0f;
-    float min_val = -1.0f;
-    // 类型分派验证
-    switch (dtype) {
-      case TYPE_FP32: {
-        float* data = weight.GetPtr<float>();
-        for (size_t i = 0; i < elements; ++i) {
-          EXPECT_GE(data[i], min_val);
-          EXPECT_LE(data[i], max_val);
-        }
-        break;
-      }
-      case TYPE_FP16: {
-        float16* data = weight.GetPtr<float16>();
-        for (size_t i = 0; i < elements; ++i) {
-#ifdef ENABLE_ACL
-          float val = aclFloat16ToFloat(data[i]);
-#else
-          float val = static_cast<float>(data[i]);
-#endif
-          EXPECT_GE(val, min_val);
-          EXPECT_LE(val, max_val);
-        }
-        break;
-      }
-#ifdef ENABLE_BFLOAT16
-      case TYPE_BF16: {
-        bfloat16* data = weight.GetPtr<bfloat16>();
-        for (size_t i = 0; i < elements; ++i) {
-          float val = static_cast<float>(data[i]);
-          EXPECT_GE(val, min_val);
-          EXPECT_LE(val, max_val);
-        }
-        break;
-      }
-#endif
-      default:
-        FAIL() << "Unsupported data type";
-    }
-  }
 };
 
 TEST_F(FakeWeightTest, FakeWeightBasic) {
@@ -99,14 +47,6 @@ TEST_F(FakeWeightTest, FakeWeightBasic) {
   EXPECT_EQ(weight.device, MEMORY_HOST);
 }
 
-TEST_F(FakeWeightTest, FakeWeightValueRangeTest) {
-  ValueRangeCheckTest(TYPE_FP32);
-  ValueRangeCheckTest(TYPE_FP16);
-#ifdef ENABLE_BFLOAT16
-  ValueRangeCheckTest(TYPE_BF16);
-#endif
-}
-
 bool IsVectorSame(const std::vector<size_t>& a, const std::vector<size_t>& b) {
   if (a.size() != b.size()) {
     return false;
@@ -117,8 +57,109 @@ bool IsVectorSame(const std::vector<size_t>& a, const std::vector<size_t>& b) {
   return true;
 }
 
+// Helper function to compare tensor values with epsilon tolerance
+bool AreTensorValuesSame(const Tensor& a, const Tensor& b) {
+  if (a.GetElementNumber() != b.GetElementNumber() || a.dtype != b.dtype) {
+    KLLM_LOG_ERROR << "Tensor dimensions or data types don't match";
+    return false;
+  }
+
+  // Use a small epsilon for floating point comparisons
+  const float epsilon = 1e-6f;
+  bool all_values_same = true;
+
+  switch (a.dtype) {
+    case TYPE_FP32: {
+      float* data_a = a.GetPtr<float>();
+      float* data_b = b.GetPtr<float>();
+      for (size_t i = 0; i < a.GetElementNumber(); ++i) {
+        if (std::abs(data_a[i] - data_b[i]) > epsilon) {
+          KLLM_LOG_ERROR << "Values differ at index " << i << ": " << data_a[i] << " vs " << data_b[i]
+                         << " (diff: " << std::abs(data_a[i] - data_b[i]) << ")";
+          all_values_same = false;
+        }
+      }
+      break;
+    }
+    case TYPE_FP16: {
+      float16* data_a = a.GetPtr<float16>();
+      float16* data_b = b.GetPtr<float16>();
+      for (size_t i = 0; i < a.GetElementNumber(); ++i) {
+#ifdef ENABLE_ACL
+        float val_a = aclFloat16ToFloat(data_a[i]);
+        float val_b = aclFloat16ToFloat(data_b[i]);
+#else
+        float val_a = static_cast<float>(data_a[i]);
+        float val_b = static_cast<float>(data_b[i]);
+#endif
+        if (std::abs(val_a - val_b) > epsilon) {
+          KLLM_LOG_ERROR << "Values differ at index " << i << ": " << val_a << " vs " << val_b
+                         << " (diff: " << std::abs(val_a - val_b) << ")";
+          all_values_same = false;
+        }
+      }
+      break;
+    }
+#ifdef ENABLE_BFLOAT16
+    case TYPE_BF16: {
+      bfloat16* data_a = a.GetPtr<bfloat16>();
+      bfloat16* data_b = b.GetPtr<bfloat16>();
+      for (size_t i = 0; i < a.GetElementNumber(); ++i) {
+        float val_a = static_cast<float>(data_a[i]);
+        float val_b = static_cast<float>(data_b[i]);
+        if (std::abs(val_a - val_b) > epsilon) {
+          KLLM_LOG_ERROR << "Values differ at index " << i << ": " << val_a << " vs " << val_b
+                         << " (diff: " << std::abs(val_a - val_b) << ")";
+          all_values_same = false;
+        }
+      }
+      break;
+    }
+#endif
+    default:
+      KLLM_LOG_ERROR << "Unsupported data type";
+      return false;
+  }
+  return all_values_same;
+}
+
+TEST_F(FakeWeightTest, DefaultWeightValueInitializerConsistency) {
+  // Test that DefaultWeightValueInitializer produces consistent results across multiple initializations
+  DefaultWeightValueInitializer initializer1, initializer2;
+
+  // Create multiple tensors with different weight names to test all initialization cases
+  const size_t elements = 100;
+  const std::vector<std::string> weight_names = {
+      "test.normal.weight",     // Normal distribution case
+      "test.layernorm.weight",  // All 1s case
+      "test.bias"               // All 0s case
+  };
+
+  // For each weight name, create two tensors and verify they have identical values
+  for (const auto& weight_name : weight_names) {
+    KLLM_LOG_INFO << "Testing consistency for weight: " << weight_name;
+
+    // Create first tensor
+    Tensor tensor1;
+    CreateTensor(tensor1, {elements}, TYPE_FP32, rank_, MEMORY_HOST);
+    initializer1.InitValues(weight_name, rank_, tensor1);
+
+    // Create second tensor
+    Tensor tensor2;
+    CreateTensor(tensor2, {elements}, TYPE_FP32, rank_, MEMORY_HOST);
+    initializer2.InitValues(weight_name, rank_, tensor2);
+
+    // Verify tensors have identical values
+    EXPECT_TRUE(AreTensorValuesSame(tensor1, tensor2)) << "Values differ for weight: " << weight_name;
+
+    // Clean up
+    DestroyTensor(tensor1, rank_);
+    DestroyTensor(tensor2, rank_);
+  }
+}
+
 TEST_F(FakeWeightTest, FakeLlamaWeightStructure) {
-  FakeLlamaWeight llama_weight(model_config_, context_, rank_);
+  FakeSimpleDecoderWeight llama_weight(model_config_, context_, rank_, false);
 
   // 验证基础权重形状
   const auto& embed_shape = llama_weight.GetModelWeights("model.embed_tokens.weight").shape;

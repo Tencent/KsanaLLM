@@ -3,21 +3,34 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models_new/common/new_common_model.h"
+#include "ksana_llm/models_new/common/model_interface.h"
 #include "ksana_llm/models_new/common/simple_decoder_layer.h"
 
 namespace ksana_llm {
+
 template <typename T>
-class __attribute__((visibility("hidden"))) NewBaichuanModel : public NewCommonModel<T> {
+class Baichuan : public ModelInterface<T> {
+ public:
+  Baichuan() {}
+  ~Baichuan() = default;
+
+  Status GetModelRunConfig(NewModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
+  Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_) override;
+
+ private:
+  std::map<int, std::shared_ptr<SimpleDecoderLayer<T>>> decoder_layers_;
+};
+
+template <typename T>
+class NewBaichuanModel : public NewCommonModel<T> {
  public:
   NewBaichuanModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
                    std::shared_ptr<BaseWeight> base_weight);
-  ~NewBaichuanModel() {}
+  ~NewBaichuanModel() = default;
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
-
-  // Execute the forward of specific layers.
   Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
@@ -25,7 +38,7 @@ class __attribute__((visibility("hidden"))) NewBaichuanModel : public NewCommonM
   using NewCommonModel<T>::SetHiddenUnitBuffer;
 
  private:
-  std::map<int, std::shared_ptr<SimpleDecoderLayer<T>>> decoder_layers_;
+  Baichuan<T> baichuan_;
 };
 
 }  // namespace ksana_llm

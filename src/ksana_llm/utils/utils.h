@@ -58,4 +58,34 @@ inline int GetEnvAsPositiveInt(const std::string& env_name, int default_value) {
   }
 }
 
+/**
+ * @brief Calculate the cosine distance between two float vectors
+ */
+inline float CalculateCosineDist(const std::vector<float>& vec1, const std::vector<float>& vec2) {
+  KLLM_CHECK_WITH_INFO(vec1.size() == vec2.size(), "Vectors must have the same dimension");
+
+  float dot_product = 0.0f;
+  float norm1 = 0.0f;
+  float norm2 = 0.0f;
+
+  for (size_t i = 0; i < vec1.size(); ++i) {
+    dot_product += vec1[i] * vec2[i];
+    norm1 += vec1[i] * vec1[i];
+    norm2 += vec2[i] * vec2[i];
+  }
+
+  // Avoid division by zero
+  if (norm1 < 1e-6f || norm2 < 1e-6f) {
+    return 1.0f;  // Default to orthogonal when one or both vectors are zero
+  }
+
+  float cos_sim = dot_product / (std::sqrt(norm1) * std::sqrt(norm2));
+
+  // Clamp to [-1, 1] to handle floating point errors
+  cos_sim = std::max(-1.0f, std::min(1.0f, cos_sim));
+
+  // Return cosine distance (1 - cosine similarity)
+  return 1.0f - cos_sim;
+}
+
 }  // namespace ksana_llm

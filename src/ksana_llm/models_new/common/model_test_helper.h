@@ -9,9 +9,10 @@
 #include "ksana_llm/utils/perf_profiler.h"
 
 #include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/layers/cast_layer.h"
+#include "ksana_llm/models/base/fake_weight_for_test.h"
 #include "ksana_llm/models_new/common/model_interface.h"
 #include "ksana_llm/runtime/llm_runtime.h"
-
 namespace ksana_llm {
 
 template <typename T>
@@ -35,9 +36,10 @@ class FakeModel {
                                  model_config);
 
     Tensor& residual_buffer_tensor = forwarding_context_.local_residual_buffer_[0];
-    STATUS_CHECK_FAILURE(buffer_mgr_.CreateBufferTensor(
-        host_residual_buffer_tensor_, {residual_buffer_tensor.GetElementNumber()}, residual_buffer_tensor.dtype));
-
+    CreateTensor(host_residual_buffer_tensor_, residual_buffer_tensor.shape, residual_buffer_tensor.dtype, rank_,
+                 MEMORY_HOST);
+    STATUS_CHECK_FAILURE(buffer_mgr_.CreateBufferTensor(residual_fp32_buffer_[0],
+                                                        {residual_buffer_tensor.GetElementNumber()}, TYPE_FP32));
     ModelCreationConfig model_creation_config;
     // Flash Attention requires the input shape to match the actual token length.
     // When dealing with prefix_cache or speculative decoding, it is necessary to
@@ -50,9 +52,12 @@ class FakeModel {
                                forwarding_context_.model_input_);
 
     model_->CreateLayers(layer_creation_context_, model_creation_config);
+
+    cast_layer_ = std::make_shared<CastLayer<T>>();
+    cast_layer_->Init({}, context_, rank_);
   }
 
-  ~FakeModel() = default;
+  ~FakeModel() { DestroyTensor(host_residual_buffer_tensor_, rank_); }
 
   Status Forward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode = RunMode::kMain) {
     forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
@@ -63,8 +68,13 @@ class FakeModel {
   }
 
   Status GetOutputToCPU(std::vector<float>& cpu_fp32_data) {
-    // TODO(robertyuan): implement
     cpu_fp32_data.resize(forwarding_context_.local_residual_buffer_[0].GetElementNumber());
+    STATUS_CHECK_RETURN(cast_layer_->Forward(
+        {forwarding_context_.local_residual_buffer_[0], forwarding_context_.attn_ctx_.forward_shape},
+        residual_fp32_buffer_));
+    DeviceSynchronize();
+    Memcpy(cpu_fp32_data.data(), residual_fp32_buffer_[0].template GetPtr<void>(),
+           sizeof(float) * residual_fp32_buffer_[0].GetElementNumber(), MEMCPY_DEVICE_TO_HOST);
     return Status();
   }
 
@@ -103,8 +113,12 @@ class FakeModel {
 
     FakeEmbeddingResults(input_ids_cpu, residual_buffer_vector, head_num_, size_per_head_);
 
-    forwarding_context_.local_residual_buffer_[0].shape = {input_ids_num, head_num_ * size_per_head_};
-    // forwarding_context_.local_residual_buffer_[0].AssignFromVector(residual_buffer_vector);
+    Tensor& gpu_tensor = forwarding_context_.local_residual_buffer_[0];
+    gpu_tensor.shape = {input_ids_num, head_num_ * size_per_head_};
+    host_residual_buffer_tensor_.shape = gpu_tensor.shape;
+    CopyVectorToHostTensor(host_residual_buffer_tensor_, host_residual_buffer_tensor_.dtype, residual_buffer_vector);
+    Memcpy(gpu_tensor.GetPtr<void>(), host_residual_buffer_tensor_.GetPtr<void>(),
+           host_residual_buffer_tensor_.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     return Status();
   }
 
@@ -125,6 +139,8 @@ class FakeModel {
   PerfProfiler perf_profiler_;
 
   Tensor host_residual_buffer_tensor_;
+  std::vector<Tensor> residual_fp32_buffer_{1};
+  std::shared_ptr<BaseLayer> cast_layer_;
 };
 
 class ForwardRequestBuilderForTest {

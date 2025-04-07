@@ -16,9 +16,141 @@
 
 namespace ksana_llm {
 
+inline void CopyVectorToHostTensor(Tensor host_tensor, DataType dtype, std::vector<float>& values) {
+  KLLM_CHECK(host_tensor.GetElementNumber() == values.size());
+  for (size_t idx = 0; idx < host_tensor.GetElementNumber(); idx++) {
+    float val = values[idx];
+    switch (dtype) {
+      case DataType::TYPE_FP32: {
+        float* arr = host_tensor.GetPtr<float>();
+        arr[idx] = val;
+        break;
+      }
+      case DataType::TYPE_FP16: {
+        float16* arr = host_tensor.GetPtr<float16>();
+#ifdef ENABLE_ACL
+        arr[idx] = aclFloatToFloat16(val);
+#else
+        arr[idx] = __float2half(val);
+#endif
+        break;
+      }
+#ifdef ENABLE_BFLOAT16
+      case DataType::TYPE_BF16: {
+        bfloat16* arr = host_tensor.GetPtr<bfloat16>();
+        arr[idx] = (bfloat16)val;
+        break;
+      }
+#endif
+      default:
+        assert(false);
+    }
+  }
+}
+
+// Custom random number generator that doesn't use std library's random functions
+class CustomRandomGenerator {
+ public:
+  // Constructor with seed
+  explicit CustomRandomGenerator(uint32_t seed = 42) : state_(seed) {}
+
+  // Generate a uniform random number in [0, 1)
+  float Uniform() {
+    // Linear Congruential Generator parameters
+    // Using parameters from Numerical Recipes
+    const uint64_t a = 1664525;
+    const uint64_t c = 1013904223;
+    const uint64_t m = 0xFFFFFFFF;  // 2^32
+
+    // Update state
+    state_ = (a * state_ + c) & m;
+
+    // Convert to float in [0, 1)
+    return static_cast<float>(state_) / static_cast<float>(m + 1);
+  }
+
+  // Generate a normal distributed random number using Box-Muller transform
+  float Normal(float mean = 0.0f, float stddev = 0.02f) {
+    // Box-Muller transform requires two uniform random numbers
+    float u1, u2;
+
+    // Ensure u1 is not exactly 0
+    do {
+      u1 = Uniform();
+    } while (u1 <= 0.0f);
+
+    u2 = Uniform();
+
+    // Box-Muller transform (using 3.14159265358979323846 as π)
+    float z0 = std::sqrt(-2.0f * std::log(u1)) * std::cos(2.0f * 3.14159265358979323846f * u2);
+
+    // Scale and shift to get desired mean and standard deviation
+    return mean + z0 * stddev;
+  }
+
+  // Fill a vector with normal distributed random numbers
+  void FillNormal(std::vector<float>& values, size_t size, float mean = 0.0f, float stddev = 0.02f) {
+    values.resize(size);
+    for (size_t i = 0; i < size; ++i) {
+      values[i] = Normal(mean, stddev);
+    }
+  }
+
+ private:
+  uint32_t state_;  // Random number generator state
+};
+
+class FakeWeightValueInitializer {
+ public:
+  FakeWeightValueInitializer() {}
+  ~FakeWeightValueInitializer() = default;
+  virtual void InitValues(const std::string& weight_name, int rank, Tensor& weight) {
+    // Set to none zero values
+    Memset(weight.GetPtr<void>(), 1, weight.GetTotalBytes());
+  }
+};
+
+class DefaultWeightValueInitializer : public FakeWeightValueInitializer {
+ public:
+  DefaultWeightValueInitializer() : rng(42) {}
+  ~DefaultWeightValueInitializer() = default;
+  void InitValues(const std::string& weight_name, int rank, Tensor& weight) override {
+    SetDevice(rank);
+    std::vector<float> fp32_values;
+    InitVector(weight_name, weight.GetElementNumber(), fp32_values);
+    Tensor host_weight;
+    CreateTensor(host_weight, weight.shape, weight.dtype, rank, MEMORY_HOST);
+    CopyVectorToHostTensor(host_weight, host_weight.dtype, fp32_values);
+    Memcpy(weight.GetPtr<void>(), host_weight.GetPtr<void>(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
+  }
+
+ private:
+  void InitVector(const std::string& weight_name, size_t len, std::vector<float>& values) {
+    values.resize(len);
+
+    // When weight_name contains "layernorm.weight", all values should be 1
+    if (weight_name.find("layernorm.weight") != std::string::npos) {
+      std::fill(values.begin(), values.end(), 1.0f);
+      return;
+    }
+    // When weight_name contains ".bias", all values should be 0
+
+    if (weight_name.find(".bias") != std::string::npos) {
+      rng.FillNormal(values, len, 0.0f, 0.002f);
+      return;
+    }
+    // For all other cases, values should follow a normal distribution with standard deviation 0.02
+    rng.FillNormal(values, len, 0.0f, 0.02f);
+  }
+
+ private:
+  CustomRandomGenerator rng;
+};
+
 class FakeWeight : public BaseWeight {
  public:
-  FakeWeight(std::shared_ptr<Context> context, int rank) : context_(context), rank_(rank) {}
+  FakeWeight(std::shared_ptr<Context> context, int rank, FakeWeightValueInitializer* value_initializer = nullptr)
+      : context_(context), rank_(rank), value_initializer_(value_initializer) {}
   ~FakeWeight() {
     for (auto& [key, weight] : weights_map_) {
       DestroyTensor(weight, rank_);
@@ -47,103 +179,32 @@ class FakeWeight : public BaseWeight {
                     const MemoryDevice memory_device) {
     KLLM_CHECK_WITH_INFO(!weights_map_.count(weight_name),
                          fmt::format("weight name {} is in weights map already", weight_name));
-    Tensor host_weight;
-
-    // All values is regular.
-    // val = fmodf(idx * step, (max_val - min_val)) + min_val;
-    float max_val = 1.0f;
-    float min_val = -1.0f;
-    float step = 0.000001f;
-
-    if (memory_device == MEMORY_HOST) {
-      CreateTensor(host_weight, shape, dtype, rank_, MEMORY_HOST);
-      InitHostTensor(host_weight, dtype, max_val, min_val, step);
-      weights_map_[weight_name] = host_weight;
+    Tensor weight;
+    CreateTensor(weight, shape, dtype, rank_, memory_device);
+    if (value_initializer_) {
+      value_initializer_->InitValues(weight_name, rank_, weight);
     } else {
-      Tensor device_weight;
-      CreateTensor(device_weight, shape, dtype, rank_, memory_device);
-
-#ifdef ENABLE_CUDA
-      InitCudaTensor(device_weight, dtype, max_val, min_val, step);
-#else
-      // For ACL and zixiao, memset buffer for better speed.
-      // CAUTION: result related to value check will different from CUDA
-      Memset(device_weight.GetPtr<void>(), 1, device_weight.GetTotalBytes());
-#endif
-      weights_map_[weight_name] = device_weight;
+      non_zero_intializer_.InitValues(weight_name, rank_, weight);
     }
+    weights_map_[weight_name] = weight;
     return true;
   }
-
- private:
-  void InitHostTensor(Tensor host_tensor, DataType dtype, const float max_val, const float min_val, const float step) {
-    for (size_t idx = 0; idx < host_tensor.GetElementNumber(); idx++) {
-      float val = fmodf(idx * step, (max_val - min_val)) + min_val;
-      switch (dtype) {
-        case DataType::TYPE_FP32: {
-          float* arr = host_tensor.GetPtr<float>();
-          arr[idx] = val;
-          break;
-        }
-        case DataType::TYPE_FP16: {
-          float16* arr = host_tensor.GetPtr<float16>();
-#ifdef ENABLE_ACL
-          arr[idx] = aclFloatToFloat16(val);
-#else
-          arr[idx] = __float2half(val);
-#endif
-          break;
-        }
-#ifdef ENABLE_BFLOAT16
-        case DataType::TYPE_BF16: {
-          bfloat16* arr = host_tensor.GetPtr<bfloat16>();
-          arr[idx] = (bfloat16)val;
-          break;
-        }
-#endif
-        default:
-          assert(false);
-      }
-    }
-  }
-
-#ifdef ENABLE_CUDA
-  void InitCudaTensor(Tensor cuda_tensor, DataType dtype, const float max_val, const float min_val, const float step) {
-    switch (dtype) {
-      case DataType::TYPE_FP32: {
-        llm_kernels::utils::ResetGPUBufferWithStep(cuda_tensor.GetPtr<float>(), cuda_tensor.GetElementNumber(), max_val,
-                                                   min_val, step);
-        break;
-      }
-      case DataType::TYPE_FP16: {
-        llm_kernels::utils::ResetGPUBufferWithStep(cuda_tensor.GetPtr<float16>(), cuda_tensor.GetElementNumber(),
-                                                   max_val, min_val, step);
-        break;
-      }
-#  ifdef ENABLE_BFLOAT16
-      case DataType::TYPE_BF16: {
-        llm_kernels::utils::ResetGPUBufferWithStep(cuda_tensor.GetPtr<bfloat16>(), cuda_tensor.GetElementNumber(),
-                                                   max_val, min_val, step);
-        break;
-      }
-#  endif
-      default:
-        assert(false);
-    }
-  }
-#endif
 
  public:
   std::shared_ptr<Context> context_;
   int rank_;
 
   std::map<std::string, Tensor> weights_map_;
+
+  FakeWeightValueInitializer* value_initializer_;
+  FakeWeightValueInitializer non_zero_intializer_;
 };
 
-class FakeLlamaWeight : public FakeWeight {
+class FakeSimpleDecoderWeight : public FakeWeight {
  public:
-  FakeLlamaWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank)
-      : FakeWeight(context, rank) {
+  FakeSimpleDecoderWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
+                          bool add_qkv_bias, FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer), add_qkv_bias_(add_qkv_bias) {
     DataType dtype = model_config.weight_data_type;
     KLLM_CHECK_WITH_INFO(model_config.tensor_para_size == 1,
                          fmt::format("only tensor_para_size == 1 supported, given {}", model_config.tensor_para_size));
@@ -170,6 +231,10 @@ class FakeLlamaWeight : public FakeWeight {
     // attn_qkv_proj_
     CreateWeight(layer_prefix + ".self_attn.query_key_value.weight", {hidden_size, head_dim * total_head_num}, dtype,
                  location);
+    if (add_qkv_bias_) {
+      CreateWeight(layer_prefix + ".self_attn.query_key_value.bias", {1, head_dim * total_head_num}, dtype, location);
+    }
+
     // attn_o_proj_
     CreateWeight(layer_prefix + ".self_attn.o_proj.weight", {head_dim * total_head_num, hidden_size}, dtype, location);
     // mlp_gate_proj_
@@ -183,6 +248,9 @@ class FakeLlamaWeight : public FakeWeight {
     // post_attention_layernorm
     CreateWeight(layer_prefix + ".post_attention_layernorm.weight", {hidden_size}, dtype, location);
   }
+
+ private:
+  bool add_qkv_bias_;
 };
 
 }  // namespace ksana_llm
