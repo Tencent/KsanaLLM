@@ -69,8 +69,7 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   cache_manager_ = CacheManagerFactory::CreateCacheManager(cache_manager_config);
 
   // init WorkerGroup
-  worker_group_ =
-      std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_->GetPipeLineParallelSize(), context_);
+  worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_);
 }
 
 void ModelPerformanceRunner::OptimizeBlockManagerConfig(BlockManagerConfig& block_manager_config) {

@@ -21,8 +21,7 @@
 namespace ksana_llm {
 LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::shared_ptr<Context> context)
     : batch_schedule_config_(batch_scheduler_config), context_(context) {
-  worker_group_ =
-      std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_->GetPipeLineParallelSize(), context_);
+  worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_);
 
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     samplers_.push_back(std::make_shared<Sampler>(batch_schedule_config_, worker_id, context_));
