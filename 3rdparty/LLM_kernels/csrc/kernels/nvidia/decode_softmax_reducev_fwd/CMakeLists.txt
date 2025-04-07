@@ -28,12 +28,12 @@ endif()
 if(DECODE_SOFTMAX_REDUCEV_FWD_NEED_REGENERATE)
   message(STATUS "Start generate decode_softmax_reducev_fwd triton kernel")
 
-  execute_process(COMMAND bash decode_softmax_reducev_fwd_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/triton_kernel_files
+  execute_process(COMMAND bash decode_softmax_reducev_fwd_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     RESULT_VARIABLE DECODE_SOFTMAX_REDUCEV_FWD_RESULT_VARIABLE OUTPUT_VARIABLE DECODE_SOFTMAX_REDUCEV_FWD_RESULT_OUTPUT)
 
   if(DECODE_SOFTMAX_REDUCEV_FWD_RESULT_VARIABLE AND NOT DECODE_SOFTMAX_REDUCEV_FWD_RESULT_VARIABLE EQUAL 0)
-    message(FATAL_ERROR "bash decode_softmax_reducev_fwd_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_LIBRARY_OUTPUT_DIRECTORY} with error:\n${DECODE_SOFTMAX_REDUCEV_FWD_RESULT_OUTPUT}")
+    message(FATAL_ERROR "bash decode_softmax_reducev_fwd_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH} with error:\n${DECODE_SOFTMAX_REDUCEV_FWD_RESULT_OUTPUT}")
   endif()
 
   calculate_files_md5("${DECODE_SOFTMAX_REDUCEV_FWD_ALL_FILES}" NEW_MD5)

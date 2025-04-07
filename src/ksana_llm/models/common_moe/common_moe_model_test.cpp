@@ -209,7 +209,6 @@ class MoeTest : public testing::Test {
                          parent_path / "../../../../examples/deepseekv2/")
                          .string());
 
-    std::filesystem::current_path(parent_path / "../../../../build/");
     env->GetModelConfig("", model_config);
     model_config.max_batch_size = 5;
     model_config.max_token_num = 20;

@@ -56,6 +56,8 @@ inline std::string ConvertToString(const T& value) {
 }
 
 TritonWrapper::TritonWrapper() {
+  InitKernelsDir();
+
   // 初始化,声明kernel关键key的组合顺序
   kernel_key_map_["fused_moe_kernel"] = {"group_n",      "group_k",      "BLOCK_SIZE_M",      "BLOCK_SIZE_N",
                                          "BLOCK_SIZE_K", "GROUP_SIZE_M", "MUL_ROUTED_WEIGHT", "top_k",
@@ -67,8 +69,24 @@ TritonWrapper::TritonWrapper() {
                                                         "BLOCK_DV",     "BLOCK_N",    "BLOCK_H",      "NUM_KV_SPLITS",
                                                         "PAGE_SIZE",    "Lk",         "Lv",           "input_type"};
   kernel_key_map_["decode_softmax_reducev_fwd_kernel"] = {"BLOCK_DV", "NUM_KV_SPLITS", "Lv", "input_type"};
+}
 
-  kernels_dir_ = "./triton_kernel_files";
+void TritonWrapper::InitKernelsDir() {
+  // If KSANA_TRITON_KERNEL_PATH is set, KsanaLLM will load the kernel from
+  // ${KSANA_TRITON_KERNEL_PATH}/triton_kernel_files. Otherwise, it will load the kernel from the default path
+  // ${HOME}/.cache/KsanaLLM/triton_kernel_files, or from the relative path ./triton_kernel_files.
+  const char* env_path = std::getenv("KSANA_TRITON_KERNEL_PATH");
+  if (env_path != nullptr) {
+    kernels_dir_ = fmt::format("{}/triton_kernel_files/", env_path);
+  } else {
+    const char* home_dir = std::getenv("HOME");
+    if (home_dir != nullptr) {
+      kernels_dir_ = std::string(home_dir) + "/.cache/KsanaLLM/triton_kernel_files";
+    } else {
+      kernels_dir_ = "./triton_kernel_files";
+      KLLM_LOG_WARNING << "Cannot get HOME environment variable, using relative path: " << kernels_dir_;
+    }
+  }
 }
 
 void TritonWrapper::SetKernelsDir(const std::string& kernels_dir) { kernels_dir_ = kernels_dir; }

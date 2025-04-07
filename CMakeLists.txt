@@ -82,6 +82,22 @@ set(CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(THIRD_PARTY_PATH ${CMAKE_BINARY_DIR}/third_party)
 
+# Set TritonKernel Path
+set(TRITON_KERNEL_DIRNAME "triton_kernel_files")
+if(DEFINED ENV{KSANA_TRITON_KERNEL_PATH})
+  set(TRITON_KERNEL_PATH "$ENV{KSANA_TRITON_KERNEL_PATH}/${TRITON_KERNEL_DIRNAME}" CACHE PATH "Path to TritonKernel files")
+  message(STATUS "Using KSANA_TRITON_KERNEL_PATH from environment: ${TRITON_KERNEL_PATH}")
+else()
+  if(DEFINED ENV{HOME})
+    set(TRITON_KERNEL_PATH "$ENV{HOME}/.cache/KsanaLLM/${TRITON_KERNEL_DIRNAME}" CACHE PATH "Path to TritonKernel files")
+  else()
+    set(TRITON_KERNEL_PATH "${CMAKE_BINARY_DIR}/${TRITON_KERNEL_DIRNAME}" CACHE PATH "Path to TritonKernel files")
+    message(WARNING "Cannot get HOME environment variable, using build directory: ${TRITON_KERNEL_PATH}")
+  endif()
+endif()
+message(STATUS "Setting TRITON_KERNEL_PATH: ${TRITON_KERNEL_PATH}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E make_directory ${TRITON_KERNEL_PATH})
+
 find_package(Git REQUIRED)
 
 if(WITH_CUDA)

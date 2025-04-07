@@ -28,12 +28,12 @@ endif()
 if(PER_TOKEN_GROUP_QUANT_NEED_REGENERATE)
   message(STATUS "Start generate per_token_group_quant triton kernel")
 
-  execute_process(COMMAND bash per_token_group_quant_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/triton_kernel_files
+  execute_process(COMMAND bash per_token_group_quant_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     RESULT_VARIABLE PER_TOKEN_GROUP_QUANT_RESULT_VARIABLE OUTPUT_VARIABLE PER_TOKEN_GROUP_QUANT_RESULT_OUTPUT)
 
   if(PER_TOKEN_GROUP_QUANT_RESULT_VARIABLE AND NOT PER_TOKEN_GROUP_QUANT_RESULT_VARIABLE EQUAL 0)
-    message(FATAL_ERROR "bash per_token_group_quant_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_LIBRARY_OUTPUT_DIRECTORY} with error:\n${PER_TOKEN_GROUP_QUANT_RESULT_OUTPUT}")
+    message(FATAL_ERROR "bash per_token_group_quant_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH} with error:\n${PER_TOKEN_GROUP_QUANT_RESULT_OUTPUT}")
   endif()
 
   calculate_files_md5("${PER_TOKEN_GROUP_QUANT_ALL_FILES}" NEW_MD5)

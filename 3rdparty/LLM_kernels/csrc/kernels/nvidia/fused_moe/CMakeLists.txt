@@ -28,12 +28,12 @@ endif()
 if(FUSED_MOE_NEED_REGENERATE)
   message(STATUS "Start generate fused_moe triton kernel")
 
-  execute_process(COMMAND bash fused_moe_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/triton_kernel_files
+  execute_process(COMMAND bash fused_moe_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     RESULT_VARIABLE FUSED_MOE_RESULT_VARIABLE OUTPUT_VARIABLE FUSED_MOE_RESULT_OUTPUT)
 
   if(FUSED_MOE_RESULT_VARIABLE AND NOT FUSED_MOE_RESULT_VARIABLE EQUAL 0)
-    message(FATAL_ERROR "bash fused_moe_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_LIBRARY_OUTPUT_DIRECTORY} with error:\n${FUSED_MOE_RESULT_OUTPUT}")
+    message(FATAL_ERROR "bash fused_moe_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${TRITON_KERNEL_PATH} with error:\n${FUSED_MOE_RESULT_OUTPUT}")
   endif()
 
   calculate_files_md5("${FUSED_MOE_ALL_FILES}" NEW_MD5)

@@ -38,6 +38,8 @@ class TritonWrapper {
   TritonWrapper();
   ~TritonWrapper() = default;
 
+  void InitKernelsDir();
+
   void SetKernelsDir(const std::string& kernels_dir);
 
   template <typename T>
