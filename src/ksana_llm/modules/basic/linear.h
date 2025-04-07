@@ -13,7 +13,8 @@ template <typename T>
 class Linear {
  public:
   // Disable a default constructor
-  Linear(const std::string& weight_name, const LayerCreationContext<T>& creation_context);
+  Linear(const std::string& weight_name, const LayerCreationContext<T>& creation_context,
+         const GroupQuantBackend& group_quant_backend);
 
   ~Linear();
   Status Forward(Tensor input_tensor, std::vector<Tensor>& output_tensors);

@@ -32,7 +32,8 @@ HunyuanDecoderLayer<T>::HunyuanDecoderLayer(int layer_idx, std::vector<Tensor>& 
                                                     shared_expert_weight_names);
 
   // MoE related blocks
-  expert_gates_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate.weight", creation_context);
+  expert_gates_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate.weight", creation_context,
+                                              model_creation_config.attn_config.model_config.quant_config.backend);
   moes_ = std::make_shared<MoE<T>>(layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                    layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                    MoeScaleNormMode::NO_NORM);

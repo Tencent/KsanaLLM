@@ -23,9 +23,13 @@ template <typename T>
 void TwoLayeredFFN<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creation_context,
                                   ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
-  mlp_gate_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[0], creation_context);
-  mlp_up_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[1], creation_context);
-  mlp_down_projs_ = std::make_shared<Linear<T>>(layer_prefix + weight_names[2], creation_context);
+  GroupQuantBackend linear_group_quant_backend = model_creation_config.attn_config.model_config.quant_config.backend;
+  mlp_gate_projs_ =
+      std::make_shared<Linear<T>>(layer_prefix + weight_names[0], creation_context, linear_group_quant_backend);
+  mlp_up_projs_ =
+      std::make_shared<Linear<T>>(layer_prefix + weight_names[1], creation_context, linear_group_quant_backend);
+  mlp_down_projs_ =
+      std::make_shared<Linear<T>>(layer_prefix + weight_names[2], creation_context, linear_group_quant_backend);
 
   adds_ = std::make_shared<Add<T>>(creation_context);
   silu_muls_ = std::make_shared<SiluMul<T>>(creation_context);

@@ -40,7 +40,8 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
                                                            ".mlp.shared_expert.down_proj.weight"};
     shared_mlp_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config,
                                                      shared_expert_weight_names);
-    expert_gate_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate.weight", creation_context);
+    expert_gate_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate.weight", creation_context,
+                                               model_creation_config.attn_config.model_config.quant_config.backend);
     if (model_creation_config.attn_config.model_config.moe_config.use_e_score_correction_bias) {
       moe_ = std::make_shared<MoE<T>>(
           layer_prefix + ".mlp.experts.up_gate_proj.weight", layer_prefix + ".mlp.experts.down_proj.weight",
@@ -161,7 +162,8 @@ DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationCont
   emb_lookup_layer_ = std::make_shared<EmbLookupLayer<T>>();
   emb_lookup_layer_->Init({}, creation_context.context, creation_context.rank);
 
-  eh_proj_ = std::make_shared<Linear<T>>(fmt::format("model.layers.{}.eh_proj.weight", layer_idx), creation_context);
+  eh_proj_ = std::make_shared<Linear<T>>(fmt::format("model.layers.{}.eh_proj.weight", layer_idx), creation_context,
+                                         model_creation_config.attn_config.model_config.quant_config.backend);
 
   decoder_layer_ = decoder_layer;
 

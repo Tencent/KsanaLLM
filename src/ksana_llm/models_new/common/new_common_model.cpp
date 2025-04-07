@@ -117,7 +117,8 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   CreateLayers(layer_creation_context_, model_creation_config);
 
   if (context_->IsChief()) {
-    lm_head_ = std::make_shared<Linear<T>>("lm_head.weight", layer_creation_context_);
+    lm_head_ = std::make_shared<Linear<T>>("lm_head.weight", layer_creation_context_,
+                                           model_creation_config.attn_config.model_config.quant_config.backend);
     if (model_run_config_.layernorm_position == NewLayerNormPosition::PRE_NORM) {
       lm_head_prenorm_ =
           std::make_shared<Layernorm<T>>("model.norm.weight", model_config_.layernorm_eps, layer_creation_context_);

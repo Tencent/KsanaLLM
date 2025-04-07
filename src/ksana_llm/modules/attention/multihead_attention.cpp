@@ -25,7 +25,8 @@ MultiHeadAttention<T>::MultiHeadAttention(int layer_idx, bool is_neox, bool add_
     : add_qkv_bias_(add_qkv_bias) {
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
-  attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context);
+  attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context,
+                                                model_creation_config.attn_config.model_config.quant_config.backend);
   if (add_qkv_bias_) {
     qkv_bais_ = creation_context.base_weight->GetModelWeights(layer_prefix + ".self_attn.query_key_value.bias");
   }

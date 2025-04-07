@@ -7,10 +7,11 @@
 namespace ksana_llm {
 
 template <typename T>
-Linear<T>::Linear(const std::string& weight_name, const LayerCreationContext<T>& creation_context) {
+Linear<T>::Linear(const std::string& weight_name, const LayerCreationContext<T>& creation_context,
+                  const GroupQuantBackend& group_quant_backend) {
   proj_layer_ = creation_context.matmul_layer_factory->AutoCreateLayer(
       creation_context.base_weight, weight_name, creation_context.weight_type, creation_context.input_type,
-      creation_context.output_type, NONE_QUANT, {});
+      creation_context.output_type, group_quant_backend, {});
 #ifdef ENABLE_ACL
   proj_layer_->Init({}, creation_context.context, creation_context.rank);
 #endif
