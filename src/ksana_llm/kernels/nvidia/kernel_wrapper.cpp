@@ -202,7 +202,6 @@ INVOKE_MOE_GEMM_CONFIG_PROFILE(__nv_bfloat16);
 #endif
 #undef INVOKE_MOE_GEMM_CONFIG_PROFILE
 
-thread_local static int debug_index = 0;
 void SaveTorchTensor(const torch::Tensor& tensor, std::string file) {
   auto c_tensor = tensor.contiguous();
   Tensor(MEMORY_DEVICE, GetDataTypeFromTorchType(c_tensor.scalar_type()), c_tensor.sizes().vec(), c_tensor.data_ptr())

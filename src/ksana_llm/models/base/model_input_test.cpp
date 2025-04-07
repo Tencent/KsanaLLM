@@ -14,7 +14,7 @@
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
 #include "ksana_llm/models/base/model_input.h"
-#include "ksana_llm/models/common/common_model.h"
+#include "ksana_llm/utils/singleton.h"
 #include "tests/test.h"
 
 namespace py = pybind11;

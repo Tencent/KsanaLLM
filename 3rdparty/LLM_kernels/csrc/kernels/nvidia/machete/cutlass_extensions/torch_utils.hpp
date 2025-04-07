@@ -80,7 +80,7 @@ CUTE_HOST_DEVICE constexpr auto make_shape_from_idx(F&& f) {
 template <typename Stride>
 static inline auto make_cute_layout_from_shape(const std::vector<size_t>& tensor_shape,
                                     std::string_view name = "tensor") {
-  size_t tensor_dim = tensor_shape.size();
+  int tensor_dim = tensor_shape.size();
   KLLM_KERNEL_CHECK(tensor_dim <= rank(Stride{}));
 
   // Assuming a contiguous layout for stride calculation

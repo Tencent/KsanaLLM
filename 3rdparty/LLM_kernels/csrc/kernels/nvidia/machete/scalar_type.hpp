@@ -147,7 +147,7 @@ class ScalarType {
   //  c++17 template specialization this is not needed once we migrate to
   //  c++20 and can pass literal classes as template parameters
   constexpr Id id() const {
-    static_assert(id_size_bits() <= sizeof(Id) * 8,
+    static_assert(id_size_bits() <= static_cast<int>(sizeof(Id) * 8),
                   "ScalarType id is too large to be stored");
 
     auto or_and_advance = [](std::pair<Id, uint32_t> result,
@@ -241,7 +241,7 @@ class ScalarType {
     if (is_floating_point()) {
       return {_floating_point_max()};
     } else {
-      KLLM_KERNEL_CHECK_WITH_INFO(size_bits() < 64 || size_bits() == 64 && is_signed(),
+      KLLM_KERNEL_CHECK_WITH_INFO(size_bits() < 64 || (size_bits() == 64 && is_signed()),
                   "Cannot represent max as a int64_t");
       return {(int64_t(1) << mantissa) - 1};
     }
