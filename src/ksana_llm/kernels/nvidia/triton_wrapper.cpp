@@ -139,7 +139,7 @@ std::optional<std::shared_ptr<TritonKernel>> TritonWrapper::LoadTritonKernelJson
 CUresult TritonWrapper::LoadTritonKernelFromFile(const std::string& file_path,
                                                  std::shared_ptr<TritonKernel>& triton_kernel) {
   fs::path file_full_path = fs::absolute(fs::path(file_path));
-  KLLM_LOG_INFO << fmt::format("Try to load kernel {} from {}", triton_kernel->kernel_name, file_full_path.c_str());
+  KLLM_LOG_DEBUG << fmt::format("Try to load kernel {} from {}", triton_kernel->kernel_name, file_full_path.c_str());
   CUDA_CHECK_WITH_LOG(cuModuleLoad(&triton_kernel->module, file_full_path.c_str()),
                       fmt::format("cuModuleLoad failed. filename: {} ", file_full_path.c_str()));
   CUDA_CHECK_WITH_LOG(
@@ -148,7 +148,7 @@ CUresult TritonWrapper::LoadTritonKernelFromFile(const std::string& file_path,
   CUDA_CHECK_WITH_LOG(cuFuncSetAttribute(triton_kernel->kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                          triton_kernel->shm_size),
                       fmt::format("cuFuncSetAttribute failed. shm_size: {} ", triton_kernel->shm_size));
-  KLLM_LOG_INFO << fmt::format("Load triton kernel from {} successd.", file_full_path.c_str());
+  KLLM_LOG_DEBUG << fmt::format("Load triton kernel from {} successd.", file_full_path.c_str());
   return CUDA_SUCCESS;
 }
 
@@ -157,7 +157,7 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
                                        size_t grid_y, size_t grid_z, cudaStream_t stream) {
   auto kernel_name = ConstructKernelName(kernel_base_name, map);
   if (!kernel_name) {
-    KLLM_LOG_ERROR << fmt::format("Failed to get kernel file name.");
+    KLLM_THROW(fmt::format("Failed to get kernel file name by kernel name {}.", kernel_base_name));
     return;
   }
 
@@ -196,8 +196,8 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
 template <typename T>
 void TritonWrapper::InvokePerTokenGroupQuantFP8(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
                                                 cudaStream_t stream) {
-  std::unordered_map<std::string, std::string> map = {
-      {"compute_type", GetComputeType<T>()}, {"colmajor", ConvertToString(col_major_scale)}};
+  std::unordered_map<std::string, std::string> map = {{"compute_type", GetComputeType<T>()},
+                                                      {"colmajor", ConvertToString(col_major_scale)}};
   size_t grid_x = CeilDiv(static_cast<size_t>(m) * n, 128);
   if (col_major_scale) {
     std::string kernel_name = "_per_token_group_quant_fp8_colmajor";
@@ -318,18 +318,8 @@ void TritonWrapper::InvokeMlaAttenStage2(void* att_stage1, void* b_seqlen, void*
   int stride_mid_os = kv_lora_rank + 1;
   int stride_obs = num_heads * kv_lora_rank;
   int stride_oh = kv_lora_rank;
-
   void* args[] = {&att_stage1,    &output,        &b_seqlen,   &stride_mid_ob,
                   &stride_mid_oh, &stride_mid_os, &stride_obs, &stride_oh};
-
-  // KLLM_LOG_DEBUG << "att_stage1 " << att_stage1;
-  // KLLM_LOG_DEBUG << "output " << output;
-  // KLLM_LOG_DEBUG << "b_seqlen " << b_seqlen;
-  // KLLM_LOG_DEBUG << "stride_mid_ob " << stride_mid_ob;
-  // KLLM_LOG_DEBUG << "stride_mid_oh " << stride_mid_oh;
-  // KLLM_LOG_DEBUG << "stride_mid_os " << stride_mid_os;
-  // KLLM_LOG_DEBUG << "stride_obs " << stride_obs;
-  // KLLM_LOG_DEBUG << "stride_oh " << stride_oh;
   size_t Lv = kv_lora_rank;
   size_t BLOCK_DV = NextPowerOf2(Lv);
 

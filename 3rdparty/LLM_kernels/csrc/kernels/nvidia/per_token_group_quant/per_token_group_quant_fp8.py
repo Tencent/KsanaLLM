@@ -160,9 +160,6 @@ def per_token_group_quant_fp8(
         f"by `group_size` {group_size}")
     assert x.is_contiguous(), "`x` must be contiguous"
 
-    # finfo = torch.finfo(dtype)
-    # fp8_min = finfo.min
-    # fp8_max = finfo.max
     fp8_min = -448.0
     fp8_max = 448.0
 
@@ -178,7 +175,7 @@ def per_token_group_quant_fp8(
         x_s = torch.empty(shape, device=x.device, dtype=torch.float32)
 
     BLOCK = triton.next_power_of_2(N)
-    # heuristics for number of warps
+
     num_warps = min(max(BLOCK // 256, 1), 8)
     num_stages = 1
 
