@@ -60,6 +60,7 @@ bool BaseWeight::IsPipelineNodeWeight(const std::string& tensor_name) {
   return false;
 }
 
+
 bool BaseWeight::TryToLoadWeightsFromCache() {
   ModelFileFormat model_file_format;
   std::filesystem::path cache_path(GetCacheFolder());
@@ -67,30 +68,19 @@ bool BaseWeight::TryToLoadWeightsFromCache() {
     KLLM_LOG_INFO << fmt::format("CacheFolder: {} does not exist, skip load cache", cache_path.string());
     return false;
   }
-  struct TensorInfo {
-    std::string tensor_name;
-    std::vector<size_t> shape;
-    DataType data_type;
-    void* weight_ptr;
-    TensorInfo(std::string name, std::vector<size_t> shp, DataType type, void* ptr)
-        : tensor_name(std::move(name)), shape(std::move(shp)), data_type(type), weight_ptr(ptr) {}
-  };
   std::vector<std::string> weights_file_list = SearchLocalPath(cache_path, model_file_format);
   const size_t file_count = weights_file_list.size();
-  std::vector<std::shared_ptr<SafeTensorsLoader>> loaders(file_count);
-  std::vector<std::vector<TensorInfo>> tensor_infos_per_file(file_count);
   std::shared_ptr<ThreadPool> worker_loader_threadpool = std::make_shared<ThreadPool>(16);
   worker_loader_threadpool->Start();
-  // Phase 1: Parallel file loading and parsing
   std::atomic<bool> all_ok = true;
   std::vector<std::future<void>> futures;
+  std::mutex tensor_manager_mutex;
   for (size_t i = 0; i < file_count; ++i) {
     const std::string& file_name = weights_file_list[i];
-    futures.push_back(worker_loader_threadpool->Submit([&, i, file_name]() {
+    futures.push_back(worker_loader_threadpool->Submit([&, file_name]() {
       try {
         auto loader = std::make_shared<SafeTensorsLoader>(file_name, model_config_.load_bias);
         const auto& tensor_names = loader->GetTensorNameList();
-        std::vector<TensorInfo> local_infos;
         for (const std::string& tensor_name : tensor_names) {
           if (!IsPipelineNodeWeight(tensor_name)) {
             continue;
@@ -98,10 +88,19 @@ bool BaseWeight::TryToLoadWeightsFromCache() {
           auto shape = loader->GetTensorShape(tensor_name);
           auto data_type = loader->GetTensorDataType(tensor_name);
           auto [weight_ptr, weight_size] = loader->GetTensor(tensor_name);
-          local_infos.emplace_back(tensor_name, std::move(shape), data_type, weight_ptr);
+          {
+            std::lock_guard<std::mutex> lock(tensor_manager_mutex);
+            weights_data_type_map_[tensor_name] = data_type;
+            Status status = tensor_manager_->AddWeightTensor(tensor_name, shape, data_type);
+            if (!status.OK()) {
+              KLLM_LOG_INFO << fmt::format("Failed to load cache model from {}", cache_path.string());
+              all_ok = false;
+              break;
+            }
+            MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr, weights_map_[tensor_name].GetTotalBytes(),
+                      MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+          }
         }
-        loaders[i] = std::move(loader);
-        tensor_infos_per_file[i] = std::move(local_infos);
       } catch (...) {
         all_ok = false;
       }
@@ -112,21 +111,6 @@ bool BaseWeight::TryToLoadWeightsFromCache() {
   if (!all_ok) {
     KLLM_LOG_INFO << "Error occurred during parallel file loading";
     return false;
-  }
-  // Phase 2: Sequential tensor processing with CUDA operations
-  for (auto& sub_vec : tensor_infos_per_file) {
-    for (const auto& info : sub_vec) {
-      weights_data_type_map_[info.tensor_name] = info.data_type;
-      Status status = tensor_manager_->AddWeightTensor(info.tensor_name, info.shape, info.data_type);
-      if (!status.OK()) {
-        KLLM_LOG_INFO << fmt::format("Failed to add tensor {}: {}", info.tensor_name, status.ToString());
-        worker_loader_threadpool->Stop();
-        return false;
-      }
-      MemcpyAsync(weights_map_[info.tensor_name].GetPtr<void>(), info.weight_ptr,
-                  weights_map_[info.tensor_name].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                  context_->GetMemoryManageStreams()[rank_]);
-    }
   }
   StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
   worker_loader_threadpool->Stop();
