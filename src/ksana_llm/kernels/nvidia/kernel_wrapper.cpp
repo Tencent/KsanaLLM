@@ -2180,7 +2180,8 @@ template <typename T>
 void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, int num_experts,
                        int topk, bool renormalize, int num_expert_group, int topk_group, std::string scoring_func,
                        void* e_bias, float routed_scaling_factor, int rank, cudaStream_t stream) {
-  bool is_enable_fused_grouped_moe = (scoring_func == "sigmoid" && e_bias != nullptr && renormalize);
+  bool is_enable_fused_grouped_moe =
+      (scoring_func == "sigmoid" && e_bias != nullptr && renormalize && topk < num_experts / num_expert_group);
   if (is_enable_fused_grouped_moe) {
     llm_kernels::nvidia::InvokeDeepSeekV3GroupedTopk<T>(gating_output, e_bias, routed_scaling_factor, topk_weights_ptr,
                                                         topk_ids_ptr, num_rows, num_experts, topk, num_expert_group,

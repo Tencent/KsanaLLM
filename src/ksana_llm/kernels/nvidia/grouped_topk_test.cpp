@@ -165,10 +165,18 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
       std::sort(ref_topk_ids_vec.begin(), ref_topk_ids_vec.end());
 
       for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-        EXPECT_EQ(h_topk_ids_vec[topk_idx], ref_topk_ids_vec[topk_idx])
-            << "Topk ids value error true id value: " << ref_topk_ids_vec[topk_idx]
-            << " weight: " << ref_topk_weights[b_idx * topk + topk_idx] << " vs our value: " << h_topk_ids_vec[topk_idx]
-            << " weight: " << h_topk_weights[b_idx * topk + topk_idx];
+        // in rare cases, scores of different experts are same
+        if (h_topk_ids_vec[topk_idx] != ref_topk_ids_vec[topk_idx]) {
+          EXPECT_NEAR(ref_topk_weights[b_idx * topk + topk_idx], h_topk_weights[b_idx * topk + topk_idx], 3e-4)
+              << fmt::format("weights should be near same when id is different, true id {} vs our id {}",
+                             ref_topk_ids_vec[topk_idx], h_topk_ids_vec[topk_idx]);
+        } else {
+          EXPECT_EQ(h_topk_ids_vec[topk_idx], ref_topk_ids_vec[topk_idx])
+              << "Topk ids value error true id value: " << ref_topk_ids_vec[topk_idx]
+              << " weight: " << ref_topk_weights[b_idx * topk + topk_idx]
+              << " vs our value: " << h_topk_ids_vec[topk_idx]
+              << " weight: " << h_topk_weights[b_idx * topk + topk_idx];
+        }
       }
     }
     size_t warmup_times = 10;
