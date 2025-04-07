@@ -137,8 +137,7 @@ Status CommonMlaModel<T>::CreateProjLayer(std::shared_ptr<BaseWeight>& base_weig
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(k_rope_buffer_[0], {k_rope_buffer_size}, weight_type));
   std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.lower_layer_idx);
 
-  size_t prefill_qkv_buffer_size = max_token_num * head_num_per_tp_ * (qk_nope_head_dim_ + qk_rope_head_dim);
-  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_q_buffer_, {prefill_qkv_buffer_size}, weight_type));
+  const size_t prefill_qkv_buffer_size = max_token_num * head_num_per_tp_ * (qk_nope_head_dim_ + qk_rope_head_dim);
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_k_buffer_, {prefill_qkv_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_v_buffer_, {prefill_qkv_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(prefix_o_buffer_, {prefill_qkv_buffer_size}, weight_type));
@@ -192,21 +191,21 @@ template <typename T>
 Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                           const std::vector<Tensor>& attention_input,
                                           const bool is_multi_token_forward) {
-  size_t seq_len = attention_input[0].shape[0];
-  size_t hidden_units = attention_input[0].shape[1];
+  const Tensor& input = attention_input[0];
+  const size_t seq_len = input.shape[0];
+  const size_t hidden_units = input.shape[1];
   BaseModel::PushProfileEvent(fmt::format("CommonAttention_seq_len_{}_hidden_units_{}", seq_len, hidden_units));
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   std::vector<Tensor> empty_tensors;
   set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
 #endif
-  // const_cast<Tensor&>(attention_input[0]).SaveToFile(fmt::format("d.{}.att_in", layer_idx));
+  // const_cast<Tensor&>(input).SaveToFile(fmt::format("d.{}.att_in", layer_idx));
 
   // kv_a_lora proj MatMul
-  Tensor kv_a_lora_proj_weight =
+  const Tensor kv_a_lora_proj_weight =
       base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.kv_a_lora_proj.weight", layer_idx));
   BaseModel::PushProfileEvent("attn_kv_a_lora_proj");
-  STATUS_CHECK_RETURN(
-      attn_kv_a_lora_proj_layer_->Forward({attention_input[0], kv_a_lora_proj_weight}, hidden_buffer_1_));
+  STATUS_CHECK_RETURN(attn_kv_a_lora_proj_layer_->Forward({input, kv_a_lora_proj_weight}, hidden_buffer_1_));
   BaseModel::PopProfileEvent();
   // hidden_buffer_1_[0].SaveToFile(fmt::format("d.{}.kv_a_lora", layer_idx));
   BaseModel::PushProfileEvent("kv_a_layernorm");
@@ -216,25 +215,23 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
   // kv_buffer_[0].SaveToFile(fmt::format("d.{}.kv_a_lora_n", layer_idx));
 
   // kv_a_rope_lora proj MatMul
-  Tensor kv_a_rope_proj_weight =
+  const Tensor kv_a_rope_proj_weight =
       base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.kv_a_rope_proj.weight", layer_idx));
   BaseModel::PushProfileEvent("kv_a_rope_proj");
-  STATUS_CHECK_RETURN(attn_kv_a_rope_layer_->Forward({attention_input[0], kv_a_rope_proj_weight}, k_rope_buffer_));
+  STATUS_CHECK_RETURN(attn_kv_a_rope_layer_->Forward({input, kv_a_rope_proj_weight}, k_rope_buffer_));
   BaseModel::PopProfileEvent();
   // k_rope_buffer_[0].SaveToFile(fmt::format("d.{}.kv_a_rope", layer_idx));
-  Tensor prefill_hidden_buffer_1;
-  Tensor decode_hidden_buffer_1;
-  Tensor q_b_rope_input;
 
-  size_t decode_tokens = model_input_->single_token_request_num;
-  size_t context_tokens = model_input_->input_ids_cpu.size() - decode_tokens;
+  Tensor prefill_hidden_buffer_1 = input;
+  Tensor decode_hidden_buffer_1 = input;
+  Tensor q_b_rope_input = input;
   // 降维度，q_lora_rank存在
   if (model_config_.mla_config.q_lora_rank != 0) {
     // q_a proj MatMul
-    Tensor q_a_proj_weight =
+    const Tensor q_a_proj_weight =
         base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.q_a_proj.weight", layer_idx));
     BaseModel::PushProfileEvent("q_a_proj");
-    STATUS_CHECK_RETURN(attn_q_a_proj_layer_->Forward({attention_input[0], q_a_proj_weight}, q_buffer_));
+    STATUS_CHECK_RETURN(attn_q_a_proj_layer_->Forward({input, q_a_proj_weight}, q_buffer_));
     BaseModel::PopProfileEvent();
     // q_buffer_[0].SaveToFile(fmt::format("d.{}.q_a", layer_idx));
     BaseModel::PushProfileEvent("q_a_layernorm");
@@ -246,20 +243,17 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
     decode_hidden_buffer_1 = hidden_buffer_1_[0];
     q_b_rope_input = hidden_buffer_1_[0];
   }
-  if (model_config_.mla_config.q_lora_rank == 0) {
-    prefill_hidden_buffer_1 = attention_input[0];
-    decode_hidden_buffer_1 = attention_input[0];
-    q_b_rope_input = attention_input[0];
-  }
 
   // q_b_rope proj MatMul
   BaseModel::PushProfileEvent("q_b_rope_proj_weight");
-  Tensor q_b_rope_proj_weight =
+  const Tensor q_b_rope_proj_weight =
       base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", layer_idx));
   STATUS_CHECK_RETURN(attn_q_b_rope_proj_layer_->Forward({q_b_rope_input, q_b_rope_proj_weight}, q_rope_buffer_));
   BaseModel::PopProfileEvent();
   // q_rope_buffer_[0].SaveToFile(fmt::format("d.{}.q_rope", layer_idx));
 
+  const size_t decode_tokens = model_input_->single_token_request_num;
+  const size_t context_tokens = model_input_->input_ids_cpu.size() - decode_tokens;
   prefill_hidden_buffer_1.shape[0] = context_tokens;
   decode_hidden_buffer_1.shape[0] = decode_tokens;
   decode_hidden_buffer_1.refer_ptr = decode_hidden_buffer_1.GetPtr<void>() + prefill_hidden_buffer_1.GetTotalBytes();
@@ -270,18 +264,12 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
     将q_buffer拆分成 prefill_q_buffer 和 decode_q_buffer。
   */
   prefill_q_buffer_[0] = q_buffer_[0];
-  decode_q_buffer_[0] = q_buffer_[0];
   prefill_q_buffer_[0].shape = {context_tokens, head_num_per_tp_ * qk_nope_head_dim_};
-  prefill_q_buffer_[0].shape[0] = context_tokens;
-  prefill_q_buffer_[0].shape[1] = head_num_per_tp_ * qk_nope_head_dim_;
+  decode_q_buffer_[0] = q_buffer_[0];
   decode_q_buffer_[0].refer_ptr = decode_q_buffer_[0].GetPtr<void>() + prefill_q_buffer_[0].GetTotalBytes();
   KLLM_LOG_DEBUG << "prefill_q_buffer_[0].shape " << Vector2Str(prefill_q_buffer_[0].shape);
-
   KLLM_LOG_DEBUG << "prefill " << context_tokens << " decode " << decode_tokens;
 
-  /*
-  -----------prefiil
-  */
   if (context_tokens) {
     // q_b_lora proj MatMul
     Tensor q_b_lora_proj_weight =
@@ -294,9 +282,6 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
     BaseModel::PopProfileEvent();
   }
 
-  /*
-  -----------decode
-  */
   if (decode_tokens) {
     static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
     if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
@@ -319,9 +304,6 @@ Status CommonMlaModel<T>::CommonAttention(const int layer_idx, std::shared_ptr<k
     }
   }
 
-  // DeviceSynchronize();
-  // KLLM_LOG_DEBUG <<"";
-  // exit(0);
   if (model_input_->multi_token_request_num) {
     BaseModel::PushProfileEvent("FlashAttentionForward");
     FlashAttentionForward(base_weight, layer_idx);
@@ -383,6 +365,7 @@ Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseW
                                                           model_input_->input_offset_uint64_tensor,
                                                           model_input_->kv_list,
                                                           model_input_->input_prefix_uint64_tensor,
+                                                          model_input_->prefill_q_offset_uint64_tensor,
                                                           model_input_->kv_cache_offset_tensor,
                                                           model_input_->rotary_embedding_pos,
                                                           model_input_->rotary_embedding_mask,
@@ -396,14 +379,12 @@ Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseW
                                                           forward_shape_,
                                                           query_layernorm_weight_, /* for use_qk_norm */
                                                           key_layernorm_weight_,   /* for use_qk_norm */
-                                                          flag_tensor_
+                                                          flag_tensor_,
 #  ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                          ,
                                                           model_input_->layer_kv_cache_ptr_tensor,
                                                           model_input_->multi_token_request_block_table,
-                                                          model_input_->input_without_prefix_uint64_tensor
+                                                          model_input_->input_without_prefix_uint64_tensor,
 #  endif
-                                                          ,
                                                           prefill_q_buffer_[0],
                                                           q_rope_buffer_[0],
                                                           kv_buffer_[0],
@@ -411,7 +392,6 @@ Status CommonMlaModel<T>::FlashAttentionForward(std::shared_ptr<ksana_llm::BaseW
                                                           kv_b_nope_proj_weight,
                                                           v_head_proj_weight,
                                                           attn_o_proj_weight,
-                                                          prefix_q_buffer_,
                                                           prefix_k_buffer_,
                                                           prefix_v_buffer_,
                                                           prefix_o_buffer_,

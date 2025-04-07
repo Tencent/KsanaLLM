@@ -257,7 +257,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                     void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream, void* k_cache_ptr,
                     void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,
                     size_t* without_prefix_offsets, int max_forwarding_tokens, int total_prefix_len,
-                    void* prefix_q_buffer, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,
+                    void* seqlens_q_ptr, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,
                     void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer);
 
 size_t GetWorkspaceBuffer(int tokens_num, int num_heads, int seqlen_q, int head_size_v);

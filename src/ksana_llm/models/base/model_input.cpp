@@ -69,6 +69,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   STATUS_CHECK_FAILURE(
       CreateTensor(input_offset_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
+  STATUS_CHECK_FAILURE(
+      CreateTensor(prefill_q_offset_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(input_length_int32_tensor, {max_batch_size_}, TYPE_INT32, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(rotary_embedding_pos, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
   STATUS_CHECK_FAILURE(CreateTensor(rotary_embedding_mask, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
@@ -196,6 +198,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 ModelInput::~ModelInput() {
   STATUS_CHECK_FAILURE(DestroyTensor(input_ids, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(input_offset_uint64_tensor, rank_));
+  STATUS_CHECK_FAILURE(DestroyTensor(prefill_q_offset_uint64_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(input_length_int32_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(input_prefix_uint64_tensor, rank_));
   STATUS_CHECK_FAILURE(DestroyTensor(logits_idx_uint64_tensor, rank_));
@@ -893,6 +896,7 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
   input_offset_list.assign(multi_token_request_num + 1, 0);
   input_prefix_list.assign(multi_token_request_num + 1, 0);
   std::vector<size_t> logits_idx_list_uint64(total_sampling_token_num_);
+  std::vector<size_t> prefill_q_offset_uint64(1, 0);
   size_t logits_idx_list_uint64_idx = 0;
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
     const auto& req = forward_reqs[idx];
@@ -906,7 +910,7 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
     // Skip prefix token(include flexible cache token)
     const size_t skip_token_num = std::max(req.kv_cached_token_num, req.prefix_cache_len);
     input_ids_cpu.insert(input_ids_cpu.end(), req_input.begin() + skip_token_num, req_input.end());
-
+    prefill_q_offset_uint64.emplace_back(prefill_q_offset_uint64.back() + input_length - skip_token_num);
     // Record which tokens' corresponding logits need to be calculated during sampling
     if (req.draft_token_num != 0) {
       // In the case of speculative decoding, logits are required for both the last token and the predicted token
@@ -941,10 +945,15 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
   logits_idx_list_uint64_idx += single_token_request_num;
   input_offset_uint64_tensor.shape = {batch_size + 1};
   input_offset_uint64_tensor.dtype = TYPE_UINT64;
+  prefill_q_offset_uint64_tensor.shape = {prefill_q_offset_uint64.size()};
+  prefill_q_offset_uint64_tensor.dtype = TYPE_UINT64;
   logits_idx_uint64_tensor.shape = {logits_idx_list_uint64.size()};
   logits_idx_uint64_tensor.dtype = TYPE_UINT64;
   MemcpyAsync(logits_idx_uint64_tensor.GetPtr<void>(), logits_idx_list_uint64.data(),
               logits_idx_list_uint64.size() * sizeof(decltype(logits_idx_list_uint64)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+  MemcpyAsync(prefill_q_offset_uint64_tensor.GetPtr<void>(), prefill_q_offset_uint64.data(),
+              prefill_q_offset_uint64.size() * sizeof(decltype(prefill_q_offset_uint64)::value_type),
               MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
   EventRecord(input_ids_event, context_->GetH2DStreams()[rank_]);
 

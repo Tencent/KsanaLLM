@@ -93,9 +93,7 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
   STATUS_CHECK_FAILURE(
       buffer_mgr->CreateBufferTensor(mla_buffers.k_rope_buffer_[0], {k_rope_buffer_size}, weight_type));
 
-  size_t prefill_qkv_buffer_size = max_token_num * head_num_per_tp_ * (qk_nope_head_dim_ + qk_rope_head_dim);
-  STATUS_CHECK_FAILURE(
-      buffer_mgr->CreateBufferTensor(mla_buffers.prefix_q_buffer_, {prefill_qkv_buffer_size}, weight_type));
+  const size_t prefill_qkv_buffer_size = max_token_num * head_num_per_tp_ * (qk_nope_head_dim_ + qk_rope_head_dim);
   STATUS_CHECK_FAILURE(
       buffer_mgr->CreateBufferTensor(mla_buffers.prefix_k_buffer_, {prefill_qkv_buffer_size}, weight_type));
   STATUS_CHECK_FAILURE(
@@ -120,22 +118,21 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
 
 template <typename T>
 Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention_input,
-                                            const bool is_multi_token_forward,
                                             ForwardingContext<T>& forwarding_context_) {
-  size_t seq_len = attention_input[0].shape[0];
-  size_t hidden_units = attention_input[0].shape[1];
+  const Tensor& input = attention_input[0];
+  const size_t seq_len = input.shape[0];
+  const size_t hidden_units = input.shape[1];
   forwarding_context_.perf_profiler_->PushProfileEvent(
       fmt::format("CommonAttention_seq_len_{}_hidden_units_{}", seq_len, hidden_units));
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   std::vector<Tensor> empty_tensors;
   set_torch_stream_layers_->Forward(empty_tensors, empty_tensors);
 #endif
-  // const_cast<Tensor&>(attention_input[0]).SaveToFile(fmt::format("d.{}.att_in", layer_idx));
+  // const_cast<Tensor&>(input).SaveToFile(fmt::format("d.{}.att_in", layer_idx));
 
   // kv_a_lora proj MatMul
   forwarding_context_.perf_profiler_->PushProfileEvent("attn_kv_a_lora_proj");
-  STATUS_CHECK_RETURN(
-      attn_kv_a_lora_projs_->Forward(attention_input[0], forwarding_context_.f_buffers_.hidden_buffer_1_));
+  STATUS_CHECK_RETURN(attn_kv_a_lora_projs_->Forward(input, forwarding_context_.f_buffers_.hidden_buffer_1_));
   forwarding_context_.perf_profiler_->PopProfileEvent();
   // forwarding_context_.f_buffers_.hidden_buffer_1_[0].SaveToFile(fmt::format("d.{}.kv_a_lora", layer_idx));
   forwarding_context_.perf_profiler_->PushProfileEvent("kv_a_layernorm");
@@ -145,20 +142,18 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
 
   // kv_a_rope_lora proj MatMul
   forwarding_context_.perf_profiler_->PushProfileEvent("kv_a_rope_proj");
-  STATUS_CHECK_RETURN(attn_kv_a_ropes_->Forward(attention_input[0], mla_buffers_.k_rope_buffer_));
+  STATUS_CHECK_RETURN(attn_kv_a_ropes_->Forward(input, mla_buffers_.k_rope_buffer_));
   forwarding_context_.perf_profiler_->PopProfileEvent();
   // k_rope_buffer_[0].SaveToFile(fmt::format("d.{}.kv_a_rope", layer_idx));
-  Tensor prefill_hidden_buffer_1;
-  Tensor decode_hidden_buffer_1;
-  Tensor q_b_rope_input;
+  Tensor prefill_hidden_buffer_1 = input;
+  Tensor decode_hidden_buffer_1 = input;
+  Tensor q_b_rope_input = input;
 
-  size_t decode_tokens = forwarding_context_.model_input_->single_token_request_num;
-  size_t context_tokens = forwarding_context_.model_input_->input_ids_cpu.size() - decode_tokens;
   // 降维度，q_lora_rank存在
   if (use_q_lora_) {
     // q_a proj MatMul
     forwarding_context_.perf_profiler_->PushProfileEvent("q_a_proj");
-    STATUS_CHECK_RETURN(attn_q_a_projs_->Forward(attention_input[0], mla_buffers_.q_buffer_));
+    STATUS_CHECK_RETURN(attn_q_a_projs_->Forward(input, mla_buffers_.q_buffer_));
     forwarding_context_.perf_profiler_->PopProfileEvent();
     // q_buffer_[0].SaveToFile(fmt::format("d.{}.q_a", layer_idx));
     forwarding_context_.perf_profiler_->PushProfileEvent("q_a_layernorm");
@@ -168,10 +163,6 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
     prefill_hidden_buffer_1 = forwarding_context_.f_buffers_.hidden_buffer_1_[0];
     decode_hidden_buffer_1 = forwarding_context_.f_buffers_.hidden_buffer_1_[0];
     q_b_rope_input = forwarding_context_.f_buffers_.hidden_buffer_1_[0];
-  } else {
-    prefill_hidden_buffer_1 = attention_input[0];
-    decode_hidden_buffer_1 = attention_input[0];
-    q_b_rope_input = attention_input[0];
   }
 
   // q_b_rope proj MatMul
@@ -180,6 +171,8 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
   forwarding_context_.perf_profiler_->PopProfileEvent();
   // q_rope_buffer_[0].SaveToFile(fmt::format("d.{}.q_rope", layer_idx));
 
+  const size_t decode_tokens = forwarding_context_.model_input_->single_token_request_num;
+  const size_t context_tokens = forwarding_context_.model_input_->input_ids_cpu.size() - decode_tokens;
   prefill_hidden_buffer_1.shape[0] = context_tokens;
   decode_hidden_buffer_1.shape[0] = decode_tokens;
   decode_hidden_buffer_1.refer_ptr = decode_hidden_buffer_1.GetPtr<void>() + prefill_hidden_buffer_1.GetTotalBytes();
@@ -190,14 +183,11 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
     将q_buffer拆分成 prefill_q_buffer 和 decode_q_buffer。
   */
   mla_buffers_.prefill_q_buffer_[0] = mla_buffers_.q_buffer_[0];
-  mla_buffers_.decode_q_buffer_[0] = mla_buffers_.q_buffer_[0];
   mla_buffers_.prefill_q_buffer_[0].shape = {context_tokens, head_num_per_tp_ * qk_nope_head_dim_};
-  mla_buffers_.prefill_q_buffer_[0].shape[0] = context_tokens;
-  mla_buffers_.prefill_q_buffer_[0].shape[1] = head_num_per_tp_ * qk_nope_head_dim_;
+  mla_buffers_.decode_q_buffer_[0] = mla_buffers_.q_buffer_[0];
   mla_buffers_.decode_q_buffer_[0].refer_ptr =
       mla_buffers_.decode_q_buffer_[0].GetPtr<void>() + mla_buffers_.prefill_q_buffer_[0].GetTotalBytes();
   KLLM_LOG_DEBUG << "prefill_q_buffer_[0].shape " << Vector2Str(mla_buffers_.prefill_q_buffer_[0].shape);
-
   KLLM_LOG_DEBUG << "prefill " << context_tokens << " decode " << decode_tokens;
 
   /*
@@ -265,9 +255,8 @@ Status MultiHeadLatentAttention<T>::FlashAttentionForward(ForwardingContext<T>& 
       forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_.model_input_,
       forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.attn_ctx_, mla_buffers_.prefill_q_buffer_[0],
       mla_buffers_.q_rope_buffer_[0], mla_buffers_.kv_buffer_[0], mla_buffers_.k_rope_buffer_[0],
-      mla_buffers_.prefix_q_buffer_, mla_buffers_.prefix_k_buffer_, mla_buffers_.prefix_v_buffer_,
-      mla_buffers_.prefix_o_buffer_, mla_buffers_.prefix_kv_buffer_, mla_buffers_.prefix_k_up_buffer_,
-      mla_buffers_.prefix_v_up_buffer_));
+      mla_buffers_.prefix_k_buffer_, mla_buffers_.prefix_v_buffer_, mla_buffers_.prefix_o_buffer_,
+      mla_buffers_.prefix_kv_buffer_, mla_buffers_.prefix_k_up_buffer_, mla_buffers_.prefix_v_up_buffer_));
 
   if (forwarding_context_.model_communicator_) {
     std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.reduce_buffer_);

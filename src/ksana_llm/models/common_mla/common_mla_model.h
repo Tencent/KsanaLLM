@@ -67,7 +67,6 @@ class __attribute__((visibility("hidden"))) CommonMlaModel : virtual public Comm
   std::vector<Tensor> kv_buffer_{1};
 
   // The tensor buffer used for flash attn, used to store qkv data with prefix part.
-  Tensor prefix_q_buffer_;
   Tensor prefix_k_buffer_;
   Tensor prefix_v_buffer_;
   Tensor prefix_o_buffer_;

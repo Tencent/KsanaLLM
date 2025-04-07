@@ -73,14 +73,15 @@ template <typename T>
 Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
                                      std::vector<Tensor>& hidden_buffer_1_, const AttentionForwardContext& attn_ctx_,
                                      Tensor prefill_q_buffer_, Tensor q_rope_buffer_, Tensor kv_buffer_,
-                                     Tensor k_rope_buffer_, Tensor prefix_q_buffer_, Tensor prefix_k_buffer_,
-                                     Tensor prefix_v_buffer_, Tensor prefix_o_buffer_, Tensor prefix_kv_buffer_,
-                                     Tensor prefix_k_up_buffer_, Tensor prefix_v_up_buffer_) {
+                                     Tensor k_rope_buffer_, Tensor prefix_k_buffer_, Tensor prefix_v_buffer_,
+                                     Tensor prefix_o_buffer_, Tensor prefix_kv_buffer_, Tensor prefix_k_up_buffer_,
+                                     Tensor prefix_v_up_buffer_) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
   STATUS_CHECK_RETURN(flash_mla_attention_layer_->Forward({hidden_buffer_0_[0],
                                                            model_input_->input_offset_uint64_tensor,
                                                            model_input_->kv_list,
                                                            model_input_->input_prefix_uint64_tensor,
+                                                           model_input_->prefill_q_offset_uint64_tensor,
                                                            model_input_->kv_cache_offset_tensor,
                                                            model_input_->rotary_embedding_pos,
                                                            model_input_->rotary_embedding_mask,
@@ -94,14 +95,12 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std:
                                                            attn_ctx_.forward_shape,
                                                            query_layernorm_weight, /* for use_qk_norm */
                                                            key_layernorm_weight,   /* for use_qk_norm */
-                                                           attn_ctx_.flag_tensor
+                                                           attn_ctx_.flag_tensor,
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                           ,
                                                            model_input_->layer_kv_cache_ptr_tensor,
                                                            model_input_->multi_token_request_block_table,
-                                                           model_input_->input_without_prefix_uint64_tensor
+                                                           model_input_->input_without_prefix_uint64_tensor,
 #endif
-                                                           ,
                                                            prefill_q_buffer_,
                                                            q_rope_buffer_,
                                                            kv_buffer_,
@@ -109,7 +108,6 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std:
                                                            kv_b_nope_proj_weight_,
                                                            v_head_proj_weight_,
                                                            attn_o_proj_weight_,
-                                                           prefix_q_buffer_,
                                                            prefix_k_buffer_,
                                                            prefix_v_buffer_,
                                                            prefix_o_buffer_,

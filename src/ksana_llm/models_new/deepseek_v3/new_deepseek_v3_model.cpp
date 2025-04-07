@@ -68,7 +68,7 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   input_layernorm_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
 
   // Common attention
-  mla_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
+  mla_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_);
 
   forwarding_context_.perf_profiler_->PushProfileEvent("CommonAllReduce");
   tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);

@@ -360,7 +360,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -1376,7 +1376,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                     void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream, void* k_cache_ptr,
                     void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,
                     size_t* without_prefix_offsets, int max_forwarding_tokens, int total_prefix_len,
-                    void* prefix_q_buffer, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,
+                    void* seqlens_q_ptr, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,
                     void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
@@ -1389,7 +1389,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
   auto int_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt64);
   torch::Tensor seqlen_tensor = torch::from_blob(seqlen, {batch + 1}, int_options);
-
+  torch::Tensor prefill_seq_q_tensor = torch::from_blob(seqlens_q_ptr, {batch + 1}, int_options);
   // kv_b_proj升维矩阵乘
   // 1. kv_nope_proj
   if (kv_b_nope_weight_scale != nullptr) {
@@ -1567,23 +1567,22 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
     if (total_prefix_len > 0) {
       KLLM_LOG_DEBUG << "Prefix caching triggered, unique len:" << total_tokens << ", prefix len:" << total_prefix_len;
 
-      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaExtendQKVPrefixWithEmpty<SCALAR_T, CACHE_T, KV_DTYPE>(
-          reinterpret_cast<SCALAR_T*>(q_tmp_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()),
-          reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(prefix_q_buffer),
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaExtendKVPrefixWithEmpty<SCALAR_T, CACHE_T, KV_DTYPE>(
+          reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()),
           reinterpret_cast<SCALAR_T*>(prefix_k_buffer), reinterpret_cast<SCALAR_T*>(prefix_v_buffer),
           reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(without_prefix_offsets), num_heads,
-          qk_nope_head_dim + qk_rope_head_dim, batch, total_tokens, stream));
+          qk_nope_head_dim + qk_rope_head_dim, total_tokens, stream));
 
       CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaCopyKeyBlockWithReplication<SCALAR_T, CACHE_T, KV_DTYPE>(
           reinterpret_cast<SCALAR_T*>(prefix_k_buffer), k_list, kv_lora_rank + qk_rope_head_dim, kv_lora_rank,
           qk_rope_head_dim, num_heads, qk_nope_head_dim + qk_rope_head_dim, qk_nope_head_dim,
           reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(without_prefix_offsets),
-          reinterpret_cast<int*>(block_offsets), block_size, batch, total_prefix_len, stream));
+          reinterpret_cast<int*>(block_offsets), block_size, total_prefix_len, stream));
 
       CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaCopyValueBlockToBuffer<SCALAR_T, CACHE_T, KV_DTYPE>(
           reinterpret_cast<SCALAR_T*>(prefix_kv_buffer), v_list, kv_lora_rank + qk_rope_head_dim, 0, kv_lora_rank,
-          kv_lora_rank, reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(without_prefix_offsets),
-          reinterpret_cast<int*>(block_offsets), block_size, batch, total_prefix_len, stream));
+          kv_lora_rank, reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<int*>(block_offsets), block_size,
+          total_prefix_len, stream));
 
       if (kv_b_nope_weight_scale != nullptr) {
         if (workspace == nullptr) {
@@ -1620,28 +1619,21 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
           reinterpret_cast<SCALAR_T*>(prefix_k_buffer), reinterpret_cast<SCALAR_T*>(prefix_v_buffer),
           reinterpret_cast<SCALAR_T*>(prefix_k_up_buffer), reinterpret_cast<SCALAR_T*>(prefix_v_up_buffer),
           reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(without_prefix_offsets), num_heads,
-          qk_nope_head_dim, qk_nope_head_dim + qk_rope_head_dim, batch, total_prefix_len, stream));
+          qk_nope_head_dim, qk_nope_head_dim + qk_rope_head_dim, total_prefix_len, stream));
 
-      int total_len_with_prefix = total_tokens + total_prefix_len;
-      torch::Tensor prefix_q_tensor =
-          torch::from_blob(prefix_q_buffer, {total_len_with_prefix, num_heads, head_size}, options);
+      const int total_len_with_prefix = total_tokens + total_prefix_len;
       torch::Tensor prefix_k_tensor =
           torch::from_blob(prefix_k_buffer, {total_len_with_prefix, num_heads, head_size}, options);
       torch::Tensor prefix_v_tensor =
           torch::from_blob(prefix_v_buffer, {total_len_with_prefix, num_heads, head_size}, options);
       c10::optional<at::Tensor> prefix_out_tensor =
-          torch::from_blob(prefix_o_buffer, {total_len_with_prefix, num_heads, head_size}, options);
+          torch::from_blob(out, {total_tokens, num_heads, head_size}, options);
 
       c10::optional<at::Tensor> block_table = c10::nullopt;
-      mha_output = mha_varlen_fwd(prefix_q_tensor, prefix_k_tensor, prefix_v_tensor, prefix_out_tensor,
-                                  seqlen_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
+      mha_output = mha_varlen_fwd(q_tensor, prefix_k_tensor, prefix_v_tensor, prefix_out_tensor,
+                                  prefill_seq_q_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
                                   block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f, attn_scale, false,
                                   is_causal, -1, -1, 0.f, false, c10::nullopt);
-
-      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaDrainAttnOutPrefix<SCALAR_T, CACHE_T, KV_DTYPE>(
-          reinterpret_cast<SCALAR_T*>(out), reinterpret_cast<SCALAR_T*>(prefix_o_buffer),
-          reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(without_prefix_offsets), num_heads,
-          qk_nope_head_dim + qk_rope_head_dim, batch, total_tokens, stream));
     } else {
       c10::optional<at::Tensor> block_table = c10::nullopt;  // batch_size x max_num_blocks_per_seq
       mha_output = mha_varlen_fwd(q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
@@ -1732,7 +1724,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,              \
       void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,                   \
       int max_blocks_per_seq, size_t* without_prefix_offsets, int max_forwarding_tokens, int total_len_with_prefix, \
-      void* prefix_q_buffer, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,                   \
+      void* seqlens_q_ptr, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,                     \
       void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer)
 MLA_ATTEN_VARLEN(float, float, llm_kernels::utils::KVCacheType::kAuto);
 MLA_ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);

@@ -405,10 +405,6 @@ Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, 
     if (req->mtp_kv_cached_token_num != req->kv_cached_token_num) {
       continue;
     }
-    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0 &&
-        req->forwarding_tokens.size() > kCompressKvMaxMtpLen) {
-      continue;
-    }
     mtp_reqs.emplace_back(req);
   }
 

@@ -299,11 +299,11 @@ TEST_F(MlaPagedAttentionTestSuit, MlaKVCacheCopyKernel) {
   }
 }
 
-TEST_F(MlaPagedAttentionTestSuit, MlaExtendQKVPrefixWithEmptyTest) {
-  MlaExtendQKVPrefixWithEmpty<float, float, llm_kernels::utils::KVCacheType::kAuto>(
-      dev_q_states_, dev_k_states_, dev_v_states_, dev_attn_q_states_, dev_attn_k_states_, dev_attn_v_states_,
-      dev_prefix_offsets_, dev_without_prefix_offsets_, num_heads_, qk_nope_head_dim_ + qk_rope_head_dim_, batch_size_,
-      total_len_without_prefix_, nullptr);
+TEST_F(MlaPagedAttentionTestSuit, MlaExtendKVPrefixWithEmptyTest) {
+  MlaExtendKVPrefixWithEmpty<float, float, llm_kernels::utils::KVCacheType::kAuto>(
+      dev_k_states_, dev_v_states_, dev_attn_k_states_, dev_attn_v_states_, dev_prefix_offsets_,
+      dev_without_prefix_offsets_, num_heads_, qk_nope_head_dim_ + qk_rope_head_dim_, total_len_without_prefix_,
+      nullptr);
   cudaDeviceSynchronize();
 
   // Copy result to host.
@@ -321,17 +321,6 @@ TEST_F(MlaPagedAttentionTestSuit, MlaExtendQKVPrefixWithEmptyTest) {
       for (size_t j = 0; j < stride_size; ++j) {
         size_t dst_offset = (dst_token_offset + i) * stride_size + j;
         EXPECT_FLOAT_EQ(host_attn_q_dst[dst_offset], 0);
-      }
-    }
-
-    // All unique should be equal.
-    size_t unique_len = host_without_prefix_offset_[batch_idx + 1] - host_without_prefix_offset_[batch_idx];
-    size_t src_token_offset = host_without_prefix_offset_[batch_idx];
-    for (size_t i = 0; i < unique_len; ++i) {
-      for (size_t j = 0; j < stride_size; ++j) {
-        size_t dst_offset = (dst_token_offset + prefix_len + i) * stride_size + j;
-        size_t src_offset = (src_token_offset + i) * stride_size + j;
-        EXPECT_FLOAT_EQ(host_attn_q_dst[dst_offset], host_q_states_[src_offset]);
       }
     }
   }
@@ -364,7 +353,7 @@ TEST_F(MlaPagedAttentionTestSuit, MlaCopyKeyBlockWithReplicationTest) {
   MlaCopyKeyBlockWithReplication<float, float, llm_kernels::utils::KVCacheType::kAuto>(
       dev_attn_k_states_, dev_k_list_, kv_lora_rank_ + qk_rope_head_dim_, kv_lora_rank_, qk_rope_head_dim_, num_heads_,
       qk_nope_head_dim_ + qk_rope_head_dim_, qk_nope_head_dim_, dev_prefix_offsets_, dev_without_prefix_offsets_,
-      dev_block_offsets_, block_size_, batch_size_, total_prefix_len_, nullptr);
+      dev_block_offsets_, block_size_, total_prefix_len_, nullptr);
   cudaDeviceSynchronize();
 
   // Copy result to host.
@@ -436,7 +425,7 @@ TEST_F(MlaPagedAttentionTestSuit, MlaCopyValueBlockToBufferTest) {
 
   MlaCopyValueBlockToBuffer<float, float, llm_kernels::utils::KVCacheType::kAuto>(
       dev_kv_buffer_, dev_v_list_, kv_stride_size, 0, kv_lora_rank_, kv_lora_rank_, dev_prefix_offsets_,
-      dev_without_prefix_offsets_, dev_block_offsets_, block_size_, batch_size_, total_prefix_len_, nullptr);
+      dev_block_offsets_, block_size_, total_prefix_len_, nullptr);
   cudaDeviceSynchronize();
 
   // Copy result to host.
@@ -484,7 +473,7 @@ TEST_F(MlaPagedAttentionTestSuit, MlaFillKVPrefixTest) {
 
   MlaFillKVPrefix<float, float, llm_kernels::utils::KVCacheType::kAuto>(
       dev_attn_k_states_, dev_attn_v_states_, dev_k_up_buffer_, dev_v_up_buffer_, dev_prefix_offsets_,
-      dev_without_prefix_offsets_, num_heads_, qk_nope_head_dim_, qk_nope_head_dim_ + qk_rope_head_dim_, batch_size_,
+      dev_without_prefix_offsets_, num_heads_, qk_nope_head_dim_, qk_nope_head_dim_ + qk_rope_head_dim_,
       total_prefix_len_, nullptr);
   cudaDeviceSynchronize();
 

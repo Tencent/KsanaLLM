@@ -121,6 +121,8 @@ class ModelInput {
   // The ids offset tensor, uint64
   Tensor input_offset_uint64_tensor;
 
+  Tensor prefill_q_offset_uint64_tensor;
+
   // The input length tensor, int32
   Tensor input_length_int32_tensor;
 

@@ -25,7 +25,6 @@ struct MlaBuffers {
   std::vector<Tensor> kv_buffer_{1};
 
   // The tensor buffer used for flash attn, used to store qkv data with prefix part.
-  Tensor prefix_q_buffer_;
   Tensor prefix_k_buffer_;
   Tensor prefix_v_buffer_;
   Tensor prefix_o_buffer_;
@@ -44,8 +43,7 @@ class MultiHeadLatentAttention {
   MultiHeadLatentAttention(int layer_idx, bool is_neox, LayerCreationContext<T>& creation_context,
                            ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
 
-  Status Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context_);
+  Status Forward(const std::vector<Tensor>& attention_input, ForwardingContext<T>& forwarding_context_);
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               MlaBuffers& mla_buffers);

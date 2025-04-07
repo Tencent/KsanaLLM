@@ -97,8 +97,7 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
       input_data[i] = 1.0f / (i % 97 * 0.1f + 1.0f) * pow(-1, (i % 7));
     }
     forwarding_context_.f_buffers_.hidden_buffer_0_[0].AssignFromVector(input_data);
-    Status status =
-        mla_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
+    Status status = mla_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_);
     forwarding_context_.attn_ctx_.forward_shape.shape = {0, 1, 1};
     forwarding_context_.f_buffers_.hidden_buffer_1_[0].Fill(0);
     STATUS_CHECK_RETURN(cast_layer_->Forward(
