@@ -16,7 +16,7 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
 
   virtual ~ContinuousBatchingStrategy() {}
 
-  virtual void Schedule() override;
+  virtual void Schedule(std::vector<std::shared_ptr<InferRequest>> &waiting_reqs) override;
 
  private:
   // True if request timeout.
@@ -41,11 +41,17 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // Expand structured output with a constant string (independent of Retokenizationr execution by Tokenizer).
   void ExtendTokensWithoutRetokenization(std::shared_ptr<InferRequest> req);
 
+  // Reset the req and cache status, destroy swap or finish req
+  // If terminated is true, the request is terminated, and will notify to stop this request.
+  // If is_swap_req is true, the request is a swap request, otherwise it is a normal request.
+  void ResetRequest(std::shared_ptr<InferRequest> req, Status req_status, bool is_swap_req, bool terminated);
+
   // Destroy the request and add it to the begining of waiting queue to recompute.
-  void RecomputeRequest(std::shared_ptr<InferRequest> req);
+  std::vector<std::shared_ptr<InferRequest>>::iterator RecomputeRequest(
+      std::vector<std::shared_ptr<InferRequest>>::iterator &it, bool is_swap_req = false);
 
   // Set the finish status of the request to finished, timeout or aborted.
-  void StopRequest(std::shared_ptr<InferRequest> req, Status req_status);
+  void StopRequest(std::shared_ptr<InferRequest> req, Status req_status, bool is_swap_req);
 
   // Check the running queue to determine whether it exceeds the max_step_tokens.
   // return [step_token_with_kv_cache, step_token_without_kv_cache]

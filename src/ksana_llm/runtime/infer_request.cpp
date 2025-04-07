@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <limits>
+#include <sstream>
 #include <vector>
 #include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/runtime/infer_stage.h"
@@ -45,6 +46,42 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, int index)
       req_fsm(request->req_fsm) {}
 
 InferRequest::~InferRequest() { KLLM_LOG_DEBUG << "req " << req_id << " destroyed."; }
+
+std::string InferRequest::PrintKVBlockIds(bool print_details) const {
+  std::ostringstream ss;
+  ss << ", kv_cache_blocks_size:" << kv_cache_blocks.size() <<  ", kv_cache_blocks: {";
+  for (size_t i = 0; i < kv_cache_blocks.size(); i++) {
+    auto &blocks = kv_cache_blocks[i];
+    ss << "," << i << "=size(" << kv_cache_blocks[i].size() << ")";
+    if (print_details) {
+      ss << "{ ";
+      for (auto blk_id : blocks) {
+        ss << blk_id << ", ";
+      }
+      ss << "}, ";
+    }
+  }
+  ss << "}";
+  return ss.str();
+}
+
+std::string InferRequest::ToString(bool print_details) const {
+  std::ostringstream oss;
+  oss << " req(req_id:" << req_id << ", step:" << step << ", sampling_token_num:" << sampling_token_num
+      << ", kv_cached_token_num:" << kv_cached_token_num << ", mtp_kv_cached_token_num:" << mtp_kv_cached_token_num
+      << ", prefix_cache_len:" << prefix_cache_len << ", prefix_cache_blocks_number:" << prefix_cache_blocks_number
+      << ", input_tokens_size:" << input_tokens.size() << ", output_tokens_size:" << output_tokens.size()
+      << ", forwarding_tokens_size:" << forwarding_tokens.size() << ", draft_tokens_size:" << draft_tokens.size()
+      << ", accepted_tokens_size:" << accepted_tokens.size() << ", generated_token:" << generated_token
+      << PrintKVBlockIds(print_details) << ", swap_pending:" << swap_pending << ", finished:" << finished
+      << ", aborted:" << aborted << ", finish_status:" << finish_status.ToString() << " ) ";
+  return oss.str();
+}
+
+std::ostream &operator<<(std::ostream &os, const InferRequest &req) {
+  os << req.ToString();
+  return os;
+}
 
 void InferRequest::Notify() {
   for (size_t i = 0; i < req_group.size(); i++) {

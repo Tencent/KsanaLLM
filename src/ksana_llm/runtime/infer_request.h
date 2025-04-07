@@ -49,6 +49,12 @@ class InferRequest {
 
   std::vector<int> GetVerifiedTokens();
 
+  std::string PrintKVBlockIds(bool print_details = false) const;
+
+  std::string ToString(bool print_details = false) const;
+
+  friend std::ostream &operator<<(std::ostream &os, const InferRequest &req);
+
  public:
   // The req id of the user's request.
   int64_t req_id;

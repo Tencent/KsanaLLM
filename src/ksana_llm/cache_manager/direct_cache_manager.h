@@ -52,7 +52,7 @@ class DirectCacheManager : public CacheManagerInterface,
 
   // Get block number that not usable now, but will be usable in future.
   // That is, the blocks used by swapout, but not merged yet.
-  size_t GetFutureBlockNumber();
+  size_t GetFutureFreeBlockNumber();
 
   // Get all usable block number, including free and reusable ones.
   size_t GetUsableBlockNumber();
@@ -107,7 +107,7 @@ class DirectCacheManager : public CacheManagerInterface,
   Status MergeSwapinRequest(int64_t req_id, std::vector<std::vector<int>>& req_block_ids);
 
   // Drop a swaped cached request.
-  void DestroySwapedRequest(int64_t req_id);
+  void DestroySwappedRequest(int64_t req_id);
 
   // Update internal state after request finished.
   void DestroyFinishedRequest(int64_t req_id);

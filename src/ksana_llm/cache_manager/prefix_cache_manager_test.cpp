@@ -514,7 +514,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (1 * 2));
 
   // Drop swapped req 3.
-  cache_manager->DestroySwapedRequest(req_id_3);
+  cache_manager->DestroySwappedRequest(req_id_3);
 
   // All host memory is usable.
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - (3 + 1 + 1));

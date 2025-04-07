@@ -22,13 +22,12 @@ struct BatchState {
     schedule_output = GetScheduleOutputPool()->GetScheduleOutput();
 
     schedule_output->running_reqs.reserve(batch_scheduler_config_.max_batch_size);
-    waiting_buffer_queue.reserve(batch_scheduler_config_.max_waiting_queue_len);
   }
 
-  void MergeWaitingBufferQueue() {
+  void MergeWaitingReqs(std::vector<std::shared_ptr<InferRequest>>& waiting_reqs) {
     std::lock_guard<std::mutex> guard(queue_buffer_mutex);
 
-    for (auto& infer_request : waiting_buffer_queue) {
+    for (auto& infer_request : waiting_reqs) {
       if (waiting_queue.size() < batch_scheduler_config_.max_waiting_queue_len) {
         waiting_queue.push_back(infer_request);
       } else {
@@ -43,7 +42,7 @@ struct BatchState {
         infer_request->Notify();
       }
     }
-    waiting_buffer_queue.clear();
+    waiting_reqs.clear();
   }
 
   void MergeRunningBufferQueue() {
@@ -63,14 +62,26 @@ struct BatchState {
     schedule_output->schedule_id += 1;
   }
 
+  std::string ToString() const {
+    std::ostringstream oss;
+    oss << " BatchState(waiting_queue_size:" << waiting_queue.size() << ", running_queue:" << running_queue.size()
+        << ", running_buffer_queue:" << running_buffer_queue.size() << ", swapped_queue_size:" << swapped_queue.size()
+        << ", swapin_pending_requests_size:" << swapin_pending_requests_.size()
+        << ", swapout_pending_requests_size:" << swapout_pending_requests_.size()
+        << ", step_sched_finish:" << step_sched_finish << ") ";
+    return oss.str();
+  }
+
+  friend std::ostream &operator<<(std::ostream &os, const BatchState &b) {
+    os << b.ToString();
+    return os;
+  }
+
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
 
   // The waiting queue, double end queue.
   std::deque<std::shared_ptr<InferRequest>> waiting_queue;
-
-  // The buffer queue used to save input request temporary.
-  std::vector<std::shared_ptr<InferRequest>> waiting_buffer_queue;
 
   // The running queue, vector.
   std::vector<std::shared_ptr<InferRequest>> running_queue;

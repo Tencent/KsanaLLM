@@ -57,6 +57,9 @@ class BatchScheduler : public BatchSchedulerInterface {
   // The batch state informations, include some queues and mutexes.
   std::shared_ptr<BatchState> batch_state_ = nullptr;
 
+  // The buffer queue needed be scheduled in strategy
+  std::vector<std::shared_ptr<InferRequest>> waiting_reqs_;
+
   // The batch strategy implementation.
   std::shared_ptr<BaseScheduleStrategy> schedule_strategy_ = nullptr;
 };

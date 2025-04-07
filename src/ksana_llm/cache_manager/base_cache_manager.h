@@ -45,7 +45,7 @@ class BaseCacheManager {
 
   // Get block number that not usable now, but will be usable in future.
   // That is, the blocks used by swapout, but not merged yet.
-  size_t GetFutureBlockNumber() {
+  size_t GetFutureFreeBlockNumber() {
     size_t future_block_num = 0;
     for (const auto& [req_id, swapout_blocks] : swapout_cached_block_buffer_) {
       future_block_num += swapout_blocks.size();

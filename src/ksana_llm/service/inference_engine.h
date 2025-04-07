@@ -64,7 +64,7 @@ class InferenceEngine {
   BlockManager *block_manager_ = nullptr;
 
   // The batch manager for the whole inference.
-  std::shared_ptr<BatchManager> batch_manager_ = nullptr;
+  std::unique_ptr<BatchManager> batch_manager_ = nullptr;
 
   // The batch scheduler used for inference engine.
   std::shared_ptr<BatchScheduler> batch_scheduler_ = nullptr;

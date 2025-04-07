@@ -17,7 +17,7 @@ class BatchManagerTest : public testing::Test {
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
     InitTestBlockManager(Singleton<Environment>::GetInstance().get());
     context_ = std::make_shared<Context>(1, 1);
-    batch_manager_ = std::make_shared<BatchManager>(context_);
+    batch_manager_ = std::make_unique<BatchManager>(context_);
   }
 
  protected:

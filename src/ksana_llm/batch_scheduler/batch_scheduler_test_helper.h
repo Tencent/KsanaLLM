@@ -384,9 +384,13 @@ class BlockManagerSimulator : public BlockManagerInterface {
                            FormatStr("Kv cache content of src block %d does not exist", src_blk));
       KLLM_CHECK_WITH_INFO(dst_content_it != dst_kv_contents.end(),
                            FormatStr("Kv cache content of dst block %d does not exist", dst_blk));
+      std::ostringstream ss;
+      ss << "CopyKvCacheContents from src_block_id " << src_blk << " to dst_block_id " << dst_blk << ". src tokens: ";
       for (int j = 0; j < block_token_num_; j++) {
         dst_content_it->second[j] = src_content_it->second[j];
+        ss << dst_content_it->second[j] << ",";
       }
+      KLLM_LOG_DEBUG << ss.str();
     }
   }
 
@@ -458,15 +462,10 @@ class BatchSchedulerEnvironmentSimulator {
       // Generate kv cache content
       // This operation should be done before generation because kv cache is
       // writen during generating next token
-      if (req->output_tokens.size() == req->input_tokens.size()) {
-        // This is the first time to generate, do context kv cache generation
-        for (size_t i = 0; i < req->input_tokens.size(); i++) {
-          int cur_input = req->input_tokens[i];
-          blk_mgr_->RecordGeneratedToken(req, i, cur_input);
-        }
-      } else {
-        // Generate kv cache for last output
-        blk_mgr_->RecordGeneratedToken(req, req->output_tokens.size() - 1, req->output_tokens.back());
+      KLLM_LOG_DEBUG << "RunAStep:" << req;
+      // Generate kv cache for not cached tokens
+      for (size_t i = req->kv_cached_token_num; i < req->output_tokens.size(); ++i) {
+        blk_mgr_->RecordGeneratedToken(req, i, req->output_tokens[i]);
       }
 
       // Generate a token
@@ -480,6 +479,25 @@ class BatchSchedulerEnvironmentSimulator {
         blk_mgr_->CollectKvCacheContent(req, kv_contents);
         GenerateAToken(kv_contents, output_token,
                        GetSeed(req->output_tokens.size(), req_generation_seeds_[req->req_id]));
+
+        std::ostringstream ss;
+        ss << "GenerateToken " << *req << ", new_generate_token:" << output_token
+           << ", kv_contents size: " << kv_contents.size() << ", kv not equal {";
+        for (size_t i = 0; i < kv_contents.size(); i++) {
+          EXPECT_EQ(req->forwarding_tokens[i], kv_contents[i]);
+          if (req->forwarding_tokens[i] != kv_contents[i]) {
+            int block_offset = i / blk_mgr_->block_token_num_;
+            int offset_in_block = i % blk_mgr_->block_token_num_;
+            auto& block_list = req->kv_cache_blocks[0];
+            int block_idx = block_list[block_offset];
+            ss << "kv_cache_not_equal token idx:" << i << ": tokens(" << req->output_tokens[i] << "), fwd("
+               << req->forwarding_tokens[i] << ") vs cache(" << kv_contents[i] << "), block_offset:" << block_offset
+               << ", offset_in_block:" << offset_in_block << ", block_idx:" << block_idx << ", ";
+            std::cout << ss.str() << std::endl;
+          }
+        }
+        ss << "} ";
+        KLLM_LOG_DEBUG << ss.str();
       }
       req->sampling_result_tokens.clear();
       req->sampling_result_tokens.emplace_back(output_token);
@@ -549,22 +567,26 @@ class BatchSchedulerEnvironmentSimulator {
 
   void CheckRequestOutput(const std::shared_ptr<InferRequest>& req) {
     // Check request results
-    int expected_output_token_num = req_output_num_map_[req->req_id];
-    KLLM_LOG_DEBUG << "Checking req_id=" << req->req_id << ", input_tokens.size=" << req->input_tokens.size()
+    int expected_generate_output_token_num = req_output_num_map_[req->req_id];
+    KLLM_LOG_DEBUG << "Checking " << *req << ", input_tokens.size=" << req->input_tokens.size()
                    << ", output_tokens.size=" << req->output_tokens.size()
-                   << ", expected_output_token_num=" << expected_output_token_num;
+                   << ", expected_generate_output_token_num=" << expected_generate_output_token_num;
     std::vector<int> expect_output_tokens;
     bool with_eos = true;
 
-    GenerateTokens(req->input_tokens, expected_output_token_num, expect_output_tokens, with_eos,
+    GenerateTokens(req->input_tokens, expected_generate_output_token_num, expect_output_tokens, with_eos,
                    req_generation_seeds_[req->req_id]);
     if (req->finish_status.OK()) {
       EXPECT_EQ(expect_output_tokens.size(), req->output_tokens.size());
-      EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_output_token_num);
+      if (expect_output_tokens.size() != req->output_tokens.size()) {
+        KLLM_LOG_DEBUG << "check size fail " << req;
+        std::cout << "check size fail " << *req << std::endl;
+      }
+      EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_generate_output_token_num);
       for (size_t i = 0; i < req->output_tokens.size(); i++) {
         EXPECT_EQ(expect_output_tokens[i], req->output_tokens[i]);
         if (expect_output_tokens[i] != req->output_tokens[i]) {
-          std::cout << "check fail req " << req->req_id << ", index = " << i << std::endl;
+          std::cout << "check token fail req " << *req << ", index = " << i << std::endl;
         }
       }
     }

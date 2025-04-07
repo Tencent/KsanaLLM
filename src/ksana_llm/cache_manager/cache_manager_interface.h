@@ -24,7 +24,7 @@ class CacheManagerInterface {
 
   // Get block number that not usable now, but will be usable in future.
   // That is, the blocks used by swapout, but not merged yet.
-  virtual size_t GetFutureBlockNumber() = 0;
+  virtual size_t GetFutureFreeBlockNumber() = 0;
 
   // The value is from block mamanger.
   virtual size_t GetHostFreeBlockNumber() = 0;
@@ -89,7 +89,7 @@ class CacheManagerInterface {
   virtual Status MergeSwapinRequest(int64_t req_id, std::vector<std::vector<int>>& req_block_ids) = 0;
 
   // Drop a swaped cached request.
-  virtual void DestroySwapedRequest(int64_t req_id) = 0;
+  virtual void DestroySwappedRequest(int64_t req_id) = 0;
 
   // Update internal state after request finished.
   virtual void DestroyFinishedRequest(int64_t req_id) = 0;

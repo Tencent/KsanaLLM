@@ -37,6 +37,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
                                  batch_scheduler_config_.max_step_tokens, batch_scheduler_config_.max_token_len));
 
   batch_state_ = std::make_shared<BatchState>(batch_scheduler_config_);
+  waiting_reqs_.reserve(batch_scheduler_config_.max_waiting_queue_len);
   schedule_strategy_ = ScheduleStrategyFactory::CreateScheduleStrategy(batch_scheduler_config_, tp_num, batch_state_);
 }
 
@@ -77,7 +78,7 @@ bool BatchScheduler::IsIdle() {
   bool waiting_buffer_emtpy = false;
   {
     std::lock_guard<std::mutex> guard(batch_state_->queue_buffer_mutex);
-    waiting_buffer_emtpy = batch_state_->waiting_buffer_queue.empty();
+    waiting_buffer_emtpy = waiting_reqs_.empty();
   }
 
   bool batch_state_queue_empty = false;
@@ -92,19 +93,19 @@ bool BatchScheduler::IsIdle() {
 Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
   std::lock_guard<std::mutex> guard(batch_state_->queue_buffer_mutex);
 
-  if (batch_state_->waiting_buffer_queue.size() + infer_request_group.size() >
+  if (waiting_reqs_.size() + infer_request_group.size() >
       batch_scheduler_config_.max_waiting_queue_len) {
     std::shared_ptr<InferRequest>& infer_request = infer_request_group[0];
-    KLLM_LOG_ERROR << "waiting queue is full, req " << infer_request->req_id << " failed."
-                   << " waiting queue size: " << batch_state_->waiting_buffer_queue.size()
+    KLLM_LOG_ERROR << "waiting queue is full, req " << infer_request << " failed."
+                   << " waiting queue size: " << waiting_reqs_.size()
                    << ", max_waiting_queue_len: " << batch_scheduler_config_.max_waiting_queue_len
                    << ", infer_request_group_size: " << infer_request_group.size();
 
     auto finish_status = Status(RET_EXCEED_CAPACITY, "waiting queue is full.");
     infer_request->finish_status = finish_status;
-    for (auto& infer_request : infer_request_group) {
-      infer_request->finished = true;
-      RECORD_TRACE_EVENT_TAG("WaitingQFull", TraceEventType::DropReq, std::to_string(infer_request->req_id),
+    for (auto& req : infer_request_group) {
+      req->finished = true;
+      RECORD_TRACE_EVENT_TAG("WaitingQFull", TraceEventType::DropReq, req->ToString(),
                              TRACE_THREAD_NAME_PREFILL_DECODE);
     }
     infer_request->Notify();
@@ -112,7 +113,7 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
   }
 
   for (const auto& infer_request : infer_request_group) {
-    batch_state_->waiting_buffer_queue.push_back(infer_request);
+    waiting_reqs_.push_back(infer_request);
   }
   return Status();
 }
@@ -123,10 +124,10 @@ inline bool BatchScheduler::CheckRequestExceedLength(const std::shared_ptr<Infer
 }
 
 ScheduleOutput* BatchScheduler::Schedule() {
-  KLLM_LOG_DEBUG << "Try scheduler loop.";
+  KLLM_LOG_DEBUG << "Try scheduler waiting_reqs_size:" << waiting_reqs_.size();
   std::lock_guard<std::mutex> guard(batch_state_->queue_mutex);
 
-  schedule_strategy_->Schedule();
+  schedule_strategy_->Schedule(waiting_reqs_);
 
   size_t batch_size = batch_state_->schedule_output->running_reqs.size();
   REPORT_METRIC(batch_scheduler_batch_size, batch_size);

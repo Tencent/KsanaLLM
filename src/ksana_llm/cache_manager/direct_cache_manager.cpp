@@ -41,8 +41,8 @@ void DirectCacheManager::InitializeCachedBlocks() {
                  << ", host block num:" << GetBlockManager()->GetHostFreeBlockNumber();
 }
 
-size_t DirectCacheManager::GetFutureBlockNumber() {
-  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::GetFutureBlockNumber();
+size_t DirectCacheManager::GetFutureFreeBlockNumber() {
+  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::GetFutureFreeBlockNumber();
 }
 
 size_t DirectCacheManager::GetUsableBlockNumber() { return free_cached_blocks_.size(); }
@@ -360,7 +360,7 @@ Status DirectCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
   return Status();
 }
 
-void DirectCacheManager::DestroySwapedRequest(int64_t req_id) {
+void DirectCacheManager::DestroySwappedRequest(int64_t req_id) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return;

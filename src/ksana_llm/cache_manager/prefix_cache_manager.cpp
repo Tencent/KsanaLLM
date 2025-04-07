@@ -52,8 +52,8 @@ void PrefixCacheManager::InitializeCachedBlocks() {
                  << ", host block num:" << GetBlockManager()->GetHostFreeBlockNumber();
 }
 
-size_t PrefixCacheManager::GetFutureBlockNumber() {
-  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::GetFutureBlockNumber();
+size_t PrefixCacheManager::GetFutureFreeBlockNumber() {
+  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::GetFutureFreeBlockNumber();
 }
 
 size_t PrefixCacheManager::GetUsableBlockNumber() {
@@ -1048,7 +1048,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
   return Status();
 }
 
-void PrefixCacheManager::DestroySwapedRequest(int64_t req_id) {
+void PrefixCacheManager::DestroySwappedRequest(int64_t req_id) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     KLLM_LOG_ERROR << "DestroyFinishedRequest error, req " << req_id << " is not found in cached queue.";

@@ -209,7 +209,7 @@ Status BatchManager::MainProcess() {
                        TRACE_THREAD_NAME_USABLE_BLK_NUM, TraceEventPhase::Begin, start_time_ns);
     RECORD_TRACE_EVENT(usable_block_num_str, TraceEventType::UsableBlockNum, TRACE_PROCESS_NAME_METRICS,
                        TRACE_THREAD_NAME_USABLE_BLK_NUM, TraceEventPhase::End, end_time_ns);
-    std::string future_block_num_str = std::to_string(batch_scheduler_->GetCacheManager()->GetFutureBlockNumber());
+    std::string future_block_num_str = std::to_string(batch_scheduler_->GetCacheManager()->GetFutureFreeBlockNumber());
     RECORD_TRACE_EVENT(future_block_num_str, TraceEventType::FutureBlockNum, TRACE_PROCESS_NAME_METRICS,
                        TRACE_THREAD_NAME_FUTURE_BLK_NUM, TraceEventPhase::Begin, start_time_ns);
     RECORD_TRACE_EVENT(future_block_num_str, TraceEventType::FutureBlockNum, TRACE_PROCESS_NAME_METRICS,

@@ -188,6 +188,21 @@ TEST_F(BatchSchedulerTest, FixPrefixCacheSwapTriggeredTest) {
   test_case.RunTestSwapTriggered();
 }
 
+TEST_F(BatchSchedulerTest, FixPrefixCacheSwapTriggeredRecomputeTest) {
+  CommonSetUp();
+  batch_scheduler_config.max_batch_size = 4;
+  batch_scheduler_config.max_step_tokens = 5;
+  block_manager_config.device_allocator_config.blocks_num = 50;
+
+  int prefix_block_num = 30;
+  int block_token_num = 6;
+  int device_num = 4;
+  FixPrefixTestCase test_case(prefix_block_num, block_token_num, device_num, false);
+  test_case.SetBatchScheduler(batch_scheduler);
+  test_case.SetEnvSimulator(env_simulator);
+  test_case.RunTestSwapTriggered();
+}
+
 TEST_F(BatchSchedulerTest, CheckRequestTimeoutTest) {
   CommonSetUp();
   batch_scheduler_config.waiting_timeout_in_ms = 0;

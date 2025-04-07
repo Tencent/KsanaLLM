@@ -143,7 +143,7 @@ Status InferenceEngine::Initialize() {
   batch_scheduler_config.max_vocab_size = max_vocab_size;
   KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size = " << max_batch_size
                  << " Max Vocab Size = " << max_vocab_size;
-  batch_manager_ = std::make_shared<BatchManager>(context_);
+  batch_manager_ = std::make_unique<BatchManager>(context_);
 
   // Register model instance.
   for (auto &[model_name, model_config] : model_configs) {

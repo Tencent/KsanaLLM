@@ -21,7 +21,7 @@ class BaseScheduleStrategy {
       : batch_state_(batch_state), batch_scheduler_config_(batch_scheduler_config), tp_num_(tp_num) {}
 
   // Get the next infer reqs that ready to run.
-  virtual void Schedule() = 0;
+  virtual void Schedule(std::vector<std::shared_ptr<InferRequest>>& waiting_reqs) = 0;
 
   // Set the cache manager instance of scheduler strategy.
   void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager);
