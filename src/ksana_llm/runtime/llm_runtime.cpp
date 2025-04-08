@@ -353,6 +353,7 @@ Status LlmRuntime::Sampling(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   return result_status;
 }
 
+
 void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   for (auto& req : reqs) {
     if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
@@ -456,7 +457,8 @@ void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& 
     tokens.insert(tokens.end(), req->accepted_tokens.begin(), req->accepted_tokens.end());
     tokens.emplace_back(req->generated_token);
     tokens.insert(tokens.end(), req->draft_tokens.mtp.begin(), req->draft_tokens.mtp.end());
-    draft_generator_->GenerateDraft(tokens, req->step, req->suggested_draft_num, req->draft_tokens.trie);
+    draft_generator_->GenerateDraft(tokens, req->step, req->suggested_draft_num, req->draft_tokens.trie,
+                                    req->draft_tokens.mtp.size(), req->accepted_tokens.size(), req->req_id);
   }
 }
 

@@ -4,55 +4,67 @@
 #pragma once
 
 #include <algorithm>
+#include <iomanip>
 #include <limits>
 #include <unordered_map>
 #include <vector>
-
 #include "ksana_llm/runtime/draft_generator/draft_generator_interface.h"
 
 namespace ksana_llm {
 
-class Trie {
+class TrieTree {
+ private:
   struct Node {
-    size_t freq = 0;
+    int token_id;
     std::unordered_map<int, Node*> children;
+    std::unordered_map<int, double> input_freqs;
+    double output_freq;
+
+    inline explicit Node(int id) : token_id(id), output_freq(0.0) {}
   };
 
+  size_t max_nodes_;
+  size_t current_nodes_;
+  Node* root_;
+
  public:
-  Trie();
-  ~Trie();
-  void Put(const std::vector<int>& tokens, const size_t begin, const size_t end);
-  void Search(const std::vector<int>& tokens, const size_t begin, const size_t end, const size_t max_result,
-              std::vector<int>& result, std::vector<size_t>& depth);
-  void Prune(const size_t max_nodes);
+  friend class TrieTreeFriendTest;
+  enum class FrequencyType { INPUT, OUTPUT };
+  inline explicit TrieTree(int max_nodes) : max_nodes_(max_nodes), current_nodes_(1), root_(new Node(0)) {}
+  TrieTree() : max_nodes_(1 << 25), current_nodes_(1), root_(new Node(0)) {}
+  ~TrieTree() { Reset(); }
 
- private:
-  void DfsSearch(const Node* node, const size_t max_result, std::vector<int>& result, std::vector<size_t>& depth_info);
-  Node* Match(const std::vector<int>& tokens, const size_t begin, const size_t end);
-  bool DfsDelete(Node* node, const size_t target_node_num);
+  void ResetInputFreqsHelper(Node* node, int pos_id);
+  bool DFSDelete(Node* node, size_t target_node_num);
 
- private:
-  Node root_;
-  size_t node_num_ = 0;
+  Node* GetRoot() const { return root_; }
+  void Put(const std::vector<int>& tokens, size_t begin, size_t end, int final, FrequencyType type, int pos_id);
+  void DFSCollectFreq(const Node* node, std::vector<double>& results, int pos_id, double output_weight) const;
+  void QueryOneBranch(const std::vector<int>& token_ids, size_t begin, size_t end, int pos_id,
+                      std::vector<int>& result_ids, size_t max_depth, double output_weight) const;
+  size_t GetCurrentNodes() const { return current_nodes_; }
+  void ResetInputFreqs(int pos_id);
+  void Prune();
+  void Reset();
 };
 
 class TrieGenerator : public DraftGeneratorInterface {
  public:
-  TrieGenerator() {}
-  ~TrieGenerator() {}
-
+  TrieGenerator() : trie_(new TrieTree()) {}
+  inline explicit TrieGenerator(int max_nodes) : trie_(new TrieTree(max_nodes)) {}
+  ~TrieGenerator() { delete trie_; }
   void GenerateDraft(const std::vector<int>& input_tokens, int step, int suggested_draft_num,
-                     std::vector<int>& draft_tokens) override;
+                     std::vector<int>& draft_tokens, int unverfied_token_num, int accepted_tokens, int req_id) override;
+
+  void StreamPut(const std::vector<int>& token_ids, int last_pos, bool final, TrieTree::FrequencyType type, int pos_id);
+  void Predict(const std::vector<int>& token_ids, std::vector<int>& spec_ids, size_t max_output_size, int pos_id,
+               const std::string& function_name, double output_weight);
+  TrieTree* GetTrie() { return trie_; }
 
  private:
-  void Update(const std::vector<int>& token, const size_t begin, const size_t end);
-
-  void Predict(const std::vector<int>& tokens, const size_t begin, const size_t end, const size_t max_draft_length,
-               std::vector<int>& result, std::vector<size_t>& depth);
-
- private:
-  Trie trie_;
-  static constexpr size_t kMaxTrieSize = 1 << 18;
-  static constexpr size_t kMaxDepth = 8;
+  static constexpr size_t kMaxDepth = 16;
+  static constexpr double kHitRate = 0.4;
+  TrieTree* trie_;
 };
+
 }  // namespace ksana_llm
