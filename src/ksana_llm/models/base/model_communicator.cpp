@@ -18,6 +18,12 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   EventCreateWithFlags(&comm_finish_event_, EVENT_DISABLE_TIMING);
 
 #ifdef ENABLE_CUDA
+  // TODO(rockcao): set SELECT_ALL_REDUCE_BY_SIZE as true by default
+  if (std::getenv("SELECT_ALL_REDUCE_BY_SIZE") != nullptr) {
+    KLLM_LOG_INFO << "SELECT_ALL_REDUCE_BY_SIZE is enabled";
+    select_all_reduce_by_size_ = true;
+  }
+
   nccl_all_reduce_sum_layer_ = std::make_shared<NcclAllReduceSumLayer<T>>();
   nccl_all_reduce_sum_layer_->Init({}, context_, rank_);
 
@@ -97,7 +103,7 @@ template <typename T>
 Status ModelCommunicator<T>::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                        bool is_multi_token_forward, bool use_custom) {
 #ifdef ENABLE_CUDA
-  if (CheckIfUseCustomReduceSum(input_tensors[0].shape[0], use_custom)) {
+  if (CheckIfUseCustomReduceSum(input_tensors, use_custom)) {
     STATUS_CHECK_RETURN(custom_all_reduce_sum_layer_0_->Forward(input_tensors, output_tensors));
   } else {
     STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
@@ -124,6 +130,17 @@ Status ModelCommunicator<T>::ReduceSum(const std::vector<Tensor>& input_tensors,
 #endif
 
   return Status();
+}
+
+template <typename T>
+bool ModelCommunicator<T>::CheckIfUseCustomReduceSum(const std::vector<Tensor>& input_tensors, bool use_custom) {
+  if (select_all_reduce_by_size_ && input_tensors[0].GetTotalBytes() > kAllReduceThreshold) {
+    return false;
+  }
+  int batch_size = input_tensors[0].shape[0];
+  return use_custom && (tp_size_ == 2 || is_full_nvlink_) &&
+         (!use_cuda_graph_ || (use_cuda_graph_ && context_->GetSupportedCudaGraphCaptureSizes().find(batch_size) ==
+                                                      context_->GetSupportedCudaGraphCaptureSizes().end()));
 }
 
 template class ModelCommunicator<float>;

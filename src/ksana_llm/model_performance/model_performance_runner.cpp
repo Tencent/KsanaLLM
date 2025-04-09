@@ -46,6 +46,13 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   // init model_config
   env->GetModelConfig("", model_config_);
 
+#ifdef ENABLE_CUDA
+  // load gemm_algo_map
+  if (context_->ext->GetGPUGemmAlgoHelper().LoadFromYaml(fmt::format("{}/gemm_algo_map.yaml", model_config_.path))) {
+    KLLM_LOG_INFO << fmt::format("Load gemm algo from {}/gemm_algo_map.yaml success.", model_config_.path);
+  }
+#endif
+
   // set pipeline_config
   PipelineConfig pipeline_config;
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
@@ -77,7 +84,8 @@ void ModelPerformanceRunner::OptimizeBlockManagerConfig(BlockManagerConfig& bloc
   size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
   size_t needed_block_num = GetNeededBlockNum(block_token_num);
   block_manager_config.device_allocator_config.blocks_num = needed_block_num;
-  block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
+  // do not need many blocks on host
+  block_manager_config.host_allocator_config.blocks_num = 10;
   KLLM_LOG_INFO << fmt::format("Reset block_manager_config.device_allocator_config.blocks_num to {}", needed_block_num);
 }
 

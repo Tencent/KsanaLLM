@@ -72,13 +72,12 @@ class ModelCommunicator {
 
   bool is_full_nvlink_ = false;
 
+  bool select_all_reduce_by_size_ = false;
+
+  static constexpr int kAllReduceThreshold = 8 * 1024 * 1024;  // 8MB
+
  private:
-  bool CheckIfUseCustomReduceSum(size_t batch_size, bool use_custom) {
-    return use_custom && (tp_size_ == 2 || is_full_nvlink_) &&
-            (!use_cuda_graph_ || (use_cuda_graph_ &&
-              context_->GetSupportedCudaGraphCaptureSizes().find(batch_size) ==
-              context_->GetSupportedCudaGraphCaptureSizes().end()));
-  }
+  bool CheckIfUseCustomReduceSum(const std::vector<Tensor>& input_tensors, bool use_custom);
 };
 
 }  // namespace ksana_llm
