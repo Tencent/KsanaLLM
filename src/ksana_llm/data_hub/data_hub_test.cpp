@@ -83,9 +83,8 @@ TEST_F(DataHubTest, TestDataHub) {
   send_thread.join();
   EXPECT_EQ(send_dev_hidden_unit->schedule_id, SCHEDULE_ID);
 
-  Tensor tmp_tensor;
-  CreateTensor(tmp_tensor, GetCurrentHiddenUnitBuffer()->tensors[rank].shape,
-               GetCurrentHiddenUnitBuffer()->tensors[rank].dtype, rank, MemoryDevice::MEMORY_DEVICE);
+  Tensor tmp_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, GetCurrentHiddenUnitBuffer()->tensors[rank].dtype,
+                             GetCurrentHiddenUnitBuffer()->tensors[rank].shape, rank);
   CopyFromHiddenUnitBuffer(tmp_tensor, GetCurrentHiddenUnitBuffer(), rank, is_prefill);
   CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), tmp_tensor, rank, is_prefill);
 

@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "ksana_llm/models/common_moe/common_moe_weight.h"
+
 #include <numeric>
 #include <regex>
 
@@ -32,7 +33,7 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
                                                std::vector<std::string>& weight_name_list,
                                                std::vector<std::string>& custom_name_list) {
   CommonWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   int num_experts = model_config_.moe_config.num_experts;
   bool use_vllm_moe = model_config_.moe_config.use_vllm_moe;
   size_t moe_inter_size_per_rank = DivRoundUp(model_config_.moe_config.moe_inter_size, tensor_para_size_);
@@ -146,7 +147,7 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 
 template <typename T>
 Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.moe) {
     std::string gating_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate.weight";
     CommonWeight<T>::CommonPermuteWeight(gating_name, last_gating_tensor);
@@ -157,7 +158,7 @@ Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor) {
 template <typename T>
 Status CommonMoeWeight<T>::PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor,
                                                  bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.moe) {
     std::string share_down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert.down_proj" +
                                        (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -192,8 +193,6 @@ Status CommonMoeWeight<T>::ConvertShareMLPWeight(bool is_weight_scale) {
     Tensor& last_share_down_up_tensor = weights_map_["empty_share_down_up_tensor"];
     Tensor& last_share_gate_tensor = weights_map_["empty_share_gate_tensor"];
     PermuteShareMLPWeight(last_share_down_up_tensor, last_share_gate_tensor, is_weight_scale);
-    GetBlockManager()->FreeContiguous(last_share_down_up_tensor.GetBlockId());
-    GetBlockManager()->FreeContiguous(last_share_gate_tensor.GetBlockId());
 
     weights_map_.erase("empty_share_down_up_tensor");
     weights_map_.erase("empty_share_gate_tensor");
@@ -210,7 +209,6 @@ void CommonMoeWeight<T>::ProcessWeights() {
                                                "empty_gating_tensor");
     Tensor& last_gating_tensor = weights_map_["empty_gating_tensor"];
     PermuteGatingWeight(last_gating_tensor);
-    GetBlockManager()->FreeContiguous(last_gating_tensor.GetBlockId());
     weights_map_.erase("empty_gating_tensor");
   }
 

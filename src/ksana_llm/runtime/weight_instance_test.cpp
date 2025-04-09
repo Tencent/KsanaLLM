@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "ksana_llm/runtime/weight_instance.h"
+#include "ksana_llm/block_manager/block_manager.h"
 #include "tests/test.h"
 
 namespace ksana_llm {

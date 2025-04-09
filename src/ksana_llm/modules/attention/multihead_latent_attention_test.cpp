@@ -91,7 +91,7 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
     forwarding_context_.attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = forwarding_context_.model_input_->use_cache;
     auto& attention_input = forwarding_context_.f_buffers_.hidden_buffer_0_;
     forwarding_context_.f_buffers_.hidden_buffer_0_[0].shape = {forwarding_context_.model_input_->input_ids.shape[0],
-                                                                7168};
+                                                                2048};
     std::vector<float> input_data(forwarding_context_.f_buffers_.hidden_buffer_0_[0].GetElementNumber());
     for (int i = 0; i < input_data.size(); i++) {
       input_data[i] = 1.0f / (i % 97 * 0.1f + 1.0f) * pow(-1, (i % 7));
@@ -106,7 +106,13 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
     Memcpy(input_data.data(), forwarding_context_.f_buffers_.hidden_buffer_1_[0].template GetPtr<void>(),
            sizeof(float) * forwarding_context_.f_buffers_.hidden_buffer_0_[0].GetElementNumber(),
            MEMCPY_DEVICE_TO_HOST);
-    const std::vector<float> output = {954.0, -2558, 2150, -1410, 1154, -245.2};
+    std::vector<float> output;
+    if (is_multi_token_forward) {
+      output = {-1977, 2088, -3386, 772.5, 125.68, -575.5};
+    } else {
+      output = {-133.75, 824, -1569, 678.5, -360.25, 518.5};
+    }
+
     for (int i = 0; i < output.size(); i++) {
       float diff = std::fabs((input_data[i] - output[i]) / output[i]);
       EXPECT_TRUE(diff < 0.05);

@@ -10,6 +10,7 @@
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/utils/common_device.h"
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/request.h"
@@ -94,12 +95,10 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
 #endif
 
   if (Singleton<Environment>::GetInstance()->EmbedTokensUseCpu()) {
-    STATUS_CHECK_FAILURE(CreateTensor(cpu_input_tokens_tensor_, forwarding_context_.model_input_->input_ids.shape,
-                                      forwarding_context_.model_input_->input_ids.dtype, rank_,
-                                      MemoryDevice::MEMORY_HOST));
-    STATUS_CHECK_FAILURE(
-        CreateTensor(cpu_tokens_emb_tensor_, {forwarding_context_.model_input_->input_ids.shape[0] * hidden_units},
-                     forwarding_context_.model_input_->input_ids.dtype, rank_, MemoryDevice::MEMORY_HOST));
+    cpu_input_tokens_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, forwarding_context_.model_input_->input_ids.dtype,
+                                      forwarding_context_.model_input_->input_ids.shape, rank_);
+    cpu_tokens_emb_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, forwarding_context_.model_input_->input_ids.dtype,
+                                    {forwarding_context_.model_input_->input_ids.shape[0] * hidden_units}, rank_);
   }
 
   KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
@@ -308,7 +307,7 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
   Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
-  if (embedding_weight.device == MemoryDevice::MEMORY_HOST) {
+  if (embedding_weight.location == MemoryLocation::LOCATION_HOST) {
     EmbedTokensUseCpu(embedding_weight, forward_reqs);
   }
 
@@ -320,7 +319,7 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
   // GPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
-  if (embedding_weight.device == MemoryDevice::MEMORY_DEVICE) {
+  if (embedding_weight.location == MemoryLocation::LOCATION_DEVICE) {
     EmbedTokensUseGpu(embedding_weight);
   }
 

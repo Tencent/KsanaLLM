@@ -118,8 +118,7 @@ class DefaultWeightValueInitializer : public FakeWeightValueInitializer {
     SetDevice(rank);
     std::vector<float> fp32_values;
     InitVector(weight_name, weight.GetElementNumber(), fp32_values);
-    Tensor host_weight;
-    CreateTensor(host_weight, weight.shape, weight.dtype, rank, MEMORY_HOST);
+    Tensor host_weight(MemoryLocation::LOCATION_HOST, weight.dtype, weight.shape, rank);
     CopyVectorToHostTensor(host_weight, host_weight.dtype, fp32_values);
     Memcpy(weight.GetPtr<void>(), host_weight.GetPtr<void>(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
   }
@@ -151,11 +150,7 @@ class FakeWeight : public BaseWeight {
  public:
   FakeWeight(std::shared_ptr<Context> context, int rank, FakeWeightValueInitializer* value_initializer = nullptr)
       : context_(context), rank_(rank), value_initializer_(value_initializer) {}
-  ~FakeWeight() {
-    for (auto& [key, weight] : weights_map_) {
-      DestroyTensor(weight, rank_);
-    }
-  }
+  ~FakeWeight() {}
 
   Tensor GetModelWeights(const std::string& weight_name) override {
     if (!weights_map_.count(weight_name)) {
@@ -176,11 +171,10 @@ class FakeWeight : public BaseWeight {
 
  public:
   bool CreateWeight(const std::string& weight_name, const std::vector<size_t> shape, const DataType dtype,
-                    const MemoryDevice memory_device) {
+                    const MemoryLocation location) {
     KLLM_CHECK_WITH_INFO(!weights_map_.count(weight_name),
                          fmt::format("weight name {} is in weights map already", weight_name));
-    Tensor weight;
-    CreateTensor(weight, shape, dtype, rank_, memory_device);
+    Tensor weight(location, dtype, shape, rank_);
     if (value_initializer_) {
       value_initializer_->InitValues(weight_name, rank_, weight);
     } else {
@@ -210,11 +204,12 @@ class FakeSimpleDecoderWeight : public FakeWeight {
                          fmt::format("only tensor_para_size == 1 supported, given {}", model_config.tensor_para_size));
     // embedding
     CreateWeight("model.embed_tokens.weight", {model_config.vocab_size, model_config.hidden_units}, dtype,
-                 MEMORY_DEVICE);
+                 MemoryLocation::LOCATION_DEVICE);
     // lm_head_proj_
-    CreateWeight("lm_head.weight", {model_config.hidden_units, model_config.vocab_size}, dtype, MEMORY_DEVICE);
+    CreateWeight("lm_head.weight", {model_config.hidden_units, model_config.vocab_size}, dtype,
+                 MemoryLocation::LOCATION_DEVICE);
     // norm
-    CreateWeight("model.norm.weight", {model_config.hidden_units}, dtype, MEMORY_DEVICE);
+    CreateWeight("model.norm.weight", {model_config.hidden_units}, dtype, MemoryLocation::LOCATION_DEVICE);
 
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.head_num,
@@ -227,7 +222,7 @@ class FakeSimpleDecoderWeight : public FakeWeight {
     size_t head_dim = hidden_size / total_head_num;
 
     std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
-    MemoryDevice location = MEMORY_DEVICE;
+    MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
     // attn_qkv_proj_
     CreateWeight(layer_prefix + ".self_attn.query_key_value.weight", {hidden_size, head_dim * total_head_num}, dtype,
                  location);

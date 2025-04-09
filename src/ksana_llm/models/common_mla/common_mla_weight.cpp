@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "ksana_llm/models/common_mla/common_mla_weight.h"
+
 #include <numeric>
 
 namespace ksana_llm {
@@ -14,7 +15,7 @@ template <typename T>
 Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                                std::vector<std::string>& weight_name_list,
                                                std::vector<std::string>& custom_name_list) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   size_t kv_lora_rank = model_config_.mla_config.kv_lora_rank;
   size_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
   size_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
@@ -187,7 +188,7 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 }
 template <typename T>
 Status CommonMlaWeight<T>::PermuteQaWeight(Tensor& last_q_a_proj_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string q_a_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.q_a_proj" +
                            (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -198,7 +199,7 @@ Status CommonMlaWeight<T>::PermuteQaWeight(Tensor& last_q_a_proj_tensor, bool is
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteQbNopeWeight(Tensor& last_q_b_nope_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string q_b_nope_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_nope_proj" +
                                 (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -209,7 +210,7 @@ Status CommonMlaWeight<T>::PermuteQbNopeWeight(Tensor& last_q_b_nope_tensor, boo
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteQbRopeWeight(Tensor& last_q_b_rope_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string q_b_rope_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_rope_proj" +
                                 (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -220,7 +221,7 @@ Status CommonMlaWeight<T>::PermuteQbRopeWeight(Tensor& last_q_b_rope_tensor, boo
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteKVaLoraWeight(Tensor& last_kv_a_lora_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string kv_a_lora_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_a_lora_proj" +
                                  (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -231,7 +232,7 @@ Status CommonMlaWeight<T>::PermuteKVaLoraWeight(Tensor& last_kv_a_lora_tensor, b
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteKVaRopeWeight(Tensor& last_kv_a_rope_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string kv_a_rope_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_a_rope_proj" +
                                  (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -242,7 +243,7 @@ Status CommonMlaWeight<T>::PermuteKVaRopeWeight(Tensor& last_kv_a_rope_tensor, b
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteKVbNopeWeight(Tensor& last_kv_b_nope_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string kv_b_nope_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_b_nope_proj" +
                                  (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -253,7 +254,7 @@ Status CommonMlaWeight<T>::PermuteKVbNopeWeight(Tensor& last_kv_b_nope_tensor, b
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteVHeadWeight(Tensor& last_v_head_tensor, bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string v_head_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.v_head_proj" +
                               (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -273,7 +274,6 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                                "empty_q_a_proj_tensor");
     Tensor& last_q_a_tensor = weights_map_["empty_q_a_proj_tensor"];
     PermuteQaWeight(last_q_a_tensor, is_weight_scale);
-    GetBlockManager()->FreeContiguous(last_q_a_tensor.GetBlockId());
     weights_map_.erase("empty_q_a_proj_tensor");
   }
 
@@ -284,7 +284,6 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                              "empty_q_b_nope_proj_tensor");
   Tensor& last_q_b_nope_tensor = weights_map_["empty_q_b_nope_proj_tensor"];
   PermuteQbNopeWeight(last_q_b_nope_tensor, is_weight_scale);
-  GetBlockManager()->FreeContiguous(last_q_b_nope_tensor.GetBlockId());
   weights_map_.erase("empty_q_b_nope_proj_tensor");
 
   // Permute q_b_rope_proj Weight
@@ -294,7 +293,6 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                              "empty_q_b_rope_proj_tensor");
   Tensor& last_q_b_rope_tensor = weights_map_["empty_q_b_rope_proj_tensor"];
   PermuteQbRopeWeight(last_q_b_rope_tensor, is_weight_scale);
-  GetBlockManager()->FreeContiguous(last_q_b_rope_tensor.GetBlockId());
   weights_map_.erase("empty_q_b_rope_proj_tensor");
 
   // Permute kv_a_lora_proj Weight
@@ -304,7 +302,6 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                              "empty_kv_a_lora_proj_tensor");
   Tensor& last_kv_a_lora_tensor = weights_map_["empty_kv_a_lora_proj_tensor"];
   PermuteKVaLoraWeight(last_kv_a_lora_tensor, is_weight_scale);
-  GetBlockManager()->FreeContiguous(last_kv_a_lora_tensor.GetBlockId());
   weights_map_.erase("empty_kv_a_lora_proj_tensor");
 
   // Permute kv_a_rope_proj Weight
@@ -314,7 +311,6 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                              "empty_kv_a_rope_proj_tensor");
   Tensor& last_kv_a_rope_tensor = weights_map_["empty_kv_a_rope_proj_tensor"];
   PermuteKVaRopeWeight(last_kv_a_rope_tensor, is_weight_scale);
-  GetBlockManager()->FreeContiguous(last_kv_a_rope_tensor.GetBlockId());
   weights_map_.erase("empty_kv_a_rope_proj_tensor");
 
   // Permute kv_b_nope_proj Weight
@@ -324,7 +320,6 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                              "empty_kv_b_nope_proj_tensor");
   Tensor& last_kv_b_nope_tensor = weights_map_["empty_kv_b_nope_proj_tensor"];
   PermuteKVbNopeWeight(last_kv_b_nope_tensor, is_weight_scale);
-  GetBlockManager()->FreeContiguous(last_kv_b_nope_tensor.GetBlockId());
   weights_map_.erase("empty_kv_b_nope_proj_tensor");
 
   // Permute v_head_proj Weight
@@ -334,14 +329,13 @@ Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
                                              "empty_v_head_proj_tensor");
   Tensor& last_v_head_tensor = weights_map_["empty_v_head_proj_tensor"];
   PermuteVHeadWeight(last_v_head_tensor, is_weight_scale);
-  GetBlockManager()->FreeContiguous(last_v_head_tensor.GetBlockId());
   weights_map_.erase("empty_v_head_proj_tensor");
   return Status();
 }
 
 template <typename T>
 void CommonMlaWeight<T>::ProcessWeights() {
-  // CommonWeight<T>::ProcessWeights(); //避免权重重复处理
+  // 避免权重重复处理
   if (model_config_.quant_config.is_fp8_blockwise) {
 #ifdef ENABLE_FP8
 #  ifdef ENABLE_FP8_TORCH

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <random>
 
+#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/cache_manager/cache_manager_factory.h"
 #include "ksana_llm/runtime/weight_instance.h"
 #include "ksana_llm/utils/singleton.h"

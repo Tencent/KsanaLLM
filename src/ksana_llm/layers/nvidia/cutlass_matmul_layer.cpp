@@ -52,16 +52,11 @@ Status CutlassMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
 
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    Tensor buffer_input_activation;
-    Tensor buffer_input_weight;
-    Tensor buffer_input_scales;
-    Tensor buffer_input_zeros;
-    Tensor buffer_output;
-    CreateTensor(buffer_input_activation, {max_m_, k}, DataType::TYPE_FP16, rank_, MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_weight, {k, n / 2}, DataType::TYPE_UINT8, rank_, MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_scales, {k / groupsize_, n}, DataType::TYPE_FP16, rank_, MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_zeros, {k / groupsize_, n}, DataType::TYPE_FP16, rank_, MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_output, {max_m_, n}, DataType::TYPE_FP16, rank_, MemoryDevice::MEMORY_DEVICE);
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_m_, k}, rank_);
+    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_UINT8, {k, n / 2}, rank_);
+    Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {k / groupsize_, n}, rank_);
+    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {k / groupsize_, n}, rank_);
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_m_, n}, rank_);
 
     void* zeros_ptr = buffer_input_zeros.GetPtr<void>();
     if (model_config_.quant_config.method == QUANT_GPTQ) {
@@ -92,12 +87,6 @@ Status CutlassMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
       }
       cutlass_config_map_[m] = best_config_index;
     }
-
-    DestroyTensor(buffer_input_activation, rank_);
-    DestroyTensor(buffer_input_weight, rank_);
-    DestroyTensor(buffer_input_scales, rank_);
-    DestroyTensor(buffer_input_zeros, rank_);
-    DestroyTensor(buffer_output, rank_);
 
     auto end_time = std::chrono::high_resolution_clock::now();
     auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);

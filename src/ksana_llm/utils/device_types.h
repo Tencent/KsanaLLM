@@ -186,6 +186,9 @@ size_t GetTypeSize(DataType dtype);
 // The memory device.
 enum MemoryDevice { MEMORY_HOST, MEMORY_DEVICE };
 
+// The memory location.
+enum MemoryLocation { LOCATION_UNKNOWN, LOCATION_HOST, LOCATION_DEVICE };
+
 // A dummy class used as a real defined class.
 struct DummyClass {};
 

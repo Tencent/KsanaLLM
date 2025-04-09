@@ -4,7 +4,7 @@
 
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
 
-#include "ksana_llm/utils/common_tensor.h"
+#include "ksana_llm/utils/tensor.h"
 
 namespace ksana_llm {
 
@@ -180,7 +180,7 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
   const size_t context_tokens = forwarding_context_.model_input_->input_ids_cpu.size() - decode_tokens;
   prefill_hidden_buffer_1.shape[0] = context_tokens;
   decode_hidden_buffer_1.shape[0] = decode_tokens;
-  decode_hidden_buffer_1.refer_ptr = decode_hidden_buffer_1.GetPtr<void>() + prefill_hidden_buffer_1.GetTotalBytes();
+  decode_hidden_buffer_1.data_ptr = decode_hidden_buffer_1.GetPtr<void>() + prefill_hidden_buffer_1.GetTotalBytes();
   // 已经统一输入到prefill_hidden_buffer_1和decode_hidden_buffer_1
 
   /*
@@ -190,7 +190,7 @@ Status MultiHeadLatentAttention<T>::Forward(const std::vector<Tensor>& attention
   mla_buffers_.prefill_q_buffer_[0] = mla_buffers_.q_buffer_[0];
   mla_buffers_.prefill_q_buffer_[0].shape = {context_tokens, head_num_per_tp_ * qk_nope_head_dim_};
   mla_buffers_.decode_q_buffer_[0] = mla_buffers_.q_buffer_[0];
-  mla_buffers_.decode_q_buffer_[0].refer_ptr =
+  mla_buffers_.decode_q_buffer_[0].data_ptr =
       mla_buffers_.decode_q_buffer_[0].GetPtr<void>() + mla_buffers_.prefill_q_buffer_[0].GetTotalBytes();
   KLLM_LOG_DEBUG << "prefill_q_buffer_[0].shape " << Vector2Str(mla_buffers_.prefill_q_buffer_[0].shape);
   KLLM_LOG_DEBUG << "prefill " << context_tokens << " decode " << decode_tokens;

@@ -48,9 +48,8 @@ TEST(TensorTest, CommonTest) {
   Tensor tensor_with_refer_ptr_on_dev;
   Tensor output_data;
 
-  STATUS_CHECK_FAILURE(CreateTensor(tensor_with_block_id_on_host, {ELEM_NUM}, TYPE_INT32, RANK, MEMORY_HOST));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(tensor_with_refer_ptr_on_host, {ELEM_NUM}, TYPE_INT32, RANK, MEMORY_HOST, src_data.data()));
+  tensor_with_block_id_on_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {ELEM_NUM}, RANK);
+  tensor_with_refer_ptr_on_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {ELEM_NUM}, RANK, src_data.data());
   for (size_t src_idx = 0; src_idx < src_data.size(); ++src_idx) {
     EXPECT_EQ(tensor_with_refer_ptr_on_host.GetPtr<int32_t>()[src_idx], src_data[src_idx]);
   }
@@ -59,19 +58,17 @@ TEST(TensorTest, CommonTest) {
   for (size_t src_idx = 0; src_idx < src_data.size(); ++src_idx) {
     EXPECT_EQ(tensor_with_block_id_on_host.GetPtr<int32_t>()[src_idx], src_data[src_idx]);
   }
-  STATUS_CHECK_FAILURE(DestroyTensor(tensor_with_refer_ptr_on_host, RANK));
-  STATUS_CHECK_FAILURE(DestroyTensor(tensor_with_block_id_on_host, RANK));
 
-  STATUS_CHECK_FAILURE(CreateTensor(tensor_with_block_id_on_dev, {ELEM_NUM}, TYPE_INT32, RANK, MEMORY_DEVICE));
+  tensor_with_block_id_on_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {ELEM_NUM}, RANK);
   MemcpyAsync(tensor_with_block_id_on_dev.GetPtr<int32_t>(), src_data.data(),
               tensor_with_block_id_on_dev.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, context->GetH2DStreams()[RANK]);
   StreamSynchronize(context->GetH2DStreams()[RANK]);
-  STATUS_CHECK_FAILURE(CreateTensor(tensor_with_refer_ptr_on_dev, {ELEM_NUM}, TYPE_INT32, RANK, MEMORY_DEVICE,
-                                    tensor_with_block_id_on_dev.GetPtr<int32_t>()));
+  tensor_with_refer_ptr_on_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {ELEM_NUM}, RANK,
+                                        tensor_with_block_id_on_dev.GetPtr<int32_t>());
   MemcpyAsync(tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(), tensor_with_block_id_on_dev.GetPtr<int32_t>(),
               tensor_with_refer_ptr_on_dev.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context->GetD2DStreams()[RANK]);
   StreamSynchronize(context->GetD2DStreams()[RANK]);
-  STATUS_CHECK_FAILURE(CreateTensor(output_data, {ELEM_NUM}, TYPE_INT32, RANK, MEMORY_HOST));
+  output_data = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {ELEM_NUM}, RANK);
   MemcpyAsync(output_data.GetPtr<int32_t>(), tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(),
               tensor_with_refer_ptr_on_dev.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, context->GetD2HStreams()[RANK]);
   StreamSynchronize(context->GetD2HStreams()[RANK]);
@@ -79,11 +76,6 @@ TEST(TensorTest, CommonTest) {
     EXPECT_EQ(output_data.GetPtr<int32_t>()[src_idx], src_data[src_idx]);
   }
   EXPECT_EQ(tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(), tensor_with_block_id_on_dev.GetPtr<int32_t>());
-  STATUS_CHECK_FAILURE(DestroyTensor(output_data, RANK));
-  STATUS_CHECK_FAILURE(DestroyTensor(tensor_with_refer_ptr_on_dev, RANK));
-  STATUS_CHECK_FAILURE(DestroyTensor(tensor_with_block_id_on_dev, RANK));
-  STATUS_CHECK_FAILURE(DestroyTensor(tensor_with_block_id_on_host, RANK));
-  STATUS_CHECK_FAILURE(DestroyTensor(tensor_with_refer_ptr_on_host, RANK));
 }
 
 }  // namespace ksana_llm

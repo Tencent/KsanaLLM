@@ -72,7 +72,7 @@ void BaseAllocator::PreAllocateBlocks() {
     } else {
       AllocateMemory(&memory_ptr, allocator_config_.block_size);
     }
-    MemoryBlock block = {block_id, allocator_config_.block_size, 0, allocator_config_.device, memory_ptr};
+    MemoryBlock block = {memory_ptr};
     free_blocks_.insert({block_id, block});
   }
 }
@@ -131,7 +131,7 @@ Status BaseAllocator::AllocateContiguous(size_t size, int& block_id) {
   AllocateMemory(&memory_ptr, size);
 
   block_id = id_generator_.Gen();
-  MemoryBlock block = {block_id, size, 0, allocator_config_.device, memory_ptr};
+  MemoryBlock block = {memory_ptr};
   used_contiguous_.insert({block_id, block});
 
   return Status();

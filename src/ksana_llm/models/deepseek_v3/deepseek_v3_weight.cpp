@@ -22,7 +22,7 @@ Status DeepSeekV3Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLo
                                                 std::vector<std::string>& custom_name_list) {
   CommonMoeWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
   CommonMlaWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   return Status();
 }
 
@@ -118,7 +118,6 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
         Tensor quant_w_uv_o_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_uv_o_name);
         for (auto it = weights_map_.begin(); it != weights_map_.end();) {
           if (it->first.find(is_dequant) != std::string::npos) {
-            GetBlockManager()->FreeContiguous(it->second.GetBlockId());
             it = weights_map_.erase(it);
           } else {
             ++it;

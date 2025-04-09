@@ -66,11 +66,6 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
     const size_t posible_n = max_n_;
     const size_t posible_k = max_k_;
 
-    Tensor buffer_input_activation;
-    Tensor buffer_input_weight;
-    Tensor buffer_input_scales;
-    Tensor buffer_input_zeros;
-    Tensor buffer_output;
     // 使用find方法安全地访问映射表，并添加错误处理
     auto activation_type_it = MacheteTypeIdToDataType.find(activation_type_id);
     if (activation_type_it == MacheteTypeIdToDataType.end()) {
@@ -92,15 +87,15 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
 
     // 复用已经查找到的activation_type结果
     DataType buffer_output_type = buffer_input_activation_type;
-    CreateTensor(buffer_input_activation, {max_m_, posible_k}, buffer_input_activation_type, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_weight, {posible_k / pack_factor, posible_n}, DataType::TYPE_INT32, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_scales, {posible_k / groupsize_, posible_n}, buffer_input_scales_type, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_zeros, {posible_k / groupsize_, posible_n}, buffer_input_zeros_type, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_output, {max_m_, posible_n}, buffer_output_type, rank_, MemoryDevice::MEMORY_DEVICE);
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type, {max_m_, posible_k},
+                                   rank_);
+    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
+                               {posible_k / pack_factor, posible_n}, rank_);
+    Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, buffer_input_scales_type,
+                               {posible_k / groupsize_, posible_n}, rank_);
+    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, buffer_input_zeros_type,
+                              {posible_k / groupsize_, posible_n}, rank_);
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_m_, posible_n}, rank_);
 
     for (std::string curr_schedule : schedules) {                        // 遍历所有schedule
       for (size_t posible_m = 1; posible_m < max_m_ + 1; posible_m++) {  // 遍历所有m
@@ -124,12 +119,6 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
         max_ws_bytes = std::max(max_ws_bytes, static_cast<size_t>(current_workspace_size));
       }
     }
-
-    DestroyTensor(buffer_input_activation, rank_);
-    DestroyTensor(buffer_input_weight, rank_);
-    DestroyTensor(buffer_input_scales, rank_);
-    DestroyTensor(buffer_input_zeros, rank_);
-    DestroyTensor(buffer_output, rank_);
 
     KLLM_LOG_INFO << fmt::format("Machete workspace size: {}", max_ws_bytes);
 
@@ -161,13 +150,6 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
     const size_t posible_n = max_n_;
     const size_t posible_k = max_k_;
 
-    // 开辟空间
-    Tensor buffer_input_activation;
-    Tensor buffer_input_weight;
-    Tensor buffer_input_scales;
-    Tensor buffer_input_zeros;
-    Tensor buffer_output;
-
     auto activation_type_it = MacheteTypeIdToDataType.find(activation_type_id);
     if (activation_type_it == MacheteTypeIdToDataType.end()) {
       KLLM_THROW(fmt::format("Unsupported activation type ID: {}", activation_type_id));
@@ -188,15 +170,15 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
 
     DataType buffer_output_type = buffer_input_activation_type;
 
-    CreateTensor(buffer_input_activation, {max_m_, posible_k}, buffer_input_activation_type, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_weight, {posible_k / pack_factor, posible_n}, DataType::TYPE_INT32, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_scales, {posible_k / groupsize_, posible_n}, buffer_input_scales_type, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_input_zeros, {posible_k / groupsize_, posible_n}, buffer_input_zeros_type, rank_,
-                 MemoryDevice::MEMORY_DEVICE);
-    CreateTensor(buffer_output, {max_m_, posible_n}, buffer_output_type, rank_, MemoryDevice::MEMORY_DEVICE);
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type, {max_m_, posible_k},
+                                   rank_);
+    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
+                               {posible_k / pack_factor, posible_n}, rank_);
+    Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, buffer_input_scales_type,
+                               {posible_k / groupsize_, posible_n}, rank_);
+    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, buffer_input_zeros_type,
+                              {posible_k / groupsize_, posible_n}, rank_);
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_m_, posible_n}, rank_);
 
     // 获取所有的可能schedule
     std::vector<std::string> schedules = GetMacheteSupportedSchedules(
@@ -273,12 +255,6 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
       }
       machete_schedule_map_[posible_m] = best_schedule_string;
     }
-
-    DestroyTensor(buffer_input_activation, rank_);
-    DestroyTensor(buffer_input_weight, rank_);
-    DestroyTensor(buffer_input_scales, rank_);
-    DestroyTensor(buffer_input_zeros, rank_);
-    DestroyTensor(buffer_output, rank_);
 
     auto end_profile_time = std::chrono::high_resolution_clock::now();
     auto duration_profile_ms =

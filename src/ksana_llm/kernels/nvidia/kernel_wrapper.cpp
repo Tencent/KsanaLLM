@@ -204,12 +204,22 @@ INVOKE_MOE_GEMM_CONFIG_PROFILE(__nv_bfloat16);
 
 void SaveTorchTensor(const torch::Tensor& tensor, std::string file) {
   auto c_tensor = tensor.contiguous();
-  Tensor(MEMORY_DEVICE, GetDataTypeFromTorchType(c_tensor.scalar_type()), c_tensor.sizes().vec(), c_tensor.data_ptr())
-      .SaveToFile(file);
+
+  std::vector<size_t> shape;
+  std::transform(c_tensor.sizes().vec().begin(), c_tensor.sizes().vec().end(), shape.begin(),
+                 [](int64_t val) { return static_cast<size_t>(val); });
+
+  int device_id;
+  GetDevice(&device_id);
+  Tensor(MemoryLocation::LOCATION_DEVICE, GetDataTypeFromTorchType(c_tensor.scalar_type()), shape, device_id,
+         c_tensor.data_ptr())
+      .SaveToNpyFile(file);
 }
 
 void SaveVoidPtr(void* data_ptr, std::vector<size_t> shape, std::string file, const DataType& data_type) {
-  Tensor(MEMORY_DEVICE, data_type, shape, data_ptr).SaveToFile(file);
+  int device_id;
+  GetDevice(&device_id);
+  Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape, device_id, data_ptr).SaveToNpyFile(file);
 }
 
 // Adapted from

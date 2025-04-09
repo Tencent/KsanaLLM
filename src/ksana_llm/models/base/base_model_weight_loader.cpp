@@ -75,8 +75,7 @@ bool BaseModelWeightLoader::CheckAllWeightsExist(const std::unordered_map<std::s
 }
 
 Status BaseModelWeightLoader::CopyHostTensorToDevice(const Tensor host_tensor, int dev_rank, Tensor& dev_tensor) {
-  STATUS_CHECK_RETURN(
-      CreateTensor(dev_tensor, host_tensor.shape, host_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE));
+  dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_tensor.dtype, host_tensor.shape, dev_rank);
 
   MemcpyAsync(dev_tensor.GetPtr<void>(), host_tensor.GetPtr<void>(), host_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
               context_->GetMemoryManageStreams()[dev_rank]);
@@ -120,8 +119,8 @@ Status BaseModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataTyp
 
   input_tensor.dtype = new_dtype;
   if (GetTypeSize(new_dtype) > GetTypeSize(input_tensor.dtype)) {
-    GetBlockManager()->FreeContiguous(input_tensor.block_id);
-    CreateTensor(input_tensor, input_tensor.shape, new_dtype, dev_rank, MemoryDevice::MEMORY_DEVICE, nullptr);
+    input_tensor.Reset();
+    input_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
   }
 
   // Sync before torch operation.

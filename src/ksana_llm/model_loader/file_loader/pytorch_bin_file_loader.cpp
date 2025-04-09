@@ -112,8 +112,7 @@ Status PytorchBinFileLoader::LoadModelWeights(const std::vector<std::string>& we
     // Get dtype
     DataType tensor_dtype = GetTensorDataType(torch_tensor.scalar_type());
 
-    Tensor weight_tensor;
-    CreateTensor(weight_tensor, tensor_shape, tensor_dtype, 0, MemoryDevice::MEMORY_HOST, nullptr);
+    Tensor weight_tensor = Tensor(MemoryLocation::LOCATION_HOST, tensor_dtype, tensor_shape);
 
     memcpy(weight_tensor.GetPtr<void>(), torch_tensor.data_ptr(), weight_tensor.GetTotalBytes());
     result[weight_name] = weight_tensor;

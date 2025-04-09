@@ -57,46 +57,40 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   }
 
   // The "2" is necessary because both the multi-token and single-token operations require starting from index 0.
-  STATUS_CHECK_FAILURE(CreateTensor(kv_cache_offset_tensor, {max_batch_size_ + 2}, TYPE_INT32, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(input_ids, {max_token_num_}, TYPE_INT32, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(kv_list, {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2},
-                                    TYPE_POINTER, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(kv_cache_buffer,
-                   {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len + 511) / 512),
-                    static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
-                   TYPE_FP32, rank_, MEMORY_DEVICE));
+  kv_cache_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 2}, rank_);
+  input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_}, rank_);
+  kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
+                   {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2}, rank_);
+  kv_cache_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                           {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len + 511) / 512),
+                            static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
+                           rank_);
 
-  STATUS_CHECK_FAILURE(
-      CreateTensor(input_offset_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(prefill_q_offset_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(input_length_int32_tensor, {max_batch_size_}, TYPE_INT32, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(rotary_embedding_pos, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(rotary_embedding_mask, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(flexible_rotary_embedding_pos, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(flexible_rotary_embedding_mask, {max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(input_prefix_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(flexible_offset_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(logits_idx_uint64_tensor, {max_batch_size_}, TYPE_UINT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(nextn_hidden_idx_uint64_tensor, {max_token_num_}, TYPE_UINT64, rank_, MEMORY_DEVICE));
+  input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
+  prefill_q_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
+  input_length_int32_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_}, rank_);
+  rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+  rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+  flexible_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+  flexible_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+  input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
+  flexible_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
+  logits_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_}, rank_);
+  nextn_hidden_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_token_num_}, rank_);
 
-  STATUS_CHECK_FAILURE(CreateTensor(cpu_input_refit_tensor.pos_pair_tensor, {input_ids.shape[0], 2}, TYPE_INT64, rank_,
-                                    MemoryDevice::MEMORY_HOST));
-  STATUS_CHECK_FAILURE(CreateTensor(cpu_input_refit_tensor.emb_fp32_ptr_tensor, input_ids.shape, TYPE_POINTER, rank_,
-                                    MemoryDevice::MEMORY_HOST));
-  STATUS_CHECK_FAILURE(CreateTensor(dst_flexible_kv_cache_tensor, {max_token_num_ * max_batch_size_}, TYPE_POINTER,
-                                    rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(src_flexible_kv_cache_tensor, {max_token_num_ * max_batch_size_}, TYPE_POINTER,
-                                    rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(dst_flexible_token_idx_tensor, {max_token_num_ * max_batch_size_}, TYPE_INT32,
-                                    rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(src_flexible_token_idx_tensor, {max_token_num_ * max_batch_size_}, TYPE_INT32,
-                                    rank_, MEMORY_DEVICE));
+  cpu_input_refit_tensor.pos_pair_tensor =
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {input_ids.shape[0], 2}, rank_);
+  cpu_input_refit_tensor.emb_fp32_ptr_tensor =
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER, input_ids.shape, rank_);
+  dst_flexible_kv_cache_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num_ * max_batch_size_}, rank_);
+  src_flexible_kv_cache_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num_ * max_batch_size_}, rank_);
+  dst_flexible_token_idx_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_batch_size_}, rank_);
+  src_flexible_token_idx_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_batch_size_}, rank_);
+
 #ifdef ENABLE_CUDA
   // 为MLA元数据分配内存
   if (model_config_.mla_config.kv_lora_rank > 0) {
@@ -105,10 +99,10 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
     size_t tile_scheduler_metadata_tensor_num =
         flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
     KLLM_LOG_INFO << "num_sm_parts: " << flash_mla_workspace_map.num_sm_parts;
-    STATUS_CHECK_FAILURE(CreateTensor(tile_scheduler_metadata_tensor, {tile_scheduler_metadata_tensor_num}, TYPE_INT32,
-                                      rank_, MEMORY_DEVICE));
+    tile_scheduler_metadata_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tile_scheduler_metadata_tensor_num}, rank_);
     // 目前仅仅用在decode阶段，所以只需要分配一个batch的内存即可
-    STATUS_CHECK_FAILURE(CreateTensor(num_splits_tensor, {max_batch_size_ + 1}, TYPE_INT32, rank_, MEMORY_DEVICE));
+    num_splits_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
   }
 #endif
 
@@ -149,44 +143,40 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
   GetBlockManager()->SetDeviceId(rank);
-  STATUS_CHECK_FAILURE(
-      CreateTensor(seq_len_host, {static_cast<uint64_t>(max_batch_size_)}, TYPE_INT32, rank, MEMORY_HOST));
-  STATUS_CHECK_FAILURE(CreateTensor(layers_slot_mapping,
-                                    {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_token_num_)},
-                                    TYPE_INT32, rank, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(layers_block_table,
-                   {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_batch_size_ * max_block_num)},
-                   TYPE_INT32, rank, MEMORY_DEVICE));
+  seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size_)}, rank);
+  layers_slot_mapping =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+             {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_token_num_)}, rank);
+  layers_block_table =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+             {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
   void* cur_rank_block_base_ptr = GetBlockManager()->GetBlockBasePtr();
   void* k_cache_base_ptr = cur_rank_block_base_ptr;
   void* v_cache_base_ptr = cur_rank_block_base_ptr + (block_size_ / 2);
   // https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/developmentguide/acce/ascendtb/ascendtb_01_0070.html
   // k/v_cache_blocks_base only support float16
-  STATUS_CHECK_FAILURE(CreateTensor(
-      k_cache_blocks_base, {1, model_config.block_token_num, model_config.head_num, model_config.size_per_head},
-      TYPE_FP16, rank, MEMORY_DEVICE, k_cache_base_ptr));
-  STATUS_CHECK_FAILURE(CreateTensor(
-      v_cache_blocks_base, {1, model_config.block_token_num, model_config.head_num, model_config.size_per_head},
-      TYPE_FP16, rank, MEMORY_DEVICE, v_cache_base_ptr));
+  k_cache_blocks_base =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+             {1, model_config.block_token_num, model_config.head_num, model_config.size_per_head}, rank);
+  v_cache_blocks_base =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+             {1, model_config.block_token_num, model_config.head_num, model_config.size_per_head}, rank);
   // 0: layers_slot_mapping_dim_1, 1: max_num_blocks_per_query
-  STATUS_CHECK_FAILURE(CreateTensor(atb_attention_attr, {2}, TYPE_UINT64, rank, MEMORY_HOST));
-  STATUS_CHECK_FAILURE(CreateTensor(last_token_index_tensor, {max_batch_size_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(kv_cache_ptrs_tensor, {static_cast<uint64_t>(max_batch_size_ * max_block_num)},
-                                    TYPE_POINTER, rank_, MEMORY_HOST));
+  atb_attention_attr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2}, rank);
+  last_token_index_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_batch_size_}, rank_);
+  kv_cache_ptrs_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER,
+                                {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank_);
 #endif
 
   // Create buffer forenable_blocked_multi_token_forwarding_kv.
-  STATUS_CHECK_FAILURE(CreateTensor(multi_token_request_block_table,
-                                    {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, TYPE_INT32, rank,
-                                    MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(single_token_request_block_table,
-                                    {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, TYPE_INT32, rank,
-                                    MEMORY_DEVICE));
-  STATUS_CHECK_FAILURE(CreateTensor(layer_kv_cache_ptr_tensor, {1 + static_cast<uint64_t>(layer_num_on_node_ * 2)},
-                                    TYPE_INT64, rank, MEMORY_HOST));
-  STATUS_CHECK_FAILURE(
-      CreateTensor(input_without_prefix_uint64_tensor, {max_batch_size_ + 1}, TYPE_UINT64, rank_, MEMORY_DEVICE));
+  multi_token_request_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                           {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
+  single_token_request_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                            {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
+  layer_kv_cache_ptr_tensor =
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<uint64_t>(layer_num_on_node_ * 2)}, rank);
+  input_without_prefix_uint64_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
 
   // For contiguous memory.
   multi_token_cpu_rotary_pos_.resize(max_token_num_);
@@ -196,38 +186,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 }
 
 ModelInput::~ModelInput() {
-  STATUS_CHECK_FAILURE(DestroyTensor(input_ids, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(input_offset_uint64_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(prefill_q_offset_uint64_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(input_length_int32_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(input_prefix_uint64_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(logits_idx_uint64_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(nextn_hidden_idx_uint64_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(rotary_embedding_pos, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(rotary_embedding_mask, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_buffer, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(kv_cache_offset_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(kv_list, rank_));
-  // 销毁MLA元数据张量
-  if (model_config_.mla_config.kv_lora_rank > 0) {
-    STATUS_CHECK_FAILURE(DestroyTensor(tile_scheduler_metadata_tensor, rank_));
-    STATUS_CHECK_FAILURE(DestroyTensor(num_splits_tensor, rank_));
-  }
-  DestroyVLTensors();
-
-#ifdef ENABLE_ACL
-  STATUS_CHECK_FAILURE(DestroyTensor(k_cache_blocks_base, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(v_cache_blocks_base, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(layers_slot_mapping, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(layers_block_table, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(last_token_index_tensor, rank_));
-#endif
-
-  STATUS_CHECK_FAILURE(DestroyTensor(multi_token_request_block_table, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(single_token_request_block_table, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(input_without_prefix_uint64_tensor, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(layer_kv_cache_ptr_tensor, rank_));
-
   EventDestroy(kvcache_offset_event);
   EventDestroy(rotary_embedding_event);
   EventDestroy(input_ids_event);
@@ -236,23 +194,13 @@ ModelInput::~ModelInput() {
 void ModelInput::CreateVLTensors() {
   max_token_num_ = model_config_.max_scheduler_token_num;
   if (model_config_.type == "qwen2_vl") {
-    STATUS_CHECK_FAILURE(CreateTensor(mrotary_embedding_pos, {3, max_token_num_}, TYPE_INT64, rank_, MEMORY_DEVICE));
-    STATUS_CHECK_FAILURE(CreateTensor(mrotary_section_tensor, {3}, TYPE_INT32, rank_, MEMORY_DEVICE));
+    mrotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, max_token_num_}, rank_);
+    mrotary_section_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3}, rank_);
     MemcpyAsync(mrotary_section_tensor.GetPtr<void>(), model_config_.rope_scaling_factor_config.mrope_section.data(),
                 3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
   }
   if (model_config_.type == "internlmxcomposer2") {
-    STATUS_CHECK_FAILURE(CreateTensor(im_mask, {max_token_num_}, TYPE_FP16, rank_, MEMORY_DEVICE));
-  }
-}
-
-void ModelInput::DestroyVLTensors() {
-  if (model_config_.type == "qwen2_vl") {
-    STATUS_CHECK_FAILURE(DestroyTensor(mrotary_embedding_pos, rank_));
-    STATUS_CHECK_FAILURE(DestroyTensor(mrotary_section_tensor, rank_));
-  }
-  if (model_config_.type == "internlmxcomposer2") {
-    STATUS_CHECK_FAILURE(DestroyTensor(im_mask, rank_));
+    im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_token_num_}, rank_);
   }
 }
 
@@ -740,16 +688,14 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     void* cur_rank_block_base_ptr = GetBlockManager()->GetBlockBasePtr();
     void* k_cache_base_ptr = cur_rank_block_base_ptr;
     void* v_cache_base_ptr = cur_rank_block_base_ptr + (block_size_ / 2);
-    STATUS_CHECK_FAILURE(
-        CreateTensor(k_cache_blocks_base,
-                     {GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_,
-                      model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
-                     TYPE_FP16, rank_, MEMORY_DEVICE, k_cache_base_ptr));
-    STATUS_CHECK_FAILURE(
-        CreateTensor(v_cache_blocks_base,
-                     {GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_,
-                      model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
-                     TYPE_FP16, rank_, MEMORY_DEVICE, v_cache_base_ptr));
+    k_cache_blocks_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                                 {GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_,
+                                  model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
+                                 rank_, k_cache_base_ptr);
+    v_cache_blocks_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                                 {GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_,
+                                  model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
+                                 rank_, v_cache_base_ptr);
   }
 
   uint32_t batch_size = forward_reqs.size();

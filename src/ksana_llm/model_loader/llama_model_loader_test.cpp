@@ -114,7 +114,7 @@ TEST_F(LlamaModelLoaderTest, TestLlamaModelWeightLoader) {
       EXPECT_TRUE(false);
     }
 
-    ModelWeightLoader weight_loader(nullptr, context_);
+    ModelWeightLoader weight_loader(Singleton<Environment>::GetInstance(), context_);
     std::vector<std::shared_ptr<ModelWeight>> dev_weights;
 
     // Get config first.
@@ -149,7 +149,7 @@ TEST_F(LlamaModelLoaderTest, TestLlamaModelWeightLoader) {
 
         std::filesystem::path tensor_data_file = rank_dump_path;
         tensor_data_file /= weight_name + ".npy";
-        weight_tensor.SaveToFile(tensor_data_file);
+        weight_tensor.SaveToNpyFile(tensor_data_file);
       }
     }
 

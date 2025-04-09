@@ -35,9 +35,7 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
     atb_cast_op_executor.SetOperation(cast_op);
     int32_t rank = GetBlockManager()->GetDeviceId();
     reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
-    int block_id = -1;
-    GetBlockManager()->AllocateContiguous(tensor.GetTotalBytes(), block_id);
-    Tensor tmp_tensor(MemoryDevice::MEMORY_DEVICE, target_dtype, tensor.shape, block_id);
+    Tensor tmp_tensor(MemoryLocation::LOCATION_DEVICE, target_dtype, tensor.shape, rank);
     atb_cast_op_executor.ResetVariantPack();
     atb_cast_op_executor.SetInputTensor(tensor.GetPtr<void>(), tensor.shape, static_cast<aclDataType>(tensor.dtype));
     atb_cast_op_executor.SetOutputTensor(tmp_tensor.GetPtr<void>(), tensor.shape,
@@ -45,7 +43,6 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
     atb_cast_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
     StreamSynchronize(stream);
     Memcpy(tensor.GetPtr<void>(), tmp_tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
-    GetBlockManager()->FreeContiguous(block_id);
     tensor.dtype = target_dtype;
   } else {
     // NOTE(karlluo): dtype same will skip cast
@@ -92,7 +89,7 @@ Status ArgMaxATBExecutor<T>::Init(const int rank, const size_t max_batch_size) {
 
   atb_argmax_op_executor_.SetOperation(argmax_op);
   atb_cast_op_executor_.SetOperation(cast_op);
-  STATUS_CHECK_FAILURE(CreateTensor(internal_tensor_, {max_batch_size}, DataType::TYPE_INT32, rank, MEMORY_DEVICE));
+  internal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {max_batch_size}, rank);
   return Status();
 }
 

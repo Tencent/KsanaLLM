@@ -89,21 +89,6 @@ Status ModelWeightLoader::LoadWeights(std::shared_ptr<BaseModelConfig>& model_co
       process_weight_tasks[i].get();
       dev_weights[i]->weights_map_.insert(dev_model_weights[i].begin(), dev_model_weights[i].end());
     }
-
-    // Destroy host weight of this file.
-    for (auto& [weight_name, weight_tensor] : host_model_weights) {
-      bool found = false;
-      for (size_t i = 0; i < left_host_weights.size(); ++i) {
-        if (left_host_weights[i].find(weight_name) != left_host_weights[i].end()) {
-          found = true;
-          break;
-        }
-      }
-
-      if (!found) {
-        GetBlockManager()->FreeHostContiguous(weight_tensor.block_id);
-      }
-    }
   }
 
   return Status();

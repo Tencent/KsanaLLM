@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <unordered_set>
 
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/ret_code.h"
 
@@ -117,8 +118,7 @@ Status PytorchSafetensorFileLoader::LoadModelWeights(const std::vector<std::stri
 
     DataType tensor_dtype = GetTensorDataType(tensor_data["dtype"]);
 
-    Tensor weight_tensor;
-    CreateTensor(weight_tensor, tensor_shape, tensor_dtype, 0, MemoryDevice::MEMORY_HOST, nullptr);
+    Tensor weight_tensor = Tensor(MemoryLocation::LOCATION_HOST, tensor_dtype, tensor_shape);
     safetensors_file_.read(weight_tensor.GetPtr<char>(), tensor_size);
     result[weight_name] = weight_tensor;
   }

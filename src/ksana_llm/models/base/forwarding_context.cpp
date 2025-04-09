@@ -90,7 +90,7 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
 
   model_input_ = std::make_shared<ModelInput>(model_config, rank_, context_);
 
-  STATUS_CHECK_FAILURE(CreateTensor(attn_ctx_.flag_tensor, {1}, TYPE_BOOL, rank_, MemoryDevice::MEMORY_HOST));
+  attn_ctx_.flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1}, rank_);
 
   model_output_ = std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
                                                 max_token_num * hidden_units, weight_type);

@@ -8,21 +8,20 @@ namespace ksana_llm {
 
 template <typename T>
 HunyuanLargeWeight<T>::HunyuanLargeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : CommonWeight<T>(model_config, rank, context),
-      CommonMoeWeight<T>(model_config, rank, context) {}
+    : CommonWeight<T>(model_config, rank, context), CommonMoeWeight<T>(model_config, rank, context) {}
 
 template <typename T>
 Status HunyuanLargeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                                   std::vector<std::string>& weight_name_list,
                                                   std::vector<std::string>& custom_name_list) {
   CommonMoeWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   return Status();
 }
 
 template <typename T>
 Status HunyuanLargeWeight<T>::PermuteQueryWeight(Tensor& last_q_proj_tensor, const int num_layer) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (int layer_idx = 0; layer_idx < num_layer; ++layer_idx) {
     if (model_config_.cla_share_factor != 0 && (layer_idx % model_config_.cla_share_factor == 0)) continue;
     std::string gating_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.q_proj.weight";
@@ -41,7 +40,6 @@ void HunyuanLargeWeight<T>::ProcessWeights() {
     tensor_manager_->CreateTensorWithSameShape("model.layers.1.self_attn.q_proj.weight", "empty_q_proj_tensor");
     Tensor& last_q_proj_tensor = weights_map_["empty_q_proj_tensor"];
     PermuteQueryWeight(last_q_proj_tensor, num_layers);
-    GetBlockManager()->FreeContiguous(last_q_proj_tensor.GetBlockId());
     weights_map_.erase("empty_q_proj_tensor");
   }
 

@@ -345,8 +345,7 @@ Status GGUFFileLoader::LoadModelWeights(const std::vector<std::string>& weight_n
       }
       KLLM_LOG_DEBUG << "Load weight tensor name " << tensor_info.name;
 
-      Tensor weight_tensor;
-      CreateTensor(weight_tensor, tensor_info.dims, tensor_info.data_type, 0, MemoryDevice::MEMORY_HOST, nullptr);
+      Tensor weight_tensor = Tensor(MemoryLocation::LOCATION_HOST, tensor_info.data_type, tensor_info.dims);
 
       std::string weight_name = tensor_info.name;
       memcpy(weight_tensor.GetPtr<void>(), weights_buffer + tensor_info.offset, weight_tensor.GetTotalBytes());

@@ -9,18 +9,6 @@ namespace ksana_llm {
 
 // The memory block information.
 struct MemoryBlock {
-  // block id, unique in global.
-  int64_t block_id;
-
-  // block size, in bytes.
-  size_t block_size;
-
-  // The reference count of current block.
-  size_t ref_count = 0;
-
-  // /The device of this block, CPU or GPU or NPU.
-  MemoryDevice device;
-
   // The physical address of this block.
   void *address = nullptr;
 };

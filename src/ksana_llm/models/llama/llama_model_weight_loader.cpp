@@ -10,6 +10,7 @@
 
 #include "ksana_llm/models/base/model_arch.h"
 #include "ksana_llm/models/base/model_format.h"
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/logger.h"
 
 #include "ksana_llm/kernels/trans_layout.h"
@@ -120,10 +121,9 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
           3 * static_cast<size_t>(DivRoundUp(host_weight_tensor.shape[0], context_->GetTensorParallelSize())),
           host_weight_tensor.shape[1]};
 
-      Tensor dev_tensor;
-      Tensor qkv_dev_tensor;
-      CreateTensor(dev_tensor, qkv_slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
-      CreateTensor(qkv_dev_tensor, qkv_slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, qkv_slice_shape, dev_rank);
+      Tensor qkv_dev_tensor =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, qkv_slice_shape, dev_rank);
 
       size_t slice_offset = (qkv_dev_tensor.GetTotalBytes() / 3) * dev_rank;
       size_t slice_bytes = qkv_dev_tensor.GetTotalBytes() / 3;
@@ -154,7 +154,6 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
       processed_weights.insert(qkv_weight_name_prefix + "k_proj.weight");
       processed_weights.insert(qkv_weight_name_prefix + "v_proj.weight");
 
-      DestroyTensor(qkv_dev_tensor, dev_rank);
       continue;
     }
 
@@ -171,17 +170,15 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
     }
 
     if (CheckWeightNameMatched(file_weight_name, {"self_attn.o_proj.weight", "mlp.down_proj.weight"}, false)) {
-      Tensor full_dev_tensor;
-      CreateTensor(full_dev_tensor, host_weight_tensor.shape, host_weight_tensor.dtype, dev_rank,
-                   MemoryDevice::MEMORY_DEVICE);
+      Tensor full_dev_tensor =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, host_weight_tensor.shape, dev_rank);
 
       MemcpyAsync(full_dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
                   MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[dev_rank]);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
 
-      Tensor permute_dev_tensor;
-      CreateTensor(permute_dev_tensor, host_weight_tensor.shape, host_weight_tensor.dtype, dev_rank,
-                   MemoryDevice::MEMORY_DEVICE);
+      Tensor permute_dev_tensor =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, host_weight_tensor.shape, dev_rank);
       PermuteDeviceTensor(full_dev_tensor, {1, 0}, dev_rank, permute_dev_tensor);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
 
@@ -189,8 +186,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
           static_cast<size_t>(DivRoundUp(permute_dev_tensor.shape[0], context_->GetTensorParallelSize())),
           permute_dev_tensor.shape[1]};
 
-      Tensor dev_tensor;
-      CreateTensor(dev_tensor, slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, slice_shape, dev_rank);
 
       size_t slice_offset = dev_tensor.GetTotalBytes() * dev_rank;
       size_t slice_bytes = dev_tensor.GetTotalBytes();
@@ -211,8 +207,6 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
       device_model_weights[file_weight_name] = dev_tensor;
 
-      DestroyTensor(full_dev_tensor, dev_rank);
-      DestroyTensor(permute_dev_tensor, dev_rank);
       continue;
     }
 
@@ -221,8 +215,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
           static_cast<size_t>(DivRoundUp(host_weight_tensor.shape[0], context_->GetTensorParallelSize())),
           host_weight_tensor.shape[1]};
 
-      Tensor dev_tensor;
-      CreateTensor(dev_tensor, slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, slice_shape, dev_rank);
 
       size_t slice_offset = dev_tensor.GetTotalBytes() * dev_rank;
       size_t slice_bytes = dev_tensor.GetTotalBytes();
@@ -230,8 +223,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
         slice_bytes = host_weight_tensor.GetTotalBytes() - slice_offset;
       }
 
-      Tensor full_dev_tensor;
-      CreateTensor(full_dev_tensor, slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor full_dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, slice_shape, dev_rank);
       MemcpyAsync(full_dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>() + slice_offset, slice_bytes,
                   MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[dev_rank]);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
@@ -246,21 +238,19 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
       device_model_weights[file_weight_name] = dev_tensor;
 
-      DestroyTensor(full_dev_tensor, dev_rank);
       continue;
     }
 
     if (CheckWeightNameMatched(file_weight_name, {"model.embed_tokens.weight"}, true)) {
-      Tensor full_dev_tensor, permute_dev_tensor;
-      CreateTensor(full_dev_tensor, host_weight_tensor.shape, host_weight_tensor.dtype, dev_rank,
-                   MemoryDevice::MEMORY_DEVICE);
+      Tensor full_dev_tensor =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, host_weight_tensor.shape, dev_rank);
 
       MemcpyAsync(full_dev_tensor.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes(),
                   MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[dev_rank]);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
 
-      CreateTensor(permute_dev_tensor, host_weight_tensor.shape, host_weight_tensor.dtype, dev_rank,
-                   MemoryDevice::MEMORY_DEVICE);
+      Tensor permute_dev_tensor =
+          Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, host_weight_tensor.shape, dev_rank);
       PermuteDeviceTensor(full_dev_tensor, {1, 0}, dev_rank, permute_dev_tensor);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
 
@@ -268,8 +258,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
           static_cast<size_t>(DivRoundUp(permute_dev_tensor.shape[0], context_->GetTensorParallelSize())),
           permute_dev_tensor.shape[1]};
 
-      Tensor dev_tensor;
-      CreateTensor(dev_tensor, slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, slice_shape, dev_rank);
 
       size_t slice_offset = dev_tensor.GetTotalBytes() * dev_rank;
       size_t slice_bytes = dev_tensor.GetTotalBytes();
@@ -293,8 +282,6 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
       device_model_weights[file_weight_name] = dev_tensor;
 
-      DestroyTensor(full_dev_tensor, dev_rank);
-      DestroyTensor(permute_dev_tensor, dev_rank);
       continue;
     }
 
@@ -302,8 +289,7 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
       std::vector<size_t> slice_shape = {
           static_cast<size_t>(DivRoundUp(host_weight_tensor.shape[0], context_->GetTensorParallelSize())),
           host_weight_tensor.shape[1]};
-      Tensor dev_tensor;
-      CreateTensor(dev_tensor, slice_shape, host_weight_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, slice_shape, dev_rank);
 
       size_t slice_offset = dev_tensor.GetTotalBytes() * dev_rank;
       size_t slice_bytes = dev_tensor.GetTotalBytes();
@@ -320,14 +306,12 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
         return status;
       }
 
-      Tensor permute_dev_tensor;
-      CreateTensor(permute_dev_tensor, dev_tensor.shape, dev_tensor.dtype, dev_rank, MemoryDevice::MEMORY_DEVICE);
+      Tensor permute_dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, dev_tensor.dtype, dev_tensor.shape, dev_rank);
       PermuteDeviceTensor(dev_tensor, {1, 0}, dev_rank, permute_dev_tensor);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
 
       device_model_weights[file_weight_name] = permute_dev_tensor;
 
-      DestroyTensor(dev_tensor, dev_rank);
       continue;
     }
   }

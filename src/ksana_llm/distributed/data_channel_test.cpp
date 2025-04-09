@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/block_manager/block_manager_interface.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager_test_helper.h"
 #include "ksana_llm/data_hub/data_hub.h"

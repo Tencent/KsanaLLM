@@ -57,7 +57,7 @@ constexpr auto Free = FreeT<ACTIVE_DEVICE_TYPE>;
 
 // The alloc/free host memory.
 constexpr auto HostAlloc = HostAllocT<ACTIVE_DEVICE_TYPE>;
-constexpr auto FreeHost = FreeHostT<ACTIVE_DEVICE_TYPE>;
+constexpr auto HostFree = FreeHostT<ACTIVE_DEVICE_TYPE>;
 
 // The malloc/free device memory.
 constexpr auto MallocAsync = MallocAsyncT<ACTIVE_DEVICE_TYPE>;

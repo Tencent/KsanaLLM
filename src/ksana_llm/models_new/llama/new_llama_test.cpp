@@ -9,6 +9,7 @@
 #include "ksana_llm/models_new/llama/new_llama_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
@@ -109,7 +110,7 @@ class NewLlamaTest : public testing::Test {
     // 正确的 weight 名称
     std::string weight_name = "lm_head.weight";
     Tensor lm_head = llama_weight->GetModelWeights(weight_name);
-    EXPECT_EQ(lm_head.device, MEMORY_DEVICE);
+    EXPECT_EQ(lm_head.location, MemoryLocation::LOCATION_DEVICE);
 #ifdef ENABLE_CUDA
     // TODO(karlluo): GPU weight load implement without trans is inefficient, karl will enhance it someday.
     EXPECT_EQ(lm_head.shape, std::vector<size_t>({4096, 32000}));
@@ -118,7 +119,7 @@ class NewLlamaTest : public testing::Test {
     // 错误的 weight 名称
     weight_name = "wrong_name";
     Tensor wrong_tensor = llama_weight->GetModelWeights(weight_name);
-    EXPECT_EQ(wrong_tensor.device, MEMORY_HOST);
+    EXPECT_EQ(wrong_tensor.location, MemoryLocation::LOCATION_UNKNOWN);
     EXPECT_TRUE(wrong_tensor.shape.empty());
 
     SamplingConfig sampling_config;

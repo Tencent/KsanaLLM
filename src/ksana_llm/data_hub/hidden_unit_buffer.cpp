@@ -150,11 +150,11 @@ Status HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBu
 #endif
   for (int rank = 0; rank < tensor_para_size_; ++rank) {
     GetBlockManager()->SetDeviceId(rank);
-    STATUS_CHECK_FAILURE(CreateTensor(hidden_unit_buffer->tensors[rank], {max_token_num_, hidden_unit_size_},
-                                      weight_type_, rank, MEMORY_DEVICE));
+    hidden_unit_buffer->tensors[rank] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_}, rank);
 #ifdef ENABLE_ACL
-    STATUS_CHECK_FAILURE(CreateTensor(hidden_unit_buffer->prefill_tensors[rank], {max_token_num_, hidden_unit_size_},
-                                      weight_type_, rank, MEMORY_DEVICE));
+    hidden_unit_buffer->prefill_tensors[rank] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_}, rank);
 #endif
   }
 

@@ -8,6 +8,7 @@
 #include <random>
 #include <thread>
 
+#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/cache_manager/cache_manager_factory.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/distributed/distributed_coordinator.h"

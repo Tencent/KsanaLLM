@@ -36,8 +36,8 @@ class FakeModel {
                                  model_config);
 
     Tensor& residual_buffer_tensor = forwarding_context_.local_residual_buffer_[0];
-    CreateTensor(host_residual_buffer_tensor_, residual_buffer_tensor.shape, residual_buffer_tensor.dtype, rank_,
-                 MEMORY_HOST);
+    host_residual_buffer_tensor_ =
+        Tensor(MemoryLocation::LOCATION_HOST, residual_buffer_tensor.dtype, residual_buffer_tensor.shape, rank_);
     STATUS_CHECK_FAILURE(buffer_mgr_.CreateBufferTensor(residual_fp32_buffer_[0],
                                                         {residual_buffer_tensor.GetElementNumber()}, TYPE_FP32));
     ModelCreationConfig model_creation_config;
@@ -57,7 +57,7 @@ class FakeModel {
     cast_layer_->Init({}, context_, rank_);
   }
 
-  ~FakeModel() { DestroyTensor(host_residual_buffer_tensor_, rank_); }
+  ~FakeModel() {}
 
   Status Forward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode = RunMode::kMain) {
     forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);

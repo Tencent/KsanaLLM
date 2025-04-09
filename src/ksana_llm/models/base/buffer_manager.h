@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/tensor.h"
 
 namespace ksana_llm {
@@ -19,7 +20,7 @@ class BufferManager {
 
   // Create Buffer tensor
   Status CreateBufferTensor(Tensor& buf_tensor, const std::vector<size_t> shape, const DataType dtype,
-                            const MemoryDevice memory_device = MEMORY_DEVICE);
+                            const MemoryLocation location = MemoryLocation::LOCATION_DEVICE);
 
   // Release all buffer tensors
   Status ReleaseBufferTensors();

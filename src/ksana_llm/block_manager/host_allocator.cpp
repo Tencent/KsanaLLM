@@ -13,6 +13,6 @@ HostAllocator::HostAllocator(const AllocatorConfig& allocator_config, std::share
 
 void HostAllocator::AllocateMemory(void** memory_ptr, size_t bytes) { HostAlloc(memory_ptr, bytes); }
 
-void HostAllocator::FreeMemory(void* memory_ptr) { FreeHost(memory_ptr); }
+void HostAllocator::FreeMemory(void* memory_ptr) { HostFree(memory_ptr); }
 
 }  // namespace ksana_llm

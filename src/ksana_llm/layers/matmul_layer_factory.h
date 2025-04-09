@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <memory>
 #include "ksana_llm/layers/base_layer.h"
 #include "ksana_llm/layers/blockwise_matmul_layer.h"
 #include "ksana_llm/layers/cutlass_matmul_layer.h"
@@ -12,6 +13,7 @@
 #include "ksana_llm/layers/matmul_layer.h"
 #include "ksana_llm/layers/moe_layer.h"
 #include "ksana_llm/models/base/base_weight.h"
+#include "ksana_llm/utils/tensor.h"
 
 namespace ksana_llm {
 
@@ -83,12 +85,9 @@ class MatMulLayerFactory {
         &MatMulLayerFactory<T>::BuildLayer<BlockwiseMatMulLayer<T>>;
 #endif
   }
-  ~MatMulLayerFactory() {
-    if (workspace_buffer_) {
-      Tensor& tensor = *workspace_buffer_;
-      DestroyTensor(tensor, rank_);
-    }
-  }
+
+  ~MatMulLayerFactory() {}
+
   template <typename ClassT>
   std::shared_ptr<BaseLayer> BuildLayer() {
     return std::make_shared<ClassT>();
@@ -228,15 +227,14 @@ class MatMulLayerFactory {
       size_t workspace_size = layer->GetWorkSpaceSize();
       if (workspace_buffer_ == nullptr && workspace_size > 0) {
         KLLM_LOG_DEBUG << fmt::format("Create WorkSpace Buffer: {}", workspace_size);
-        workspace_buffer_ = std::make_shared<Tensor>();
-        Tensor& tensor = *workspace_buffer_;
-        CreateTensor(tensor, {workspace_size}, DataType::TYPE_INT8, rank_, MemoryDevice::MEMORY_DEVICE);
+        workspace_buffer_ = std::shared_ptr<Tensor>(
+            new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
       } else if (workspace_buffer_ && workspace_buffer_->GetTotalBytes() < workspace_size) {
         KLLM_LOG_DEBUG << fmt::format("Increase WorkSpace Buffer from: {} to: {}", workspace_buffer_->GetTotalBytes(),
                                       workspace_size);
-        Tensor& tensor = *workspace_buffer_;
-        DestroyTensor(tensor, rank_);
-        CreateTensor(tensor, {workspace_size}, DataType::TYPE_INT8, rank_, MemoryDevice::MEMORY_DEVICE);
+        workspace_buffer_.reset();
+        workspace_buffer_ = std::shared_ptr<Tensor>(
+            new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
       } else {
         KLLM_LOG_DEBUG << "WorkSpace Buffer is big enough.";
       }

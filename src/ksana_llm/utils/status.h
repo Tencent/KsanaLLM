@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 
+#include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/ret_code.h"
 
 namespace ksana_llm {

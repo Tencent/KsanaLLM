@@ -495,7 +495,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
   }
 
 #ifdef ENABLE_CUDA
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 
   // pack q, k, v to qkv
   std::vector<std::string> needed_slove_weights_name = {"qweight", "scales"};
@@ -532,9 +532,6 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
 
       AddWeightFromTorchTensor(qkv_name, qkv_tensor);
 
-      GetBlockManager()->FreeContiguous(weights_map_[q_name].GetBlockId());
-      GetBlockManager()->FreeContiguous(weights_map_[k_name].GetBlockId());
-      GetBlockManager()->FreeContiguous(weights_map_[v_name].GetBlockId());
       weights_map_.erase(q_name);
       weights_map_.erase(k_name);
       weights_map_.erase(v_name);
@@ -572,7 +569,6 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
         }
 
         AddWeightFromTorchTensor(zeros_name, zeros_cpu);
-        GetBlockManager()->FreeContiguous(weights_map_[qzeros_name].GetBlockId());
         weights_map_.erase(qzeros_name);
       }
     }
@@ -593,7 +589,6 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
       if (model_config_.quant_config.desc_act == true) {
         torch::Tensor gidx_cpu = GetTorchTensorFromWeight(gidx_name).to(torch::kCPU);
         torch::Tensor perm_cpu = MarlinSortGIdx(gidx_cpu);
-        GetBlockManager()->FreeContiguous(weights_map_[gidx_name].GetBlockId());
         weights_map_.erase(gidx_name);
         AddWeightFromTorchTensor(gidx_name, gidx_cpu);
         AddWeightFromTorchTensor(perm_name, perm_cpu);
@@ -643,7 +638,6 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
       }
 
       AddWeightFromTorchTensor(weight_name, processed_tensor_cpu);
-      GetBlockManager()->FreeContiguous(weights_map_[qweight_name].GetBlockId());
       weights_map_.erase(qweight_name);
 
       // In Marlin, GPTQ and AWQ share the same scale layout
@@ -652,7 +646,6 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
         scales_gpu = MarlinPermuteScales(scales_gpu, model_config_.quant_config.group_size * scales_gpu.size(0),
                                          scales_gpu.size(1), model_config_.quant_config.group_size);
         torch::Tensor scales_cpu = scales_gpu.to(torch::kCPU);
-        GetBlockManager()->FreeContiguous(weights_map_[scales_name].GetBlockId());
         weights_map_.erase(scales_name);
         AddWeightFromTorchTensor(scales_name, scales_cpu);
       }
@@ -682,7 +675,6 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
   lm_head_transpose_tensor = lm_head_tensor;
   t.shape = {lm_head_tensor.shape[1], lm_head_tensor.shape[0]};
   weights_map_["lm_head.weight"] = t;
-  GetBlockManager()->FreeContiguous(lm_head_transpose_tensor.GetBlockId());
   weights_map_.erase("empty_lm_head_tensor");
 
   return Status();
@@ -698,7 +690,7 @@ Status QuantWeight<T>::ConvertFp8E4m3() {
   }
   DataType quant_type = TYPE_FP8_E4M3;
   // KLLM_LOG_INFO << "Converting weight to fp8_e4m3";
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   std::vector<std::string> names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight",
                                     ".self_attn.o_proj.weight", ".self_attn.query_key_value.weight"};
   for (const auto layer_idx : required_layer_idx_.all) {
@@ -746,8 +738,6 @@ Status QuantWeight<T>::ConvertFp8E4m3Tensor(const std::string& weight_name, Data
                   quant_tensor.GetPtr<void>(), static_cast<float*>(scale_tensor.GetPtr<void>()), false,
                   context_->GetMemoryManageStreams()[rank_].Get());
   quant_tensor.weight_scales = &scale_tensor;
-  GetBlockManager()->FreeContiguous(weights_map_[weight_name].GetBlockId());
-  GetBlockManager()->FreeContiguous(weights_map_[trans_name].GetBlockId());
   weights_map_[weight_name] = weights_map_[quant_name];
   weights_map_.erase(quant_name);
   weights_map_.erase(trans_name);
@@ -757,7 +747,7 @@ Status QuantWeight<T>::ConvertFp8E4m3Tensor(const std::string& weight_name, Data
 template <typename T>
 bool QuantWeight<T>::LoadFp8E4m3Scale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                       DataType& weight_data_type, void* weight_ptr) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   if (model_config_.quant_config.method != QUANT_FP8_E4M3 || model_config_.quant_config.is_fp8_blockwise) {
     return false;
   }
@@ -797,7 +787,7 @@ bool QuantWeight<T>::LoadFp8E4m3Scale(const std::string& tensor_name, std::vecto
 template <typename T>
 bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                                   DataType& weight_data_type, void* weight_ptr) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   if (model_config_.quant_config.method != QUANT_FP8_E4M3 && !model_config_.quant_config.is_fp8_blockwise) {
     return false;
   }
@@ -900,7 +890,7 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
 template <typename T>
 bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name, std::vector<size_t>& weight_shape,
                                                   DataType& weight_data_type, void* weight_ptr) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   if (model_config_.quant_config.method != QUANT_FP8_E4M3 && !model_config_.quant_config.is_fp8_blockwise) {
     return false;
   }
@@ -990,7 +980,7 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
 #  ifdef ENABLE_FP8_TORCH
 template <typename T>
 Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   // KLLM_LOG_DEBUG << "dequant output default weight data type: " << weight_data_type_;
   size_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
   size_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
@@ -1013,9 +1003,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                                  weights_map_[dequant_weight_name].GetPtr<void>(), weights_map_[weight_name].shape[0],
                                  weights_map_[weight_name].shape[1], model_config_.quant_config.weight_block_size[1],
                                  context_->GetMemoryManageStreams()[rank_].Get());
-      GetBlockManager()->FreeContiguous(weights_map_[weight_name].GetBlockId());
       weights_map_.erase(weight_name);
-      GetBlockManager()->FreeContiguous(weights_map_[weight_scale_name].GetBlockId());
       weights_map_.erase(weight_scale_name);
 
       // Split dequant q_b_proj
@@ -1046,7 +1034,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                     weights_map_[dequant_weight_name].GetPtr<void>() + nope_dst_pitch, src_pitch, rope_dst_pitch,
                     head_num_tp, MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
 
-      GetBlockManager()->FreeContiguous(weights_map_[dequant_weight_name].GetBlockId());
       weights_map_.erase(dequant_weight_name);
 
       // Quant q_b_nope_proj and q_b_rope_proj
@@ -1068,7 +1055,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             model_config_.quant_config.weight_block_size,
                             weights_map_[dequant_nope_weight_name].shape[0],
                             weights_map_[dequant_nope_weight_name].shape[1], rank_);
-      GetBlockManager()->FreeContiguous(weights_map_[dequant_nope_weight_name].GetBlockId());
       weights_map_.erase(dequant_nope_weight_name);
 
       std::string quant_rope_weight_name =
@@ -1089,7 +1075,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             model_config_.quant_config.weight_block_size,
                             weights_map_[dequant_rope_weight_name].shape[0],
                             weights_map_[dequant_rope_weight_name].shape[1], rank_);
-      GetBlockManager()->FreeContiguous(weights_map_[dequant_rope_weight_name].GetBlockId());
       weights_map_.erase(dequant_rope_weight_name);
     }  // end if
     // Process kv_b_proj
@@ -1107,9 +1092,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                                  weights_map_[dequant_weight_name].GetPtr<void>(), weights_map_[weight_name].shape[0],
                                  weights_map_[weight_name].shape[1], model_config_.quant_config.weight_block_size[1],
                                  context_->GetMemoryManageStreams()[rank_].Get());
-      GetBlockManager()->FreeContiguous(weights_map_[weight_name].GetBlockId());
       weights_map_.erase(weight_name);
-      GetBlockManager()->FreeContiguous(weights_map_[weight_scale_name].GetBlockId());
       weights_map_.erase(weight_scale_name);
 
       // Split dequant kv_b_proj
@@ -1140,7 +1123,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                     weights_map_[dequant_weight_name].GetPtr<void>() + nope_dst_pitch, src_pitch, vhead_dst_pitch,
                     head_num_tp, MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
 
-      GetBlockManager()->FreeContiguous(weights_map_[dequant_weight_name].GetBlockId());
       weights_map_.erase(dequant_weight_name);
 
       // Quant q_b_nope_proj and q_b_rope_proj
@@ -1162,7 +1144,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             model_config_.quant_config.weight_block_size,
                             weights_map_[dequant_nope_weight_name].shape[0],
                             weights_map_[dequant_nope_weight_name].shape[1], rank_);
-      GetBlockManager()->FreeContiguous(weights_map_[dequant_nope_weight_name].GetBlockId());
       weights_map_.erase(dequant_nope_weight_name);
 
       std::string quant_vhead_weight_name =
@@ -1186,10 +1167,9 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             model_config_.quant_config.weight_block_size,
                             weights_map_[dequant_vhead_weight_name].shape[0],
                             weights_map_[dequant_vhead_weight_name].shape[1], rank_);
-      GetBlockManager()->FreeContiguous(weights_map_[dequant_vhead_weight_name].GetBlockId());
       weights_map_.erase(dequant_vhead_weight_name);
     }  // end if
-  }  // end for loop
+  }    // end for loop
   return Status();
 }
 #  endif
@@ -1197,7 +1177,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
 template <typename T>
 Status QuantWeight<T>::BindFp8E4m3Scale(const int num_heads, const int num_kv_heads) {
   // KLLM_LOG_INFO << "Start binding scale";
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   std::vector<std::string> names = {".mlp.gate_proj.", ".mlp.up_proj.", ".mlp.down_proj.", ".self_attn.o_proj."};
   for (auto name : names) {
     BindFp8E4m3ScaleOfProjWeight(name);
@@ -1243,7 +1223,7 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
 
 template <typename T>
 Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   // KLLM_LOG_INFO << "Start binding mla scale";
   const std::vector<std::string> names = {".self_attn.q_a_proj.",
                                           ".self_attn.q_b_nope_proj.",
@@ -1275,7 +1255,7 @@ Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
 
 template <typename T>
 Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   // KLLM_LOG_INFO << "Start binding mla scale";
   const std::vector<std::string> names = {".mlp.shared_expert.gate_proj.", ".mlp.shared_expert.up_proj.",
                                           ".mlp.shared_expert.down_proj.", ".mlp.experts.down_proj.",
@@ -1380,7 +1360,7 @@ Status QuantWeight<T>::GetMaxScaleOfQkv(float* q_scale, float* k_scale, float* v
 
 template <typename T>
 Tensor QuantWeight<T>::DequantMlaFp8E4m3BlockWiseTensor(const std::string& weight_name, bool remove_weight) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 
   // 创建dequant权重tensor
   std::string dequant_weight_name = weight_name + "_dequant";
@@ -1395,9 +1375,7 @@ Tensor QuantWeight<T>::DequantMlaFp8E4m3BlockWiseTensor(const std::string& weigh
 
   // 如果需要删除原始权重
   if (remove_weight) {
-    GetBlockManager()->FreeContiguous(weights_map_[weight_name].GetBlockId());
     weights_map_.erase(weight_name);
-    GetBlockManager()->FreeContiguous(weights_map_[weight_name + "_scale_inv"].GetBlockId());
     weights_map_.erase(weight_name + "_scale_inv");
   }
 
@@ -1406,7 +1384,7 @@ Tensor QuantWeight<T>::DequantMlaFp8E4m3BlockWiseTensor(const std::string& weigh
 
 template <typename T>
 Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_name, bool remove_weight) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 
   // 创建quant权重tensor和scale tensor
   std::string dequant_name = weight_name + "_dequant";  // 输入的权重带_dequant后缀
@@ -1429,7 +1407,6 @@ Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_
 
   // 如果需要删除原始权重
   if (remove_weight) {
-    GetBlockManager()->FreeContiguous(weights_map_[dequant_name].GetBlockId());
     weights_map_.erase(dequant_name);
   }
 

@@ -111,7 +111,7 @@ TEST_F(ModelLoaderTest, TestModelFileLoader) {
     for (auto& [weight_name, weight_tensor] : result) {
       std::filesystem::path tensor_data_file = dump_path;
       tensor_data_file /= weight_name + ".npy";
-      weight_tensor.SaveToFile(tensor_data_file);
+      weight_tensor.SaveToNpyFile(tensor_data_file);
     }
 
     std::string command = fmt::format("python {}/../src/ksana_llm/model_loader/{} {}",

@@ -7,6 +7,7 @@
 #include <limits>
 #include <random>
 
+#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager.h"
 
 #include "test.h"

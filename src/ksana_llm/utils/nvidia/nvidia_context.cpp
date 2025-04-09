@@ -72,6 +72,18 @@ void NvidiaContextExtension<T>::InitNcclParam() {
   reduce_signals_.resize(max_reduce_inputs_num_);
   reduce_inputs_.resize(max_reduce_inputs_num_);
 
+  for (int worker_id = 0; worker_id < base_ptr_->tensor_parallel_size_; ++worker_id) {
+    CUDA_CHECK(cudaSetDevice(worker_id));
+    for (int i = 0; i < base_ptr_->tensor_parallel_size_; i++) {
+      if (i != worker_id) {
+        auto err = cudaDeviceEnablePeerAccess(i, 0);
+        if (err != cudaErrorPeerAccessAlreadyEnabled) {
+          CUDA_CHECK(err);
+        }
+      }
+    }
+  }
+
   nccl_uid_ = GenerateNCCLUniqueID();
   nccl_params_.resize(base_ptr_->tensor_parallel_size_);
   if (base_ptr_->tensor_parallel_size_ == 1) return;

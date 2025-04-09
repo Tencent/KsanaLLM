@@ -49,17 +49,11 @@ namespace ksana_llm {
 // norm                               : model.final_layernorm.weight
 // lm_head                            : model.lm_head.weight
 template <typename T>
-CommonWeight<T>::~CommonWeight() {
-  GetBlockManager()->SetDeviceId(rank_);
-  for (auto& [key, tensor] : weights_map_) {
-    const int block_id = tensor.GetBlockId();
-    GetBlockManager()->FreeContiguous(block_id);
-  }
-}
+CommonWeight<T>::~CommonWeight() {}
 
 template <typename T>
 CommonWeight<T>::CommonWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    :BaseWeight(model_config, rank, context) {
+    : BaseWeight(model_config, rank, context) {
   model_path_ = model_config.path;
   rank_ = rank;
   if (!GetModelInfo(model_config).OK()) {
@@ -137,7 +131,7 @@ template <typename T>
 Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                             std::vector<std::string>& weight_name_list,
                                             std::vector<std::string>& custom_name_list) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
     // tensor_para_offset 用于标记读取 weights_data 时是否做分卡处理:
     //     input_layernorm:          不做分卡处理
@@ -415,7 +409,7 @@ Status CommonWeight<T>::PermuteSingleTensorOfQKVWeight(void* qkv_src, void* qkv_
 
 template <typename T>
 Status CommonWeight<T>::PermuteQKVWeight(Tensor& last_qkv_tensor, Tensor& q_in_tensor, Tensor& q_out_tensor) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 
   // src tensor: qkv_weight_tensor[head_num / num_kv_heads + 2, d1, d2]
   // after split: q[head_num / num_kv_heads, d1, d2], k[1, d1, d2], v[1, d1, d2]
@@ -470,7 +464,7 @@ Status CommonWeight<T>::CommonPermuteWeight(const std::string& origin_tensor_nam
 template <typename T>
 Status CommonWeight<T>::PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor,
                                          const bool is_weight_scale) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.dense) {
     std::string down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.down_proj" +
                                  (is_weight_scale ? ".weight_scale_inv" : ".weight");
@@ -492,7 +486,7 @@ Status CommonWeight<T>::PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& la
 
 template <typename T>
 Status CommonWeight<T>::PermuteOutputProjectWeight(Tensor& last_o_proj_tensor) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string o_proj_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.weight";
     CommonPermuteWeight(o_proj_name, last_o_proj_tensor);
@@ -515,7 +509,7 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
                   context_->GetMemoryManageStreams()[rank_]);
   } else {
     tensor_para_offset *= weights_map_[tensor_name].GetTotalBytes();
-    GetBlockManager()->SetDeviceId(rank_);
+    SetDevice(rank_);
     size_t sub_bytes = 0;
     if (rank_ == (tensor_para_size_ - 1) && tensor_name == "lm_head.weight") {
       sub_bytes = weights_map_[tensor_name].GetTotalBytes() * tensor_para_size_ - weight_size;
@@ -552,8 +546,6 @@ Status CommonWeight<T>::ConvertMLPWeight(bool is_weight_scale) {
   Tensor& last_down_up_tensor = weights_map_["empty_down_up_tensor"];
   Tensor& last_gate_tensor = weights_map_["empty_gate_tensor"];
   STATUS_CHECK_RETURN(PermuteMLPWeight(last_down_up_tensor, last_gate_tensor, is_weight_scale));
-  GetBlockManager()->FreeContiguous(last_down_up_tensor.GetBlockId());
-  GetBlockManager()->FreeContiguous(last_gate_tensor.GetBlockId());
 
   weights_map_.erase("empty_down_up_tensor");
   weights_map_.erase("empty_gate_tensor");
@@ -568,7 +560,6 @@ Status CommonWeight<T>::ConvertLmheadTensor() {
     tensor_manager_->CreateTensorWithSameShape("lm_head.weight", "empty_lm_head_tensor");
     Tensor& lm_head_transpose_tensor = weights_map_["empty_lm_head_tensor"];
     CommonPermuteWeight("lm_head.weight", lm_head_transpose_tensor);
-    GetBlockManager()->FreeContiguous(lm_head_transpose_tensor.GetBlockId());
     weights_map_.erase("empty_lm_head_tensor");
   }
   return Status();
@@ -587,7 +578,6 @@ Status CommonWeight<T>::ConvertNextnProjTensor() {
     tensor_manager_->CreateTensorWithSameShape(tensor_name, empty_tensor_name);
     Tensor& transpose_tensor = weights_map_[empty_tensor_name];
     CommonPermuteWeight(tensor_name, transpose_tensor);
-    GetBlockManager()->FreeContiguous(transpose_tensor.GetBlockId());
     weights_map_.erase(empty_tensor_name);
   }
   return Status();
@@ -609,7 +599,7 @@ Status CommonWeight<T>::ReshapeQkvTensor() {
 
 template <typename T>
 Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, int vocab_size) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   // deepseek use MLA, it doesn't have qkv_tensor
   if (!model_config_.use_mla) {
     // permute qkv_tensor: permute((2, 0, 1))
@@ -627,9 +617,6 @@ Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, in
     Tensor& q_in_tensor = weights_map_["empty_q_in_tensor"];
     Tensor& q_out_tensor = weights_map_["empty_q_out_tensor"];
     STATUS_CHECK_RETURN(PermuteQKVWeight(last_qkv_tensor, q_in_tensor, q_out_tensor));
-    GetBlockManager()->FreeContiguous(last_qkv_tensor.GetBlockId());
-    GetBlockManager()->FreeContiguous(q_in_tensor.GetBlockId());
-    GetBlockManager()->FreeContiguous(q_out_tensor.GetBlockId());
   }
 
   // permute gate_proj, up_proj, down_proj: permute(1, 0)
@@ -643,7 +630,6 @@ Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, in
       "empty_o_proj_tensor");
   Tensor& last_o_proj_tensor = weights_map_["empty_o_proj_tensor"];
   STATUS_CHECK_RETURN(PermuteOutputProjectWeight(last_o_proj_tensor));
-  GetBlockManager()->FreeContiguous(last_o_proj_tensor.GetBlockId());
 
   weights_map_.erase("empty_qkv_tensor");
   weights_map_.erase("empty_q_in_tensor");
@@ -694,7 +680,7 @@ void CommonWeight<T>::ProcessWeights() {
       if (data_type_iter.second == TYPE_FP16 || data_type_iter.second == TYPE_BF16) {
         Tensor& tensor = weights_map_[data_type_iter.first];
         tensor.dtype = data_type_iter.second;
-        GetBlockManager()->SetDeviceId(rank_);
+        SetDevice(rank_);
         CastInplace(tensor, model_config_.weight_data_type, context_->GetMemoryManageStreams()[rank_]);
         tensor.dtype = model_config_.weight_data_type;
       }
@@ -707,13 +693,9 @@ void CommonWeight<T>::ProcessWeights() {
       KLLM_LOG_INFO << "Enable EmbedTokensUseCpu";
       auto weight_name = "model.embed_tokens.weight";
       Tensor& tensor = weights_map_[weight_name];
-      int block_id = 0;
-      size_t length = tensor.GetTotalBytes();
-      GetBlockManager()->AllocateHostContiguous(length, block_id);
-      Tensor cpu_tensor(MemoryDevice::MEMORY_HOST, tensor.dtype, tensor.shape, block_id);
-      MemcpyAsync(cpu_tensor.GetPtr<void>(), tensor.GetPtr<void>(), length, MEMCPY_DEVICE_TO_HOST,
+      Tensor cpu_tensor(MemoryLocation::LOCATION_HOST, tensor.dtype, tensor.shape);
+      MemcpyAsync(cpu_tensor.GetPtr<void>(), tensor.GetPtr<void>(), cpu_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
                   context_->GetMemoryManageStreams()[rank_]);
-      GetBlockManager()->FreeContiguous(tensor.GetBlockId());
       weights_map_.insert_or_assign(weight_name, cpu_tensor);
       StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
     }
@@ -741,7 +723,7 @@ void CommonWeight<T>::ProcessWeights() {
   if (model_config_.type == "baichuan" && vocab_size == 125696) {
     if (weights_data_type_map_.find("lm_head.weight") != weights_data_type_map_.end()) {
       Tensor& tensor = weights_map_["lm_head.weight"];
-      GetBlockManager()->SetDeviceId(rank_);
+      SetDevice(rank_);
       StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
       torch::ScalarType torch_dtype;
       if (tensor.dtype == DataType::TYPE_FP32) {
@@ -796,7 +778,7 @@ void CommonWeight<T>::ProcessWeights() {
 
 template <typename T>
 void CommonWeight<T>::ChunkGateWeight() {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string gate_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate_proj.weight";
     std::string up_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.up_proj.weight";
@@ -825,7 +807,6 @@ void CommonWeight<T>::ChunkGateWeight() {
       Memcpy2DAsync(weights_map_[up_proj_name].GetPtr<void>(), dpitch, gate_weight.GetPtr<void>() + dpitch, spitch,
                     dpitch, gate_weight.shape[0], MEMCPY_DEVICE_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
     }
-    GetBlockManager()->FreeContiguous(gate_weight.GetBlockId());
     weights_map_[gate_proj_name] = weights_map_[gate_proj_name_bk];
     weights_map_.erase(gate_proj_name_bk);
   }

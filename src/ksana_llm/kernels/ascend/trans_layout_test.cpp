@@ -1,6 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
+#include "ksana_llm/utils/device_types.h"
 #include "test.h"
 
 #include "3rdparty/half/include/half.hpp"
@@ -52,8 +53,7 @@ TEST_F(TransLayoutTest, CommonTest) {
   // and format type change from ND to NZ.
   std::vector<std::vector<size_t>> shapes = {{32, 64}, {32, 32, 64}};
   for (const auto& shape : shapes) {
-    Tensor input_dev_tensor;
-    CreateTensor(input_dev_tensor, shape, TYPE_FP16, default_rank, MemoryDevice::MEMORY_DEVICE);
+    Tensor input_dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, shape, default_rank);
     std::vector<half_float::half> input_host(input_dev_tensor.GetElementNumber(), static_cast<half_float::half>(0.f));
     std::vector<half_float::half> output_host(input_dev_tensor.GetElementNumber(), static_cast<half_float::half>(0.f));
 

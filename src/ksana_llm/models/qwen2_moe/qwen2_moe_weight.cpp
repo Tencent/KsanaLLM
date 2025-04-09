@@ -7,8 +7,7 @@ namespace ksana_llm {
 
 template <typename T>
 Qwen2MoeWeight<T>::Qwen2MoeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : CommonWeight<T>(model_config, rank, context),
-      CommonMoeWeight<T>(model_config, rank, context) {}
+    : CommonWeight<T>(model_config, rank, context), CommonMoeWeight<T>(model_config, rank, context) {}
 
 template <typename T>
 Status Qwen2MoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
@@ -20,7 +19,7 @@ Status Qwen2MoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoad
 
 template <typename T>
 Status Qwen2MoeWeight<T>::PermuteShareGatingWeight(Tensor& last_share_gating_tensor, const int num_layer) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   for (int layer_idx = 0; layer_idx < num_layer; ++layer_idx) {
     std::string gating_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert_gate.weight";
     CommonWeight<T>::CommonPermuteWeight(gating_name, last_share_gating_tensor);
@@ -37,7 +36,6 @@ void Qwen2MoeWeight<T>::ProcessWeights() {
                                              "empty_share_gating_tensor");
   Tensor& last_share_gating_tensor = weights_map_["empty_share_gating_tensor"];
   PermuteShareGatingWeight(last_share_gating_tensor, num_layers);
-  GetBlockManager()->FreeContiguous(last_share_gating_tensor.GetBlockId());
   weights_map_.erase("empty_share_gating_tensor");
 
   CommonWeight<T>::ProcessWeights();

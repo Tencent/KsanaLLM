@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include "ksana_llm/utils/device_types.h"
 
 
 using json = nlohmann::json;
@@ -154,7 +155,7 @@ Status SafetensorsFileSaver::SaveTensorGroup(const std::vector<std::string>& ten
       continue;
     }
     const auto& tensor = weights_map.at(tensor_name);
-    if (tensor.device == MEMORY_HOST) {
+    if (tensor.location == MemoryLocation::LOCATION_HOST) {
       void* tensor_data = tensor.GetPtr<void>();
       size_t tensor_size = tensor.GetTotalBytes();
       file.write(static_cast<const char*>(tensor_data), tensor_size);

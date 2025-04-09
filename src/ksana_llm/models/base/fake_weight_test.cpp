@@ -8,6 +8,7 @@
 
 #include "ksana_llm/models/base/fake_weight_for_test.h"
 #include "ksana_llm/models/common/common_config.h"
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/tensor_test_helper.h"
 
 #include "tests/test.h"
@@ -38,13 +39,13 @@ TEST_F(FakeWeightTest, FakeWeightBasic) {
 
   // 测试创建HOST内存的权重
   const std::vector<size_t> shape{2, 3};
-  EXPECT_TRUE(fake_weight.CreateWeight("test.weight", shape, TYPE_FP32, MEMORY_HOST));
+  EXPECT_TRUE(fake_weight.CreateWeight("test.weight", shape, TYPE_FP32, MemoryLocation::LOCATION_HOST));
 
   // 验证权重属性
   Tensor weight = fake_weight.GetModelWeights("test.weight");
   EXPECT_EQ(weight.shape, shape);
   EXPECT_EQ(weight.dtype, TYPE_FP32);
-  EXPECT_EQ(weight.device, MEMORY_HOST);
+  EXPECT_EQ(weight.location, MemoryLocation::LOCATION_HOST);
 }
 
 bool IsVectorSame(const std::vector<size_t>& a, const std::vector<size_t>& b) {
@@ -140,21 +141,15 @@ TEST_F(FakeWeightTest, DefaultWeightValueInitializerConsistency) {
     KLLM_LOG_INFO << "Testing consistency for weight: " << weight_name;
 
     // Create first tensor
-    Tensor tensor1;
-    CreateTensor(tensor1, {elements}, TYPE_FP32, rank_, MEMORY_HOST);
+    Tensor tensor1(MemoryLocation::LOCATION_HOST, TYPE_FP32, {elements}, rank_);
     initializer1.InitValues(weight_name, rank_, tensor1);
 
     // Create second tensor
-    Tensor tensor2;
-    CreateTensor(tensor2, {elements}, TYPE_FP32, rank_, MEMORY_HOST);
+    Tensor tensor2(MemoryLocation::LOCATION_HOST, TYPE_FP32, {elements}, rank_);
     initializer2.InitValues(weight_name, rank_, tensor2);
 
     // Verify tensors have identical values
     EXPECT_TRUE(AreTensorValuesSame(tensor1, tensor2)) << "Values differ for weight: " << weight_name;
-
-    // Clean up
-    DestroyTensor(tensor1, rank_);
-    DestroyTensor(tensor2, rank_);
   }
 }
 

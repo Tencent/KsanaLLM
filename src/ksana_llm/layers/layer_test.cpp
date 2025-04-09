@@ -5,6 +5,7 @@
 #include <random>
 
 #include "3rdparty/half/include/half.hpp"
+#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/add_layer.h"
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
@@ -19,6 +20,7 @@
 #include "ksana_llm/layers/paged_attention_layer.h"
 #include "ksana_llm/layers/silu_mul_layer.h"
 #include "ksana_llm/utils/common_device.h"
+#include "ksana_llm/utils/device_types.h"
 #include "test.h"
 
 #ifdef ENABLE_CUDA
@@ -79,12 +81,8 @@ class LayerTest : public testing::Test {
 
   Status CreateHalfDataTypeTensor(Tensor& tensor, const std::vector<size_t>& shape, const DataType data_type,
                                   size_t dtype_size = 2) {
-    int idx;
-    GetBlockManager()->SetDeviceId(0);
-    size_t total_bytes =
-        std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) * dtype_size;
-    GetBlockManager()->AllocateContiguous(total_bytes, idx);
-    tensor = Tensor(MEMORY_DEVICE, data_type, shape, idx);
+    SetDevice(0);
+    tensor = Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape, 0);
     return Status();
   }
 
@@ -159,7 +157,9 @@ TEST_F(LayerTest, AttentionLayerTest) {
   CreateHalfDataTypeTensor(prefix_offsets, {2}, GetDataType<int>(), sizeof(int));
   CreateHalfDataTypeTensor(pos, {2}, GetDataType<uint64_t>(), /*dtype_size*/ sizeof(uint64_t));
   CreateHalfDataTypeTensor(mask, {2}, GetDataType<uint64_t>(), /*dtype_size*/ sizeof(uint64_t));
-  CreateTensor(flag_tensor, {1}, TYPE_BOOL, /* rank */ 0, MemoryDevice::MEMORY_HOST);
+
+  flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1}, 0);
+
   CreateHalfDataTypeTensor(flexible_rotary_embedding_pos, {0}, GetDataType<int>(), sizeof(int));
   CreateHalfDataTypeTensor(flexible_rotary_embedding_mask, {0}, GetDataType<int>(), sizeof(int));
   CreateHalfDataTypeTensor(dst_flexible_kv_cache_tensor, {0}, GetDataType<int>(), sizeof(int));
@@ -199,7 +199,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
 
   // For blocke_prefill.
   Tensor layer_kv_cache_ptr_tensor;
-  CreateTensor(layer_kv_cache_ptr_tensor, {static_cast<uint64_t>(1 + 2)}, TYPE_INT64, 0, MEMORY_HOST);
+  layer_kv_cache_ptr_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<uint64_t>(1 + 2)}, 0);
   int64_t* kv_cache_block_num = layer_kv_cache_ptr_tensor.GetPtr<int64_t>();
   *kv_cache_block_num = static_cast<uint64_t>(1);
   void** layer_kv_cache_ptr = layer_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
@@ -208,8 +208,8 @@ TEST_F(LayerTest, AttentionLayerTest) {
 
   std::vector<int32_t> multi_token_request_block_table_host = {0};
   Tensor multi_token_request_block_table;
-  CreateTensor(multi_token_request_block_table, {static_cast<uint64_t>(1), static_cast<uint64_t>(1)}, TYPE_INT32, 0,
-               MEMORY_DEVICE);
+  multi_token_request_block_table =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(1), static_cast<uint64_t>(1)}, 0);
   Memcpy(multi_token_request_block_table.GetPtr<void>(), multi_token_request_block_table_host.data(),
          multi_token_request_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
 
@@ -289,10 +289,10 @@ TEST_F(LayerTest, AddLayerTest) {
   // 初始化tensor
   Tensor input, bias_a, bias_b;
   std::vector<Tensor> output(1);
-  CreateTensor(input, {32, 64}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(bias_a, {32, 64}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(bias_b, {1, 4, 16}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(output[0], {32, 64}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64}, kDeviceRank);
+  bias_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64}, kDeviceRank);
+  bias_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, 4, 16}, kDeviceRank);
+  output[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64}, kDeviceRank);
 
   // 赋初值并拷贝到device
   std::vector<dtype> input_host(input.GetElementNumber());
@@ -374,9 +374,9 @@ TEST_F(LayerTest, AssembleAcceptedTokensHiddenTest) {
     output_token_offset += accepted_tokens_num_host[i];
   }
 
-  CreateTensor(input, {input_tokens_size, hidden_size}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(accepted_tokens_idx, {accepted_tokens_size}, TYPE_UINT64, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(output[0], {accepted_tokens_size, hidden_size}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {input_tokens_size, hidden_size}, kDeviceRank);
+  accepted_tokens_idx = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {accepted_tokens_size}, kDeviceRank);
+  output[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {accepted_tokens_size, hidden_size}, kDeviceRank);
 
   // 赋初值并拷贝到device
   std::vector<dtype> input_host(input.GetElementNumber());
@@ -447,8 +447,8 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   size_t workspace_size = machete_matmul_layer.GetWorkSpaceSize();
   std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
   {
-    Tensor& tensor = *workspace_buffer;
-    CreateTensor(tensor, {workspace_size}, TYPE_INT8, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+    workspace_buffer =
+        std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank));
     machete_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
   }
 
@@ -458,12 +458,9 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   const size_t pack_factor = 32 / bits;
 
   // 创建输入数据
-  Tensor input_activation;
-  Tensor weight;
-  Tensor scales;
-  CreateTensor(input_activation, {m, max_k}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(weight, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(scales, {max_k / groupsize, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k}, kDeviceRank);
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
+  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
 
   // 赋初值并拷贝到device，必要的步骤
   {
@@ -495,10 +492,8 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   }
 
   // 权重预处理
-  Tensor weightT;
-  Tensor weightPrePack;
-  CreateTensor(weightT, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(weightPrePack, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  Tensor weightT = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
+  Tensor weightPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
   llm_kernels::nvidia::InvokePermute<2ul, sizeof(int32_t)>(weight.GetPtr<void>(), weightT.GetPtr<void>(),
                                                            {max_k / pack_factor, max_n}, {1, 0},
                                                            context_->GetComputeStreams()[kDeviceRank].Get());
@@ -512,8 +507,7 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   weightPrePack.scales = &scales;
 
   // 执行默认矩阵计算
-  Tensor output0;
-  CreateTensor(output0, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
   int64_t default_duration = 0;
   {
     StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
@@ -530,8 +524,7 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   machete_matmul_layer.Preprocess(model_config);
 
   // 执行最优矩阵计算
-  Tensor output1;
-  CreateTensor(output1, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
   int64_t best_duration = 0;
   {
     StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
@@ -551,24 +544,15 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
                0.01 * best_duration));  // 最优配置有可能刚好只默认配置，因此要允许1%的误差，不能强制小于
 
   // 按照GPTQ计算逻辑计算基准结果
-  Tensor d_WT;
-  Tensor d_unpackedWT;
-  Tensor d_unpackedW;
-  Tensor d_S;
-  Tensor d_unpacked_S;
-  Tensor d_WS;
-  Tensor d_A;
-  Tensor d_O;
-  Tensor d_OO;
-  CreateTensor(d_WT, {max_k / pack_factor, max_n}, TYPE_INT32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_unpackedWT, {max_k * max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_unpackedW, {max_k * max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_S, {max_k / groupsize, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_unpacked_S, {max_k, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_WS, {max_k, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_A, {m, max_k}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_O, {m, max_n}, TYPE_FP32, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(d_OO, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  Tensor d_WT = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
+  Tensor d_unpackedWT = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_k * max_n}, kDeviceRank);
+  Tensor d_unpackedW = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_k * max_n}, kDeviceRank);
+  Tensor d_S = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_k / groupsize, max_n}, kDeviceRank);
+  Tensor d_unpacked_S = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_k, max_n}, kDeviceRank);
+  Tensor d_WS = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {max_k, max_n}, kDeviceRank);
+  Tensor d_A = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {m, max_k}, kDeviceRank);
+  Tensor d_O = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {m, max_n}, kDeviceRank);
+  Tensor d_OO = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
 
   float alpha = 1.0f;
   float beta = 0.0f;
@@ -626,28 +610,6 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
 
   cublasDestroy(cublas_handle);
   cublasLtDestroy(cublaslt_handle);
-
-  {
-    Tensor& tensor = *workspace_buffer;
-    DestroyTensor(tensor, kDeviceRank);
-  }
-  DestroyTensor(input_activation, kDeviceRank);
-  DestroyTensor(weight, kDeviceRank);
-  DestroyTensor(scales, kDeviceRank);
-  DestroyTensor(weightT, kDeviceRank);
-  DestroyTensor(weightPrePack, kDeviceRank);
-  DestroyTensor(output0, kDeviceRank);
-  DestroyTensor(output1, kDeviceRank);
-  DestroyTensor(d_WT, kDeviceRank);
-  DestroyTensor(d_unpackedWT, kDeviceRank);
-  DestroyTensor(d_unpackedW, kDeviceRank);
-  DestroyTensor(d_S, kDeviceRank);
-  DestroyTensor(d_unpacked_S, kDeviceRank);
-  DestroyTensor(d_WS, kDeviceRank);
-  DestroyTensor(d_A, kDeviceRank);
-  DestroyTensor(d_O, kDeviceRank);
-  DestroyTensor(d_OO, kDeviceRank);
-
 #endif
 }
 
@@ -677,8 +639,8 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   size_t workspace_size = cutlass_matmul_layer.GetWorkSpaceSize();
   std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
   {
-    Tensor& tensor = *workspace_buffer;
-    CreateTensor(tensor, {workspace_size}, TYPE_INT8, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+    workspace_buffer =
+        std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank));
     cutlass_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
   }
 
@@ -687,16 +649,11 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   const size_t bits = 4;
   const size_t pack_factor = 32 / bits;
 
-  Tensor input_activation;
-  Tensor output0;
-  Tensor output1;
-  Tensor weight;
-  Tensor scales;
-  CreateTensor(input_activation, {m, max_k}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(output0, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(output1, {m, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(weight, {max_k, max_n / 2}, TYPE_UINT8, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
-  CreateTensor(scales, {max_k / groupsize, max_n}, TYPE_FP16, kDeviceRank, MemoryDevice::MEMORY_DEVICE);
+  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k}, kDeviceRank);
+  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
+  Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {max_k, max_n / 2}, kDeviceRank);
+  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
   weight.scales = &scales;
 
   // 执行默认矩阵计算
@@ -748,17 +705,6 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   for (size_t idx = 0; idx < m * max_n; idx++) {
     EXPECT_FLOAT_EQ(output0_host[idx], output1_host[idx]);
   }
-
-  {
-    Tensor& tensor = *workspace_buffer;
-    DestroyTensor(tensor, kDeviceRank);
-  }
-  DestroyTensor(input_activation, kDeviceRank);
-  DestroyTensor(output0, kDeviceRank);
-  DestroyTensor(output1, kDeviceRank);
-  DestroyTensor(weight, kDeviceRank);
-  DestroyTensor(scales, kDeviceRank);
-
 #endif
 }
 

@@ -11,6 +11,7 @@
 #include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"

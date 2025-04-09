@@ -40,7 +40,7 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   size_t max_size = input->GetTotalBytes();
   size_t largest_part = max_size / tp_size_ + max_size % tp_size_;
   size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
-  STATUS_CHECK_FAILURE(CreateTensor(signal_tensor_, {signal_sz}, TYPE_UINT8, rank_, MEMORY_DEVICE));
+  signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {signal_sz}, rank_);
 
   // This is a buffer for storing the tuples of pointers pointing to
   // IPC buffers from all ranks. Each registered tuple has size of
@@ -48,13 +48,10 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   // is enough for 131072 such tuples. The largest model I've seen only
   // needs less than 10000 of registered tuples.
   constexpr size_t rank_data_sz = 8 * 1024 * 1024;
-  STATUS_CHECK_FAILURE(CreateTensor(rank_tensor_0_, {rank_data_sz}, TYPE_UINT8, rank_, MEMORY_DEVICE));
-
-  custom_all_reduce_sum_layer_0_->Init({input->GetPtr<void>(),
-                                        signal_tensor_.GetPtr<void>(), signal_sz,
-                                        rank_tensor_0_.GetPtr<void>(), rank_data_sz},
-                                        context_, rank_);
-
+  rank_tensor_0_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rank_data_sz}, rank_);
+  custom_all_reduce_sum_layer_0_->Init(
+      {input->GetPtr<void>(), signal_tensor_.GetPtr<void>(), signal_sz, rank_tensor_0_.GetPtr<void>(), rank_data_sz},
+      context_, rank_);
 
 #elif defined(ENABLE_ACL)
   hccl_all_reduce_sum_layer_ = std::make_shared<HcclAllReduceSumLayer<T>>();
@@ -66,11 +63,6 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
 }
 template <typename T>
 ModelCommunicator<T>::~ModelCommunicator() {
-#ifdef ENABLE_CUDA
-  STATUS_CHECK_FAILURE(DestroyTensor(signal_tensor_, rank_));
-  STATUS_CHECK_FAILURE(DestroyTensor(rank_tensor_0_, rank_));
-#endif
-
   EventDestroy(comm_finish_event_);
 }
 

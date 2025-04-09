@@ -7,6 +7,7 @@
 #include "ksana_llm/models/base/buffer_manager.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/utils/context.h"
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/perf_profiler.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
@@ -44,8 +45,8 @@ class BaseModel {
 
   // Create Buffer tensor
   Status CreateBufferTensor(Tensor& buf_tensor, const std::vector<size_t> shape, const DataType dtype,
-                            const MemoryDevice memory_device = MEMORY_DEVICE) {
-    return buffer_mgr_.CreateBufferTensor(buf_tensor, shape, dtype, memory_device);
+                            const MemoryLocation location = MemoryLocation::LOCATION_DEVICE) {
+    return buffer_mgr_.CreateBufferTensor(buf_tensor, shape, dtype, location);
   }
 
   BufferManager* GetBufferManager() { return &buffer_mgr_; }
