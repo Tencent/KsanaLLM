@@ -20,11 +20,11 @@
 
 namespace ksana_llm {
 LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::shared_ptr<Context> context)
-    : batch_schedule_config_(batch_scheduler_config), context_(context) {
+    : context_(context) {
   worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_);
 
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
-    samplers_.push_back(std::make_shared<Sampler>(batch_schedule_config_, worker_id, context_));
+    samplers_.push_back(std::make_shared<Sampler>(batch_scheduler_config, worker_id, context_));
   }
   threadpool_ = std::make_shared<ThreadPool>(2);
   threadpool_->Start();
@@ -353,7 +353,6 @@ Status LlmRuntime::Sampling(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   return result_status;
 }
 
-
 void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& reqs) {
   for (auto& req : reqs) {
     if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
@@ -389,7 +388,7 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
 }
 
 Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, const bool epilogue) {
-  if (!batch_schedule_config_.enable_mtp_module || !context_->IsChief()) {
+  if (!mtp_forward_ || !context_->IsChief()) {
     return Status();
   }
 

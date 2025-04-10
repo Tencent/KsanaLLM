@@ -63,7 +63,8 @@ class TrieGenerator : public DraftGeneratorInterface {
 
  private:
   static constexpr size_t kMaxDepth = 16;
-  static constexpr double kHitRate = 0.4;
+  static constexpr size_t kMaxMatchDepth = 4;
+  static constexpr size_t kPredictNumPerMatch = 3;  // match 1 token can predict 3 token
   TrieTree* trie_;
 };
 

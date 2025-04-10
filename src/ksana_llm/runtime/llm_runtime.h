@@ -34,6 +34,8 @@ class LlmRuntime {
   // Set draft generator
   void SetDraftGenerator(std::shared_ptr<DraftGeneratorInterface> draft_generator);
 
+  void SetMtpForward(const bool is_enable) { mtp_forward_ = is_enable; }
+
   // Execute one schedule output in parallel.
   // epilogue is used only for distributed master node, to process lm head and sampler.
   Status Step(ScheduleOutput *schedule_output, bool epilogue);
@@ -94,7 +96,7 @@ class LlmRuntime {
   void GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>> &reqs);
 
  private:
-  BatchSchedulerConfig batch_schedule_config_;
+  bool mtp_forward_ = false;
 
   // The cache manager inference used for inference engine.
   std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;

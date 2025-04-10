@@ -101,7 +101,6 @@ TEST_F(TrieTreeTest, QueryOneBranchWithThreshold) {
   EXPECT_TRUE(result_ids[0] == 3 || result_ids[0] == 4);
 }
 
-
 TEST_F(TrieTreeTest, DFSDelete) {
   // Prepare test data
   const std::vector<int> path1 = {1, 2, 3};
@@ -152,7 +151,7 @@ TEST_F(TrieGeneratorTest, StreamPutAndPredict) {
   generator_->Predict({1001, 1003, 1005, 2}, spec_ids, 10, 0, "Hierarchy", 1.0);
 
   // Verify results
-  EXPECT_EQ(spec_ids.size(), 2);
+  EXPECT_EQ(spec_ids.size(), 3);
 }
 
 TEST_F(TrieGeneratorTest, PredictOneBranchSuccess) {
@@ -165,19 +164,36 @@ TEST_F(TrieGeneratorTest, PredictOneBranchSuccess) {
   std::vector<int> token_ids = {1, 2, 3, 4, 5, 6};
   std::vector<int> spec_ids;
   generator_->Predict(token_ids, spec_ids, 10, 0, "OneBranch", 1.0);
-  EXPECT_EQ(spec_ids.size(), 4);
+  EXPECT_EQ(spec_ids.size(), 10);
   EXPECT_EQ(spec_ids[0], 7);
+}
+
+TEST_F(TrieGeneratorTest, PredictEmpty) {
+  std::vector<int> tokens1;
+  for (int i = 0; i <= 10; i++) {
+    tokens1.emplace_back(i);
+  }
+  std::vector<int> token_ids = {99999};
+  std::vector<int> spec_ids;
+  generator_->Predict(token_ids, spec_ids, 10, 0, "OneBranch", 1.0);
+  EXPECT_TRUE(spec_ids.empty());
+
+  generator_->Predict({}, spec_ids, 10, 0, "OneBranch", 1.0);
+  EXPECT_TRUE(spec_ids.empty());
+
+  generator_->Predict({}, spec_ids, 0, 0, "OneBranch", 1.0);
+  EXPECT_TRUE(spec_ids.empty());
 }
 
 TEST_F(TrieGeneratorTest, BasicTest) {
   std::vector<int> input_tokens = {1001, 1003, 1005, 10, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1005, 10, 2};
-  int step = 0;
+  int step = 1;
   int suggested_draft_num = 16;
   std::vector<int> draft_tokens;
 
   generator_->GenerateDraft(input_tokens, step, suggested_draft_num, draft_tokens, 0, 0, 1);
 
-  EXPECT_EQ(1, draft_tokens.size());
+  EXPECT_EQ(9, draft_tokens.size());
   EXPECT_EQ(3, draft_tokens[0]);
 }
 
@@ -212,7 +228,7 @@ TEST_F(TrieGeneratorTest, HitRateTest) {
     // Simulate incremental decoding process
     std::vector<int> input_tokens = prefix;
     size_t pos = 0;
-    int step = 0, accepted_token = 0;
+    int step = 1, accepted_token = 0;
     while (pos < response.size()) {
       std::vector<int> draft_tokens;
       const int suggested_draft_num = 8;

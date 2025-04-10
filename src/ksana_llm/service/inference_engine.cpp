@@ -185,18 +185,12 @@ Status InferenceEngine::Initialize() {
   // Create llm runtime
   llm_runtime_ = std::make_shared<LlmRuntime>(batch_scheduler_config, context_);
   llm_runtime_->SetCacheManager(cache_manager_);
+  llm_runtime_->SetMtpForward(env->IsMTPEnabled() && model_configs.begin()->second.num_nextn_predict_layers > 0);
 #ifdef ENABLE_CUDA
   // create draft generator for speculative decoding
   if (batch_scheduler_config.enable_speculative_decoding) {
     auto draft_generator = std::make_shared<TrieGenerator>();
     llm_runtime_->SetDraftGenerator(draft_generator);
-  }
-
-  // create mtp module
-  if (batch_scheduler_config.enable_mtp_module) {
-    // TODO(TJ): create mtp_module
-    // auto mtp_generator = std::make_shared<MTPModule>();
-    // llm_runtime_->SetMTPGenerator(mtp_generator);
   }
 #endif
 
@@ -444,7 +438,6 @@ Status InferenceEngine::Stop() {
   if (!context_->IsStandalone()) {
     DestroyHiddenUnitBufferPool();
   }
-
 
   // Clear weights after model instances are cleared
   weight_instances_.clear();
