@@ -154,8 +154,8 @@ class MixtureOfExpertsTest : public NvidiaTestSuitBase {
   }
 
   void TearDown() override {
+    ClearBuffers();
     NvidiaTestSuitBase::TearDown();
-    managed_buffers.clear();
   }
 
   void initWeights(DataType* buffer, int64_t w, int64_t h, float base, float scalar) {
@@ -256,8 +256,15 @@ class MixtureOfExpertsTest : public NvidiaTestSuitBase {
     return ptr;
   }
 
+  void ClearBuffers() {
+    for (BufferMeta& buffer : managed_buffers) {
+      DeleteBuffer(buffer);
+      managed_buffers.clear();
+    }
+  }
+
   bool checkSufficientTestMemory(int64_t num_tokens, int64_t hidden_size, int64_t num_experts, int64_t k) {
-    this->managed_buffers.clear();                     // Make sure all the previous buffers are freed
+    this->ClearBuffers();                     // Make sure all the previous buffers are freed
     CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());  // Sync to make sure all previous operations are resolved
 
     // Calculate the size contributions for all the large buffers to check if the GPU has enough space
@@ -288,8 +295,7 @@ class MixtureOfExpertsTest : public NvidiaTestSuitBase {
                           std::vector<std::vector<float>> h_router_results, int64_t hidden_size, int64_t num_experts,
                           int64_t k, std::vector<uint8_t> finished,
                           llm_kernels::nvidia::MOEParallelismConfig parallelism_config) {
-    managed_buffers.clear();
-
+    this->ClearBuffers();
     mMoERunner.use_deterministic_hopper_reduce_ = k > 2 && mUseDeterminsiticHopperReduce;
 
     mHiddenSize = hidden_size;
@@ -973,9 +979,9 @@ using Types = ::testing::Types<
 #ifdef ENABLE_BF16
     WeightParams<__nv_bfloat16>,
 #endif
-// #ifdef ENABLE_FP8
-//     WeightParams<SafeFP8, SafeFP8, half>,
-// #endif
+#ifdef ENABLE_FP8
+    WeightParams<SafeFP8, SafeFP8, half>,
+#endif
     WeightParams<half>, WeightParams<float>
 
     //, WeightParams<half, uint8_t>, WeightParams<half, cutlass::uint4b_t>

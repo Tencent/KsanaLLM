@@ -27,13 +27,12 @@ namespace nvidia {
 template <typename T, typename WeightType, typename EpilogueTag = cutlass_extensions::EpilogueOpDefault>
 constexpr bool isValidHopperMOESpecialisation()
 {
-// TODO(winminkong): support advanced version cuda
-//#if defined(CUTLASS_ARCH_MMA_MODIFIABLE_TMA_SM90_SUPPORTED)
-//    return cutlass::platform::is_same<T, WeightType>::value
-//        && cutlass::platform::is_same<EpilogueTag, cutlass_extensions::EpilogueOpDefault>::value;
-//#else
+#if defined(CUTLASS_ARCH_MMA_MODIFIABLE_TMA_SM90_SUPPORTED)
+    return cutlass::platform::is_same<T, WeightType>::value
+        && cutlass::platform::is_same<EpilogueTag, cutlass_extensions::EpilogueOpDefault>::value;
+#else
     return false; // CUTLASS_ARCH_MMA_MODIFIABLE_TMA_SM90_SUPPORTED is set when Hopper kernels are enabled
-//#endif
+#endif
 }
 
 // Hopper arch

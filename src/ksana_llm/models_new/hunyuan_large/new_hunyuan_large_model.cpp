@@ -63,12 +63,12 @@ Status HunyuanDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, con
   STATUS_CHECK_RETURN(
       ForwardMlp(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_));
 
+  // AllReduce Sum
+  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+
   // Mlp residual add
   STATUS_CHECK_RETURN(
       adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
-
-  // AllReduce Sum
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
 
   return Status();
 }

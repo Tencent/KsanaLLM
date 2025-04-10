@@ -75,6 +75,7 @@ Status CrossLayerAttention<T>::QKVClaBufferCopy(ForwardingContext<T>& forwarding
     Memcpy2DAsync(hidden_tensor_1.GetPtr<void>() + q_pitch_ + kv_pitch_, qkv_pitch_, cla_v_tensor.GetPtr<void>(),
                   kv_pitch_, kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
                   forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+    hidden_tensor_1.shape = {total_tokens, qkv_pitch_ / sizeof(T)};
     std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
   }
   return Status();

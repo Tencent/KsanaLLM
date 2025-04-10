@@ -147,11 +147,6 @@ message(VERBOSE "All srcs ${ALL_SRCS}")
 
 add_library(llm_kernels_nvidia_kernel_asymmetric_gemm STATIC ${ALL_SRCS} ${GROUPED_CU_INSTANTIATIONS} 
                                                              ${MIXED_CU_INSTANTIATIONS})
-set_property(TARGET llm_kernels_nvidia_kernel_asymmetric_gemm PROPERTY POSITION_INDEPENDENT_CODE ON)
-set_property(TARGET llm_kernels_nvidia_kernel_asymmetric_gemm PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-
-target_link_libraries(llm_kernels_nvidia_kernel_asymmetric_gemm PUBLIC -lcublas -lcudart -lcublasLt
-    llm_kernels_nvidia_utils)
 
 add_library(fpA_intB_gemm_src STATIC ${MIXED_SRC_CPP} ${MIXED_SRC_CU}
                                      ${MIXED_CU_INSTANTIATIONS})
@@ -191,6 +186,10 @@ foreach(target_name
     # No kernels should be parsed, unless hopper is specified. This is a build
     # time improvement
     target_compile_definitions(${target_name} PRIVATE COMPILE_HOPPER_TMA_GEMMS)
+
+    # define NDEBUG to skip cutlass brkpt when producer call consumer function
+    # https://github.com/NVIDIA/cutlass/blob/v3.7.0/include/cutlass/pipeline/sm90_pipeline.hpp#L84
+    target_compile_definitions(${target_name} PRIVATE NDEBUG)
   endif()
 
   # Suppress GCC note: the ABI for passing parameters with 64-byte alignment has
@@ -202,6 +201,10 @@ foreach(target_name
   endif()
 
 endforeach()
+
+# target_link_libraries must be after set_property
+target_link_libraries(llm_kernels_nvidia_kernel_asymmetric_gemm PUBLIC -lcublas -lcudart -lcublasLt
+    llm_kernels_nvidia_utils)
 
 # for test
 file(GLOB_RECURSE ASYMMETRIC_GEMM_TEST_SRCS asymmetric_gemm_test.cu)
