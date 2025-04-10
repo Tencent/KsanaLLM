@@ -10,19 +10,20 @@ namespace llm_kernels {
 namespace nvidia {
 namespace machete {
 
-__global__ void unpackInt4x2Kernel(const uint8_t* packed, float* unpacked, size_t len, int8_t zero) {
+template <typename T>
+__global__ void unpackInt4x2Kernel(const uint8_t* packed, T* unpacked, size_t len) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < len) {
-    unpacked[2 * idx] = static_cast<float>(static_cast<int8_t>(packed[idx] % 16) - zero);
-    unpacked[2 * idx + 1] = static_cast<float>(static_cast<int8_t>(packed[idx] / 16) - zero);
+    unpacked[2 * idx] = static_cast<T>(static_cast<int8_t>(packed[idx] % 16) - 8);
+    unpacked[2 * idx + 1] = static_cast<T>(static_cast<int8_t>(packed[idx] / 16) - 8);
   }
 }
 
-void unpackInt4x2(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len, const size_t bits) {
-  const int8_t zero = static_cast<int8_t>(std::pow(2, bits - 1));
+template <typename T>
+void unpackInt4x2(cudaStream_t stream, const uint8_t* packed, T* unpacked, const size_t len) {
   int threadsPerBlock = 128;
   int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
-  unpackInt4x2Kernel<<<blocksPerGrid, threadsPerBlock, 0, stream>>>(packed, unpacked, len, zero);
+  unpackInt4x2Kernel<T><<<blocksPerGrid, threadsPerBlock, 0, stream>>>(packed, unpacked, len);
 }
 
 __global__ void unpackScaleKernel(const float* packed, float* unpacked, size_t packedRows, size_t n, size_t groupsize) {
@@ -130,6 +131,9 @@ void machete_prepack_weight(const void* B_ptr, const std::vector<size_t>& B_shap
   std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
 #endif
 }
+
+template void unpackInt4x2<float>(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len);
+template void unpackInt4x2<int8_t>(cudaStream_t stream, const uint8_t* packed, int8_t* unpacked, const size_t len);
 
 }  // namespace machete
 }  // namespace nvidia

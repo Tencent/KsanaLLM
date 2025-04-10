@@ -10,7 +10,8 @@ namespace llm_kernels {
 namespace nvidia {
 namespace machete {
 
-void unpackInt4x2(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len, const size_t bits);
+template <typename T>
+void unpackInt4x2(cudaStream_t stream, const uint8_t* packed, T* unpacked, const size_t len);
 
 void unpackScale(cudaStream_t stream, const float* packed, float* unpacked, size_t k, size_t n, size_t groupsize);
 

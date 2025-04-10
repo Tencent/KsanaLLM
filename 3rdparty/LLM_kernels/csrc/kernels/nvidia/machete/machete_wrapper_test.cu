@@ -38,6 +38,53 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
   const size_t iters = 1000;
 
  protected:
+  void getGPTQInt4Ref(cublasHandle_t cublas_handle, cudaStream_t stream, void* d_a, void* d_w, void* d_s, void* d_o, const size_t m, const size_t n, const size_t k) {
+    const size_t pack_factor = 32 / 4;
+    const size_t groupsize = 128;
+
+    float alpha = 1.0f;
+    float beta = 0.0f;
+
+    BufferMeta d_WT = CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {k / pack_factor, n}, false);
+    BufferMeta d_unpackedWT = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k * n}, false);
+    BufferMeta d_unpackedW = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k * n}, false);
+    BufferMeta d_S = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k / groupsize, n}, false);
+    BufferMeta d_unpacked_S = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k, n}, false);
+    BufferMeta d_WS = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k, n}, false);
+    BufferMeta d_A = CreateBuffer<float>(MemoryType::MEMORY_GPU, {m, k}, false);
+
+    CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
+
+    InvokePermute<2ul, sizeof(int32_t)>(d_w, d_WT.data_ptr, {k / pack_factor, n}, {1, 0}, stream);
+    machete::unpackInt4x2<float>(stream, reinterpret_cast<const uint8_t*>(d_WT.data_ptr),
+                          reinterpret_cast<float*>(d_unpackedWT.data_ptr), k * n / 2);
+    InvokePermute<2ul, sizeof(float)>(d_unpackedWT.data_ptr, d_unpackedW.data_ptr, {n, k}, {1, 0}, stream);
+    HalfToFloat(reinterpret_cast<half*>(d_s), k / groupsize * n, reinterpret_cast<float*>(d_S.data_ptr),
+                stream);
+    machete::unpackScale(stream, reinterpret_cast<const float*>(d_S.data_ptr),
+                          reinterpret_cast<float*>(d_unpacked_S.data_ptr), k, n, groupsize);
+    machete::elementwiseMul(stream, reinterpret_cast<float*>(d_unpackedW.data_ptr),
+                            reinterpret_cast<float*>(d_unpacked_S.data_ptr), reinterpret_cast<float*>(d_WS.data_ptr),
+                            k * n);
+    HalfToFloat(reinterpret_cast<half*>(d_a), m * k, reinterpret_cast<float*>(d_A.data_ptr), stream);
+
+    CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
+
+    CHECK_NVIDIA_CUDA_ERROR(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, (const void*)&alpha,
+                                          d_WS.data_ptr, CUDA_R_32F, n, d_A.data_ptr, CUDA_R_32F, k, (const void*)&beta,
+                                          d_o, CUDA_R_32F, n, CUDA_R_32F, CUBLAS_GEMM_DEFAULT));
+
+    CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
+
+    DeleteBuffer(d_WT);
+    DeleteBuffer(d_unpackedWT);
+    DeleteBuffer(d_unpackedW);
+    DeleteBuffer(d_S);
+    DeleteBuffer(d_unpacked_S);
+    DeleteBuffer(d_WS);
+    DeleteBuffer(d_A);
+  }
+
   void TestMacheteInt4GPTQ(const size_t m, const size_t n, const size_t k, const size_t groupsize) {
     cudaEvent_t begin, end;
     cudaEventCreate(&begin);
@@ -114,42 +161,15 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
              workspace_size, 1000 * schedule_time);
     }
 
-    // 按照GPTQ计算逻辑计算参考基准结果
-    BufferMeta d_WT = CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {k / pack_factor, n}, false);
-    BufferMeta d_unpackedWT = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k * n}, false);
-    BufferMeta d_unpackedW = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k * n}, false);
-    BufferMeta d_S = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k / groupsize, n}, false);
-    BufferMeta d_unpacked_S = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k, n}, false);
-    BufferMeta d_WS = CreateBuffer<float>(MemoryType::MEMORY_GPU, {k, n}, false);
-    BufferMeta d_A = CreateBuffer<float>(MemoryType::MEMORY_GPU, {m, k}, false);
-    BufferMeta d_O = CreateBuffer<float>(MemoryType::MEMORY_GPU, {m, n}, false);
-    InvokePermute<2ul, sizeof(int32_t)>(w_q_src.data_ptr, d_WT.data_ptr, {k / pack_factor, n}, {1, 0}, stream);
-    machete::unpackInt4x2(stream, reinterpret_cast<const uint8_t*>(d_WT.data_ptr),
-                          reinterpret_cast<float*>(d_unpackedWT.data_ptr), k * n / 2, bits);
-    InvokePermute<2ul, sizeof(float)>(d_unpackedWT.data_ptr, d_unpackedW.data_ptr, {n, k}, {1, 0}, stream);
-    HalfToFloat(reinterpret_cast<half*>(w_g_s.data_ptr), k / groupsize * n, reinterpret_cast<float*>(d_S.data_ptr),
-                stream);
-    machete::unpackScale(stream, reinterpret_cast<const float*>(d_S.data_ptr),
-                         reinterpret_cast<float*>(d_unpacked_S.data_ptr), k, n, groupsize);
-    machete::elementwiseMul(stream, reinterpret_cast<float*>(d_unpackedW.data_ptr),
-                            reinterpret_cast<float*>(d_unpacked_S.data_ptr), reinterpret_cast<float*>(d_WS.data_ptr),
-                            k * n);
-    HalfToFloat(reinterpret_cast<half*>(a.data_ptr), m * k, reinterpret_cast<float*>(d_A.data_ptr), stream);
-    CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-
-    float alpha = 1.0f;
-    float beta = 0.0f;
-    CHECK_NVIDIA_CUDA_ERROR(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, (const void*)&alpha,
-                                         d_WS.data_ptr, CUDA_R_32F, n, d_A.data_ptr, CUDA_R_32F, k, (const void*)&beta,
-                                         d_O.data_ptr, CUDA_R_32F, n, CUDA_R_32F, CUBLAS_GEMM_DEFAULT));
-    CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
+    BufferMeta d_R = CreateBuffer<float>(MemoryType::MEMORY_GPU, {m, n}, false);
+    getGPTQInt4Ref(cublas_handle, stream, a.data_ptr, w_q_src.data_ptr, w_g_s.data_ptr, d_R.data_ptr, m, n, k);
 
     // 全部统一到float精度上结果对比
     BufferMeta device_D_float = CreateBuffer<float>(MemoryType::MEMORY_GPU, {m, n}, false);
     HalfToFloat(reinterpret_cast<half*>(device_D.data_ptr), m * n, reinterpret_cast<float*>(device_D_float.data_ptr),
                 stream);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
-    EXPECT_TRUE(CheckResult<float>("TestMacheteInt4GPTQ", device_D_float, d_O, 1e-2f, 1e-5f, 0.01f, true));
+    EXPECT_TRUE(CheckResult<float>("TestMacheteInt4GPTQ", device_D_float, d_R, 1e-2f, 1e-5f, 0.01f, true));
 
     cudaEventDestroy(begin);
     cudaEventDestroy(end);
@@ -160,14 +180,7 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
     DeleteBuffer(w_q_col);
     DeleteBuffer(w_q);
     DeleteBuffer(device_D);
-    DeleteBuffer(d_WT);
-    DeleteBuffer(d_unpackedWT);
-    DeleteBuffer(d_unpackedW);
-    DeleteBuffer(d_S);
-    DeleteBuffer(d_unpacked_S);
-    DeleteBuffer(d_WS);
-    DeleteBuffer(d_A);
-    DeleteBuffer(d_O);
+    DeleteBuffer(d_R);
     DeleteBuffer(device_D_float);
   }
 };

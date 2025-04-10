@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <chrono>
 #include "csrc/utils/nvidia/assert.h"
 
 #ifdef ENABLE_FP8
@@ -330,6 +331,47 @@ inline int getDeviceCount() {
 }
 
 uint32_t GetNvLinkVersion(uint32_t device_id, uint32_t link_idx);
+
+template <typename Func>
+float measureCPUExecutionTime(Func&& func, int warmups = 10, int iterations = 100) {
+  for (int i = 0; i < warmups; ++i) {
+    func();
+  }
+
+  auto start = std::chrono::high_resolution_clock::now();
+  for (int i = 0; i < iterations; ++i) {
+    func();
+  }
+  auto end = std::chrono::high_resolution_clock::now();
+
+  return std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count() / iterations;
+}
+
+template <typename Func>
+float measureCudaExecutionTime(Func&& func, cudaStream_t stream, int warmups = 10, int iterations = 100) {
+  cudaEvent_t begin, end;
+  cudaEventCreate(&begin);
+  cudaEventCreate(&end);
+
+  for (int i = 0; i < warmups; ++i) {
+    func();
+  }
+
+  cudaEventRecord(begin, stream);
+  for (int i = 0; i < iterations; ++i) {
+    func();
+  }
+  cudaEventRecord(end, stream);
+  cudaEventSynchronize(end);
+
+  float cost_time;
+  cudaEventElapsedTime(&cost_time, begin, end);
+
+  cudaEventDestroy(begin);
+  cudaEventDestroy(end);
+
+  return cost_time / iterations;
+}
 
 }  // namespace utils
 }  // namespace llm_kernels

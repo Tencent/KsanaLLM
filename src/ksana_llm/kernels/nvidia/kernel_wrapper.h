@@ -21,14 +21,6 @@
 
 namespace ksana_llm {
 
-void InvokeGPTQUnpackInt4x2(cudaStream_t stream, const uint8_t* packed, float* unpacked, const size_t len,
-                            const size_t bits);
-
-void InvokeGPTQUnpackScale(cudaStream_t stream, const float* packed, float* unpacked, size_t k, size_t n,
-                           size_t groupsize);
-
-void InvokeGPTQElementwiseMul(cudaStream_t stream, const float* A, const float* B, float* C, size_t len);
-
 std::vector<std::string> GetMacheteSupportedSchedules(
     llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
     std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_scales_type,

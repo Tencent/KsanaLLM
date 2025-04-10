@@ -560,9 +560,9 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   llm_kernels::nvidia::InvokePermute<2ul, sizeof(int32_t)>(weight.GetPtr<void>(), d_WT.GetPtr<void>(),
                                                            {max_k / pack_factor, max_n}, {1, 0},
                                                            context_->GetComputeStreams()[kDeviceRank].Get());
-  llm_kernels::nvidia::machete::unpackInt4x2(
+  llm_kernels::nvidia::machete::unpackInt4x2<float>(
       context_->GetComputeStreams()[kDeviceRank].Get(), reinterpret_cast<const uint8_t*>(d_WT.GetPtr<void>()),
-      reinterpret_cast<float*>(d_unpackedWT.GetPtr<void>()), max_k * max_n / 2, bits);
+      reinterpret_cast<float*>(d_unpackedWT.GetPtr<void>()), max_k * max_n / 2);
   llm_kernels::nvidia::InvokePermute<2ul, sizeof(float)>(d_unpackedWT.GetPtr<void>(), d_unpackedW.GetPtr<void>(),
                                                          {max_n, max_k}, {1, 0},
                                                          context_->GetComputeStreams()[kDeviceRank].Get());

@@ -204,8 +204,18 @@ foreach(target_name
 endforeach()
 
 # for test
-file(GLOB_RECURSE ADD_TEST_SRCS asymmetric_gemm_test.cu)
-cc_test(llm_kernels_nvidia_kernel_asymmetric_gemm_test SRCS ${ADD_TEST_SRCS} DEPS 
+file(GLOB_RECURSE ASYMMETRIC_GEMM_TEST_SRCS asymmetric_gemm_test.cu)
+cc_test(llm_kernels_nvidia_kernel_asymmetric_gemm_test SRCS ${ASYMMETRIC_GEMM_TEST_SRCS} DEPS 
     llm_kernels_nvidia_utils
     llm_kernels_nvidia_kernel_asymmetric_gemm
-    llm_kernels_nvidia_kernel_weight_only_batched_gemv)
+    llm_kernels_nvidia_kernel_weight_only_batched_gemv
+    llm_kernels_nvidia_kernel_permute
+    llm_kernels_nvidia_kernel_cast
+    llm_kernels_nvidia_kernel_machete
+    llm_kernels_nvidia_kernel_gemm_wrapper)
+
+# for test
+file(GLOB_RECURSE CUTLASS_PREPROCESSORS_TEST_SRCS cutlass_preprocessors_test.cu)
+cc_test(llm_kernels_nvidia_kernel_cutlass_preprocessors_test SRCS ${CUTLASS_PREPROCESSORS_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils
+    llm_kernels_nvidia_kernel_asymmetric_gemm)

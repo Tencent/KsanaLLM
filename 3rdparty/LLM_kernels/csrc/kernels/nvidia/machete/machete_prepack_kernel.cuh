@@ -83,8 +83,6 @@ static void prepack_B_template(
     InLayout B_layout, typename PrepackedLayoutB::ElementB* B_out_ptr) {
   using TileShapeNKL =
       decltype(append(typename PrepackedLayoutB::PPBlockShape_NK{}, _1{}));
-  auto ilvd_NKbNbKL_to_offset =
-      PrepackedLayoutB::ilvd_NKbNbKL_to_offset(shape(B_layout));
 
   KLLM_KERNEL_CHECK(size<0>(B_layout) % size<0>(TileShapeNKL{}) == 0);
   KLLM_KERNEL_CHECK(size<1>(B_layout) % size<1>(TileShapeNKL{}) == 0);

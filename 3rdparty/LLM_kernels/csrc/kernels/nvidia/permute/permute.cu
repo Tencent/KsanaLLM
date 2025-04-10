@@ -79,6 +79,7 @@ void InvokePermute(void* input, void* output, std::vector<size_t> input_shape, s
 template void InvokePermute<4ul, 4ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<3ul, 4ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<2ul, 4ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
+template void InvokePermute<2ul, 1ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<4ul, 2ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<3ul, 2ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<4ul, 1ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);

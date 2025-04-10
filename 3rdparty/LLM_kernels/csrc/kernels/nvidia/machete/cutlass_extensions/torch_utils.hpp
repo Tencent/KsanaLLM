@@ -104,7 +104,7 @@ static inline auto make_cute_layout_from_shape(const std::vector<size_t>& tensor
             if (tensor_shape[idx] == 1) {
               return StrideEle{0};
             } else {
-              return StrideEle{tensor_stride[idx]};
+              return StrideEle{static_cast<long>(tensor_stride[idx])};
             }
           }
         } else {

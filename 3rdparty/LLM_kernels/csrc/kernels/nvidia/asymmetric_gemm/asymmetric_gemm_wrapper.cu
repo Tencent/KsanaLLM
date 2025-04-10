@@ -20,6 +20,26 @@ struct WeightTypeSelector<INT8> {
   using type = uint8_t;
 };
 
+__global__ void packInt4x2ToInt8Kernel(const int8_t* unpacked, int8_t* packed, size_t len) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < len) {
+    int8_t packed_int4s = 0;
+    int8_t elt_0 = unpacked[2 * idx + 0];
+    int8_t elt_1 = unpacked[2 * idx + 1];
+
+    packed_int4s |= ((elt_0 & 0x0F));
+    packed_int4s |= int8_t(elt_1 << 4);
+
+    packed[idx] = packed_int4s;
+  }
+}
+
+void packInt4x2ToInt8(cudaStream_t stream, const int8_t* unpacked, int8_t* packed, const size_t len) {
+  int threadsPerBlock = 128;
+  int blocksPerGrid = (len + threadsPerBlock - 1) / threadsPerBlock;
+  packInt4x2ToInt8Kernel<<<blocksPerGrid, threadsPerBlock, 0, stream>>>(unpacked, packed, len);
+}
+
 // The config consists of “tile_config, SplitKStyle, split_k_factor, and stages”.
 // For details, refer to cutlass_heuristic.cc
 // tile_config: determined by sm and quantization configuration, and k_tile is always 64 among all tile sizes
