@@ -62,6 +62,29 @@ class TritonWrapper {
                             int block_shape0, int block_shape1, bool mul_routed_weight, int topk, bool use_fp8_w8a8,
                             bool use_int8_w8a16, std::unordered_map<std::string, int> config, cudaStream_t stream);
 
+  /**
+   * @brief 执行融合的MoE GPTQ AWQ内核计算
+   *
+   * @tparam T 模板类型参数
+   * @param a 输入激活值，类型为T
+   * @param b 量化权重数据，类型为uint8_t
+   * @param c 输出结果，类型为T
+   * @param b_scale 权重缩放因子，类型为T
+   * @param b_zp 权重零点值，类型为uint8_t
+   * @param topk_weights 顶部k个专家的路由权重，类型为float32
+   * @param sorted_token_ids 排序后的token ID，类型为int32_t
+   * @param expert_ids 专家ID，类型为int32_t
+   * @param num_tokens_post_padded 填充后的token数量，类型为int32_t
+   */
+  template <typename T>
+  void InvokeFusedMoeGptqAwqKernel(void* a, void* b, void* c, void* b_scale, void* b_zp, void* topk_weights,
+                                   void* sorted_token_ids, void* expert_ids, void* num_tokens_post_padded, int n, int k,
+                                   int max_num_tokens_padded, int numel, int a_stride0, int a_stride1, int b_stride0,
+                                   int b_stride2, int b_stride1, int c_stride1, int c_stride2, int b_scale_stride0,
+                                   int b_scale_stride2, int b_scale_stride1, int b_zp_stride0, int b_zp_stride2,
+                                   int b_zp_stride1, bool mul_routed_weight, int top_k, bool has_zp, int weight_bits,
+                                   int group_size, std::unordered_map<std::string, int> config, cudaStream_t stream);
+
  private:
   std::optional<std::string> ConstructKernelName(const std::string& kernel_base_name,
                                                  const std::unordered_map<std::string, std::string>& map);

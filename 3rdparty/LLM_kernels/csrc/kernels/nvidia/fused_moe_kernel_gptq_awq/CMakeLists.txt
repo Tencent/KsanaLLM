@@ -1,0 +1,43 @@
+# Copyright 2025 Tencent Inc.  All rights reserved.
+
+file(GLOB_RECURSE FUSED_MOE_KERNEL_GPTQ_AWQ_ALL_FILES
+  fused_moe_kernel_gptq_awq_creator.sh
+  fused_moe_kernel_gptq_awq.py
+)
+
+set(FUSED_MOE_KERNEL_GPTQ_AWQ_MD5_SUM_DIR ${CMAKE_CURRENT_BINARY_DIR}/fused_moe_kernel_gptq_awq_md5_sum)
+set(FUSED_MOE_KERNEL_GPTQ_AWQ_MD5_FILE ${FUSED_MOE_KERNEL_GPTQ_AWQ_MD5_SUM_DIR}/.fused_moe_kernel_gptq_awq.md5sums)
+
+set(FUSED_MOE_KERNEL_GPTQ_AWQ_NEED_REGENERATE TRUE)
+
+if(EXISTS ${FUSED_MOE_KERNEL_GPTQ_AWQ_MD5_FILE})
+  file(READ ${FUSED_MOE_KERNEL_GPTQ_AWQ_MD5_FILE} PREV_MD5)
+
+  calculate_files_md5("${FUSED_MOE_KERNEL_GPTQ_AWQ_ALL_FILES}" CURRENT_MD5)
+
+  if(${PREV_MD5} STREQUAL ${CURRENT_MD5})
+    set(FUSED_MOE_KERNEL_GPTQ_AWQ_NEED_REGENERATE FALSE)
+    message(STATUS "Files MD5 unchanged, skipping regeneration")
+  else()
+    message(STATUS "Files MD5 changed, regenerating")
+    message(STATUS "Previous MD5: ${PREV_MD5}")
+    message(STATUS "Current MD5: ${CURRENT_MD5}")
+  endif()
+endif()
+
+if(FUSED_MOE_KERNEL_GPTQ_AWQ_NEED_REGENERATE)
+  message(STATUS "Start generate fused_moe_kernel_gptq_awq triton kernel")
+
+  execute_process(COMMAND bash fused_moe_kernel_gptq_awq_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/triton_kernel_files
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    RESULT_VARIABLE FUSED_MOE_KERNEL_GPTQ_AWQ_RESULT_VARIABLE OUTPUT_VARIABLE FUSED_MOE_KERNEL_GPTQ_AWQ_RESULT_OUTPUT)
+
+  if(FUSED_MOE_KERNEL_GPTQ_AWQ_RESULT_VARIABLE AND NOT FUSED_MOE_KERNEL_GPTQ_AWQ_RESULT_VARIABLE EQUAL 0)
+    message(FATAL_ERROR "bash fused_moe_kernel_gptq_awq_creator.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_LIBRARY_OUTPUT_DIRECTORY} with error:\n${FUSED_MOE_KERNEL_GPTQ_AWQ_RESULT_OUTPUT}")
+  endif()
+
+  calculate_files_md5("${FUSED_MOE_KERNEL_GPTQ_AWQ_ALL_FILES}" NEW_MD5)
+  file(WRITE ${FUSED_MOE_KERNEL_GPTQ_AWQ_MD5_FILE} ${NEW_MD5})
+  
+  message(STATUS "Success generate fused_moe_kernel_gptq_awq triton kernel")
+endif()

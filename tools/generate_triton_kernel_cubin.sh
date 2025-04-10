@@ -19,3 +19,8 @@ cd $SCRIPT_HOME
 
 cd 3rdparty/LLM_kernels/csrc/kernels/nvidia/per_token_group_quant
 bash per_token_group_quant_creator.sh `pwd` $SCRIPT_HOME/build/triton_kernel_files
+
+cd $SCRIPT_HOME
+
+cd 3rdparty/LLM_kernels/csrc/kernels/nvidia/fused_moe_kernel_gptq_awq
+bash fused_moe_kernel_gptq_awq_creator.sh `pwd` $SCRIPT_HOME/build/triton_kernel_files

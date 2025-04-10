@@ -306,7 +306,7 @@ def performance_fused_moe(
     expert_ids: torch.Tensor,
     num_tokens_post_padded: torch.Tensor,
     mul_routed_weight: bool,
-    top_k: int,
+    topk: int,
     config: Dict[str, Any],
     compute_type: tl.dtype,
     use_fp8_w8a8: bool,

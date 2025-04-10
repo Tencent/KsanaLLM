@@ -64,6 +64,9 @@ TritonWrapper::TritonWrapper() {
                                          "compute_type", "use_fp8_w8a8", "use_int8_w8a16"};
   kernel_key_map_["_per_token_group_quant_fp8"] = {"compute_type", "colmajor"};
   kernel_key_map_["_per_token_group_quant_fp8_colmajor"] = {"compute_type", "colmajor"};
+  kernel_key_map_["fused_moe_gptq_awq_kernel"] = {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M",
+                                                  "MUL_ROUTED_WEIGHT", "top_k", "compute_type", "has_zp",
+                                                  "weight_bits", "group_size"};
 
   kernel_key_map_["decode_grouped_att_m_fwd_kernel"] = {"kv_group_num", "q_head_num", "BLOCK_DMODEL", "BLOCK_DPE",
                                                         "BLOCK_DV",     "BLOCK_N",    "BLOCK_H",      "NUM_KV_SPLITS",
@@ -394,5 +397,57 @@ INVOKE_FUSED_MOE_KERNEL(half);
 INVOKE_FUSED_MOE_KERNEL(__nv_bfloat16);
 #endif
 #undef INVOKE_FUSED_MOE_KERNEL
+
+template <typename T>
+void TritonWrapper::InvokeFusedMoeGptqAwqKernel(
+    void* a, void* b, void* c, void* b_scale, void* b_zp, void* topk_weights, void* sorted_token_ids, void* expert_ids,
+    void* num_tokens_post_padded, int n, int k, int max_num_tokens_padded, int numel, int a_stride0, int a_stride1,
+    int b_stride0, int b_stride2, int b_stride1, int c_stride1, int c_stride2, int b_scale_stride0, int b_scale_stride2,
+    int b_scale_stride1, int b_zp_stride0, int b_zp_stride2, int b_zp_stride1, bool mul_routed_weight, int top_k,
+    bool has_zp, int weight_bits, int group_size, std::unordered_map<std::string, int> config, cudaStream_t stream) {
+  std::string kernel_name = "fused_moe_gptq_awq_kernel";
+
+  void* args[] = {
+      &a,
+      &b,
+      &c,
+      &b_scale,
+      &b_zp,
+      &topk_weights,
+      &sorted_token_ids,
+      &expert_ids,
+      &num_tokens_post_padded,
+      &n,
+      &k,
+      &max_num_tokens_padded,
+      &numel,
+  };
+  std::unordered_map<std::string, std::string> map = {{"BLOCK_SIZE_M", ConvertToString(config["block_size_m"])},
+                                                      {"BLOCK_SIZE_N", ConvertToString(config["block_size_n"])},
+                                                      {"BLOCK_SIZE_K", ConvertToString(config["block_size_k"])},
+                                                      {"GROUP_SIZE_M", ConvertToString(config["group_size_m"])},
+                                                      {"MUL_ROUTED_WEIGHT", ConvertToString(mul_routed_weight)},
+                                                      {"top_k", ConvertToString(top_k)},
+                                                      {"compute_type", GetComputeType<T>()},
+                                                      {"has_zp", ConvertToString(has_zp)},
+                                                      {"weight_bits", ConvertToString(weight_bits)},
+                                                      {"group_size", ConvertToString(group_size)}};
+  size_t grid_x = CeilDiv(max_num_tokens_padded, config.at("block_size_m")) * CeilDiv(n, config.at("block_size_n"));
+  InvokeTritonKernel(kernel_name, args, map, grid_x, 1, 1, stream);
+}
+#define INVOKE_FUSED_MOE_GPTQ_AWQ_KERNEL(T)                                                                    \
+  template void TritonWrapper::InvokeFusedMoeGptqAwqKernel<T>(                                                 \
+      void* a, void* b, void* c, void* b_scale, void* b_zp, void* topk_weights, void* sorted_token_ids,        \
+      void* expert_ids, void* num_tokens_post_padded, int n, int k, int max_num_tokens_padded, int numel,      \
+      int a_stride0, int a_stride1, int b_stride0, int b_stride2, int b_stride1, int c_stride1, int c_stride2, \
+      int b_scale_stride0, int b_scale_stride2, int b_scale_stride1, int b_zp_stride0, int b_zp_stride2,       \
+      int b_zp_stride1, bool mul_routed_weight, int top_k, bool has_zp, int weight_bits, int group_size,       \
+      std::unordered_map<std::string, int> config, cudaStream_t stream)
+INVOKE_FUSED_MOE_GPTQ_AWQ_KERNEL(float);
+INVOKE_FUSED_MOE_GPTQ_AWQ_KERNEL(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_FUSED_MOE_GPTQ_AWQ_KERNEL(__nv_bfloat16);
+#endif
+#undef INVOKE_FUSED_MOE_GPTQ_AWQ_KERNEL
 
 }  // namespace ksana_llm
