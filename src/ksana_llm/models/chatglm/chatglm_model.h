@@ -3,16 +3,16 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models_new/common/new_common_model.h"
-#include "ksana_llm/models_new/common/simple_decoder_layer.h"
+#include "ksana_llm/models/common/common_model.h"
+#include "ksana_llm/models/common/simple_decoder_layer.h"
 
 namespace ksana_llm {
 template <typename T>
-class __attribute__((visibility("hidden"))) NewChatglmModel : public NewCommonModel<T> {
+class ChatglmModel : public CommonModel<T> {
  public:
-  NewChatglmModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                  std::shared_ptr<BaseWeight> base_weight);
-  ~NewChatglmModel() {}
+  ChatglmModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+               std::shared_ptr<BaseWeight> base_weight);
+  ~ChatglmModel() {}
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
@@ -21,8 +21,8 @@ class __attribute__((visibility("hidden"))) NewChatglmModel : public NewCommonMo
   Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using NewCommonModel<T>::GetHiddenUnitBuffer;
-  using NewCommonModel<T>::SetHiddenUnitBuffer;
+  using CommonModel<T>::GetHiddenUnitBuffer;
+  using CommonModel<T>::SetHiddenUnitBuffer;
 
  private:
   std::map<int, std::shared_ptr<SimpleDecoderLayer<T>>> decoder_layers_;

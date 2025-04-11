@@ -10,7 +10,7 @@
 #include "ksana_llm/modules/basic/silu_mul.h"
 
 #include "ksana_llm/models/base/forwarding_context.h"
-#include "ksana_llm/models_new/common/new_common_model.h"
+#include "ksana_llm/models/common/common_model.h"
 
 namespace ksana_llm {
 

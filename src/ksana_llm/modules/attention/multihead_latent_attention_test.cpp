@@ -34,27 +34,27 @@ GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
 #undef GET_KSANA_DATA_TYPE
 
 template <typename T>
-class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : public NewCommonModel<T> {
+class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
  public:
-  using NewCommonModel<T>::model_config_;
+  using CommonModel<T>::model_config_;
 
-  using NewCommonModel<T>::forwarding_context_;
+  using CommonModel<T>::forwarding_context_;
 
-  using NewCommonModel<T>::cast_layer_;
+  using CommonModel<T>::cast_layer_;
 
   std::shared_ptr<MultiHeadLatentAttention<T>> mla_;
   MlaBuffers mla_buffers_;
 
   MultiHeadLatentAttentionTestModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
                                     std::shared_ptr<BaseWeight> base_weight)
-      : NewCommonModel<T>(model_config, rank, context) {
-    NewModelRunConfig model_run_config;
+      : CommonModel<T>(model_config, rank, context) {
+    ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
-    NewCommonModel<T>::InitRunConfig(model_run_config, base_weight);
+    CommonModel<T>::InitRunConfig(model_run_config, base_weight);
   }
 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override {
-    MultiHeadLatentAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
+    MultiHeadLatentAttention<T>::CreateBuffers(CommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                                mla_buffers_);
     bool is_neox = true;
     int layer_idx = 0;
@@ -122,7 +122,7 @@ class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestModel : 
 };
 
 template <typename T>
-class __attribute__((visibility("hidden"))) MultiHeadLatentAttentionTestWeight : public CommonMlaWeight<T> {
+class MultiHeadLatentAttentionTestWeight : public CommonMlaWeight<T> {
  public:
   using CommonWeight<T>::weights_map_;
   using CommonWeight<T>::tensor_manager_;

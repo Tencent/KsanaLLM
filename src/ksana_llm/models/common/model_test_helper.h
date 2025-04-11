@@ -11,7 +11,7 @@
 #include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/layers/cast_layer.h"
 #include "ksana_llm/models/base/fake_weight_for_test.h"
-#include "ksana_llm/models_new/common/model_interface.h"
+#include "ksana_llm/models/common/model_interface.h"
 #include "ksana_llm/runtime/llm_runtime.h"
 namespace ksana_llm {
 
@@ -45,7 +45,7 @@ class FakeModel {
     // When dealing with prefix_cache or speculative decoding, it is necessary to
     // first fill in the missing parts
     int layer_num_on_node = model_config.num_layer / model_config.tensor_para_size;
-    NewModelRunConfig model_run_config;
+    ModelRunConfig model_run_config;
     model_->GetModelRunConfig(model_run_config, model_config);
     model_creation_config.Init(model_config, forwarding_context_.GetCosSinCacheTensor(),
                                model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,

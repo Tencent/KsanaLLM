@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models_new/common/model_interface.h"
-#include "ksana_llm/models_new/common/simple_decoder_layer.h"
+#include "ksana_llm/models/common/model_interface.h"
+#include "ksana_llm/models/common/simple_decoder_layer.h"
 
 namespace ksana_llm {
 
@@ -14,7 +14,7 @@ class Llama : public ModelInterface<T> {
   Llama() {}
   ~Llama() = default;
 
-  Status GetModelRunConfig(NewModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_) override;
 
@@ -23,19 +23,19 @@ class Llama : public ModelInterface<T> {
 };
 
 template <typename T>
-class NewLlamaModel : public NewCommonModel<T> {
+class LlamaModel : public CommonModel<T> {
  public:
-  NewLlamaModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                std::shared_ptr<BaseWeight> base_weight);
-  ~NewLlamaModel() = default;
+  LlamaModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+             std::shared_ptr<BaseWeight> base_weight);
+  ~LlamaModel() = default;
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
   Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using NewCommonModel<T>::GetHiddenUnitBuffer;
-  using NewCommonModel<T>::SetHiddenUnitBuffer;
+  using CommonModel<T>::GetHiddenUnitBuffer;
+  using CommonModel<T>::SetHiddenUnitBuffer;
 
  private:
   Llama<T> llama_;

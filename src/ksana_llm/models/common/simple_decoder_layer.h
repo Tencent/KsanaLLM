@@ -5,7 +5,7 @@
 
 #include "ksana_llm/runtime/forward_request.h"
 
-#include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/models/communicator/tp_communicator.h"
 #include "ksana_llm/modules/attention/multihead_attention.h"
 #include "ksana_llm/modules/basic/add.h"
 #include "ksana_llm/modules/ffn/two_layered_ffn.h"

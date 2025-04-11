@@ -43,10 +43,10 @@
 namespace ksana_llm {
 
 // The layernorm position type.
-enum class NewLayerNormPosition { PRE_NORM = 0, POST_NORM = 1 };
+enum class LayerNormPosition { PRE_NORM = 0, POST_NORM = 1 };
 
 // Describe the model architecture.
-struct NewModelRunConfig {
+struct ModelRunConfig {
   // The model position embedding.
   PositionEncoding position_encoding = PositionEncoding::ROPE;
 
@@ -54,7 +54,7 @@ struct NewModelRunConfig {
   float emb_scale = 1.f;
 
   // Use pre-norm or post-norm.
-  NewLayerNormPosition layernorm_position = NewLayerNormPosition::PRE_NORM;
+  LayerNormPosition layernorm_position = LayerNormPosition::PRE_NORM;
 
   // If prepare return hidden states
   bool return_hidden_states = false;
@@ -62,13 +62,13 @@ struct NewModelRunConfig {
 
 // A common implement of transformer based model.
 template <typename T>
-class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
+class CommonModel : public BaseModel {
  public:
-  NewCommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context);
-  ~NewCommonModel() override;
+  CommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context);
+  ~CommonModel() override;
 
   // Initialize the run config.
-  void InitRunConfig(const NewModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
+  void InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
   float* GetLogitsPtr() override;
 
@@ -123,7 +123,7 @@ class __attribute__((visibility("hidden"))) NewCommonModel : public BaseModel {
   PipelineConfig pipeline_config_;
 
   // The model run config.
-  NewModelRunConfig model_run_config_;
+  ModelRunConfig model_run_config_;
 
   std::shared_ptr<BaseLayer> emb_lookup_layer_;
   std::shared_ptr<BaseLayer> cpu_emb_lookup_layer_;

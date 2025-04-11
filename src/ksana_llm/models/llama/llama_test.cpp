@@ -6,7 +6,8 @@
 #include <filesystem>
 
 #include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/models_new/llama/new_llama_model.h"
+#include "ksana_llm/models/common/model_test_helper.h"
+#include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/device_types.h"
@@ -14,8 +15,6 @@
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
 #include "tests/test.h"
-#include "ksana_llm/models_new/common/model_test_helper.h"
-
 
 #include "ksana_llm/utils/gguf_file_tensor_loader.h"
 #include "ksana_llm/utils/pytorch_file_tensor_loader.h"
@@ -23,8 +22,8 @@
 
 using namespace ksana_llm;
 
-// 定义一个 NewLlamaTest 类,继承自 testing::Test
-class NewLlamaTest : public testing::Test {
+// 定义一个 LlamaTest 类,继承自 testing::Test
+class LlamaTest : public testing::Test {
  protected:
   void SetUp() override {
     context_ = std::make_shared<Context>(1, 1);
@@ -58,7 +57,7 @@ class NewLlamaTest : public testing::Test {
   std::shared_ptr<Context> context_{nullptr};
 
   template <typename weight_data_type>
-  void TestNewLlamaForward() {
+  void TestLlamaForward() {
     int device_id = 0;
     SetDevice(device_id);
 #ifdef ENABLE_FP8
@@ -103,8 +102,8 @@ class NewLlamaTest : public testing::Test {
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
     }
     llama_weight->ProcessWeights();  // End Loader Weight
-    std::shared_ptr<NewLlamaModel<weight_data_type>> llama =
-        std::make_shared<NewLlamaModel<weight_data_type>>(model_config, 0, context_, llama_weight);
+    std::shared_ptr<LlamaModel<weight_data_type>> llama =
+        std::make_shared<LlamaModel<weight_data_type>>(model_config, 0, context_, llama_weight);
 
     // Weight Name Check
     // 正确的 weight 名称
@@ -259,7 +258,7 @@ class NewLlamaTest : public testing::Test {
   }
 };
 
-TEST_F(NewLlamaTest, ForwardTest) {
+TEST_F(LlamaTest, ForwardTest) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
@@ -268,14 +267,14 @@ TEST_F(NewLlamaTest, ForwardTest) {
   model_config.weight_data_type = TYPE_FP16;
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
-  TestNewLlamaForward<float16>();
+  TestLlamaForward<float16>();
 #ifdef ENABLE_FP8
   // fp8 forward
   model_config.is_quant = true;
   model_config.quant_config.method = QUANT_FP8_E4M3;
   model_config.quant_config.is_checkpoint_fp8_serialized = false;
   std::cout << "Test TYPE_FP16 weight_data_type with QUANT_FP8_E4M3 forward" << std::endl;
-  TestNewLlamaForward<float16>();
+  TestLlamaForward<float16>();
 #endif
 
 #ifdef ENABLE_CUDA
@@ -284,14 +283,14 @@ TEST_F(NewLlamaTest, ForwardTest) {
   model_config.weight_data_type = TYPE_BF16;
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
-  TestNewLlamaForward<bfloat16>();
+  TestLlamaForward<bfloat16>();
 #    ifdef ENABLE_FP8
   // fp8 forward
   model_config.is_quant = true;
   model_config.quant_config.method = QUANT_FP8_E4M3;
   model_config.quant_config.is_checkpoint_fp8_serialized = false;
   std::cout << "Test TYPE_BF16 weight_data_type with QUANT_FP8_E4M3 forward" << std::endl;
-  TestNewLlamaForward<bfloat16>();
+  TestLlamaForward<bfloat16>();
 #    endif
 #  endif
 #endif

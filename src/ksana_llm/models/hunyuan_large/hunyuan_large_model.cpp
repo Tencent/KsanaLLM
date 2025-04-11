@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
+#include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 
 namespace ksana_llm {
 
@@ -97,30 +97,30 @@ Status HunyuanDecoderLayer<T>::ForwardMlp(const std::vector<Tensor>& mlp_input, 
 }
 
 /************************************************************************
- * NewHunyuanLargeModel
+ * HunyuanLargeModel
  ************************************************************************/
 
 template <typename T>
-NewHunyuanLargeModel<T>::NewHunyuanLargeModel(const ModelConfig& model_config, const int rank,
-                                              std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight)
-    : NewCommonModel<T>(model_config, rank, context), cla_share_factor_(model_config.cla_share_factor) {
-  NewModelRunConfig model_run_config;
+HunyuanLargeModel<T>::HunyuanLargeModel(const ModelConfig& model_config, const int rank,
+                                        std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight)
+    : CommonModel<T>(model_config, rank, context), cla_share_factor_(model_config.cla_share_factor) {
+  ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
-  NewCommonModel<T>::InitRunConfig(model_run_config, base_weight);
+  CommonModel<T>::InitRunConfig(model_run_config, base_weight);
 }
 
 template <typename T>
-Status NewHunyuanLargeModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-                                             ModelCreationConfig& model_creation_config) {
+Status HunyuanLargeModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
+                                          ModelCreationConfig& model_creation_config) {
   auto& model_config = model_creation_config.attn_config.model_config;
   DataType weight_type = model_config.weight_data_type;
 
-  CrossLayerAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
+  CrossLayerAttention<T>::CreateBuffers(CommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                         cla_buffers_);
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t moe_buffer_size = max_token_num * model_config.hidden_units;
-  STATUS_CHECK_FAILURE(NewCommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {
@@ -131,7 +131,7 @@ Status NewHunyuanLargeModel<T>::CreateLayers(LayerCreationContext<T>& creation_c
 }
 
 template <typename T>
-Status NewHunyuanLargeModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
+Status HunyuanLargeModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
 
   std::vector<Tensor>& residual_buffer =
@@ -146,9 +146,9 @@ Status NewHunyuanLargeModel<T>::LayerForward(ForwardingContext<T>& forwarding_co
   return Status();
 }
 
-template class NewHunyuanLargeModel<float>;
-template class NewHunyuanLargeModel<float16>;
+template class HunyuanLargeModel<float>;
+template class HunyuanLargeModel<float16>;
 #ifdef ENABLE_BFLOAT16
-template class NewHunyuanLargeModel<bfloat16>;
+template class HunyuanLargeModel<bfloat16>;
 #endif
 }  // namespace ksana_llm

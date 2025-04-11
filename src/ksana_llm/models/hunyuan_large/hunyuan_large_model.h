@@ -3,9 +3,9 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models_new/common/new_common_model.h"
+#include "ksana_llm/models/common/common_model.h"
 
-#include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/models/communicator/tp_communicator.h"
 #include "ksana_llm/modules/attention/cross_layer_attention.h"
 #include "ksana_llm/modules/ffn/two_layered_ffn.h"
 
@@ -44,10 +44,10 @@ class HunyuanDecoderLayer {
 };
 
 template <typename T>
-class __attribute__((visibility("hidden"))) NewHunyuanLargeModel : public NewCommonModel<T> {
+class HunyuanLargeModel : public CommonModel<T> {
  public:
-  NewHunyuanLargeModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                       std::shared_ptr<BaseWeight> base_weight);
+  HunyuanLargeModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+                    std::shared_ptr<BaseWeight> base_weight);
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
@@ -56,8 +56,8 @@ class __attribute__((visibility("hidden"))) NewHunyuanLargeModel : public NewCom
   Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using NewCommonModel<T>::GetHiddenUnitBuffer;
-  using NewCommonModel<T>::SetHiddenUnitBuffer;
+  using CommonModel<T>::GetHiddenUnitBuffer;
+  using CommonModel<T>::SetHiddenUnitBuffer;
 
  private:
   // for cla (if the model not use cross of attention, default nullptr)

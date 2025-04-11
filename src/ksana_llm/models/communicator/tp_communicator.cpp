@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/models/communicator/tp_communicator.h"
 
 #include "ksana_llm/utils/device_utils.h"
 

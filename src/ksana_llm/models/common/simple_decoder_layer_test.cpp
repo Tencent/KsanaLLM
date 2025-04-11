@@ -6,38 +6,22 @@
 #include <filesystem>
 
 #include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/models_new/baichuan/new_baichuan_model.h"
-#include "ksana_llm/models_new/llama/new_llama_model.h"
-#include "ksana_llm/models_new/qwen/new_qwen_model.h"
+#include "ksana_llm/models/baichuan/baichuan_model.h"
+#include "ksana_llm/models/llama/llama_model.h"
+#include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
+#include "ksana_llm/utils/string_utils.h"
 #include "tests/test.h"
 
 #include "ksana_llm/models/base/fake_weight_for_test.h"
-#include "ksana_llm/models_new/common/model_test_helper.h"
+#include "ksana_llm/models/common/model_test_helper.h"
 #include "ksana_llm/utils/utils.h"
 
 using namespace ksana_llm;
-
-std::string vector_to_string(const std::vector<float> &vec) {
-  std::ostringstream oss;
-  oss << " {";
-
-  for (size_t i = 0; i < vec.size(); ++i) {
-    oss << std::fixed << std::setprecision(6) << vec[i] << "f";
-    if (i != vec.size() - 1) {
-      oss << ", ";
-      if ((i + 1) % 10 == 0) {
-        oss << "\n    ";
-      }
-    }
-  }
-  oss << "};";
-  return oss.str();
-}
 
 std::map<std::string, std::vector<std::vector<float>>> model_hidden_stat_baselines;
 const char LLAMA_MODEL_NAME[] = "llama";
@@ -176,7 +160,7 @@ class FakeLlamaWeightTest : public testing::Test {
     EXPECT_LT(std::abs(dist), thresholds.GetPrefillDistThresh());
     KLLM_LOG_DEBUG << log_prefix << "last_hidden_state.size=" << hidden_state_len << ", dist to baseline=" << dist
                    << ", data= \n"
-                   << vector_to_string(prefill_hidden_stat);
+                   << Vector2Str(prefill_hidden_stat);
 
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     EventRecord(start, context_->GetComputeStreams()[rank_]);
@@ -220,7 +204,7 @@ class FakeLlamaWeightTest : public testing::Test {
     EXPECT_LT(std::abs(dist), thresholds.GetDecodeDistThresh());
     KLLM_LOG_DEBUG << log_prefix << "decode_hidden_stat.size=" << decode_hidden_stat.size()
                    << ", dist to baseline=" << dist << ", data= \n"
-                   << vector_to_string(decode_hidden_stat);
+                   << Vector2Str(decode_hidden_stat);
 
     EventRecord(start, context_->GetComputeStreams()[rank_]);
     for (int i = 0; i < rounds; ++i) {

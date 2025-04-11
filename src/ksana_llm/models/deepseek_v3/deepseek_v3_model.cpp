@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/models_new/deepseek_v3/new_deepseek_v3_model.h"
+#include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/concat_layer.h"
@@ -200,29 +200,29 @@ Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, Forw
 }
 
 /**********************************************************
- * NewDeepSeekV3Model
+ * DeepSeekV3Model
  ***********************************************************/
 
 template <typename T>
-NewDeepSeekV3Model<T>::NewDeepSeekV3Model(const ModelConfig& model_config, const int rank,
-                                          std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight)
-    : NewCommonModel<T>(model_config, rank, context),
+DeepSeekV3Model<T>::DeepSeekV3Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+                                    std::shared_ptr<BaseWeight> base_weight)
+    : CommonModel<T>(model_config, rank, context),
       first_k_dense_replace_(model_config.moe_config.first_k_dense_replace) {
-  NewModelRunConfig model_run_config;
+  ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
 
-  NewCommonModel<T>::InitRunConfig(model_run_config, base_weight);
+  CommonModel<T>::InitRunConfig(model_run_config, base_weight);
 }
 
 template <typename T>
-Status NewDeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-                                           ModelCreationConfig& model_creation_config) {
-  MultiHeadLatentAttention<T>::CreateBuffers(NewCommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
+Status DeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_context,
+                                        ModelCreationConfig& model_creation_config) {
+  MultiHeadLatentAttention<T>::CreateBuffers(CommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                              mla_buffers_);
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
   const size_t max_token_num = model_creation_config.attn_config.model_config.max_scheduler_token_num;
   const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
-  STATUS_CHECK_FAILURE(NewCommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
+  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; ++layer_idx) {
@@ -248,7 +248,7 @@ Status NewDeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_con
 }
 
 template <typename T>
-Status NewDeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
+Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
   const bool need_recv = !forwarding_context_.context_->IsChief() && run_mode == RunMode::kMain;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context_, need_recv);
@@ -269,9 +269,9 @@ Status NewDeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_cont
   return Status();
 }
 
-template class NewDeepSeekV3Model<float>;
-template class NewDeepSeekV3Model<float16>;
+template class DeepSeekV3Model<float>;
+template class DeepSeekV3Model<float16>;
 #ifdef ENABLE_BFLOAT16
-template class NewDeepSeekV3Model<bfloat16>;
+template class DeepSeekV3Model<bfloat16>;
 #endif
 }  // namespace ksana_llm

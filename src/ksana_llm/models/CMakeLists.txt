@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.13)
 
 file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/communicator/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/qwen/*.cpp
@@ -30,7 +31,7 @@ if(WITH_CUDA)
 endif()
 
 add_library(models STATIC ${models_SRCS})
-target_link_libraries(models PUBLIC model_base block_manager layers samplers data_hub "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+target_link_libraries(models PUBLIC modules model_base block_manager layers samplers data_hub "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)
@@ -44,4 +45,16 @@ if(WITH_STANDALONE_TEST)
   endif()
   # 调用 cpp_test
   cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  # 调用 cpp_test
+  cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})  
+
+ if(WITH_CUDA)
+  cpp_test(hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+
+  if(DEFINED SM AND "${SM}" STREQUAL "90a")
+  cpp_test(deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  endif()
+ endif()
+
 endif()

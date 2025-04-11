@@ -26,7 +26,7 @@ target_link_libraries(modules PUBLIC layers "${TORCH_LIBRARIES}" ${TORCH_PYTHON_
 
 # for test
 if(WITH_STANDALONE_TEST)
-  set(MODELS_TEST_DEPS modules models_new runtime data_hub)
+  set(MODELS_TEST_DEPS modules models runtime data_hub)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
   if(WITH_VLLM_FLASH_ATTN)

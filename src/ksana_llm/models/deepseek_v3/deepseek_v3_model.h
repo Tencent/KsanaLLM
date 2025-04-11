@@ -6,7 +6,7 @@
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/mul_layer.h"
 
-#include "ksana_llm/models_new/common/new_common_model.h"
+#include "ksana_llm/models/common/common_model.h"
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
 
 #include "ksana_llm/modules/basic/layernorm.h"
@@ -74,18 +74,18 @@ class DeepSeekV3MtpLayer {
 };
 
 template <typename T>
-class __attribute__((visibility("hidden"))) NewDeepSeekV3Model : public NewCommonModel<T> {
+class DeepSeekV3Model : public CommonModel<T> {
  public:
-  NewDeepSeekV3Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                     std::shared_ptr<BaseWeight> base_weight);
+  DeepSeekV3Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+                  std::shared_ptr<BaseWeight> base_weight);
 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
 
   Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using NewCommonModel<T>::GetHiddenUnitBuffer;
-  using NewCommonModel<T>::SetHiddenUnitBuffer;
+  using CommonModel<T>::GetHiddenUnitBuffer;
+  using CommonModel<T>::SetHiddenUnitBuffer;
 
   std::map<int, std::shared_ptr<DeepSeekV3DecoderLayer<T>>> layers_;
   std::map<int, std::shared_ptr<DeepSeekV3MtpLayer<T>>> nextn_layers_;

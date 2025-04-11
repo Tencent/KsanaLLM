@@ -1,7 +1,6 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#pragma once
 
 #include "ksana_llm/models/base/model_weight.h"
 #include "ksana_llm/utils/logger.h"

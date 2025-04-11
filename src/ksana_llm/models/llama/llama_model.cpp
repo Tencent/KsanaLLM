@@ -2,16 +2,16 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/models_new/llama/new_llama_model.h"
+#include "ksana_llm/models/llama/llama_model.h"
 
 #include <memory>
 #include <vector>
 namespace ksana_llm {
 
 template <typename T>
-Status Llama<T>::GetModelRunConfig(NewModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status Llama<T>::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
-  model_run_config.layernorm_position = NewLayerNormPosition::PRE_NORM;
+  model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
 }
 
@@ -45,25 +45,25 @@ template class Llama<bfloat16>;
 #endif
 
 /* **************************************
- * NewLlamaModel
+ * LlamaModel
  */
 template <typename T>
-NewLlamaModel<T>::NewLlamaModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                                std::shared_ptr<BaseWeight> base_weight)
-    : NewCommonModel<T>(model_config, rank, context) {
-  NewModelRunConfig model_run_config;
+LlamaModel<T>::LlamaModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+                          std::shared_ptr<BaseWeight> base_weight)
+    : CommonModel<T>(model_config, rank, context) {
+  ModelRunConfig model_run_config;
   llama_.GetModelRunConfig(model_run_config, model_config);
-  NewCommonModel<T>::InitRunConfig(model_run_config, base_weight);
+  CommonModel<T>::InitRunConfig(model_run_config, base_weight);
 }
 
 template <typename T>
-Status NewLlamaModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-                                      ModelCreationConfig& model_creation_config) {
+Status LlamaModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
+                                   ModelCreationConfig& model_creation_config) {
   return llama_.CreateLayers(creation_context, model_creation_config);
 }
 
 template <typename T>
-Status NewLlamaModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
+Status LlamaModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode) {
   std::vector<Tensor>& residual_buffer =
       GetHiddenUnitBuffer(forwarding_context_, !forwarding_context_.context_->IsChief());
   STATUS_CHECK_RETURN(llama_.Forward(residual_buffer, forwarding_context_));
@@ -72,10 +72,10 @@ Status NewLlamaModel<T>::LayerForward(ForwardingContext<T>& forwarding_context_,
   return Status();
 }
 
-template class NewLlamaModel<float>;
-template class NewLlamaModel<float16>;
+template class LlamaModel<float>;
+template class LlamaModel<float16>;
 #ifdef ENABLE_BFLOAT16
-template class NewLlamaModel<bfloat16>;
+template class LlamaModel<bfloat16>;
 #endif
 
 }  // namespace ksana_llm

@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/models_new/common/simple_decoder_layer.h"
+#include "ksana_llm/models/common/simple_decoder_layer.h"
 
 #include <memory>
 #include <vector>

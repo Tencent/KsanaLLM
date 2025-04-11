@@ -3,14 +3,14 @@
 ==============================================================================*/
 #pragma once
 
+#include "ksana_llm/models/common/common_model.h"
 #include "ksana_llm/models/common/common_weight.h"
-#include "ksana_llm/models_new/common/new_common_model.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/utils.h"
 
-#include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/models/communicator/tp_communicator.h"
 #include "ksana_llm/modules/basic/flash_mla_attention.h"
 #include "ksana_llm/modules/basic/linear.h"
 #include "ksana_llm/modules/basic/paged_mla_attention.h"

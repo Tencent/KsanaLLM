@@ -7,11 +7,11 @@
 #include <filesystem>
 
 #include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/models/hunyuan_large/hunyuan_large_weight.h"
-#include "ksana_llm/models_new/hunyuan_large/new_hunyuan_large_model.h"
+#include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
+#include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
+#include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
-#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
@@ -23,9 +23,11 @@
 
 using namespace ksana_llm;
 
-class NewHunyuanLargeTest : public testing::Test {
+class DeepSeekV3Test : public testing::Test {
  protected:
   void SetUp() override {
+    setenv("ENABLE_FLASH_MLA", "1", 1);
+    setenv("ENABLE_COMPRESSED_KV", "1", 1);
     context_ = std::make_shared<Context>(1, 1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
@@ -36,15 +38,18 @@ class NewHunyuanLargeTest : public testing::Test {
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
     env->batch_scheduler_config_.max_token_len = 256;
-    env->ParseModelConfig("/model/hunyuan_large", "/model/hunyuan_large");
+    env->batch_scheduler_config_.enable_mtp_module = true;
+    env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp", "/model/DeepSeek-R1-17832-fix-mtp");
     env->GetModelConfig("", model_config);
-
+    AttnBackendConfig attn_backend_config;
+    attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
+    env->SetAttnBackendConfig(attn_backend_config);
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();
     env->GetBlockManagerConfig(block_manager_config);
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
-    block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
+    block_manager_config.device_allocator_config.blocks_num = 32;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
 
     block_manager = new BlockManager(block_manager_config, context_);
@@ -52,7 +57,12 @@ class NewHunyuanLargeTest : public testing::Test {
     SetBlockManager(block_manager);
   }
 
-  void TearDown() override { delete block_manager; }
+  void TearDown() override {
+    delete block_manager;
+    setenv("ENABLE_FLASH_MLA", "0", 1);
+    setenv("ENABLE_COMPRESSED_KV", "0", 1);
+    std::cout << "TearDown" << std::endl;
+  }
 
  protected:
   ModelConfig model_config;
@@ -60,7 +70,7 @@ class NewHunyuanLargeTest : public testing::Test {
   std::shared_ptr<Context> context_{nullptr};
 
   template <typename weight_data_type>
-  void TestHunyuanLargeForward() {
+  void TestDeepSeekV3Forward() {
     int device_id = 0;
     SetDevice(device_id);
 #ifdef ENABLE_FP8
@@ -74,12 +84,12 @@ class NewHunyuanLargeTest : public testing::Test {
     Event start;
     Event stop;
     float milliseconds = 0;
-    int rounds = 10;
+    constexpr int rounds = 10;
     EventCreate(&start);
     EventCreate(&stop);
 
-    std::shared_ptr<BaseWeight> hunyuan_large_weight =
-        std::make_shared<HunyuanLargeWeight<weight_data_type>>(model_config, 0, context_);
+    std::shared_ptr<BaseWeight> deepseek_v3_weight =
+        std::make_shared<DeepSeekV3Weight<weight_data_type>>(model_config, 0, context_);
     // Start Loader Weight
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
@@ -96,22 +106,35 @@ class NewHunyuanLargeTest : public testing::Test {
       std::vector<std::string> custom_name_list;
 
       GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
-      hunyuan_large_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
+      deepseek_v3_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
     }
-    hunyuan_large_weight->ProcessWeights();  // End Loader Weight
-    std::shared_ptr<NewHunyuanLargeModel<weight_data_type>> hunyuan_large =
-        std::make_shared<NewHunyuanLargeModel<weight_data_type>>(model_config, 0, context_, hunyuan_large_weight);
+    deepseek_v3_weight->ProcessWeights();  // End Loader Weight
+    std::shared_ptr<DeepSeekV3Model<weight_data_type>> deepseek_v3 =
+        std::make_shared<DeepSeekV3Model<weight_data_type>>(model_config, 0, context_, deepseek_v3_weight);
 
     // ContextDecode
     ForwardRequest forward;
-    std::vector<int> input_ids = {127958, 127958, 127958, 106360, 102146, 11571, 127966, 127962, 127957};
+    std::vector<int> input_ids = {
+        0,     0,     128803, 2788,  3655,   5979,   3099,  32200, 7624,  7524,   19,     16,     223,   1140,   2056,
+        12519, 61320, 58788,  9090,  14721,  625,    303,   8040,  1612,  1049,   410,    31946,  303,   2788,   112467,
+        718,   16227, 111162, 303,   1380,   32200,  8955,  7383,  10949, 20,     16,     223,    6094,  42257,  1261,
+        40345, 34666, 525,    4385,  7624,   303,    13380, 41495, 718,   111162, 303,    3722,   2056,  422,    8673,
+        2032,  54919, 2056,   1380,  6831,   9090,   303,   3722,  6525,  9090,   2032,   112467, 718,   16227,  111162,
+        10949, 21,    16,     223,   100260, 2484,   8504,  2541,  34666, 65656,  121504, 654,    917,   2484,   9090,
+        525,   19193, 34666,  7804,  303,    2541,   173,   241,   248,   548,    173,    241,    249,   36703,  902,
+        34666, 65656, 21066,  4211,  34666,  7804,   303,   883,   1056,  19,     558,    34666,  64043, 173,    241,
+        248,   19,    173,    241,   249,    303,    13097, 2032,  6831,  13850,  303,    23305,  19484, 1107,   50292,
+        1847,  3722,  1530,   4385,  34666,  121386, 10626, 34666, 7804,  478,    22,     16,     223,   7624,   27095,
+        7747,  7919,  16734,  271,   23,     16,     223,   9090,  974,   10209,  1735,   10655,  271,   122641, 7524,
+        2556,  17288, 621,    4385,  34666,  271,    2792,  2130,  768,   939,    23,     15,     3425,  15,     3130,
+        271,   2056,  768,    12183, 9617,   128804};
     forward.forwarding_tokens = &input_ids;
     forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_buf.resize(1);
-    forward.logits_buf[0] = hunyuan_large->GetLogitsPtr();
+    forward.logits_buf[0] = deepseek_v3->GetLogitsPtr();
     forward.logits_offset = 0;
     std::vector<int> input_refit_pos;
     std::vector<std::vector<float>> input_refit_embedding;
@@ -120,25 +143,18 @@ class NewHunyuanLargeTest : public testing::Test {
     embedding_slice.embeddings = input_refit_embedding;
     forward.input_refit_embedding = &embedding_slice;
     std::vector<int> block_ids;
-    GetBlockManager()->AllocateBlocks(1, block_ids);
-    forward.kv_cache_ptrs.resize(1);
+    int use_block_num = (input_ids.size() + model_config.block_token_num - 1) / model_config.block_token_num;
+    GetBlockManager()->AllocateBlocks(use_block_num, block_ids);
+    forward.kv_cache_ptrs.resize(1);  // rank num = 1
     GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
-#if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
-    // for rank_0
-    forward.atb_kv_cache_base_blk_ids.clear();
-    forward.atb_kv_cache_base_blk_ids.resize(1);
-    // prepare base block ids in rank_0
-    int32_t origin_block_id =
-        (uintptr_t(forward.kv_cache_ptrs[0][0]) - uintptr_t(GetBlockManager()->GetBlockBasePtr())) /
-        (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
-         model_config.size_per_head) /
-        GetTypeSize(block_manager->GetBlockManagerConfig().device_allocator_config.kv_cache_dtype);
-    forward.atb_kv_cache_base_blk_ids[0].push_back(
-        {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
-#endif
-    Memset(forward.kv_cache_ptrs[0][0], 0, GetBlockManager()->GetBlockSize());
-    KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
-                                  forward.kv_cache_ptrs[0][0] + (GetBlockManager()->GetBlockSize()));
+
+    LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
+                                      forward.atb_kv_cache_base_blk_ids);
+    for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
+      Memset(forward.kv_cache_ptrs[0][block_idx], 0, GetBlockManager()->GetBlockSize());
+      KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][block_idx],
+                                    forward.kv_cache_ptrs[0][block_idx] + (GetBlockManager()->GetBlockSize()));
+    }
 
     ForwardRequest decode_forward = forward;
     std::vector<int> decode_ids = input_ids;
@@ -146,23 +162,18 @@ class NewHunyuanLargeTest : public testing::Test {
     decode_forward.infer_stage = InferStage::STATE_DECODE;
     decode_forward.kv_cached_token_num = decode_forward.forwarding_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {forward, decode_forward};
-    EXPECT_TRUE(hunyuan_large->Forward(hunyuan_large_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     EventRecord(start, context_->GetComputeStreams()[device_id]);
     for (int i = 0; i < rounds; ++i) {
-      hunyuan_large->Forward(hunyuan_large_weight, multi_forward_reqs, false);
+      deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, false);
     }
     EventRecord(stop, context_->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
-#ifdef ENABLE_CUDA
-    EXPECT_TRUE((milliseconds / rounds) < 35);
-#else
-    // NOTE(karlluo): ACL inference is slower than CUDA
-    EXPECT_TRUE((milliseconds / rounds) < 300) << "milliseconds / " << rounds << " is: " << milliseconds / rounds;
-#endif
+    EXPECT_TRUE((milliseconds / rounds) < 25);
 
     // Sampling
     SamplingRequest sample_req;
@@ -199,8 +210,8 @@ class NewHunyuanLargeTest : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(12, generated_tokens0[0]);
-    EXPECT_EQ(12, generated_tokens1[0]);
+    EXPECT_EQ(13550, generated_tokens0[0]);
+    EXPECT_EQ(13550, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -210,10 +221,10 @@ class NewHunyuanLargeTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     // Decode
-    EXPECT_TRUE(hunyuan_large->Forward(hunyuan_large_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(71, generated_tokens0[0]);
-    EXPECT_EQ(71, generated_tokens1[0]);
+    EXPECT_EQ(13550, generated_tokens0[0]);
+    EXPECT_EQ(13550, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -222,31 +233,44 @@ class NewHunyuanLargeTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
 
-#ifdef ENABLE_CUDA
-    EXPECT_TRUE(hunyuan_large->Forward(hunyuan_large_weight, forward_reqs, false).OK());
-    sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
-    EXPECT_EQ(88, generated_tokens0[0]);
-    EXPECT_EQ(88, generated_tokens1[0]);
-    (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
-    (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
-    generated_tokens0.clear();
-    generated_tokens1.clear();
-#endif
     EventRecord(start, context_->GetComputeStreams()[device_id]);
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      hunyuan_large->Forward(hunyuan_large_weight, multi_forward_reqs, false);
+      deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, false);
     }
     EventRecord(stop, context_->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
+    EXPECT_TRUE((milliseconds / rounds) < 11);
 
-    hunyuan_large.reset();
-    hunyuan_large_weight.reset();
+    // MTP
+    for (auto &forward_req : multi_forward_reqs) {
+      forward_req.infer_stage = InferStage::STAGE_CONTEXT;
+      forward_req.kv_cached_token_num = 0;
+    }
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN).OK());
+    sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
+    EXPECT_EQ(5120, generated_tokens0[0]);
+    EXPECT_EQ(5120, generated_tokens1[0]);
+    generated_tokens0.clear();
+    generated_tokens1.clear();
+
+    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    for (int i = 0; i < rounds; ++i) {
+      deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN);
+    }
+    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventSynchronize(stop);
+    EventElapsedTime(&milliseconds, start, stop);
+    std::cout << "prefill mtp milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
+    EXPECT_TRUE((milliseconds / rounds) < 11);
+
+    deepseek_v3.reset();
+    deepseek_v3_weight.reset();
 
     StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
     EventDestroy(stop);
@@ -255,29 +279,14 @@ class NewHunyuanLargeTest : public testing::Test {
   }
 };
 
-TEST_F(NewHunyuanLargeTest, ForwardTest) {
-//  Py_Initialize();
+TEST_F(DeepSeekV3Test, ForwardTest) {
 #ifdef ENABLE_CUDA
-  // fp16 forward
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.quant_config.method = QUANT_NONE;
-  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
-  TestHunyuanLargeForward<float16>();
-#  ifdef ENABLE_FP8
-  // fp8 forward
-#  endif
-
 #  ifdef ENABLE_BFLOAT16
-  model_config.is_quant = false;
+  model_config.is_quant = true;
   model_config.weight_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_NONE;
+  model_config.quant_config.method = QUANT_FP8_E4M3;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
-  TestHunyuanLargeForward<bfloat16>();
-#    ifdef ENABLE_FP8
-  // fp8 forward
-#    endif
+  TestDeepSeekV3Forward<bfloat16>();
 #  endif
 #endif
-  //  Py_Finalize();
 }

@@ -3,9 +3,9 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models_new/common/new_common_model.h"
+#include "ksana_llm/models/common/common_model.h"
 
-#include "ksana_llm/models_new/communicator/tp_communicator.h"
+#include "ksana_llm/models/communicator/tp_communicator.h"
 #include "ksana_llm/modules/attention/common_attention.h"
 
 #include "ksana_llm/modules/basic/moe.h"

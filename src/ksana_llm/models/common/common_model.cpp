@@ -1,7 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "ksana_llm/models_new/common/new_common_model.h"
+#include "ksana_llm/models/common/common_model.h"
 
 #include <memory>
 #include <vector>
@@ -20,7 +20,7 @@
 namespace ksana_llm {
 
 template <typename T>
-NewCommonModel<T>::NewCommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context) {
+CommonModel<T>::CommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context) {
   model_config_ = model_config;
   context_ = context;
   rank_ = rank;
@@ -32,11 +32,10 @@ NewCommonModel<T>::NewCommonModel(const ModelConfig& model_config, const int ran
 }
 
 template <typename T>
-NewCommonModel<T>::~NewCommonModel() {}
+CommonModel<T>::~CommonModel() {}
 
 template <typename T>
-void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
-                                      std::shared_ptr<BaseWeight> base_weight) {
+void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight) {
   GetBlockManager()->SetDeviceId(rank_);
 
   prefix_caching_enabled_ = Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled();
@@ -118,7 +117,7 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
   if (context_->IsChief()) {
     lm_head_ = std::make_shared<Linear<T>>("lm_head.weight", layer_creation_context_,
                                            model_creation_config.attn_config.model_config.quant_config.backend);
-    if (model_run_config_.layernorm_position == NewLayerNormPosition::PRE_NORM) {
+    if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
       lm_head_prenorm_ =
           std::make_shared<Layernorm<T>>("model.norm.weight", model_config_.layernorm_eps, layer_creation_context_);
     }
@@ -126,13 +125,13 @@ void NewCommonModel<T>::InitRunConfig(const NewModelRunConfig& model_run_config,
 }
 
 template <typename T>
-float* NewCommonModel<T>::GetLogitsPtr() {
+float* CommonModel<T>::GetLogitsPtr() {
   GetBlockManager()->SetDeviceId(rank_);
   return ((Tensor)forwarding_context_.model_output_->logits_tensor).GetPtr<float>();
 }
 
 template <typename T>
-Status NewCommonModel<T>::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs) {
+Status CommonModel<T>::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs) {
   void* input_tokens_ptr = cpu_input_tokens_tensor_.GetPtr<void>();
   memcpy(input_tokens_ptr, forwarding_context_.model_input_->input_ids_cpu.data(),
          forwarding_context_.model_input_->input_ids_cpu.size() * sizeof(int));
@@ -144,7 +143,7 @@ Status NewCommonModel<T>::EmbedTokensUseCpu(Tensor& embedding_weight, std::vecto
 }
 
 template <typename T>
-Status NewCommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
+Status CommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
   // Wait the computation of input_ids.
   StreamWaitEvent(context_->GetComputeStreams()[rank_], forwarding_context_.model_input_->input_ids_event);
 
@@ -169,8 +168,8 @@ Status NewCommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
 }
 
 template <typename T>
-bool NewCommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output,
-                                       const std::string& stage) {
+bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output,
+                                    const std::string& stage) {
   bool ret = true;
   int req_offset = 0;
   for (ForwardRequest& req : forward_reqs) {
@@ -224,7 +223,7 @@ bool NewCommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs
 }
 
 template <typename T>
-std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBufferRef() {
+std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBufferRef() {
   if (context_->IsStandalone()) {
     return forwarding_context_.local_residual_buffer_;
   }
@@ -251,7 +250,7 @@ std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBufferRef() {
 }
 
 template <typename T>
-std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_, bool do_recv) {
+std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_, bool do_recv) {
   // Copy to residual_buffer_ if first layer and not chief.
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef();
   if (do_recv) {
@@ -266,8 +265,8 @@ std::vector<Tensor>& NewCommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>
 }
 
 template <typename T>
-void NewCommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer,
-                                            ForwardingContext<T>& forwarding_context_) {
+void CommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer,
+                                         ForwardingContext<T>& forwarding_context_) {
   // Copy to hidden_unit_buffer if not standalone.
   if (!forwarding_context_.context_->IsStandalone()) {
     bool is_prefill = forwarding_context_.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
@@ -277,8 +276,8 @@ void NewCommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer
 }
 
 template <typename T>
-Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                  std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
+Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                               std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
   forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
 
   // Set shape and type of hidden unit.
@@ -301,8 +300,8 @@ Status NewCommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_w
 }
 
 template <typename T>
-Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                          std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
+Status CommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                                       std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
   // CPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
@@ -336,8 +335,8 @@ Status NewCommonModel<T>::LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>
 }
 
 template <typename T>
-Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                                 std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
+Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                              std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context_.model_input_->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(
       forwarding_context_, !context_->IsStandalone() && context_->IsChief() && run_mode == RunMode::kMain);
@@ -417,10 +416,10 @@ Status NewCommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_we
   return Status();
 }
 
-template class NewCommonModel<float>;
-template class NewCommonModel<float16>;
+template class CommonModel<float>;
+template class CommonModel<float16>;
 #ifdef ENABLE_BFLOAT16
-template class NewCommonModel<bfloat16>;
+template class CommonModel<bfloat16>;
 #endif
 
 }  // namespace ksana_llm
