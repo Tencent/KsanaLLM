@@ -163,6 +163,38 @@ struct PackTypeAlign<__nv_bfloat16> {
 };
 #endif
 
+
+#  ifdef ENABLE_BF16
+typedef struct __CUDA_ALIGN__(4) {
+  __nv_bfloat16 array[2];
+} __nv_bfloat16_2;
+
+typedef struct __CUDA_ALIGN__(8) {
+  __nv_bfloat162 x, y;
+} __nv_bfloat162_2_xy;
+
+typedef struct __CUDA_ALIGN__(8) {
+  // __nv_bfloat16 array[4];
+  __nv_bfloat16 x, y, z, w;
+} __nv_bfloat164;
+
+typedef struct __CUDA_ALIGN__(8) {
+  __nv_bfloat162 array[2];
+} __nv_bfloat162_2;
+
+typedef struct __CUDA_ALIGN__(16) {
+  __nv_bfloat16 array[8];
+} __nv_bfloat168;
+
+typedef struct __CUDA_ALIGN__(16) {
+  __nv_bfloat162 array[4];
+} __nv_bfloat162_4;
+
+typedef struct __CUDA_ALIGN__(32) {
+  __nv_bfloat16 array[16];
+} __nv_bfloat1616;
+#  endif
+
 template <typename T>
 struct ElemsNum;
 template <>
