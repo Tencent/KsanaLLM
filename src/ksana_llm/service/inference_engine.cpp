@@ -169,22 +169,28 @@ Status InferenceEngine::Initialize() {
   block_manager_->UpdateConfig(update_block_manager_config);
 
   // Create cache manager.
+  int dp_worker_num = env->GetDataParallelSize();
   CacheManagerConfig cache_manager_config;
   status = env->GetCacheManagerConfig(cache_manager_config);
-  cache_manager_ = CacheManagerFactory::CreateCacheManager(cache_manager_config);
+  for (int i = 0; i < dp_worker_num; ++i) {
+    cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config));
+  }
 
   // Initialize tokenzier
   tokenizer_ = std::make_shared<Tokenizer>();
   tokenizer_->InitTokenizer(model_instances_[0]->GetModelConfig().path);
 
   // Create batch scheduler.
-  batch_scheduler_ = std::make_shared<BatchScheduler>(batch_scheduler_config, context_->GetTensorParallelSize());
-  batch_scheduler_->SetCacheManager(cache_manager_);
+  batch_scheduler_ =
+      std::make_shared<BatchScheduler>(batch_scheduler_config, dp_worker_num, context_->GetTensorParallelSize());
+  for (int i = 0; i < dp_worker_num; ++i) {
+    batch_scheduler_->SetCacheManager(cache_managers_[i], i);
+  }
   batch_scheduler_->SetTokenizer(tokenizer_);
 
   // Create llm runtime
   llm_runtime_ = std::make_shared<LlmRuntime>(batch_scheduler_config, context_);
-  llm_runtime_->SetCacheManager(cache_manager_);
+  llm_runtime_->SetCacheManager(cache_managers_[0]);
   llm_runtime_->SetMtpForward(env->IsMTPEnabled() && model_configs.begin()->second.num_nextn_predict_layers > 0);
 #ifdef ENABLE_CUDA
   // create draft generator for speculative decoding
@@ -359,7 +365,9 @@ Status InferenceEngine::Start() {
 
   // Initialize cached block tree only for chief node.
   if (context_->IsChief()) {
-    cache_manager_->InitializeCachedBlocks();
+    for (auto& cache_manager : cache_managers_) {
+      cache_manager->InitializeCachedBlocks();
+    }
   }
 
   // Start batch manager.

@@ -73,7 +73,7 @@ class InferenceEngine {
   std::shared_ptr<LlmRuntime> llm_runtime_ = nullptr;
 
   // The cache manager inference used for inference engine.
-  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
+  std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers_;
 
   // The model instances this service support.
   std::vector<std::shared_ptr<ModelInstance>> model_instances_;

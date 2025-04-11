@@ -146,6 +146,26 @@ struct ScheduleOutput {
   std::vector<std::shared_ptr<WorkerInferRequest>> worker_running_reqs;
 };
 
+struct ScheduleOutputGroup {
+ public:
+  size_t schedule_id = 0;
+  std::vector<ScheduleOutput*> outputs;
+
+ public:
+  explicit ScheduleOutputGroup(size_t dp_num = 1) : schedule_id(0) { outputs.resize(dp_num, nullptr); }
+
+  size_t RunningSize() const {
+    size_t size = 0;
+    for (auto& output : outputs) {
+      if (output == nullptr) {
+        continue;
+      }
+      size += output->running_reqs.size();
+    }
+    return size;
+  }
+};
+
 class ScheduleOutputParser {
  public:
   // We just assume the data memory is large enough, and do not check it.

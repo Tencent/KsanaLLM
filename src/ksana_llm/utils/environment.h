@@ -442,9 +442,11 @@ class Environment {
   // Get the config of profiler.
   Status GetProfilerConfig(ProfilerConfig &profiler_config);
 
-  size_t GetTensorParallelSize() { return tensor_parallel_size_; }
+  size_t GetTensorParallelSize() const { return tensor_parallel_size_; }
 
-  size_t GetPipeLineParallelSize() { return pipeline_parallel_size_; }
+  size_t GetDataParallelSize() const { return data_parallel_size_; }
+
+  size_t GetPipeLineParallelSize() const { return pipeline_parallel_size_; }
 
   bool EmbedTokensUseCpu() { return embed_tokens_use_cpu_; }
 
@@ -518,6 +520,7 @@ class Environment {
   ProfilerConfig profiler_config_;
 
   size_t tensor_parallel_size_{0};
+  size_t data_parallel_size_{0};
   size_t pipeline_parallel_size_{0};
 
   // Whether lora is enabled.

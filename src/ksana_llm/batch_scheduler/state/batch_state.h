@@ -25,7 +25,7 @@ struct BatchState {
   }
 
   void MergeWaitingReqs(std::vector<std::shared_ptr<InferRequest>>& waiting_reqs) {
-    std::lock_guard<std::mutex> guard(queue_buffer_mutex);
+    std::lock_guard<std::mutex> guard(queue_mutex);
 
     for (auto& infer_request : waiting_reqs) {
       if (waiting_queue.size() < batch_scheduler_config_.max_waiting_queue_len) {
@@ -45,12 +45,11 @@ struct BatchState {
     waiting_reqs.clear();
   }
 
-  void MergeRunningBufferQueue() {
-    std::lock_guard<std::mutex> guard(queue_buffer_mutex);
-
-    schedule_output->running_reqs.insert(schedule_output->running_reqs.end(), running_buffer_queue.begin(),
-                                         running_buffer_queue.end());
-    running_buffer_queue.clear();
+  void MergeRunningPendingReqs() {
+    std::lock_guard<std::mutex> guard(queue_mutex);
+    schedule_output->running_reqs.insert(schedule_output->running_reqs.end(), running_pending_reqs.begin(),
+                                         running_pending_reqs.end());
+    running_pending_reqs.clear();
   }
 
   void ResetInfoBeforeSchedule() {
@@ -64,8 +63,8 @@ struct BatchState {
 
   std::string ToString() const {
     std::ostringstream oss;
-    oss << " BatchState(waiting_queue_size:" << waiting_queue.size() << ", running_queue:" << running_queue.size()
-        << ", running_buffer_queue:" << running_buffer_queue.size() << ", swapped_queue_size:" << swapped_queue.size()
+    oss << " BatchState(waiting_queue_size:" << waiting_queue.size()
+        << ", running_pending_reqs:" << running_pending_reqs.size() << ", swapped_queue_size:" << swapped_queue.size()
         << ", swapin_pending_requests_size:" << swapin_pending_requests_.size()
         << ", swapout_pending_requests_size:" << swapout_pending_requests_.size()
         << ", step_sched_finish:" << step_sched_finish << ") ";
@@ -83,11 +82,8 @@ struct BatchState {
   // The waiting queue, double end queue.
   std::deque<std::shared_ptr<InferRequest>> waiting_queue;
 
-  // The running queue, vector.
-  std::vector<std::shared_ptr<InferRequest>> running_queue;
-
   // The buffer queue used to save finished swapin request temporary.
-  std::vector<std::shared_ptr<InferRequest>> running_buffer_queue;
+  std::vector<std::shared_ptr<InferRequest>> running_pending_reqs;
 
   // The swapped queue, sorted map.
   std::map<int, std::shared_ptr<InferRequest>> swapped_queue;
@@ -98,9 +94,6 @@ struct BatchState {
 
   // To guard queue.
   std::mutex queue_mutex;
-
-  // Protect the queue buffer.
-  std::mutex queue_buffer_mutex;
 
   // The current timestamp for current schedule loop.
   uint64_t schedule_time_in_ms;

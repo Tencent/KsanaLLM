@@ -188,7 +188,8 @@ class ParallelTester {
     std::this_thread::sleep_for(std::chrono::microseconds(1));
     // schedule and generate tokens
     while (true) {
-      ScheduleOutput* scheduled_out = batch_scheduler_->Schedule();
+      std::shared_ptr<ScheduleOutputGroup> output_group = batch_scheduler_->Schedule();
+      ScheduleOutput* scheduled_out = output_group->outputs.at(0);
       std::vector<std::shared_ptr<InferRequest>>& scheduled_reqs = scheduled_out->running_reqs;
       if (scheduled_reqs.empty()) {
         if (client_simulator.IsAllRequestFinished()) {

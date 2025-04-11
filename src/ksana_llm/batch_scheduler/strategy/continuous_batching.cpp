@@ -416,7 +416,7 @@ Status ContinuousBatchingStrategy::AllocateRequestBlocksWithRetry(std::shared_pt
 }
 
 void ContinuousBatchingStrategy::ProcessRunningQueue() {
-  KLLM_LOG_DEBUG << "ProcessRunningQueue invoked: " << batch_state_
+  KLLM_LOG_DEBUG << "ProcessRunningQueue invoked: " << *batch_state_
                  << ", total_free_block_num:" << cache_manager_->GetUsableBlockNumber()
                  << ", future_free_block_num:" << cache_manager_->GetFutureFreeBlockNumber();
 
@@ -520,7 +520,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
     if (allocate_block_succ) {
       // No more blocks, skip swap in and waiting launch.
       batch_state_->step_sched_finish = true;
-      KLLM_LOG_DEBUG << "No more free blocks, skip swapped and waiting queue." << batch_state_;
+      KLLM_LOG_DEBUG << "No more free blocks, skip swapped and waiting queue." << *batch_state_;
 
       if (batch_scheduler_config_.preempt_mode == PreemptMode::SWAP) {
         KLLM_LOG_DEBUG << "running " << *req << " swapout async"
@@ -566,11 +566,11 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
     KLLM_LOG_DEBUG << "running " << *req << " should not arrive here.";
   }
 
-  batch_state_->MergeRunningBufferQueue();
+  batch_state_->MergeRunningPendingReqs();
 }
 
 void ContinuousBatchingStrategy::ProcessSwappedQueue() {
-  KLLM_LOG_DEBUG << "ProcessSwappedQueue invoked:" << batch_state_
+  KLLM_LOG_DEBUG << "ProcessSwappedQueue invoked:" << *batch_state_
                  << ", total_free_block_num:" << cache_manager_->GetUsableBlockNumber()
                  << ", future_free_block_num:" << cache_manager_->GetFutureFreeBlockNumber();
 
@@ -589,7 +589,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
   }
 
   if (batch_state_->step_sched_finish) {
-    KLLM_LOG_DEBUG << "Skip swapped queue." << batch_state_;
+    KLLM_LOG_DEBUG << "Skip swapped queue." << *batch_state_;
     return;
   }
 
@@ -639,8 +639,8 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
         step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= batch_scheduler_config_.max_step_tokens &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
-      KLLM_LOG_DEBUG << "start launching to swapin: " << *req << batch_state_ << ", step_batch_size:" << step_batch_size
-                     << ", step_token_num:" << step_token_num
+      KLLM_LOG_DEBUG << "start launching to swapin: " << *req << *batch_state_
+                     << ", step_batch_size:" << step_batch_size << ", step_token_num:" << step_token_num
                      << ", configed_max_batch_size:" << batch_scheduler_config_.max_batch_size
                      << ", configed_max_step_tokens:" << batch_scheduler_config_.max_step_tokens
                      << ", swapin_needed_block_num:" << swapin_needed_block_num
@@ -675,7 +675,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
 
     // Swapped job still existed, skip launch waiting.
     batch_state_->step_sched_finish = true;
-    KLLM_LOG_DEBUG << "Swapped queue not empty, skip processing waiting_queue." << batch_state_;
+    KLLM_LOG_DEBUG << "Swapped queue not empty, skip processing waiting_queue." << *batch_state_;
     break;
   }
 }
@@ -736,7 +736,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
   }
 
   if (batch_state_->step_sched_finish) {
-    KLLM_LOG_DEBUG << "Skip processing waiting_queue." << batch_state_;
+    KLLM_LOG_DEBUG << "Skip processing waiting_queue." << *batch_state_;
     return;
   }
 
@@ -908,7 +908,7 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
       KLLM_LOG_DEBUG << "MergePendingSwapinRequests swap in " << req
                      << ", current_block_num:" << req->kv_cache_blocks[0].size()
                      << ", current_forwarding_token_num:" << req->forwarding_tokens.size();
-      batch_state_->running_buffer_queue.push_back(req);
+      batch_state_->running_pending_reqs.push_back(req);
       batch_state_->swapin_pending_requests_.erase(it);
     }
   } while (!early_stop && swapin_left_req_num > 0);
@@ -950,8 +950,7 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
       RECORD_TRACE_EVENT_END("SO", TraceEventType::SwapOut, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
       batch_state_->swapped_queue[req->req_id] = req;
       batch_state_->swapout_pending_requests_.erase(it);
-      KLLM_LOG_DEBUG << "after finish swapout " << *req
-                     << ", current_block_num:" << req->kv_cache_blocks[0].size() << batch_state_;
+      KLLM_LOG_DEBUG << "after finish swapout " << *req << *batch_state_;
     }
   } while (!early_stop && swapout_left_req_num > 0);
 

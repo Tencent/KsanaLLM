@@ -217,9 +217,9 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
     }
   }
 
-  std::shared_ptr<CacheManagerInterface>& GetCacheManager() { return dummy_cache_mgr_; }
+  std::shared_ptr<CacheManagerInterface>& GetCacheManager(int dp_idx) { return dummy_cache_mgr_; }
 
-  ScheduleOutput* Schedule() override {
+  std::shared_ptr<ScheduleOutputGroup> Schedule() override {
     std::this_thread::sleep_for(std::chrono::microseconds(1));
     KLLM_LOG_DEBUG << " ============= Schedule, step " << step_ << ", running_reqs.size=" << running_reqs.size()
                    << ", waiting_reqs.size=" << waiting_reqs.size();
@@ -296,7 +296,10 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
       req->forwarding_tokens = req->output_tokens;
     }
     schedule_output->running_reqs = running_reqs;
-    return schedule_output;
+
+    std::shared_ptr<ScheduleOutputGroup> schedule_output_group = std::make_shared<ScheduleOutputGroup>();
+    schedule_output_group->outputs[0] = schedule_output;
+    return schedule_output_group;
   }
 
   virtual Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) override {
@@ -306,7 +309,7 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
     return Status();
   }
 
-  virtual void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager) override {}
+  virtual void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int idx) override {}
 
   virtual bool IsIdle() override { return false; }
 

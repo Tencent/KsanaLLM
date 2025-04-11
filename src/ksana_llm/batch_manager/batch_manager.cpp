@@ -117,8 +117,10 @@ Status BatchManager::MainProcess() {
   GetBlockManager()->SetDeviceId(0);
 
   while (!terminated_) {
-    ScheduleOutput *schedule_output = batch_scheduler_->Schedule();
-    if (schedule_output->running_reqs.empty()) {
+    std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule();
+    // TODO(yancyliu): add dp executors using these schedule outputs
+    auto schedule_output = schedule_output_group->outputs.at(0);
+    if (schedule_output_group->RunningSize() == 0) {
       if (batch_scheduler_->IsIdle()) {
         queue_waiter_->Wait();
         queue_waiter_->Reset(1);

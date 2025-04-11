@@ -373,6 +373,7 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   // Read global setting.
   tensor_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.tensor_para_size", 0);
+  data_parallel_size_ = yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.data_para_size", 1);
   pipeline_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.pipeline_para_size", 1);
   enable_lora_adapter_ =
@@ -400,9 +401,9 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
   }
 
-  if (!(pipeline_parallel_size_ > 0 && tensor_parallel_size_ > 0)) {
-    KLLM_THROW(fmt::format("Tensor Para Size {} and Pipeline Para Size {} should > 0", tensor_parallel_size_,
-                           pipeline_parallel_size_));
+  if (!(pipeline_parallel_size_ > 0 && tensor_parallel_size_ > 0 && data_parallel_size_ > 0)) {
+    KLLM_THROW(fmt::format("Tensor Para Size {}, Data Para Size {} and Pipeline Para Size {} should > 0",
+                           tensor_parallel_size_, data_parallel_size_, pipeline_parallel_size_));
   }
 
   // Read batch scheduler config.
