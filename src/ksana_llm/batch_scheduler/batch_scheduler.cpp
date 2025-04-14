@@ -17,6 +17,7 @@
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
+#include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/utils/channel.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/logger.h"
@@ -236,6 +237,7 @@ void BatchScheduler::ReportBatchState(std::shared_ptr<BatchState> batch_state) {
 
 std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule() {
   KLLM_LOG_DEBUG << "Try scheduler waiting_reqs_size:" << waiting_reqs_.size();
+  Singleton<LayerProgressTracker>::GetInstance()->ResetState();
 
   BalanceWaitingReqs();
 

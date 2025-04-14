@@ -44,6 +44,7 @@ constexpr auto GetDeviceCount = GetDeviceCountT<ACTIVE_DEVICE_TYPE>;
 
 // The event function.
 constexpr auto EventRecord = EventRecordT<ACTIVE_DEVICE_TYPE>;
+constexpr auto EventQuery = EventQueryT<ACTIVE_DEVICE_TYPE>;
 constexpr auto StreamWaitEvent = StreamWaitEventT<ACTIVE_DEVICE_TYPE>;
 
 constexpr auto EventSynchronize = EventSynchronizeT<ACTIVE_DEVICE_TYPE>;

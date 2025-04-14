@@ -4,6 +4,7 @@
 
 #include "ksana_llm/layers/flash_attention_layer.h"
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/string_utils.h"
 
@@ -90,6 +91,10 @@ Status FlashAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
       this->layernorm_eps_, this->use_qk_norm_, input_tensors[15].GetPtr<void>(), input_tensors[16].GetPtr<void>(),
       use_cache, this->context_->GetComputeStreams()[this->rank_].Get(), k_cache_ptr, v_cache_ptr, block_table_ptr,
       kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset, max_forwarding_tokens);
+
+  // 通知 LayerProgressTracker 该层已完成，它会在内部记录 event 并在单独的线程中监控完成情况
+  Singleton<LayerProgressTracker>::GetInstance()->RecordLayerProgress(this->rank_, this->layer_index_,
+                                                                      this->context_->GetComputeStreams()[this->rank_]);
 
   output_tensors[0].shape[0] = total_tokens;
   output_tensors[0].shape[1] = this->num_heads_ * this->head_size_;

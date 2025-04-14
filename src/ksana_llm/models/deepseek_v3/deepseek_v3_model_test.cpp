@@ -9,6 +9,7 @@
 #include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
+#include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
@@ -162,7 +163,14 @@ class DeepSeekV3Test : public testing::Test {
     decode_forward.infer_stage = InferStage::STATE_DECODE;
     decode_forward.kv_cached_token_num = decode_forward.forwarding_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {forward, decode_forward};
+    Singleton<LayerProgressTracker>::GetInstance()->Initialize(
+        Singleton<Environment>::GetInstance()->GetTensorParallelSize(),
+        model_config.num_layer + model_config.num_nextn_predict_layers);
+    Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback([&](int device_id, int layer_index) {
+      KLLM_LOG_INFO << "LayerProgressTracker : device_id: " << device_id << " , layer_index: " << layer_index;
+    });
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
+    Singleton<LayerProgressTracker>::GetInstance()->Cleanup();
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     EventRecord(start, context_->GetComputeStreams()[device_id]);
     for (int i = 0; i < rounds; ++i) {

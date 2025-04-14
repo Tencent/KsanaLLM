@@ -13,6 +13,7 @@
 #include "ksana_llm/periphery/version_reporter.h"
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/runtime/draft_generator/trie_generator.h"
+#include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/runtime/weight_instance.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/request_packer.h"
@@ -58,6 +59,12 @@ Status InferenceEngine::Initialize() {
   // Initialize schedule output and hidden unit buffer pool.
   // Must be called after block manager is set.
   InitializeScheduleOutputPool();
+
+
+  // 初始化 LayerProgressTracker，为每个设备的每一层创建 CUDA event
+  Singleton<LayerProgressTracker>::GetInstance()->Initialize(
+      env->GetTensorParallelSize(),
+      model_configs.begin()->second.num_layer + model_configs.begin()->second.num_nextn_predict_layers);
 
   // Only for distributed mode.
   if (!context_->IsStandalone()) {

@@ -4,6 +4,7 @@
 
 #include "ksana_llm/layers/flash_mla_attention_layer.h"
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/utils/string_utils.h"
 
 namespace ksana_llm {
@@ -112,6 +113,10 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
       v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset,
       max_forwarding_tokens, total_prefix_len, seqlens_q_ptr, prefix_k_buffer, prefix_v_buffer, prefix_o_buffer,
       prefix_kv_buffer, prefix_k_up_buffer, prefix_v_up_buffer);
+
+  // 通知 LayerProgressTracker 该层已完成，它会在内部记录 event 并在单独的线程中监控完成情况
+  Singleton<LayerProgressTracker>::GetInstance()->RecordLayerProgress(this->rank_, this->layer_index_,
+                                                                      this->context_->GetComputeStreams()[this->rank_]);
 
   output_tensors[0].shape.resize(2);
   output_tensors[0].shape[0] = total_tokens;
