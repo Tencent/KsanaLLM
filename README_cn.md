@@ -51,7 +51,6 @@
 # need install nvidia-docker from https://github.com/NVIDIA/nvidia-container-toolkit
 sudo nvidia-docker run -itd --network host --privileged \
     nvcr.io/nvidia/pytorch:24.03-py3 bash
-pip install -r requirements.txt
 # for download huggingface model
 apt update && apt install git-lfs -y
 ```
@@ -106,6 +105,7 @@ export GIT_PROJECT_REPO_ROOT=`pwd`/KsanaLLM
 
 ```bash
 cd ${GIT_PROJECT_REPO_ROOT}
+pip install -r requirements.txt
 mkdir build && cd build
 ```
 
@@ -152,7 +152,7 @@ python serving_server.py \
 
 ```bash
 # open another session
-cd ${GIT_PROJECT_REPO_ROOT}/examples/llama7b
+cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
 python serving_generate_client.py --port 8080
 ```
 
