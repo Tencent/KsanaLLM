@@ -201,6 +201,8 @@ TEST_F(BalanceReqsTest, BalanceWaitingReqsTest) {
   // 2. 工作负载较低的组应该分配更多的请求
   EXPECT_GE(test_batch_scheduler_->dp_waiting_reqs_[0].size(), test_batch_scheduler_->dp_waiting_reqs_[1].size());
   EXPECT_GE(test_batch_scheduler_->dp_waiting_reqs_[1].size(), test_batch_scheduler_->dp_waiting_reqs_[2].size());
+
+  EXPECT_TRUE(test_batch_scheduler_->IsIdle());
 }
 
 }  // namespace ksana_llm

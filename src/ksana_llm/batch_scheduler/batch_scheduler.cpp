@@ -110,7 +110,7 @@ bool BatchScheduler::IsIdle() {
     waiting_buffer_emtpy = waiting_reqs_.empty();
   }
 
-  bool batch_state_queue_empty = false;
+  bool batch_state_queue_empty = true;
   for (auto& batch_state : batch_states_) {
     std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
     batch_state_queue_empty =
