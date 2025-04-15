@@ -62,6 +62,8 @@ Status CustomAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tens
       is_init_ = true;
     }
     CustomAllReduceRun<T>(reduce_op_, input, result, data_size, *stream);
+    // To avoid getting stuck during CustomAllReduce.
+    CUDA_CHECK(cudaStreamSynchronize(*stream));
   } else {
     void* src = input_tensors[0].GetPtr<void>();
     void* dst = output_tensors[0].GetPtr<void>();

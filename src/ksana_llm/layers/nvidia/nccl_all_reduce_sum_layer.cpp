@@ -20,7 +20,8 @@ Status NcclAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tensor
   }
 
   if (context_->GetTensorParallelSize() > 1) {
-    NCCL_CHECK(ncclGroupStart());
+    // To avoid getting stuck during ncclAllReduce.
+    CUDA_CHECK(cudaStreamSynchronize(*stream));
     ncclResult_t ncclError =
         ncclAllReduce(reinterpret_cast<const void*>(input_tensors[0].GetPtr<void>()), output_tensors[0].GetPtr<void>(),
                       input_tensors[0].GetElementNumber(), GetNcclDataType<T>(), ncclSum,
@@ -28,7 +29,6 @@ Status NcclAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tensor
     if (ncclError != ncclSuccess) {
       KLLM_LOG_DEBUG << fmt::format("NCCL error: {}\n", ncclGetErrorString(ncclError));
     }
-    NCCL_CHECK(ncclGroupEnd());
   } else {
     void* src = input_tensors[0].GetPtr<void>();
     void* dst = output_tensors[0].GetPtr<void>();

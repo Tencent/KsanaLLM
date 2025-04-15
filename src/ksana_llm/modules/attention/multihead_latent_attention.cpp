@@ -86,8 +86,8 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
   uint32_t kv_lora_rank = attn_config.model_config.mla_config.kv_lora_rank;
   uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
   // 权重吸收后要考虑decode的q维度有变化需要对比。
-  size_t q_buffer_size = max_token_num * head_num_per_tp_ * qk_nope_head_dim_;
-  q_buffer_size = std::max(q_buffer_size, max_batch_size * head_num_per_tp_ * kv_lora_rank);
+  size_t q_buffer_size =
+      max_token_num * head_num_per_tp_ * qk_nope_head_dim_ + max_batch_size * head_num_per_tp_ * kv_lora_rank;
   STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(mla_buffers.q_buffer_[0], {q_buffer_size}, weight_type));
   size_t q_rope_buffer_size = max_token_num * head_num_per_tp_ * qk_rope_head_dim;
   STATUS_CHECK_FAILURE(
