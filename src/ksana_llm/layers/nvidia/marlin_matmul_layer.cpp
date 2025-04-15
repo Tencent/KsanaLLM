@@ -72,12 +72,12 @@ Status MarlinMatMulLayer<T, WT>::Forward(const std::vector<Tensor>& input_tensor
     const size_t num_group = weight_tensor.scales->shape[0];
     MemsetAsync(workspace_buffer_->GetPtr<void>() + marlin_workspace_offset_, 0, marlin_workspace_size_,
                 context_->GetComputeStreams()[rank_]);
-    InvokeMarlinGroupGemm(input_tensors[0].GetPtr<void>(), workspace_buffer_->GetPtr<void>() + marlin_input_tmp_offset_,
-                          p_qweight_tensor, p_scales_tensor, p_zeros_tensor, p_g_idx_tensor, p_perm_tensor,
-                          workspace_buffer_->GetPtr<void>() + marlin_workspace_offset_,
-                          output_tensors[0].GetPtr<void>(),
-                          workspace_buffer_->GetPtr<void>() + marlin_output_tmp_offset_, m, n, k, num_group, is_k_full_,
-                          is_awq_, is_gptq_desc_, is_awq_, rank_, context_->GetComputeStreams()[rank_].Get());
+    InvokeMarlinGroupGemm<T>(
+        input_tensors[0].GetPtr<void>(), workspace_buffer_->GetPtr<void>() + marlin_input_tmp_offset_, p_qweight_tensor,
+        p_scales_tensor, p_zeros_tensor, p_g_idx_tensor, p_perm_tensor,
+        workspace_buffer_->GetPtr<void>() + marlin_workspace_offset_, output_tensors[0].GetPtr<void>(),
+        workspace_buffer_->GetPtr<void>() + marlin_output_tmp_offset_, m, n, k, num_group, is_k_full_, is_awq_,
+        is_gptq_desc_, is_awq_, rank_, context_->GetComputeStreams()[rank_].Get());
 
     output_tensors[0].shape = {m, n};
     output_tensors[0].dtype = input_tensors[0].dtype;

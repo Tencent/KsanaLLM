@@ -97,6 +97,17 @@ void machete_prepack_weight(const void* B_ptr, const std::vector<size_t>& B_shap
                             ScalarType const& a_type, ScalarType const& b_type,
                             std::optional<ScalarType> const& maybe_group_scales_type, cudaStream_t stream);
 
+std::string machete_best_schedule(size_t warmup_iters, size_t record_iters, void* workspace, cudaStream_t stream, int M,
+                                  int N, int K, const void* Aptr, const void* Bptr, void* Dptr,
+                                  machete::ScalarType const& a_type, machete::ScalarType const& b_type,
+                                  std::optional<void*> const& maybe_group_scales_ptr,
+                                  std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+                                  std::optional<machete::ScalarType> const& maybe_group_scales_type,
+                                  std::optional<void*> const& maybe_group_zeros_ptr,
+                                  std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+                                  std::optional<machete::ScalarType> const& maybe_group_zeros_type,
+                                  std::optional<int64_t> maybe_group_size);
+
 }  // namespace machete
 }  // namespace nvidia
 }  // namespace llm_kernels

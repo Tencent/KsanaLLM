@@ -44,8 +44,20 @@ void InvokeMachetePrepackWeight(const void* B_ptr, const std::vector<size_t>& B_
                                 std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
                                 cudaStream_t stream);
 
+std::string GetMacheteBestSchedule(
+    size_t warmup_iters, size_t record_iters, void* workspace, cudaStream_t stream, int M, int N, int K,
+    const void* Aptr, const void* Bptr, void* Dptr, llm_kernels::nvidia::machete::ScalarType const& a_type,
+    llm_kernels::nvidia::machete::ScalarType const& b_type, std::optional<void*> const& maybe_group_scales_ptr,
+    std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+    std::optional<void*> const& maybe_group_zeros_ptr,
+    std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_zeros_type,
+    std::optional<int64_t> maybe_group_size);
+
 int GetMarlinReduceMaxM(int prob_m, int max_par);
 
+template <typename T>
 void InvokeMarlinGroupGemm(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx,
                            void* perm, void* workspace, void* c, void* c_tmp, int64_t size_m, int64_t size_n,
                            int64_t size_k, int64_t num_groups, bool is_k_full, bool has_zp, bool has_act_order,

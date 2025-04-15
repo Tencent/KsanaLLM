@@ -15,6 +15,7 @@
 #include "ksana_llm/layers/flash_attention_layer.h"
 #include "ksana_llm/layers/layernorm_layer.h"
 #include "ksana_llm/layers/machete_matmul_layer.h"
+#include "ksana_llm/layers/marlin_matmul_layer.h"
 #include "ksana_llm/layers/matmul_layer.h"
 #include "ksana_llm/layers/nccl_all_reduce_sum_layer.h"
 #include "ksana_llm/layers/paged_attention_layer.h"
@@ -705,6 +706,77 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   for (size_t idx = 0; idx < m * max_n; idx++) {
     EXPECT_FLOAT_EQ(output0_host[idx], output1_host[idx]);
   }
+#endif
+}
+
+TEST_F(LayerTest, MarlinMatMulLayerTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+  using device_type = half;
+  cublasHandle_t cublas_handle;
+  cublasLtHandle_t cublaslt_handle;
+  cublasCreate(&cublas_handle);
+  cublasLtCreate(&cublaslt_handle);
+
+  // 初始化参数
+  const size_t max_m = 1024;
+  const size_t max_n = 8192;
+  const size_t max_k = 28672;
+  const size_t groupsize = 128;
+  const bool is_awq = false;
+  const bool is_gptq_desc = false;
+  const bool is_k_full = true;
+  const bool cutlass_use_gemv_cuda_core = false;
+
+  // 创建MarlinMatMulLayer实例
+  MarlinMatMulLayer<device_type, TYPE_I4_GROUP> marlin_matmul_layer;
+  marlin_matmul_layer.Init(
+      {max_m, max_n, max_k, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core}, context_,
+      kDeviceRank);
+
+  // 获取工作空间大小并分配
+  size_t workspace_size = marlin_matmul_layer.GetWorkSpaceSize();
+  std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
+  {
+    workspace_buffer =
+        std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank));
+    marlin_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
+  }
+
+  // 准备输入张量
+  const size_t m = 96;  // 实际使用的m值，小于max_m
+  const size_t bits = 4;
+  const size_t pack_factor = 32 / bits;
+
+  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k}, kDeviceRank);
+  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {max_k, max_n / 2}, kDeviceRank);
+  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
+  weight.scales = &scales;
+
+  // 执行矩阵计算
+  int64_t default_duration = 0;
+  {
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto begin_time = std::chrono::high_resolution_clock::now();
+    std::vector<Tensor> output_tensors = {output0};
+    for (size_t it = 0; it < 100; it++) {
+      marlin_matmul_layer.Forward({input_activation, weight}, output_tensors);
+    }
+    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    auto end_time = std::chrono::high_resolution_clock::now();
+    default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
+  }
+
+  printf("MarlinMatMulLayerTest time: %ld ms\n", default_duration);
+
+  // 验证输出形状
+  EXPECT_EQ(output0.shape[0], m);
+  EXPECT_EQ(output0.shape[1], max_n);
+
+  cublasDestroy(cublas_handle);
+  cublasLtDestroy(cublaslt_handle);
 #endif
 }
 

@@ -199,52 +199,18 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
       std::string posible_str = fmt::format("({},{},{})", posible_m, posible_n,
                                             posible_k);  // Assumption: same (m,n,k) has same best config index
       std::string best_schedule_string;
-      int64_t best_schedule_time = 1e10;
       // TODO(robertyuan): Put search logic into a class of config searcher
       if (g_best_schedule_string_map.find(posible_str) == g_best_schedule_string_map.end()) {
-        // TODO(jinxcwu): Move to 3rdparty
-        for (size_t schedule_idx = 0; schedule_idx < schedules.size(); schedule_idx++) {
-          std::string curr_schedule = schedules[schedule_idx];
-
-          for (size_t warmup = 0; warmup < warmup_iters; warmup++) {
-            int64_t current_workspace_size = 0;
-            InvokeMacheteGemm(
-                current_workspace_size, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
-                posible_m, posible_n, posible_k, buffer_input_activation.GetPtr<void>(),
-                buffer_input_weight.GetPtr<void>(), buffer_output.GetPtr<void>(),
-                machete::ScalarType::from_id(activation_type_id), machete::ScalarType::from_id(weight_type_id),
-                buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
-                machete::ScalarType::from_id(scale_type_id),
-                is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
-                is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
-                is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
-                groupsize_, curr_schedule);
-          }
-          StreamSynchronize(context_->GetComputeStreams()[rank_]);
-          auto begin_time = std::chrono::high_resolution_clock::now();
-          for (size_t iter = 0; iter < record_iters; iter++) {
-            int64_t current_workspace_size = 0;
-            InvokeMacheteGemm(
-                current_workspace_size, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
-                posible_m, posible_n, posible_k, buffer_input_activation.GetPtr<void>(),
-                buffer_input_weight.GetPtr<void>(), buffer_output.GetPtr<void>(),
-                machete::ScalarType::from_id(activation_type_id), machete::ScalarType::from_id(weight_type_id),
-                buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
-                machete::ScalarType::from_id(scale_type_id),
-                is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
-                is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
-                is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
-                groupsize_, curr_schedule);
-          }
-          StreamSynchronize(context_->GetComputeStreams()[rank_]);
-          auto end_time = std::chrono::high_resolution_clock::now();
-          auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time);
-          if (duration.count() < best_schedule_time) {
-            best_schedule_time = duration.count();
-            best_schedule_string = curr_schedule;
-          }
-        }
-
+        best_schedule_string = GetMacheteBestSchedule(
+            warmup_iters, record_iters, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
+            posible_m, posible_n, posible_k, buffer_input_activation.GetPtr<void>(), buffer_input_weight.GetPtr<void>(),
+            buffer_output.GetPtr<void>(), machete::ScalarType::from_id(activation_type_id),
+            machete::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
+            machete::ScalarType::from_id(scale_type_id),
+            is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
+            is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
+            is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
+            groupsize_);
         g_best_schedule_string_map[posible_str] = best_schedule_string;
         KLLM_LOG_DEBUG << fmt::format("Generate best schedule for mnk=({},{},{}) is {}", posible_m, posible_n,
                                       posible_k, best_schedule_string);

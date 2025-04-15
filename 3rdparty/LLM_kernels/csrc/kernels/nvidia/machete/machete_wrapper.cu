@@ -2,6 +2,7 @@
  * Copyright 2024 Tencent Inc.  All rights reserved.
  */
 
+#include "csrc/utils/nvidia/cuda_utils.h"
 #include "machete_mm_launcher.cuh"
 #include "machete_prepack_launcher.cuh"
 #include "machete_wrapper.h"
@@ -69,8 +70,7 @@ std::vector<std::string> machete_supported_schedules(machete::ScalarType a_type,
                                        .maybe_token_scales_type = std::nullopt,
                                        .maybe_out_type = std::nullopt});
 #else
-  std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
-  return {};
+  KLLM_KERNEL_THROW("SM version is lower than 90. skipping Machete Kernel.");
 #endif
 }
 
@@ -113,7 +113,7 @@ void machete_gemm(int64_t& workspace_size, void* workspace, cudaStream_t stream,
                .maybe_token_scales_type = std::nullopt,
                .maybe_schedule = maybe_schedule});
 #else
-  std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
+  KLLM_KERNEL_THROW("SM version is lower than 90. skipping Machete Kernel.");
 #endif
 }
 
@@ -128,7 +128,46 @@ void machete_prepack_weight(const void* B_ptr, const std::vector<size_t>& B_shap
                       .maybe_group_scales_type = maybe_group_scales_type},
                      out_ptr, stream);
 #else
-  std::cerr << "SM version is lower than 90. skipping Machete Kernel." << std::endl;
+  KLLM_KERNEL_THROW("SM version is lower than 90. skipping Machete Kernel.");
+#endif
+}
+
+std::string machete_best_schedule(size_t warmup_iters, size_t record_iters, void* workspace, cudaStream_t stream, int M,
+                                  int N, int K, const void* Aptr, const void* Bptr, void* Dptr,
+                                  machete::ScalarType const& a_type, machete::ScalarType const& b_type,
+                                  std::optional<void*> const& maybe_group_scales_ptr,
+                                  std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+                                  std::optional<machete::ScalarType> const& maybe_group_scales_type,
+                                  std::optional<void*> const& maybe_group_zeros_ptr,
+                                  std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+                                  std::optional<machete::ScalarType> const& maybe_group_zeros_type,
+                                  std::optional<int64_t> maybe_group_size) {
+#if defined(ENABLE_MACHETE)
+  std::string best_schedule_string;
+  float best_schedule_time = 1e10;
+  std::vector<std::string> schedules =
+      machete_supported_schedules(a_type, b_type, maybe_group_scales_type, maybe_group_zeros_type);
+
+  for (size_t schedule_idx = 0; schedule_idx < schedules.size(); schedule_idx++) {
+    std::string curr_schedule = schedules[schedule_idx];
+
+    auto cuda_run = [&]() {
+      int64_t current_workspace_size = 0;
+      machete_gemm(current_workspace_size, workspace, stream, M, N, K, Aptr, Bptr, Dptr, a_type, b_type,
+                   maybe_group_scales_ptr, maybe_group_scales_shape, maybe_group_scales_type, maybe_group_zeros_ptr,
+                   maybe_group_zeros_shape, maybe_group_zeros_type, maybe_group_size, curr_schedule);
+    };
+    float curr_time = measureCudaExecutionTime(cuda_run, stream, warmup_iters, record_iters);
+
+    if (curr_time < best_schedule_time) {
+      best_schedule_time = curr_time;
+      best_schedule_string = curr_schedule;
+    }
+  }
+
+  return best_schedule_string;
+#else
+  KLLM_KERNEL_THROW("SM version is lower than 90. skipping Machete Kernel.");
 #endif
 }
 

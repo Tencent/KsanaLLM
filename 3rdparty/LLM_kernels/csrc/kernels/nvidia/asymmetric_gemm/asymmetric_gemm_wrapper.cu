@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "csrc/kernels/nvidia/asymmetric_gemm/asymmetric_gemm_wrapper.h"
 #include "csrc/kernels/nvidia/asymmetric_gemm/fpA_intB_gemm/fpA_intB_gemm_template.h"
+#include "csrc/utils/nvidia/cuda_utils.h"
 
 namespace llm_kernels {
 namespace nvidia {
@@ -116,10 +117,6 @@ size_t FpAIntBGroupCutlassGemmWrapper<T, WT>::GetBestConfigIndex(size_t warmup, 
       configs = gemm->getConfigs();
     }
 
-    cudaEvent_t begin, end;
-    cudaEventCreate(&begin);
-    cudaEventCreate(&end);
-
     float fast_time = std::numeric_limits<float>::max();
     int best_config_index = 0;
 
@@ -131,28 +128,16 @@ size_t FpAIntBGroupCutlassGemmWrapper<T, WT>::GetBestConfigIndex(size_t warmup, 
         continue;
       }
 
-      // warm up
-      for (size_t i = 0; i < warmup; ++i) {
+      auto cuda_run = [&]() {
         Gemm(output, input, weight, scales, zeros, ws, m, n, k, groupsize, config_index, stream);
-      }
-
-      // record time
-      cudaEventRecord(begin, stream);
-      for (size_t i = 0; i < iter; ++i) {
-        Gemm(output, input, weight, scales, zeros, ws, m, n, k, groupsize, config_index, stream);
-      }
-      cudaEventRecord(end, stream);
-      cudaEventSynchronize(end);
-      float time;
-      cudaEventElapsedTime(&time, begin, end);
+      };
+      float time = measureCudaExecutionTime(cuda_run, stream, warmup, iter);
 
       if (time < fast_time) {
         fast_time = time;
         best_config_index = config_index;
       }
     }
-    cudaEventDestroy(begin);
-    cudaEventDestroy(end);
 
     return best_config_index;
   } else {

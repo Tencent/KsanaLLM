@@ -102,6 +102,11 @@ set_property(TARGET llm_kernels_nvidia_kernel_machete PROPERTY CUDA_RESOLVE_DEVI
 target_link_libraries(llm_kernels_nvidia_kernel_machete PUBLIC -lcuda -lcudart -lnccl -lnvidia-ml 
     llm_kernels_nvidia_utils)
 
+target_compile_options(llm_kernels_nvidia_kernel_machete PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -DNDEBUG --use_fast_math>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+)
+
 # for test
 file(GLOB_RECURSE ADD_TEST_SRCS machete_wrapper_test.cu)
 cc_test(llm_kernels_nvidia_kernel_machete_test SRCS ${ADD_TEST_SRCS} DEPS 

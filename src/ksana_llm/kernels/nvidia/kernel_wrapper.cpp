@@ -84,6 +84,22 @@ void InvokeMachetePrepackWeight(const void* B_ptr, const std::vector<size_t>& B_
                                                                              maybe_group_scales_type, stream));
 }
 
+std::string GetMacheteBestSchedule(
+    size_t warmup_iters, size_t record_iters, void* workspace, cudaStream_t stream, int M, int N, int K,
+    const void* Aptr, const void* Bptr, void* Dptr, llm_kernels::nvidia::machete::ScalarType const& a_type,
+    llm_kernels::nvidia::machete::ScalarType const& b_type, std::optional<void*> const& maybe_group_scales_ptr,
+    std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+    std::optional<void*> const& maybe_group_zeros_ptr,
+    std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
+    std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_zeros_type,
+    std::optional<int64_t> maybe_group_size) {
+  return llm_kernels::nvidia::machete::machete_best_schedule(
+      warmup_iters, record_iters, workspace, stream, M, N, K, Aptr, Bptr, Dptr, a_type, b_type, maybe_group_scales_ptr,
+      maybe_group_scales_shape, maybe_group_scales_type, maybe_group_zeros_ptr, maybe_group_zeros_shape,
+      maybe_group_zeros_type, maybe_group_size);
+}
+
 int GetMarlinReduceMaxM(int prob_m, int max_par) {
   return llm_kernels::nvidia::marlin::determine_reduce_max_m(prob_m, max_par);
 }
@@ -93,14 +109,26 @@ int GetMarlinReduceMaxM(int prob_m, int max_par) {
 // has_zp indicates zero data
 // has_act_order indicates whether it is a gptq-desc
 // is_awq indicates whether it is an AWQ model
+template <typename T>
 void InvokeMarlinGroupGemm(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx,
                            void* perm, void* workspace, void* c, void* c_tmp, int64_t size_m, int64_t size_n,
                            int64_t size_k, int64_t num_groups, bool is_k_full, bool has_zp, bool has_act_order,
                            bool is_awq, int rank, cudaStream_t stream) {
-  llm_kernels::nvidia::gptq_marlin_gemm(a, a_tmp, b_q_weight, b_scales, b_zeros, g_idx, perm, workspace, c, c_tmp,
-                                        size_m, size_n, size_k, num_groups, is_k_full, has_zp, has_act_order, is_awq,
-                                        rank, stream);
+  llm_kernels::nvidia::gptq_marlin_gemm<T>(a, a_tmp, b_q_weight, b_scales, b_zeros, g_idx, perm, workspace, c, c_tmp,
+                                           size_m, size_n, size_k, num_groups, is_k_full, has_zp, has_act_order, is_awq,
+                                           rank, stream);
 }
+#define INVOKE_MARLIN_GROUP_GEMM(T)                                                                                    \
+  template void InvokeMarlinGroupGemm<T>(                                                                              \
+      void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx, void* perm, void* workspace, \
+      void* c, void* c_tmp, int64_t size_m, int64_t size_n, int64_t size_k, int64_t num_groups, bool is_k_full,        \
+      bool has_zp, bool has_act_order, bool is_awq, int rank, cudaStream_t stream)
+INVOKE_MARLIN_GROUP_GEMM(float);
+INVOKE_MARLIN_GROUP_GEMM(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_MARLIN_GROUP_GEMM(__nv_bfloat16);
+#endif
+#undef INVOKE_MARLIN_GROUP_GEMM
 
 // Weighted layout transformation for GPTQ in marlin backend
 void InvokeMarlinGptqRepack(const uint32_t* b_q_weight_ptr, const uint32_t* perm_ptr, uint32_t* out_ptr, int64_t size_k,
@@ -355,7 +383,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);

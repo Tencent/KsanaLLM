@@ -26,6 +26,7 @@
 #include "csrc/kernels/nvidia/gptq_marlin/marlin_dtypes.cuh"
 #include "csrc/kernels/nvidia/gptq_marlin/marlin_params.h"
 #include "csrc/kernels/nvidia/gptq_marlin/scalar_type.hpp"
+#include "csrc/utils/nvidia/cuda_utils.h"
 
 namespace llm_kernels {
 namespace nvidia {
@@ -446,36 +447,83 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* s, void
   }
 }
 
+template <typename T>
+__global__ void permute_scales_kernel(const T* input, T* output, const int64_t* scale_perm, const size_t len) {
+  size_t base = blockIdx.x * blockDim.x;
+  size_t offset = threadIdx.x;
+  if (base + offset < len) {
+    output[base + offset] = input[base + scale_perm[offset]];
+  }
+}
+
+template <typename T>
+void permute_scales(cudaStream_t stream, const T* input, T* output, const int64_t* scale_perm, const size_t k,
+                    const size_t n, const int64_t groupsize, const size_t scale_perm_size) {
+  KLLM_KERNEL_CHECK_WITH_INFO(scale_perm_size != 0, "scale_perm_size must not be 0");
+  KLLM_KERNEL_CHECK_WITH_INFO(k % groupsize == 0, "k must can be divided by groupsize");
+  size_t len = k / groupsize * n;
+  KLLM_KERNEL_CHECK_WITH_INFO(len % scale_perm_size == 0, "k / groupsize * n must can be divided by scale_perm_size");
+  dim3 blockSize(scale_perm_size);
+  dim3 gridSize(len / scale_perm_size);
+  permute_scales_kernel<T><<<gridSize, blockSize, 0, stream>>>(input, output, scale_perm, len);
+}
+
+template void permute_scales<half>(cudaStream_t stream, const half* input, half* output, const int64_t* scale_perm,
+                                   const size_t k, const size_t n, const int64_t groupsize,
+                                   const size_t scale_perm_size);
+template void permute_scales<__nv_bfloat16>(cudaStream_t stream, const __nv_bfloat16* input, __nv_bfloat16* output,
+                                            const int64_t* scale_perm, const size_t k, const size_t n,
+                                            const int64_t groupsize, const size_t scale_perm_size);
+
 }  // namespace marlin
 
+template <typename T>
 void gptq_marlin_gemm(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx, void* perm,
                       void* workspace, void* c, void* c_tmp, int64_t size_m, int64_t size_n, int64_t size_k,
                       int64_t num_groups, bool is_k_full, bool has_zp, bool has_act_order, bool is_awq, int rank,
                       cudaStream_t stream) {
-  marlin::scalar_type::ScalarType b_q_type = is_awq ? marlin::scalar_type::kU4 : marlin::scalar_type::kU4B8;
-
-  int group_size = -1;
-  if (has_act_order) {
-    if (is_k_full) {
-      group_size = size_k / num_groups;
-    } else {
-      group_size = 0;
-    }
+  if constexpr (std::is_same_v<T, float>) {
+    KLLM_KERNEL_THROW("gptq_marlin_gemm not support float type.");
   } else {
-    if (num_groups > 1) {
-      group_size = size_k / num_groups;
-    } else {
-      group_size = -1;
-    }
-  }
+    marlin::scalar_type::ScalarType b_q_type = is_awq ? marlin::scalar_type::kU4 : marlin::scalar_type::kU4B8;
 
-  marlin::marlin_mm<half>(reinterpret_cast<half*>(a), reinterpret_cast<void*>(b_q_weight), reinterpret_cast<half*>(c),
-                          reinterpret_cast<float*>(c_tmp), reinterpret_cast<half*>(b_scales),
-                          reinterpret_cast<void*>(b_zeros), reinterpret_cast<void*>(g_idx),
-                          reinterpret_cast<void*>(perm), reinterpret_cast<half*>(a_tmp), size_m, size_n, size_k,
-                          reinterpret_cast<void*>(workspace), b_q_type, has_act_order, is_k_full, has_zp, num_groups,
-                          group_size, rank, stream, -1, -1, -1, marlin::max_par, true);
+    int group_size = -1;
+    if (has_act_order) {
+      if (is_k_full) {
+        group_size = size_k / num_groups;
+      } else {
+        group_size = 0;
+      }
+    } else {
+      if (num_groups > 1) {
+        group_size = size_k / num_groups;
+      } else {
+        group_size = -1;
+      }
+    }
+
+    marlin::marlin_mm<T>(reinterpret_cast<T*>(a), reinterpret_cast<void*>(b_q_weight), reinterpret_cast<T*>(c),
+                         reinterpret_cast<float*>(c_tmp), reinterpret_cast<T*>(b_scales),
+                         reinterpret_cast<void*>(b_zeros), reinterpret_cast<void*>(g_idx),
+                         reinterpret_cast<void*>(perm), reinterpret_cast<T*>(a_tmp), size_m, size_n, size_k,
+                         reinterpret_cast<void*>(workspace), b_q_type, has_act_order, is_k_full, has_zp, num_groups,
+                         group_size, rank, stream, -1, -1, -1, marlin::max_par, true);
+  }
 }
+
+template void gptq_marlin_gemm<half>(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx,
+                                     void* perm, void* workspace, void* c, void* c_tmp, int64_t size_m, int64_t size_n,
+                                     int64_t size_k, int64_t num_groups, bool is_k_full, bool has_zp,
+                                     bool has_act_order, bool is_awq, int rank, cudaStream_t stream);
+template void gptq_marlin_gemm<__nv_bfloat16>(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros,
+                                              void* g_idx, void* perm, void* workspace, void* c, void* c_tmp,
+                                              int64_t size_m, int64_t size_n, int64_t size_k, int64_t num_groups,
+                                              bool is_k_full, bool has_zp, bool has_act_order, bool is_awq, int rank,
+                                              cudaStream_t stream);
+template void gptq_marlin_gemm<float>(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros,
+                                      void* g_idx, void* perm, void* workspace, void* c, void* c_tmp, int64_t size_m,
+                                      int64_t size_n, int64_t size_k, int64_t num_groups, bool is_k_full, bool has_zp,
+                                      bool has_act_order, bool is_awq, int rank, cudaStream_t stream);
 
 }  // namespace nvidia
 }  // namespace llm_kernels
