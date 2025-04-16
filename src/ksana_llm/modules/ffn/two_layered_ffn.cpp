@@ -36,30 +36,29 @@ void TwoLayeredFFN<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creati
 }
 
 template <typename T>
-Status TwoLayeredFFN<T>::Forward(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
-                                 ForwardingContext<T>& forwarding_context_) {
-  // Mlp gate_proj MatMul
-  STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(mlp_input, forwarding_context_.f_buffers_.hidden_buffer_1_));
-  // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
-  STATUS_CHECK_RETURN(mlp_up_projs_->Forward(mlp_input, forwarding_context_.f_buffers_.gated_buffer_));
-  std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+Status TwoLayeredFFN<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+  CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
+  auto& gated_buffer_ = reduce_buffer_;
 
-  // Activation is an in-place operation, just put the output in `forwarding_context_.f_buffers_.hidden_buffer_0_`, the
+  // Mlp gate_proj MatMul
+  STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(hidden_buffer_0_, hidden_buffer_1_));
+  // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
+  STATUS_CHECK_RETURN(mlp_up_projs_->Forward(hidden_buffer_0_, gated_buffer_));
+  std::swap(hidden_buffer_1_, hidden_buffer_0_);
+
+  // Activation is an in-place operation, just put the output in `hidden_buffer_0_`, the
   // same as the input.
-  STATUS_CHECK_RETURN(silu_muls_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0],
-                                          forwarding_context_.f_buffers_.gated_buffer_[0],
-                                          forwarding_context_.f_buffers_.hidden_buffer_0_));
+  STATUS_CHECK_RETURN(silu_muls_->Forward(hidden_buffer_0_[0], gated_buffer_[0], hidden_buffer_0_));
 
   // Mlp down_proj MatMul
   if (forwarding_context_.model_communicator_) {
-    // Put output to `forwarding_context_.f_buffers_.reduce_buffer_` to ensure that the input for custom reduce sum is
-    // always in `forwarding_context_.f_buffers_.reduce_buffer_`.
-    STATUS_CHECK_RETURN(mlp_down_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                                 forwarding_context_.f_buffers_.reduce_buffer_));
+    // Put output to `reduce_buffer_` to ensure that the input for custom reduce sum is
+    // always in `reduce_buffer_`.
+    STATUS_CHECK_RETURN(mlp_down_projs_->Forward(hidden_buffer_0_, reduce_buffer_));
   } else {
-    STATUS_CHECK_RETURN(mlp_down_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                                 forwarding_context_.f_buffers_.hidden_buffer_1_));
-    std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+    STATUS_CHECK_RETURN(mlp_down_projs_->Forward(hidden_buffer_0_, hidden_buffer_1_));
+    std::swap(hidden_buffer_1_, hidden_buffer_0_);
   }
 
   return Status();

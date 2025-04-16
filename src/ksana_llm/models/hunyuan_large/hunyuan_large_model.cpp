@@ -7,7 +7,7 @@
 namespace ksana_llm {
 
 template <typename T>
-HunyuanDecoderLayer<T>::HunyuanDecoderLayer(int layer_idx, std::vector<Tensor>& moe_buffer, int cla_share_factor,
+HunyuanDecoderLayer<T>::HunyuanDecoderLayer(int layer_idx, TensorBuffer* moe_buffer, int cla_share_factor,
                                             ClaBuffers& cla_buffers, LayerCreationContext<T>& creation_context,
                                             ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx), moe_buffer_(moe_buffer) {
@@ -42,55 +42,56 @@ HunyuanDecoderLayer<T>::HunyuanDecoderLayer(int layer_idx, std::vector<Tensor>& 
 template <typename T>
 Status HunyuanDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                        ForwardingContext<T>& forwarding_context_) {
+  CREATE_BUFFER_SCOPE(hidden_buffer_0_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  CREATE_BUFFER_SCOPE(reduce_buffer_, forwarding_context_.f_buffers_.shared_buffer_);
   // Pre attn layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  input_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  input_layernorms_->Forward(residual_buffer, hidden_buffer_0_);
 
   // Cla attention
-  STATUS_CHECK_RETURN(cla_->Forward(is_multi_token_forward, forwarding_context_));
+  STATUS_CHECK_RETURN(cla_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
 
   // AllReduce Sum
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+  tp_comm_->AllReduce(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
 
-  STATUS_CHECK_RETURN(
-      adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   // Pre mlp layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  post_attention_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  post_attention_layernorms_->Forward(residual_buffer, hidden_buffer_0_);
 
   // Common mlp
-  STATUS_CHECK_RETURN(
-      ForwardMlp(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_));
+  STATUS_CHECK_RETURN(ForwardMlp(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
 
   // AllReduce Sum
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+  tp_comm_->AllReduce(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   return Status();
 }
 
 template <typename T>
-Status HunyuanDecoderLayer<T>::ForwardMlp(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
+Status HunyuanDecoderLayer<T>::ForwardMlp(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                                          const bool is_multi_token_forward,
                                           ForwardingContext<T>& forwarding_context_) {
+  CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
+  auto& gated_buffer_ = reduce_buffer_;
   // Expert gating MatMul
-  STATUS_CHECK_RETURN(expert_gates_->Forward(mlp_input, forwarding_context_.f_buffers_.gated_buffer_));
+  STATUS_CHECK_RETURN(expert_gates_->Forward(hidden_buffer_0_, gated_buffer_));
 
   // MOE layer
-  moes_->Forward(mlp_input[0], forwarding_context_.f_buffers_.gated_buffer_[0], moe_buffer_);
+  moes_->Forward(hidden_buffer_0_[0], gated_buffer_[0], moe_buffer_tensors);
 
-  shared_mlps_->Forward(mlp_input, is_multi_token_forward, forwarding_context_);
+  // shared expert
+  shared_mlps_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_);
 
   // Add moe output and share_expert output
   if (forwarding_context_.model_communicator_) {
-    STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.reduce_buffer_[0], moe_buffer_[0],
-                                       forwarding_context_.f_buffers_.reduce_buffer_));
+    STATUS_CHECK_RETURN(adds_->Forward(reduce_buffer_[0], moe_buffer_tensors[0], reduce_buffer_));
   } else {
-    STATUS_CHECK_RETURN(adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], moe_buffer_[0],
-                                       forwarding_context_.f_buffers_.hidden_buffer_0_));
+    STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_0_[0], moe_buffer_tensors[0], hidden_buffer_0_));
   }
 
   return Status();
@@ -120,7 +121,8 @@ Status HunyuanLargeModel<T>::CreateLayers(LayerCreationContext<T>& creation_cont
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t moe_buffer_size = max_token_num * model_config.hidden_units;
-  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
+
+  moe_buffer_ = CommonModel<T>::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {

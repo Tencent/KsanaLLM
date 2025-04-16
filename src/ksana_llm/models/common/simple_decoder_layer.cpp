@@ -44,33 +44,34 @@ SimpleDecoderLayer<T>::SimpleDecoderLayer(int layer_idx, bool is_neox, bool add_
 template <typename T>
 Status SimpleDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                       ForwardingContext<T>& forwarding_context_) {
+  CREATE_BUFFER_SCOPE(hidden_buffer_0_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  CREATE_BUFFER_SCOPE(reduce_buffer_, forwarding_context_.f_buffers_.shared_buffer_);
+
   // Pre attn layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  input_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  input_layernorms_->Forward(residual_buffer, hidden_buffer_0_);
 
   // MultiHeadAttention
-  STATUS_CHECK_RETURN(mha_->Forward(is_multi_token_forward, forwarding_context_));
+  STATUS_CHECK_RETURN(mha_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
 
   // AllReduce Sum
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+  tp_comm_->AllReduce(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
 
   // Attn residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   // Pre mlp layernorm
   // Pre layernorm uses layernorm input for residual connection.
-  post_attention_layernorms_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  post_attention_layernorms_->Forward(residual_buffer, hidden_buffer_0_);
 
   // Common mlp
-  STATUS_CHECK_RETURN(
-      mlps_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_));
+  STATUS_CHECK_RETURN(mlps_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
+
   // AllReduce Sum
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+  tp_comm_->AllReduce(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   return Status();
 }

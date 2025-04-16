@@ -47,26 +47,27 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
 
   const DataType weight_type = model_config.weight_data_type;
   // TODO(karlluo): all create tensor used dynamic memory pool
-  STATUS_CHECK_FAILURE(
-      buffer_mgr->CreateBufferTensor(f_buffers_.hidden_buffer_0_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(
-      buffer_mgr->CreateBufferTensor(f_buffers_.hidden_buffer_1_[0], {hidden_buffer_size}, weight_type));
-  STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(f_buffers_.shared_buffer_[0], {shared_buffer_size}, weight_type));
+  f_buffers_.hidden_buffer_0_ = buffer_mgr->CreateBufferTensor("hidden_buffer_0_", {hidden_buffer_size}, weight_type);
+  f_buffers_.hidden_buffer_1_ = buffer_mgr->CreateBufferTensor("hidden_buffer_1_", {hidden_buffer_size}, weight_type);
+  f_buffers_.shared_buffer_ = buffer_mgr->CreateBufferTensor("shared_buffer_", {shared_buffer_size}, weight_type);
 
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer)) {
     // mtp_hidden_buffer_ will used across main forward and nextn forward
-    STATUS_CHECK_FAILURE(
-        buffer_mgr->CreateBufferTensor(f_buffers_.mtp_hidden_buffer_[0], {2 * residual_buffer_size}, weight_type));
+    TensorBuffer* mtp_hidden_buffer =
+        buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_", {2 * residual_buffer_size}, weight_type);
+    f_buffers_.mtp_hidden_buffer_ = mtp_hidden_buffer->GetTensors();
   }
 
   // For distributed mode, the device buffer is used directly.
   if (context_->IsStandalone()) {
-    STATUS_CHECK_FAILURE(
-        buffer_mgr->CreateBufferTensor(local_residual_buffer_[0], {residual_buffer_size}, weight_type));
+    TensorBuffer* local_residual_buffer =
+        buffer_mgr->CreateBufferTensor("local_residual_buffer_", {residual_buffer_size}, weight_type);
+    local_residual_buffer_ = local_residual_buffer->GetTensors();
   }
 
   // TODO(karlluo): we needn't tensor's shape to transfer attribute
-  STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(attn_ctx_.forward_shape, {1}, TYPE_INT32));
+  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("forward_shape", {1}, TYPE_INT32);
+  attn_ctx_.forward_shape = forward_shape_buffer->GetTensors()[0];
 
   std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};
   if (possible_rope_types.find(model_config.rope_scaling_factor_config.type) == possible_rope_types.end() &&
@@ -77,15 +78,17 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
         rotary_embedding = model_config.mla_config.qk_rope_head_dim;
       }
     }
-    STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(
-        cos_sin_cache_tensor_,
+    TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
+        "cos_sin_cache_tensor_",
         {static_cast<size_t>(rotary_embedding),
          static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
-        weight_type));
+        weight_type);
+    cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   } else {
-    STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(
-        cos_sin_cache_tensor_, {static_cast<size_t>(rotary_embedding), static_cast<size_t>(max_position_embeddings)},
-        weight_type));
+    TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
+        "cos_sin_cache_tensor_", {static_cast<size_t>(rotary_embedding), static_cast<size_t>(max_position_embeddings)},
+        weight_type);
+    cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   }
 
   model_input_ = std::make_shared<ModelInput>(model_config, rank_, context_);
@@ -99,9 +102,12 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   if (tensor_para_size > 1) {
     // Currently, custom all reduce is only enabled when `tp == 2`, so the
     // `f_buffers_.hidden_buffer_0_` will not be used.
+
+    CREATE_BUFFER_SCOPE(hidden_buffer_0_, f_buffers_.hidden_buffer_0_);
+    CREATE_BUFFER_SCOPE(reduce_buffer_, f_buffers_.shared_buffer_);
     model_communicator_ = std::make_shared<ModelCommunicator<T>>(
-        /* buffer */ &f_buffers_.hidden_buffer_0_[0],
-        /* input */ &f_buffers_.reduce_buffer_[0], rank_, context_);
+        /* buffer */ &(hidden_buffer_0_[0]),
+        /* input */ &(reduce_buffer_[0]), rank_, context_);
   } else {
     model_communicator_ = nullptr;
   }

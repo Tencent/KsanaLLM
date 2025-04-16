@@ -19,16 +19,15 @@ template <typename T>
 class DeepSeekV3DecoderLayer {
  public:
   DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext<T>& creation_context,
-                         ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
-                         std::vector<Tensor>& moe_buffer);
+                         ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers, TensorBuffer* moe_buffer);
 
   ~DeepSeekV3DecoderLayer() = default;
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                  ForwardingContext<T>& forwarding_context_);
 
  private:
-  Status CommonMlp(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
-                   ForwardingContext<T>& forwarding_context_);
+  Status CommonMlp(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                   const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
 
  private:
   std::shared_ptr<Layernorm<T>> input_layernorm_;
@@ -47,7 +46,7 @@ class DeepSeekV3DecoderLayer {
   std::shared_ptr<MoE<T>> moe_;
 
   MlaBuffers& mla_buffers_;
-  std::vector<Tensor>& moe_buffer_;
+  TensorBuffer* moe_buffer_;
 };
 
 template <typename T>
@@ -92,6 +91,6 @@ class DeepSeekV3Model : public CommonModel<T> {
 
   int first_k_dense_replace_;
   MlaBuffers mla_buffers_;
-  std::vector<Tensor> moe_buffer_{1};
+  TensorBuffer* moe_buffer_;
 };
 }  // namespace ksana_llm

@@ -13,7 +13,7 @@ namespace ksana_llm {
 template <typename T>
 DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext<T>& creation_context,
                                                   ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
-                                                  std::vector<Tensor>& moe_buffer)
+                                                  TensorBuffer* moe_buffer)
     : is_moe_(is_moe), mla_buffers_(mla_buffers), moe_buffer_(moe_buffer) {
   bool is_neox = false;
 
@@ -65,75 +65,73 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
 template <typename T>
 Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                           ForwardingContext<T>& forwarding_context_) {
+  CREATE_BUFFER_SCOPE(hidden_buffer_0_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  CREATE_BUFFER_SCOPE(reduce_buffer_, forwarding_context_.f_buffers_.shared_buffer_);
   // Pre attn layernorm
-  input_layernorm_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  input_layernorm_->Forward(residual_buffer, hidden_buffer_0_);
 
   // Common attention
-  mla_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_);
+  mla_->Forward(hidden_buffer_0_, reduce_buffer_, forwarding_context_);
 
   forwarding_context_.perf_profiler_->PushProfileEvent("CommonAllReduce");
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+  tp_comm_->AllReduce(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
   forwarding_context_.perf_profiler_->PopProfileEvent();
   // Attn residual add
-  STATUS_CHECK_RETURN(
-      add_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   // Pre mlp layernorm
-  post_attention_layernorm_->Forward(residual_buffer, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  post_attention_layernorm_->Forward(residual_buffer, hidden_buffer_0_);
 
   // Common mlp
-  STATUS_CHECK_RETURN(
-      CommonMlp(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_));
+  STATUS_CHECK_RETURN(CommonMlp(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
 
   forwarding_context_.perf_profiler_->PushProfileEvent("CommonAllReduce");
-  tp_comm_->AllReduce(is_multi_token_forward, forwarding_context_);
+  tp_comm_->AllReduce(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
   forwarding_context_.perf_profiler_->PopProfileEvent();
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(
-      add_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_0_[0], residual_buffer[0], residual_buffer));
 
   return Status();
 }
 
 template <typename T>
-Status DeepSeekV3DecoderLayer<T>::CommonMlp(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
+Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                                            const bool is_multi_token_forward,
                                             ForwardingContext<T>& forwarding_context_) {
-  size_t seq_len = mlp_input[0].shape[0];
-  size_t hidden_units = mlp_input[0].shape[1];
+  size_t seq_len = hidden_buffer_0_[0].shape[0];
+  size_t hidden_units = hidden_buffer_0_[0].shape[1];
+  auto& gated_buffer_ = reduce_buffer_;
 
   forwarding_context_.perf_profiler_->PushProfileEvent(
       fmt::format("CommonMlp_seq_len_{}_hidden_units_{}", seq_len, hidden_units));
 
   if (!is_moe_) {
     forwarding_context_.perf_profiler_->PushProfileEvent("CommonMlp");
-    mlp_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
+    mlp_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_);
     forwarding_context_.perf_profiler_->PopProfileEvent();
   } else {
+    CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
     // Expert gating MatMul
     forwarding_context_.perf_profiler_->PushProfileEvent("gate");
-    STATUS_CHECK_RETURN(expert_gate_->Forward(mlp_input, forwarding_context_.f_buffers_.gated_buffer_));
+    STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_0_, gated_buffer_));
     forwarding_context_.perf_profiler_->PopProfileEvent();
 
     forwarding_context_.perf_profiler_->PushProfileEvent("MOE");
-    STATUS_CHECK_RETURN(moe_->Forward(mlp_input[0], forwarding_context_.f_buffers_.gated_buffer_[0], moe_buffer_));
+    STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_0_[0], gated_buffer_[0], moe_buffer_tensors));
     forwarding_context_.perf_profiler_->PopProfileEvent();
 
     forwarding_context_.perf_profiler_->PushProfileEvent("CommonShareMlp");
-    STATUS_CHECK_RETURN(shared_mlp_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward,
-                                             forwarding_context_));
+    STATUS_CHECK_RETURN(
+        shared_mlp_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
     forwarding_context_.perf_profiler_->PopProfileEvent();
 
     // Add moe output and share_expert output
     if (forwarding_context_.model_communicator_) {
-      STATUS_CHECK_RETURN(add_->Forward(forwarding_context_.f_buffers_.reduce_buffer_[0], moe_buffer_[0],
-                                        forwarding_context_.f_buffers_.reduce_buffer_));
-
+      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_[0], moe_buffer_tensors[0], reduce_buffer_));
     } else {
       forwarding_context_.perf_profiler_->PushProfileEvent("add_layer_");
-      STATUS_CHECK_RETURN(add_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_[0], moe_buffer_[0],
-                                        forwarding_context_.f_buffers_.hidden_buffer_0_));
-
+      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_0_[0], moe_buffer_tensors[0], hidden_buffer_0_));
       forwarding_context_.perf_profiler_->PopProfileEvent();
     }
   }
@@ -173,26 +171,27 @@ DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationCont
 template <typename T>
 Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_) {
   auto& mtp_hidden_buffer = forwarding_context_.f_buffers_.mtp_hidden_buffer_;
-  auto& shared_buffer = forwarding_context_.f_buffers_.shared_buffer_;
   const auto& model_input = forwarding_context_.model_input_;
+  {
+    CREATE_BUFFER_SCOPE(shared_buffer, forwarding_context_.f_buffers_.shared_buffer_);
 
-  // Embedding Norm
-  enorm_->Forward(residual_buffer, residual_buffer);
+    // Embedding Norm
+    enorm_->Forward(residual_buffer, residual_buffer);
 
-  // gather last token hidden
-  STATUS_CHECK_RETURN(gather_layer_->Forward(
-      {mtp_hidden_buffer[0], forwarding_context_.model_input_->nextn_hidden_idx_uint64_tensor}, shared_buffer));
+    // gather last token hidden
+    STATUS_CHECK_RETURN(gather_layer_->Forward(
+        {mtp_hidden_buffer[0], forwarding_context_.model_input_->nextn_hidden_idx_uint64_tensor}, shared_buffer));
 
-  // last token hidden norm
-  hnorm_->Forward(shared_buffer, mtp_hidden_buffer);
+    // last token hidden norm
+    hnorm_->Forward(shared_buffer, mtp_hidden_buffer);
 
-  // concat embedding_norm and hidden norm
-  concat_layer_->Forward({residual_buffer[0], mtp_hidden_buffer[0]}, shared_buffer);
+    // concat embedding_norm and hidden norm
+    concat_layer_->Forward({residual_buffer[0], mtp_hidden_buffer[0]}, shared_buffer);
 
-  // linear, no bias. hidden_units * 2 -> hidden_units
-  STATUS_CHECK_RETURN(eh_proj_->Forward(shared_buffer[0], residual_buffer));
-  tp_comm_->AllGather(residual_buffer[0], mtp_hidden_buffer[0], forwarding_context_);
-
+    // linear, no bias. hidden_units * 2 -> hidden_units
+    STATUS_CHECK_RETURN(eh_proj_->Forward(shared_buffer[0], residual_buffer));
+    tp_comm_->AllGather(residual_buffer[0], mtp_hidden_buffer[0], forwarding_context_);
+  }
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context_));
 
@@ -222,7 +221,7 @@ Status DeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_contex
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
   const size_t max_token_num = model_creation_config.attn_config.model_config.max_scheduler_token_num;
   const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
-  STATUS_CHECK_FAILURE(CommonModel<T>::CreateBufferTensor(moe_buffer_[0], {moe_buffer_size}, weight_type));
+  moe_buffer_ = CommonModel<T>::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; ++layer_idx) {

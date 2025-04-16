@@ -24,10 +24,11 @@ class MultiHeadAttention {
                      LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
   ~MultiHeadAttention() {}
 
-  // Input tensors: forwarding_context_.f_buffers_.hidden_buffer_0_
-  // Output tensors: forwarding_context_.f_buffers_.hidden_buffer_0_
+  // Input tensors: hidden_buffer_0_
+  // Output tensors: hidden_buffer_0_
   //                 or reduce_buffer_ if have forwarding_context_.model_communicator_
-  Status Forward(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
+  Status Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
 
  private:
   std::shared_ptr<CommonAttention<T>> attentions_;

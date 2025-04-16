@@ -26,35 +26,14 @@ struct ForwardingBuffers {
    *    We assume that the input of each layer is taken from `hidden_buffer_0_`, the output is
    *    put into `hidden_buffer_1_`, and then swapped with `hidden_buffer_0_`. This convention
    *    makes each layer independent and pluggable.
-   * 2. `residual_buffer_` is dedicated to storing the output used for residual connection.
    * 3. `shared_buffer_` is shared to store the output of the up layer for gated activation
    *    (`gated_buffer_`), as the fixed input buffer for custom reduce sum (`reduce_buffer_`),
    *    and as the extra workspace for paged attention (`paged_buffer_`).
-   *
-   * Below is an example of how these buffers are used:
-   *
-   * ```
-   * // The input for layernorm is used for residual connection, so is stored in `residual_buffer_`.
-   * layernorm_layer->Forward(residual_buffer_, hidden_buffer_0_);
-   *
-   * // Normally, a non-inplace layer takes input from `hidden_buffer_0_`, puts the output to `hidden_buffer_1_`.
-   * attention_layer->Forward(hidden_buffer_0_, hidden_buffer_1_);
-   * // Swap `hidden_buffer_1_` with `hidden_buffer_0` to ensure the next layer's input is in `hidden_buffer_0_`.
-   * std::swap(hidden_buffer_1_, hidden_buffer_0_);
-   *
-   * // Residual layer takes the input from `hidden_buffer_0_` and `residual_buffer_`, and places the ouput
-   * // to `residual_buffer_` for the residual connection after mlp.
-   * residual_add_layer->Forward({hidden_buffer_0_[0], residual_buffer_[0]}, residual_buffer_);
-   * ```
-   *
    */
-  std::vector<Tensor> hidden_buffer_0_{1};
-  std::vector<Tensor> hidden_buffer_1_{1};
-  std::vector<Tensor> shared_buffer_{1};
-  std::vector<Tensor>& gated_buffer_{shared_buffer_};
-  std::vector<Tensor>& reduce_buffer_{shared_buffer_};
-  std::vector<Tensor>& paged_buffer_{shared_buffer_};
-  std::vector<Tensor> mtp_hidden_buffer_{1};
+  TensorBuffer* hidden_buffer_0_;
+  TensorBuffer* hidden_buffer_1_;
+  TensorBuffer* shared_buffer_;
+  std::vector<Tensor> mtp_hidden_buffer_;  // This buffer is used among multiple forward calls
 };
 
 // Too many obj, try to clear later

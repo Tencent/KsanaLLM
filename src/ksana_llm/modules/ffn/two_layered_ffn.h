@@ -19,8 +19,8 @@ class TwoLayeredFFN {
                 std::vector<std::string>& weight_names);
   ~TwoLayeredFFN() {}
 
-  Status Forward(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context_);
+  Status Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
 
  private:
   void InitLayers(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,

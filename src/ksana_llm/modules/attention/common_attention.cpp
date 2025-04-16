@@ -33,8 +33,12 @@ CommonAttention<T>::CommonAttention(int layer_idx, bool is_neox, bool use_qk_nor
 }
 
 template <typename T>
-Status CommonAttention<T>::Forward(const std::vector<Tensor>& attention_input, const bool is_multi_token_forward,
-                                   ForwardingContext<T>& forwarding_context_) {
+Status CommonAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                                   const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+  CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
+  auto& shared_buffer_ = reduce_buffer_;
+  auto& paged_buffer_ = reduce_buffer_;
+
   // MMHA Flash/Paged Attention
   if (!forwarding_context_.model_input_->is_cudagraph_capture_request && layer_idx_ == 0) {
     // only need sync in the first layer
@@ -44,52 +48,28 @@ Status CommonAttention<T>::Forward(const std::vector<Tensor>& attention_input, c
                     forwarding_context_.model_input_->rotary_embedding_event);
   }
   if (forwarding_context_.model_input_->multi_token_request_num) {
-    FlashAttentionForward(forwarding_context_);
+    flash_attentions_->Forward(hidden_buffer_0_, forwarding_context_.model_input_, hidden_buffer_1_, shared_buffer_,
+                               forwarding_context_.attn_ctx_, query_layernorm_weight_, key_layernorm_weight_);
     if (forwarding_context_.model_input_->single_token_request_num) {
-      std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+      std::swap(hidden_buffer_1_, hidden_buffer_0_);
     }
   }
 
   if (forwarding_context_.model_input_->single_token_request_num) {
-    PagedAttentionForward(forwarding_context_);
+    paged_attentions_->Forward(hidden_buffer_0_, forwarding_context_.model_input_, hidden_buffer_1_, paged_buffer_,
+                               forwarding_context_.attn_ctx_, query_layernorm_weight_, key_layernorm_weight_);
   }
 
   // Attn o_proj MatMul
-  CommonAttnOut(forwarding_context_);
-
-  return Status();
-}
-
-template <typename T>
-Status CommonAttention<T>::FlashAttentionForward(ForwardingContext<T>& forwarding_context_) {
-  return flash_attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_.model_input_,
-                                    forwarding_context_.f_buffers_.hidden_buffer_1_,
-                                    forwarding_context_.f_buffers_.shared_buffer_, forwarding_context_.attn_ctx_,
-                                    query_layernorm_weight_, key_layernorm_weight_);
-}
-
-template <typename T>
-Status CommonAttention<T>::PagedAttentionForward(ForwardingContext<T>& forwarding_context_) {
-  return paged_attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, forwarding_context_.model_input_,
-                                    forwarding_context_.f_buffers_.hidden_buffer_1_,
-                                    forwarding_context_.f_buffers_.paged_buffer_, forwarding_context_.attn_ctx_,
-                                    query_layernorm_weight_, key_layernorm_weight_);
-}
-
-template <typename T>
-Status CommonAttention<T>::CommonAttnOut(ForwardingContext<T>& forwarding_context_) {
   if (forwarding_context_.model_communicator_) {
-    // Put output to `forwarding_context_.f_buffers_.reduce_buffer_` to ensure that the input for custom reduce sum is
-    // always in `forwarding_context_.f_buffers_.reduce_buffer_`.
-
-    STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                               forwarding_context_.f_buffers_.reduce_buffer_));
-
+    // Put output to `reduce_buffer_` to ensure that the input for custom reduce sum is
+    // always in `reduce_buffer_`.
+    STATUS_CHECK_RETURN(attn_o_projs_->Forward(hidden_buffer_0_, reduce_buffer_));
   } else {
-    STATUS_CHECK_RETURN(attn_o_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                               forwarding_context_.f_buffers_.hidden_buffer_1_));
-    std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+    STATUS_CHECK_RETURN(attn_o_projs_->Forward(hidden_buffer_0_, hidden_buffer_1_));
+    std::swap(hidden_buffer_1_, hidden_buffer_0_);
   }
+
   return Status();
 }
 

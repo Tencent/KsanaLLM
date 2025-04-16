@@ -27,6 +27,7 @@ using namespace ksana_llm;
 class DeepSeekV3Test : public testing::Test {
  protected:
   void SetUp() override {
+    InitLoguru();
     setenv("ENABLE_FLASH_MLA", "1", 1);
     setenv("ENABLE_COMPRESSED_KV", "1", 1);
     context_ = std::make_shared<Context>(1, 1);

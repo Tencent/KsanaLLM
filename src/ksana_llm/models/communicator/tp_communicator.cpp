@@ -9,7 +9,8 @@
 namespace ksana_llm {
 
 template <typename T>
-Status TpCommunicator<T>::AllReduce(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+Status TpCommunicator<T>::AllReduce(std::vector<Tensor>& reduce_buffer_, std::vector<Tensor>& hidden_buffer_0_,
+                                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
   if (!forwarding_context_.context_->IsRunContextDecodeAndDecodeSerially()) {
@@ -21,9 +22,7 @@ Status TpCommunicator<T>::AllReduce(const bool is_multi_token_forward, Forwardin
 
   // AllReduceSum
   if (forwarding_context_.model_communicator_) {
-    forwarding_context_.model_communicator_->ReduceSum(forwarding_context_.f_buffers_.reduce_buffer_,
-                                                       forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                                       is_multi_token_forward, true);
+    forwarding_context_.model_communicator_->ReduceSum(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, true);
   }
   return Status();
 }

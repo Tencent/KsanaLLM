@@ -161,8 +161,8 @@ Status CommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight) {
   }
 
   if (forwarding_context_.model_communicator_) {
-    forwarding_context_.model_communicator_->AllGather(
-        {residual_buffer[0], forwarding_context_.f_buffers_.hidden_buffer_1_[0]}, residual_buffer);
+    CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
+    forwarding_context_.model_communicator_->AllGather({residual_buffer[0], hidden_buffer_1_[0]}, residual_buffer);
   }
   return Status();
 }
@@ -343,11 +343,11 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
 
   // save hidden result if enable MTP model
   if (model_run_config_.return_hidden_states && context_->IsChief() && run_mode == RunMode::kMain) {
-    forwarding_context_.f_buffers_.mtp_hidden_buffer_[0].shape = residual_buffer[0].shape;
-    forwarding_context_.f_buffers_.mtp_hidden_buffer_[0].dtype = residual_buffer[0].dtype;
-    MemcpyAsync(forwarding_context_.f_buffers_.mtp_hidden_buffer_[0].template GetPtr<void>(),
-                residual_buffer[0].template GetPtr<void>(), residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                context_->GetComputeStreams()[rank_]);
+    auto& mtp_hidden_tensor = forwarding_context_.f_buffers_.mtp_hidden_buffer_[0];
+    mtp_hidden_tensor.shape = residual_buffer[0].shape;
+    mtp_hidden_tensor.dtype = residual_buffer[0].dtype;
+    MemcpyAsync(mtp_hidden_tensor.template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
+                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
   }
 
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
@@ -373,23 +373,23 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
     }
   }
 
+  CREATE_BUFFER_SCOPE(hidden_buffer_0_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
 // assemble last token
 // The input is stored in `residual_buffer`.
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
-      {residual_buffer[0], forwarding_context_.model_input_->logits_idx_uint64_tensor},
-      forwarding_context_.f_buffers_.hidden_buffer_0_));
+      {residual_buffer[0], forwarding_context_.model_input_->logits_idx_uint64_tensor}, hidden_buffer_0_));
 #elif defined(ENABLE_ACL)
   STATUS_CHECK_RETURN(assemble_tokens_hidden_layer_->Forward(
       {residual_buffer[0], forwarding_context_.model_input_->last_token_index_tensor,
        forwarding_context_.model_input_->input_prefix_uint64_tensor},
-      forwarding_context_.f_buffers_.hidden_buffer_0_));
+      hidden_buffer_0_));
 #endif
 
   // lm_head
-  STATUS_CHECK_RETURN(lm_head_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                                        forwarding_context_.f_buffers_.hidden_buffer_1_));
-  std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+  STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_0_, hidden_buffer_1_));
+  std::swap(hidden_buffer_1_, hidden_buffer_0_);
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
@@ -399,17 +399,14 @@ Status CommonModel<T>::LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weigh
   }
 
   if (forwarding_context_.model_communicator_) {
-    forwarding_context_.model_communicator_->AllGather(
-        {forwarding_context_.f_buffers_.hidden_buffer_0_[0], forwarding_context_.f_buffers_.hidden_buffer_1_[0]},
-        forwarding_context_.f_buffers_.hidden_buffer_0_);
+    forwarding_context_.model_communicator_->AllGather({hidden_buffer_0_[0], hidden_buffer_1_[0]}, hidden_buffer_0_);
   }
 
   forwarding_context_.UpdateAfterForward(forward_reqs);
 
   std::vector<Tensor> logits_buffer{forwarding_context_.model_output_->logits_tensor};
-  STATUS_CHECK_RETURN(cast_layer_->Forward(
-      {forwarding_context_.f_buffers_.hidden_buffer_0_[0], forwarding_context_.attn_ctx_.forward_shape},
-      logits_buffer));
+  STATUS_CHECK_RETURN(
+      cast_layer_->Forward({hidden_buffer_0_[0], forwarding_context_.attn_ctx_.forward_shape}, logits_buffer));
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
 
   input_refit_layer_->Clear();

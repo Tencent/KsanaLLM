@@ -16,7 +16,7 @@ namespace ksana_llm {
 template <typename T>
 class HunyuanDecoderLayer {
  public:
-  HunyuanDecoderLayer(int layer_idx, std::vector<Tensor>& moe_buffer, int cla_share_factor, ClaBuffers& cla_buffers,
+  HunyuanDecoderLayer(int layer_idx, TensorBuffer* moe_buffer, int cla_share_factor, ClaBuffers& cla_buffers,
                       LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
   ~HunyuanDecoderLayer() = default;
 
@@ -24,8 +24,8 @@ class HunyuanDecoderLayer {
                  ForwardingContext<T>& forwarding_context_);
 
  private:
-  Status ForwardMlp(const std::vector<Tensor>& mlp_input, const bool is_multi_token_forward,
-                    ForwardingContext<T>& forwarding_context_);
+  Status ForwardMlp(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
 
  private:
   int layer_idx_;
@@ -40,7 +40,7 @@ class HunyuanDecoderLayer {
   std::shared_ptr<Linear<T>> expert_gates_;
   std::shared_ptr<TpCommunicator<T>> tp_comm_;
 
-  std::vector<Tensor>& moe_buffer_;
+  TensorBuffer* moe_buffer_;
 };
 
 template <typename T>
@@ -63,7 +63,7 @@ class HunyuanLargeModel : public CommonModel<T> {
   // for cla (if the model not use cross of attention, default nullptr)
   int cla_share_factor_;
   ClaBuffers cla_buffers_;
-  std::vector<Tensor> moe_buffer_{1};
+  TensorBuffer* moe_buffer_;
 
   std::map<int, std::shared_ptr<HunyuanDecoderLayer<T>>> decoder_layers_;
 };

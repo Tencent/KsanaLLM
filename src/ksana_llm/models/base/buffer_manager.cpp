@@ -6,12 +6,22 @@
 
 namespace ksana_llm {
 
-Status BufferManager::CreateBufferTensor(Tensor& buf_tensor, const std::vector<size_t> shape, const DataType dtype,
-                                         const MemoryLocation location) {
-  buf_tensor = Tensor(location, dtype, shape, rank_);
-  buffer_tensor_heap_.push_back(buf_tensor);
-  total_buffer_size_ += buf_tensor.GetTotalBytes();
-  return Status();
+TensorBuffer* BufferManager::CreateBufferTensor(const std::string& name, const std::vector<size_t> shape,
+                                                const DataType dtype, const MemoryLocation location) {
+  // Create a tensor with the specified parameters
+  Tensor tensor(location, dtype, shape, rank_);
+
+  // Create a TensorBuffer to manage the tensor
+  auto buffer = std::make_unique<TensorBuffer>(name, tensor);
+
+  // Update the total buffer size
+  total_buffer_size_ += tensor.GetTotalBytes();
+
+  // Add the buffer to the heap and return a pointer to it
+  TensorBuffer* buffer_ptr = buffer.get();
+  buffer_tensor_heap_.push_back(std::move(buffer));
+
+  return buffer_ptr;
 }
 
 Status BufferManager::ReleaseBufferTensors() {

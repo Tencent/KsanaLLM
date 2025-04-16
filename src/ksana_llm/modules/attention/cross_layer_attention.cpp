@@ -47,15 +47,17 @@ CrossLayerAttention<T>::CrossLayerAttention(int layer_idx, int cla_share_factor,
 }
 
 template <typename T>
-Status CrossLayerAttention<T>::QKVClaBufferCopy(ForwardingContext<T>& forwarding_context_) {
+Status CrossLayerAttention<T>::QKVClaBufferCopy(std::vector<Tensor>& hidden_buffer_0_,
+                                                std::vector<Tensor>& hidden_buffer_1_,
+                                                ForwardingContext<T>& forwarding_context_) {
   if (cla_share_factor_ == 0) {
     return Status();
   }
-  size_t total_tokens = forwarding_context_.f_buffers_.hidden_buffer_0_[0].shape[0];
+  size_t total_tokens = hidden_buffer_0_[0].shape[0];
   Tensor& cla_k_tensor = cla_buffers_.cla_k_buffer_[0];
   Tensor& cla_v_tensor = cla_buffers_.cla_v_buffer_[0];
-  Tensor& hidden_tensor_0 = forwarding_context_.f_buffers_.hidden_buffer_0_[0];
-  Tensor& hidden_tensor_1 = forwarding_context_.f_buffers_.hidden_buffer_1_[0];
+  Tensor& hidden_tensor_0 = hidden_buffer_0_[0];
+  Tensor& hidden_tensor_1 = hidden_buffer_1_[0];
   if (layer_idx_ % cla_share_factor_ == 0) {
     // qkv -> cla_k, cla_v
     Memcpy2DAsync(cla_k_tensor.GetPtr<void>(), kv_pitch_, hidden_tensor_0.GetPtr<void>() + q_pitch_, qkv_pitch_,
@@ -76,24 +78,27 @@ Status CrossLayerAttention<T>::QKVClaBufferCopy(ForwardingContext<T>& forwarding
                   kv_pitch_, kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
                   forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
     hidden_tensor_1.shape = {total_tokens, qkv_pitch_ / sizeof(T)};
-    std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
+    std::swap(hidden_buffer_1_, hidden_buffer_0_);
   }
   return Status();
 }
 
 template <typename T>
-Status CrossLayerAttention<T>::Forward(const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+Status CrossLayerAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
+                                       const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   std::vector<Tensor> empty_tensors;
   set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
 #endif
-  attn_qkv_projs_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_,
-                           forwarding_context_.f_buffers_.hidden_buffer_1_);
-  std::swap(forwarding_context_.f_buffers_.hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_0_);
-  // For cla
-  QKVClaBufferCopy(forwarding_context_);
+  {
+    CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
+    attn_qkv_projs_->Forward(hidden_buffer_0_, hidden_buffer_1_);
+    std::swap(hidden_buffer_1_, hidden_buffer_0_);
 
-  attentions_->Forward(forwarding_context_.f_buffers_.hidden_buffer_0_, is_multi_token_forward, forwarding_context_);
+    // For cla
+    QKVClaBufferCopy(hidden_buffer_0_, hidden_buffer_1_, forwarding_context_);
+  }
+  attentions_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_);
 
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layer_->Clear();
@@ -113,11 +118,14 @@ Status CrossLayerAttention<T>::CreateBuffers(BufferManager* buffer_mgr, const At
   int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
   int cla_buffer_size = max_token_num * num_kv_heads_per_tp * size_per_head;
 
-  // Init buffer to pass kv to next layer
-  STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(cla_buffers.cla_k_buffer_[0],
-                                                      {static_cast<size_t>(cla_buffer_size)}, weight_type));
-  STATUS_CHECK_FAILURE(buffer_mgr->CreateBufferTensor(cla_buffers.cla_v_buffer_[0],
-                                                      {static_cast<size_t>(cla_buffer_size)}, weight_type));
+  // Init buffer to pass kv to next layer, buffers are used after creation
+  TensorBuffer* cla_k_buffer =
+      buffer_mgr->CreateBufferTensor("cla_k_buffer_", {static_cast<size_t>(cla_buffer_size)}, weight_type);
+  cla_buffers.cla_k_buffer_ = cla_k_buffer->GetTensors();
+
+  TensorBuffer* cla_v_buffer =
+      buffer_mgr->CreateBufferTensor("cla_v_buffer_", {static_cast<size_t>(cla_buffer_size)}, weight_type);
+  cla_buffers.cla_v_buffer_ = cla_v_buffer->GetTensors();
 
   return Status();
 }

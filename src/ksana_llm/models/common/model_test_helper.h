@@ -38,8 +38,9 @@ class FakeModel {
     Tensor& residual_buffer_tensor = forwarding_context_.local_residual_buffer_[0];
     host_residual_buffer_tensor_ =
         Tensor(MemoryLocation::LOCATION_HOST, residual_buffer_tensor.dtype, residual_buffer_tensor.shape, rank_);
-    STATUS_CHECK_FAILURE(buffer_mgr_.CreateBufferTensor(residual_fp32_buffer_[0],
-                                                        {residual_buffer_tensor.GetElementNumber()}, TYPE_FP32));
+    TensorBuffer* residual_fp32_buffer =
+        buffer_mgr_.CreateBufferTensor("residual_fp32_buffer_", {residual_buffer_tensor.GetElementNumber()}, TYPE_FP32);
+    residual_fp32_buffer_ = residual_fp32_buffer->GetTensors();
     ModelCreationConfig model_creation_config;
     // Flash Attention requires the input shape to match the actual token length.
     // When dealing with prefix_cache or speculative decoding, it is necessary to

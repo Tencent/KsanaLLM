@@ -43,12 +43,6 @@ class BaseModel {
   void PushProfileEvent(const std::string& profile_event_name) { perf_profiler_.PushProfileEvent(profile_event_name); }
   void PopProfileEvent() { perf_profiler_.PopProfileEvent(); }
 
-  // Create Buffer tensor
-  Status CreateBufferTensor(Tensor& buf_tensor, const std::vector<size_t> shape, const DataType dtype,
-                            const MemoryLocation location = MemoryLocation::LOCATION_DEVICE) {
-    return buffer_mgr_.CreateBufferTensor(buf_tensor, shape, dtype, location);
-  }
-
   BufferManager* GetBufferManager() { return &buffer_mgr_; }
   PerfProfiler* GetPerfProfiler() { return &perf_profiler_; }
 
