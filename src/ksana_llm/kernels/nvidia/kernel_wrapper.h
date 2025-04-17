@@ -21,6 +21,19 @@
 
 namespace ksana_llm {
 
+void UpdateMoeWna16BlockConfig(std::unordered_map<std::string, int>& config, bool use_moe_wna16_cuda,
+                               int num_valid_tokens, int size_k, int size_n, int num_experts, int group_size,
+                               int real_top_k, int block_size_m);
+
+bool ShouldMoeWna16UseCuda(int num_valid_tokens, int group_size, int num_experts, int bit);
+
+template <typename T>
+void InvokeMoeWna16Gemm(cudaStream_t stream, void* output, const void* input, const void* b_qweight,
+                        const void* b_scales, const void* b_qzeros, const void* topk_weights,
+                        const void* sorted_token_ids, const void* expert_ids, const void* num_tokens_post_pad,
+                        int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int bit, int num_experts,
+                        int size_m, int size_n, int size_k, int group_size, int num_token_blocks);
+
 std::vector<std::string> GetMacheteSupportedSchedules(
     llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
     std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_scales_type,
@@ -68,6 +81,9 @@ void InvokeMarlinGptqRepack(const uint32_t* b_q_weight_ptr, const uint32_t* perm
 
 void InvokeMarlinAwqRepack(const uint32_t* b_q_weight_ptr, uint32_t* out_ptr, int64_t size_k, int64_t size_n,
                            int64_t num_bits, int rank, cudaStream_t stream);
+
+template <typename T>
+torch::ScalarType GetTorchDataType();
 
 DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type);
 

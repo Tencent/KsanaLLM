@@ -30,6 +30,7 @@
 #include "csrc/kernels/nvidia/grouped_topk/grouped_topk.h"
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"
 #include "csrc/kernels/nvidia/moe/moe.h"
+#include "csrc/kernels/nvidia/moe_wna16/moe_wna16.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy_flash_attn_layout.h"
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
@@ -49,6 +50,99 @@
 #include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin_repack.h"
 
 namespace ksana_llm {
+
+// Adapted from https://github.com/vllm-project/vllm/blob/v0.8.4/vllm/model_executor/layers/fused_moe/fused_moe.py#L676
+void UpdateMoeWna16BlockConfig(std::unordered_map<std::string, int>& config, bool use_moe_wna16_cuda,
+                               int num_valid_tokens, int size_k, int size_n, int num_experts, int group_size,
+                               int real_top_k, int block_size_m) {
+  if (config.find("block_size_n") != config.end() && config.find("block_size_k") != config.end()) {
+    // optimal block config is set
+    return;
+  }
+
+  if (!use_moe_wna16_cuda) {
+    // triton moe wna16 kernel
+    if (num_valid_tokens / real_top_k == 1) {
+      // if bs=1, use a smaller block_size_n
+      config["block_size_n"] = 32;
+      config["block_size_k"] = 64;
+    } else {
+      config["block_size_n"] = 64;
+      config["block_size_k"] = 32;
+    }
+  } else {
+    // cuda moe wna16 kernel
+    // set default block_size 128, and increase them when num_blocks is too large.
+    int block_size_n = 128;
+    int block_size_k = 128;
+    if (block_size_k <= group_size) {
+      block_size_k = group_size;
+    }
+
+    int num_n_blocks = size_k / block_size_k;
+    int num_k_blocks = size_n / block_size_k;
+    int num_m_blocks = (num_valid_tokens + block_size_m - 1) / block_size_m + num_experts;
+    if (num_valid_tokens / real_top_k <= block_size_m) {
+      num_m_blocks = std::min(num_m_blocks, num_valid_tokens);
+    }
+    int num_blocks = num_m_blocks * num_n_blocks * num_k_blocks;
+
+    if (size_k % 256 == 0 && num_blocks >= 256 && block_size_k < 256) {
+      block_size_k = 256;
+      num_blocks = num_blocks / (256 / block_size_k);
+    }
+
+    if (num_m_blocks <= 16 && size_k % (block_size_k * 2) == 0 && block_size_k <= 512 && num_blocks >= 512) {
+      block_size_k *= 2;
+      num_blocks /= 2;
+    }
+
+    if (num_blocks > 1024) {
+      block_size_n = 256;
+      num_n_blocks /= 2;
+      num_blocks /= 2;
+    }
+
+    if (size_n <= 1024 && num_blocks >= 1024) {
+      // The kernel performance got much better with block_size_n=1024
+      // when num_blocks is large, even when N is small.
+      block_size_n = 1024;
+    }
+
+    config["block_size_n"] = block_size_n;
+    config["block_size_k"] = block_size_k;
+  }
+}
+
+// Adapted from https://github.com/vllm-project/vllm/blob/v0.8.4/vllm/model_executor/layers/fused_moe/fused_moe.py#L734
+bool ShouldMoeWna16UseCuda(int num_valid_tokens, int group_size, int num_experts, int bit) {
+  return bit == 4 && (group_size == 32 || group_size == 64 || group_size == 128) &&
+         static_cast<double>(num_valid_tokens) / num_experts <= 6.0;
+}
+
+template <typename T>
+void InvokeMoeWna16Gemm(cudaStream_t stream, void* output, const void* input, const void* b_qweight,
+                        const void* b_scales, const void* b_qzeros, const void* topk_weights,
+                        const void* sorted_token_ids, const void* expert_ids, const void* num_tokens_post_pad,
+                        int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int bit, int num_experts,
+                        int size_m, int size_n, int size_k, int group_size, int num_token_blocks) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::moe_wna16::moe_wna16_gemm<T>(
+      stream, output, input, b_qweight, b_scales, b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+      num_tokens_post_pad, top_k, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, bit, num_experts, size_m, size_n, size_k,
+      group_size, num_token_blocks));
+}
+#define INVOKE_MOE_WNA16_GEMM(T)                                                                                 \
+  template void InvokeMoeWna16Gemm<T>(                                                                           \
+      cudaStream_t stream, void* output, const void* input, const void* b_qweight, const void* b_scales,         \
+      const void* b_qzeros, const void* topk_weights, const void* sorted_token_ids, const void* expert_ids,      \
+      const void* num_tokens_post_pad, int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int bit, \
+      int num_experts, int size_m, int size_n, int size_k, int group_size, int num_token_blocks)
+INVOKE_MOE_WNA16_GEMM(float);
+INVOKE_MOE_WNA16_GEMM(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_MOE_WNA16_GEMM(__nv_bfloat16);
+#endif
+#undef INVOKE_MOE_WNA16_GEMM
 
 std::vector<std::string> GetMacheteSupportedSchedules(
     llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
@@ -2369,6 +2463,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
               {"group_size_m", 32},
               {"num_warps", 4},
               {"num_stages", 3}};
+    // TODO(jinxcwu): 增加int4_w4a16和int8_w8a16的专用config
   } else {
     config = {{"block_size_m", 64}, {"block_size_n", 64}, {"block_size_k", 32}, {"group_size_m", 8}};
     if (M <= num_experts || (M <= 32 && is_marlin)) {

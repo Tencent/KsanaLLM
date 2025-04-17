@@ -144,7 +144,7 @@ std::string machete_best_schedule(size_t warmup_iters, size_t record_iters, void
                                   std::optional<int64_t> maybe_group_size) {
 #if defined(ENABLE_MACHETE)
   std::string best_schedule_string;
-  float best_schedule_time = 1e10;
+  float best_schedule_time = std::numeric_limits<float>::max();
   std::vector<std::string> schedules =
       machete_supported_schedules(a_type, b_type, maybe_group_scales_type, maybe_group_zeros_type);
 
