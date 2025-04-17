@@ -20,8 +20,8 @@ class CommonAttention {
   CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, LayerCreationContext<T>& creation_context,
                   ModelCreationConfig& model_creation_config);
 
-  Status Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
-                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
+  Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;

@@ -30,10 +30,10 @@ struct ForwardingBuffers {
    *    (`gated_buffer_`), as the fixed input buffer for custom reduce sum (`reduce_buffer_`),
    *    and as the extra workspace for paged attention (`paged_buffer_`).
    */
-  TensorBuffer* hidden_buffer_0_;
-  TensorBuffer* hidden_buffer_1_;
-  TensorBuffer* shared_buffer_;
-  std::vector<Tensor> mtp_hidden_buffer_;  // This buffer is used among multiple forward calls
+  TensorBuffer* hidden_buffer_0;
+  TensorBuffer* hidden_buffer_1;
+  TensorBuffer* shared_buffer;
+  std::vector<Tensor> mtp_hidden_buffer_tensors;  // This buffer is used among multiple forward calls
 };
 
 // Too many obj, try to clear later
@@ -49,7 +49,7 @@ class ForwardingContext {
   void UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs);
 
  public:
-  ForwardingBuffers f_buffers_;
+  ForwardingBuffers buffers_;
 
   /*
    * These variables must be set through functions, do not set them
@@ -72,13 +72,14 @@ class ForwardingContext {
 
   PerfProfiler* perf_profiler_;
 
-  std::vector<Tensor> local_residual_buffer_{1};
-
+  std::vector<Tensor>& GetResidualBuffer() { return local_residual_buffer_; }
   Tensor& GetCosSinCacheTensor() { return cos_sin_cache_tensor_; }
 
  private:
   // The original vocab size of the model
   size_t vocab_size_;
+
+  std::vector<Tensor> local_residual_buffer_{1};
 
   // Vocab size aligned and padded with tensor_para_size
   size_t vocab_size_pad_;

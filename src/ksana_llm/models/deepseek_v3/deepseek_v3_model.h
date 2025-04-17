@@ -23,11 +23,11 @@ class DeepSeekV3DecoderLayer {
 
   ~DeepSeekV3DecoderLayer() = default;
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context_);
+                 ForwardingContext<T>& forwarding_context);
 
  private:
-  Status CommonMlp(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
-                   const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
+  Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                   const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
  private:
   std::shared_ptr<Layernorm<T>> input_layernorm_;
@@ -58,7 +58,7 @@ class DeepSeekV3MtpLayer {
 
   ~DeepSeekV3MtpLayer() = default;
 
-  Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_);
+  Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context);
 
  private:
   std::shared_ptr<Layernorm<T>> enorm_;
@@ -80,7 +80,7 @@ class DeepSeekV3Model : public CommonModel<T> {
 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
 
-  Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
+  Status LayerForward(ForwardingContext<T>& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
   using CommonModel<T>::GetHiddenUnitBuffer;

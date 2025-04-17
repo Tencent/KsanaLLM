@@ -56,87 +56,90 @@ template <typename T>
 FlashAttention<T>::~FlashAttention() {}
 
 template <typename T>
-Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
-                                  std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& shared_buffer_,
+Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                  std::shared_ptr<ModelInput>& model_input,
+                                  std::vector<Tensor>& hidden_buffer_tensors_1,
+                                  std::vector<Tensor>& shared_buffer_tensors,
                                   const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                                   Tensor key_layernorm_weight) {
   // attn_backend config.
   AttnBackendConfig attn_backend_config;
   Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
   if (reuse_prefix_caching_ && !attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
-    AddAttentionPrefixCache(hidden_buffer_0_, model_input_, hidden_buffer_1_, shared_buffer_);
+    AddAttentionPrefixCache(hidden_buffer_tensors_0, model_input, hidden_buffer_tensors_1, shared_buffer_tensors);
   }
 
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(flash_attention_layer_->Forward({hidden_buffer_0_[0],
-                                                       model_input_->input_offset_uint64_tensor,
-                                                       model_input_->kv_list,
-                                                       model_input_->input_prefix_uint64_tensor,
-                                                       model_input_->kv_cache_offset_tensor,
-                                                       model_input_->rotary_embedding_pos,
-                                                       model_input_->rotary_embedding_mask,
-                                                       model_input_->flexible_rotary_embedding_pos,
-                                                       model_input_->flexible_rotary_embedding_mask,
-                                                       model_input_->dst_flexible_kv_cache_tensor,
-                                                       model_input_->src_flexible_kv_cache_tensor,
-                                                       model_input_->dst_flexible_token_idx_tensor,
-                                                       model_input_->src_flexible_token_idx_tensor,
-                                                       model_input_->flexible_offset_uint64_tensor,
+  STATUS_CHECK_RETURN(flash_attention_layer_->Forward({hidden_buffer_tensors_0[0],
+                                                       model_input->input_offset_uint64_tensor,
+                                                       model_input->kv_list,
+                                                       model_input->input_prefix_uint64_tensor,
+                                                       model_input->kv_cache_offset_tensor,
+                                                       model_input->rotary_embedding_pos,
+                                                       model_input->rotary_embedding_mask,
+                                                       model_input->flexible_rotary_embedding_pos,
+                                                       model_input->flexible_rotary_embedding_mask,
+                                                       model_input->dst_flexible_kv_cache_tensor,
+                                                       model_input->src_flexible_kv_cache_tensor,
+                                                       model_input->dst_flexible_token_idx_tensor,
+                                                       model_input->src_flexible_token_idx_tensor,
+                                                       model_input->flexible_offset_uint64_tensor,
                                                        forward_context.forward_shape,
                                                        query_layernorm_weight, /* for use_qk_norm */
                                                        key_layernorm_weight,   /* for use_qk_norm */
                                                        forward_context.flag_tensor,
-                                                       model_input_->layer_kv_cache_ptr_tensor,
-                                                       model_input_->multi_token_request_block_table,
-                                                       model_input_->input_without_prefix_uint64_tensor},
-                                                      hidden_buffer_1_));
+                                                       model_input->layer_kv_cache_ptr_tensor,
+                                                       model_input->multi_token_request_block_table,
+                                                       model_input->input_without_prefix_uint64_tensor},
+                                                      hidden_buffer_tensors_1));
 #elif defined(ENABLE_ACL)
 
   // inference on NPU with ATB
   STATUS_CHECK_RETURN(flash_attention_layer_->Forward(
-      {hidden_buffer_0_[0], model_input_->rotary_embedding_pos, model_input_->layers_slot_mapping,
-       model_input_->k_cache_blocks_base, model_input_->v_cache_blocks_base, model_input_->seq_len_host,
-       forward_context.forward_shape, model_input_->atb_attention_attr},
-      hidden_buffer_1_));
+      {hidden_buffer_tensors_0[0], model_input->rotary_embedding_pos, model_input->layers_slot_mapping,
+       model_input->k_cache_blocks_base, model_input->v_cache_blocks_base, model_input->seq_len_host,
+       forward_context.forward_shape, model_input->atb_attention_attr},
+      hidden_buffer_tensors_1));
 #endif
-  std::swap(hidden_buffer_1_, hidden_buffer_0_);
+  std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
   if (reuse_prefix_caching_ && !attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
-    RemoveAttentionPrefixCache(hidden_buffer_0_, model_input_, hidden_buffer_1_, shared_buffer_);
+    RemoveAttentionPrefixCache(hidden_buffer_tensors_0, model_input, hidden_buffer_tensors_1, shared_buffer_tensors);
   }
 
   return Status();
 }
 
 template <typename T>
-Status FlashAttention<T>::AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_0_,
-                                                  std::shared_ptr<ModelInput>& model_input_,
-                                                  std::vector<Tensor>& hidden_buffer_1_,
-                                                  std::vector<Tensor>& shared_buffer_) {
+Status FlashAttention<T>::AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                                  std::shared_ptr<ModelInput>& model_input,
+                                                  std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                  std::vector<Tensor>& shared_buffer_tensors) {
   // The input shape for Flash Attention must match the actual token_num, which includes the lengths of both prefix and
   // speculative tokens
   // The mmha_prefix_input reserves space for all tokens. Here, the tokens from mmha_origin_input are copied to their
   // corresponding positions in mmha_prefix_input. For the remaining tokens in mmha_prefix_input, their key-value (KV)
   // pairs will be copied from the KV cache during Flash Attention, while the query (Q) can remain unused.
-  const auto& mmha_origin_input = hidden_buffer_0_[0];  // [token_num_without_prefix, hidden]
-  auto& mmha_prefix_input = hidden_buffer_1_[0];        // [token_num_with_prefix, hidden]
+  const auto& mmha_origin_input = hidden_buffer_tensors_0[0];  // [token_num_without_prefix, hidden]
+  auto& mmha_prefix_input = hidden_buffer_tensors_1[0];        // [token_num_with_prefix, hidden]
   size_t total_token_num = 0;                           // 包含prefix、speculate的实际token总数
   const size_t dtype_size = GetTypeSize(mmha_origin_input.dtype);
   const size_t size_per_token = mmha_origin_input.shape[1] * dtype_size;
-  for (size_t idx = 0; idx < model_input_->batch_size; ++idx) {
+  for (size_t idx = 0; idx < model_input->batch_size; ++idx) {
     const size_t src_offset =
-        (model_input_->input_offset_list[idx] - model_input_->input_prefix_list[idx]) * size_per_token;
-    const size_t input_length = model_input_->input_offset_list[idx + 1] - model_input_->input_offset_list[idx];
-    const size_t prefix_length = model_input_->input_prefix_list[idx + 1] - model_input_->input_prefix_list[idx];
+        (model_input->input_offset_list[idx] - model_input->input_prefix_list[idx]) * size_per_token;
+    const size_t input_length = model_input->input_offset_list[idx + 1] - model_input->input_offset_list[idx];
+    const size_t prefix_length = model_input->input_prefix_list[idx + 1] - model_input->input_prefix_list[idx];
     const size_t copy_size = (input_length - prefix_length) * size_per_token;
-    const size_t dst_offset = (model_input_->input_offset_list[idx] + prefix_length) * size_per_token;
+    const size_t dst_offset = (model_input->input_offset_list[idx] + prefix_length) * size_per_token;
     // The single token is located in the latter half; copy it all at once and then exit
-    if (idx >= model_input_->multi_token_request_num && model_input_->single_token_request_num > 0) {
-      MemcpyAsync(shared_buffer_[0].template GetPtr<void>(), mmha_origin_input.template GetPtr<void>() + src_offset,
-                  copy_size * model_input_->single_token_request_num, MEMCPY_DEVICE_TO_DEVICE,
+    if (idx >= model_input->multi_token_request_num && model_input->single_token_request_num > 0) {
+      MemcpyAsync(shared_buffer_tensors[0].template GetPtr<void>(),
+                  mmha_origin_input.template GetPtr<void>() + src_offset,
+                  copy_size * model_input->single_token_request_num, MEMCPY_DEVICE_TO_DEVICE,
                   context_->GetComputeStreams()[rank_]);
-      shared_buffer_[0].shape = {copy_size / dtype_size, model_input_->single_token_request_num};
-      total_token_num += model_input_->single_token_request_num;
+      shared_buffer_tensors[0].shape = {copy_size / dtype_size, model_input->single_token_request_num};
+      total_token_num += model_input->single_token_request_num;
       break;
     }
     // Copy multi tokens
@@ -149,28 +152,28 @@ Status FlashAttention<T>::AddAttentionPrefixCache(std::vector<Tensor>& hidden_bu
   mmha_prefix_input.dtype = mmha_origin_input.dtype;
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
 
-  std::swap(hidden_buffer_1_, hidden_buffer_0_);
+  std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   return Status();
 }
 
 template <typename T>
-Status FlashAttention<T>::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_0_,
-                                                     std::shared_ptr<ModelInput>& model_input_,
-                                                     std::vector<Tensor>& hidden_buffer_1_,
-                                                     std::vector<Tensor>& shared_buffer_) {
+Status FlashAttention<T>::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                                     std::shared_ptr<ModelInput>& model_input,
+                                                     std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                     std::vector<Tensor>& shared_buffer_tensors) {
   // After the completion of MMHA inference, copy the data from the MMHA output results,
   // excluding the Prefix Cache section, and continue with the subsequent inference.
-  auto& mmha_prefix_output = hidden_buffer_0_[0];
-  auto& mmha_output = hidden_buffer_1_[0];
-  auto attention_input_shape = hidden_buffer_1_[0].shape;
+  auto& mmha_prefix_output = hidden_buffer_tensors_0[0];
+  auto& mmha_output = hidden_buffer_tensors_1[0];
+  auto attention_input_shape = hidden_buffer_tensors_1[0].shape;
   size_t total_token_num_without_prefix = 0;
   size_t dst_offset = 0;
   size_t src_offset = 0;
   size_t dtype_size = GetTypeSize(mmha_prefix_output.dtype);
   size_t size_per_token = mmha_prefix_output.shape[1] * dtype_size;
-  for (size_t idx = 0; idx < model_input_->multi_token_request_num; ++idx) {
-    size_t prefix_length = model_input_->input_prefix_list[idx + 1] - model_input_->input_prefix_list[idx];
-    size_t input_length = model_input_->input_offset_list[idx + 1] - model_input_->input_offset_list[idx];
+  for (size_t idx = 0; idx < model_input->multi_token_request_num; ++idx) {
+    size_t prefix_length = model_input->input_prefix_list[idx + 1] - model_input->input_prefix_list[idx];
+    size_t input_length = model_input->input_offset_list[idx + 1] - model_input->input_offset_list[idx];
     src_offset += prefix_length * size_per_token;
     size_t copy_size = size_per_token * (input_length - prefix_length);
 
@@ -183,18 +186,18 @@ Status FlashAttention<T>::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden
   }
   mmha_output.shape = {total_token_num_without_prefix, mmha_prefix_output.shape[1]};
   mmha_output.dtype = mmha_prefix_output.dtype;
-  if (model_input_->single_token_request_num > 0) {
-    MemcpyAsync(hidden_buffer_0_[0].template GetPtr<void>() + shared_buffer_[0].GetTotalBytes() /
-                                                                  model_input_->single_token_request_num *
-                                                                  total_token_num_without_prefix,
-                shared_buffer_[0].template GetPtr<void>(), shared_buffer_[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-                context_->GetComputeStreams()[rank_]);
-    hidden_buffer_0_[0].shape = {total_token_num_without_prefix + model_input_->single_token_request_num,
-                                 attention_input_shape[1]};
+  if (model_input->single_token_request_num > 0) {
+    MemcpyAsync(hidden_buffer_tensors_0[0].template GetPtr<void>() + shared_buffer_tensors[0].GetTotalBytes() /
+                                                                         model_input->single_token_request_num *
+                                                                         total_token_num_without_prefix,
+                shared_buffer_tensors[0].template GetPtr<void>(), shared_buffer_tensors[0].GetTotalBytes(),
+                MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
+    hidden_buffer_tensors_0[0].shape = {total_token_num_without_prefix + model_input->single_token_request_num,
+                                        attention_input_shape[1]};
   }
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
 
-  std::swap(hidden_buffer_1_, hidden_buffer_0_);
+  std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   return Status();
 }
 

@@ -53,29 +53,31 @@ template <typename T>
 PagedAttention<T>::~PagedAttention() {}
 
 template <typename T>
-Status PagedAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
-                                  std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& paged_buffer_,
+Status PagedAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                  std::shared_ptr<ModelInput>& model_input,
+                                  std::vector<Tensor>& hidden_buffer_tensors_1,
+                                  std::vector<Tensor>& paged_buffer_tensors,
                                   const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                                   Tensor key_layernorm_weight) {
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(paged_attention_layer_->Forward(
-      {hidden_buffer_0_[0], model_input_->input_length_int32_tensor, model_input_->kv_list,
-       model_input_->kv_cache_offset_tensor, model_input_->rotary_embedding_pos, model_input_->rotary_embedding_mask,
-       model_input_->kv_cache_buffer, forward_context.forward_shape, paged_buffer_[0], /* workspace */
-       query_layernorm_weight,                                                         /* for use_qk_norm */
-       key_layernorm_weight,                                                           /* for use_qk_norm */
+      {hidden_buffer_tensors_0[0], model_input->input_length_int32_tensor, model_input->kv_list,
+       model_input->kv_cache_offset_tensor, model_input->rotary_embedding_pos, model_input->rotary_embedding_mask,
+       model_input->kv_cache_buffer, forward_context.forward_shape, paged_buffer_tensors[0], /* workspace */
+       query_layernorm_weight,                                                               /* for use_qk_norm */
+       key_layernorm_weight,                                                                 /* for use_qk_norm */
        // blocked_multi_token_forwarding_kv
-       model_input_->layer_kv_cache_ptr_tensor, model_input_->single_token_request_block_table},
-      hidden_buffer_1_));
-  std::swap(hidden_buffer_1_, hidden_buffer_0_);
+       model_input->layer_kv_cache_ptr_tensor, model_input->single_token_request_block_table},
+      hidden_buffer_tensors_1));
+  std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 #elif defined(ENABLE_ACL)
   // inference on NPU with ATB
   STATUS_CHECK_RETURN(paged_attention_layer_->Forward(
-      {hidden_buffer_0_[0], model_input_->rotary_embedding_pos, model_input_->layers_slot_mapping,
-       model_input_->layers_block_table, model_input_->k_cache_blocks_base, model_input_->v_cache_blocks_base,
-       model_input_->seq_len_host, forward_context.forward_shape, model_input_->atb_attention_attr},
-      hidden_buffer_1_));
-  std::swap(hidden_buffer_1_, hidden_buffer_0_);
+      {hidden_buffer_tensors_0[0], model_input->rotary_embedding_pos, model_input->layers_slot_mapping,
+       model_input->layers_block_table, model_input->k_cache_blocks_base, model_input->v_cache_blocks_base,
+       model_input->seq_len_host, forward_context.forward_shape, model_input->atb_attention_attr},
+      hidden_buffer_tensors_1));
+  std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 #endif
   return Status();
 }

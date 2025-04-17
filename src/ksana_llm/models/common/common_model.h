@@ -90,7 +90,7 @@ class CommonModel : public BaseModel {
                          const RunMode run_mode = RunMode::kMain);
 
   // Execute the forward of specific layers.
-  virtual Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) = 0;
+  virtual Status LayerForward(ForwardingContext<T>& forwarding_context, const RunMode run_mode = RunMode::kMain) = 0;
 
   // Execute the lm head, and generate the logits.
   Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
@@ -101,10 +101,10 @@ class CommonModel : public BaseModel {
 
  protected:
   // Get hidden state from previous pipeline block
-  std::vector<Tensor>& GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context_, bool do_recv);
+  std::vector<Tensor>& GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context, bool do_recv);
 
   // Set hidden state, it will be send  to next pipeline block
-  void SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_);
+  void SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context);
 
  public:
   using BaseModel::context_;

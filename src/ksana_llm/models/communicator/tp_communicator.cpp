@@ -9,33 +9,35 @@
 namespace ksana_llm {
 
 template <typename T>
-Status TpCommunicator<T>::AllReduce(std::vector<Tensor>& reduce_buffer_, std::vector<Tensor>& hidden_buffer_0_,
-                                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+Status TpCommunicator<T>::AllReduce(std::vector<Tensor>& reduce_buffer_tensors,
+                                    std::vector<Tensor>& hidden_buffer_tensors_0, const bool is_multi_token_forward,
+                                    ForwardingContext<T>& forwarding_context) {
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!forwarding_context_.context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(forwarding_context_.model_output_->compute_ready_event,
-                forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
-    StreamWaitEvent(forwarding_context_.context_->GetCommStreams()[forwarding_context_.rank_],
-                    forwarding_context_.model_output_->compute_ready_event);
+  if (!forwarding_context.context_->IsRunContextDecodeAndDecodeSerially()) {
+    EventRecord(forwarding_context.model_output_->compute_ready_event,
+                forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+    StreamWaitEvent(forwarding_context.context_->GetCommStreams()[forwarding_context.rank_],
+                    forwarding_context.model_output_->compute_ready_event);
   }
 
   // AllReduceSum
-  if (forwarding_context_.model_communicator_) {
-    forwarding_context_.model_communicator_->ReduceSum(reduce_buffer_, hidden_buffer_0_, is_multi_token_forward, true);
+  if (forwarding_context.model_communicator_) {
+    forwarding_context.model_communicator_->ReduceSum(reduce_buffer_tensors, hidden_buffer_tensors_0,
+                                                      is_multi_token_forward, true);
   }
   return Status();
 }
 
 template <typename T>
-Status TpCommunicator<T>::AllGather(Tensor& gather_tensor, Tensor& buffer, ForwardingContext<T>& forwarding_context_) {
-  if (!forwarding_context_.model_communicator_) {
+Status TpCommunicator<T>::AllGather(Tensor& gather_tensor, Tensor& buffer, ForwardingContext<T>& forwarding_context) {
+  if (!forwarding_context.model_communicator_) {
     return Status();
   }
 
   std::vector<Tensor> input{gather_tensor, buffer};
   std::vector<Tensor> output{gather_tensor};
-  forwarding_context_.model_communicator_->AllGather(input, output);
+  forwarding_context.model_communicator_->AllGather(input, output);
   gather_tensor = std::move(output[0]);
   return Status();
 }

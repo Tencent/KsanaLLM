@@ -13,9 +13,9 @@ class TpCommunicator {
   TpCommunicator() {}
   ~TpCommunicator() = default;
 
-  Status AllReduce(std::vector<Tensor>& reduce_buffer_, std::vector<Tensor>& hidden_buffer_0_,
+  Status AllReduce(std::vector<Tensor>& reduce_buffer_tensors, std::vector<Tensor>& hidden_buffer_tensors_0,
                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
-  Status AllGather(Tensor& gather_tensor, Tensor& buffer, ForwardingContext<T>& forwarding_context_);
+  Status AllGather(Tensor& gather_tensor, Tensor& buffer, ForwardingContext<T>& forwarding_context);
 };  // namespace ksana_llm
 
 }  // namespace ksana_llm

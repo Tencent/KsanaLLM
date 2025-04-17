@@ -71,40 +71,42 @@ PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, bo
 }
 
 template <typename T>
-Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
-                                     std::vector<Tensor>& hidden_buffer_1_, const AttentionForwardContext& attn_ctx_,
-                                     Tensor paged_buffer_, Tensor decode_q_buffer_, Tensor q_rope_buffer_,
-                                     Tensor kv_buffer_, Tensor k_rope_buffer_) {
+Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                     std::shared_ptr<ModelInput>& model_input,
+                                     std::vector<Tensor>& hidden_buffer_tensors_1,
+                                     const AttentionForwardContext& attn_ctx, Tensor& paged_buffer_tensors,
+                                     Tensor& decode_q_buffer_tensor, Tensor& q_rope_buffer_tensor,
+                                     Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
-  STATUS_CHECK_RETURN(paged_mla_attention_layer_->Forward({hidden_buffer_0_[0],
-                                                           model_input_->input_length_int32_tensor,
-                                                           model_input_->kv_list,
-                                                           model_input_->kv_cache_offset_tensor,
-                                                           model_input_->rotary_embedding_pos,
-                                                           model_input_->rotary_embedding_mask,
-                                                           model_input_->kv_cache_buffer,
-                                                           attn_ctx_.forward_shape,
-                                                           paged_buffer_,          /* workspace */
+  STATUS_CHECK_RETURN(paged_mla_attention_layer_->Forward({hidden_buffer_tensors_0[0],
+                                                           model_input->input_length_int32_tensor,
+                                                           model_input->kv_list,
+                                                           model_input->kv_cache_offset_tensor,
+                                                           model_input->rotary_embedding_pos,
+                                                           model_input->rotary_embedding_mask,
+                                                           model_input->kv_cache_buffer,
+                                                           attn_ctx.forward_shape,
+                                                           paged_buffer_tensors,   /* workspace */
                                                            query_layernorm_weight, /* for use_qk_norm */
                                                            key_layernorm_weight    /* for use_qk_norm */
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
                                                            ,
-                                                           model_input_->layer_kv_cache_ptr_tensor,
-                                                           model_input_->single_token_request_block_table
+                                                           model_input->layer_kv_cache_ptr_tensor,
+                                                           model_input->single_token_request_block_table
 #endif
                                                            ,
-                                                           decode_q_buffer_,
-                                                           q_rope_buffer_,
-                                                           kv_buffer_,
-                                                           k_rope_buffer_,
+                                                           decode_q_buffer_tensor,
+                                                           q_rope_buffer_tensor,
+                                                           kv_buffer_tensor,
+                                                           k_rope_buffer_tensor,
                                                            kv_b_nope_proj_weight_,
                                                            v_head_proj_weight_,
                                                            attn_o_proj_weight_,
                                                            attn_w_q_uk_weight_,
                                                            attn_w_uv_o_weight_,
-                                                           model_input_->tile_scheduler_metadata_tensor,
-                                                           model_input_->num_splits_tensor},
-                                                          hidden_buffer_1_));
+                                                           model_input->tile_scheduler_metadata_tensor,
+                                                           model_input->num_splits_tensor},
+                                                          hidden_buffer_tensors_1));
   return Status();
 }
 

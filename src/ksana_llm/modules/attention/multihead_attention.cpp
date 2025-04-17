@@ -38,22 +38,23 @@ MultiHeadAttention<T>::MultiHeadAttention(int layer_idx, bool is_neox, bool add_
 }
 
 template <typename T>
-Status MultiHeadAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
-                                      const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+Status MultiHeadAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                      std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                                      ForwardingContext<T>& forwarding_context) {
   {
-    CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
     // Attn proj MatMul
-    STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(hidden_buffer_0_, hidden_buffer_1_));
+    STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
 
     if (add_qkv_bias_) {
-      STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_1_[0], qkv_bais_, hidden_buffer_1_));
+      STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0], qkv_bais_, hidden_buffer_tensors_1));
     }
 
-    std::swap(hidden_buffer_1_, hidden_buffer_0_);
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   }
   // Common attention
   STATUS_CHECK_RETURN(
-      attentions_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_));
+      attentions_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
   return Status();
 }

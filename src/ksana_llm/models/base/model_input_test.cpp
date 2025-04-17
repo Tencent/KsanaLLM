@@ -56,7 +56,7 @@ class ModelInputTest : public testing::Test {
     block_manager_->PreAllocateBlocks();
 
     // Initialize the model input object.
-    model_input_ = std::make_unique<ModelInput>(model_config, rank, context);
+    model_input = std::make_unique<ModelInput>(model_config, rank, context);
 
     // Initialize the random seed with 0.
     std::srand(0);
@@ -66,7 +66,7 @@ class ModelInputTest : public testing::Test {
 
  protected:
   std::unique_ptr<BlockManager> block_manager_;
-  std::unique_ptr<ModelInput> model_input_;
+  std::unique_ptr<ModelInput> model_input;
 };
 
 TEST_F(ModelInputTest, PrepareInputRefitTest) {
@@ -75,15 +75,15 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
 
   auto VerifyPrepareInputRefit = [&]() {
     const size_t input_refit_size = input_refit_emb_ptr.size();
-    EXPECT_EQ(model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape.size(), 1);
-    EXPECT_EQ(model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape[0], input_refit_size);
-    EXPECT_EQ(model_input_->cpu_input_refit_tensor.pos_pair_tensor.shape.size(), 2);
-    EXPECT_EQ(model_input_->cpu_input_refit_tensor.pos_pair_tensor.shape[0], input_refit_size);
-    EXPECT_EQ(model_input_->cpu_input_refit_tensor.pos_pair_tensor.shape[1], 2);
+    EXPECT_EQ(model_input->cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape.size(), 1);
+    EXPECT_EQ(model_input->cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape[0], input_refit_size);
+    EXPECT_EQ(model_input->cpu_input_refit_tensor.pos_pair_tensor.shape.size(), 2);
+    EXPECT_EQ(model_input->cpu_input_refit_tensor.pos_pair_tensor.shape[0], input_refit_size);
+    EXPECT_EQ(model_input->cpu_input_refit_tensor.pos_pair_tensor.shape[1], 2);
     void** cpu_input_refit_emb_fp32_ptr =
-        reinterpret_cast<void**>(model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor.GetPtr<void>());
+        reinterpret_cast<void**>(model_input->cpu_input_refit_tensor.emb_fp32_ptr_tensor.GetPtr<void>());
     int64_t* cpu_input_refit_pos_pair =
-        reinterpret_cast<int64_t*>(model_input_->cpu_input_refit_tensor.pos_pair_tensor.GetPtr<void>());
+        reinterpret_cast<int64_t*>(model_input->cpu_input_refit_tensor.pos_pair_tensor.GetPtr<void>());
     for (size_t i = 0; i < input_refit_size; i++) {
       EXPECT_EQ(cpu_input_refit_emb_fp32_ptr[i], input_refit_emb_ptr[i]);
       EXPECT_EQ(cpu_input_refit_pos_pair[i * 2], input_refit_pos_pair[i].first);
@@ -108,7 +108,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
     output_tokens.reserve(batch_size);
     embedding_slices.reserve(batch_size);
 
-    model_input_->multi_token_request_num = batch_size;
+    model_input->multi_token_request_num = batch_size;
     size_t pos_offset = 0;
 
     // Construct input refit embeddings.
@@ -134,7 +134,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
     }
 
     // Parse and load the input refit embeddings.
-    model_input_->PrepareInputRefit(forward_reqs);
+    model_input->PrepareInputRefit(forward_reqs);
 
     // Check the result of PrepareInputRefit.
     VerifyPrepareInputRefit();
@@ -158,7 +158,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
     }
 
     // Parse and load the input refit embeddings.
-    model_input_->PrepareInputRefit(forward_reqs);
+    model_input->PrepareInputRefit(forward_reqs);
 
     // Check the result of PrepareInputRefit.
     VerifyPrepareInputRefit();
@@ -166,7 +166,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
     // Construct bad input.
     forward_reqs[0].input_refit_embedding->embedding_tensors.clear();
     EXPECT_THROW(
-        try { model_input_->PrepareInputRefit(forward_reqs); } catch (const std::runtime_error& e) {
+        try { model_input->PrepareInputRefit(forward_reqs); } catch (const std::runtime_error& e) {
           EXPECT_NE(strstr(e.what(),
                            "`input_refit_pos.size()` should be equal to `input_refit_embeddings.size()` or "
                            "`input_refit_embedding_tensors.size()`."),
@@ -193,31 +193,31 @@ TEST_F(ModelInputTest, CheckUseCacheTest) {
   // Test case 1: All the caching is disabled and all the requests only require the next token.
   EXPECT_FALSE(env->IsPrefixCachingEnabled());
   EXPECT_FALSE(env->IsFlexibleCachingEnabled());
-  model_input_->multi_token_request_num = 1;
-  model_input_->CheckUseCache(forward_reqs);
-  EXPECT_FALSE(model_input_->use_cache);
+  model_input->multi_token_request_num = 1;
+  model_input->CheckUseCache(forward_reqs);
+  EXPECT_FALSE(model_input->use_cache);
 
   // Test case 2: All the caching is disabled but some requests require more than one token.
-  model_input_->multi_token_request_num = 2;
-  model_input_->CheckUseCache(forward_reqs);
-  EXPECT_TRUE(model_input_->use_cache);
+  model_input->multi_token_request_num = 2;
+  model_input->CheckUseCache(forward_reqs);
+  EXPECT_TRUE(model_input->use_cache);
 
   // Test case 3: Prefix caching is enabled.
   cache_manager_config.enable_prefix_caching = true;
   EXPECT_TRUE(env->IsPrefixCachingEnabled());
   EXPECT_FALSE(env->IsFlexibleCachingEnabled());
-  model_input_->multi_token_request_num = 1;
-  model_input_->CheckUseCache(forward_reqs);
-  EXPECT_TRUE(model_input_->use_cache);
+  model_input->multi_token_request_num = 1;
+  model_input->CheckUseCache(forward_reqs);
+  EXPECT_TRUE(model_input->use_cache);
 
   // Test case 4: Flexible caching is enabled.
   cache_manager_config.enable_prefix_caching = false;
   cache_manager_config.min_flexible_cache_num = 256;
   EXPECT_FALSE(env->IsPrefixCachingEnabled());
   EXPECT_TRUE(env->IsFlexibleCachingEnabled());
-  model_input_->multi_token_request_num = 1;
-  model_input_->CheckUseCache(forward_reqs);
-  EXPECT_TRUE(model_input_->use_cache);
+  model_input->multi_token_request_num = 1;
+  model_input->CheckUseCache(forward_reqs);
+  EXPECT_TRUE(model_input->use_cache);
 }
 
 #ifdef ENABLE_CUDA
@@ -227,28 +227,28 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   std::string original_env_value = original_env ? original_env : "";
 
   // 测试用例1: 当model_config_.mla_config.kv_lora_rank为0时，PrepareFlashMla应该直接返回
-  model_input_->model_config_.mla_config.kv_lora_rank = 0;
-  model_input_->single_token_request_num = 5;
-  model_input_->PrepareFlashMla();
+  model_input->model_config_.mla_config.kv_lora_rank = 0;
+  model_input->single_token_request_num = 5;
+  model_input->PrepareFlashMla();
   // 由于方法直接返回，没有明确的状态变化可以验证，这里我们只是确保方法不会崩溃
 
   // 测试用例2: 当single_token_request_num为0时，PrepareFlashMla应该直接返回
-  model_input_->model_config_.mla_config.kv_lora_rank = 10;
-  model_input_->single_token_request_num = 0;
-  model_input_->PrepareFlashMla();
+  model_input->model_config_.mla_config.kv_lora_rank = 10;
+  model_input->single_token_request_num = 0;
+  model_input->PrepareFlashMla();
   // 同样，这里我们只是确保方法不会崩溃
 
   // 测试用例3: 当环境变量ENABLE_FLASH_MLA不是"1"时，PrepareFlashMla不应执行任何操作
-  model_input_->model_config_.mla_config.kv_lora_rank = 10;
-  model_input_->single_token_request_num = 5;
+  model_input->model_config_.mla_config.kv_lora_rank = 10;
+  model_input->single_token_request_num = 5;
 
   // 设置环境变量为"0"
   setenv("ENABLE_FLASH_MLA", "0", 1);
 
-  MemsetAsync(model_input_->num_splits_tensor.GetPtr<void>(), sizeof(int), 0,
-              model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+  MemsetAsync(model_input->num_splits_tensor.GetPtr<void>(), sizeof(int), 0,
+              model_input->context_->GetH2DStreams()[model_input->rank_]);
 
-  model_input_->PrepareFlashMla();
+  model_input->PrepareFlashMla();
   // 这里我们只是确保方法不会崩溃
 
   // 测试用例4: 当环境变量ENABLE_FLASH_MLA是"1"且满足其他条件时，PrepareFlashMla应该执行相应操作
@@ -256,19 +256,19 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   setenv("ENABLE_FLASH_MLA", "1", 1);
 
   // 准备测试数据
-  model_input_->model_config_.mla_config.kv_lora_rank = 512;
-  model_input_->single_token_request_num = 4;
-  model_input_->model_config_.head_num = 16;
-  model_input_->model_config_.tensor_para_size = 1;
+  model_input->model_config_.mla_config.kv_lora_rank = 512;
+  model_input->single_token_request_num = 4;
+  model_input->model_config_.head_num = 16;
+  model_input->model_config_.tensor_para_size = 1;
 
   // 创建输入长度张量
   std::vector<int> input_lengths = {0, 20, 30, 40, 50};
-  MemcpyAsync(model_input_->input_length_int32_tensor.GetPtr<void>(), input_lengths.data(),
+  MemcpyAsync(model_input->input_length_int32_tensor.GetPtr<void>(), input_lengths.data(),
               input_lengths.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-              model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+              model_input->context_->GetH2DStreams()[model_input->rank_]);
 
   // 执行PrepareFlashMla
-  model_input_->PrepareFlashMla();
+  model_input->PrepareFlashMla();
 
   // 从GPU复制数据回CPU并打印
   llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
@@ -276,11 +276,11 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   if (flash_mla_workspace_map.num_sm_parts > 1) {
     int num_splits_cpu;
 
-    MemcpyAsync(&num_splits_cpu, model_input_->num_splits_tensor.GetPtr<void>(), sizeof(int), MEMCPY_DEVICE_TO_HOST,
-                model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+    MemcpyAsync(&num_splits_cpu, model_input->num_splits_tensor.GetPtr<void>(), sizeof(int), MEMCPY_DEVICE_TO_HOST,
+                model_input->context_->GetH2DStreams()[model_input->rank_]);
 
     // 同步流以确保复制完成
-    StreamSynchronize(model_input_->context_->GetH2DStreams()[model_input_->rank_]);
+    StreamSynchronize(model_input->context_->GetH2DStreams()[model_input->rank_]);
     // 恢复原始环境变量
     if (original_env) {
       setenv("ENABLE_FLASH_MLA", original_env_value.c_str(), 1);
@@ -311,23 +311,23 @@ TEST_F(ModelInputTest, PrepareNetxnGatherIdxTest) {
     forward_reqs[i].req_id = i;
   }
 
-  model_input_->mtp_req_id_to_pos_.clear();
-  model_input_->PrepareNetxnGatherIdx(forward_reqs, RunMode::kMain);
+  model_input->mtp_req_id_to_pos_.clear();
+  model_input->PrepareNetxnGatherIdx(forward_reqs, RunMode::kMain);
 
-  EXPECT_EQ(model_input_->mtp_req_id_to_pos_.size(), forward_reqs.size());
+  EXPECT_EQ(model_input->mtp_req_id_to_pos_.size(), forward_reqs.size());
   size_t total_len = 0;
   for (size_t i = 0; i < forward_reqs.size(); ++i) {
-    EXPECT_EQ(total_len, model_input_->mtp_req_id_to_pos_[forward_reqs[i].req_id]);
+    EXPECT_EQ(total_len, model_input->mtp_req_id_to_pos_[forward_reqs[i].req_id]);
     total_len += forward_reqs[i].forwarding_tokens->size() - forward_reqs[i].kv_cached_token_num;
   }
 
-  model_input_->PrepareNetxnGatherIdx(forward_reqs, RunMode::kNextN);
-  EXPECT_EQ(model_input_->nextn_hidden_idx_uint64_tensor.shape.size(), 1);
-  EXPECT_EQ(model_input_->nextn_hidden_idx_uint64_tensor.shape[0], total_len);
+  model_input->PrepareNetxnGatherIdx(forward_reqs, RunMode::kNextN);
+  EXPECT_EQ(model_input->nextn_hidden_idx_uint64_tensor.shape.size(), 1);
+  EXPECT_EQ(model_input->nextn_hidden_idx_uint64_tensor.shape[0], total_len);
 
   std::vector<size_t> host_idx_result(total_len);
-  Memcpy(host_idx_result.data(), model_input_->nextn_hidden_idx_uint64_tensor.GetPtr<void>(),
-         total_len * sizeof(size_t), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(host_idx_result.data(), model_input->nextn_hidden_idx_uint64_tensor.GetPtr<void>(), total_len * sizeof(size_t),
+         MEMCPY_DEVICE_TO_HOST);
   size_t result_i = 0, counter_i = 0;
   for (size_t i = 0; i < forward_reqs.size(); ++i) {
     const auto& req = forward_reqs[i];

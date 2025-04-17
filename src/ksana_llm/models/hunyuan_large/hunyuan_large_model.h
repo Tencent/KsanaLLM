@@ -21,11 +21,11 @@ class HunyuanDecoderLayer {
   ~HunyuanDecoderLayer() = default;
 
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context_);
+                 ForwardingContext<T>& forwarding_context);
 
  private:
-  Status ForwardMlp(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
-                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
+  Status ForwardMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;
@@ -53,7 +53,7 @@ class HunyuanLargeModel : public CommonModel<T> {
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;
 
   // Execute the forward of specific layers.
-  Status LayerForward(ForwardingContext<T>& forwarding_context_, const RunMode run_mode = RunMode::kMain) override;
+  Status LayerForward(ForwardingContext<T>& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
   using CommonModel<T>::GetHiddenUnitBuffer;

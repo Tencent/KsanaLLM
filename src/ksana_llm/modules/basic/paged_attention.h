@@ -20,7 +20,7 @@ class PagedAttention {
 
   // TODO(robertyuan): param after output tensor should be removed
   Status Forward(std::vector<Tensor>& input_tensors, std::shared_ptr<ModelInput>& model_input,
-                 std::vector<Tensor>& output_tensors, std::vector<Tensor>& paged_buffer_,
+                 std::vector<Tensor>& output_tensors, std::vector<Tensor>& paged_buffer_tensors,
                  const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                  Tensor key_layernorm_weight);
 

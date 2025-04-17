@@ -24,7 +24,7 @@ class SimpleDecoderLayer {
                      ModelCreationConfig& model_creation_config);
   ~SimpleDecoderLayer() {}
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context_);
+                 ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;

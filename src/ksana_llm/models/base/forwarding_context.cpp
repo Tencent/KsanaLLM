@@ -42,20 +42,20 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
 
   const size_t residual_buffer_size = max_token_num * hidden_units;
-  // `f_buffers_.shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
+  // `buffers_.shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
   const size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
 
   const DataType weight_type = model_config.weight_data_type;
   // TODO(karlluo): all create tensor used dynamic memory pool
-  f_buffers_.hidden_buffer_0_ = buffer_mgr->CreateBufferTensor("hidden_buffer_0_", {hidden_buffer_size}, weight_type);
-  f_buffers_.hidden_buffer_1_ = buffer_mgr->CreateBufferTensor("hidden_buffer_1_", {hidden_buffer_size}, weight_type);
-  f_buffers_.shared_buffer_ = buffer_mgr->CreateBufferTensor("shared_buffer_", {shared_buffer_size}, weight_type);
+  buffers_.hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", {hidden_buffer_size}, weight_type);
+  buffers_.hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", {hidden_buffer_size}, weight_type);
+  buffers_.shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer_", {shared_buffer_size}, weight_type);
 
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer)) {
-    // mtp_hidden_buffer_ will used across main forward and nextn forward
+    // mtp_hidden_buffer_tensors will used across main forward and nextn forward
     TensorBuffer* mtp_hidden_buffer =
-        buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_", {2 * residual_buffer_size}, weight_type);
-    f_buffers_.mtp_hidden_buffer_ = mtp_hidden_buffer->GetTensors();
+        buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", {2 * residual_buffer_size}, weight_type);
+    buffers_.mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
   }
 
   // For distributed mode, the device buffer is used directly.
@@ -101,13 +101,13 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   // Model communicator is only required when tp size is greater than 1.
   if (tensor_para_size > 1) {
     // Currently, custom all reduce is only enabled when `tp == 2`, so the
-    // `f_buffers_.hidden_buffer_0_` will not be used.
+    // `buffers_.hidden_buffer_0_` will not be used.
 
-    CREATE_BUFFER_SCOPE(hidden_buffer_0_, f_buffers_.hidden_buffer_0_);
-    CREATE_BUFFER_SCOPE(reduce_buffer_, f_buffers_.shared_buffer_);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, buffers_.hidden_buffer_0);
+    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, buffers_.shared_buffer);
     model_communicator_ = std::make_shared<ModelCommunicator<T>>(
-        /* buffer */ &(hidden_buffer_0_[0]),
-        /* input */ &(reduce_buffer_[0]), rank_, context_);
+        /* buffer */ &(hidden_buffer_tensors_0[0]),
+        /* input */ &(reduce_buffer_tensors[0]), rank_, context_);
   } else {
     model_communicator_ = nullptr;
   }

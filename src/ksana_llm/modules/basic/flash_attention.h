@@ -18,18 +18,20 @@ class FlashAttention {
 
   ~FlashAttention();
 
-  // TODO(robertyuan): param after output tensor should be removed
-  Status Forward(std::vector<Tensor>& input_tensors, std::shared_ptr<ModelInput>& model_input,
-                 std::vector<Tensor>& output_tensors, std::vector<Tensor>& shared_buffer_,
+  Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::shared_ptr<ModelInput>& model_input,
+                 std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& shared_buffer_tensors,
                  const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                  Tensor key_layernorm_weight);
 
  private:
-  Status AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
-                                 std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& shared_buffer_);
+  Status AddAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_tensors_0, std::shared_ptr<ModelInput>& model_input,
+                                 std::vector<Tensor>& hidden_buffer_tensors_1,
+                                 std::vector<Tensor>& shared_buffer_tensors);
 
-  Status RemoveAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_0_, std::shared_ptr<ModelInput>& model_input_,
-                                    std::vector<Tensor>& hidden_buffer_1_, std::vector<Tensor>& shared_buffer_);
+  Status RemoveAttentionPrefixCache(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                    std::shared_ptr<ModelInput>& model_input,
+                                    std::vector<Tensor>& hidden_buffer_tensors_1,
+                                    std::vector<Tensor>& shared_buffer_tensors);
 
  protected:
   std::shared_ptr<BaseLayer> flash_attention_layer_;

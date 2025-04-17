@@ -24,18 +24,18 @@ class CrossLayerAttention {
                       LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
   ~CrossLayerAttention() = default;
 
-  // Input tensors: forwarding_context_.f_buffers_.hidden_buffer_0_
-  // Output tensors: forwarding_context_.f_buffers_.hidden_buffer_0_
-  //                 or reduce_buffer_ if have forwarding_context_.model_communicator_
-  Status Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
-                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_);
+  // Input tensors: hidden_buffer_tensors_0
+  // Output tensors: hidden_buffer_tensors_0
+  //                 or reduce_buffer_tensors if have forwarding_context.model_communicator_
+  Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                 const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               ClaBuffers& cla_buffers);
 
  private:
-  Status QKVClaBufferCopy(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& hidden_buffer_1_,
-                          ForwardingContext<T>& forwarding_context_);
+  Status QKVClaBufferCopy(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& hidden_buffer_tensors_1,
+                          ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;

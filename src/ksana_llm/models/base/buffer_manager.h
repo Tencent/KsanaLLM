@@ -45,13 +45,8 @@ class TensorBuffer {
 
 class TensorBufferScope {
  public:
-  TensorBufferScope(TensorBuffer* buf, const std::string& info) : buf_(buf), tensors_(buf->GetTensors()), info_(info) {
-    KLLM_LOG_DEBUG << "Start using buffer: " << buf_->GetName() << ", info: " << info_;
-  }
-  ~TensorBufferScope() {
-    buf_->FreeTensors();
-    KLLM_LOG_DEBUG << "Finish using buffer: " << buf_->GetName() << ", info: " << info_;
-  }
+  TensorBufferScope(TensorBuffer* buf, const std::string& info) : buf_(buf), tensors_(buf->GetTensors()), info_(info) {}
+  ~TensorBufferScope() { buf_->FreeTensors(); }
 
   std::vector<Tensor>& GetTensors() { return tensors_; }
 

@@ -47,58 +47,59 @@ CrossLayerAttention<T>::CrossLayerAttention(int layer_idx, int cla_share_factor,
 }
 
 template <typename T>
-Status CrossLayerAttention<T>::QKVClaBufferCopy(std::vector<Tensor>& hidden_buffer_0_,
-                                                std::vector<Tensor>& hidden_buffer_1_,
-                                                ForwardingContext<T>& forwarding_context_) {
+Status CrossLayerAttention<T>::QKVClaBufferCopy(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                                std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                ForwardingContext<T>& forwarding_context) {
   if (cla_share_factor_ == 0) {
     return Status();
   }
-  size_t total_tokens = hidden_buffer_0_[0].shape[0];
+  size_t total_tokens = hidden_buffer_tensors_0[0].shape[0];
   Tensor& cla_k_tensor = cla_buffers_.cla_k_buffer_[0];
   Tensor& cla_v_tensor = cla_buffers_.cla_v_buffer_[0];
-  Tensor& hidden_tensor_0 = hidden_buffer_0_[0];
-  Tensor& hidden_tensor_1 = hidden_buffer_1_[0];
+  Tensor& hidden_tensor_0 = hidden_buffer_tensors_0[0];
+  Tensor& hidden_tensor_1 = hidden_buffer_tensors_1[0];
   if (layer_idx_ % cla_share_factor_ == 0) {
     // qkv -> cla_k, cla_v
     Memcpy2DAsync(cla_k_tensor.GetPtr<void>(), kv_pitch_, hidden_tensor_0.GetPtr<void>() + q_pitch_, qkv_pitch_,
                   kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
-                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
     Memcpy2DAsync(cla_v_tensor.GetPtr<void>(), kv_pitch_, hidden_tensor_0.GetPtr<void>() + q_pitch_ + kv_pitch_,
                   qkv_pitch_, kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
-                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
   } else {
     // q, cla_k, cla_v -> qkv
     Memcpy2DAsync(hidden_tensor_1.GetPtr<void>(), qkv_pitch_, hidden_tensor_0.GetPtr<void>(), q_pitch_, q_pitch_,
                   total_tokens, MEMCPY_DEVICE_TO_DEVICE,
-                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
     Memcpy2DAsync(hidden_tensor_1.GetPtr<void>() + q_pitch_, qkv_pitch_, cla_k_tensor.GetPtr<void>(), kv_pitch_,
                   kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
-                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
     Memcpy2DAsync(hidden_tensor_1.GetPtr<void>() + q_pitch_ + kv_pitch_, qkv_pitch_, cla_v_tensor.GetPtr<void>(),
                   kv_pitch_, kv_pitch_, total_tokens, MEMCPY_DEVICE_TO_DEVICE,
-                  forwarding_context_.context_->GetComputeStreams()[forwarding_context_.rank_]);
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
     hidden_tensor_1.shape = {total_tokens, qkv_pitch_ / sizeof(T)};
-    std::swap(hidden_buffer_1_, hidden_buffer_0_);
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   }
   return Status();
 }
 
 template <typename T>
-Status CrossLayerAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_0_, std::vector<Tensor>& reduce_buffer_,
-                                       const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context_) {
+Status CrossLayerAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                       std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                                       ForwardingContext<T>& forwarding_context) {
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   std::vector<Tensor> empty_tensors;
   set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
 #endif
   {
-    CREATE_BUFFER_SCOPE(hidden_buffer_1_, forwarding_context_.f_buffers_.hidden_buffer_1_);
-    attn_qkv_projs_->Forward(hidden_buffer_0_, hidden_buffer_1_);
-    std::swap(hidden_buffer_1_, hidden_buffer_0_);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
+    attn_qkv_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1);
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
     // For cla
-    QKVClaBufferCopy(hidden_buffer_0_, hidden_buffer_1_, forwarding_context_);
+    QKVClaBufferCopy(hidden_buffer_tensors_0, hidden_buffer_tensors_1, forwarding_context);
   }
-  attentions_->Forward(hidden_buffer_0_, reduce_buffer_, is_multi_token_forward, forwarding_context_);
+  attentions_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context);
 
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layer_->Clear();

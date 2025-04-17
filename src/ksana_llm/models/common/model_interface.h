@@ -17,6 +17,6 @@ class ModelInterface {
   virtual Status CreateLayers(LayerCreationContext<T>& creation_context,
                               ModelCreationConfig& model_creation_config) = 0;
 
-  virtual Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context_) = 0;
+  virtual Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context) = 0;
 };
 }  // namespace ksana_llm
