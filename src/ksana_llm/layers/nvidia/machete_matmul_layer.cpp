@@ -6,6 +6,8 @@
 #include <unordered_map>
 
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#include "ksana_llm/utils/search_status.h"
+#include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/utils.h"
 
 using namespace llm_kernels::nvidia;
@@ -28,9 +30,9 @@ Status MacheteMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, 
   max_k_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   groupsize_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   is_awq_ = std::any_cast<const bool>(parameters[parameter_index++]);
-  bool is_gptq_desc_ = std::any_cast<const bool>(parameters[parameter_index++]);
-  bool is_k_full_ = std::any_cast<const bool>(parameters[parameter_index++]);
-  bool cutlass_use_gemv_cuda_core_ = std::any_cast<const bool>(parameters[parameter_index++]);  // unused
+  [[maybe_unused]] bool is_gptq_desc_ = std::any_cast<const bool>(parameters[parameter_index++]);
+  [[maybe_unused]] bool is_k_full_ = std::any_cast<const bool>(parameters[parameter_index++]);
+  [[maybe_unused]] bool cutlass_use_gemv_cuda_core_ = std::any_cast<const bool>(parameters[parameter_index++]);
 
   return Status();
 }
@@ -38,6 +40,23 @@ Status MacheteMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, 
 template <typename T, DataType WT>
 size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
   if constexpr (WT == TYPE_I4_GROUP) {
+    // shape配置
+    const size_t bits = 4;
+    const size_t pack_factor = 32 / bits;
+    const size_t max_posible_m = max_m_;
+    const size_t posible_n = max_n_;
+    const size_t posible_k = max_k_;
+
+    static std::mutex g_mtx;
+    std::lock_guard<std::mutex> guard(g_mtx);
+    // 检查是否可以跳过
+    if (Singleton<MacheteSearchStatus>::GetInstance()->IsMacheteWorkspaceContain(max_posible_m, posible_n, posible_k)) {
+      KLLM_LOG_INFO << fmt::format("Reusing MacheteMatMul Layer Workspace in rank:{}, mnk=({},{},{})", rank_,
+                                   max_posible_m, posible_n, posible_k);
+      return Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteWorkspace(max_posible_m, posible_n, posible_k);
+    }
+    size_t max_ws_bytes = 0;
+
     // 根据模板类型确定各类型
     machete::ScalarType::Id activation_type_id;
     if constexpr (std::is_same_v<T, half>) {
@@ -51,20 +70,11 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
     machete::ScalarType::Id scale_type_id = activation_type_id;
     machete::ScalarType::Id zero_type_id = activation_type_id;
 
-    // TODO(jinxcwu): 做缓存记录，避免多次获取
-    size_t max_ws_bytes = 0;
-
     // schedule与shape无关，只与类型有关
     std::vector<std::string> schedules = GetMacheteSupportedSchedules(
         machete::ScalarType::from_id(activation_type_id), machete::ScalarType::from_id(weight_type_id),
         machete::ScalarType::from_id(scale_type_id),
         is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt);
-
-    const size_t bits = 4;
-    const size_t pack_factor = 32 / bits;
-
-    const size_t posible_n = max_n_;
-    const size_t posible_k = max_k_;
 
     // 使用find方法安全地访问映射表，并添加错误处理
     auto activation_type_it = MacheteTypeIdToDataType.find(activation_type_id);
@@ -85,8 +95,8 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
     }
     DataType buffer_input_zeros_type = zero_type_it->second;
 
-    // 复用已经查找到的activation_type结果
     DataType buffer_output_type = buffer_input_activation_type;
+
     Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type, {max_m_, posible_k},
                                    rank_);
     Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
@@ -120,6 +130,9 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
       }
     }
 
+    Singleton<MacheteSearchStatus>::GetInstance()->AddMacheteWorkspace(max_posible_m, posible_n, posible_k,
+                                                                       max_ws_bytes);
+
     KLLM_LOG_INFO << fmt::format("Machete workspace size: {}", max_ws_bytes);
 
     return max_ws_bytes;
@@ -130,8 +143,33 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
 
 template <typename T, DataType WT>
 Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
+  const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
+  if (record_iters == 0) {
+    KLLM_LOG_INFO << "$QUANT_PROFILE==0, Skipping MacheteMatMulLayer Preprocess";
+    return Status();
+  }
+  const size_t warmup_iters = std::max(1UL, record_iters / 2);  // warmup不能为0
+
   if constexpr (WT == TYPE_I4_GROUP) {
-    // 根据模板类型确定各类型
+    // shape配置
+    const size_t bits = 4;
+    const size_t pack_factor = 32 / bits;
+    const size_t max_posible_m = model_config_.max_batch_size;
+    const size_t posible_n = max_n_;
+    const size_t posible_k = max_k_;
+
+    static std::mutex g_mtx;
+    std::lock_guard<std::mutex> guard(g_mtx);
+    // 检查是否可以跳过
+    if (Singleton<MacheteSearchStatus>::GetInstance()->IsMacheteScheduleContain(posible_n, posible_k)) {
+      machete_schedule_map_ = Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(posible_n, posible_k);
+      KLLM_LOG_INFO << fmt::format("Reusing Profile MacheteMatMul Layer in rank:{}, mnk=({}~{},{},{})", rank_, 1,
+                                   max_posible_m, posible_n, posible_k);
+      return Status();
+    }
+    machete_schedule_map_.resize(max_posible_m + 1);  // start from 1 but not 0
+
+    // 确定类型
     machete::ScalarType::Id activation_type_id;
     if constexpr (std::is_same_v<T, half>) {
       activation_type_id = machete::kHalf.id();
@@ -143,12 +181,6 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
     machete::ScalarType::Id weight_type_id = is_awq_ ? machete::kU4.id() : machete::kU4B8.id();
     machete::ScalarType::Id scale_type_id = activation_type_id;
     machete::ScalarType::Id zero_type_id = activation_type_id;
-
-    const size_t bits = 4;
-    const size_t pack_factor = 32 / bits;
-
-    const size_t posible_n = max_n_;
-    const size_t posible_k = max_k_;
 
     auto activation_type_it = MacheteTypeIdToDataType.find(activation_type_id);
     if (activation_type_it == MacheteTypeIdToDataType.end()) {
@@ -170,57 +202,36 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
 
     DataType buffer_output_type = buffer_input_activation_type;
 
-    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type, {max_m_, posible_k},
-                                   rank_);
+    // 开辟最大空间
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type,
+                                   {max_posible_m, posible_k}, rank_);
     Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
                                {posible_k / pack_factor, posible_n}, rank_);
     Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, buffer_input_scales_type,
                                {posible_k / groupsize_, posible_n}, rank_);
     Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, buffer_input_zeros_type,
                               {posible_k / groupsize_, posible_n}, rank_);
-    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_m_, posible_n}, rank_);
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_posible_m, posible_n}, rank_);
 
-    // 获取所有的可能schedule
-    std::vector<std::string> schedules = GetMacheteSupportedSchedules(
-        machete::ScalarType::from_id(activation_type_id), machete::ScalarType::from_id(weight_type_id),
-        machete::ScalarType::from_id(scale_type_id),
-        is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt);
-
+    // 开始搜索
     auto start_profile_time = std::chrono::high_resolution_clock::now();
+    for (size_t posible_m = 1; posible_m < machete_schedule_map_.size(); posible_m++) {
+      machete_schedule_map_[posible_m] = GetMacheteBestSchedule(
+          warmup_iters, record_iters, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
+          posible_m, posible_n, posible_k, buffer_input_activation.GetPtr<void>(), buffer_input_weight.GetPtr<void>(),
+          buffer_output.GetPtr<void>(), machete::ScalarType::from_id(activation_type_id),
+          machete::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
+          machete::ScalarType::from_id(scale_type_id),
+          is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
+          is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
+          is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
+          groupsize_);
 
-    machete_schedule_map_.resize(model_config_.max_batch_size + 1);  // start from 1 but not 0
-
-    const size_t warmup_iters = GetEnvAsPositiveInt("QUANT_WARMUP", 2);
-    const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
-    static std::mutex g_mtx;
-    static std::unordered_map<std::string, std::string> g_best_schedule_string_map;
-    for (size_t posible_m = 1; posible_m <= static_cast<size_t>(model_config_.max_batch_size); posible_m++) {
-      std::lock_guard<std::mutex> guard(g_mtx);
-      std::string posible_str = fmt::format("({},{},{})", posible_m, posible_n,
-                                            posible_k);  // Assumption: same (m,n,k) has same best config index
-      std::string best_schedule_string;
-      // TODO(robertyuan): Put search logic into a class of config searcher
-      if (g_best_schedule_string_map.find(posible_str) == g_best_schedule_string_map.end()) {
-        best_schedule_string = GetMacheteBestSchedule(
-            warmup_iters, record_iters, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
-            posible_m, posible_n, posible_k, buffer_input_activation.GetPtr<void>(), buffer_input_weight.GetPtr<void>(),
-            buffer_output.GetPtr<void>(), machete::ScalarType::from_id(activation_type_id),
-            machete::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
-            machete::ScalarType::from_id(scale_type_id),
-            is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
-            is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
-            is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
-            groupsize_);
-        g_best_schedule_string_map[posible_str] = best_schedule_string;
-        KLLM_LOG_DEBUG << fmt::format("Generate best schedule for mnk=({},{},{}) is {}", posible_m, posible_n,
-                                      posible_k, best_schedule_string);
-      } else {
-        best_schedule_string = g_best_schedule_string_map[posible_str];
-        KLLM_LOG_DEBUG << fmt::format("Reuse best schedule for mnk=({},{},{}) is {}", posible_m, posible_n, posible_k,
-                                      best_schedule_string);
-      }
-      machete_schedule_map_[posible_m] = best_schedule_string;
+      KLLM_LOG_DEBUG << fmt::format("Generate best schedule for mnk=({},{},{}) is {}", posible_m, posible_n, posible_k,
+                                    machete_schedule_map_[posible_m]);
     }
+
+    Singleton<MacheteSearchStatus>::GetInstance()->AddMacheteSchedule(posible_n, posible_k, machete_schedule_map_);
 
     auto end_profile_time = std::chrono::high_resolution_clock::now();
     auto duration_profile_ms =

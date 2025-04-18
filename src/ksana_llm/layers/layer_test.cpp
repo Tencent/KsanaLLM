@@ -17,11 +17,14 @@
 #include "ksana_llm/layers/machete_matmul_layer.h"
 #include "ksana_llm/layers/marlin_matmul_layer.h"
 #include "ksana_llm/layers/matmul_layer.h"
+#include "ksana_llm/layers/matmul_layer_factory.h"
 #include "ksana_llm/layers/nccl_all_reduce_sum_layer.h"
 #include "ksana_llm/layers/paged_attention_layer.h"
 #include "ksana_llm/layers/silu_mul_layer.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_types.h"
+#include "ksana_llm/utils/search_status.h"
+#include "ksana_llm/utils/singleton.h"
 #include "test.h"
 
 #ifdef ENABLE_CUDA
@@ -523,6 +526,7 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   }
 
   machete_matmul_layer.Preprocess(model_config);
+  machete_matmul_layer.Preprocess(model_config);
 
   // 执行最优矩阵计算
   Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
@@ -672,6 +676,8 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   }
 
   cutlass_matmul_layer.Preprocess(model_config);
+  cutlass_matmul_layer.Preprocess(model_config);
+
   // 执行最优矩阵计算
   int64_t best_duration = 0;
   {
@@ -777,6 +783,143 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
 
   cublasDestroy(cublas_handle);
   cublasLtDestroy(cublaslt_handle);
+#endif
+}
+
+TEST_F(LayerTest, MacheteSearchStatusTest) {
+#ifdef ENABLE_CUDA
+  if (context_->ext->GetComputeCapacity() != 90) {
+    return;
+  }
+  constexpr int kDeviceRank = 0;
+
+  // 初始化参数
+  const size_t max_m = 32768;  // 32K
+  std::vector<std::pair<const size_t, const size_t>> n_k_pairs = {
+      {1024, 2048}, {2048, 1024}, {1024, 1024}, {2048, 2048}};
+  const size_t groupsize = 128;
+  const bool is_awq = false;
+  const bool is_gptq_desc = false;
+  const bool is_k_full = false;
+  const bool cutlass_use_gemv_cuda_core = false;
+
+  auto t1 = std::chrono::high_resolution_clock::now();
+  {
+    std::shared_ptr<Tensor> shared_matmul_workspace_buffer;
+    std::shared_ptr<MatMulLayerFactory<half>> matmul_layer_factory =
+        std::make_shared<MatMulLayerFactory<half>>(shared_matmul_workspace_buffer, model_config, kDeviceRank, context_);
+    for (const auto& nk : n_k_pairs) {
+      std::shared_ptr<BaseLayer> layer = matmul_layer_factory->CreateLayer(
+          TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
+          {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core},
+          QUANT_GPTQ, MACHETE_BACKEND);
+    }
+  }
+
+  Singleton<MacheteSearchStatus>::GetInstance()->ClearMacheteSchedule();
+  Singleton<MacheteSearchStatus>::GetInstance()->ClearMacheteWorkspace();
+
+  auto t2 = std::chrono::high_resolution_clock::now();
+  {
+    std::shared_ptr<Tensor> shared_matmul_workspace_buffer;
+    std::shared_ptr<MatMulLayerFactory<half>> matmul_layer_factory =
+        std::make_shared<MatMulLayerFactory<half>>(shared_matmul_workspace_buffer, model_config, kDeviceRank, context_);
+
+    auto func = [&]() {
+      for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+        for (const auto& nk : n_k_pairs) {
+          std::shared_ptr<BaseLayer> layer = matmul_layer_factory->CreateLayer(
+              TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
+              {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core},
+              QUANT_GPTQ, MACHETE_BACKEND);
+        }
+      }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+      threads.emplace_back(func);
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+  }
+
+  auto t3 = std::chrono::high_resolution_clock::now();
+  auto duration12 = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1);
+  auto duration23 = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2);
+
+  printf("time1: %ld, time2: %ld\n", duration12.count(), duration23.count());
+
+  // 有缓存，创建多次耗时不应该增加太多
+  EXPECT_TRUE(2 * duration12.count() > duration23.count());
+
+#endif
+}
+
+TEST_F(LayerTest, CutlassSearchStatusTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+
+  // 初始化参数
+  const size_t max_m = 8192;  // 8K
+  std::vector<std::pair<const size_t, const size_t>> n_k_pairs = {
+      {1024, 2048}, {2048, 1024}, {1024, 1024}, {2048, 2048}};
+  const size_t groupsize = 128;
+  const bool is_awq = false;
+  const bool is_gptq_desc = false;
+  const bool is_k_full = false;
+  const bool cutlass_use_gemv_cuda_core = true;
+
+  auto t1 = std::chrono::high_resolution_clock::now();
+  {
+    std::shared_ptr<Tensor> shared_matmul_workspace_buffer;
+    std::shared_ptr<MatMulLayerFactory<half>> matmul_layer_factory =
+        std::make_shared<MatMulLayerFactory<half>>(shared_matmul_workspace_buffer, model_config, kDeviceRank, context_);
+    for (const auto& nk : n_k_pairs) {
+      std::shared_ptr<BaseLayer> layer = matmul_layer_factory->CreateLayer(
+          TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
+          {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core},
+          QUANT_GPTQ, CUTLASS_BACKEND);
+    }
+  }
+
+  Singleton<CutlassSearchStatus>::GetInstance()->ClearCutlassSchedule();
+  Singleton<CutlassSearchStatus>::GetInstance()->ClearCutlassWorkspace();
+
+  auto t2 = std::chrono::high_resolution_clock::now();
+  {
+    std::shared_ptr<Tensor> shared_matmul_workspace_buffer;
+    std::shared_ptr<MatMulLayerFactory<half>> matmul_layer_factory =
+        std::make_shared<MatMulLayerFactory<half>>(shared_matmul_workspace_buffer, model_config, kDeviceRank, context_);
+
+    auto func = [&]() {
+      for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+        for (const auto& nk : n_k_pairs) {
+          std::shared_ptr<BaseLayer> layer = matmul_layer_factory->CreateLayer(
+              TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
+              {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full, cutlass_use_gemv_cuda_core},
+              QUANT_GPTQ, CUTLASS_BACKEND);
+        }
+      }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+      threads.emplace_back(func);
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+  }
+
+  auto t3 = std::chrono::high_resolution_clock::now();
+  auto duration12 = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1);
+  auto duration23 = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2);
+
+  printf("time1: %ld, time2: %ld\n", duration12.count(), duration23.count());
+
+  // 有缓存，创建多次耗时不应该增加太多
+  EXPECT_TRUE(2 * duration12.count() > duration23.count());
+
 #endif
 }
 

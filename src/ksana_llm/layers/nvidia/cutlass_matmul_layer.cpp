@@ -3,6 +3,8 @@
 ==============================================================================*/
 #include "ksana_llm/layers/cutlass_matmul_layer.h"
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#include "ksana_llm/utils/search_status.h"
+#include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/utils.h"
 
 namespace ksana_llm {
@@ -19,8 +21,8 @@ Status CutlassMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, 
   max_k_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   groupsize_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   is_awq_ = std::any_cast<const bool>(parameters[parameter_index++]);
-  bool is_gptq_desc_ = std::any_cast<const bool>(parameters[parameter_index++]);  // unused
-  bool is_k_full_ = std::any_cast<const bool>(parameters[parameter_index++]);     // unused
+  [[maybe_unused]] bool is_gptq_desc_ = std::any_cast<const bool>(parameters[parameter_index++]);  // unused
+  [[maybe_unused]] bool is_k_full_ = std::any_cast<const bool>(parameters[parameter_index++]);     // unused
   cutlass_use_gemv_cuda_core_ = std::any_cast<const bool>(parameters[parameter_index++]);
 
   // double check some parameter
@@ -33,9 +35,21 @@ Status CutlassMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, 
 template <typename T, DataType WT>
 size_t CutlassMatMulLayer<T, WT>::GetWorkSpaceSize() {
   if constexpr (WT == TYPE_I4_GROUP) {
+    static std::mutex g_mtx;
+    std::lock_guard<std::mutex> guard(g_mtx);
+    // 检查是否可以跳过
+    if (Singleton<CutlassSearchStatus>::GetInstance()->IsCutlassWorkspaceContain(max_m_, max_n_, max_k_)) {
+      KLLM_LOG_INFO << fmt::format("Reusing CutlassMatMul Layer Workspace in rank:{}, mnk=({},{},{})", rank_, max_m_,
+                                   max_n_, max_k_);
+      return Singleton<CutlassSearchStatus>::GetInstance()->GetCutlassWorkspace(max_m_, max_n_, max_k_);
+    }
     size_t max_ws_bytes = 0;
+
     GetFpAIntBGroupCutlassGemmWorkspaceSize<T, llm_kernels::nvidia::WeightType::INT4>(max_m_, max_n_, max_k_,
                                                                                       max_ws_bytes);
+
+    Singleton<CutlassSearchStatus>::GetInstance()->AddCutlassWorkspace(max_m_, max_n_, max_k_, max_ws_bytes);
+
     return max_ws_bytes;
   } else {
     KLLM_THROW(fmt::format("Not supported weight data type: {}. CutlassMatMul only supports TYPE_I4_GROUP.", WT));
@@ -44,55 +58,64 @@ size_t CutlassMatMulLayer<T, WT>::GetWorkSpaceSize() {
 
 template <typename T, DataType WT>
 Status CutlassMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
+  const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
+  if (record_iters == 0) {
+    KLLM_LOG_INFO << "$QUANT_PROFILE==0, Skipping CutlassMatMulLayer Preprocess";
+    return Status();
+  }
+  const size_t warmup_iters = std::max(1UL, record_iters / 2);  // warmup不能为0
+
   if constexpr (WT == TYPE_I4_GROUP) {
-    cutlass_config_map_.resize(model_config_.max_batch_size + 1);  // start from 1 but not 0
+    const size_t max_posible_m = model_config_.max_batch_size;
+    const size_t posible_n = max_n_;
+    const size_t posible_k = max_k_;
 
-    const size_t n = max_n_;
-    const size_t k = max_k_;
+    static std::mutex g_mtx;
+    std::lock_guard<std::mutex> guard(g_mtx);
+    // 检查是否可以跳过
+    if (Singleton<CutlassSearchStatus>::GetInstance()->IsCutlassScheduleContain(posible_n, posible_k)) {
+      cutlass_config_map_ = Singleton<CutlassSearchStatus>::GetInstance()->GetCutlassSchedule(posible_n, posible_k);
+      KLLM_LOG_INFO << fmt::format("Reusing Profile CutlassMatMul Layer in rank:{}, mnk=({}~{},{},{})", rank_, 1,
+                                   max_posible_m, posible_n, posible_k);
+      return Status();
+    }
+    cutlass_config_map_.resize(max_posible_m + 1);  // start from 1 but not 0
 
-    auto start_time = std::chrono::high_resolution_clock::now();
-
-    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_m_, k}, rank_);
-    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_UINT8, {k, n / 2}, rank_);
-    Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {k / groupsize_, n}, rank_);
-    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {k / groupsize_, n}, rank_);
-    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_m_, n}, rank_);
-
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_k},
+                                   rank_);
+    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_UINT8, {posible_k, posible_n / 2},
+                               rank_);
+    Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16,
+                               {posible_k / groupsize_, posible_n}, rank_);
+    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {posible_k / groupsize_, posible_n},
+                              rank_);
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_n}, rank_);
     void* zeros_ptr = buffer_input_zeros.GetPtr<void>();
     if (model_config_.quant_config.method == QUANT_GPTQ) {
       zeros_ptr = nullptr;
     }
 
-    const size_t warmup_iters = GetEnvAsPositiveInt("QUANT_WARMUP", 2);
-    const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
-    static std::mutex g_mtx;
-    static std::unordered_map<std::string, size_t> g_best_conf_idx_map;
-    for (size_t m = 1; m <= static_cast<size_t>(model_config_.max_batch_size); m++) {
-      std::lock_guard<std::mutex> guard(g_mtx);
-      std::string index_str =
-          fmt::format("({},{},{})", m, n, k);  // Assumption: same (m,n,k) has same best config index
-      size_t best_config_index = 0;
-      // TODO(robertyuan): Put search logic into a class of config searcher
-      if (g_best_conf_idx_map.find(index_str) == g_best_conf_idx_map.end()) {
-        best_config_index = InvokeFpAIntBGroupCutlassGemmConfigProfile<T, llm_kernels::nvidia::WeightType::INT4>(
-            warmup_iters, record_iters, buffer_output.GetPtr<void>(), buffer_input_activation.GetPtr<void>(),
-            buffer_input_weight.GetPtr<void>(), buffer_input_scales.GetPtr<void>(), zeros_ptr,
-            workspace_buffer_->GetPtr<void>(), m, n, k, groupsize_, context_->GetComputeStreams()[rank_].Get());
-        g_best_conf_idx_map[index_str] = best_config_index;
-        KLLM_LOG_DEBUG << fmt::format("Generate best config index for mnk=({},{},{}) is {}", m, n, k,
-                                      best_config_index);
-      } else {
-        best_config_index = g_best_conf_idx_map[index_str];
-        KLLM_LOG_DEBUG << fmt::format("Reuse best config index for mnk=({},{},{}) is {}", m, n, k, best_config_index);
-      }
-      cutlass_config_map_[m] = best_config_index;
+    // 开始搜索
+    auto start_time = std::chrono::high_resolution_clock::now();
+    for (size_t posible_m = 1; posible_m < cutlass_config_map_.size(); posible_m++) {
+      cutlass_config_map_[posible_m] =
+          InvokeFpAIntBGroupCutlassGemmConfigProfile<T, llm_kernels::nvidia::WeightType::INT4>(
+              warmup_iters, record_iters, buffer_output.GetPtr<void>(), buffer_input_activation.GetPtr<void>(),
+              buffer_input_weight.GetPtr<void>(), buffer_input_scales.GetPtr<void>(), zeros_ptr,
+              workspace_buffer_->GetPtr<void>(), posible_m, posible_n, posible_k, groupsize_,
+              context_->GetComputeStreams()[rank_].Get());
+
+      KLLM_LOG_DEBUG << fmt::format("Generate best config index for mnk=({},{},{}) is {}", posible_m, posible_n,
+                                    posible_k, cutlass_config_map_[posible_m]);
     }
+
+    Singleton<CutlassSearchStatus>::GetInstance()->AddCutlassSchedule(posible_n, posible_k, cutlass_config_map_);
 
     auto end_time = std::chrono::high_resolution_clock::now();
     auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
     KLLM_LOG_INFO << fmt::format(
         "Profile CutlassMatMul Layer in rank:{}, mnk=({}~{},{},{}), warmup:{}, record:{}, cost:{}ms", rank_, 1,
-        model_config_.max_batch_size, n, k, warmup_iters, record_iters, duration_ms.count());
+        model_config_.max_batch_size, posible_n, posible_k, warmup_iters, record_iters, duration_ms.count());
 
     return Status();
   } else {
