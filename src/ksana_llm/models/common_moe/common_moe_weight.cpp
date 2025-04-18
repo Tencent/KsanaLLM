@@ -10,20 +10,40 @@ namespace ksana_llm {
 
 template <typename T>
 CommonMoeWeight<T>::CommonMoeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : CommonWeight<T>(model_config, rank, context) {}
+    : CommonWeight<T>(model_config, rank, context) {
+  GetBlockManager()->SetDeviceId(rank_);
+  int num_experts = model_config_.moe_config.num_experts;
+  int num_experts_per_rank = num_experts / expert_para_size_;
+  KLLM_LOG_INFO << fmt::format("CommonMoeWeight Init expert num per rank = {}, total num = {}", num_experts_per_rank,
+                               num_experts);
+  int expert_offset = expert_para_size_ > 1 ? rank * num_experts_per_rank : 0;
+  expert_map_ = std::vector<int>(num_experts, expert_para_size_ > 1 ? (num_experts_per_rank + 1) : 0);
+  for (int i = 0; i < num_experts_per_rank; ++i) {
+    expert_map_[expert_offset + i] = i;
+  }
+  std::string expert_map_name = "expert_map";
+  tensor_manager_->AddWeightTensor(expert_map_name, {num_experts}, TYPE_INT32);
+  weights_data_type_map_[expert_map_name] = TYPE_INT32;
+  Tensor& expert_map_tensor = weights_map_[expert_map_name];
+  MemcpyAsync(expert_map_tensor.GetPtr<void>(), expert_map_.data(), num_experts * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+}
 
 template <typename T>
-Status CommonMoeWeight<T>::GetExpertsIdx(const std::string& expert_name) {
+Status CommonMoeWeight<T>::GetExpertsIdx(const std::string& expert_name, int& layer_idx, int& expert_idx) {
   // Get the index of the moe layer and the index of each expert
   std::regex re(R"(\d+)");
   std::sregex_iterator next(expert_name.begin(), expert_name.end(), re);
   std::sregex_iterator end;
   if (next != end) {
     std::smatch match = *next;
-    layer_idx_ = std::stoi(match.str());
+    layer_idx = std::stoi(match.str());
     next++;
     match = *next;
-    expert_idx_ = std::stoi(match.str());
+    expert_idx = std::stoi(match.str());
+  } else {
+    KLLM_LOG_ERROR << fmt::format("Failed to get Expert ID from tensor name {}", expert_name);
+    return Status(RET_INIT_FAILED);
   }
   return Status();
 }
@@ -33,17 +53,12 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
                                                std::vector<std::string>& weight_name_list,
                                                std::vector<std::string>& custom_name_list) {
   CommonWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-  SetDevice(rank_);
-  int num_experts = model_config_.moe_config.num_experts;
-  bool use_vllm_moe = model_config_.moe_config.use_vllm_moe;
-  size_t moe_inter_size_per_rank = DivRoundUp(model_config_.moe_config.moe_inter_size, tensor_para_size_);
-  size_t hidden_units = model_config_.hidden_units;
-  std::vector<size_t> up_gate_experts_shape = {size_t(num_experts), moe_inter_size_per_rank * 2, hidden_units};
-  std::vector<size_t> down_experts_shape = {size_t(num_experts), hidden_units, moe_inter_size_per_rank};
+  GetBlockManager()->SetDeviceId(rank_);
 
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
-    // moe模型权重加载说明:
-    // 模型每一层up和gate相同位置的专家需要cat在一起，命名为up_gate.weight，每一层up_gate和down对应的所有专家需要stack为一个专家权重
+    // For each layer of the model, experts at the same position in 'up' and 'gate' need to be concatenated together
+    // and named 'up_gate.weight. And for each layer, all corresponding experts from 'up_gate' and 'down' need to be
+    // stacked to form one expert weight.
     std::string& tensor_name = custom_name_list[idx];
     std::string& weight_name = weight_name_list[idx];
 
@@ -62,6 +77,15 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     }
 #endif
     if (tensor_name.find(".experts.") != std::string::npos) {
+      int layer_idx, expert_idx;
+      STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name, layer_idx, expert_idx));
+      size_t num_experts = static_cast<size_t>(model_config_.moe_config.num_experts / model_config_.expert_para_size);
+      if (expert_para_size_ > 1 && expert_map_[expert_idx] >= num_experts) {
+        // Skip load weight when using Expert-Parallel and the expert_id will be not used in current rank.
+        continue;
+      }
+      expert_idx = expert_map_[expert_idx];
+
       // cast TYPE_FP32 to weight_data_type_.
       torch::Tensor weight_cpu_tensor;
       if (weight_data_type == TYPE_FP32) {
@@ -86,39 +110,42 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         KLLM_LOG_WARNING << "Weight " << tensor_name << " data type is " << weight_data_type;
       }
 
+      // determine weight shape
+      size_t hidden_units = model_config_.hidden_units;
+      bool use_vllm_moe = model_config_.moe_config.use_vllm_moe;
+
+      size_t moe_inter_size_per_rank =
+          DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.moe_tensor_para_size);
+      std::vector<size_t> up_gate_experts_shape, down_experts_shape;
+      up_gate_experts_shape = {num_experts, moe_inter_size_per_rank * 2, hidden_units};
+      down_experts_shape = {num_experts, hidden_units, moe_inter_size_per_rank};
       if (tensor_name.find(".up_proj.") != std::string::npos || tensor_name.find(".gate_proj.") != std::string::npos) {
-        STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name));
         std::string up_gate_experts_name =
-            "model.layers." + std::to_string(layer_idx_) + ".mlp.experts.up_gate_proj.weight";
+            "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
+        // Create up_gate_proj Tensor
         if (weights_map_.find(up_gate_experts_name) == weights_map_.end()) {
+          KLLM_LOG_INFO << fmt::format("will create {} in rank {}", up_gate_experts_name, rank_);
           tensor_manager_->AddWeightTensor(up_gate_experts_name, up_gate_experts_shape, weight_data_type);
           weights_data_type_map_[up_gate_experts_name] = weight_data_type;
         }
-        // get experts.up_proj and experts.gate_proj weight's data ptr
-        void* weight_ptr;
-        size_t weight_size;
-        std::tie(weight_ptr, weight_size) = weights_loader->GetTensor(weight_name);
 
         size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(weight_data_type);
         size_t double_expert_pitch = expert_pitch * 2;
-        size_t src_upgate_offset = rank_;
-        src_upgate_offset *= expert_pitch;
+        size_t src_upgate_offset = expert_para_size_ > 1 ? 0 : rank_ * expert_pitch;
         Tensor& up_gate_experts_tensor = weights_map_[up_gate_experts_name];
         if (tensor_name.find(".up_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + expert_idx_ * double_expert_pitch +
+          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx) * double_expert_pitch +
                           (use_vllm_moe ? expert_pitch : 0),
                       weight_ptr + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                       context_->GetMemoryManageStreams()[rank_]);
         } else if (tensor_name.find(".gate_proj.") != std::string::npos) {
-          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + expert_idx_ * double_expert_pitch +
+          MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx) * double_expert_pitch +
                           (use_vllm_moe ? 0 : expert_pitch),
                       weight_ptr + src_upgate_offset, expert_pitch, MEMCPY_HOST_TO_DEVICE,
                       context_->GetMemoryManageStreams()[rank_]);
         }
-      }
-      if (tensor_name.find(".down_proj.") != std::string::npos) {
-        STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name));
-        std::string down_experts_name = "model.layers." + std::to_string(layer_idx_) + ".mlp.experts.down_proj.weight";
+      } else if (tensor_name.find(".down_proj.") != std::string::npos) {
+        std::string down_experts_name = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight";
         if (weights_map_.find(down_experts_name) == weights_map_.end()) {
           tensor_manager_->AddWeightTensor(down_experts_name, down_experts_shape, weight_data_type);
           weights_data_type_map_[down_experts_name] = weight_data_type;
@@ -128,18 +155,17 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         size_t down_weight_size;
         std::tie(down_weight_ptr, down_weight_size) = weights_loader->GetTensor(weight_name);
 
-        size_t src_down_offset = rank_;
         size_t dst_pitch = moe_inter_size_per_rank * GetTypeSize(weight_data_type);
-        size_t src_pitch = moe_inter_size_per_rank * tensor_para_size_ * GetTypeSize(weight_data_type);
+        size_t src_pitch = moe_inter_size_per_rank * model_config_.moe_tensor_para_size * GetTypeSize(weight_data_type);
         size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(weight_data_type);
-        src_down_offset *= dst_pitch;
+        size_t src_down_offset = expert_para_size_ > 1 ? 0 : rank_ * dst_pitch;
         Tensor& down_expert_tensor = weights_map_[down_experts_name];
-        Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + expert_idx_ * expert_pitch, dst_pitch,
+        Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx) * expert_pitch, dst_pitch,
                       down_weight_ptr + src_down_offset, src_pitch, dst_pitch, hidden_units, MEMCPY_HOST_TO_DEVICE,
                       context_->GetMemoryManageStreams()[rank_]);
       }
+      KLLM_LOG_DEBUG << "Success load weight:" << tensor_name << " on rank " << rank_;
     }
-    KLLM_LOG_DEBUG << "Success load weight:" << tensor_name << " on rank " << rank_;
   }  // end for loop
 
   return Status();

@@ -17,8 +17,10 @@
  * limitations under the License.
  *
  * Adapted from
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/09e56f92620908d3cf1c3020336460f0db8beead/csrc/moe/moe_align_sum_kernels.cu
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/v0.7.1/vllm/model_executor/layers/quantization/utils/quant_utils.py#L63
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/09e56f92620908d3cf1c3020336460f0db8beead/csrc/moe/moe_align_sum_kernels.cu
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/v0.7.1/vllm/model_executor/layers/quantization/utils/quant_utils.py#L63
  * [DeepSeek-V3 Project] https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/kernel.py#L84
  * [SGLang Project] https://github.com/sgl-project/sglang/commit/ded9fcd09a43d5e7d5bb31a2bc3e9fc21bf65d2a
  */
@@ -31,7 +33,7 @@ namespace llm_kernels {
 namespace nvidia {
 
 using FP8_TYPE = uint8_t;
-constexpr auto FP8_E4M3_MAX = 448.0f;
+constexpr float FP8_E4M3_MAX = 448.0f;
 
 namespace {
 __device__ __forceinline__ int32_t index(int32_t total_col, int32_t row, int32_t col) {
@@ -40,57 +42,10 @@ __device__ __forceinline__ int32_t index(int32_t total_col, int32_t row, int32_t
 }
 }  // namespace
 
-template <typename scalar_t, typename token_cnts_t>
-__global__ void moe_align_block_size_kernel(scalar_t* __restrict__ topk_ids, int* sorted_token_ids, int* expert_ids,
-                                            int* total_tokens_post_pad, int num_experts, int block_size, size_t numel);
-
-template <typename scalar_t>
-__global__ void moe_align_block_size_global_mem_kernel(scalar_t* __restrict__ topk_ids, int* sorted_token_ids,
-                                                       int* expert_ids, int* total_tokens_post_pad, int num_experts,
-                                                       int block_size, size_t numel, int* tokens_cnts, int* cumsum);
-
-template <typename scalar_t>
-__global__ void sgl_moe_align_block_size_kernel(scalar_t* __restrict__ topk_ids, int* sorted_token_ids, int* expert_ids,
-                                                int* total_tokens_post_pad, int num_experts, int block_size,
-                                                size_t numel, int* cumsum);
-
-template <typename scalar_t>
-__global__ void sgl_moe_token_sort_kernel(scalar_t* __restrict__ topk_ids, int* sorted_token_ids, int* cumsum, size_t numel);
-
-template <typename scalar_t>
-__global__ void dynamic_per_token_scaled_fp8_quant_kernel(void* __restrict__ out, float* __restrict__ scale,
-                                                          scalar_t const* __restrict__ input,
-                                                          float const* __restrict__ scale_ub, const int hidden_size);
-
-template <typename scalar_t>
-__global__ void segmented_max_reduction(float* __restrict__ scale, const scalar_t* __restrict__ input,
-                                        int64_t num_elems);
-
-template <typename scalar_t, bool is_scale_inverted>
-__device__ void scaled_fp8_conversion_vec(void* __restrict__ out, scalar_t const* __restrict__ input, float const scale,
-                                          int64_t const num_elems, int const tid, int const step);
-
-template <typename scalar_t>
-__global__ void scaled_fp8_quant_kernel(void* __restrict__ out, const scalar_t* __restrict__ input,
-                                        const float* __restrict__ scale, int64_t num_elems);
-
-template <typename scalar_t, int TOPK>
-__global__ void moe_sum_kernel(scalar_t* __restrict__ out,          // [..., d]
-                               const scalar_t* __restrict__ input,  // [..., topk, d]
-                               const int d);
-
-template <typename scalar_t>
-__global__ void sum_out_dim1_kernel(scalar_t* __restrict__ out, const scalar_t* __restrict__ input,
-                                    const int num_tokens, const int topk, const int hidden_size);
-
-template <typename T>
-__global__ void silu_and_mul_kernel(const T* x, T* out, int size, int inter_size);
-
 __device__ __forceinline__ float atomicMaxFloat(float* addr, float value) {
   float old;
   old = (value >= 0) ? __int_as_float(atomicMax((int*)addr, __float_as_int(value)))
                      : __uint_as_float(atomicMin((unsigned int*)addr, __float_as_uint(value)));
-
   return old;
 }
 
@@ -124,6 +79,10 @@ __device__ __forceinline__ FP8_TYPE scaled_fp8_conversion(float const val, float
   float r = fmax(-FP8_E4M3_MAX, fmin(x, FP8_E4M3_MAX));
   return static_cast<FP8_TYPE>(r);
 }
+
+template <typename scalar_t, bool is_scale_inverted>
+__device__ void scaled_fp8_conversion_vec(void* __restrict__ out, scalar_t const* __restrict__ input, float const scale,
+                                          int64_t const num_elems, int const tid, int const step);
 
 template <typename scalar_t, typename token_cnts_t>
 __global__ void moe_align_block_size_kernel(scalar_t* __restrict__ topk_ids, int32_t* sorted_token_ids,
@@ -192,6 +151,95 @@ __global__ void moe_align_block_size_kernel(scalar_t* __restrict__ topk_ids, int
    */
   for (int i = start_idx; i < numel && i < start_idx + tokens_per_thread; ++i) {
     int32_t expert_id = topk_ids[i];
+    /** The cumsum[expert_id] stores the starting index of the tokens that the
+     * expert with expert_id needs to process, and
+     * tokens_cnts[threadIdx.x][expert_id] stores the indices of the tokens
+     * processed by the expert with expert_id within the current thread's token
+     * shard.
+     */
+    int32_t rank_post_pad = tokens_cnts[index(num_experts, threadIdx.x, expert_id)] + cumsum[expert_id];
+    sorted_token_ids[rank_post_pad] = i;
+    ++tokens_cnts[index(num_experts, threadIdx.x, expert_id)];
+  }
+}
+
+template <typename scalar_t, typename token_cnts_t>
+__global__ void moe_align_block_size_kernel_expert_parallel(scalar_t* __restrict__ topk_ids, int32_t* sorted_token_ids,
+                                                            int32_t* expert_ids, int32_t* total_tokens_post_pad,
+                                                            const int32_t* expert_map, int32_t topk,
+                                                            int32_t num_experts, int32_t block_size, size_t numel) {
+  const size_t tokens_per_thread = CEILDIV(numel, blockDim.x);
+  const size_t start_idx = threadIdx.x * tokens_per_thread;
+
+  extern __shared__ int32_t shared_mem[];
+  int32_t* cumsum = shared_mem;  // 1d tensor with shape (num_experts + 1)
+  token_cnts_t* tokens_cnts =
+      (token_cnts_t*)(shared_mem + num_experts + 1);  // 2d tensor with shape (blockDim.x + 1, num_experts)
+
+  // 把共享内存从 threadIdx.x * num_experts 开始， expert_num 个数字置 0
+  for (int i = 0; i < num_experts; ++i) {
+    tokens_cnts[index(num_experts, threadIdx.x + 1, i)] = 0;
+  }
+
+  /**
+   * In the first step we compute token_cnts[thread_index + 1][expert_index],
+   * which counts how many tokens in the token shard of thread_index are
+   * assigned to expert expert_index.
+   */
+  // 统计所有的 topk_ids，将对应的位置计数 +n
+  for (int i = start_idx; i < numel && i < start_idx + tokens_per_thread; ++i) {
+    int expert_id = expert_map[topk_ids[i]];
+    if (expert_id < num_experts) {
+      ++tokens_cnts[index(num_experts, threadIdx.x + 1, expert_id)];
+    }
+  }
+
+  __syncthreads();
+
+  // For each expert we accumulate the token counts from the different threads.
+  // 我们用不同的 thread，来累加不同的专家
+  if (threadIdx.x < num_experts) {
+    tokens_cnts[index(num_experts, 0, threadIdx.x)] = 0;
+    for (int i = 1; i <= blockDim.x; ++i) {
+      tokens_cnts[index(num_experts, i, threadIdx.x)] += tokens_cnts[index(num_experts, i - 1, threadIdx.x)];
+    }
+  }
+
+  __syncthreads();
+
+  // We accumulate the token counts of all experts in thread 0.
+  if (threadIdx.x == 0) {
+    cumsum[0] = 0;
+    for (int i = 1; i <= num_experts; ++i) {
+      cumsum[i] = cumsum[i - 1] + CEILDIV(tokens_cnts[index(num_experts, blockDim.x, i - 1)], block_size) * block_size;
+    }
+    *total_tokens_post_pad = static_cast<int32_t>(cumsum[num_experts]);
+  }
+
+  __syncthreads();
+
+  /**
+   * For each expert, each thread processes the tokens of the corresponding
+   * blocks and stores the corresponding expert_id for each block.
+   */
+  if (threadIdx.x < num_experts) {
+    for (int i = cumsum[threadIdx.x]; i < cumsum[threadIdx.x + 1]; i += block_size) {
+      expert_ids[i / block_size] = threadIdx.x;
+    }
+  }
+
+  /**
+   * Each thread processes a token shard, calculating the index of each token
+   * after sorting by expert number. Given the example topk_ids =
+   * [0,1,2,1,2,3,0,3,4] and block_size = 4, then the output would be [0, 6, *,
+   * *, 1, 3, *, *, 2, 4, *, *, 5, 7, *, *, 8, *, *, *], where * represents a
+   * padding value(preset in python).
+   */
+  for (int i = start_idx; i < numel && i < start_idx + tokens_per_thread; ++i) {
+    int32_t expert_id = expert_map[topk_ids[i]];
+    if (expert_id >= num_experts) {
+      continue;
+    }
     /** The cumsum[expert_id] stores the starting index of the tokens that the
      * expert with expert_id needs to process, and
      * tokens_cnts[threadIdx.x][expert_id] stores the indices of the tokens
@@ -286,7 +334,8 @@ __global__ void moe_align_block_size_global_mem_kernel(scalar_t* __restrict__ to
 // taken from
 // https://github.com/sgl-project/sglang/pull/3347/files
 template <typename scalar_t>
-__global__ void sgl_moe_token_sort_kernel(scalar_t* __restrict__ topk_ids, int* sorted_token_ids, int* cumsum, size_t numel) {
+__global__ void sgl_moe_token_sort_kernel(scalar_t* __restrict__ topk_ids, int* sorted_token_ids, int* cumsum,
+                                          size_t numel) {
   const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = blockDim.x * gridDim.x;
 
@@ -480,13 +529,32 @@ __global__ void scaled_fp8_quant_kernel(FP8_TYPE* __restrict__ out, const scalar
 template <typename scalar_t, int TOPK>
 __global__ void moe_sum_kernel(scalar_t* __restrict__ out,          // [..., d]
                                const scalar_t* __restrict__ input,  // [..., topk, d]
-                               const int d) {
+                               const int num_experts, const int d) {
   const int64_t token_idx = blockIdx.x;
   for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
     scalar_t x = 0.0;
 #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
       x += *(&input[token_idx * TOPK * d + k * d + idx]);
+    }
+    out[token_idx * d + idx] = x;
+  }
+}
+
+template <typename scalar_t, int TOPK>
+__global__ void moe_sum_kernel_expert_parallel(scalar_t* __restrict__ out,          // [..., d]
+                                               const scalar_t* __restrict__ input,  // [..., topk, d]
+                                               const int* __restrict__ topk_ids,    // [..., topk]
+                                               const int* __restrict__ expert_map,  // [expert_nums]
+                                               const int num_experts, const int d) {
+  const int64_t token_idx = blockIdx.x;
+  for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
+    scalar_t x = 0.0;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) {
+      if (expert_map[topk_ids[token_idx * TOPK + k]] < num_experts) {
+        x += *(&input[token_idx * TOPK * d + k * d + idx]);
+      }
     }
     out[token_idx * d + idx] = x;
   }
@@ -509,21 +577,21 @@ __global__ void sum_out_dim1_kernel(scalar_t* __restrict__ out, const scalar_t* 
 
 template <typename T>
 __global__ void silu_and_mul_kernel(const T* x, T* out, size_t size, size_t inter_size) {
-/*
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t base_idx = idx * inter_size;
-    for (size_t offset = 0; offset < inter_size; offset++) {
-      size_t a_index = base_idx * 2 + offset;
-      size_t b_index = base_idx * 2 + inter_size + offset;
-      if (b_index < size) {
-        float a = x[a_index];
-        float b = x[b_index];
-        out[base_idx + offset] = a / (1.0f + expf(-a)) * b;
-      }
-    }
-*/
   const int64_t token_idx = blockIdx.x;
   if (token_idx >= size) return;
+  for (int64_t idx = threadIdx.x; idx < inter_size; idx += blockDim.x) {
+    float a = *(&x[token_idx * 2 * inter_size + idx]);
+    float b = *(&x[token_idx * 2 * inter_size + inter_size + idx]);
+    out[token_idx * inter_size + idx] = a / (1.0f + expf(-a)) * b;
+  }
+}
+
+template <typename T>
+__global__ void silu_and_mul_kernel_expert_parallel(const T* x, T* out, const int* topk_ids, const int* expert_map,
+                                                    const int num_experts, size_t size, size_t inter_size) {
+  const int64_t token_idx = blockIdx.x;
+  if (token_idx >= size) return;
+  if (expert_map[topk_ids[token_idx]] >= num_experts) return;
   for (int64_t idx = threadIdx.x; idx < inter_size; idx += blockDim.x) {
     float a = *(&x[token_idx * 2 * inter_size + idx]);
     float b = *(&x[token_idx * 2 * inter_size + inter_size + idx]);
@@ -570,6 +638,14 @@ __global__ void weight_dequant_kernel(const uint8_t* data, const float* scale, T
   }
 }
 
+__global__ void map_expert_ids_kernel(const int* expert_map, int* expert_idx, int total_nums) {
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid < total_nums) {
+    int idx = expert_idx[tid];
+    expert_idx[tid] = expert_map[idx];
+  }
+}
+
 template <typename T>
 void InvokeMoeAlignBlockSizeGlobalMem(T* topk_ids, int32_t* sorted_token_ids, int32_t* experts_ids,
                                       int32_t* total_tokens_post_pad, const int32_t num_thread,
@@ -587,19 +663,33 @@ void InvokeMoeAlignBlockSizeGlobalMem(T* topk_ids, int32_t* sorted_token_ids, in
 INVOKE_MOE_ALIGN_BLOCK_SIZE_GLOBAL_MEM(int32_t);
 #undef INVOKE_MOE_ALIGN_BLOCK_SIZE_GLOBAL_MEM
 
-template <typename T, typename TOKEN_CNTS_T>
+template <typename T, typename TOKEN_CNTS_T, bool UseExpertParallel>
 void InvokeMoeAlignBlockSize(T* topk_ids, int32_t* sorted_token_ids, int32_t* experts_ids,
-                             int32_t* total_tokens_post_pad, const int32_t num_thread, const int32_t shared_mem,
-                             const int32_t num_experts, const int32_t block_size, const size_t numel,
-                             const cudaStream_t& stream) {
-  moe_align_block_size_kernel<T, TOKEN_CNTS_T><<<1, num_thread, shared_mem, stream>>>(
-      topk_ids, sorted_token_ids, experts_ids, total_tokens_post_pad, num_experts, block_size, numel);
+                             int32_t* total_tokens_post_pad, const int32_t* expert_map, const int32_t topk,
+                             const int32_t num_thread, const int32_t shared_mem, const int32_t num_experts,
+                             const int32_t block_size, const size_t numel, const cudaStream_t& stream) {
+  if constexpr (UseExpertParallel) {
+    cudaFuncSetAttribute(moe_align_block_size_kernel_expert_parallel<T, TOKEN_CNTS_T>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_mem);
+    moe_align_block_size_kernel_expert_parallel<T, TOKEN_CNTS_T>
+        <<<1, num_thread, shared_mem, stream>>>(topk_ids, sorted_token_ids, experts_ids, total_tokens_post_pad,
+                                                expert_map, topk, num_experts, block_size, numel);
+  } else {
+    cudaFuncSetAttribute(moe_align_block_size_kernel<T, TOKEN_CNTS_T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         shared_mem);
+    moe_align_block_size_kernel<T, TOKEN_CNTS_T><<<1, num_thread, shared_mem, stream>>>(
+        topk_ids, sorted_token_ids, experts_ids, total_tokens_post_pad, num_experts, block_size, numel);
+  }
 }
-#define INVOKE_MOE_ALIGN_BLOCK_SIZE(T, TOKEN_CNTS_T)                                                           \
-  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T>(                                                      \
-      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,        \
-      const int32_t num_thread, const int32_t shared_mem, const int32_t num_experts, const int32_t block_size, \
-      const size_t numel, const cudaStream_t& stream)
+#define INVOKE_MOE_ALIGN_BLOCK_SIZE(T, TOKEN_CNTS_T)                                                        \
+  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T, true>(                                             \
+      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,     \
+      const int32_t* expert_map, const int32_t topk, const int32_t num_thread, const int32_t shared_mem,    \
+      const int32_t num_experts, const int32_t block_size, const size_t numel, const cudaStream_t& stream); \
+  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T, false>(                                            \
+      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,     \
+      const int32_t* expert_map, const int32_t topk, const int32_t num_thread, const int32_t shared_mem,    \
+      const int32_t num_experts, const int32_t block_size, const size_t numel, const cudaStream_t& stream);
 INVOKE_MOE_ALIGN_BLOCK_SIZE(int32_t, uint16_t);
 INVOKE_MOE_ALIGN_BLOCK_SIZE(int32_t, int32_t);
 #undef INVOKE_MOE_ALIGN_BLOCK_SIZE
@@ -649,17 +739,25 @@ void InvokeStaticScaledFP8Quant(const T* input, float* scale, void* output, cons
   scaled_fp8_quant_kernel<T><<<grid, block, 0, stream>>>(output, input, scale, num_elems);
 }
 
-template <typename T>
-void InvokeMoeSum(void* input,   // [num_tokens, topk, hidden_size]
-                  void* output,  // [num_tokens, hidden_size]
-                  int num_tokens, int hidden_size, int topk, const cudaStream_t& stream) {
+template <typename T, bool UseExpertParallel>
+void InvokeMoeSum(void* input,      // [num_tokens, topk, hidden_size]
+                  void* output,     // [num_tokens, hidden_size]
+                  void* topk_ids,   // [..., topk]
+                  int* expert_map,  // [expert_nums]
+                  int num_tokens, const int num_experts, int topk, int hidden_size, const cudaStream_t& stream) {
   dim3 grid(num_tokens);
   dim3 block(std::min(hidden_size, 1024));
   switch (topk) {
-#define CASE_LAUNCH_MOE_SUM_KERNEL(TOPK)                                                                            \
-  case TOPK:                                                                                                        \
-    moe_sum_kernel<T, TOPK>                                                                                         \
-        <<<grid, block, 0, stream>>>(reinterpret_cast<T*>(output), reinterpret_cast<const T*>(input), hidden_size); \
+#define CASE_LAUNCH_MOE_SUM_KERNEL(TOPK)                                                                           \
+  case TOPK:                                                                                                       \
+    if constexpr (UseExpertParallel) {                                                                             \
+      moe_sum_kernel_expert_parallel<T, TOPK><<<grid, block, 0, stream>>>(                                         \
+          reinterpret_cast<T*>(output), reinterpret_cast<const T*>(input), reinterpret_cast<const int*>(topk_ids), \
+          reinterpret_cast<const int*>(expert_map), num_experts, hidden_size);                                     \
+    } else {                                                                                                       \
+      moe_sum_kernel<T, TOPK><<<grid, block, 0, stream>>>(                                                         \
+          reinterpret_cast<T*>(output), reinterpret_cast<const T*>(input), num_experts, hidden_size);              \
+    }                                                                                                              \
     break;
     CASE_LAUNCH_MOE_SUM_KERNEL(1);
     CASE_LAUNCH_MOE_SUM_KERNEL(2);
@@ -689,31 +787,37 @@ void InvokeMoeSum(void* input,   // [num_tokens, topk, hidden_size]
       break;
   }
 }
-#define INVOKE_MOE_SUM(T)                                                                             \
-  template void InvokeMoeSum<T>(void* input, void* output, int num_tokens, int hidden_size, int topk, \
-                                const cudaStream_t& stream)
+#define INVOKE_MOE_SUM(T)                                                                                            \
+  template void InvokeMoeSum<T, true>(void* input, void* output, void* topk_ids, int* expert_map, int num_tokens,    \
+                                      const int num_experts, int topk, int hidden_size, const cudaStream_t& stream); \
+  template void InvokeMoeSum<T, false>(void* input, void* output, void* topk_ids, int* expert_map, int num_tokens,   \
+                                       const int num_experts, int topk, int hidden_size, const cudaStream_t& stream)
 INVOKE_MOE_SUM(float);
 INVOKE_MOE_SUM(half);
 INVOKE_MOE_SUM(__nv_bfloat16);
 #undef INVOKE_MOE_SUM
 
-template <typename T>
-void InvokeSiluAndMul(const T* input, T* output, size_t elements_num, size_t inter_size, const cudaStream_t& stream) {
-  /*
-  int block_size = 256;
-  int num_blocks = (elements_num / 2 / inter_size + block_size - 1) / block_size;
-  silu_and_mul_kernel<T><<<num_blocks, block_size, 0, stream>>>(input, output, elements_num, inter_size);
-  */
-
+template <typename T, bool UseExpertParallel>
+void InvokeSiluAndMul(const T* input, T* output, const int* topk_ids, const int* expert_map, int num_experts,
+                      size_t elements_num, size_t inter_size, const cudaStream_t& stream) {
   size_t num_tokens = elements_num / 2 / inter_size;
   // dim3 grid(std::min(elements_num / 2 / inter_size, static_cast<size_t>(65535)));
   dim3 grid(elements_num / 2 / inter_size);
   dim3 block(std::min(inter_size, static_cast<size_t>(1024)));
-  silu_and_mul_kernel<T><<<grid, block, 0, stream>>>(input, output, num_tokens, inter_size);
+  if constexpr (UseExpertParallel) {
+    silu_and_mul_kernel_expert_parallel<T>
+        <<<grid, block, 0, stream>>>(input, output, topk_ids, expert_map, num_experts, num_tokens, inter_size);
+  } else {
+    silu_and_mul_kernel<T><<<grid, block, 0, stream>>>(input, output, num_tokens, inter_size);
+  }
 }
-#define INVOKE_SILU_AND_MUL(T)                                                                         \
-  template void InvokeSiluAndMul<T>(const T* input, T* output, size_t elements_num, size_t inter_size, \
-                                    const cudaStream_t& stream)
+#define INVOKE_SILU_AND_MUL(T)                                                                                    \
+  template void InvokeSiluAndMul<T, true>(const T* input, T* output, const int* topk_ids, const int* expert_map,  \
+                                          int num_experts, size_t elements_num, size_t inter_size,                \
+                                          const cudaStream_t& stream);                                            \
+  template void InvokeSiluAndMul<T, false>(const T* input, T* output, const int* topk_ids, const int* expert_map, \
+                                           int num_experts, size_t elements_num, size_t inter_size,               \
+                                           const cudaStream_t& stream)
 INVOKE_SILU_AND_MUL(float);
 INVOKE_SILU_AND_MUL(half);
 INVOKE_SILU_AND_MUL(__nv_bfloat16);
@@ -734,6 +838,12 @@ INVOKE_WEIGHT_DEQUANT(half);
 INVOKE_WEIGHT_DEQUANT(float);
 INVOKE_WEIGHT_DEQUANT(__nv_bfloat16);
 #undef INVOKE_WEIGHT_DEQUANT
+
+void InvokeMapExpertIds(const int* expert_map, int* expert_ids, int total_num) {
+  const int BLOCK_SIZE = 256;
+  int num_blocks = (total_num + BLOCK_SIZE - 1) / BLOCK_SIZE;
+  map_expert_ids_kernel<<<num_blocks, BLOCK_SIZE>>>(expert_map, expert_ids, total_num);
+}
 
 }  // namespace nvidia
 }  // namespace llm_kernels

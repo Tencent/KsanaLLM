@@ -107,7 +107,7 @@ class QuantWeight {
   // Check if the model is a quantized model
   bool CheckQuantModel();
 
-  void GetExpertsScaleIdx(const std::string& expert_scale_name);
+  void GetExpertsScaleIdx(const std::string& expert_scale_name, int& layer_idx, int& expert_idx);
 
   // Weigth list for storing model weights, it needs to come from CommonWeight
   std::unordered_map<std::string, Tensor>& weights_map_;
@@ -116,6 +116,7 @@ class QuantWeight {
   std::shared_ptr<TensorManager> tensor_manager_;
 
   int tensor_para_size_ = 1;
+  int expert_para_size_ = 1;
 
   struct {
     std::unordered_set<int16_t> all, moe, dense;
@@ -129,8 +130,9 @@ class QuantWeight {
   ModelConfig model_config_;
 
   DataType weight_data_type_ = TYPE_FP16;
-  int layer_idx_;
-  int expert_idx_;
+
+  // TODO(zezhao) 与 common_moe_weight.h 复用一份
+  std::vector<int> expert_map_;
 };
 
 }  // namespace ksana_llm

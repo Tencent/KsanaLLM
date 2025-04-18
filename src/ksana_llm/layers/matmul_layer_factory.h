@@ -167,7 +167,7 @@ class MatMulLayerFactory {
       KLLM_THROW(fmt::format("Moe Weights Load Error: up_gate experts {} and down_experts {} should should be equal",
                              up_gate_experts_num, down_experts_num));
     }
-    moe_matmul_param.push_back(up_gate_experts_num);  // num_experts
+    moe_matmul_param.push_back(model_config_.moe_config.num_experts / model_config_.expert_para_size);  // num_experts
     size_t up_gate_hidden_size = base_weight->GetModelWeights(weight_names[0]).shape[2];
     size_t down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[1];
     if (up_gate_hidden_size != down_hidden_size) {

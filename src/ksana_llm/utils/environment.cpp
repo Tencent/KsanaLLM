@@ -376,6 +376,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   data_parallel_size_ = yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.data_para_size", 1);
   pipeline_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.pipeline_para_size", 1);
+  expert_parallel_size_ =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
   enable_lora_adapter_ =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_lora_adapter", false);
   embed_tokens_use_cpu_ =
@@ -667,6 +669,8 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
   model_config.path = abs_model_dir_path.u8string();
   model_config.tokenizer_path = abs_tokenizer_dir_path.u8string();
   model_config.tensor_para_size = tensor_parallel_size_;
+  model_config.expert_para_size = expert_parallel_size_;
+  model_config.moe_tensor_para_size = tensor_parallel_size_ / expert_parallel_size_;
 
   std::vector<std::string> weights_file_list = SearchLocalPath(model_dir, model_file_format);
   model_config.model_file_format = model_file_format;

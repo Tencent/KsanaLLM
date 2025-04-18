@@ -143,6 +143,10 @@ struct ModelConfig {
 
   int tensor_para_size;
 
+  // The expert parallel size
+  int expert_para_size;
+  int moe_tensor_para_size;
+
   size_t head_num;
   uint32_t size_per_head;
   uint32_t inter_size;
@@ -448,6 +452,8 @@ class Environment {
 
   size_t GetPipeLineParallelSize() const { return pipeline_parallel_size_; }
 
+  size_t GetExpertParallelSize() { return expert_parallel_size_; }
+
   bool EmbedTokensUseCpu() { return embed_tokens_use_cpu_; }
 
   bool IsReportVersion() { return is_version_report_; }
@@ -522,6 +528,7 @@ class Environment {
   size_t tensor_parallel_size_{0};
   size_t data_parallel_size_{0};
   size_t pipeline_parallel_size_{0};
+  size_t expert_parallel_size_{0};
 
   // Whether lora is enabled.
   bool enable_lora_adapter_ = false;

@@ -4,6 +4,8 @@
 #include "ksana_llm/layers/moe_layer.h"
 #include "csrc/kernels/nvidia/asymmetric_gemm/cutlass_preprocessors.h"
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/utils.h"
 
 namespace ksana_llm {
@@ -39,9 +41,7 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
 }
 #  define VLLM_FUSED_MOE_CHUNK_SIZE (32 * 1024)
 
-inline size_t AlignAddress(size_t size) {
-  return (size + 255) & (~255);
-}
+inline size_t AlignAddress(size_t size) { return (size + 255) & (~255); }
 
 template <typename T>
 size_t MoeLayer<T>::GetWorkSpaceSize() {
@@ -102,16 +102,11 @@ Status MoeLayer<T>::SetWorkSpaceBuffer(const std::shared_ptr<Tensor>& workspace_
       a2_scale_ = a1_scale_ + a1_scale_size;
     }
   }
-  KLLM_LOG_DEBUG << fmt::format("Check workspace buffer address is aligned: {} {} {} {} {} {} {} {} {}",
-    static_cast<void*>(topk_weights_ptr_),
-    static_cast<void*>(topk_ids_ptr_),
-    static_cast<void*>(intermediate_cache1_),
-    static_cast<void*>(intermediate_cache2_),
-    static_cast<void*>(intermediate_cache3_),
-    static_cast<void*>(a1_q_),
-    static_cast<void*>(a2_q_),
-    static_cast<void*>(a1_scale_),
-    static_cast<void*>(a2_scale_));
+  KLLM_LOG_DEBUG << fmt::format(
+      "Check workspace buffer address is aligned: {} {} {} {} {} {} {} {} {}", static_cast<void*>(topk_weights_ptr_),
+      static_cast<void*>(topk_ids_ptr_), static_cast<void*>(intermediate_cache1_),
+      static_cast<void*>(intermediate_cache2_), static_cast<void*>(intermediate_cache3_), static_cast<void*>(a1_q_),
+      static_cast<void*>(a2_q_), static_cast<void*>(a1_scale_), static_cast<void*>(a2_scale_));
   return Status();
 }
 
@@ -131,7 +126,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
   size_t best_config_index = 0;  // TODO(winminkong): op optimization
   void* e_score_correction_bias_weight_void = nullptr;
   if (use_e_score_correction_bias_) {
-    e_score_correction_bias_weight_void = input_tensors[4].GetPtr<void>();
+    e_score_correction_bias_weight_void = input_tensors[5].GetPtr<void>();
   }
   if (use_vllm_moe_) {
     // input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
@@ -139,45 +134,90 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
         input_tensors[2].weight_scales != nullptr ? input_tensors[2].weight_scales->GetPtr<void>() : nullptr;
     void* w2_scale =
         input_tensors[3].weight_scales != nullptr ? input_tensors[3].weight_scales->GetPtr<void>() : nullptr;
-    InvokeFusedMoe<T>(input_tensors[0].GetPtr<void>(),              // hidden_states
-                      input_tensors[2].GetPtr<void>(),              // w1
-                      input_tensors[3].GetPtr<void>(),              // w2
-                      input_tensors[1].GetPtr<void>(),              // gating_output
-                      expert_topk_,                                 // topk
-                      norm_topk_prob_,                              // renormalize
-                      scoring_func_,                                // scoring_func_
-                      e_score_correction_bias_weight_void,          // e_bias
-                      true,                                         // inplace
-                      num_expert_group_ != 1,                       // use_grouped_topk
-                      num_expert_group_,                            // num_expert_group
-                      expert_groups_topk_,                          // topk_group
-                      use_fp8_w8a8_,                                // use_fp8_w8a8
-                      false,                                        // use_int8_w8a16
-                      false,                                        // use_int4_w4a16
-                      false,                                        // is_marlin
-                      false,                                        // use_triton
-                      w1_scale,                                     // w1_scale
-                      w2_scale,                                     // w2_scale
-                      nullptr,                                      // w1_zp
-                      nullptr,                                      // w2_zp
-                      a1_q_,                                        // a1_q
-                      a2_q_,                                        // a2_q
-                      a1_scale_,                                    // a1_scale
-                      a2_scale_,                                    // a2_scale
-                      block_shape_,                                 // block_shape
-                      topk_weights_ptr_,                            // topk_weights_ptr
-                      topk_ids_ptr_,                                // topk_ids_ptr
-                      routed_scaling_factor_,                       // routed_scaling_factor
-                      output_tensors[0].GetPtr<void>(),             // output_hidden_states
-                      intermediate_cache1_,                         // intermediate_cache1
-                      intermediate_cache2_,                         // intermediate_cache2
-                      intermediate_cache3_,                         // intermediate_cache3
-                      num_tokens,                                   // num_tokens
-                      expert_num_,                                  // num_experts
-                      expert_hidden_size_,                          // hidden_size
-                      expert_inter_size_,                           // inter_size
-                      rank_,                                        // rank
-                      context_->GetComputeStreams()[rank_].Get());  // stream
+    int expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
+    if (expert_para_size == 1) {
+      InvokeFusedMoe<T, false>(input_tensors[0].GetPtr<void>(),              // hidden_states
+                               input_tensors[2].GetPtr<void>(),              // w1
+                               input_tensors[3].GetPtr<void>(),              // w2
+                               input_tensors[1].GetPtr<void>(),              // gating_output
+                               input_tensors[4].GetPtr<int>(),               // expert_map
+                               expert_topk_,                                 // topk
+                               norm_topk_prob_,                              // renormalize
+                               scoring_func_,                                // scoring_func_
+                               e_score_correction_bias_weight_void,          // e_bias
+                               true,                                         // inplace
+                               num_expert_group_ != 1,                       // use_grouped_topk
+                               num_expert_group_,                            // num_expert_group
+                               expert_groups_topk_,                          // topk_group
+                               use_fp8_w8a8_,                                // use_fp8_w8a8
+                               false,                                        // use_int8_w8a16
+                               false,                                        // use_int4_w4a16
+                               false,                                        // is_marlin
+                               false,                                        // use_triton
+                               w1_scale,                                     // w1_scale
+                               w2_scale,                                     // w2_scale
+                               nullptr,                                      // w1_zp
+                               nullptr,                                      // w2_zp
+                               a1_q_,                                        // a1_q
+                               a2_q_,                                        // a2_q
+                               a1_scale_,                                    // a1_scale
+                               a2_scale_,                                    // a2_scale
+                               block_shape_,                                 // block_shape
+                               topk_weights_ptr_,                            // topk_weights_ptr
+                               topk_ids_ptr_,                                // topk_ids_ptr
+                               routed_scaling_factor_,                       // routed_scaling_factor
+                               output_tensors[0].GetPtr<void>(),             // output_hidden_states
+                               intermediate_cache1_,                         // intermediate_cache1
+                               intermediate_cache2_,                         // intermediate_cache2
+                               intermediate_cache3_,                         // intermediate_cache3
+                               num_tokens,                                   // num_tokens
+                               expert_num_,                                  // num_experts
+                               expert_hidden_size_,                          // hidden_size
+                               expert_inter_size_,                           // inter_size
+                               rank_,                                        // rank
+                               context_->GetComputeStreams()[rank_].Get());  // stream
+    } else {
+      InvokeFusedMoe<T, true>(input_tensors[0].GetPtr<void>(),              // hidden_states
+                              input_tensors[2].GetPtr<void>(),              // w1
+                              input_tensors[3].GetPtr<void>(),              // w2
+                              input_tensors[1].GetPtr<void>(),              // gating_output
+                              input_tensors[4].GetPtr<int>(),               // expert_map
+                              expert_topk_,                                 // topk
+                              norm_topk_prob_,                              // renormalize
+                              scoring_func_,                                // scoring_func_
+                              e_score_correction_bias_weight_void,          // e_bias
+                              true,                                         // inplace
+                              num_expert_group_ != 1,                       // use_grouped_topk
+                              num_expert_group_,                            // num_expert_group
+                              expert_groups_topk_,                          // topk_group
+                              use_fp8_w8a8_,                                // use_fp8_w8a8
+                              false,                                        // use_int8_w8a16
+                              false,                                        // use_int4_w4a16
+                              false,                                        // is_marlin
+                              false,                                        // use_triton
+                              w1_scale,                                     // w1_scale
+                              w2_scale,                                     // w2_scale
+                              nullptr,                                      // w1_zp
+                              nullptr,                                      // w2_zp
+                              a1_q_,                                        // a1_q
+                              a2_q_,                                        // a2_q
+                              a1_scale_,                                    // a1_scale
+                              a2_scale_,                                    // a2_scale
+                              block_shape_,                                 // block_shape
+                              topk_weights_ptr_,                            // topk_weights_ptr
+                              topk_ids_ptr_,                                // topk_ids_ptr
+                              routed_scaling_factor_,                       // routed_scaling_factor
+                              output_tensors[0].GetPtr<void>(),             // output_hidden_states
+                              intermediate_cache1_,                         // intermediate_cache1
+                              intermediate_cache2_,                         // intermediate_cache2
+                              intermediate_cache3_,                         // intermediate_cache3
+                              num_tokens,                                   // num_tokens
+                              expert_num_,                                  // num_experts
+                              expert_hidden_size_,                          // hidden_size
+                              expert_inter_size_,                           // inter_size
+                              rank_,                                        // rank
+                              context_->GetComputeStreams()[rank_].Get());  // stream
+    }
     // template void InvokeFusedMoe<T>(
     //   void* hidden_states, void* w1, void* w2, void* gating_output, int topk, bool renormalize,
     //   const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk, int num_expert_group,

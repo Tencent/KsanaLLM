@@ -53,6 +53,7 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   enable_ = CheckQuantModel();
   tensor_manager_ = std::make_shared<TensorManager>(rank, weights_map_);
   tensor_para_size_ = model_config.tensor_para_size;
+  expert_para_size_ = model_config.expert_para_size;
   weight_data_type_ = model_config.weight_data_type;
 
   PipelineConfig pipeline_config;
@@ -81,6 +82,16 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
     } else {
       required_layer_idx_.moe.emplace(idx);
     }
+  }
+
+  // init expert map
+  // TODO(zezhao) 与 common_moe_weight.cpp 复用一份
+  int num_experts = model_config_.moe_config.num_experts;
+  int num_experts_per_rank = num_experts / expert_para_size_;
+  expert_map_ = std::vector<int>(num_experts, expert_para_size_ > 1 ? (num_experts_per_rank + 1) : 0);
+  int expert_offset = expert_para_size_ > 1 ? rank * num_experts_per_rank : 0;
+  for (int i = 0; i < num_experts_per_rank; ++i) {
+    expert_map_[expert_offset + i] = i;
   }
 }
 
@@ -902,11 +913,24 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
     KLLM_THROW("Not support data type of scale:" + tensor_name);
   }
   if (tensor_name.find(".experts.") != std::string::npos) {
+    int layer_idx = -1, expert_idx = -1;
+    GetExpertsScaleIdx(tensor_name, layer_idx, expert_idx);
+    if (layer_idx == -1) {
+      return false;
+    }
+    int num_experts_per_rank = model_config_.moe_config.num_experts / model_config_.expert_para_size;
+    if (expert_para_size_ > 1 && expert_map_[expert_idx] >= num_experts_per_rank) {
+      // Skip load weight when using Expert-Parallel and the expert_id will be not used in current rank.
+      return false;
+    }
+    expert_idx = expert_map_[expert_idx];
+
     size_t block_n = model_config_.quant_config.weight_block_size[0];
     size_t block_k = model_config_.quant_config.weight_block_size[1];
     // KLLM_LOG_DEBUG << "block_n : " << block_n << " block_k : " << block_k;
 
-    size_t moe_inter_size_per_rank = DivRoundUp(model_config_.moe_config.moe_inter_size, tensor_para_size_);
+    size_t moe_inter_size_per_rank =
+        DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.moe_tensor_para_size);
     if (moe_inter_size_per_rank % block_n != 0) {
       KLLM_THROW(fmt::format(
           "The moe_inter_size_per_rank of gate's and up's weight = {}, is not divisible by weight quant block_n = {}",
@@ -918,10 +942,10 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
           moe_inter_size_per_rank, block_k));
     }
     size_t hidden_units = model_config_.hidden_units;
-    int num_experts = model_config_.moe_config.num_experts;
-    std::vector<size_t> up_gate_experts_scale_shape = {
-        size_t(num_experts), DivRoundUp(moe_inter_size_per_rank, block_n) * 2, DivRoundUp(hidden_units, block_k)};
-    std::vector<size_t> down_experts_scale_shape = {size_t(num_experts), DivRoundUp(hidden_units, block_n),
+    std::vector<size_t> up_gate_experts_scale_shape = {size_t(num_experts_per_rank),
+                                                       DivRoundUp(moe_inter_size_per_rank, block_n) * 2,
+                                                       DivRoundUp(hidden_units, block_k)};
+    std::vector<size_t> down_experts_scale_shape = {size_t(num_experts_per_rank), DivRoundUp(hidden_units, block_n),
                                                     DivRoundUp(moe_inter_size_per_rank, block_k)};
     // For up_gate proj scale
     if (tensor_name.find(".up_proj.weight_scale") != std::string::npos ||
@@ -930,24 +954,23 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
         KLLM_THROW("Not support shape of scale:" + tensor_name);
       }
       // KLLM_LOG_DEBUG << "Start loading moe up-gate scale: " << tensor_name;
-      GetExpertsScaleIdx(tensor_name);
       std::string up_gate_experts_scale_name =
-          "model.layers." + std::to_string(layer_idx_) + ".mlp.experts.up_gate_proj.weight_scale_inv";
+          "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight_scale_inv";
       if (weights_map_.find(up_gate_experts_scale_name) == weights_map_.end()) {
         tensor_manager_->AddWeightTensor(up_gate_experts_scale_name, up_gate_experts_scale_shape, weight_data_type);
       }
       size_t expert_scale_pitch =
           up_gate_experts_scale_shape[1] / 2 * up_gate_experts_scale_shape[2] * GetTypeSize(weight_data_type);
       size_t double_expert_scale_pitch = expert_scale_pitch * 2;
-      size_t src_upgate_offset = rank_;
-      src_upgate_offset *= expert_scale_pitch;
+      size_t src_upgate_offset = expert_para_size_ > 1 ? 0 : rank_ * expert_scale_pitch;
       if (tensor_name.find(".gate_proj.") != std::string::npos) {
-        MemcpyAsync(weights_map_[up_gate_experts_scale_name].GetPtr<void>() + expert_idx_ * double_expert_scale_pitch,
+        MemcpyAsync(weights_map_[up_gate_experts_scale_name].GetPtr<void>() +
+                        static_cast<size_t>(expert_idx) * double_expert_scale_pitch,
                     weight_ptr + src_upgate_offset, expert_scale_pitch, MEMCPY_HOST_TO_DEVICE,
                     context_->GetMemoryManageStreams()[rank_]);
       } else if (tensor_name.find(".up_proj.") != std::string::npos) {
-        MemcpyAsync(weights_map_[up_gate_experts_scale_name].GetPtr<void>() + expert_idx_ * double_expert_scale_pitch +
-                        expert_scale_pitch,
+        MemcpyAsync(weights_map_[up_gate_experts_scale_name].GetPtr<void>() +
+                        static_cast<size_t>(expert_idx) * double_expert_scale_pitch + expert_scale_pitch,
                     weight_ptr + src_upgate_offset, expert_scale_pitch, MEMCPY_HOST_TO_DEVICE,
                     context_->GetMemoryManageStreams()[rank_]);
       }
@@ -956,22 +979,22 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
     // For down_proj scale
     if (tensor_name.find(".down_proj.weight_scale") != std::string::npos) {
       // KLLM_LOG_DEBUG << "Start loading moe down scale: " << tensor_name;
-      GetExpertsScaleIdx(tensor_name);
       std::string down_experts_scale_name =
-          "model.layers." + std::to_string(layer_idx_) + ".mlp.experts.down_proj.weight_scale_inv";
+          "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight_scale_inv";
       if (weights_map_.find(down_experts_scale_name) == weights_map_.end()) {
         tensor_manager_->AddWeightTensor(down_experts_scale_name, down_experts_scale_shape, weight_data_type);
       }
-      size_t src_down_offset = rank_;
+
       size_t dst_pitch = down_experts_scale_shape[2] * GetTypeSize(weight_data_type);
-      size_t src_pitch = down_experts_scale_shape[2] * tensor_para_size_ * GetTypeSize(weight_data_type);
+      size_t src_pitch =
+          down_experts_scale_shape[2] * model_config_.moe_tensor_para_size * GetTypeSize(weight_data_type);
       size_t expert_scale_pitch =
           down_experts_scale_shape[2] * down_experts_scale_shape[1] * GetTypeSize(weight_data_type);
-      src_down_offset *= dst_pitch;
-      Memcpy2DAsync(weights_map_[down_experts_scale_name].GetPtr<void>() + expert_idx_ * expert_scale_pitch, dst_pitch,
-                    weight_ptr + src_down_offset, src_pitch, dst_pitch, down_experts_scale_shape[1],
-                    MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
-      // KLLM_LOG_DEBUG << "Success loading moe down scale: " << tensor_name;
+      size_t src_down_offset = expert_para_size_ > 1 ? 0 : rank_ * dst_pitch;
+      Memcpy2DAsync(
+          weights_map_[down_experts_scale_name].GetPtr<void>() + static_cast<size_t>(expert_idx) * expert_scale_pitch,
+          dst_pitch, weight_ptr + src_down_offset, src_pitch, dst_pitch, down_experts_scale_shape[1],
+          MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
     }
   }
   return true;
@@ -1441,17 +1464,19 @@ torch::Tensor QuantWeight<T>::GetTorchTensorFromWeight(const std::string& name) 
 
 // TODO(winminkong): delete this function
 template <typename T>
-void QuantWeight<T>::GetExpertsScaleIdx(const std::string& expert_scale_name) {
+void QuantWeight<T>::GetExpertsScaleIdx(const std::string& expert_scale_name, int& layer_idx, int& expert_idx) {
   // Get the index of the moe layer and the index of each expert
   std::regex re(R"(\d+)");
   std::sregex_iterator next(expert_scale_name.begin(), expert_scale_name.end(), re);
   std::sregex_iterator end;
   if (next != end) {
     std::smatch match = *next;
-    layer_idx_ = std::stoi(match.str());
+    layer_idx = std::stoi(match.str());
     next++;
     match = *next;
-    expert_idx_ = std::stoi(match.str());
+    expert_idx = std::stoi(match.str());
+  } else {
+    KLLM_LOG_ERROR << fmt::format("Failed to get Expert ID from tensor name {}", expert_scale_name);
   }
 }
 

@@ -321,12 +321,12 @@ template <typename T>
 void MlaAbsorbWeight(void* w_q, void* w_uk, void* w_uv, void* w_o, void* w_q_uk, void* w_uv_o, size_t q, size_t n,
                      size_t d, size_t l, size_t h, bool transpose_matrix, int rank, cudaStream_t& stream);
 
-template <typename T>
-void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int topk, bool renormalize,
-                    const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk,
-                    int num_expert_group, int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16, bool use_int4_w4a16,
-                    bool is_marlin, bool use_triton, void* w1_scale, void* w2_scale, void* w1_zp, void* w2_zp,
-                    void* a1_q, void* a2_q, void* a1_scale, void* a2_scale, std::vector<int> block_shape,
+template <typename T, bool UseExpertParallel>
+void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int* expert_map, int topk,
+                    bool renormalize, const std::string& scoring_func_, void* e_bias, bool inplace,
+                    bool use_grouped_topk, int num_expert_group, int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16,
+                    bool use_int4_w4a16, bool is_marlin, bool use_triton, void* w1_scale, void* w2_scale, void* w1_zp,
+                    void* w2_zp, void* a1_q, void* a2_q, void* a1_scale, void* a2_scale, std::vector<int> block_shape,
                     void* topk_weights_ptr, void* topk_ids_ptr, float routed_scaling_factor, void* output_hidden_states,
                     void* intermediate_cache1, void* intermediate_cache2, void* intermediate_cache3, int num_tokens,
                     int num_experts, int hidden_size, int inter_size, int rank, cudaStream_t stream);

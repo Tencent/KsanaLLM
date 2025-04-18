@@ -114,6 +114,7 @@ def fused_moe_kernel(
     num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
     if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
         return
+    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(
         tl.int64)
     offs_token = tl.load(sorted_token_ids_ptr + offs_token_id)
@@ -124,9 +125,7 @@ def fused_moe_kernel(
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * K + offs_k[None, :])
 
-    off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
-    b_ptrs = b_ptr + off_experts * N * K + (offs_k[:, None] +
-                                            offs_bn[None, :] * K)
+    b_ptrs = b_ptr + off_experts * N * K + (offs_k[:, None] + offs_bn[None, :] * K)
     if use_int8_w8a16:
         b_scale_ptrs = b_scale_ptr + off_experts * N // 128 * K // 128 + offs_bn[
             None, :] * K // 128

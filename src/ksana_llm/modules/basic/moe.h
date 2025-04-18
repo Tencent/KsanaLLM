@@ -35,5 +35,9 @@ class MoE {
 
   bool use_e_score_correction_bias_;
   Tensor e_score_correction_bias_weight_;
+
+  // Expert map for Expert-Parallel. represents the contiguous arrangement of actual_expert_id that each expert_id is
+  // mapped to in current rank.
+  Tensor expert_map_;
 };
 }  // namespace ksana_llm

@@ -2420,29 +2420,44 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
         block_shape[0], block_shape[1], mul_routed_weight, topk, use_fp8_w8a8, use_int8_w8a16, config, stream);
   }
 }
-
+static int debug_index = 0;
 // Adapted from
 // [vLLM Project]
 // https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L1271
-template <typename T>
-void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int topk, bool renormalize,
-                    const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk,
-                    int num_expert_group, int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16, bool use_int4_w4a16,
-                    bool is_marlin, bool use_triton, void* w1_scale, void* w2_scale, void* w1_zp, void* w2_zp,
-                    void* a1_q, void* a2_q, void* a1_scale, void* a2_scale, std::vector<int> block_shape,
+template <typename T, bool UseExpertParallel>
+void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int* expert_map, int topk,
+                    bool renormalize, const std::string& scoring_func_, void* e_bias, bool inplace,
+                    bool use_grouped_topk, int num_expert_group, int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16,
+                    bool use_int4_w4a16, bool is_marlin, bool use_triton, void* w1_scale, void* w2_scale, void* w1_zp,
+                    void* w2_zp, void* a1_q, void* a2_q, void* a1_scale, void* a2_scale, std::vector<int> block_shape,
                     void* topk_weights_ptr, void* topk_ids_ptr, float routed_scaling_factor, void* output_hidden_states,
                     void* intermediate_cache1, void* intermediate_cache2, void* intermediate_cache3, int num_tokens,
                     int num_experts, int hidden_size, int inter_size, int rank, cudaStream_t stream) {
-  // a1_q, a2_q: FP8  需要将 FP16 输入量化成 FP8 + FLOAT32,这两个是两个对应空间
+  // hidden_states [num_tokens, hidden_size] dtype = T
+  // gating_output [num_tokens, num_experts]
+  // w1 [num_experts, inter_size * 2, hidden_size]
+  // w2 [num_experts, hidden_size, inter_size]
+  // topk_ids [num_tokens, topk]
+  // topk_weights [num_tokens, topk]
+  // M = min(num_tokens, CHUNK_SIZE)
+  // N = inter_size * 2
+  // intermediate_cache1 [M, topk, N]
+  // intermediate_cache2 [M * topk, N // 2]
+  // intermediate_cache3 [M, topk, hidden_size]
+  // expert_map [num_experts]
 
-  // debug_index++;
+  // a1_q, a2_q: FP8  需要将 FP16 输入量化成 FP8 + FLOAT32,这两个是两个对应空间
+  int expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
+  int total_num_experts = num_experts * expert_para_size;
   if (use_grouped_topk) {
-    InvokeGroupedTopk<T>(gating_output, topk_weights_ptr, topk_ids_ptr, num_tokens, num_experts, topk, renormalize,
-                         num_expert_group, topk_group, scoring_func_, e_bias, routed_scaling_factor, rank, stream);
+    InvokeGroupedTopk<T>(gating_output, topk_weights_ptr, topk_ids_ptr, num_tokens, total_num_experts, topk,
+                         renormalize, num_expert_group, topk_group, scoring_func_, e_bias, routed_scaling_factor, rank,
+                         stream);
   } else {
     // 需要对非group的做优化，目前直接复用
-    InvokeGroupedTopk<T>(gating_output, topk_weights_ptr, topk_ids_ptr, num_tokens, num_experts, topk, renormalize,
-                         num_expert_group, topk_group, scoring_func_, e_bias, routed_scaling_factor, rank, stream);
+    InvokeGroupedTopk<T>(gating_output, topk_weights_ptr, topk_ids_ptr, num_tokens, total_num_experts, topk,
+                         renormalize, num_expert_group, topk_group, scoring_func_, e_bias, routed_scaling_factor, rank,
+                         stream);
   }
 
   // fused_experts_impl
@@ -2471,7 +2486,6 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     }
   }
   auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
-
   for (int i = 0; i < chunk_times; ++i) {
     // curr_hidden_states [tokens_in_chunk, hidden_size]
     // curr_interm_cache1 [tokens_in_chunk, topk, inter_size * 2]
@@ -2495,7 +2509,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     sorted_ids.fill_(numel);
     int max_num_m_blocks = (max_num_tokens_padded + block_size - 1) / block_size;
     torch::Tensor expert_ids = torch::empty({max_num_m_blocks}, int32_options);
-    expert_ids.fill_(0);
+    expert_ids.fill_(-1);
     torch::Tensor num_tokens_post_pad = torch::empty({1}, int32_options);
     if (num_experts >= 224) {
       torch::Tensor cumsum = torch::zeros({num_experts + 1}, int32_options);
@@ -2510,22 +2524,18 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
       }
     } else {
       // https://github.com/vllm-project/vllm/blob/185cc19f922a29868bf62e4f2674c763df36c8b5/csrc/moe/moe_align_sum_kernels.cu#L296
+      int num_thread = 256;
+      int total_experts_num = num_experts * expert_para_size;
       int device_max_shared_mem;
       CUDA_CHECK_LAST_ERROR(
           cudaDeviceGetAttribute(&device_max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, rank));
-      int num_thread = std::max(num_experts, /* WARP_SIZE */ 32);
-      int shared_mem_i32 = ((num_thread + 1) * num_experts + (num_experts + 1)) * sizeof(int32_t);
-      int shared_mem_i16 = ((num_thread + 1) * num_experts) * sizeof(uint16_t) + (num_experts + 1) * sizeof(int32_t);
-      if (shared_mem_i32 < device_max_shared_mem) {
-        llm_kernels::nvidia::InvokeMoeAlignBlockSize<int32_t, int32_t>(
+      int shared_mem =
+          ((num_thread + 2) * total_experts_num) * sizeof(uint16_t) + (total_experts_num + 1) * sizeof(int32_t);
+      if (shared_mem < device_max_shared_mem) {
+        llm_kernels::nvidia::InvokeMoeAlignBlockSize<int32_t, uint16_t, UseExpertParallel>(
             reinterpret_cast<int32_t*>(curr_topk_ids), sorted_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),
-            num_tokens_post_pad.data_ptr<int32_t>(), num_thread, shared_mem_i32, num_experts, block_size, numel,
-            stream);
-      } else if (shared_mem_i16 < device_max_shared_mem && numel <= 65535) {
-        llm_kernels::nvidia::InvokeMoeAlignBlockSize<int32_t, uint16_t>(
-            reinterpret_cast<int32_t*>(curr_topk_ids), sorted_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),
-            num_tokens_post_pad.data_ptr<int32_t>(), num_thread, shared_mem_i16, num_experts, block_size, numel,
-            stream);
+            num_tokens_post_pad.data_ptr<int32_t>(), expert_map, topk, num_thread, shared_mem, num_experts, block_size,
+            numel, stream);
       } else {
         torch::Tensor token_cnts_buffer = torch::empty({(num_experts + 1) * num_experts}, int32_options);
         torch::Tensor cumsum_buffer = torch::empty({num_experts + 1}, int32_options);
@@ -2544,9 +2554,10 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                 max_num_tokens_padded, config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16,
                                 block_shape, stream);
     size_t elements_num = static_cast<size_t>(tokens_in_chunk) * topk * inter_size * 2;
-    llm_kernels::nvidia::InvokeSiluAndMul<T>(reinterpret_cast<const T*>(curr_intermediate_cache1),
-                                             reinterpret_cast<T*>(curr_intermediate_cache2), elements_num, inter_size,
-                                             stream);
+    llm_kernels::nvidia::InvokeSiluAndMul<T, UseExpertParallel>(
+        reinterpret_cast<const T*>(curr_intermediate_cache1), reinterpret_cast<T*>(curr_intermediate_cache2),
+        reinterpret_cast<const int*>(curr_topk_ids), reinterpret_cast<const int*>(expert_map), num_experts,
+        elements_num, inter_size, stream);
 
     InvokeFusedMoeKernelFunc<T>(curr_intermediate_cache2, w2, curr_intermediate_cache3, a2_q, a2_scale, w2_scale, w2_zp,
                                 curr_topk_weights, curr_topk_ids, sorted_ids.data_ptr<int32_t>(),
@@ -2556,14 +2567,26 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                 block_shape, stream);
 
     void* curr_out_hidden_states = output_hidden_states + sizeof(T) * chunk_size * hidden_size * i;
-    llm_kernels::nvidia::InvokeMoeSum<T>(intermediate_cache3, curr_out_hidden_states, tokens_in_chunk, hidden_size,
-                                         topk, stream);
+    llm_kernels::nvidia::InvokeMoeSum<T, UseExpertParallel>(intermediate_cache3, curr_out_hidden_states, curr_topk_ids,
+                                                            expert_map, tokens_in_chunk, num_experts, topk, hidden_size,
+                                                            stream);
+
+    debug_index += 1;
   }
 }
 
 #define FUSEDMOE(T)                                                                                                  \
-  template void InvokeFusedMoe<T>(                                                                                   \
-      void* hidden_states, void* w1, void* w2, void* gating_output, int topk, bool renormalize,                      \
+  template void InvokeFusedMoe<T, true>(                                                                             \
+      void* hidden_states, void* w1, void* w2, void* gating_output, int* expert_map, int topk, bool renormalize,     \
+      const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk, int num_expert_group,     \
+      int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16, bool use_int4_w4a16, bool is_marlin, bool use_triton,  \
+      void* w1_scale, void* w2_scale, void* w1_zp, void* w2_zp, void* a1_q, void* a2_q, void* a1_scale,              \
+      void* a2_scale, std::vector<int> block_shape, void* topk_weights_ptr, void* topk_ids_ptr,                      \
+      float routed_scaling_factor, void* output_hidden_states, void* intermediate_cache1, void* intermediate_cache2, \
+      void* intermediate_cache3, int num_tokens, int num_experts, int hidden_size, int inter_size, int rank,         \
+      cudaStream_t stream);                                                                                          \
+  template void InvokeFusedMoe<T, false>(                                                                            \
+      void* hidden_states, void* w1, void* w2, void* gating_output, int* expert_map, int topk, bool renormalize,     \
       const std::string& scoring_func_, void* e_bias, bool inplace, bool use_grouped_topk, int num_expert_group,     \
       int topk_group, bool use_fp8_w8a8, bool use_int8_w8a16, bool use_int4_w4a16, bool is_marlin, bool use_triton,  \
       void* w1_scale, void* w2_scale, void* w1_zp, void* w2_zp, void* a1_q, void* a2_q, void* a1_scale,              \

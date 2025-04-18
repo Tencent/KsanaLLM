@@ -33,9 +33,10 @@ void InvokeMoeAlignBlockSizeGlobalMem(T* topk_ids, int32_t* sorted_token_ids, in
                                       const int32_t num_experts, const int32_t block_size, const size_t numel,
                                       int32_t* tokens_cnts, int32_t* cumsum, const cudaStream_t& stream);
 
-template <typename T, typename TOKEN_CNTS_T>
+template <typename T, typename TOKEN_CNTS_T, bool UseExpertParallel>
 void InvokeMoeAlignBlockSize(T* topk_ids, int32_t* sorted_token_ids, int32_t* experts_ids,
-                             int32_t* total_tokens_post_pad, const int32_t num_thread, const int32_t shared_mem,
+                             int32_t* total_tokens_post_pad, const int32_t* expert_map,
+                             const int32_t topk, const int32_t num_thread, const int32_t shared_mem,
                              const int32_t num_experts, const int32_t block_size, const size_t numel,
                              const cudaStream_t& stream);
 
@@ -56,17 +57,22 @@ template <typename T>
 void InvokeDynamicScaledFP8Quant(const T* input, float* scale, void* output, const int num_tokens, const int num_elems,
                                  const cudaStream_t& stream);
 
-template <typename T>
-void InvokeMoeSum(void* input,   // [num_tokens, topk, hidden_size]
-                  void* output,  // [num_tokens, hidden_size]
-                  int num_tokens, int hidden_size, int topk, const cudaStream_t& stream);
+template <typename T, bool UseExpertParallel>
+void InvokeMoeSum(void* input,      // [num_tokens, topk, hidden_size]
+                   void* output,     // [num_tokens, hidden_size]
+                   void* topk_ids,   // [..., topk]
+                   int* expert_map,  // [expert_nums]
+                   int num_tokens, const int num_experts, int topk, int hidden_size, const cudaStream_t& stream);
 
-template <typename T>
-void InvokeSiluAndMul(const T* input, T* output, size_t elements_num, size_t inter_size, const cudaStream_t& stream);
+template <typename T, bool UseExpertParallel>
+void InvokeSiluAndMul(const T* input, T* output, const int* topk_ids, const int* expert_map, int num_experts,
+                      size_t elements_num, size_t inter_size, const cudaStream_t& stream);
 
 template <typename T>
 void InvokeWeightDequant(const uint8_t* x, const float* s, T* output, int M, int N, int block_size,
                          const cudaStream_t& stream);
+
+void InvokeMapExpertIds(const int* expert_map, int* expert_ids, int total_num);
 
 }  // namespace nvidia
 }  // namespace llm_kernels

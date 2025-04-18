@@ -70,6 +70,8 @@ class CommonWeight : public BaseWeight {
 
   std::string model_path_ = "";
   int tensor_para_size_ = 1;
+  int expert_para_size_ = 1;
+
   std::string model_name_ = "";
   DataType weight_data_type_ = TYPE_FP16;
   DataType moe_weight_data_type_ = TYPE_FP16;
