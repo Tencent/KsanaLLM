@@ -11,12 +11,8 @@ LayerProgressTracker::LayerProgressTracker() : monitor_thread_running_(false) {}
 LayerProgressTracker::~LayerProgressTracker() { Cleanup(); }
 
 void LayerProgressTracker::Initialize(int max_devices, int max_layers) {
+  Cleanup();
   std::lock_guard<std::mutex> lock(mutex_);
-
-  // 如果已经初始化，先清理
-  if (!events_map_.empty()) {
-    Cleanup();
-  }
 
   // 为每个设备的每一层创建 event
   for (int device_id = 0; device_id < max_devices; ++device_id) {

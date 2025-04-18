@@ -48,6 +48,9 @@ TEST_F(LayerProgressTrackerTest, InitializeAndCleanup) {
   // 再次初始化，确保可以重复初始化
   tracker.Initialize(2, 2);
 
+  // 再次初始化，确保可以多次重复初始化
+  tracker.Initialize(2, 3);
+
   // 最后清理
   tracker.Cleanup();
 }
