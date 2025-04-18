@@ -37,10 +37,13 @@ void HunyuanLargeWeight<T>::ProcessWeights() {
 
   // Permute q_proj Weight
   if (num_layers > 1) {
-    tensor_manager_->CreateTensorWithSameShape("model.layers.1.self_attn.q_proj.weight", "empty_q_proj_tensor");
-    Tensor& last_q_proj_tensor = weights_map_["empty_q_proj_tensor"];
-    PermuteQueryWeight(last_q_proj_tensor, num_layers);
-    weights_map_.erase("empty_q_proj_tensor");
+    DataType dt = weights_map_["model.layers.1.self_attn.q_proj.weight"].dtype;
+    if (dt == TYPE_FP16 || dt == TYPE_BF16) {
+      tensor_manager_->CreateTensorWithSameShape("model.layers.1.self_attn.q_proj.weight", "empty_q_proj_tensor");
+      Tensor& last_q_proj_tensor = weights_map_["empty_q_proj_tensor"];
+      PermuteQueryWeight(last_q_proj_tensor, num_layers);
+      weights_map_.erase("empty_q_proj_tensor");
+    }
   }
 
   CommonWeight<T>::ProcessWeights();

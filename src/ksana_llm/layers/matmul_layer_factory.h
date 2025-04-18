@@ -8,6 +8,7 @@
 #include "ksana_llm/layers/blockwise_matmul_layer.h"
 #include "ksana_llm/layers/cutlass_matmul_layer.h"
 #include "ksana_llm/layers/fp8_matmul_layer.h"
+#include "ksana_llm/layers/fp8_moe_layer.h"
 #include "ksana_llm/layers/machete_matmul_layer.h"
 #include "ksana_llm/layers/marlin_matmul_layer.h"
 #include "ksana_llm/layers/matmul_layer.h"
@@ -83,6 +84,16 @@ class MatMulLayerFactory {
         &MatMulLayerFactory<T>::BuildLayer<BlockwiseMatMulLayer<T>>;
     builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<BlockwiseMatMulLayer<T>>;
+    if (model_config_.is_moe) {
+      if constexpr (!std::is_same_v<T, float>) {
+        builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, MOE_QUANT_FP8_E4M3, NONE_QUANT}] =
+            &MatMulLayerFactory<T>::BuildLayer<Fp8MoeLayer<T, fp8e4m3>>;
+        builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, MOE_QUANT_FP8_E4M3, NONE_QUANT}] =
+            &MatMulLayerFactory<T>::BuildLayer<Fp8MoeLayer<T, fp8e4m3>>;
+        builder_map_[{TYPE_FP8_E4M3, TYPE_BF16, TYPE_BF16, MOE_QUANT_FP8_E4M3, NONE_QUANT}] =
+            &MatMulLayerFactory<T>::BuildLayer<Fp8MoeLayer<T, fp8e4m3>>;
+      }
+    }
 #endif
   }
 
@@ -198,9 +209,13 @@ class MatMulLayerFactory {
           "Moe Weights Load Error: down_experts dtype {} and up_gate_experts dtype {} should have same dtype",
           down_weight_type, weight_type));
     }
-    if (weight_type == TYPE_FP8_E4M3 && model_config_.quant_config.is_fp8_blockwise) {
-      return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, moe_matmul_param, MOE_QUANT_BLOCK_FP8_E4M3,
-                         NONE_QUANT);
+    if (weight_type == TYPE_FP8_E4M3) {
+      if (model_config_.quant_config.is_fp8_blockwise) {
+        return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, moe_matmul_param, MOE_QUANT_BLOCK_FP8_E4M3,
+                           NONE_QUANT);
+      } else {
+        return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_FP8_E4M3, NONE_QUANT);
+      }
     }
     return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_NONE, NONE_QUANT);
   }

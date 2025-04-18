@@ -72,10 +72,16 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     DataType weight_data_type = weights_loader->GetTensorDataType(weight_name);
     std::vector<size_t> weight_shape = weights_loader->GetTensorShape(weight_name);
 #ifdef ENABLE_FP8
-    if (quant_weight_solver_->LoadMoeFp8E4m3BlockWiseScale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
+    if (model_config_.quant_config.is_fp8_blockwise &&
+        quant_weight_solver_->LoadMoeFp8E4m3BlockWiseScale(tensor_name, weight_shape, weight_data_type, weight_ptr)) {
       continue;
     }
 #endif
+    if (model_config_.quant_config.method == QUANT_FP8_E4M3 && tensor_name.find("input_scale") != std::string::npos ||
+        tensor_name.find("weight_scale") != std::string::npos) {
+      continue;
+    }
+
     if (tensor_name.find(".experts.") != std::string::npos) {
       int layer_idx, expert_idx;
       STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name, layer_idx, expert_idx));
@@ -246,10 +252,20 @@ void CommonMoeWeight<T>::ProcessWeights() {
 #else
       KLLM_THROW("Device not support Fp8");
 #endif
+    } else if (model_config_.quant_config.method == QUANT_FP8_E4M3 &&
+               model_config_.quant_config.is_checkpoint_fp8_serialized) {
+      int num_layer = model_config_.num_layer;
+      int num_experts = model_config_.moe_config.num_experts;
+#ifdef ENABLE_FP8
+      quant_weight_solver_->BindFp8E4m3ScaleOfMoeWeight(num_experts);
+#else
+      KLLM_THROW("Device not support Fp8");
+#endif
     } else {
       ConvertShareMLPWeight(false);
     }
   }
+  StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
 }
 
 template class CommonMoeWeight<float>;

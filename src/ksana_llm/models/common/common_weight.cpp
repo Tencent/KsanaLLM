@@ -598,7 +598,7 @@ Status CommonWeight<T>::ReshapeQkvTensor() {
 }
 
 template <typename T>
-Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, int vocab_size) {
+Status CommonWeight<T>::ConvertQkvTensor() {
   SetDevice(rank_);
   // deepseek use MLA, it doesn't have qkv_tensor
   if (!model_config_.use_mla) {
@@ -617,24 +617,38 @@ Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, in
     Tensor& q_in_tensor = weights_map_["empty_q_in_tensor"];
     Tensor& q_out_tensor = weights_map_["empty_q_out_tensor"];
     STATUS_CHECK_RETURN(PermuteQKVWeight(last_qkv_tensor, q_in_tensor, q_out_tensor));
+    weights_map_.erase("empty_qkv_tensor");
+    weights_map_.erase("empty_q_in_tensor");
+    weights_map_.erase("empty_q_out_tensor");
   }
+  return Status();
+}
 
-  // permute gate_proj, up_proj, down_proj: permute(1, 0)
-  if (!model_config_.is_moe || !required_layer_idx_.dense.empty()) {
-    ConvertMLPWeight(false);
-  }
-
+template <typename T>
+Status CommonWeight<T>::ConvertOprojTensor() {
   // permute o_proj: permute(1, 0)
   tensor_manager_->CreateTensorWithSameShape(
       "model.layers." + std::to_string(pipeline_config_.lower_layer_idx) + ".self_attn.o_proj.weight",
       "empty_o_proj_tensor");
   Tensor& last_o_proj_tensor = weights_map_["empty_o_proj_tensor"];
   STATUS_CHECK_RETURN(PermuteOutputProjectWeight(last_o_proj_tensor));
-
-  weights_map_.erase("empty_qkv_tensor");
-  weights_map_.erase("empty_q_in_tensor");
-  weights_map_.erase("empty_q_out_tensor");
   weights_map_.erase("empty_o_proj_tensor");
+  return Status();
+}
+
+template <typename T>
+Status CommonWeight<T>::ConvertCommonTensor(int hidden_units, int inter_size, int vocab_size) {
+  SetDevice(rank_);
+
+  // permute qkv_tensor: permute((2, 0, 1))
+  ConvertQkvTensor();
+
+  // permute gate_proj, up_proj, down_proj: permute(1, 0)
+  if (!model_config_.is_moe || !required_layer_idx_.dense.empty()) {
+    ConvertMLPWeight(false);
+  }
+
+  ConvertOprojTensor();
 
   ConvertLmheadTensor();
   return Status();
@@ -708,9 +722,18 @@ void CommonWeight<T>::ProcessWeights() {
              (model_config_.quant_config.method == QUANT_FP8_E4M3 ||
               model_config_.quant_config.method == QUANT_BLOCK_FP8_E4M3) &&
              model_config_.quant_config.is_checkpoint_fp8_serialized) {
-    ReshapeQkvTensor();
     ConvertLmheadTensor();
     ConvertNextnProjTensor();
+    if (weights_map_.find("model.layers.0.self_attn.o_proj.weight") != weights_map_.end() &&
+        weights_map_["model.layers.0.self_attn.o_proj.weight"].dtype != TYPE_FP8_E4M3) {
+      ConvertOprojTensor();
+    }
+    if (weights_map_.find("model.layers.0.self_attn.query_key_value.weight") != weights_map_.end() &&
+        weights_map_["model.layers.0.self_attn.query_key_value.weight"].dtype != TYPE_FP8_E4M3) {
+      ConvertQkvTensor();
+    } else {
+      ReshapeQkvTensor();
+    }
   } else {  // roll back to common weight slover
     ConvertCommonTensor(hidden_units, inter_size, vocab_size);
   }

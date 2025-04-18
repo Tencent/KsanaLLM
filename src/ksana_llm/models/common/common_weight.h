@@ -37,6 +37,9 @@ class CommonWeight : public BaseWeight {
   Status ConvertLmheadTensor();
   Status ConvertNextnProjTensor();
 
+  Status ConvertOprojTensor();
+  Status ConvertQkvTensor();
+
   Status GetModelInfo(const ModelConfig& model_config);
 
   std::string ConcatLayerName(std::string layer_flag, int& layer_index, bool is_bias = false);

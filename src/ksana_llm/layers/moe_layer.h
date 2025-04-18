@@ -31,7 +31,7 @@ class MoeLayer : public BaseLayer {
 
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
 
- private:
+ protected:
   MoeScaleNormMode moe_scale_norm_mode_;
   size_t max_ws_bytes_;
   size_t max_token_num_;

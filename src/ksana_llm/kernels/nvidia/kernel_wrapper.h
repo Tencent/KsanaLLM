@@ -87,23 +87,26 @@ torch::ScalarType GetTorchDataType();
 
 DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type);
 
-template <typename T>
+c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
+
+template <typename T, typename WT, typename OT>
 void GetMoeGemmWorkspaceSize(size_t token_num, size_t expert_num, size_t expert_hidden_size, size_t expert_inter_size,
                              size_t expert_topk, int tp_size, int rank, bool use_lora, size_t& ws_bytes);
 
-template <typename T>
-size_t InvokeMoeGemmConfigProfile();
+template <typename T, typename WT, typename OT>
+size_t InvokeMoeGemmConfigProfile(bool is_fp8 = false);
 
-template <typename T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode NT>
-void InvokeMoeCutlassGemm(void const* input_activations_void, void* gating_output, void const* fc1_expert_weights_void,
-                          void const* fc2_expert_weights_void, void* e_score_correction_bias_void,
-                          int64_t const num_rows, int64_t const hidden_size, int64_t const inter_size,
-                          int const num_experts, int const topk, char* workspace_ptr, void* final_output_void,
-                          void* token_topk_final_scales_void, int* expanded_source_row_to_expanded_dest_row,
-                          int* expert_for_source_row, int tp_size, int rank, bool use_lora, size_t best_config_index,
-                          bool use_vllm_moe_, uint32_t num_expert_group_, uint32_t expert_groups_topk_,
-                          const std::string& scoring_func_, const std::string& topk_method_, bool norm_topk_prob_,
-                          float routed_scaling_factor_, bool use_e_score_correction_bias_, cudaStream_t stream);
+template <typename T, typename WT, typename OT, llm_kernels::nvidia::MOEExpertScaleNormalizationMode NT>
+void InvokeMoeCutlassGemm(void const* input_activations, void* gating_output, void const* fc1_expert_weights,
+                          void const* fc2_expert_weights, void* e_score_correction_bias, int64_t const num_rows,
+                          int64_t const hidden_size, int64_t const inter_size, int const num_experts, int const topk,
+                          char* workspace_ptr, void* final_output, void* token_topk_final_scales,
+                          int* expanded_source_row_to_expanded_dest_row, int* expert_for_source_row, int tp_size,
+                          int rank, bool use_lora, size_t best_config_index, bool use_vllm_moe_,
+                          uint32_t num_expert_group_, uint32_t expert_groups_topk_, const std::string& scoring_func_,
+                          const std::string& topk_method_, bool norm_topk_prob_, float routed_scaling_factor_,
+                          bool use_e_score_correction_bias_, cudaStream_t stream, bool is_fp8 = false,
+                          void const* scale1 = nullptr, void const* scale2 = nullptr, void const* scale3 = nullptr);
 
 template <typename T, llm_kernels::nvidia::WeightType WT>
 void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_t& ws_bytes);
@@ -228,6 +231,8 @@ template <typename T>
 void Mul(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank);
 // c = Mul(a, b)
 void Mul(float* a, float* b, float* c, int n, int device_rank);
+void Reciprocal(float* out, float* in, int n, int device_rank);
+void Max(float* out, float* a, float* b, int n, int device_rank);
 
 void CalcLogprobs(float* logits, float* temperatures, int vocab_size, int bs, int logprobs_num, float* logprobs,
                   int64_t* token_ids);

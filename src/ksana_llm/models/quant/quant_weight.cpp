@@ -56,23 +56,22 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   expert_para_size_ = model_config.expert_para_size;
   weight_data_type_ = model_config.weight_data_type;
 
-  PipelineConfig pipeline_config;
-  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
+  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
   // extract required layer idx
-  for (auto idx = pipeline_config.lower_layer_idx; idx <= pipeline_config.upper_layer_idx; ++idx) {
+  for (auto idx = pipeline_config_.lower_layer_idx; idx <= pipeline_config_.upper_layer_idx; ++idx) {
     required_layer_idx_.all.emplace(idx);
   }
-  KLLM_LOG_INFO << "QuantWeight IsChief:" << context_->IsChief() << ", layer:[" << pipeline_config.lower_layer_idx
-                << ", " << pipeline_config.upper_layer_idx << "].";
+  KLLM_LOG_INFO << "QuantWeight IsChief:" << context_->IsChief() << ", layer:[" << pipeline_config_.lower_layer_idx
+                << ", " << pipeline_config_.upper_layer_idx << "].";
 
   // add nextn predict layers
-  if (static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
-    for (auto idx = pipeline_config.lower_nextn_layer_idx; idx <= pipeline_config.upper_nextn_layer_idx; ++idx) {
+  if (static_cast<int>(pipeline_config_.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
+    for (auto idx = pipeline_config_.lower_nextn_layer_idx; idx <= pipeline_config_.upper_nextn_layer_idx; ++idx) {
       required_layer_idx_.all.emplace(idx);
     }
     KLLM_LOG_INFO << "QuantWeight IsChief:" << context_->IsChief() << ", nextn layer:["
-                  << pipeline_config.lower_nextn_layer_idx << ", " << pipeline_config.upper_nextn_layer_idx << "].";
+                  << pipeline_config_.lower_nextn_layer_idx << ", " << pipeline_config_.upper_nextn_layer_idx << "].";
   }
 
   // extract dense and moe layer idx
@@ -1192,7 +1191,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             weights_map_[dequant_vhead_weight_name].shape[1], rank_);
       weights_map_.erase(dequant_vhead_weight_name);
     }  // end if
-  }    // end for loop
+  }  // end for loop
   return Status();
 }
 #  endif
@@ -1217,6 +1216,11 @@ template <typename T>
 Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
+    KLLM_LOG_DEBUG << "Try to bind scales to weight " << weight_name;
+    if (weights_map_.find(weight_name) == weights_map_.end()) {
+      KLLM_LOG_DEBUG << "weight " << weight_name << " not found, continue.";
+      continue;
+    }
     std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale";
     std::string input_scale_name = "model.layers." + std::to_string(layer_idx) + name + "input_scale";
     if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
@@ -1227,7 +1231,7 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
       // KLLM_LOG_DEBUG << "Binding " << input_scale_name << " to " << weight_name;
       weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
     }
-    if (weights_map_.find(weight_scale_name) == weights_map_.end()) {
+    if ((name == ".mlp.up_proj.") && (weights_map_.find(weight_scale_name) == weights_map_.end())) {
       std::string gate_name = ".mlp.gate_proj.";
       std::string gate_weight_scale_name = "model.layers." + std::to_string(layer_idx) + gate_name + "weight_scale";
       std::string gate_input_scale_name = "model.layers." + std::to_string(layer_idx) + gate_name + "input_scale";
@@ -1438,6 +1442,190 @@ Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_
 
   return weights_map_[weight_name];
 }
+
+template <typename T>
+Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
+  SetDevice(rank_);
+  std::vector<std::string> names = {".self_attn.q_proj.", ".mlp.shared_expert.gate_proj.",
+                                    ".mlp.shared_expert.up_proj.", ".mlp.shared_expert.down_proj."};
+  for (int idx = 0; idx < num_experts; idx++) {
+    names.push_back(".mlp.experts." + std::to_string(idx) + ".gate_proj.");
+    names.push_back(".mlp.experts." + std::to_string(idx) + ".up_proj.");
+    names.push_back(".mlp.experts." + std::to_string(idx) + ".down_proj.");
+  }
+  for (auto name : names) {
+    BindFp8E4m3ScaleOfProjWeight(name);
+  }
+  KLLM_LOG_DEBUG << "BindFp8E4m3ScaleOfMoeWeight";
+  // down_proj.input_scale = max([down_proj.idx.input_scale for idx in range(0, num_experts)])
+  for (const auto layer_idx : required_layer_idx_.all) {
+    std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
+    std::string name = prefix + "down_proj.";
+    std::string weight_name = name + "weight";
+    std::string input_scale_name = name + "input_scale";
+    float* down_input_scale = nullptr;
+    for (int idx = 0; idx < num_experts; ++idx) {
+      KLLM_LOG_DEBUG << "Build " << input_scale_name << " layer " << layer_idx << " expert " << idx;
+      std::string down_idx_input_scale_name = prefix + std::to_string(idx) + ".down_proj.input_scale";
+      if (weights_map_.find(down_idx_input_scale_name) == weights_map_.end()) {
+        // model is dynamic quantization, no input_scale
+        break;
+      }
+      float* down_idx_input_scale = static_cast<float*>(weights_map_[down_idx_input_scale_name].GetPtr<void>());
+      if (idx == 0) {
+        tensor_manager_->AddWeightTensor(input_scale_name, {1}, weights_map_[down_idx_input_scale_name].dtype);
+        down_input_scale = static_cast<float*>(weights_map_[input_scale_name].GetPtr<void>());
+        MemcpyAsync(down_input_scale, down_idx_input_scale, sizeof(float), MEMCPY_DEVICE_TO_DEVICE,
+                    context_->GetMemoryManageStreams()[rank_]);
+      } else {
+        Max(down_input_scale, down_input_scale, down_idx_input_scale, 1, rank_);
+      }
+    }
+    if (weights_map_.find(input_scale_name) != weights_map_.end()) {
+      KLLM_LOG_DEBUG << "Binding " << input_scale_name << " to " << weight_name;
+      weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
+    }
+  }
+  // down_proj.weight_scale = [(down_proj.input_scale * down_proj.idx.weight_scale)
+  //                           for idx in range(0, num_experts)]
+  for (const auto layer_idx : required_layer_idx_.all) {
+    std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
+    std::string name = prefix + "down_proj.";
+    std::string weight_name = name + "weight";
+    std::string weight_scale_name = name + "weight_scale";
+    std::string input_scale_name = name + "input_scale";
+    float* down_input_scale = nullptr;
+    float* down_weight_scale = nullptr;
+    for (int idx = 0; idx < num_experts; ++idx) {
+      KLLM_LOG_DEBUG << "Build " << weight_scale_name << " layer " << layer_idx << " expert " << idx;
+      std::string down_idx_weight_scale_name = prefix + std::to_string(idx) + ".down_proj.weight_scale";
+      float* down_idx_weight_scale = static_cast<float*>(weights_map_[down_idx_weight_scale_name].GetPtr<void>());
+      if (idx == 0) {
+        tensor_manager_->AddWeightTensor(weight_scale_name, {static_cast<size_t>(num_experts)},
+                                         weights_map_[down_idx_weight_scale_name].dtype);
+        down_weight_scale = static_cast<float*>(weights_map_[weight_scale_name].GetPtr<void>());
+        if (weights_map_.find(input_scale_name) != weights_map_.end()) {
+          down_input_scale = static_cast<float*>(weights_map_[input_scale_name].GetPtr<void>());
+        }
+      }
+      if (down_input_scale != nullptr) {
+        Mul(down_input_scale, down_idx_weight_scale, down_weight_scale + idx, 1, rank_);
+      }
+    }
+    if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
+      KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
+      weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
+    }
+    // down_input_scale = 1 / down_input_scale
+    if (down_input_scale != nullptr) {
+      Reciprocal(down_input_scale, down_input_scale, 1, rank_);
+    }
+  }
+  // up_gate_proj.input_scale = max(max([up_proj.idx.input_scale for idx in range(0, num_experts)]),
+  //                                max([gate_proj.idx.input_scale for idx in range(0, num_experts)])
+  for (const auto layer_idx : required_layer_idx_.all) {
+    std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
+    std::string name = prefix + "up_gate_proj.";
+    std::string weight_name = name + "weight";
+    std::string input_scale_name = name + "input_scale";
+    float* up_gate_input_scale = nullptr;
+    for (int idx = 0; idx < num_experts; ++idx) {
+      KLLM_LOG_DEBUG << "Build " << input_scale_name << " layer " << layer_idx << " expert " << idx;
+      std::string up_idx_input_scale_name = prefix + std::to_string(idx) + ".up_proj.input_scale";
+      std::string gate_idx_input_scale_name = prefix + std::to_string(idx) + ".gate_proj.input_scale";
+      if (weights_map_.find(up_idx_input_scale_name) == weights_map_.end()) {
+        // model is dynamic quantization, no input_scale
+        break;
+      }
+      float* up_idx_input_scale = static_cast<float*>(weights_map_[up_idx_input_scale_name].GetPtr<void>());
+      float* gate_idx_input_scale = static_cast<float*>(weights_map_[gate_idx_input_scale_name].GetPtr<void>());
+      if (idx == 0) {
+        tensor_manager_->AddWeightTensor(input_scale_name, {1}, weights_map_[up_idx_input_scale_name].dtype);
+        up_gate_input_scale = static_cast<float*>(weights_map_[input_scale_name].GetPtr<void>());
+        Max(up_gate_input_scale, up_idx_input_scale, gate_idx_input_scale, 1, rank_);
+      } else {
+        Max(up_gate_input_scale, up_gate_input_scale, up_idx_input_scale, 1, rank_);
+        Max(up_gate_input_scale, up_gate_input_scale, gate_idx_input_scale, 1, rank_);
+      }
+    }
+    if (weights_map_.find(input_scale_name) != weights_map_.end()) {
+      KLLM_LOG_DEBUG << "Binding " << input_scale_name << " to " << weight_name;
+      weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
+    }
+  }
+  // up_gate_proj.weight_scale = [max(up_proj.idx.weight_scale, gate_proj.idx.weight_scale)
+  //                              for idx in range(0, num_experts)]
+  for (const auto layer_idx : required_layer_idx_.all) {
+    std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
+    std::string name = prefix + "up_gate_proj.";
+    std::string weight_name = name + "weight";
+    std::string weight_scale_name = name + "weight_scale";
+    float* up_gate_weight_scale = nullptr;
+    for (int idx = 0; idx < num_experts; ++idx) {
+      KLLM_LOG_DEBUG << "Build " << weight_scale_name << " layer " << layer_idx << " expert " << idx;
+      std::string up_idx_weight_scale_name = prefix + std::to_string(idx) + ".up_proj.weight_scale";
+      std::string gate_idx_weight_scale_name = prefix + std::to_string(idx) + ".gate_proj.weight_scale";
+      float* up_idx_weight_scale = static_cast<float*>(weights_map_[up_idx_weight_scale_name].GetPtr<void>());
+      float* gate_idx_weight_scale = static_cast<float*>(weights_map_[gate_idx_weight_scale_name].GetPtr<void>());
+      if (idx == 0) {
+        tensor_manager_->AddWeightTensor(weight_scale_name, {static_cast<size_t>(num_experts)},
+                                         weights_map_[up_idx_weight_scale_name].dtype);
+        up_gate_weight_scale = static_cast<float*>(weights_map_[weight_scale_name].GetPtr<void>());
+      }
+      Max(up_gate_weight_scale + idx, up_idx_weight_scale, gate_idx_weight_scale, 1, rank_);
+    }
+  }
+  // rescale up_gate_weight with up_gate_proj.weight_scale
+  for (const auto layer_idx : required_layer_idx_.all) {
+    std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
+    std::string name = prefix + "up_gate_proj.";
+    std::string weight_name = name + "weight";
+    std::string weight_scale_name = name + "weight_scale";
+    // [num_experts, moe_inter_size_per_rank * 2, hidden_units]
+    std::vector<size_t> up_gate_weight_shape = weights_map_[weight_name].shape;
+    void* up_gate_weight = weights_map_[weight_name].GetPtr<void>();
+    float* up_gate_weight_scale = static_cast<float*>(weights_map_[weight_scale_name].GetPtr<void>());
+    for (int idx = 0; idx < num_experts; ++idx) {
+      KLLM_LOG_DEBUG << name << " layer " << layer_idx << " expert " << idx;
+      std::string up_idx_weight_scale_name = prefix + std::to_string(idx) + ".up_proj.weight_scale";
+      std::string gate_idx_weight_scale_name = prefix + std::to_string(idx) + ".gate_proj.weight_scale";
+      float* up_idx_weight_scale = static_cast<float*>(weights_map_[up_idx_weight_scale_name].GetPtr<void>());
+      float* gate_idx_weight_scale = static_cast<float*>(weights_map_[gate_idx_weight_scale_name].GetPtr<void>());
+      int n = up_gate_weight_shape[1] / 2 * up_gate_weight_shape[2];
+      // up
+      void* up_idx_weight = up_gate_weight + idx * up_gate_weight_shape[1] * up_gate_weight_shape[2];
+      RescaleFp8E4m3(up_idx_weight, up_idx_weight, n, up_idx_weight_scale, up_gate_weight_scale + idx,
+                     context_->GetMemoryManageStreams()[rank_].Get());
+      // gate
+      void* gate_idx_weight = up_gate_weight + idx * up_gate_weight_shape[1] * up_gate_weight_shape[2] + n;
+      RescaleFp8E4m3(gate_idx_weight, gate_idx_weight, n, gate_idx_weight_scale, up_gate_weight_scale + idx,
+                     context_->GetMemoryManageStreams()[rank_].Get());
+    }
+  }
+  // up_gate_proj.weight_scale = [(up_gate_proj.input_scale * up_gate_proj.idx.weight_scale)
+  for (const auto layer_idx : required_layer_idx_.all) {
+    std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
+    std::string name = prefix + "up_gate_proj.";
+    std::string weight_name = name + "weight";
+    std::string weight_scale_name = name + "weight_scale";
+    std::string input_scale_name = name + "input_scale";
+    float* up_gate_weight_scale = static_cast<float*>(weights_map_[weight_scale_name].GetPtr<void>());
+    if (weights_map_.find(input_scale_name) != weights_map_.end()) {
+      float* up_gate_input_scale = static_cast<float*>(weights_map_[input_scale_name].GetPtr<void>());
+      for (int idx = 0; idx < num_experts; ++idx) {
+        KLLM_LOG_DEBUG << "scale " << weight_scale_name << " layer " << layer_idx << " expert " << idx;
+        Mul(up_gate_weight_scale + idx, up_gate_input_scale, up_gate_weight_scale + idx, 1, rank_);
+      }
+    }
+    if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
+      KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
+      weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
+    }
+  }
+
+  return Status();
+}
+
 #endif
 
 #ifdef ENABLE_CUDA

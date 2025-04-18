@@ -50,6 +50,10 @@ typedef half float16;
 #  ifdef ENABLE_BFLOAT16
 typedef __nv_bfloat16 bfloat16;
 #  endif
+#  ifdef ENABLE_FP8
+typedef __nv_fp8_e4m3 fp8e4m3;
+typedef __nv_fp8_e5m2 fp8e5m2;
+#  endif
 #elif defined(ENABLE_ACL)
 typedef aclFloat16 float16;
 #  ifdef ENABLE_BFLOAT16

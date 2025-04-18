@@ -1765,6 +1765,46 @@ __global__ void buildReverseMap(int* expanded_source_row_to_expanded_dest_row,
   }
 }
 
+template <class T, class WeightType, class OutputType, class ScaleBiasType, class Enable>
+std::vector<cutlass_extensions::CutlassGemmConfig>
+CutlassMoeFCRunner<T, WeightType, OutputType, ScaleBiasType, Enable>::getFilteredTactics(int sm, bool is_fp8) {
+  std::vector<cutlass_extensions::CutlassGemmConfig> tactics = this->getTactics();
+  if (sm == 89) {
+    // Filter some unsupported configs for L40S
+    auto it = std::remove_if(tactics.begin(), tactics.end(), [&](auto conf) {
+      using llm_kernels::nvidia::cutlass_extensions::CutlassTileConfig;
+      auto checks = std::vector{
+          // Fail for BF16/FP16
+          conf.tile_config == CutlassTileConfig::CtaShape128x128x64_WarpShape64x32x64,
+          conf.tile_config == CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64 && conf.stages == 4,
+          // Fail for FP8
+          is_fp8 && conf.tile_config == CutlassTileConfig::CtaShape16x256x128_WarpShape16x64x128 && conf.stages >= 3,
+      };
+
+      return std::any_of(checks.begin(), checks.end(), [](auto v) { return v; });
+    });
+    tactics.erase(it, tactics.end());
+  }
+
+  if (sm == 86) {
+    // Note(winminkong): some config pipeline test failed on A10, filter this config
+    auto it = std::remove_if(tactics.begin(), tactics.end(), [&](auto conf) {
+      using llm_kernels::nvidia::cutlass_extensions::CutlassTileConfig;
+      auto checks = std::vector{
+          // Fail for BF16/FP16
+          conf.tile_config == CutlassTileConfig::CtaShape64x128x64_WarpShape32x64x64 && conf.stages == 4,
+          conf.tile_config == CutlassTileConfig::CtaShape32x128x64_WarpShape32x32x64 && conf.stages >= 2,
+          conf.tile_config == CutlassTileConfig::CtaShape128x128x64_WarpShape64x32x64 && conf.stages >= 3,
+      };
+
+      return std::any_of(checks.begin(), checks.end(), [](auto v) { return v; });
+    });
+    tactics.erase(it, tactics.end());
+  }
+
+  return tactics;
+}
+
 // ==================== Variable batched GEMM specializations ==================================
 template class CutlassMoeFCRunner<float, float>;
 

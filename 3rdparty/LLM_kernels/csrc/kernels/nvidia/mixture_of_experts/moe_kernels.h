@@ -230,6 +230,8 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
     return RunnerType::getConfigs(sm);
   }
 
+  std::vector<cutlass_extensions::CutlassGemmConfig> getFilteredTactics(int sm, bool is_fp8);
+
   void runMoe(void const* input_activations, float const* gating_output, void const* fc1_expert_weights,
               void const* fc1_expert_biases, ActivationType fc1_activation_type, void const* fc2_expert_weights,
               void const* fc2_expert_biases, QuantParams quant_params, int64_t const num_rows,

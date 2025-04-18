@@ -45,8 +45,8 @@ inline size_t AlignAddress(size_t size) { return (size + 255) & (~255); }
 
 template <typename T>
 size_t MoeLayer<T>::GetWorkSpaceSize() {
-  GetMoeGemmWorkspaceSize<T>(max_token_num_, expert_num_, expert_hidden_size_, expert_inter_size_, expert_topk_,
-                             tp_size_, rank_, use_lora_, max_ws_bytes_);
+  GetMoeGemmWorkspaceSize<T, T, T>(max_token_num_, expert_num_, expert_hidden_size_, expert_inter_size_, expert_topk_,
+                                   tp_size_, rank_, use_lora_, max_ws_bytes_);
   if (use_vllm_moe_) {
     topk_weights_ptr_size = AlignAddress(max_token_num_ * expert_topk_ * sizeof(float));
     topk_ids_ptr_size = AlignAddress(max_token_num_ * expert_topk_ * sizeof(int64_t));
@@ -114,7 +114,7 @@ template <typename T>
 Status MoeLayer<T>::Preprocess(const ModelConfig& model_config_) {
   config_map_.resize(model_config_.max_batch_size + 1);
   for (size_t m = 1; m <= static_cast<size_t>(model_config_.max_batch_size); m++) {
-    size_t best_config_index = InvokeMoeGemmConfigProfile<T>();
+    size_t best_config_index = InvokeMoeGemmConfigProfile<T, T, T>();
     config_map_[m] = best_config_index;
   }
   return Status();
@@ -230,7 +230,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
   } else {
     // input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     if (moe_scale_norm_mode_ == MoeScaleNormMode::RE_NORM) {
-      InvokeMoeCutlassGemm<T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE>(
+      InvokeMoeCutlassGemm<T, T, T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE>(
           input_tensors[0].GetPtr<void>(), input_tensors[1].GetPtr<void>(), input_tensors[2].GetPtr<void>(),
           input_tensors[3].GetPtr<void>(), e_score_correction_bias_weight_void, num_tokens, expert_hidden_size_,
           expert_inter_size_, expert_num_, expert_topk_, static_cast<char*>(workspace_info_.workspace),
@@ -240,7 +240,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
           scoring_func_, topk_method_, norm_topk_prob_, routed_scaling_factor_, use_e_score_correction_bias_,
           context_->GetComputeStreams()[rank_].Get());
     } else if (moe_scale_norm_mode_ == MoeScaleNormMode::NO_NORM) {
-      InvokeMoeCutlassGemm<T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE>(
+      InvokeMoeCutlassGemm<T, T, T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE>(
           input_tensors[0].GetPtr<void>(), input_tensors[1].GetPtr<void>(), input_tensors[2].GetPtr<void>(),
           input_tensors[3].GetPtr<void>(), e_score_correction_bias_weight_void, num_tokens, expert_hidden_size_,
           expert_inter_size_, expert_num_, expert_topk_, static_cast<char*>(workspace_info_.workspace),

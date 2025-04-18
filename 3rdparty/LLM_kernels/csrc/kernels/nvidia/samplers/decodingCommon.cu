@@ -20,6 +20,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <float.h>
 #include <stdio.h>
 #include <cub/cub.cuh>
 #include "decodingCommon.h"

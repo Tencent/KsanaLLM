@@ -15,6 +15,7 @@
 #include <string>
 #include "test.h"
 
+#include "3rdparty/half/include/half.hpp"
 #include "cuda_fp16.h"
 #include "cuda_fp8.h"
 #include "cuda_runtime.h"
@@ -173,5 +174,78 @@ TEST_F(KernelWrapperTest, ScaleQuantizeFp8E4m3Test) {
     }
   }
 }
+#endif
+
+#ifdef ENABLE_CUDA
+TEST_F(KernelWrapperTest, MulTest) {
+  size_t n = 4;
+  std::vector<float> host_a(n, 2);
+  std::vector<float> host_b(n, 3);
+  std::vector<float> host_c(n, 0);
+  float* device_a;
+  float* device_b;
+  float* device_c;
+  CUDA_CHECK(cudaMalloc(&device_a, n * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&device_b, n * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&device_c, n * sizeof(float)));
+  CUDA_CHECK(cudaMemcpyAsync(device_a, host_a.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(device_b, host_b.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  Mul(device_a, device_b, device_c, n, device);
+  CUDA_CHECK(cudaMemcpyAsync(host_c.data(), device_c, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  for (int i = 0; i < n; ++i) {
+    EXPECT_EQ(host_c[i], host_a[i] * host_b[i]);
+  }
+  CUDA_CHECK(cudaFree(device_a));
+  CUDA_CHECK(cudaFree(device_b));
+  CUDA_CHECK(cudaFree(device_c));
+}
+
+TEST_F(KernelWrapperTest, ReciprocalTest) {
+  size_t n = 4;
+  std::vector<float> host_in(n, 2);
+  std::vector<float> host_out(n, 0);
+  float* device_in;
+  float* device_out;
+  CUDA_CHECK(cudaMalloc(&device_in, n * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&device_out, n * sizeof(float)));
+  CUDA_CHECK(cudaMemcpyAsync(device_in, host_in.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  Reciprocal(device_out, device_in, n, device);
+  CUDA_CHECK(cudaMemcpyAsync(host_out.data(), device_out, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  for (int i = 0; i < n; ++i) {
+    EXPECT_EQ(host_out[i], 1.0f / host_in[i]);
+  }
+  CUDA_CHECK(cudaFree(device_in));
+  CUDA_CHECK(cudaFree(device_out));
+}
+
+TEST_F(KernelWrapperTest, MaxTest) {
+  size_t n = 4;
+  std::vector<float> host_a(n, 2);
+  std::vector<float> host_b(n, 3);
+  std::vector<float> host_c(n, 0);
+  float* device_a;
+  float* device_b;
+  float* device_c;
+  CUDA_CHECK(cudaMalloc(&device_a, n * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&device_b, n * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&device_c, n * sizeof(float)));
+  CUDA_CHECK(cudaMemcpyAsync(device_a, host_a.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(device_b, host_b.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  Max(device_c, device_a, device_b, n, device);
+  CUDA_CHECK(cudaMemcpyAsync(host_c.data(), device_c, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  for (int i = 0; i < n; ++i) {
+    EXPECT_EQ(host_c[i], std::max(host_a[i], host_b[i]));
+  }
+  CUDA_CHECK(cudaFree(device_a));
+  CUDA_CHECK(cudaFree(device_b));
+  CUDA_CHECK(cudaFree(device_c));
+}
+
 #endif
 }  // namespace ksana_llm

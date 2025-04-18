@@ -31,6 +31,9 @@
 #  include "csrc/kernels/nvidia/cast/cast.h"
 #  include "csrc/kernels/nvidia/permute/permute.h"
 #  include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
+#  ifdef ENABLE_FP8
+#    include "ksana_llm/layers/fp8_moe_layer.h"
+#  endif
 #endif
 
 namespace ksana_llm {
@@ -920,6 +923,116 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
   // 有缓存，创建多次耗时不应该增加太多
   EXPECT_TRUE(2 * duration12.count() > duration23.count());
 
+#endif
+}
+
+TEST_F(LayerTest, Fp8MoeLayerTest) {
+#ifdef ENABLE_CUDA
+#  ifdef ENABLE_FP8
+  if (!context_->IsGemmFp8Supported()) {
+    return;
+  }
+  constexpr int kDeviceRank = 0;
+
+  // params
+  MoeScaleNormMode moe_scale_norm_mode = ksana_llm::MoeScaleNormMode::NO_NORM;
+  size_t max_token_num = 4096;
+  size_t expert_num = 4;
+  size_t expert_hidden_size = 1024;
+  size_t expert_inter_size = 2688;
+  size_t expert_topk = 1;
+  int tp_size = 1;
+  size_t group_size = 128;
+  size_t num_bits = 4;
+  int pack_factor = 32;
+  bool use_vllm_moe = false;
+  uint32_t num_expert_group = 1;
+  uint32_t expert_groups_topk = 1;
+  std::string scoring_func = "softmax";
+  std::string topk_method = "greedy";
+  bool norm_topk_prob = false;
+  float routed_scaling_factor = 1.0f;
+  bool use_e_score_correction_bias = false;
+  bool use_fp8_w8a8 = false;
+
+  std::vector<std::any> params;
+  params.push_back(moe_scale_norm_mode);
+  params.push_back(max_token_num);
+  params.push_back(expert_num);
+  params.push_back(expert_hidden_size);
+  params.push_back(expert_inter_size);
+  params.push_back(expert_topk);
+  params.push_back(tp_size);
+  params.push_back(use_vllm_moe);
+  params.push_back(num_expert_group);
+  params.push_back(expert_groups_topk);
+  params.push_back(scoring_func);
+  params.push_back(topk_method);
+  params.push_back(norm_topk_prob);
+  params.push_back(routed_scaling_factor);
+  params.push_back(use_e_score_correction_bias);
+  params.push_back(use_fp8_w8a8);
+  params.push_back(group_size);
+  params.push_back(num_bits);
+
+  // 初始化tensor
+  // input_tensors[0]:9:1024
+  // input_tensors[1]:4:4
+  // input_tensors[2]:4:5376:1024
+  // input_tensors[3]:4:1024:2688
+  // output_tensors[0]:9:1024
+  int num_tokens = 9;
+  std::vector<Tensor> scales(4);
+  std::vector<Tensor> inputs(4);
+  std::vector<Tensor> outputs(1);
+
+  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_hidden_size}, kDeviceRank);
+  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {expert_num, expert_num}, kDeviceRank);
+  inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
+                     {expert_num, expert_inter_size * 2, expert_hidden_size}, kDeviceRank);
+  inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
+                     {expert_num, expert_hidden_size, expert_inter_size}, kDeviceRank);
+
+  MemsetAsync(inputs[0].GetPtr<void>(), 0, inputs[0].GetTotalBytes(), context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemsetAsync(inputs[1].GetPtr<void>(), 0, inputs[1].GetTotalBytes(), context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemsetAsync(inputs[2].GetPtr<void>(), 0, inputs[2].GetTotalBytes(), context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemsetAsync(inputs[3].GetPtr<void>(), 0, inputs[3].GetTotalBytes(), context_->GetMemoryManageStreams()[kDeviceRank]);
+
+  scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
+  scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
+  scales[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
+  scales[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
+
+  float host_scale(1.0f);
+  MemcpyAsync(scales[0].GetPtr<void>(), &host_scale, sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemcpyAsync(scales[1].GetPtr<void>(), &host_scale, sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemcpyAsync(scales[2].GetPtr<void>(), &host_scale, sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  MemcpyAsync(scales[3].GetPtr<void>(), &host_scale, sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+
+  inputs[2].input_scales = &scales[0];
+  inputs[2].weight_scales = &scales[1];
+  inputs[3].input_scales = &scales[2];
+  inputs[3].weight_scales = &scales[3];
+
+  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_hidden_size}, kDeviceRank);
+
+  // 测试Forward
+  Fp8MoeLayer<half, __nv_fp8_e4m3> moe_layer = Fp8MoeLayer<half, __nv_fp8_e4m3>();
+  moe_layer.Init(params, context_, kDeviceRank);
+  size_t workspace_size = moe_layer.GetWorkSpaceSize();
+  Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {workspace_size}, kDeviceRank);
+  std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
+  moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+  moe_layer.Preprocess(model_config);
+  EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
+
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+#  endif
 #endif
 }
 

@@ -59,6 +59,9 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
   if (model_config.is_quant) {
     std::string quant_method = config_json["quantization_config"].at("quant_method");
     if (quant_method == "gptq") {
+      if (model_config.is_moe) {
+        KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", quant_method));
+      }
       model_config.quant_config.method = QUANT_GPTQ;
       model_config.quant_config.bits = config_json["quantization_config"].at("bits");
       model_config.quant_config.group_size = config_json["quantization_config"].at("group_size");
@@ -67,6 +70,9 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
                                    quant_method, model_config.quant_config.bits, model_config.quant_config.group_size,
                                    model_config.quant_config.desc_act);
     } else if (quant_method == "awq") {
+      if (model_config.is_moe) {
+        KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", quant_method));
+      }
       model_config.quant_config.method = QUANT_AWQ;
       model_config.quant_config.bits = config_json["quantization_config"].at("bits");
       model_config.quant_config.group_size = config_json["quantization_config"].at("group_size");
@@ -84,6 +90,10 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
         model_config.quant_config.weight_block_size =
             config_json["quantization_config"]["weight_block_size"].get<std::vector<size_t>>();
       }
+      if (model_config.is_moe && model_config.quant_config.is_fp8_blockwise == false &&
+          !model_config.quant_config.is_activation_scheme_static) {
+        KLLM_THROW(fmt::format("Not support dyanmic fp8 quant_method for moe model."));
+      }
       KLLM_LOG_INFO << fmt::format(
           "using quant model, quant method: {}, is_checkpoint_fp8_serialized: {}, "
           "is_activation_scheme_static: {}",
@@ -93,6 +103,9 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
       KLLM_THROW(fmt::format("Not support quant_method {}.", quant_method));
     }
   } else if (yaml_weight_quant_method != "auto") {
+    if (model_config.is_moe) {
+      KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", yaml_weight_quant_method));
+    }
     if (yaml_weight_quant_method == "fp8_e4m3") {
       // when quantization_config in config.json is null,
       // quant method is decided by quantization_config in yaml.

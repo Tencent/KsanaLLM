@@ -279,34 +279,46 @@ DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type) {
   return data_type;
 }
 
-template <typename T>
+template <typename T, typename WT, typename OT>
 void GetMoeGemmWorkspaceSize(size_t token_num, size_t expert_num, size_t expert_hidden_size, size_t expert_inter_size,
                              size_t expert_topk, int tp_size, int rank, bool use_lora, size_t& ws_bytes) {
-  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T>();
+  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T, WT, OT>();
   moe_gemm.GetWorkspaceSize(token_num, expert_num, expert_hidden_size, expert_inter_size, expert_topk, tp_size, rank,
                             use_lora, ws_bytes);
 }
-#define GET_MOE_GEMM_WORKSPACE_SIZE(T)                                                                          \
-  template void GetMoeGemmWorkspaceSize<T>(size_t token_num, size_t expert_num, size_t expert_hidden_size,      \
-                                           size_t expert_inter_size, size_t expert_topk, int tp_size, int rank, \
-                                           bool use_lora, size_t& ws_bytes)
-GET_MOE_GEMM_WORKSPACE_SIZE(float);
-GET_MOE_GEMM_WORKSPACE_SIZE(half);
+#define GET_MOE_GEMM_WORKSPACE_SIZE(T, WT, OT)                                                                     \
+  template void GetMoeGemmWorkspaceSize<T, WT, OT>(size_t token_num, size_t expert_num, size_t expert_hidden_size, \
+                                                   size_t expert_inter_size, size_t expert_topk, int tp_size,      \
+                                                   int rank, bool use_lora, size_t& ws_bytes)
+GET_MOE_GEMM_WORKSPACE_SIZE(float, float, float);
+GET_MOE_GEMM_WORKSPACE_SIZE(half, half, half);
+#ifdef ENABLE_FP8
+GET_MOE_GEMM_WORKSPACE_SIZE(__nv_fp8_e4m3, __nv_fp8_e4m3, half);
+#endif
 #ifdef ENABLE_BFLOAT16
-GET_MOE_GEMM_WORKSPACE_SIZE(__nv_bfloat16);
+GET_MOE_GEMM_WORKSPACE_SIZE(__nv_bfloat16, __nv_bfloat16, __nv_bfloat16);
+#  ifdef ENABLE_FP8
+GET_MOE_GEMM_WORKSPACE_SIZE(__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16);
+#  endif
 #endif
 #undef GET_MOE_GEMM_WORKSPACE_SIZE
 
-template <typename T>
-size_t InvokeMoeGemmConfigProfile() {
-  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T>();
-  return moe_gemm.GetBestConfigIndex();
+template <typename T, typename WT, typename OT>
+size_t InvokeMoeGemmConfigProfile(bool is_fp8) {
+  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T, WT, OT>();
+  return moe_gemm.GetBestConfigIndex(is_fp8);
 }
-#define INVOKE_MOE_GEMM_CONFIG_PROFILE(T) template size_t InvokeMoeGemmConfigProfile<T>()
-INVOKE_MOE_GEMM_CONFIG_PROFILE(float);
-INVOKE_MOE_GEMM_CONFIG_PROFILE(half);
+#define INVOKE_MOE_GEMM_CONFIG_PROFILE(T, WT, OT) template size_t InvokeMoeGemmConfigProfile<T, WT, OT>(bool is_fp8)
+INVOKE_MOE_GEMM_CONFIG_PROFILE(float, float, float);
+INVOKE_MOE_GEMM_CONFIG_PROFILE(half, half, half);
+#ifdef ENABLE_FP8
+INVOKE_MOE_GEMM_CONFIG_PROFILE(__nv_fp8_e4m3, __nv_fp8_e4m3, half);
+#endif
 #ifdef ENABLE_BFLOAT16
-INVOKE_MOE_GEMM_CONFIG_PROFILE(__nv_bfloat16);
+INVOKE_MOE_GEMM_CONFIG_PROFILE(__nv_bfloat16, __nv_bfloat16, __nv_bfloat16);
+#  ifdef ENABLE_FP8
+INVOKE_MOE_GEMM_CONFIG_PROFILE(__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16);
+#  endif
 #endif
 #undef INVOKE_MOE_GEMM_CONFIG_PROFILE
 
@@ -429,45 +441,62 @@ torch::Tensor compute_moe(torch::Tensor& input, torch::Tensor& moe_gate, torch::
   return total;
 }
 
-template <typename T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode NT>
-void InvokeMoeCutlassGemm(void const* input_activations_void, void* gating_output, void const* fc1_expert_weights_void,
-                          void const* fc2_expert_weights_void, void* e_score_correction_bias_void,
-                          int64_t const num_rows, int64_t const hidden_size, int64_t const inter_size,
-                          int const num_experts, int const topk, char* workspace_ptr, void* final_output_void,
-                          void* token_topk_final_scales_void, int* expanded_source_row_to_expanded_dest_row,
-                          int* expert_for_source_row, int tp_size, int rank, bool use_lora, size_t best_config_index,
-                          bool use_vllm_moe_, uint32_t num_expert_group_, uint32_t expert_groups_topk_,
-                          const std::string& scoring_func_, const std::string& topk_method_, bool norm_topk_prob_,
-                          float routed_scaling_factor_, bool use_e_score_correction_bias_, cudaStream_t stream) {
-  auto origin_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>());
+template <typename T, typename WT, typename OT, llm_kernels::nvidia::MOEExpertScaleNormalizationMode NT>
+void InvokeMoeCutlassGemm(void const* input_activations, void* gating_output, void const* fc1_expert_weights,
+                          void const* fc2_expert_weights, void* e_score_correction_bias, int64_t const num_rows,
+                          int64_t const hidden_size, int64_t const inter_size, int const num_experts, int const topk,
+                          char* workspace_ptr, void* final_output, void* token_topk_final_scales,
+                          int* expanded_source_row_to_expanded_dest_row, int* expert_for_source_row, int tp_size,
+                          int rank, bool use_lora, size_t best_config_index, bool use_vllm_moe_,
+                          uint32_t num_expert_group_, uint32_t expert_groups_topk_, const std::string& scoring_func_,
+                          const std::string& topk_method_, bool norm_topk_prob_, float routed_scaling_factor_,
+                          bool use_e_score_correction_bias_, cudaStream_t stream, bool is_fp8, void const* scale1,
+                          void const* scale2, void const* scale3) {
+  auto origin_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<OT>());
   torch::Tensor gating_tensor = torch::from_blob(
       gating_output, {static_cast<int64_t>(num_rows), static_cast<int64_t>(num_experts)}, origin_options);
   gating_tensor = gating_tensor.to(torch::kFloat32);
 
-  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T>();
-  moe_gemm.Gemm(input_activations_void, gating_tensor.data_ptr(), fc1_expert_weights_void, fc2_expert_weights_void,
-                num_rows, hidden_size, inter_size, num_experts, topk, workspace_ptr, final_output_void,
-                token_topk_final_scales_void, expanded_source_row_to_expanded_dest_row, expert_for_source_row, tp_size,
-                rank, use_lora, best_config_index, NT, stream);
+  auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T, WT, OT>();
+  moe_gemm.Gemm(input_activations, gating_tensor.data_ptr(), fc1_expert_weights, fc2_expert_weights, num_rows,
+                hidden_size, inter_size, num_experts, topk, workspace_ptr, final_output, token_topk_final_scales,
+                expanded_source_row_to_expanded_dest_row, expert_for_source_row, tp_size, rank, use_lora,
+                best_config_index, NT, stream, is_fp8, scale1, scale2, scale3);
 }
-#define INVOKE_MOE_CUTLASS_GEMM(T, NT)                                                                                 \
-  template void InvokeMoeCutlassGemm<T, NT>(                                                                           \
-      void const* input_activations_void, void* gating_output, void const* fc1_expert_weights_void,                    \
-      void const* fc2_expert_weights_void, void* e_score_correction_bias_void, int64_t const num_rows,                 \
+
+#define INVOKE_MOE_CUTLASS_GEMM(T, WT, OT, NT)                                                                         \
+  template void InvokeMoeCutlassGemm<T, WT, OT, NT>(                                                                   \
+      void const* input_activations, void* gating_output, void const* fc1_expert_weights,                              \
+      void const* fc2_expert_weights, void* e_score_correction_bias, int64_t const num_rows,                           \
       int64_t const hidden_size, int64_t const inter_size, int const num_experts, int const topk, char* workspace_ptr, \
-      void* final_output_void, void* token_topk_final_scales_void, int* expanded_source_row_to_expanded_dest_row,      \
+      void* final_output, void* token_topk_final_scales, int* expanded_source_row_to_expanded_dest_row,                \
       int* expert_for_source_row, int tp_size, int rank, bool use_lora, size_t best_config_index, bool use_vllm_moe_,  \
       uint32_t num_expert_group_, uint32_t expert_groups_topk_, const std::string& scoring_func_,                      \
       const std::string& topk_method_, bool norm_topk_prob_, float routed_scaling_factor_,                             \
-      bool use_e_score_correction_bias_, cudaStream_t stream)
+      bool use_e_score_correction_bias_, cudaStream_t stream, bool is_fp8, void const* scale1, void const* scale2,     \
+      void const* scale3)
 
-INVOKE_MOE_CUTLASS_GEMM(float, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
-INVOKE_MOE_CUTLASS_GEMM(float, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
-INVOKE_MOE_CUTLASS_GEMM(half, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
-INVOKE_MOE_CUTLASS_GEMM(half, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+INVOKE_MOE_CUTLASS_GEMM(float, float, float, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
+INVOKE_MOE_CUTLASS_GEMM(float, float, float, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+INVOKE_MOE_CUTLASS_GEMM(half, half, half, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
+INVOKE_MOE_CUTLASS_GEMM(half, half, half, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+#ifdef ENABLE_FP8
+INVOKE_MOE_CUTLASS_GEMM(__nv_fp8_e4m3, __nv_fp8_e4m3, half, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
+INVOKE_MOE_CUTLASS_GEMM(__nv_fp8_e4m3, __nv_fp8_e4m3, half,
+                        llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+#endif
+
 #ifdef ENABLE_BFLOAT16
-INVOKE_MOE_CUTLASS_GEMM(__nv_bfloat16, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
-INVOKE_MOE_CUTLASS_GEMM(__nv_bfloat16, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+INVOKE_MOE_CUTLASS_GEMM(__nv_bfloat16, __nv_bfloat16, __nv_bfloat16,
+                        llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
+INVOKE_MOE_CUTLASS_GEMM(__nv_bfloat16, __nv_bfloat16, __nv_bfloat16,
+                        llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+#  ifdef ENABLE_FP8
+INVOKE_MOE_CUTLASS_GEMM(__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16,
+                        llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
+INVOKE_MOE_CUTLASS_GEMM(__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16,
+                        llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
+#  endif
 #endif
 #undef INVOKE_MOE_CUTLASS_GEMM
 
@@ -885,7 +914,6 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
       c10::nullopt);
 #    endif
 #  endif
-
   if (seqlenq_ngroups_swapped) {
     KLLM_LOG_DEBUG << "To prevent a core dump when seqlenq_ngroups_swapped is True, set the output tensor to nullptr.";
     at::Tensor& out_data = mha_output[0];
@@ -1374,10 +1402,28 @@ MUL(__nv_bfloat16);
 // c = Mul(a, b)
 void Mul(float* a, float* b, float* c, int n, int device_rank) {
   auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(torch::kFloat32);
-  auto a_tensor = torch::from_blob(a, {n}, options);
-  auto b_tensor = torch::from_blob(b, {n}, options);
-  auto c_tensor = torch::from_blob(c, {n}, options);
-  mul_out(c_tensor, a_tensor, b_tensor);
+  torch::Tensor a_tensor = torch::from_blob(a, {n}, options);
+  torch::Tensor b_tensor = torch::from_blob(b, {n}, options);
+  torch::Tensor c_tensor = torch::from_blob(c, {n}, options);
+  torch::mul_out(c_tensor, a_tensor, b_tensor);
+}
+
+// out = div(1, in)
+void Reciprocal(float* out, float* in, int n, int device_rank) {
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(torch::kFloat32);
+  torch::Tensor ones = torch::ones({n}, options);
+  torch::Tensor in_tensor = torch::from_blob(in, {n}, options);
+  torch::Tensor out_tensor = torch::from_blob(out, {n}, options);
+  torch::div_out(out_tensor, ones, in_tensor);
+}
+
+// out = max(a, b)
+void Max(float* out, float* a, float* b, int n, int device_rank) {
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(torch::kFloat32);
+  torch::Tensor a_tensor = torch::from_blob(a, {n}, options);
+  torch::Tensor out_tensor = torch::from_blob(out, {n}, options);
+  torch::Tensor b_tensor = torch::from_blob(b, {n}, options);
+  torch::max_out(out_tensor, a_tensor, b_tensor);
 }
 
 void CalcLogprobs(float* logits, float* temperatures, int vocab_size, int bs, int logprobs_num, float* logprobs,
