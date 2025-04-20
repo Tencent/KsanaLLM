@@ -15,9 +15,12 @@
  * limitations under the License.
  *
  * Adapted from
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/9798b2fb0052092a6420172e41c0c8a307eedfa6/csrc/quantization/cutlass_w8a8/c3x/scaled_mm_blockwise_sm90_fp8_dispatch.cuh
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/9798b2fb0052092a6420172e41c0c8a307eedfa6/csrc/quantization/cutlass_w8a8/c3x/cutlass_gemm_caller.cuh
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/9798b2fb0052092a6420172e41c0c8a307eedfa6/csrc/cutlass_extensions/common.hpp
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/9798b2fb0052092a6420172e41c0c8a307eedfa6/csrc/quantization/cutlass_w8a8/c3x/scaled_mm_blockwise_sm90_fp8_dispatch.cuh
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/9798b2fb0052092a6420172e41c0c8a307eedfa6/csrc/quantization/cutlass_w8a8/c3x/cutlass_gemm_caller.cuh
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/9798b2fb0052092a6420172e41c0c8a307eedfa6/csrc/cutlass_extensions/common.hpp
  */
 
 #pragma once
@@ -55,9 +58,9 @@ struct enable_sm90_or_later : Kernel {
   }
 };
 
-template <typename OutType, int GroupSizeM_, int GroupSizeN_, int GroupSizeK_, int TileSizeM_ = 128,
-          class ClusterShape = Shape<_1, _2, _1>>
-struct cutlass_3x_gemm_fp8_blockwise {
+template <typename SchedulerType, typename OutType, int GroupSizeM_, int GroupSizeN_, int GroupSizeK_,
+          int TileSizeM_ = 128, class ClusterShape = Shape<_1, _2, _1>>
+struct Cutlass3xGemmFp8Blockwise {
   using GroupSizeM = Int<GroupSizeM_>;
   using GroupSizeN = Int<GroupSizeN_>;
   using GroupSizeK = Int<GroupSizeK_>;
@@ -107,8 +110,9 @@ struct cutlass_3x_gemm_fp8_blockwise {
           sizeof(typename CollectiveEpilogue::SharedStorage))>,
       KernelSchedule>::CollectiveOp;
 
-  using KernelType = enable_sm90_or_later<cutlass::gemm::kernel::GemmUniversal<
-      Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue, cutlass::gemm::PersistentScheduler>>;
+  using KernelType =
+      enable_sm90_or_later<cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>, CollectiveMainloop,
+                                                                CollectiveEpilogue, SchedulerType>>;
 
   struct GemmKernel : public KernelType {};
 
@@ -117,21 +121,13 @@ struct cutlass_3x_gemm_fp8_blockwise {
 };
 
 template <typename Gemm>
-void cutlass_gemm_caller_blockwise(const void* a, const float* a_scales, const void* b, const float* b_scales,
-                                   void* out, void* workspace, int m, int k, int n, cudaStream_t& stream) {
+void CutlassGemmBlockwiseCaller(const void* a, const float* a_scales, const void* b, const float* b_scales, void* out,
+                                void* workspace, size_t workspace_size, int m, int k, int n, cudaStream_t& stream) {
   using GemmKernel = typename Gemm::GemmKernel;
 
   using ElementAB = typename Gemm::ElementAB;
   using ElementD = typename Gemm::ElementD;
 
-  /*
-  #auto prob_shape = c3x::get_problem_shape(a, b);
-  #int32_t m = get<0>(prob_shape), n = get<1>(prob_shape), k = get<2>(prob_shape);
-
-  #int64_t lda = a.stride(0);
-  #int64_t ldb = b.stride(1);
-  #int64_t ldc = out.stride(0);
-  */
   cute::Shape<int, int, int, int> prob_shape = {m, n, k, 1};
 
   int64_t lda = k;
@@ -151,25 +147,6 @@ void cutlass_gemm_caller_blockwise(const void* a, const float* a_scales, const v
   auto a_scales_ptr = const_cast<float*>(a_scales);
   auto b_scales_ptr = const_cast<float*>(b_scales);
 
-  // Check is the t is contiguous and is 1D or 2D with one of the dimensions
-  // being 1 (i.e. a row or column vector)
-  /* 跳过不必要检查,由上游保证
-  auto is_contiguous_vector = [](const torch::Tensor& t) {
-    auto t_sizes = t.sizes();
-    return t.is_contiguous() &&
-           (t.dim() == 1 || (t.dim() == 2 && *std::min_element(t_sizes.begin(), t_sizes.end()) == 1));
-  };
-
-  // TODO(lucas): lets clean-up the kernel so that we pass in Strides so
-  //  we don't have to deal with enforcing implicit layouts
-  TORCH_CHECK(a_scales.size(0) == m / Gemm::GroupSizeM::value);
-  TORCH_CHECK(a_scales.size(1) == k / Gemm::GroupSizeK::value);
-  TORCH_CHECK(a_scales.stride(0) == 1 || is_contiguous_vector(a_scales), "a_scales must be M major");
-  TORCH_CHECK(b_scales.size(0) == k / Gemm::GroupSizeK::value);
-  TORCH_CHECK(b_scales.size(1) == n / Gemm::GroupSizeN::value);
-  TORCH_CHECK(b_scales.stride(0) == 1 || is_contiguous_vector(b_scales), "b_scales must be K major");
-  */
-
   typename GemmKernel::MainloopArguments mainloop_args{a_ptr, a_stride, b_ptr, b_stride, a_scales_ptr, b_scales_ptr};
 
   auto c_ptr = static_cast<ElementD*>(out);
@@ -178,10 +155,19 @@ void cutlass_gemm_caller_blockwise(const void* a, const float* a_scales, const v
 }
 
 template <typename OutType>
-void cutlass_gemm_blockwise_sm90_fp8_dispatch(void* a, float* a_scales, void* b, float* b_scales, void* out,
-                                              void* workspace, int m, int k, int n, cudaStream_t& stream) {
-  cutlass_gemm_caller_blockwise<cutlass_3x_gemm_fp8_blockwise<OutType, 1, 128, 128>>(a, a_scales, b, b_scales, out,
-                                                                                     workspace, m, k, n, stream);
+void DispatchCutlassGemmBlockwiseSm90Fp8(void* a, float* a_scales, void* b, float* b_scales, void* out, void* workspace,
+                                         size_t workspace_size, int m, int k, int n, cudaStream_t& stream) {
+  // NOTE(karlluo): adapted from
+  // https://github.com/vllm-project/vllm/blob/v0.8.4/csrc/quantization/cutlass_w8a8/c3x/scaled_mm_blockwise_sm90_fp8_dispatch.cuh#L183
+  if (k > 3 * n && workspace != nullptr && workspace_size > 0) {
+    // NOTE(karlluo): Use StreamKScheduler if k is large enough and workspace is provided
+    CutlassGemmBlockwiseCaller<Cutlass3xGemmFp8Blockwise<cutlass::gemm::StreamKScheduler, OutType, 1, 128, 128>>(
+        a, a_scales, b, b_scales, out, workspace, workspace_size, m, k, n, stream);
+  } else {
+    // NOTE(karlluo): Use PersistentScheduler if k is small or workspace is not provided but performance regression
+    CutlassGemmBlockwiseCaller<Cutlass3xGemmFp8Blockwise<cutlass::gemm::PersistentScheduler, OutType, 1, 128, 128>>(
+        a, a_scales, b, b_scales, out, workspace, workspace_size, m, k, n, stream);
+  }
 }
 
 }  // namespace ksana_llm

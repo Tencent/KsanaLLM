@@ -12,8 +12,8 @@
 namespace ksana_llm {
 
 template <typename T>
-Status BlockwiseMatMulLayer<T>::Init(const std::vector<std::any>& parameters,
-                                     std::shared_ptr<Context> context, int rank) {
+Status BlockwiseMatMulLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context,
+                                     int rank) {
   STATUS_CHECK_FAILURE(BaseLayer::Init(parameters, context, rank));
   int parameter_index = 0;
   max_m_ = std::any_cast<const size_t>(parameters[parameter_index++]);
@@ -26,7 +26,8 @@ template <typename T>
 size_t BlockwiseMatMulLayer<T>::GetWorkSpaceSize() {
   size_t input_size = max_m_ * max_k_ * GetTypeSize(TYPE_FP8_E4M3);
   size_t scale_size = max_m_ * DivRoundUp(max_k_, block_size_) * GetTypeSize(TYPE_FP32);
-  workspace_size_ = input_size + scale_size;
+  size_t cutlass_buffer_size = max_m_ * max_k_ * GetTypeSize(TYPE_FP8_E4M3);
+  workspace_size_ = input_size + scale_size + cutlass_buffer_size;
   return workspace_size_;
 }
 
@@ -41,9 +42,11 @@ Status BlockwiseMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors
   T* a = static_cast<T*>(input_tensors[0].GetPtr<void>());
   void* a_q = workspace_buffer_->GetPtr<void>();
   float* a_s = static_cast<float*>(a_q + GetTypeSize(TYPE_FP8_E4M3) * m * k);
+  void* cutlass_buffer = a_s + m * DivRoundUp(k, block_size_) * GetTypeSize(TYPE_FP32);
+  size_t cutlass_buffer_size = m * k * GetTypeSize(TYPE_FP8_E4M3);
 
-  Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(
-    a, a_q, a_s, m, k, true, context_->GetComputeStreams()[rank_].Get());
+  Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_s, m, k, true,
+                                                                          context_->GetComputeStreams()[rank_].Get());
 
   void* b = input_tensors[1].GetPtr<void>();
   float* b_scale = static_cast<float*>(input_tensors[1].weight_scales->GetPtr<void>());
@@ -51,7 +54,8 @@ Status BlockwiseMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors
   T* output = static_cast<T*>(output_tensors[0].GetPtr<void>());
   output_tensors[0].shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
   output_tensors[0].dtype = input_tensors[0].dtype;
-  InvokeBlockGemm<T>(a_q, a_s, b, b_scale, output, m, k, n, context_->GetComputeStreams()[rank_].Get());
+  InvokeBlockGemm<T>(a_q, a_s, b, b_scale, output, m, k, n, context_->GetComputeStreams()[rank_].Get(), cutlass_buffer,
+                     cutlass_buffer_size);
   return Status();
 }
 

@@ -2417,13 +2417,14 @@ INVOKE_GROUPED_TOPK(__nv_bfloat16);
 
 template <typename T>
 void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,
-                     cudaStream_t& stream) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales, output, m, k, n, stream));
+                     cudaStream_t& stream, void* cutlass_buf, size_t cutlass_buf_size) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales, output, m, k, n,
+                                                                    stream, cutlass_buf, cutlass_buf_size));
 }
 
 #define BLOCKWISE_GEMM(T)                                                                                          \
   template void InvokeBlockGemm<T>(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, \
-                                   int n, cudaStream_t& stream)
+                                   int n, cudaStream_t& stream, void* cutlass_buf, size_t cutlass_buf_size)
 BLOCKWISE_GEMM(float);
 BLOCKWISE_GEMM(half);
 #ifdef ENABLE_BFLOAT16

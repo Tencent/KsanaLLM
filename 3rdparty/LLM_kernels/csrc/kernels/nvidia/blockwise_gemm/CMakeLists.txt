@@ -1,6 +1,6 @@
-#Copyright 2024 Tencent Inc.All rights reserved.
+# Copyright 2024 Tencent Inc.All rights reserved.
 
-if (SM STREQUAL "90" OR SM STREQUAL "90a")
+if(SM STREQUAL "90" OR SM STREQUAL "90a")
     add_definitions(-DENABLE_BLOCKWISE_GEMM=ON)
 endif()
 
@@ -15,4 +15,4 @@ target_link_libraries(llm_kernels_nvidia_kernel_blockwise_gemm PUBLIC -lcublas -
 # For test
 file(GLOB_RECURSE BLOCKWISE_GEMM_TEST_SRCS *test.cu)
 cc_test(llm_kernels_nvidia_kernel_blockwise_gemm_test SRCS ${BLOCKWISE_GEMM_TEST_SRCS} DEPS
-        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_blockwise_gemm)
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_blockwise_gemm)
