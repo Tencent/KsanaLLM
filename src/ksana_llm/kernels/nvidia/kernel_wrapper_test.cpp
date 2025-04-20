@@ -191,7 +191,7 @@ TEST_F(KernelWrapperTest, MulTest) {
   CUDA_CHECK(cudaMemcpyAsync(device_a, host_a.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(device_b, host_b.data(), sizeof(float) * n, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  Mul(device_a, device_b, device_c, n, device);
+  InvokeMul(device_a, device_b, device_c, n, device);
   CUDA_CHECK(cudaMemcpyAsync(host_c.data(), device_c, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   for (int i = 0; i < n; ++i) {

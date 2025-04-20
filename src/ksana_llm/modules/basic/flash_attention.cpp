@@ -50,6 +50,10 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
   flash_attention_param.push_back(true);
   flash_attention_param.push_back(attn_config.model_input->mrotary_section_tensor.GetPtr<const int>());
   flash_attention_layer_->Init(flash_attention_param, context_, rank_);
+
+  if (attn_config.model_config.rope_scaling_factor_config.type == "mrope") {
+    use_mrotary_ = true;
+  }
 }
 
 template <typename T>
@@ -70,28 +74,29 @@ Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   }
 
 #ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(flash_attention_layer_->Forward({hidden_buffer_tensors_0[0],
-                                                       model_input->input_offset_uint64_tensor,
-                                                       model_input->kv_list,
-                                                       model_input->input_prefix_uint64_tensor,
-                                                       model_input->kv_cache_offset_tensor,
-                                                       model_input->rotary_embedding_pos,
-                                                       model_input->rotary_embedding_mask,
-                                                       model_input->flexible_rotary_embedding_pos,
-                                                       model_input->flexible_rotary_embedding_mask,
-                                                       model_input->dst_flexible_kv_cache_tensor,
-                                                       model_input->src_flexible_kv_cache_tensor,
-                                                       model_input->dst_flexible_token_idx_tensor,
-                                                       model_input->src_flexible_token_idx_tensor,
-                                                       model_input->flexible_offset_uint64_tensor,
-                                                       forward_context.forward_shape,
-                                                       query_layernorm_weight, /* for use_qk_norm */
-                                                       key_layernorm_weight,   /* for use_qk_norm */
-                                                       forward_context.flag_tensor,
-                                                       model_input->layer_kv_cache_ptr_tensor,
-                                                       model_input->multi_token_request_block_table,
-                                                       model_input->input_without_prefix_uint64_tensor},
-                                                      hidden_buffer_tensors_1));
+  STATUS_CHECK_RETURN(flash_attention_layer_->Forward(
+      {hidden_buffer_tensors_0[0],
+       model_input->input_offset_uint64_tensor,
+       model_input->kv_list,
+       model_input->input_prefix_uint64_tensor,
+       model_input->kv_cache_offset_tensor,
+       use_mrotary_ ? model_input->mrotary_embedding_pos : model_input->rotary_embedding_pos,
+       model_input->rotary_embedding_mask,
+       model_input->flexible_rotary_embedding_pos,
+       model_input->flexible_rotary_embedding_mask,
+       model_input->dst_flexible_kv_cache_tensor,
+       model_input->src_flexible_kv_cache_tensor,
+       model_input->dst_flexible_token_idx_tensor,
+       model_input->src_flexible_token_idx_tensor,
+       model_input->flexible_offset_uint64_tensor,
+       forward_context.forward_shape,
+       query_layernorm_weight, /* for use_qk_norm */
+       key_layernorm_weight,   /* for use_qk_norm */
+       forward_context.flag_tensor,
+       model_input->layer_kv_cache_ptr_tensor,
+       model_input->multi_token_request_block_table,
+       model_input->input_without_prefix_uint64_tensor},
+      hidden_buffer_tensors_1));
 #elif defined(ENABLE_ACL)
 
   // inference on NPU with ATB
@@ -122,7 +127,7 @@ Status FlashAttention<T>::AddAttentionPrefixCache(std::vector<Tensor>& hidden_bu
   // pairs will be copied from the KV cache during Flash Attention, while the query (Q) can remain unused.
   const auto& mmha_origin_input = hidden_buffer_tensors_0[0];  // [token_num_without_prefix, hidden]
   auto& mmha_prefix_input = hidden_buffer_tensors_1[0];        // [token_num_with_prefix, hidden]
-  size_t total_token_num = 0;                           // 包含prefix、speculate的实际token总数
+  size_t total_token_num = 0;                                  // 包含prefix、speculate的实际token总数
   const size_t dtype_size = GetTypeSize(mmha_origin_input.dtype);
   const size_t size_per_token = mmha_origin_input.shape[1] * dtype_size;
   for (size_t idx = 0; idx < model_input->batch_size; ++idx) {

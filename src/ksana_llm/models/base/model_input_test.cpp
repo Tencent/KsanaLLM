@@ -341,4 +341,145 @@ TEST_F(ModelInputTest, PrepareNetxnGatherIdxTest) {
   EXPECT_EQ(host_idx_result.size(), result_i);
 }
 #endif
+
+TEST_F(ModelInputTest, PrepareMRopePosTest) {
+  // Set the model type to qwen2_vl to enable MRoPE tensor creation
+  model_input->model_config_.type = "qwen2_vl";
+  model_input->model_config_.rope_scaling_factor_config.mrope_section = std::vector<int>{16, 24, 24};
+  model_input->CreateVLTensors();
+
+  auto VerifyPrepareMRopePos = [&](const std::vector<ForwardRequest>& forward_reqs,
+                                   const std::vector<int64_t>& expected_mrotary_embedding_pos,
+                                   const std::vector<int64_t>& expected_offsets) {
+    EXPECT_EQ(model_input->mrotary_embedding_pos.shape.size(), 2);
+    EXPECT_GE(model_input->mrotary_embedding_pos.shape[1], expected_mrotary_embedding_pos.size());
+    EXPECT_EQ(model_input->mrotary_section_tensor.shape.size(), 1);
+    EXPECT_EQ(model_input->mrotary_section_tensor.shape[0], 3);
+    std::vector<int> mrope_section(3);
+    Memcpy(mrope_section.data(), model_input->mrotary_section_tensor.GetPtr<void>(), 3 * sizeof(int),
+           MEMCPY_DEVICE_TO_HOST);
+    EXPECT_EQ(mrope_section[0], 16);
+    EXPECT_EQ(mrope_section[1], 24);
+    EXPECT_EQ(mrope_section[2], 24);
+
+    // Verify the offsets.
+    EXPECT_EQ(expected_offsets.size(), forward_reqs.size());
+    for (size_t i = 0; i < forward_reqs.size(); i++) {
+      EXPECT_EQ(*forward_reqs[i].mrotary_embedding_pos_offset, expected_offsets[i]);
+    }
+
+    // Verify the mrotary_embedding_pos tensor.
+    const size_t total_pos_count = expected_mrotary_embedding_pos.size();
+    std::vector<int64_t> actual_mrotary_embedding_pos(total_pos_count);
+    Memcpy(actual_mrotary_embedding_pos.data(), model_input->mrotary_embedding_pos.GetPtr<void>(),
+           total_pos_count * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST);
+    for (size_t i = 0; i < total_pos_count; i++) {
+      EXPECT_EQ(actual_mrotary_embedding_pos[i], expected_mrotary_embedding_pos[i]);
+    }
+  };
+
+  // Ensure that torch is imported for tensor handling
+  py::module torch = py::module::import("torch");
+
+  // Test for each selected batch size.
+  for (const int batch_size : {1, 3, 4}) {
+    std::vector<ForwardRequest> forward_reqs;
+    std::vector<std::vector<int>> output_tokens;
+    std::vector<EmbeddingSlice> embedding_slices;
+    std::vector<int64_t> mrotary_offsets;
+
+    // Reserve memory to avoid memory address being moved.
+    forward_reqs.reserve(batch_size);
+    output_tokens.reserve(batch_size);
+    embedding_slices.reserve(batch_size);
+    mrotary_offsets.reserve(batch_size);
+
+    model_input->multi_token_request_num = batch_size;
+
+    std::vector<int64_t> expected_mrotary_embedding_pos;
+    std::vector<int64_t> expected_offsets;
+
+    // Create a mix of plain text and visual inputs
+    for (int i = 0; i < batch_size; i++) {
+      ForwardRequest forward_req;
+      const size_t token_size = 10 + i * 5;
+      output_tokens.emplace_back(token_size);
+      forward_req.forwarding_tokens = &output_tokens.back();
+      EmbeddingSlice embedding_slice;
+      embedding_slices.push_back(std::move(embedding_slice));
+      forward_req.input_refit_embedding = &embedding_slices.back();
+      mrotary_offsets.push_back(0);
+      forward_req.mrotary_embedding_pos_offset = &mrotary_offsets.back();
+
+      // Alternate between plain text and visual input
+      if (i % 2 == 0) {
+        // Plain text input (empty additional_tensors)
+        // For plain text, the function creates positions where each triplet is [i, i, i]
+        int64_t list_size = forward_req.forwarding_tokens->size() * 3;
+        for (int64_t j = 0; j < list_size; j += 3) {
+          expected_mrotary_embedding_pos.push_back(j);
+          expected_mrotary_embedding_pos.push_back(j);
+          expected_mrotary_embedding_pos.push_back(j);
+        }
+        expected_offsets.push_back(0);
+      } else {
+        // Visual input (non-empty additional_tensors)
+        // Create position tensor with deterministic values for testing
+        torch::Tensor pos_tensor = torch::randint(0, 100, {static_cast<int64_t>(token_size * 3)}, torch::kInt64);
+        int64_t offset_value = i * 10;
+        torch::Tensor offset_tensor = torch::tensor(offset_value, torch::kInt64);
+        auto pos_accessor = pos_tensor.data_ptr<int64_t>();
+        for (int64_t j = 0; j < pos_tensor.numel(); j++) {
+          expected_mrotary_embedding_pos.push_back(pos_accessor[j]);
+        }
+        expected_offsets.push_back(offset_value);
+        // Add tensors to additional_tensors
+        {
+          py::gil_scoped_acquire acquire;
+          forward_req.input_refit_embedding->additional_tensors.push_back(
+              py::reinterpret_steal<py::object>(THPVariable_Wrap(pos_tensor)));
+          forward_req.input_refit_embedding->additional_tensors.push_back(
+              py::reinterpret_steal<py::object>(THPVariable_Wrap(offset_tensor)));
+        }
+      }
+      forward_reqs.push_back(std::move(forward_req));
+    }
+
+    // Parse MRopePos.
+    model_input->PrepareMRopePos(forward_reqs);
+
+    // Check the result of VerifyPrepareMRopePos.
+    VerifyPrepareMRopePos(forward_reqs, expected_mrotary_embedding_pos, expected_offsets);
+  }
+
+  // Construct bad input.
+  {
+    std::vector<ForwardRequest> forward_reqs(1);
+    std::vector<std::vector<int>> output_tokens(1, std::vector<int>(10));
+    std::vector<EmbeddingSlice> embedding_slices(1);
+    std::vector<int64_t> mrotary_offsets(1, 0);
+
+    forward_reqs[0].forwarding_tokens = &output_tokens[0];
+    forward_reqs[0].input_refit_embedding = &embedding_slices[0];
+    forward_reqs[0].mrotary_embedding_pos_offset = &mrotary_offsets[0];
+
+    model_input->multi_token_request_num = 1;
+    {
+      torch::Tensor pos_tensor = torch::randint(0, 100, {30}, torch::kInt64);
+      {
+        py::gil_scoped_acquire acquire;
+        forward_reqs[0].input_refit_embedding->additional_tensors.clear();
+        forward_reqs[0].input_refit_embedding->additional_tensors.push_back(
+            py::reinterpret_steal<py::object>(THPVariable_Wrap(pos_tensor)));
+      }
+
+      EXPECT_THROW(
+          try { model_input->PrepareMRopePos(forward_reqs); } catch (const std::runtime_error& e) {
+            EXPECT_NE(strstr(e.what(), "additional_tensors should contain at least 2 tensors"), nullptr);
+            throw;
+          },
+          std::runtime_error);
+    }
+  }
+}
 }  // namespace ksana_llm

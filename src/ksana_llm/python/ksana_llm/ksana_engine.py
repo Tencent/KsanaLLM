@@ -197,11 +197,17 @@ class KsanaLLMEngine:
         ignore_eos = _get_sampling_value(sampling_config, "ignore_eos", False)
 
         if (
-            self.pre_post_processor.tokenizer.eos_token_id is not None
+            self.pre_post_processor.get_tokenizer_stop_token_ids() is not None
             and not ignore_eos
-            and not self.pre_post_processor.tokenizer.eos_token_id in stop_token_ids
         ):
-            stop_token_ids.append(self.pre_post_processor.tokenizer.eos_token_id)
+            eos_token_id = self.pre_post_processor.get_tokenizer_stop_token_ids()
+            if isinstance(eos_token_id, list):
+                for token_id in eos_token_id:
+                    if token_id not in stop_token_ids:
+                        stop_token_ids.append(token_id)
+            else:
+                if eos_token_id not in stop_token_ids:
+                    stop_token_ids.append(eos_token_id)
 
         generation_config = GenerationConfig(
             top_k=_get_sampling_value(sampling_config, "topk", 1),

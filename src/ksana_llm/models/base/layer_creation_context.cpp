@@ -10,7 +10,7 @@ template <typename T>
 void LayerCreationContext<T>::Init(std::shared_ptr<BaseWeight> base_weight_,
                                    std::shared_ptr<Tensor>& shared_matmul_workspace_buffer_,
                                    std::shared_ptr<Context> context_, int rank_, PipelineConfig& pipeline_config_,
-                                   ModelConfig& model_config_) {
+                                   ModelConfig& model_config_, BufferManager* buffer_mgr) {
   base_weight = base_weight_;
   matmul_layer_factory =
       std::make_shared<MatMulLayerFactory<T>>(shared_matmul_workspace_buffer_, model_config_, rank_, context_);
@@ -21,6 +21,7 @@ void LayerCreationContext<T>::Init(std::shared_ptr<BaseWeight> base_weight_,
   input_type = model_config_.weight_data_type;
   output_type = model_config_.weight_data_type;
   pipeline_config = pipeline_config_;
+  buffer_mgr_ = buffer_mgr;
 }
 
 template class LayerCreationContext<float>;

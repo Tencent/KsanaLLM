@@ -22,6 +22,8 @@
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
+#include "ksana_llm/models/mixtral/mixtral_model.h"
+#include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 namespace ksana_llm {
 
 // Create the object and return a shared pointer.
@@ -66,8 +68,12 @@ void ModelInstance::Load() {
   if (unified_model_type.find("llama") != std::string::npos) {
     type = "llama";
     CreateModelInstance<LlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("qwen2_moe") != std::string::npos) {
+    type = "qwen2_moe";
+    CreateModelInstance<Qwen2MoeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("qwen") != std::string::npos) {
     type = "qwen";
+    // or qwen2_vl
     CreateModelInstance<QwenModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("baichuan") != std::string::npos) {
     type = "baichuan";
@@ -75,6 +81,9 @@ void ModelInstance::Load() {
   } else if (unified_model_type.find("chatglm") != std::string::npos) {
     type = "chatglm";
     CreateModelInstance<ChatglmModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("mixtral") != std::string::npos) {
+    type = "mixtral";
+    CreateModelInstance<MixtralModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     type = "hunyuan";
     CreateModelInstance<HunyuanLargeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);

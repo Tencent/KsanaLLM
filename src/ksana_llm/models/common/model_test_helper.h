@@ -33,7 +33,7 @@ class FakeModel {
     forwarding_context_.Init(context, rank, model_config, pipeline_config, &buffer_mgr_, &perf_profiler_);
     // Initialize instances for each layer.
     layer_creation_context_.Init(base_weight, shared_matmul_workspace_buffer_, context, rank, pipeline_config,
-                                 model_config);
+                                 model_config, &buffer_mgr_);
 
     Tensor& residual_buffer_tensor = forwarding_context_.GetResidualBuffer()[0];
     host_residual_buffer_tensor_ =

@@ -154,7 +154,7 @@ TEST_F(FakeWeightTest, DefaultWeightValueInitializerConsistency) {
 }
 
 TEST_F(FakeWeightTest, FakeLlamaWeightStructure) {
-  FakeSimpleDecoderWeight llama_weight(model_config_, context_, rank_, false);
+  FakeSimpleWeight llama_weight(model_config_, context_, rank_, false, false);
 
   // 验证基础权重形状
   const auto& embed_shape = llama_weight.GetModelWeights("model.embed_tokens.weight").shape;

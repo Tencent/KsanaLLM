@@ -729,10 +729,11 @@ Status Environment::ParseModelConfigFromGGUF(const std::string &meta_file_path, 
   return Status();
 }
 
-Status Environment::ParseModelConfig(const std::string &model_dir, const std::string &tokenizer_dir) {
+Status Environment::ParseModelConfig(const std::string &model_dir, const std::string &tokenizer_dir,
+                                     const std::string &model_config_filename) {
   std::filesystem::path abs_model_dir_path = std::filesystem::absolute(model_dir);
   std::filesystem::path abs_tokenizer_dir_path = std::filesystem::absolute(tokenizer_dir);
-  std::string config_file = abs_model_dir_path.u8string() + "/config.json";
+  std::string config_file = abs_model_dir_path.u8string() + "/" + model_config_filename;
   ModelFileFormat model_file_format;
   ModelConfig model_config;
   Status status;

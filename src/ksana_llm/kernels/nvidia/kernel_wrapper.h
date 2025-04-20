@@ -228,9 +228,9 @@ void InvokePermute(void* input, void* output, std::vector<size_t> input_shape, s
                    cudaStream_t& stream);
 
 template <typename T>
-void Mul(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank);
-// c = Mul(a, b)
-void Mul(float* a, float* b, float* c, int n, int device_rank);
+void InvokeMul(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank);
+// c = InvokeMul(a, b)
+void InvokeMul(float* a, float* b, float* c, int n, int device_rank);
 void Reciprocal(float* out, float* in, int n, int device_rank);
 void Max(float* out, float* a, float* b, int n, int device_rank);
 

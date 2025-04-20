@@ -51,10 +51,13 @@ class ModelInput {
 
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
 
+  void PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void CreateVLTensors();
   void DestroyVLTensors();
   void PrepareVLRequest(const std::vector<ForwardRequest>& forward_reqs);
   void PrepareNetxnGatherIdx(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode);
+
+  void PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs);
 
 #ifdef ENABLE_CUDA
   template <typename T>

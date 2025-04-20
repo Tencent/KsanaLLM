@@ -15,6 +15,8 @@ struct LayerCreationContext {
   std::shared_ptr<MatMulLayerFactory<T>> matmul_layer_factory;
   std::shared_ptr<Context> context;
 
+  BufferManager* buffer_mgr_;
+
   int rank;
   PipelineConfig pipeline_config;
 
@@ -23,7 +25,8 @@ struct LayerCreationContext {
   DataType output_type;
 
   void Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Tensor>& shared_matmul_workspace_buffer_,
-            std::shared_ptr<Context> context_, int rank_, PipelineConfig& pipeline_config_, ModelConfig& model_config);
+            std::shared_ptr<Context> context_, int rank_, PipelineConfig& pipeline_config_, ModelConfig& model_config,
+            BufferManager* buffer_mgr);
 };
 
 // TODO(robertyuan): clear useless params

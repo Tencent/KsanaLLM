@@ -1509,7 +1509,7 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
         }
       }
       if (down_input_scale != nullptr) {
-        Mul(down_input_scale, down_idx_weight_scale, down_weight_scale + idx, 1, rank_);
+        InvokeMul(down_input_scale, down_idx_weight_scale, down_weight_scale + idx, 1, rank_);
       }
     }
     if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
@@ -1614,7 +1614,7 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
       float* up_gate_input_scale = static_cast<float*>(weights_map_[input_scale_name].GetPtr<void>());
       for (int idx = 0; idx < num_experts; ++idx) {
         KLLM_LOG_DEBUG << "scale " << weight_scale_name << " layer " << layer_idx << " expert " << idx;
-        Mul(up_gate_weight_scale + idx, up_gate_input_scale, up_gate_weight_scale + idx, 1, rank_);
+        InvokeMul(up_gate_weight_scale + idx, up_gate_input_scale, up_gate_weight_scale + idx, 1, rank_);
       }
     }
     if (weights_map_.find(weight_scale_name) != weights_map_.end()) {

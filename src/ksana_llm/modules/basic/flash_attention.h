@@ -38,5 +38,6 @@ class FlashAttention {
   bool reuse_prefix_caching_;
   std::shared_ptr<Context> context_;
   int rank_;
+  bool use_mrotary_ = false;
 };
 }  // namespace ksana_llm

@@ -86,6 +86,12 @@ class TokenizerProcessorOpBase:
                 "Using a slow tokenizer. This might cause a significant "
                 "slowdown. Consider using a fast tokenizer instead."
             )
+
+        self.tokenizer_eos_token_id = None
+        try:
+            self.tokenizer_eos_token_id = self.tokenizer.eos_token_id
+        except Exception as e:  # pylint: disable=broad-except
+            print("Exception occurred get tokenizer.eos_token_id: ", e)
             
     def build_prompt(self, prompt, model_type, use_chat_template=False):
         model_type = self.check_is_supported_model_type(model_type)
@@ -104,6 +110,9 @@ class TokenizerProcessorOpBase:
     
     def get_stop_token_ids(self):
         return self.eos_token_id
+
+    def get_tokenizer_stop_token_ids(self):
+        return self.tokenizer_eos_token_id
 
     def encode(self, prompt_text: str):
         return self.tokenizer.encode(prompt_text, add_special_tokens=self.add_special_tokens)

@@ -435,7 +435,8 @@ class Environment {
   Status ParseConfig(const std::string &config_file, const std::string &model_dir_override = "");
 
   // Parse model config from model dir.
-  Status ParseModelConfig(const std::string &model_dir, const std::string &tokenizer_dir);
+  Status ParseModelConfig(const std::string &model_dir, const std::string &tokenizer_dir,
+                          const std::string &model_config_filename = "config.json");
 
   // Parse command line options.
   Status ParseOptions(int argc, char **argv);

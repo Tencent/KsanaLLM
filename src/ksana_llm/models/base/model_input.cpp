@@ -339,6 +339,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
   PrepareMultiTokenRequestPositionIds(forward_reqs);
   PrepareMultiTokenRequestInputIds(forward_reqs);
+  PrepareVLInputRefit(forward_reqs);
   PrepareInputRefit(forward_reqs);
   PrepareSingleTokenRequestPositionIds(forward_reqs);
   PrepareSingleTokenRequestInputIds(forward_reqs);
@@ -354,6 +355,13 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   // NOTE(karlluo): please keep PrepareATBKVCache at the last of prepare process
   PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
 #endif
+}
+
+// TODO(ttsybyweng): VL_Model :Prepare moved into each Model Class
+void ModelInput::PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs) {
+  if (model_config_.type == "qwen2_vl") {
+    PrepareMRopePos(forward_reqs);
+  }
 }
 
 void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_reqs) {
@@ -676,6 +684,57 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
 
   cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape = {cpu_input_refit_pos_pair_idx / 2};
   cpu_input_refit_tensor.pos_pair_tensor.shape = {cpu_input_refit_pos_pair_idx / 2, 2};
+}
+
+/**
+ * The MRope position information (position and offset) of qwen2_vl is computed by the `_get_input_positions` function
+ * in the Python plugin and is passed as additional tensors.
+ * Before model inference, copy the position tensor (`additional_tensors[0]`) to the corresponding GPU tensor
+ * (`mrotary_embedding_pos`), and record the offset value (`additioanl_tensors[1]`).
+ */
+void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs) {
+  int64_t mrotary_embedding_pos_size = 0;
+
+  for (size_t bs_idx = 0; bs_idx < multi_token_request_num; ++bs_idx) {
+    auto& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
+    // This is a plain text input.
+    if (additional_tensors.empty()) {
+      int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * 3;
+      std::vector<int64_t> mrotary_embedding_pos_list(list_size);
+      for (int64_t i = 0; i < list_size; i += 3) {
+        mrotary_embedding_pos_list[i] = mrotary_embedding_pos_list[i + 1] = mrotary_embedding_pos_list[i + 2] = i;
+      }
+      MemcpyAsync(mrotary_embedding_pos.GetPtr<void>() + sizeof(int64_t) * mrotary_embedding_pos_size,
+                  mrotary_embedding_pos_list.data(), sizeof(int64_t) * list_size, MEMCPY_HOST_TO_DEVICE,
+                  context_->GetD2HStreams()[rank_]);
+      mrotary_embedding_pos_size += list_size;
+      *forward_reqs[bs_idx].mrotary_embedding_pos_offset = 0;
+#ifdef ENABLE_ACL
+      StreamSynchronize(context_->GetD2HStreams()[rank_]);
+#endif
+      continue;
+    }
+    KLLM_CHECK_WITH_INFO(
+        additional_tensors.size() >= 2,
+        "For visual inputs, additional_tensors should contain at least 2 tensors: position tensor and offset tensor.");
+    // This is a input with visual information.
+    torch::Tensor mrotary_embedding_pos_tensor;
+    {
+      py::gil_scoped_acquire acquire;
+      mrotary_embedding_pos_tensor = THPVariable_Unpack(additional_tensors[0].ptr());
+    }
+    int64_t tensor_size = mrotary_embedding_pos_tensor.numel();
+    MemcpyAsync(mrotary_embedding_pos.GetPtr<void>() + sizeof(int64_t) * mrotary_embedding_pos_size,
+                mrotary_embedding_pos_tensor.data_ptr(), sizeof(int64_t) * tensor_size, MEMCPY_HOST_TO_DEVICE,
+                context_->GetD2HStreams()[rank_]);
+    mrotary_embedding_pos_size += tensor_size;
+
+    torch::Tensor mrotary_embedding_pos_offset_tensor = THPVariable_Unpack(additional_tensors[1].ptr());
+    *forward_reqs[bs_idx].mrotary_embedding_pos_offset = mrotary_embedding_pos_offset_tensor.item().toLong();
+  }
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->GetD2HStreams()[rank_]);
+#endif
 }
 
 #ifdef ENABLE_ACL

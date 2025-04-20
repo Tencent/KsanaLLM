@@ -65,7 +65,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
   // Initialize instances for each layer.
   layer_creation_context_.Init(base_weight, shared_matmul_workspace_buffer_, context_, rank_, pipeline_config_,
-                               model_config_);
+                               model_config_, GetBufferManager());
 
   emb_lookup_layer_ = std::make_shared<EmbLookupLayer<T>>();
   if (model_run_config_.position_encoding == PositionEncoding::LEARNED_ABSOLUTE) {

@@ -1383,7 +1383,7 @@ Status Permute(Tensor& input_tensor, Tensor& output_tensor, const std::vector<si
 }
 
 template <typename T>
-void Mul(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank) {
+void InvokeMul(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank) {
   auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchDataType<T>());
   auto a_tensor = torch::from_blob(a, {m1, n1}, options);
   auto b_tensor = torch::from_blob(b, {m2, n2}, options);
@@ -1391,16 +1391,17 @@ void Mul(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_r
   mul_out(c_tensor, a_tensor, b_tensor);
   c = c_tensor.data_ptr();
 }
-#define MUL(T) template void Mul<T>(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank);
-MUL(float);
-MUL(half);
+#define InvokeMUL(T) \
+  template void InvokeMul<T>(void* a, void* b, void* c, int m1, int n1, int m2, int n2, int device_rank);
+InvokeMUL(float);
+InvokeMUL(half);
 #ifdef ENABLE_BFLOAT16
-MUL(__nv_bfloat16);
+InvokeMUL(__nv_bfloat16);
 #endif
-#undef MUL
+#undef InvokeMUL
 
-// c = Mul(a, b)
-void Mul(float* a, float* b, float* c, int n, int device_rank) {
+// c = InvokeMul(a, b)
+void InvokeMul(float* a, float* b, float* c, int n, int device_rank) {
   auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(torch::kFloat32);
   torch::Tensor a_tensor = torch::from_blob(a, {n}, options);
   torch::Tensor b_tensor = torch::from_blob(b, {n}, options);

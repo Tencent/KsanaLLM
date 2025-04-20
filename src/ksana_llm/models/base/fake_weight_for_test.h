@@ -184,6 +184,13 @@ class FakeWeight : public BaseWeight {
     return true;
   }
 
+  void MergeWeight(const std::shared_ptr<FakeWeight>& other) {
+    for (const auto& [name, tensor] : other->weights_map_) {
+      KLLM_CHECK_WITH_INFO(!weights_map_.count(name), fmt::format("weight name {} is in weights map already", name));
+      weights_map_[name] = tensor;
+    }
+  }
+
  public:
   std::shared_ptr<Context> context_;
   int rank_;
@@ -194,31 +201,45 @@ class FakeWeight : public BaseWeight {
   FakeWeightValueInitializer non_zero_intializer_;
 };
 
-class FakeSimpleDecoderWeight : public FakeWeight {
+class FakeBaseLayersWeight : public FakeWeight {
  public:
-  FakeSimpleDecoderWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
-                          bool add_qkv_bias, FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer), add_qkv_bias_(add_qkv_bias) {
+  FakeBaseLayersWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
+                       FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
+    MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
     KLLM_CHECK_WITH_INFO(model_config.tensor_para_size == 1,
                          fmt::format("only tensor_para_size == 1 supported, given {}", model_config.tensor_para_size));
     // embedding
-    CreateWeight("model.embed_tokens.weight", {model_config.vocab_size, model_config.hidden_units}, dtype,
-                 MemoryLocation::LOCATION_DEVICE);
+    CreateWeight("model.embed_tokens.weight", {model_config.vocab_size, model_config.hidden_units}, dtype, location);
     // lm_head_proj_
-    CreateWeight("lm_head.weight", {model_config.hidden_units, model_config.vocab_size}, dtype,
-                 MemoryLocation::LOCATION_DEVICE);
+    CreateWeight("lm_head.weight", {model_config.hidden_units, model_config.vocab_size}, dtype, location);
     // norm
-    CreateWeight("model.norm.weight", {model_config.hidden_units}, dtype, MemoryLocation::LOCATION_DEVICE);
+    CreateWeight("model.norm.weight", {model_config.hidden_units}, dtype, location);
 
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
-      InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.head_num,
-                   (size_t)model_config.inter_size);
+      std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+      // input_layernorm
+      CreateWeight(layer_prefix + ".input_layernorm.weight", {model_config.hidden_units}, dtype, location);
+      // post_attention_layernorm
+      CreateWeight(layer_prefix + ".post_attention_layernorm.weight", {model_config.hidden_units}, dtype, location);
+    }
+  }
+};
+
+class FakeMultiHeadAttentionWeight : public FakeWeight {
+ public:
+  FakeMultiHeadAttentionWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
+                               bool add_qkv_bias, FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer), add_qkv_bias_(add_qkv_bias) {
+    DataType dtype = model_config.weight_data_type;
+    for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+      InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.head_num);
     }
   }
 
  private:
-  void InitOneLayer(int layer_idx, DataType dtype, size_t hidden_size, size_t total_head_num, size_t intermedia_size) {
+  void InitOneLayer(int layer_idx, DataType dtype, size_t hidden_size, size_t total_head_num) {
     size_t head_dim = hidden_size / total_head_num;
 
     std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
@@ -232,20 +253,112 @@ class FakeSimpleDecoderWeight : public FakeWeight {
 
     // attn_o_proj_
     CreateWeight(layer_prefix + ".self_attn.o_proj.weight", {head_dim * total_head_num, hidden_size}, dtype, location);
+  }
+
+ private:
+  bool add_qkv_bias_;
+};
+
+class FakeTwoLayeredFFNWeight : public FakeWeight {
+ public:
+  FakeTwoLayeredFFNWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
+                          FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer) {
+    DataType dtype = model_config.weight_data_type;
+    for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+      InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.inter_size);
+    }
+  }
+
+ private:
+  void InitOneLayer(int layer_idx, DataType dtype, size_t hidden_size, size_t intermedia_size) {
+    std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+    MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
     // mlp_gate_proj_
     CreateWeight(layer_prefix + ".mlp.gate_proj.weight", {hidden_size, intermedia_size}, dtype, location);
     // mlp_up_proj_
     CreateWeight(layer_prefix + ".mlp.up_proj.weight", {hidden_size, intermedia_size}, dtype, location);
     // mlp_down_proj_
     CreateWeight(layer_prefix + ".mlp.down_proj.weight", {intermedia_size, hidden_size}, dtype, location);
-    // input_layernorm
-    CreateWeight(layer_prefix + ".input_layernorm.weight", {hidden_size}, dtype, location);
-    // post_attention_layernorm
-    CreateWeight(layer_prefix + ".post_attention_layernorm.weight", {hidden_size}, dtype, location);
+  }
+};
+
+class FakeMoeLayersWeight : public FakeWeight {
+ public:
+  FakeMoeLayersWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank, bool use_shared_moe,
+                      FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer), use_shared_moe_(use_shared_moe) {
+    DataType dtype = model_config.weight_data_type;
+    for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+      InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units,
+                   (size_t)model_config.moe_config.shared_expert_inter_size,
+                   (size_t)model_config.moe_config.num_experts, (size_t)model_config.moe_config.moe_inter_size);
+    }
   }
 
  private:
-  bool add_qkv_bias_;
+  void InitOneLayer(int layer_idx, DataType dtype, size_t hidden_size, size_t shared_expert_inter_size,
+                    size_t num_experts, size_t moe_inter_size) {
+    std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+    MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
+    // expert_gates_
+    CreateWeight(layer_prefix + ".mlp.gate.weight", {hidden_size, num_experts}, dtype, location);
+    // moes_
+    CreateWeight(layer_prefix + ".mlp.experts.up_gate_proj.weight", {num_experts, moe_inter_size * 2, hidden_size},
+                 dtype, location);
+    CreateWeight(layer_prefix + ".mlp.experts.down_proj.weight", {num_experts, hidden_size, moe_inter_size}, dtype,
+                 location);
+
+    if (use_shared_moe_) {
+      // shared_mlps_
+      CreateWeight(layer_prefix + ".mlp.shared_expert.gate_proj.weight", {hidden_size, shared_expert_inter_size}, dtype,
+                   location);
+      CreateWeight(layer_prefix + ".mlp.shared_expert.up_proj.weight", {hidden_size, shared_expert_inter_size}, dtype,
+                   location);
+      CreateWeight(layer_prefix + ".mlp.shared_expert.down_proj.weight", {shared_expert_inter_size, hidden_size}, dtype,
+                   location);
+      // shared_expert_gates_
+      CreateWeight(layer_prefix + ".mlp.shared_expert_gate.weight", {1, hidden_size}, dtype, location);
+    }
+  }
+
+ private:
+  bool use_shared_moe_;
+};
+
+class FakeSimpleWeight : public FakeWeight {
+ public:
+  FakeSimpleWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank, bool add_qkv_bias,
+                   bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer) {
+    auto initializer = std::make_shared<DefaultWeightValueInitializer>();
+    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, context, rank, initializer.get());
+    auto mha_weight =
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, context, rank, add_qkv_bias, initializer.get());
+    auto mlp_weight = std::make_shared<FakeTwoLayeredFFNWeight>(model_config, context, rank, initializer.get());
+
+    MergeWeight(base_weight);
+    MergeWeight(mha_weight);
+    MergeWeight(mlp_weight);
+  }
+};
+
+class FakeMoeWeight : public FakeWeight {
+ public:
+  FakeMoeWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank, bool add_qkv_bias,
+                bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(context, rank, value_initializer) {
+    auto initializer = std::make_shared<DefaultWeightValueInitializer>();
+    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, context, rank, initializer.get());
+    auto mha_weight =
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, context, rank, add_qkv_bias, initializer.get());
+    auto moe_weight =
+        std::make_shared<FakeMoeLayersWeight>(model_config, context, rank, use_shared_moe, initializer.get());
+
+    MergeWeight(base_weight);
+    MergeWeight(mha_weight);
+    MergeWeight(moe_weight);
+  }
 };
 
 }  // namespace ksana_llm

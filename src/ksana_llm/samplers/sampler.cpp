@@ -94,7 +94,7 @@ void Sampler::ApplyRepetitionPenalty(float* logits, std::vector<int>* input_toke
               MEMCPY_HOST_TO_DEVICE, stream);
   // logits = mul(logits, device_repetition_processor_)
 #ifdef ENABLE_CUDA
-  Mul(logits, device_repetition_processor_, logits, vocab_size, rank_);
+  InvokeMul(logits, device_repetition_processor_, logits, vocab_size, rank_);
 #endif
 }
 
