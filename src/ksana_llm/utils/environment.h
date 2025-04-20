@@ -14,9 +14,10 @@
 #include <vector>
 
 #include "ksana_llm/utils/device_types.h"
+#include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/status.h"
-#include "ksana_llm/utils/logger.h"
+#include "ksana_llm/utils/yaml_reader.h"
 
 namespace ksana_llm {
 constexpr size_t kStepGenerateTokenNum = 1;  // The number of tokens that the model generated at each step
@@ -398,6 +399,29 @@ struct PipelineConfig {
   }
 };
 
+enum class CommunicationType { NCCL, TCP, MPI, SHM, RPC };
+enum class GroupRole { PREFILL, DECODE, BOTH, NONE };
+
+struct ConnectorConfig {
+  // Router endpoint (e.g., "http://localhost:8000")
+  std::string router_endpoint;
+
+  // When (pp) ≥ 2, all pp nodes form one group; when pp = 1, each node forms an individual group.
+  std::string group_name;
+
+  // Connector role (prefill, decode, or both)
+  GroupRole group_role = GroupRole::NONE;
+
+  // A single node corresponds to one container.
+  std::string node_name;
+
+  // Type of connector to use
+  CommunicationType communication_type = CommunicationType::NCCL;
+
+  // Heartbeat interval in milliseconds
+  int heartbeat_interval_ms = 5000;
+};
+
 // The config of attention backend.
 struct AttnBackendConfig {
   bool enable_blocked_multi_token_forwarding_kv;
@@ -481,6 +505,18 @@ class Environment {
     attn_backend_config_ = attn_backend_config;
   }
 
+  Status GetConnectorConfigs(ConnectorConfig &connector_config) const {
+    // 检查connector_config_是否已初始化 - group_role
+    if (connector_config_.group_role == GroupRole::NONE || connector_config_.router_endpoint.empty()) {
+      return Status(RET_CONFIG_NOT_FOUND, "Connector config is not initialized.");
+    }
+    connector_config = connector_config_;
+    return Status();
+  }
+
+  // Init disaggregating prefill and decode connector config
+  void InitConnectorConfig(YamlReader &yaml_reader);
+
   // Calculate block size via model configs.
   Status InitializeBlockManagerConfig();
 
@@ -544,6 +580,9 @@ class Environment {
 
   // For distributed multiple node pipeline.
   PipelineConfig pipeline_config_;
+
+  // Store parsed connector configurations
+  ConnectorConfig connector_config_;
 };
 
 }  // namespace ksana_llm

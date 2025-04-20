@@ -63,6 +63,9 @@ enum RetCode {
   // Bind available port failed.
   RET_BIND_PORT_FAILED = 1027,
 
+  // Failed initializing the connector.
+  RET_CONFIG_NOT_FOUND = 1028,
+
   /* ====== runtime error code 20xx====== */
   // Invalid input argument.
   // Check if the inputs are within the expected range and types.

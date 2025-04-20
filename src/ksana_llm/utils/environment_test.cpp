@@ -279,6 +279,400 @@ TEST_F(EnvironmentTest, MemoryStrategyConfig) {
   EXPECT_LT(block_config.reserved_device_memory_ratio, 1.0f);
 }
 
+// 测试连接器配置初始化
+TEST_F(EnvironmentTest, ConnectorConfigInitialization) {
+  // 辅助函数，创建一个带有connector配置和基本模型配置的临时YAML文件
+  auto create_temp_yaml = [](const std::string& role, const std::string& comm_type = "") -> std::string {
+    // 使用std::filesystem的临时目录路径，而不是硬编码路径
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "ksana_connector_test_" + role + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+
+    // 使用绝对路径创建模型目录
+    std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+    try {
+      // 确保模型目录存在
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+      std::filesystem::create_directory(model_dir);
+
+      std::ofstream file(temp_file_path);
+      if (!file.is_open()) {
+        std::cerr << "Failed to open file: " << temp_file_path.string() << std::endl;
+        return "";
+      }
+
+      // 添加基本配置，包括必要的模型规格，这样即使不加载外部模型配置文件也能解析
+      file << "setting:\n";
+      file << "  connector:\n";
+      file << "    group_role: " << role << "\n";
+      if (role != "none" && role != "invalid_role") {
+        file << "    router_endpoint: \"localhost:9090\"\n";
+        file << "    group_name: \"test_group\"\n";
+        file << "    node_name: \"test_node\"\n";
+        file << "    heartbeat_interval_ms: 2000\n";
+        if (!comm_type.empty()) {
+          file << "    communication_type: " << comm_type << "\n";
+        }
+      }
+      file << "  global:\n";
+      file << "    tensor_para_size: 1\n";
+      file << "    pipeline_para_size: 1\n";
+
+      // 添加模型规格部分，这样即使不加载外部模型配置也能初始化
+      file << "  batch_scheduler:\n";
+      file << "    max_waiting_queue_len: 100\n";
+      file << "    max_token_len: 4096\n";
+      file << "    max_step_tokens: 4096\n";
+      file << "    max_batch_size: 32\n";
+      file << "  block_manager:\n";
+      file << "    block_token_num: 16\n";
+      file << "    reserved_device_memory_ratio: 0.01\n";
+
+      file << "model_spec:\n";
+      file << "  base_model:\n";
+      file << "    model_dir: \"" << model_dir.string() << "\"\n";
+
+      file.close();
+
+      // 创建模型配置目录和config.json文件
+      std::ofstream config_json(model_dir / "config.json");
+      if (config_json.is_open()) {
+        // 创建一个最小化的配置JSON
+        config_json << "{\n";
+        config_json << "  \"model_type\": \"llama\",\n";
+        config_json << "  \"torch_dtype\": \"float16\",\n";
+        config_json << "  \"vocab_size\": 32000,\n";
+        config_json << "  \"hidden_size\": 4096,\n";
+        config_json << "  \"intermediate_size\": 11008,\n";
+        config_json << "  \"num_attention_heads\": 32,\n";
+        config_json << "  \"num_key_value_heads\": 32,\n";
+        config_json << "  \"num_hidden_layers\": 32,\n";
+        config_json << "  \"max_position_embeddings\": 4096,\n";
+        config_json << "  \"bos_token_id\": 1,\n";
+        config_json << "  \"eos_token_id\": 2,\n";
+        config_json << "  \"pad_token_id\": 0\n";
+        config_json << "}\n";
+        config_json.close();
+      } else {
+        std::cerr << "Failed to create config.json in: " << (model_dir / "config.json").string() << std::endl;
+      }
+
+      return temp_file_path.string();
+    } catch (const std::exception& e) {
+      std::cerr << "Exception: " << e.what() << std::endl;
+      return "";
+    }
+  };
+
+  // 测试前准备 - 存储原始配置文件路径，以便测试后恢复
+  std::string orig_config_file = FLAGS_config_file_test;
+
+  // 测试1：group_role = "none" 的情况
+  {
+    std::string yaml_path = create_temp_yaml("none");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    auto parse_status = test_env.ParseConfig(yaml_path);
+    if (!parse_status.OK()) {
+      std::cerr << "Failed to parse config: " << parse_status.GetMessage() << std::endl;
+      ASSERT_TRUE(false);
+    }
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_FALSE(status.OK());
+    EXPECT_EQ(status.GetCode(), ksana_llm::RET_CONFIG_NOT_FOUND);
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "none";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试2：group_role = "prefill" 的情况
+  {
+    std::string yaml_path = create_temp_yaml("prefill");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.group_role, ksana_llm::GroupRole::PREFILL);
+    EXPECT_EQ(connector_config.router_endpoint, "localhost:9090");
+    EXPECT_EQ(connector_config.group_name, "test_group");
+    EXPECT_EQ(connector_config.node_name, "test_node");
+    EXPECT_EQ(connector_config.heartbeat_interval_ms, 2000);
+    EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::TCP);  // 默认值
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "prefill";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试3：group_role = "decode" 的情况
+  {
+    std::string yaml_path = create_temp_yaml("decode");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.group_role, ksana_llm::GroupRole::DECODE);
+    EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::TCP);  // 默认值
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "decode";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试4：group_role = "both" 的情况
+  {
+    std::string yaml_path = create_temp_yaml("both");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.group_role, ksana_llm::GroupRole::BOTH);
+    EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::TCP);  // 默认值
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "both";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试5：无效的 group_role 值
+  {
+    std::string yaml_path = create_temp_yaml("invalid_role");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_FALSE(status.OK());  // 无效的角色会被设置为NONE，所以获取配置应该失败
+    EXPECT_EQ(status.GetCode(), ksana_llm::RET_CONFIG_NOT_FOUND);
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "invalid_role";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试6：communication_type = "nccl" 的情况
+  {
+    std::string yaml_path = create_temp_yaml("prefill", "nccl");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::NCCL);
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "prefill";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试7：其他 communication_type 值 (应默认为TCP)
+  {
+    std::string yaml_path = create_temp_yaml("prefill", "other_type");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::TCP);  // 默认为TCP
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "prefill";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 测试8：测试大小写不敏感
+  {
+    std::string yaml_path = create_temp_yaml("PREFILL", "NCCL");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.group_role, ksana_llm::GroupRole::PREFILL);               // 应能识别大写
+    EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::NCCL);  // 应能识别大写
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "PREFILL";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
+  // 恢复原始配置文件路径
+  FLAGS_config_file_test = orig_config_file;
+}
+
 // 测试参数边界条件
 TEST_F(EnvironmentTest, ParameterBoundaries) {
   ASSERT_TRUE(env_.ParseConfig(FLAGS_config_file_test).OK());

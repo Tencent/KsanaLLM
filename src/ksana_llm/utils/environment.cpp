@@ -26,7 +26,7 @@
 #include "ksana_llm/utils/ret_code.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/string_utils.h"
-#include "ksana_llm/utils/yaml_reader.h"
+
 
 DEFINE_string(config_file, "examples/ksana_llm.yaml", "The config file path");
 DEFINE_string(host, "localhost", "HTTP service hostname, default is localhost");
@@ -581,7 +581,65 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     }
   }
 
+  InitConnectorConfig(yaml_reader);
   return Status();
+}
+
+void Environment::InitConnectorConfig(
+    YamlReader &yaml_reader) {  // Parse connector role first to check if we should continue parsing
+  std::string role_str =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.group_role", "none");
+
+  // Convert to lowercase for case-insensitive comparison
+  std::transform(role_str.begin(), role_str.end(), role_str.begin(), [](unsigned char c) { return std::tolower(c); });
+  // Check if the role is not None
+  if (role_str != "none") {
+    // Set role based on parsed string
+    if (role_str == "prefill") {
+      connector_config_.group_role = GroupRole::PREFILL;
+    } else if (role_str == "decode") {
+      connector_config_.group_role = GroupRole::DECODE;
+    } else if (role_str == "both") {
+      connector_config_.group_role = GroupRole::BOTH;
+    } else {
+      connector_config_.group_role = GroupRole::NONE;
+      KLLM_LOG_WARNING << fmt::format("Unknown connector role: {}, defaulting to NONE", role_str);
+    }
+
+    // Only continue parsing if the role is not NONE
+    if (connector_config_.group_role != GroupRole::NONE) {
+      // Parse connector type
+      connector_config_.router_endpoint =
+          yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.router_endpoint", "");
+      connector_config_.group_name =
+          yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.group_name", "");
+      connector_config_.node_name =
+          yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.node_name", "");
+      connector_config_.heartbeat_interval_ms =
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.heartbeat_interval_ms", 5000);
+      std::string type_str =
+          yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.communication_type", "");
+
+      // Convert to lowercase for case-insensitive comparison
+      std::transform(type_str.begin(), type_str.end(), type_str.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+
+      if (type_str == "nccl") {
+        connector_config_.communication_type = CommunicationType::NCCL;
+      } else {
+        connector_config_.communication_type = CommunicationType::TCP;
+      }
+
+      // Log the parsed configuration
+      KLLM_LOG_INFO << fmt::format(
+          "Connector config parsed: role={}, type={}, router_endpoint={}, group_name={}, "
+          "node_name={}, heartbeat_interval={}ms",
+          role_str, type_str, connector_config_.router_endpoint, connector_config_.group_name,
+          connector_config_.node_name, connector_config_.heartbeat_interval_ms);
+    }
+  } else {
+    KLLM_LOG_INFO << "Connector role is set to NONE, skipping connector configuration.";
+  }
 }
 
 void Environment::SetReservedDeviceRatio(float reserved_device_memory_ratio) {
