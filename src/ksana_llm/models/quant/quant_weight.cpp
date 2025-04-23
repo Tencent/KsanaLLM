@@ -523,17 +523,18 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
       std::string qkv_name =
           fmt::format("model.layers.{}.self_attn.query_key_value.{}", layer_idx, needed_slove_weight_name);
 
+      std::vector<size_t> q_shape = std::vector<size_t>(weights_map_[q_name].shape);
+      std::vector<size_t> k_shape = std::vector<size_t>(weights_map_[k_name].shape);
+      std::vector<size_t> v_shape = std::vector<size_t>(weights_map_[v_name].shape);
+
       auto options =
           torch::TensorOptions().device(torch::kCUDA).dtype(GetTorchTypeFromDataType(weights_map_[q_name].dtype));
-      torch::Tensor q_tensor_gpu = torch::from_blob(
-          weights_map_[q_name].GetPtr<void>(),
-          std::vector<int64_t>(weights_map_[q_name].shape.begin(), weights_map_[q_name].shape.end()), options);
-      torch::Tensor k_tensor_gpu = torch::from_blob(
-          weights_map_[k_name].GetPtr<void>(),
-          std::vector<int64_t>(weights_map_[k_name].shape.begin(), weights_map_[k_name].shape.end()), options);
-      torch::Tensor v_tensor_gpu = torch::from_blob(
-          weights_map_[v_name].GetPtr<void>(),
-          std::vector<int64_t>(weights_map_[v_name].shape.begin(), weights_map_[v_name].shape.end()), options);
+      torch::Tensor q_tensor_gpu = torch::from_blob(weights_map_[q_name].GetPtr<void>(),
+                                                    std::vector<int64_t>(q_shape.begin(), q_shape.end()), options);
+      torch::Tensor k_tensor_gpu = torch::from_blob(weights_map_[k_name].GetPtr<void>(),
+                                                    std::vector<int64_t>(k_shape.begin(), k_shape.end()), options);
+      torch::Tensor v_tensor_gpu = torch::from_blob(weights_map_[v_name].GetPtr<void>(),
+                                                    std::vector<int64_t>(v_shape.begin(), v_shape.end()), options);
       torch::Tensor qkv_tensor_gpu = torch::cat({q_tensor_gpu, k_tensor_gpu, v_tensor_gpu}, -1);
       if (model_config_.quant_config.desc_act == true && needed_slove_weight_name == "g_idx") {
         qkv_tensor_gpu = q_tensor_gpu;
@@ -683,7 +684,7 @@ Status QuantWeight<T>::ConvertGroupTensor(int hidden_units, int inter_size) {
   Permute(lm_head_tensor, lm_head_transpose_tensor, {1, 0}, context_->GetMemoryManageStreams()[rank_]);
   Tensor t = lm_head_transpose_tensor;
   lm_head_transpose_tensor = lm_head_tensor;
-  t.shape = {lm_head_tensor.shape[1], lm_head_tensor.shape[0]};
+  t.shape = {size_t(lm_head_tensor.shape[1]), size_t(lm_head_tensor.shape[0])};
   weights_map_["lm_head.weight"] = t;
   weights_map_.erase("empty_lm_head_tensor");
 
@@ -721,7 +722,7 @@ Status QuantWeight<T>::ConvertFp8E4m3Tensor(const std::string& weight_name, Data
   std::string scale_name = weight_name + "_scale";
 
   Tensor& weight_tensor = weights_map_[weight_name];
-  auto weight_shape = weight_tensor.shape;
+  auto weight_shape = std::vector<size_t>(weight_tensor.shape);
   if (weight_shape.back() % 2 != 0) {
     KLLM_LOG_INFO << "The last dim of weight is " << weight_shape.back() << " % 2 != 0 "
                   << ", therefore the weight cannot be calculated after quantization. "
@@ -740,12 +741,13 @@ Status QuantWeight<T>::ConvertFp8E4m3Tensor(const std::string& weight_name, Data
   weight_tensor.shape.erase(weight_tensor.shape.begin());
   trans_tensor.shape.erase(trans_tensor.shape.begin());
 
-  tensor_manager_->AddWeightTensor(quant_name, trans_tensor.shape, quant_type);
+  tensor_manager_->AddWeightTensor(quant_name, std::vector<size_t>(trans_tensor.shape), quant_type);
   tensor_manager_->AddWeightTensor(scale_name, {1}, TYPE_FP32);
   Tensor& quant_tensor = weights_map_[quant_name];
   Tensor& scale_tensor = weights_map_[scale_name];
-  Fp8E4m3Quantize(1, trans_tensor.shape[0] * trans_tensor.shape[1], static_cast<const T*>(trans_tensor.GetPtr<void>()),
-                  quant_tensor.GetPtr<void>(), static_cast<float*>(scale_tensor.GetPtr<void>()), false,
+  Fp8E4m3Quantize(1, size_t(trans_tensor.shape[0]) * size_t(trans_tensor.shape[1]),
+                  static_cast<const T*>(trans_tensor.GetPtr<void>()), quant_tensor.GetPtr<void>(),
+                  static_cast<float*>(scale_tensor.GetPtr<void>()), false,
                   context_->GetMemoryManageStreams()[rank_].Get());
   quant_tensor.weight_scales = &scale_tensor;
   weights_map_[weight_name] = weights_map_[quant_name];
@@ -1019,27 +1021,28 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
       // Dequant q_b_proj
       std::string dequant_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_proj.weight_dequant";
-      tensor_manager_->AddWeightTensor(dequant_weight_name, weights_map_[weight_name].shape, weight_data_type_);
-      DequantFp8E4m3BlockWise<T>(weights_map_[weight_name].GetPtr<void>(),
-                                 weights_map_[weight_scale_name].GetPtr<void>(),
-                                 weights_map_[dequant_weight_name].GetPtr<void>(), weights_map_[weight_name].shape[0],
-                                 weights_map_[weight_name].shape[1], model_config_.quant_config.weight_block_size[1],
-                                 context_->GetMemoryManageStreams()[rank_].Get());
+      tensor_manager_->AddWeightTensor(dequant_weight_name, std::vector<size_t>(weights_map_[weight_name].shape),
+                                       weight_data_type_);
+      DequantFp8E4m3BlockWise<T>(
+          weights_map_[weight_name].GetPtr<void>(), weights_map_[weight_scale_name].GetPtr<void>(),
+          weights_map_[dequant_weight_name].GetPtr<void>(), size_t(weights_map_[weight_name].shape[0]),
+          size_t(weights_map_[weight_name].shape[1]), model_config_.quant_config.weight_block_size[1],
+          context_->GetMemoryManageStreams()[rank_].Get());
       weights_map_.erase(weight_name);
       weights_map_.erase(weight_scale_name);
 
       // Split dequant q_b_proj
-      if (weights_map_[dequant_weight_name].shape[0] != (head_num_tp * (qk_nope_head_dim + qk_rope_head_dim))) {
+      if (size_t(weights_map_[dequant_weight_name].shape[0]) != (head_num_tp * (qk_nope_head_dim + qk_rope_head_dim))) {
         KLLM_THROW("Not support shape of dequant weight:" + dequant_weight_name);
       }
       std::string dequant_nope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_nope_proj.weight_dequant";
-      tensor_manager_->AddWeightTensor(dequant_nope_weight_name,
-                                       {head_num_tp * qk_nope_head_dim, weights_map_[dequant_weight_name].shape[1]},
-                                       weight_data_type_);
+      tensor_manager_->AddWeightTensor(
+          dequant_nope_weight_name,
+          {head_num_tp * qk_nope_head_dim, size_t(weights_map_[dequant_weight_name].shape[1])}, weight_data_type_);
       size_t nope_dst_pitch =
-          qk_nope_head_dim * weights_map_[dequant_nope_weight_name].shape[1] * GetTypeSize(weight_data_type_);
-      size_t src_pitch = (qk_nope_head_dim + qk_rope_head_dim) * weights_map_[dequant_weight_name].shape[1] *
+          qk_nope_head_dim * size_t(weights_map_[dequant_nope_weight_name].shape[1]) * GetTypeSize(weight_data_type_);
+      size_t src_pitch = (qk_nope_head_dim + qk_rope_head_dim) * size_t(weights_map_[dequant_weight_name].shape[1]) *
                          GetTypeSize(weight_data_type_);
       Memcpy2DAsync(weights_map_[dequant_nope_weight_name].GetPtr<void>(), nope_dst_pitch,
                     weights_map_[dequant_weight_name].GetPtr<void>(), src_pitch, nope_dst_pitch, head_num_tp,
@@ -1047,11 +1050,11 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
 
       std::string dequant_rope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_rope_proj.weight_dequant";
-      tensor_manager_->AddWeightTensor(dequant_rope_weight_name,
-                                       {head_num_tp * qk_rope_head_dim, weights_map_[dequant_weight_name].shape[1]},
-                                       weight_data_type_);
+      tensor_manager_->AddWeightTensor(
+          dequant_rope_weight_name,
+          {head_num_tp * qk_rope_head_dim, size_t(weights_map_[dequant_weight_name].shape[1])}, weight_data_type_);
       size_t rope_dst_pitch =
-          qk_rope_head_dim * weights_map_[dequant_rope_weight_name].shape[1] * GetTypeSize(weight_data_type_);
+          qk_rope_head_dim * size_t(weights_map_[dequant_rope_weight_name].shape[1]) * GetTypeSize(weight_data_type_);
       Memcpy2DAsync(weights_map_[dequant_rope_weight_name].GetPtr<void>(), rope_dst_pitch,
                     weights_map_[dequant_weight_name].GetPtr<void>() + nope_dst_pitch, src_pitch, rope_dst_pitch,
                     head_num_tp, MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
@@ -1061,42 +1064,42 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
       // Quant q_b_nope_proj and q_b_rope_proj
       std::string quant_nope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_nope_proj.weight";
-      tensor_manager_->AddWeightTensor(quant_nope_weight_name, weights_map_[dequant_nope_weight_name].shape,
-                                       TYPE_FP8_E4M3);
+      tensor_manager_->AddWeightTensor(
+          quant_nope_weight_name, std::vector<size_t>(weights_map_[dequant_nope_weight_name].shape), TYPE_FP8_E4M3);
       std::string quant_nope_weight_scale_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_nope_proj.weight_scale_inv";
-      size_t quant_nope_weight_scale_shape_0 =
-          DivRoundUp(weights_map_[dequant_nope_weight_name].shape[0], model_config_.quant_config.weight_block_size[0]);
-      size_t quant_nope_weight_scale_shape_1 =
-          DivRoundUp(weights_map_[dequant_nope_weight_name].shape[1], model_config_.quant_config.weight_block_size[1]);
+      size_t quant_nope_weight_scale_shape_0 = DivRoundUp(size_t(weights_map_[dequant_nope_weight_name].shape[0]),
+                                                          model_config_.quant_config.weight_block_size[0]);
+      size_t quant_nope_weight_scale_shape_1 = DivRoundUp(size_t(weights_map_[dequant_nope_weight_name].shape[1]),
+                                                          model_config_.quant_config.weight_block_size[1]);
       tensor_manager_->AddWeightTensor(quant_nope_weight_scale_name,
                                        {quant_nope_weight_scale_shape_0, quant_nope_weight_scale_shape_1}, TYPE_FP32);
       ScaledQuantizeFp8E4m3(static_cast<T*>(weights_map_[dequant_nope_weight_name].GetPtr<void>()),
                             weights_map_[quant_nope_weight_name].GetPtr<void>(),
                             static_cast<float*>(weights_map_[quant_nope_weight_scale_name].GetPtr<void>()),
                             model_config_.quant_config.weight_block_size,
-                            weights_map_[dequant_nope_weight_name].shape[0],
-                            weights_map_[dequant_nope_weight_name].shape[1], rank_);
+                            size_t(weights_map_[dequant_nope_weight_name].shape[0]),
+                            size_t(weights_map_[dequant_nope_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_nope_weight_name);
 
       std::string quant_rope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_rope_proj.weight";
-      tensor_manager_->AddWeightTensor(quant_rope_weight_name, weights_map_[dequant_rope_weight_name].shape,
-                                       TYPE_FP8_E4M3);
+      tensor_manager_->AddWeightTensor(
+          quant_rope_weight_name, std::vector<size_t>(weights_map_[dequant_rope_weight_name].shape), TYPE_FP8_E4M3);
       std::string quant_rope_weight_scale_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_rope_proj.weight_scale_inv";
-      size_t quant_rope_weight_scale_shape_0 =
-          DivRoundUp(weights_map_[dequant_rope_weight_name].shape[0], model_config_.quant_config.weight_block_size[0]);
-      size_t quant_rope_weight_scale_shape_1 =
-          DivRoundUp(weights_map_[dequant_rope_weight_name].shape[1], model_config_.quant_config.weight_block_size[1]);
+      size_t quant_rope_weight_scale_shape_0 = DivRoundUp(size_t(weights_map_[dequant_rope_weight_name].shape[0]),
+                                                          model_config_.quant_config.weight_block_size[0]);
+      size_t quant_rope_weight_scale_shape_1 = DivRoundUp(size_t(weights_map_[dequant_rope_weight_name].shape[1]),
+                                                          model_config_.quant_config.weight_block_size[1]);
       tensor_manager_->AddWeightTensor(quant_rope_weight_scale_name,
                                        {quant_rope_weight_scale_shape_0, quant_rope_weight_scale_shape_1}, TYPE_FP32);
       ScaledQuantizeFp8E4m3(static_cast<T*>(weights_map_[dequant_rope_weight_name].GetPtr<void>()),
                             weights_map_[quant_rope_weight_name].GetPtr<void>(),
                             static_cast<float*>(weights_map_[quant_rope_weight_scale_name].GetPtr<void>()),
                             model_config_.quant_config.weight_block_size,
-                            weights_map_[dequant_rope_weight_name].shape[0],
-                            weights_map_[dequant_rope_weight_name].shape[1], rank_);
+                            size_t(weights_map_[dequant_rope_weight_name].shape[0]),
+                            size_t(weights_map_[dequant_rope_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_rope_weight_name);
     }  // end if
     // Process kv_b_proj
@@ -1108,28 +1111,29 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
       // Dequant kv_b_proj
       std::string dequant_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_b_proj.weight_dequant";
-      tensor_manager_->AddWeightTensor(dequant_weight_name, weights_map_[weight_name].shape, weight_data_type_);
-      DequantFp8E4m3BlockWise<T>(weights_map_[weight_name].GetPtr<void>(),
-                                 weights_map_[weight_scale_name].GetPtr<void>(),
-                                 weights_map_[dequant_weight_name].GetPtr<void>(), weights_map_[weight_name].shape[0],
-                                 weights_map_[weight_name].shape[1], model_config_.quant_config.weight_block_size[1],
-                                 context_->GetMemoryManageStreams()[rank_].Get());
+      tensor_manager_->AddWeightTensor(dequant_weight_name, std::vector<size_t>(weights_map_[weight_name].shape),
+                                       weight_data_type_);
+      DequantFp8E4m3BlockWise<T>(
+          weights_map_[weight_name].GetPtr<void>(), weights_map_[weight_scale_name].GetPtr<void>(),
+          weights_map_[dequant_weight_name].GetPtr<void>(), size_t(weights_map_[weight_name].shape[0]),
+          size_t(weights_map_[weight_name].shape[1]), model_config_.quant_config.weight_block_size[1],
+          context_->GetMemoryManageStreams()[rank_].Get());
       weights_map_.erase(weight_name);
       weights_map_.erase(weight_scale_name);
 
       // Split dequant kv_b_proj
-      if (weights_map_[dequant_weight_name].shape[0] != (head_num_tp * (qk_nope_head_dim + v_head_dim))) {
+      if (size_t(weights_map_[dequant_weight_name].shape[0]) != (head_num_tp * (qk_nope_head_dim + v_head_dim))) {
         KLLM_THROW("Not support shape of dequant weight:" + dequant_weight_name);
       }
       std::string dequant_nope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_b_nope_proj.weight_dequant";
-      tensor_manager_->AddWeightTensor(dequant_nope_weight_name,
-                                       {head_num_tp * qk_nope_head_dim, weights_map_[dequant_weight_name].shape[1]},
-                                       weight_data_type_);
+      tensor_manager_->AddWeightTensor(
+          dequant_nope_weight_name,
+          {head_num_tp * qk_nope_head_dim, size_t(weights_map_[dequant_weight_name].shape[1])}, weight_data_type_);
       size_t nope_dst_pitch =
-          qk_nope_head_dim * weights_map_[dequant_nope_weight_name].shape[1] * GetTypeSize(weight_data_type_);
-      size_t src_pitch =
-          (qk_nope_head_dim + v_head_dim) * weights_map_[dequant_weight_name].shape[1] * GetTypeSize(weight_data_type_);
+          qk_nope_head_dim * size_t(weights_map_[dequant_nope_weight_name].shape[1]) * GetTypeSize(weight_data_type_);
+      size_t src_pitch = (qk_nope_head_dim + v_head_dim) * size_t(weights_map_[dequant_weight_name].shape[1]) *
+                         GetTypeSize(weight_data_type_);
       Memcpy2DAsync(weights_map_[dequant_nope_weight_name].GetPtr<void>(), nope_dst_pitch,
                     weights_map_[dequant_weight_name].GetPtr<void>(), src_pitch, nope_dst_pitch, head_num_tp,
                     MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
@@ -1137,10 +1141,10 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
       std::string dequant_vhead_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.v_head_proj.weight_dequant";
       tensor_manager_->AddWeightTensor(dequant_vhead_weight_name,
-                                       {head_num_tp * v_head_dim, weights_map_[dequant_weight_name].shape[1]},
+                                       {head_num_tp * v_head_dim, size_t(weights_map_[dequant_weight_name].shape[1])},
                                        weight_data_type_);
       size_t vhead_dst_pitch =
-          v_head_dim * weights_map_[dequant_vhead_weight_name].shape[1] * GetTypeSize(weight_data_type_);
+          v_head_dim * size_t(weights_map_[dequant_vhead_weight_name].shape[1]) * GetTypeSize(weight_data_type_);
       Memcpy2DAsync(weights_map_[dequant_vhead_weight_name].GetPtr<void>(), vhead_dst_pitch,
                     weights_map_[dequant_weight_name].GetPtr<void>() + nope_dst_pitch, src_pitch, vhead_dst_pitch,
                     head_num_tp, MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
@@ -1150,34 +1154,34 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
       // Quant q_b_nope_proj and q_b_rope_proj
       std::string quant_nope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_b_nope_proj.weight";
-      tensor_manager_->AddWeightTensor(quant_nope_weight_name, weights_map_[dequant_nope_weight_name].shape,
-                                       TYPE_FP8_E4M3);
+      tensor_manager_->AddWeightTensor(
+          quant_nope_weight_name, std::vector<size_t>(weights_map_[dequant_nope_weight_name].shape), TYPE_FP8_E4M3);
       std::string quant_nope_weight_scale_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_b_nope_proj.weight_scale_inv";
-      size_t quant_nope_weight_scale_shape_0 =
-          DivRoundUp(weights_map_[dequant_nope_weight_name].shape[0], model_config_.quant_config.weight_block_size[0]);
-      size_t quant_nope_weight_scale_shape_1 =
-          DivRoundUp(weights_map_[dequant_nope_weight_name].shape[1], model_config_.quant_config.weight_block_size[1]);
+      size_t quant_nope_weight_scale_shape_0 = DivRoundUp(size_t(weights_map_[dequant_nope_weight_name].shape[0]),
+                                                          model_config_.quant_config.weight_block_size[0]);
+      size_t quant_nope_weight_scale_shape_1 = DivRoundUp(size_t(weights_map_[dequant_nope_weight_name].shape[1]),
+                                                          model_config_.quant_config.weight_block_size[1]);
       tensor_manager_->AddWeightTensor(quant_nope_weight_scale_name,
                                        {quant_nope_weight_scale_shape_0, quant_nope_weight_scale_shape_1}, TYPE_FP32);
       ScaledQuantizeFp8E4m3(static_cast<T*>(weights_map_[dequant_nope_weight_name].GetPtr<void>()),
                             weights_map_[quant_nope_weight_name].GetPtr<void>(),
                             static_cast<float*>(weights_map_[quant_nope_weight_scale_name].GetPtr<void>()),
                             model_config_.quant_config.weight_block_size,
-                            weights_map_[dequant_nope_weight_name].shape[0],
-                            weights_map_[dequant_nope_weight_name].shape[1], rank_);
+                            size_t(weights_map_[dequant_nope_weight_name].shape[0]),
+                            size_t(weights_map_[dequant_nope_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_nope_weight_name);
 
       std::string quant_vhead_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.v_head_proj.weight";
-      tensor_manager_->AddWeightTensor(quant_vhead_weight_name, weights_map_[dequant_vhead_weight_name].shape,
-                                       TYPE_FP8_E4M3);
+      tensor_manager_->AddWeightTensor(
+          quant_vhead_weight_name, std::vector<size_t>(weights_map_[dequant_vhead_weight_name].shape), TYPE_FP8_E4M3);
       std::string quant_vhead_weight_scale_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.v_head_proj.weight_scale_inv";
-      size_t quant_vhead_weight_scale_shape_0 =
-          DivRoundUp(weights_map_[dequant_vhead_weight_name].shape[0], model_config_.quant_config.weight_block_size[0]);
-      size_t quant_vhead_weight_scale_shape_1 =
-          DivRoundUp(weights_map_[dequant_vhead_weight_name].shape[1], model_config_.quant_config.weight_block_size[1]);
+      size_t quant_vhead_weight_scale_shape_0 = DivRoundUp(size_t(weights_map_[dequant_vhead_weight_name].shape[0]),
+                                                           model_config_.quant_config.weight_block_size[0]);
+      size_t quant_vhead_weight_scale_shape_1 = DivRoundUp(size_t(weights_map_[dequant_vhead_weight_name].shape[1]),
+                                                           model_config_.quant_config.weight_block_size[1]);
       tensor_manager_->AddWeightTensor(quant_vhead_weight_scale_name,
                                        {quant_vhead_weight_scale_shape_0, quant_vhead_weight_scale_shape_1}, TYPE_FP32);
       // QuantFP8BlockWiseWeight(weights_map_[dequant_vhead_weight_name].GetPtr<void>(),
@@ -1187,11 +1191,11 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             weights_map_[quant_vhead_weight_name].GetPtr<void>(),
                             static_cast<float*>(weights_map_[quant_vhead_weight_scale_name].GetPtr<void>()),
                             model_config_.quant_config.weight_block_size,
-                            weights_map_[dequant_vhead_weight_name].shape[0],
-                            weights_map_[dequant_vhead_weight_name].shape[1], rank_);
+                            size_t(weights_map_[dequant_vhead_weight_name].shape[0]),
+                            size_t(weights_map_[dequant_vhead_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_vhead_weight_name);
     }  // end if
-  }  // end for loop
+  }    // end for loop
   return Status();
 }
 #  endif
@@ -1391,14 +1395,15 @@ Tensor QuantWeight<T>::DequantMlaFp8E4m3BlockWiseTensor(const std::string& weigh
 
   // 创建dequant权重tensor
   std::string dequant_weight_name = weight_name + "_dequant";
-  tensor_manager_->AddWeightTensor(dequant_weight_name, weights_map_[weight_name].shape, weight_data_type_);
+  tensor_manager_->AddWeightTensor(dequant_weight_name, std::vector<size_t>(weights_map_[weight_name].shape),
+                                   weight_data_type_);
 
   // 执行反量化
-  DequantFp8E4m3BlockWise<T>(weights_map_[weight_name].GetPtr<void>(),
-                             weights_map_[weight_name + "_scale_inv"].GetPtr<void>(),
-                             weights_map_[dequant_weight_name].GetPtr<void>(), weights_map_[weight_name].shape[0],
-                             weights_map_[weight_name].shape[1], model_config_.quant_config.weight_block_size[1],
-                             context_->GetMemoryManageStreams()[rank_].Get());
+  DequantFp8E4m3BlockWise<T>(
+      weights_map_[weight_name].GetPtr<void>(), weights_map_[weight_name + "_scale_inv"].GetPtr<void>(),
+      weights_map_[dequant_weight_name].GetPtr<void>(), size_t(weights_map_[weight_name].shape[0]),
+      size_t(weights_map_[weight_name].shape[1]), model_config_.quant_config.weight_block_size[1],
+      context_->GetMemoryManageStreams()[rank_].Get());
 
   // 如果需要删除原始权重
   if (remove_weight) {
@@ -1416,12 +1421,12 @@ Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_
   // 创建quant权重tensor和scale tensor
   std::string dequant_name = weight_name + "_dequant";  // 输入的权重带_dequant后缀
   std::string scale_name = weight_name + "_scale_inv";
-  tensor_manager_->AddWeightTensor(weight_name, weights_map_[dequant_name].shape, TYPE_FP8_E4M3);
+  tensor_manager_->AddWeightTensor(weight_name, std::vector<size_t>(weights_map_[dequant_name].shape), TYPE_FP8_E4M3);
 
   size_t scale_shape_0 =
-      DivRoundUp(weights_map_[dequant_name].shape[0], model_config_.quant_config.weight_block_size[0]);
+      DivRoundUp(size_t(weights_map_[dequant_name].shape[0]), model_config_.quant_config.weight_block_size[0]);
   size_t scale_shape_1 =
-      DivRoundUp(weights_map_[dequant_name].shape[1], model_config_.quant_config.weight_block_size[1]);
+      DivRoundUp(size_t(weights_map_[dequant_name].shape[1]), model_config_.quant_config.weight_block_size[1]);
   tensor_manager_->AddWeightTensor(scale_name, {scale_shape_0, scale_shape_1}, TYPE_FP32);
 
   // 执行量化
@@ -1429,7 +1434,7 @@ Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_
   ScaledQuantizeFp8E4m3(
       static_cast<T*>(weights_map_[dequant_name].GetPtr<void>()), weights_map_[weight_name].GetPtr<void>(),
       static_cast<float*>(weights_map_[scale_name].GetPtr<void>()), model_config_.quant_config.weight_block_size,
-      weights_map_[dequant_name].shape[0], weights_map_[dequant_name].shape[1], rank_);
+      size_t(weights_map_[dequant_name].shape[0]), size_t(weights_map_[dequant_name].shape[1]), rank_);
 #  endif
 
   // 如果需要删除原始权重
@@ -1582,7 +1587,7 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
     std::string weight_name = name + "weight";
     std::string weight_scale_name = name + "weight_scale";
     // [num_experts, moe_inter_size_per_rank * 2, hidden_units]
-    std::vector<size_t> up_gate_weight_shape = weights_map_[weight_name].shape;
+    std::vector<size_t> up_gate_weight_shape = std::vector<size_t>(weights_map_[weight_name].shape);
     void* up_gate_weight = weights_map_[weight_name].GetPtr<void>();
     float* up_gate_weight_scale = static_cast<float*>(weights_map_[weight_scale_name].GetPtr<void>());
     for (int idx = 0; idx < num_experts; ++idx) {
@@ -1642,9 +1647,9 @@ Status QuantWeight<T>::AddWeightFromTorchTensor(const std::string& name, torch::
 template <typename T>
 torch::Tensor QuantWeight<T>::GetTorchTensorFromWeight(const std::string& name) {
   auto options = torch::TensorOptions().device(torch::kCUDA).dtype(GetTorchTypeFromDataType(weights_map_[name].dtype));
-  torch::Tensor tensor_gpu =
-      torch::from_blob(weights_map_[name].GetPtr<void>(),
-                       std::vector<int64_t>(weights_map_[name].shape.begin(), weights_map_[name].shape.end()), options);
+  std::vector<size_t> tensor_shape = weights_map_[name].shape;
+  torch::Tensor tensor_gpu = torch::from_blob(weights_map_[name].GetPtr<void>(),
+                                              std::vector<int64_t>(tensor_shape.begin(), tensor_shape.end()), options);
   return tensor_gpu;
 }
 
