@@ -38,6 +38,12 @@ Status CustomAllReduceSumLayer<T>::Init(const std::vector<std::any>& parameters,
   // is full nvlink on each device
   is_full_nvlink_ = context_->ext->IsFullNvLink();
 
+  // When using cudaMalloc and reduce operations with P2P enabled, the system may hang. This issue may be a bug in NCCL
+  // or CUDA. Resolving it requires switching PyTorch's memory allocator to asynchronous mode. Alternatively, adding a
+  // synchronization operation can prevent concurrent execution of malloc and reduce to avoid the hang.
+  const char* const torch_alloc_config = std::getenv("PYTORCH_CUDA_ALLOC_CONF");
+  const std::string torch_alloc_config_str = torch_alloc_config == nullptr ? "" : std::string(torch_alloc_config);
+  need_sync_ = torch_alloc_config_str.find("backend:cudaMallocAsync") == std::string::npos;
   return Status();
 }
 
@@ -63,7 +69,9 @@ Status CustomAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tens
     }
     CustomAllReduceRun<T>(reduce_op_, input, result, data_size, *stream);
     // To avoid getting stuck during CustomAllReduce.
-    CUDA_CHECK(cudaStreamSynchronize(*stream));
+    if (need_sync_) {
+      CUDA_CHECK(cudaStreamSynchronize(*stream));
+    }
   } else {
     void* src = input_tensors[0].GetPtr<void>();
     void* dst = output_tensors[0].GetPtr<void>();

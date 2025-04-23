@@ -30,6 +30,7 @@ class CustomAllReduceSumLayer : public BaseLayer {
   void* reduce_op_;
   bool is_init_ = false;
   bool is_full_nvlink_ = true;
+  bool need_sync_;
 };
 
 }  // namespace ksana_llm
