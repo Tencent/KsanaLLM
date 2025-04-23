@@ -28,7 +28,6 @@
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
 
-#include "ksana_llm/helpers/block_manager_test_helper.h"
 #include "ksana_llm/helpers/environment_test_helper.h"
 
 using namespace ksana_llm;
@@ -42,10 +41,9 @@ class LlamaModelLoaderTest : public testing::Test {
     // Initialize block manager.
     std::string config_file = GetTestTPConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
-    InitTestBlockManager(Singleton<Environment>::GetInstance().get());
 
     // Initialize context, set tp to 2.
-    context_ = std::make_shared<Context>(2, 1);
+    context_ = std::make_shared<Context>(2);
   }
 
   void TearDown() override { pybind11::finalize_interpreter(); }
@@ -138,7 +136,7 @@ TEST_F(LlamaModelLoaderTest, TestLlamaModelWeightLoader) {
     std::filesystem::create_directories(dump_path);
 
     for (int rank = 0; rank < dev_weights.size(); ++rank) {
-      GetBlockManager()->SetDeviceId(rank);
+      SetDevice(rank);
 
       std::filesystem::path rank_dump_path = dump_path;
       rank_dump_path /= std::to_string(rank);

@@ -8,7 +8,6 @@
 #include <limits>
 #include <sstream>
 #include <vector>
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/request.h"
@@ -37,7 +36,6 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, int index)
       aborted(request->aborted),
       finish_status(request->finish_status),
       output_mutex(request->output_mutex),
-      padded_size(request->padded_size),
       beam_search_group(request->beam_search_group),
       is_cudagraph_capture_request(request->is_cudagraph_capture_request),
       span_context(request->span_context),
@@ -49,7 +47,7 @@ InferRequest::~InferRequest() { KLLM_LOG_DEBUG << "req " << req_id << " destroye
 
 std::string InferRequest::PrintKVBlockIds(bool print_details) const {
   std::ostringstream ss;
-  ss << ", kv_cache_blocks_size:" << kv_cache_blocks.size() <<  ", kv_cache_blocks: {";
+  ss << ", kv_cache_blocks_size:" << kv_cache_blocks.size() << ", kv_cache_blocks: {";
   for (size_t i = 0; i < kv_cache_blocks.size(); i++) {
     auto &blocks = kv_cache_blocks[i];
     ss << "," << i << "=size(" << kv_cache_blocks[i].size() << ")";
@@ -146,8 +144,8 @@ std::vector<std::vector<void *>> InferRequest::GetBlockPtrs() {
   std::vector<std::vector<void *>> block_ptrs;
   for (size_t rank = 0; rank < kv_cache_blocks.size(); ++rank) {
     std::vector<void *> block_ptr(kv_cache_blocks[rank].size());
-    GetBlockManager()->SetDeviceId(rank);
-    GetBlockManager()->GetBlockPtrs(kv_cache_blocks[rank], block_ptr);
+    cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(rank)->GetBlockPtrs(kv_cache_blocks[rank],
+                                                                                         block_ptr);
     block_ptrs.push_back(block_ptr);
   }
   return block_ptrs;

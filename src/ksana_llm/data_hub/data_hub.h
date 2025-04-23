@@ -60,4 +60,8 @@ Status SetModelInstance(const std::string model_name, std::shared_ptr<ModelInsta
 std::shared_ptr<ModelInstance> GetModelInstance(const std::string& model_name);
 void DestroyModelInstance();
 
+// Get and set cache_managers, for worker only.
+Status SetCacheManagers(const std::vector<std::shared_ptr<CacheManagerInterface>>& cache_managers);
+std::shared_ptr<CacheManagerInterface> GetCacheManager(int group_id);
+
 }  // namespace ksana_llm

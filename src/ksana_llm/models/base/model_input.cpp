@@ -6,6 +6,7 @@
 
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/torch.h>
+#include "ksana_llm/cache_manager/block_allocator/block_allocator_interface.h"
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
@@ -22,7 +23,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
   Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config_);
 
-  block_size_ = GetBlockManager()->GetBlockSize();
+  block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
   max_batch_size_ = model_config_.max_batch_size;
   max_token_num_ = model_config.max_scheduler_token_num;  // max step token num
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
@@ -47,18 +48,20 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   Status status = GetDeviceMemoryInfo(MemoryDevice::MEMORY_DEVICE, &device_free, &device_total);
   if (status.OK()) {
     size_t reserved_memory_size = device_total * block_manager_config.reserved_device_memory_ratio;
-    max_block_num = std::min(max_block_num, (device_free - reserved_memory_size) / GetBlockManager()->GetBlockSize());
+    max_block_num = std::min(
+        max_block_num, (device_free - reserved_memory_size) / Singleton<Environment>::GetInstance()->GetBlockSize());
   }
   KLLM_LOG_INFO << "max_block_num " << max_block_num;
 
   // For prefix caching, the token will be used multiple times, reset it to max possible value.
   if (Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled()) {
-    max_block_num = (max_token_num_ * max_batch_size_) / GetBlockManager()->GetBlockTokenNum();
+    max_block_num = (max_token_num_ * max_batch_size_) / Singleton<Environment>::GetInstance()->GetBlockTokenNum();
   }
 
   // The "2" is necessary because both the multi-token and single-token operations require starting from index 0.
   kv_cache_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 2}, rank_);
   input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_}, rank_);
+
   kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
                    {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2}, rank_);
   kv_cache_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
@@ -82,6 +85,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {input_ids.shape[0], 2}, rank_);
   cpu_input_refit_tensor.emb_fp32_ptr_tensor =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER, input_ids.shape, rank_);
+
   dst_flexible_kv_cache_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num_ * max_batch_size_}, rank_);
   src_flexible_kv_cache_tensor =
@@ -142,7 +146,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   //    the vcache pointer is cache_base_ptr + (layer_num * block_token_num * head_num * head_dim * sizeof(DTYPE)).
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
-  GetBlockManager()->SetDeviceId(rank);
+  SetDevice(rank);
   seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size_)}, rank);
   layers_slot_mapping =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -150,9 +154,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   layers_block_table =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
              {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
-  void* cur_rank_block_base_ptr = GetBlockManager()->GetBlockBasePtr();
-  void* k_cache_base_ptr = cur_rank_block_base_ptr;
-  void* v_cache_base_ptr = cur_rank_block_base_ptr + (block_size_ / 2);
   // https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/developmentguide/acce/ascendtb/ascendtb_01_0070.html
   // k/v_cache_blocks_base only support float16
   k_cache_blocks_base =
@@ -266,15 +267,20 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   }
 
   dst_flexible_kv_cache_tensor.shape = {0};
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   MemcpyAsync(flexible_offset_uint64_tensor.GetPtr<void>(), flexible_offset_uint64_cpu.data(),
               flexible_offset_uint64_cpu.size() * sizeof(uint64_t), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
+
+  std::shared_ptr<CacheManagerInterface> cache_manager = forward_reqs.front().cache_manager;
+  std::shared_ptr<BlockAllocatorInterface> device_allocator =
+      cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(rank_);
+
   if (!dst_flexible_kv_cache_id_cpu.empty()) {
     dst_flexible_kv_cache_cpu.resize(dst_flexible_kv_cache_id_cpu.size());
     src_flexible_kv_cache_cpu.resize(src_flexible_kv_cache_id_cpu.size());
-    GetBlockManager()->GetBlockPtrs(dst_flexible_kv_cache_id_cpu, dst_flexible_kv_cache_cpu);
-    GetBlockManager()->GetBlockPtrs(src_flexible_kv_cache_id_cpu, src_flexible_kv_cache_cpu);
+    device_allocator->GetBlockPtrs(dst_flexible_kv_cache_id_cpu, dst_flexible_kv_cache_cpu);
+    device_allocator->GetBlockPtrs(src_flexible_kv_cache_id_cpu, src_flexible_kv_cache_cpu);
     MemcpyAsync(dst_flexible_kv_cache_tensor.GetPtr<void>(), dst_flexible_kv_cache_cpu.data(),
                 dst_flexible_kv_cache_cpu.size() * sizeof(void*), MEMCPY_HOST_TO_DEVICE,
                 context_->GetH2DStreams()[rank_]);
@@ -507,14 +513,18 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
     int k_offset_in_block_layer = GetKoffsetInBlockLayer();
     int v_offset_in_block_layer = GetVoffsetInBlockLayer();
 
+    std::shared_ptr<CacheManagerInterface> cache_manager = forward_reqs.front().cache_manager;
+    std::shared_ptr<BlockAllocatorInterface> device_allocator =
+        cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(rank_);
+
     // Get each layer's raw pointer of k_cache and v_cache tensor from
     // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
     // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
-    void* k_cache_base_ptr = GetBlockManager()->GetBlockBasePtr() + k_offset_in_block_layer;
-    void* v_cache_base_ptr = GetBlockManager()->GetBlockBasePtr() + v_offset_in_block_layer;
+    void* k_cache_base_ptr = device_allocator->GetBlocksBasePtr() + k_offset_in_block_layer;
+    void* v_cache_base_ptr = device_allocator->GetBlocksBasePtr() + v_offset_in_block_layer;
 
     int64_t* kv_cache_block_num = layer_kv_cache_ptr_tensor.GetPtr<int64_t>();
-    *kv_cache_block_num = GetBlockManager()->GetAllocatorConfig().blocks_num * layer_num_on_node_ * 2;
+    *kv_cache_block_num = Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * layer_num_on_node_ * 2;
     void** layer_kv_cache_ptr = layer_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
     for (uint32_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
       layer_kv_cache_ptr[layer_idx * 2 + 0] = k_cache_base_ptr + layer_idx * block_size_ / layer_num_on_node_;
@@ -739,22 +749,28 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
 
 #ifdef ENABLE_ACL
 void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward) {
+  std::shared_ptr<CacheManagerInterface> cache_manager = forward_reqs.front().cache_manager;
+  std::shared_ptr<BlockAllocatorInterface> device_allocator =
+      cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(rank_);
+
   // NOTE(karlluo): block manager will change the block number in
   // ResetPreAllocatedBlocks, block_managr's allocator's blocks_num is difference from the allocator's member config, so
   // we need get it from allocator instance.
-  size_t total_block_num = GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_;
+  size_t total_block_num = Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * 2 * layer_num_on_node_;
   if (total_block_num != k_cache_blocks_base.shape[0]) {
-    void* cur_rank_block_base_ptr = GetBlockManager()->GetBlockBasePtr();
+    void* cur_rank_block_base_ptr = device_allocator->GetBlocksBasePtr();
     void* k_cache_base_ptr = cur_rank_block_base_ptr;
     void* v_cache_base_ptr = cur_rank_block_base_ptr + (block_size_ / 2);
-    k_cache_blocks_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                                 {GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_,
-                                  model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
-                                 rank_, k_cache_base_ptr);
-    v_cache_blocks_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                                 {GetBlockManager()->GetAllocatorConfig().blocks_num * 2 * layer_num_on_node_,
-                                  model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
-                                 rank_, v_cache_base_ptr);
+    k_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * 2 * layer_num_on_node_,
+                model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
+               rank_, k_cache_base_ptr);
+    v_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * 2 * layer_num_on_node_,
+                model_config_.block_token_num, model_config_.head_num, model_config_.size_per_head},
+               rank_, v_cache_base_ptr);
   }
 
   uint32_t batch_size = forward_reqs.size();

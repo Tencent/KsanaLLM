@@ -7,8 +7,9 @@
 #include <limits>
 #include <random>
 
-#include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/cache_manager/block_allocator/block_allocator_manager.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager.h"
+#include "ksana_llm/utils/memory_allocator.h"
 
 #include "test.h"
 
@@ -26,33 +27,40 @@ class ContinuousBatchingTest : public testing::Test {
  protected:
   ContinuousBatchingTest() {
     InitializeScheduleOutputPool();
-    constexpr int kTpNum = 4;
+    constexpr int kTpNum = 1;
     BatchSchedulerConfig batch_scheduler_config;
     batch_scheduler_config.split_fuse_token_num = 256;
     continuous_batching_strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(
         batch_scheduler_config, kTpNum, std::make_shared<BatchState>(batch_scheduler_config));
 
-    BlockManagerConfig block_manager_config;
-    block_manager_ = new BlockManager(block_manager_config, std::make_shared<Context>(1, 1));
-    block_manager_->PreAllocateBlocks();
-    SetBlockManager(block_manager_);
+    BlockAllocatorGroupConfig group_1_config;
+    group_1_config.devices = {0};
+    group_1_config.device_block_num = 100;
+    group_1_config.host_block_num = 100;
+    group_1_config.block_size = 16 * 1024 * 1024;
+
+    BlockAllocatorManagerConfig block_allocator_manager_config;
+    block_allocator_manager_config[1] = group_1_config;
+
+    std::shared_ptr<Context> context = std::make_shared<Context>(1);
+    std::shared_ptr<MemoryAllocator> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
+
+    std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
+        block_allocator_manager.GetBlockAllocatorGroup(1);
 
     CacheManagerConfig cache_manager_config;
     cache_manager_config.tensor_para_size = kTpNum;
-    auto cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config);
+    auto cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
     cache_manager->InitializeCachedBlocks();
     continuous_batching_strategy_->SetCacheManager(cache_manager);
   }
 
-  ~ContinuousBatchingTest() {
-    DestroyScheduleOutputPool();
-    delete block_manager_;
-  }
+  ~ContinuousBatchingTest() { DestroyScheduleOutputPool(); }
 
   void SetUp() {}
 
  protected:
-  BlockManager* block_manager_;
   std::shared_ptr<ContinuousBatchingStrategyTest> continuous_batching_strategy_ = nullptr;
 };
 

@@ -17,11 +17,112 @@
 
 namespace ksana_llm {
 
+class Tensor;
+
+// Make sure the value could not be assigned.
+template <typename T>
+class NotAssignable {
+ public:
+  friend class Tensor;
+
+  // NOCC:runtime/explicit(Desinged like this for elegant)
+  NotAssignable(T val);
+  NotAssignable<T>& operator=(T val);
+  NotAssignable(const NotAssignable<T>& other);
+  operator T() const;
+
+ private:
+  void Set(const T& val);
+
+  const T& Get() const;
+  T& Get();
+
+  void SetErrorMessage(const std::string& error_message);
+
+ private:
+  T value_;
+  std::string error_message_;
+};
+
+// Trigger a check if the value is assgined.
+template <typename T>
+class TypeWithCheck {
+ public:
+  TypeWithCheck();
+
+  // NOCC:runtime/explicit(Desinged like this for elegant)
+  TypeWithCheck(T val);
+
+  void SetChecker(std::function<void()> checker);
+
+  TypeWithCheck<T>& operator=(T val);
+
+  TypeWithCheck(const TypeWithCheck<T>& other);
+
+  operator T() const;
+
+ private:
+  T value_;
+  std::function<void()> checker_ = nullptr;
+};
+
+// Wrapper of shape type, trigger if the shape of any dim of shape is assigned.
+class ShapeTypeWithCheck {
+ public:
+  friend class Tensor;
+  ShapeTypeWithCheck();
+
+  // NOCC:runtime/explicit(Desinged like this for elegant)
+  ShapeTypeWithCheck(const std::vector<size_t> val);
+
+  ~ShapeTypeWithCheck();
+
+  void SetChecker(std::function<void()> checker);
+
+  ShapeTypeWithCheck& operator=(std::vector<size_t> val);
+
+  TypeWithCheck<size_t>& operator[](std::vector<size_t>::size_type index);
+
+  const TypeWithCheck<size_t>& operator[](std::vector<size_t>::size_type index) const;
+
+  operator std::vector<size_t>() const;
+
+  std::vector<TypeWithCheck<size_t>>::iterator begin();
+  std::vector<TypeWithCheck<size_t>>::const_iterator begin() const;
+  std::vector<TypeWithCheck<size_t>>::iterator end();
+  std::vector<TypeWithCheck<size_t>>::const_iterator end() const;
+
+  std::vector<size_t>::size_type size() const;
+
+  bool empty() const;
+
+  void resize(std::vector<size_t>::size_type count);
+
+  void resize(std::vector<size_t>::size_type count, const std::vector<size_t>::value_type& value);
+
+  TypeWithCheck<size_t>& back();
+  const TypeWithCheck<size_t>& back() const;
+
+  TypeWithCheck<size_t>& front();
+  const TypeWithCheck<size_t>& front() const;
+
+  std::vector<TypeWithCheck<size_t>>::iterator erase(std::vector<TypeWithCheck<size_t>>::iterator pos);
+
+  std::vector<TypeWithCheck<size_t>>::iterator insert(std::vector<TypeWithCheck<size_t>>::const_iterator pos,
+                                                      const TypeWithCheck<size_t>& value);
+
+  bool operator==(const ShapeTypeWithCheck& other);
+
+ private:
+  std::vector<TypeWithCheck<size_t>> val_;
+  std::function<void()> checker_ = nullptr;
+};
+
 // The tensor define, only support contigous memory layout.
 class Tensor {
  public:
   // Initialize a empty tensor.
-  Tensor() {}
+  Tensor();
 
   // Initialize the tensor, if data_ptr is not null, it will be used as data buffer.
   Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id = -1,
@@ -29,19 +130,14 @@ class Tensor {
 
   ~Tensor();
 
+  Tensor(const Tensor& other) { AssignMembers(other); }
+
+  Tensor& operator=(const Tensor& other) {
+    AssignMembers(other);
+    return *this;
+  }
+
  public:
-  // Deep clone a new tensor, new memory will be allocated.
-  Status Clone(Tensor& new_tensor);
-
-  // Assign other tensor to current,
-  Status Assign(const Tensor& src_tensor);
-
-  // Assign from buffer, from either host or device.
-  Status Assign(void* buf, MemoryLocation from_location = MemoryLocation::LOCATION_HOST);
-
-  // Free current tensor memory, make it a empty tensor.
-  Status Reset();
-
   // Whether two tensor is equal.
   bool Equal(const Tensor& other) const;
 
@@ -54,7 +150,7 @@ class Tensor {
   // Get pointer of block
   template <typename T>
   inline T* GetPtr() const {
-    return reinterpret_cast<T*>(data_ptr);
+    return reinterpret_cast<T*>(data_ptr.Get());
   }
 
   // Get tensor meta in string.
@@ -68,19 +164,19 @@ class Tensor {
 
  public:
   // The memory location, host or device.
-  MemoryLocation location = MemoryLocation::LOCATION_UNKNOWN;
+  NotAssignable<MemoryLocation> location = MemoryLocation::LOCATION_UNKNOWN;
 
   // The rank of device, meaningless for host memory.
-  int device_id = -1;
+  NotAssignable<int> device_id = -1;
 
   // The data type of current tensor.
-  DataType dtype = DataType::TYPE_INVALID;
+  TypeWithCheck<DataType> dtype = DataType::TYPE_INVALID;
 
   // The shape of current tensor.
-  std::vector<size_t> shape;
+  ShapeTypeWithCheck shape;
 
   // The underlying memory address.
-  void* data_ptr = nullptr;
+  NotAssignable<void*> data_ptr = nullptr;
 
   // The data format, for ascend only now.
   DataFormat data_format = DataFormat::FORMAT_DEFAULT;
@@ -95,11 +191,23 @@ class Tensor {
   // Get location in string.
   std::string GetLocationString() const;
 
+  // Assign every members.
+  void AssignMembers(const Tensor& other);
+
+  // Set check logic of current tensor.
+  void InitializeChecker();
+
  private:
   // Whether the data buffer is shared with others, the shared buffer will not be free.
-  bool shared_buffer_ = false;
+  bool is_shared_buffer_ = false;
 
   std::shared_ptr<int> reference_ = nullptr;
+
+  // Check tensor memory size.
+  std::function<void()> checker_ = nullptr;
+
+  // The max buffer size, used to check tensor validation.
+  size_t max_buffer_size_ = 0;
 
  public:
   // TODO(yancyliu): The following number should be removed later.

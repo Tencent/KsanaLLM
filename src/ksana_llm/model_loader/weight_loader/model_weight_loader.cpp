@@ -77,7 +77,7 @@ Status ModelWeightLoader::LoadWeights(std::shared_ptr<BaseModelConfig>& model_co
       left_host_weights[dev_rank].clear();
 
       process_weight_tasks.push_back(weight_loader_threadpool_->Submit([&, dev_rank]() {
-        GetBlockManager()->SetDeviceId(dev_rank);
+        SetDevice(dev_rank);
         model_weight_loader->ProcessModelWeights(merged_tensors[dev_rank], dev_rank, dev_model_weights[dev_rank],
                                                  left_host_weights[dev_rank]);
         StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);

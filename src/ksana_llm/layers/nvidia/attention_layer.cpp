@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "ksana_llm/layers/attention_layer.h"
+#include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -34,8 +35,8 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
   PositionEncoding position_encoding = std::any_cast<const PositionEncoding>(parameters[parameter_index++]);
   void* cos_sin_cache_ptr = std::any_cast<void*>(parameters[parameter_index++]);
 
-  block_size_ = GetBlockManager()->GetBlockSize();
-  block_token_num_ = GetBlockManager()->GetBlockTokenNum();
+  block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
+  block_token_num_ = Singleton<Environment>::GetInstance()->GetBlockTokenNum();
 
   // setting scaling factor and mode
   if (position_encoding == PositionEncoding::ROPE) {

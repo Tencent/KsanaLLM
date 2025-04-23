@@ -2,7 +2,6 @@
 
 ==============================================================================*/
 #include "ksana_llm/runtime/weight_instance.h"
-#include "ksana_llm/block_manager/block_manager.h"
 #include "tests/test.h"
 
 namespace ksana_llm {
@@ -13,7 +12,7 @@ class WeightInstanceTest : public ::testing::Test {
     Py_Initialize();
     InitLoguru();
     setenv("ENABLE_MODEL_CACHE", "1", 1);
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
@@ -37,21 +36,16 @@ class WeightInstanceTest : public ::testing::Test {
     env->GetBlockManagerConfig(block_manager_config);
     block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
-    block_manager_ = new BlockManager(block_manager_config, context_);
-    block_manager_->PreAllocateBlocks();
-    SetBlockManager(block_manager_);
   }
 
   void TearDown() override {
     unsetenv("ENABLE_MODEL_CACHE");
     unsetenv("MODEL_CACHE_PATH");
-    delete block_manager_;
     uintmax_t n = std::filesystem::remove_all(tmp_cache_model_path_);
     Py_Finalize();
   }
 
   ModelConfig model_config_;
-  BlockManager *block_manager_ = nullptr;
   std::shared_ptr<Context> context_{nullptr};
   std::filesystem::path tmp_cache_model_path_;
 };

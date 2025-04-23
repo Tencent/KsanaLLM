@@ -27,6 +27,8 @@ HiddenUnitDeviceBuffer* g_hidden_unit_buffer = nullptr;
 
 std::unordered_map<std::string, std::shared_ptr<ModelInstance>> g_model_instances;
 
+std::vector<std::shared_ptr<CacheManagerInterface>> g_cache_managers;
+
 // hidden unit meta.
 DataType g_hidden_unit_data_type;
 std::vector<size_t> g_hidden_unit_shape;
@@ -177,5 +179,17 @@ std::shared_ptr<ModelInstance> GetModelInstance(const std::string& model_name) {
 }
 
 void DestroyModelInstance() { g_model_instances.clear(); }
+
+Status SetCacheManagers(const std::vector<std::shared_ptr<CacheManagerInterface>>& cache_managers) {
+  g_cache_managers = cache_managers;
+  return Status();
+}
+
+std::shared_ptr<CacheManagerInterface> GetCacheManager(int group_id) {
+  if (group_id >= g_cache_managers.size()) {
+    return nullptr;
+  }
+  return g_cache_managers[group_id];
+}
 
 }  // namespace ksana_llm

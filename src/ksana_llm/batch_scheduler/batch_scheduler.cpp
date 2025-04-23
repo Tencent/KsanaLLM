@@ -12,8 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/block_manager/memory_block.h"
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
@@ -64,7 +62,8 @@ void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cach
   KLLM_CHECK_WITH_INFO(
       dp_idx < schedule_strategies_.size(),
       FormatStr("dp_idx %d is out of range, schedule_strategies_size %d.", dp_idx, schedule_strategies_.size()));
-  schedule_strategies_.at(dp_idx)->SetCacheManager(cache_manager);
+  cache_manager_ = cache_manager;
+  schedule_strategies_.at(dp_idx)->SetCacheManager(cache_manager_);
 }
 
 void BatchScheduler::SetTokenizer(std::shared_ptr<Tokenizer> tokenizer) {
@@ -124,8 +123,7 @@ bool BatchScheduler::IsIdle() {
 Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
   std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
 
-  if (waiting_reqs_.size() + infer_request_group.size() >
-      batch_scheduler_config_.max_waiting_queue_len) {
+  if (waiting_reqs_.size() + infer_request_group.size() > batch_scheduler_config_.max_waiting_queue_len) {
     std::shared_ptr<InferRequest>& infer_request = infer_request_group[0];
     KLLM_LOG_ERROR << "waiting queue is full, req " << infer_request << " failed."
                    << " waiting queue size: " << waiting_reqs_.size()
@@ -144,6 +142,7 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
   }
 
   for (const auto& infer_request : infer_request_group) {
+    infer_request->cache_manager = cache_manager_;
     waiting_reqs_.push_back(infer_request);
   }
   return Status();
@@ -225,14 +224,17 @@ void BatchScheduler::ReportBatchState(std::shared_ptr<BatchState> batch_state) {
 
     // token_fill_ratio represents token number per block compared to BlockTokenNum
     // It is always less than 1. If kv caches are shared, it may be greater than 1.
-    if (GetBlockManager()->GetDeviceUsedBlockNumber() > 0) {
-      REPORT_METRIC(
-          token_fill_ratio,
-          token_num * 1.0 / (GetBlockManager()->GetDeviceUsedBlockNumber() * GetBlockManager()->GetBlockTokenNum()));
+    if (cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetUsedBlockNumber() > 0) {
+      REPORT_METRIC(token_fill_ratio,
+                    token_num * 1.0 /
+                        (cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetUsedBlockNumber() *
+                         Singleton<Environment>::GetInstance()->GetBlockTokenNum()));
     }
   }
-  REPORT_METRIC(block_num_free, GetBlockManager()->GetDeviceFreeBlockNumber());
-  REPORT_METRIC(block_num_used, GetBlockManager()->GetDeviceUsedBlockNumber());
+  REPORT_METRIC(block_num_free,
+                cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetFreeBlockNumber());
+  REPORT_METRIC(block_num_used,
+                cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetUsedBlockNumber());
 }
 
 std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule() {

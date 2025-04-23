@@ -3,12 +3,12 @@
 ==============================================================================*/
 #pragma once
 
+#include "ksana_llm/cache_manager/cache_manager_interface.h"
 #include "ksana_llm/models/base/buffer_manager.h"
 #include "ksana_llm/models/base/forwarding_context.h"
 #include "ksana_llm/models/base/layer_creation_context.h"
 #include "ksana_llm/utils/perf_profiler.h"
 
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/layers/cast_layer.h"
 #include "ksana_llm/models/base/fake_weight_for_test.h"
 #include "ksana_llm/models/common/model_interface.h"
@@ -26,7 +26,7 @@ class FakeModel {
         rank_(rank),
         head_num_(model_config.head_num),
         size_per_head_(model_config.size_per_head) {
-    GetBlockManager()->SetDeviceId(rank_);
+    SetDevice(rank_);
     buffer_mgr_.SetRank(rank_);
     perf_profiler_.SetRank(rank_);
 
@@ -146,10 +146,13 @@ class FakeModel {
 
 class ForwardRequestBuilderForTest {
  public:
-  explicit ForwardRequestBuilderForTest(const ModelConfig& model_config)
+  explicit ForwardRequestBuilderForTest(const ModelConfig& model_config,
+                                        std::shared_ptr<CacheManagerInterface> cache_manager)
       : layer_num_(model_config.num_layer),
         block_token_num_(model_config.block_token_num),
-        tensor_para_size_(model_config.tensor_para_size) {}
+        tensor_para_size_(model_config.tensor_para_size) {
+    cache_manager_ = cache_manager;
+  }
   ~ForwardRequestBuilderForTest() { Destroy(); }
 
   void CreateForwardRequest(int req_id, ForwardRequest& forward_req, const std::vector<int>& input_ids) {
@@ -171,6 +174,7 @@ class ForwardRequestBuilderForTest {
     reqs_[req_id] = req;
     std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, 0);
     infer_req->infer_stage = InferStage::STAGE_CONTEXT;  // This should be no need
+    infer_req->cache_manager = cache_manager_;
 
     // Idealy, forward() related to these two variables.
     infer_req->forwarding_tokens = req->input_tokens;
@@ -180,10 +184,12 @@ class ForwardRequestBuilderForTest {
     infer_req->kv_cache_blocks.resize(tensor_para_size_);
     int use_block_num = (input_ids.size() + block_token_num_ - 1) / block_token_num_;
     for (int rank = 0; rank < tensor_para_size_; ++rank) {
-      GetBlockManager()->SetDeviceId(rank);
       // Alloc block without sharing
       // TODO(robertyuan): support prefix caching
-      KLLM_CHECK_WITH_INFO(GetBlockManager()->AllocateBlocks(use_block_num, infer_req->kv_cache_blocks[rank]).OK(),
+      KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
+                               ->GetDeviceBlockAllocator(rank)
+                               ->AllocateBlocks(use_block_num, infer_req->kv_cache_blocks[rank])
+                               .OK(),
                            "faild to allocate blocks");
     }
 
@@ -199,8 +205,11 @@ class ForwardRequestBuilderForTest {
       // release blocks
       for (int rank = 0; rank < tensor_para_size_; ++rank) {
         std::vector<int> block_ids;
-        GetBlockManager()->SetDeviceId(rank);
-        KLLM_CHECK_WITH_INFO(GetBlockManager()->FreeBlocks(infer_req->kv_cache_blocks[rank]).OK(),
+        SetDevice(rank);
+        KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
+                                 ->GetDeviceBlockAllocator(rank)
+                                 ->FreeBlocks(infer_req->kv_cache_blocks[rank])
+                                 .OK(),
                              "faild to free blocks");
       }
     }
@@ -213,5 +222,7 @@ class ForwardRequestBuilderForTest {
   std::map<int, std::shared_ptr<KsanaPythonInput>> python_inputs_;
   std::map<int, std::shared_ptr<Request>> reqs_;
   std::map<int, std::shared_ptr<InferRequest>> infer_reqs_;
+
+  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
 };
 }  // namespace ksana_llm

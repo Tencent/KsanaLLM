@@ -11,7 +11,7 @@ namespace ksana_llm {
 template <typename T>
 CommonMoeWeight<T>::CommonMoeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
     : CommonWeight<T>(model_config, rank, context) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   int num_experts = model_config_.moe_config.num_experts;
   int num_experts_per_rank = num_experts / expert_para_size_;
   KLLM_LOG_INFO << fmt::format("CommonMoeWeight Init expert num per rank = {}, total num = {}", num_experts_per_rank,
@@ -53,7 +53,7 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
                                                std::vector<std::string>& weight_name_list,
                                                std::vector<std::string>& custom_name_list) {
   CommonWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
     // For each layer of the model, experts at the same position in 'up' and 'gate' need to be concatenated together

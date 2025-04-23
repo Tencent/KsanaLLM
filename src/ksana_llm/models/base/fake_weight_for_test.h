@@ -148,8 +148,8 @@ class DefaultWeightValueInitializer : public FakeWeightValueInitializer {
 
 class FakeWeight : public BaseWeight {
  public:
-  FakeWeight(std::shared_ptr<Context> context, int rank, FakeWeightValueInitializer* value_initializer = nullptr)
-      : context_(context), rank_(rank), value_initializer_(value_initializer) {}
+  explicit FakeWeight(int rank, FakeWeightValueInitializer* value_initializer = nullptr)
+      : rank_(rank), value_initializer_(value_initializer) {}
   ~FakeWeight() {}
 
   Tensor GetModelWeights(const std::string& weight_name) override {
@@ -192,7 +192,6 @@ class FakeWeight : public BaseWeight {
   }
 
  public:
-  std::shared_ptr<Context> context_;
   int rank_;
 
   std::map<std::string, Tensor> weights_map_;
@@ -203,9 +202,9 @@ class FakeWeight : public BaseWeight {
 
 class FakeBaseLayersWeight : public FakeWeight {
  public:
-  FakeBaseLayersWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
+  FakeBaseLayersWeight(const ModelConfig& model_config, int rank,
                        FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer) {
+      : FakeWeight(rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
     MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
     KLLM_CHECK_WITH_INFO(model_config.tensor_para_size == 1,
@@ -229,9 +228,9 @@ class FakeBaseLayersWeight : public FakeWeight {
 
 class FakeMultiHeadAttentionWeight : public FakeWeight {
  public:
-  FakeMultiHeadAttentionWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
-                               bool add_qkv_bias, FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer), add_qkv_bias_(add_qkv_bias) {
+  FakeMultiHeadAttentionWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias,
+                               FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(rank, value_initializer), add_qkv_bias_(add_qkv_bias) {
     DataType dtype = model_config.weight_data_type;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.head_num);
@@ -261,9 +260,9 @@ class FakeMultiHeadAttentionWeight : public FakeWeight {
 
 class FakeTwoLayeredFFNWeight : public FakeWeight {
  public:
-  FakeTwoLayeredFFNWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank,
+  FakeTwoLayeredFFNWeight(const ModelConfig& model_config, int rank,
                           FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer) {
+      : FakeWeight(rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.inter_size);
@@ -285,9 +284,9 @@ class FakeTwoLayeredFFNWeight : public FakeWeight {
 
 class FakeMoeLayersWeight : public FakeWeight {
  public:
-  FakeMoeLayersWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank, bool use_shared_moe,
+  FakeMoeLayersWeight(const ModelConfig& model_config, int rank, bool use_shared_moe,
                       FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer), use_shared_moe_(use_shared_moe) {
+      : FakeWeight(rank, value_initializer), use_shared_moe_(use_shared_moe) {
     DataType dtype = model_config.weight_data_type;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units,
@@ -328,14 +327,13 @@ class FakeMoeLayersWeight : public FakeWeight {
 
 class FakeSimpleWeight : public FakeWeight {
  public:
-  FakeSimpleWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank, bool add_qkv_bias,
-                   bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer) {
-    auto initializer = std::make_shared<DefaultWeightValueInitializer>();
-    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, context, rank, initializer.get());
+  FakeSimpleWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
+                   FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(rank, value_initializer) {
+    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, rank, value_initializer);
     auto mha_weight =
-        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, context, rank, add_qkv_bias, initializer.get());
-    auto mlp_weight = std::make_shared<FakeTwoLayeredFFNWeight>(model_config, context, rank, initializer.get());
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, value_initializer);
+    auto mlp_weight = std::make_shared<FakeTwoLayeredFFNWeight>(model_config, rank, value_initializer);
 
     MergeWeight(base_weight);
     MergeWeight(mha_weight);
@@ -345,15 +343,13 @@ class FakeSimpleWeight : public FakeWeight {
 
 class FakeMoeWeight : public FakeWeight {
  public:
-  FakeMoeWeight(const ModelConfig& model_config, std::shared_ptr<Context> context, int rank, bool add_qkv_bias,
-                bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(context, rank, value_initializer) {
-    auto initializer = std::make_shared<DefaultWeightValueInitializer>();
-    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, context, rank, initializer.get());
+  FakeMoeWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
+                FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(rank, value_initializer) {
+    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, rank, value_initializer);
     auto mha_weight =
-        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, context, rank, add_qkv_bias, initializer.get());
-    auto moe_weight =
-        std::make_shared<FakeMoeLayersWeight>(model_config, context, rank, use_shared_moe, initializer.get());
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, value_initializer);
+    auto moe_weight = std::make_shared<FakeMoeLayersWeight>(model_config, rank, use_shared_moe, value_initializer);
 
     MergeWeight(base_weight);
     MergeWeight(mha_weight);

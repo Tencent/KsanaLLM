@@ -5,8 +5,9 @@
 #include "test.h"
 
 #include "3rdparty/half/include/half.hpp"
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/kernels/trans_layout.h"
+#include "ksana_llm/utils/context.h"
+#include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/tensor.h"
 
@@ -15,7 +16,7 @@ namespace ksana_llm {
 class TransLayoutTest : public testing::Test {
  protected:
   void SetUp() override {
-    context = std::make_shared<Context>(1, 1);
+    context = std::make_shared<Context>(1);
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../../examples/llama7b/ksana_llm.yaml";
@@ -28,17 +29,12 @@ class TransLayoutTest : public testing::Test {
     Singleton<Environment>::GetInstance()->InitializeBlockManagerConfig();
     Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config);
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
-
-    block_manager = new BlockManager(block_manager_config, context);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
   }
 
-  void TearDown() override { delete block_manager; }
+  void TearDown() override {}
 
  protected:
   ModelConfig model_config;
-  BlockManager* block_manager = nullptr;
 
   std::shared_ptr<Context> context{nullptr};
   int default_rank{0};

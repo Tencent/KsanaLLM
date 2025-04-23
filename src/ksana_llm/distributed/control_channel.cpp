@@ -542,13 +542,15 @@ Status ControlChannel::SynchronizeNodeLayers() {
 
     // Send to every node.
     int padding = 0;
+    int current_upper_layer = pipeline_config.upper_layer_idx;
     for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
       if (padding < remainder) {
         ++padding;
       }
 
-      const int lower_layer_idx = node_rank * quotient + padding;
+      const int lower_layer_idx = current_upper_layer + 1;
       const int upper_layer_idx = (node_rank + 1) * quotient - 1 + padding;
+      current_upper_layer = upper_layer_idx;
 
       Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
       if (req_packet == nullptr) {
@@ -594,12 +596,8 @@ Status ControlChannel::SynchronizeNodeLayers() {
 }
 
 Status ControlChannel::SynchronizeCacheBlockNum() {
-  size_t device_block_num;
-  size_t host_block_num;
-  Status status = GetBlockManager()->GetBlockNumber(device_block_num, host_block_num);
-  if (!status.OK()) {
-    return status;
-  }
+  size_t device_block_num = env_->GetTotalDeviceBlockNum();
+  size_t host_block_num = env_->GetTotalHostBlockNum();
 
   // For master
   if (node_rank_ == 0) {

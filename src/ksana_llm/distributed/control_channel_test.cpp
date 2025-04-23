@@ -15,12 +15,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include "ksana_llm/block_manager/block_manager_interface.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/data_hub/schedule_output.h"
 #include "ksana_llm/distributed/control_channel.h"
 
-#include "ksana_llm/distributed/distributed_test_helper.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/singleton.h"
@@ -44,6 +42,20 @@ class ControlChannelTest : public testing::Test {
 
     master_env_->ParseConfig(config_file);
     worker_env_->ParseConfig(config_file);
+
+    BlockManagerConfig master_block_manager_config;
+    master_env_->InitializeBlockManagerConfig();
+    master_env_->GetBlockManagerConfig(master_block_manager_config);
+    master_block_manager_config.device_allocator_config.blocks_num = 10;
+    master_block_manager_config.host_allocator_config.blocks_num = 8;
+    master_env_->SetBlockManagerConfig(master_block_manager_config);
+
+    BlockManagerConfig worker_block_manager_config;
+    worker_env_->InitializeBlockManagerConfig();
+    worker_env_->GetBlockManagerConfig(worker_block_manager_config);
+    worker_block_manager_config.device_allocator_config.blocks_num = 6;
+    worker_block_manager_config.host_allocator_config.blocks_num = 4;
+    worker_env_->SetBlockManagerConfig(worker_block_manager_config);
 
     master_schedule_output_pool_ = new ScheduleOutputPool();
     worker_schedule_output_pool_ = new ScheduleOutputPool();
@@ -83,9 +95,6 @@ class ControlChannelTest : public testing::Test {
 };
 
 TEST_F(ControlChannelTest, TestControlChannel) {
-  FakedTestBlockManager* test_block_manager = new FakedTestBlockManager();
-  SetBlockManager(test_block_manager);
-
   size_t master_device_block_num;
   size_t master_host_block_num;
   size_t worker_device_block_num;
@@ -98,9 +107,6 @@ TEST_F(ControlChannelTest, TestControlChannel) {
   auto master_fn = [&]() {
     // Start master
     ctrl_channel_master_->Listen();
-
-    // Set block num for master.
-    test_block_manager->SetBlockNumber(10, 8);
 
     // Wait all workers connected.
     ctrl_channel_master_->Barrier();
@@ -130,9 +136,6 @@ TEST_F(ControlChannelTest, TestControlChannel) {
   auto worker_fn = [&]() {
     // Start worker
     ctrl_channel_worker_->Connect();
-
-    // Set block num for worker.
-    test_block_manager->SetBlockNumber(6, 4);
 
     // Add worker to cluster.
     ctrl_channel_worker_->AddNode();

@@ -19,7 +19,7 @@ namespace ksana_llm {
 SafetensorsFileSaver::SafetensorsFileSaver(const std::string& base_file_name, size_t rank,
                                            std::shared_ptr<Context> context, size_t max_file_size_bytes)
     : base_file_name_(base_file_name), max_file_size_bytes_(max_file_size_bytes), context_(context), rank_(rank) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 }
 
 std::string SafetensorsFileSaver::ConvertDataTypeToSafetensorsDtype(DataType data_type) {
@@ -120,7 +120,7 @@ Status SafetensorsFileSaver::SaveTensorGroup(const std::vector<std::string>& ten
 
     // Convert shape to JSON array
     json shape_json = json::array();
-    for (const auto& dim : tensor.shape) {
+    for (size_t dim : std::vector<size_t>(tensor.shape)) {
       shape_json.push_back(dim);
     }
 

@@ -294,8 +294,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(*req->req_ctx);
 
     if (!status.OK()) {
-      KLLM_LOG_ERROR << "UpdateRequestTokens " << req
-                     << " error, recompute it, info: " << status.GetMessage();
+      KLLM_LOG_ERROR << "UpdateRequestTokens " << req << " error, recompute it, info: " << status.GetMessage();
       req->draft_tokens.clear();
       req->forwarding_tokens_draft_num = req->draft_tokens.size();
       it = RecomputeRequest(it);
@@ -350,7 +349,6 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
 
       // Record finish req_id
       batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
-
 
       continue;
     }
@@ -468,8 +466,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
 
     // If last request have not enough blocks, wait all swapout done.
     if (running_batch_size == 1 && step_block_num > total_free_block_num) {
-      KLLM_LOG_DEBUG << "Not enough blocks for last " << req
-                     << ", waiting all pending swapout requests done.";
+      KLLM_LOG_DEBUG << "Not enough blocks for last " << req << ", waiting all pending swapout requests done.";
       MergePendingSwapoutRequests(true, false);
 
       // Update block num.
@@ -712,9 +709,9 @@ bool ContinuousBatchingStrategy::ProcessSplitFuseToken(std::shared_ptr<InferRequ
 
   // token num is align to block_token_num. (split_fuse_remain_token_num < not_kv_cached_token_num now)
   const size_t tokens_to_split = split_fuse_remain_token_num / req->block_token_num * req->block_token_num;
-  KLLM_LOG_DEBUG << *req << " shared_block_num " << shared_block_num << " unique_block_num "
-                 << unique_block_num << " shared_token_num " << shared_token_num << " current_token_num "
-                 << req->forwarding_tokens.size() << " tokens_to_split " << tokens_to_split;
+  KLLM_LOG_DEBUG << *req << " shared_block_num " << shared_block_num << " unique_block_num " << unique_block_num
+                 << " shared_token_num " << shared_token_num << " current_token_num " << req->forwarding_tokens.size()
+                 << " tokens_to_split " << tokens_to_split;
 
   // split forwarding_tokens
   req->forwarding_tokens.resize(shared_token_num + tokens_to_split);
@@ -946,6 +943,9 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
 
       // Record merged swapout request.
       batch_state_->schedule_output->merged_swapout_req_ids.push_back(req->req_id);
+
+      KLLM_LOG_DEBUG << "after finish swapout " << *req << ", current_block_num:" << req->kv_cache_blocks[0].size()
+                     << batch_state_;
 
       RECORD_TRACE_EVENT_END("SO", TraceEventType::SwapOut, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
       batch_state_->swapped_queue[req->req_id] = req;

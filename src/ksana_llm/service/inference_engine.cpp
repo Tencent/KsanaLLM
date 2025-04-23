@@ -16,6 +16,7 @@
 #include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/runtime/weight_instance.h"
 #include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/ret_code.h"
 #include "ksana_llm/utils/singleton.h"
@@ -43,7 +44,7 @@ Status InferenceEngine::Initialize() {
 
   // Environment is must be initialized befroe context.
   KLLM_LOG_DEBUG << "Get tensor parallel: " << env->GetTensorParallelSize();
-  context_.reset(new Context(env->GetTensorParallelSize(), env->GetPipeLineParallelSize()));
+  context_.reset(new Context(env->GetTensorParallelSize()));
 
   // Load model configs.
   std::unordered_map<std::string, ModelConfig> model_configs;
@@ -59,7 +60,6 @@ Status InferenceEngine::Initialize() {
   // Initialize schedule output and hidden unit buffer pool.
   // Must be called after block manager is set.
   InitializeScheduleOutputPool();
-
 
   // 初始化 LayerProgressTracker，为每个设备的每一层创建 CUDA event
   Singleton<LayerProgressTracker>::GetInstance()->Initialize(
@@ -115,8 +115,6 @@ Status InferenceEngine::Initialize() {
   if (!status.OK()) {
     return Status(RET_INVALID_ARGUMENT, "Get block manager config error:" + status.ToString());
   }
-  block_manager_ = new BlockManager(block_manager_config, context_);
-  SetBlockManager(block_manager_);
 
   // Allocate necessary device memory after block manager initialized.
   if (!context_->IsStandalone()) {
@@ -170,18 +168,49 @@ Status InferenceEngine::Initialize() {
     SetModelInstance(model_name, model_instance);
   }
 
-  // Update block manager after model loading successfully
-  BlockManagerConfig update_block_manager_config;
-  env->GetBlockManagerConfig(update_block_manager_config);
-  block_manager_->UpdateConfig(update_block_manager_config);
+  // Calc block number after model loaded.
+  status = Singleton<Environment>::GetInstance()->CalculateBlockNumber();
+  if (!status.OK()) {
+    return Status(RET_RUNTIME_FAILED, "calc block number error:" + status.ToString());
+  }
+
+  if (!context_->IsStandalone()) {
+    KLLM_LOG_INFO << "Start to synchronize cache block num.";
+    distributed_coordinator_->SynchronizeCacheBlockNum();
+
+    PipelineConfig pipeline_config;
+    Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
+    KLLM_LOG_INFO << "InferenceEngine Synchronize device block num " << pipeline_config.device_block_num
+                  << ", host block_num " << pipeline_config.host_block_num << ".";
+
+    Singleton<Environment>::GetInstance()->ResetPipelineBlockNumber();
+  }
 
   // Create cache manager.
   int dp_worker_num = env->GetDataParallelSize();
   CacheManagerConfig cache_manager_config;
   status = env->GetCacheManagerConfig(cache_manager_config);
-  for (int i = 0; i < dp_worker_num; ++i) {
-    cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config));
+
+  BlockAllocatorManagerConfig block_allocator_manager_config;
+  for (int dp_id = 0; dp_id < dp_worker_num; ++dp_id) {
+    BlockAllocatorGroupConfig dp_group_config;
+    dp_group_config.devices = env->GetDataParaGroupDevices(dp_id);
+    dp_group_config.device_block_num = env->GetTotalDeviceBlockNum();
+    dp_group_config.host_block_num = env->GetTotalHostBlockNum();
+    dp_group_config.block_size = env->GetBlockSize();
+
+    block_allocator_manager_config[dp_id] = dp_group_config;
+
+    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+    std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
+        block_allocator_manager.GetBlockAllocatorGroup(dp_id);
+
+    cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group));
   }
+
+  // Register to data hub.
+  SetCacheManagers(cache_managers_);
 
   // Initialize tokenzier
   tokenizer_ = std::make_shared<Tokenizer>();
@@ -281,7 +310,7 @@ Status InferenceEngine::DoWarmupRun() {
   req->waiter->Wait();
 
   for (const auto &[output, req_logprobs, total_score] : req->output_group) {
-    KLLM_CHECK_WITH_INFO(req->input_tokens.size() + req->padded_size < output.size(),
+    KLLM_CHECK_WITH_INFO(req->input_tokens.size() < output.size(),
                          "Ksana warmup run generate empty output tokens. Warmup inference run failed");
   }
   KLLM_LOG_INFO << "End to do warmup run";
@@ -348,31 +377,9 @@ Status InferenceEngine::LoadOperatorOptimization(const std::unordered_map<std::s
 }
 
 Status InferenceEngine::Start() {
-  if (!context_->IsStandalone()) {
-    KLLM_LOG_INFO << "Start to synchronize cache block num.";
-    distributed_coordinator_->SynchronizeCacheBlockNum();
-
-    PipelineConfig pipeline_config;
-    Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
-    KLLM_LOG_INFO << "InferenceEngine Synchronize device block num " << pipeline_config.device_block_num
-                  << ", host block_num " << pipeline_config.host_block_num << ".";
-  }
-
-  // Reset block num via device memory usage.
-  block_manager_->ResetPreAllocatedBlocks();
-
-  // Check block number, the block number is determined after all models loaded.
-  BatchSchedulerConfig batch_scheduler_config;
-  Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
-  KLLM_CHECK_WITH_INFO((block_manager_->GetDeviceFreeBlockNumber() * block_manager_->GetBlockTokenNum()) >=
-                           (batch_scheduler_config.max_token_len),
-                       FormatStr("Total device block_num(%d) * block_token_size(%d) must large than max_token_len(%d).",
-                                 block_manager_->GetDeviceFreeBlockNumber(), block_manager_->GetBlockTokenNum(),
-                                 batch_scheduler_config.max_token_len));
-
   // Initialize cached block tree only for chief node.
   if (context_->IsChief()) {
-    for (auto& cache_manager : cache_managers_) {
+    for (auto &cache_manager : cache_managers_) {
       cache_manager->InitializeCachedBlocks();
     }
   }
@@ -461,12 +468,6 @@ Status InferenceEngine::Stop() {
     KLLM_LOG_INFO << "Stop version reporter.";
     VersionReporter::GetInstance().StopReporting();
     VersionReporter::GetInstance().Destroy();
-  }
-
-  KLLM_LOG_INFO << "Destroy block manager.";
-  if (block_manager_) {
-    delete block_manager_;
-    block_manager_ = nullptr;
   }
 
   KLLM_LOG_INFO << "The Inference Engine has stopped.";

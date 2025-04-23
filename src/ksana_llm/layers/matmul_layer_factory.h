@@ -147,7 +147,7 @@ class MatMulLayerFactory {
         // max_m_
         fp8_blockwise_matmul_params.push_back(model_config_.max_scheduler_token_num);
         // weight is [n， k], k is shape[1],
-        fp8_blockwise_matmul_params.push_back(base_weight->GetModelWeights(weight_name).shape[1]);
+        fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));
         // block_k size
         fp8_blockwise_matmul_params.push_back(model_config_.quant_config.weight_block_size[1]);
         return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_blockwise_matmul_params, QUANT_BLOCK_FP8_E4M3,
@@ -157,7 +157,7 @@ class MatMulLayerFactory {
         // max_m_
         fp8_matmul_params.push_back(model_config_.max_scheduler_token_num);
         // weight is [n, k], k is shape[1]
-        fp8_matmul_params.push_back(base_weight->GetModelWeights(weight_name).shape[1]);
+        fp8_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));
         return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_matmul_params, QUANT_FP8_E4M3, NONE_QUANT);
       }
     }
@@ -187,18 +187,18 @@ class MatMulLayerFactory {
                       "should be equal",
                       up_gate_hidden_size, down_hidden_size));
     }
-    moe_matmul_param.push_back(base_weight->GetModelWeights(weight_names[0]).shape[2]);  // hidden_size
-    moe_matmul_param.push_back(base_weight->GetModelWeights(weight_names[1]).shape[2]);  // Inter_size
-    moe_matmul_param.push_back(model_config_.moe_config.experts_topk);                   // experts topk
-    moe_matmul_param.push_back(model_config_.tensor_para_size);                          // TP_size
-    moe_matmul_param.push_back(model_config_.moe_config.use_vllm_moe);                   // use_vllm_moe
-    moe_matmul_param.push_back(model_config_.moe_config.num_expert_group);               // num_expert_group
-    moe_matmul_param.push_back(model_config_.moe_config.expert_groups_topk);             // expert_groups_topk
-    moe_matmul_param.push_back(model_config_.moe_config.scoring_func);                   // scoring_func
-    moe_matmul_param.push_back(model_config_.moe_config.topk_method);                    // topk_method
-    moe_matmul_param.push_back(model_config_.moe_config.norm_topk_prob);                 // norm_topk_prob
-    moe_matmul_param.push_back(model_config_.moe_config.routed_scaling_factor);          // routed_scaling_factor
-    moe_matmul_param.push_back(model_config_.moe_config.use_e_score_correction_bias);    // use_e_score_correction_bias
+    moe_matmul_param.push_back(size_t(base_weight->GetModelWeights(weight_names[0]).shape[2]));  // hidden_size
+    moe_matmul_param.push_back(size_t(base_weight->GetModelWeights(weight_names[1]).shape[2]));  // Inter_size
+    moe_matmul_param.push_back(model_config_.moe_config.experts_topk);                           // experts topk
+    moe_matmul_param.push_back(model_config_.tensor_para_size);                                  // TP_size
+    moe_matmul_param.push_back(model_config_.moe_config.use_vllm_moe);                           // use_vllm_moe
+    moe_matmul_param.push_back(model_config_.moe_config.num_expert_group);                       // num_expert_group
+    moe_matmul_param.push_back(model_config_.moe_config.expert_groups_topk);                     // expert_groups_topk
+    moe_matmul_param.push_back(model_config_.moe_config.scoring_func);                           // scoring_func
+    moe_matmul_param.push_back(model_config_.moe_config.topk_method);                            // topk_method
+    moe_matmul_param.push_back(model_config_.moe_config.norm_topk_prob);                         // norm_topk_prob
+    moe_matmul_param.push_back(model_config_.moe_config.routed_scaling_factor);        // routed_scaling_factor
+    moe_matmul_param.push_back(model_config_.moe_config.use_e_score_correction_bias);  // use_e_score_correction_bias
     // TODO(winminkong): 修改为 model_config_.quant_config.method 判断
     moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise);  // use_fp8_w8a8
 

@@ -52,13 +52,16 @@ struct WorkerInferRequest {
   // The model instance pointer.
   std::shared_ptr<ModelInstance> model_instance = nullptr;
 
+  // Different reqs may have different cache managers.
+  std::shared_ptr<CacheManagerInterface> cache_manager;
+
   // Get addr ptr of blocks.
   std::vector<std::vector<void*>> GetBlockPtrs() {
     std::vector<std::vector<void*>> block_ptrs;
     for (size_t rank = 0; rank < kv_cache_blocks.size(); ++rank) {
       std::vector<void*> block_ptr(kv_cache_blocks[rank].size());
-      GetBlockManager()->SetDeviceId(rank);
-      GetBlockManager()->GetBlockPtrs(kv_cache_blocks[rank], block_ptr);
+      cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(rank)->GetBlockPtrs(kv_cache_blocks[rank],
+                                                                                           block_ptr);
       block_ptrs.push_back(block_ptr);
     }
     return block_ptrs;

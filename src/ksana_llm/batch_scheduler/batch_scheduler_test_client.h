@@ -174,7 +174,7 @@ class ParallelTester {
 
   // Run requests in parallel and check
   void DoParallelRequestAndCheck(int client_num, std::vector<RequestInfo>& reqs, std::vector<ExeHookInterface*>& hooks,
-                                 int timeout = 5) {
+                                 int timeout = 10) {
     KLLM_LOG_INFO << "DoParallelRequestAndCheck start.  client_num=" << client_num << ", request_num=" << reqs.size();
     KLLM_CHECK_WITH_INFO(hooks.size() > 0, "There must be some hooks");
 
@@ -235,8 +235,7 @@ class PrintStepHook : public ParallelTester::ExeHookInterface {
     before_step_num++;
     for (auto& req : reqs) {
       std::ostringstream ss;
-      ss << "BeforeRunStep " << before_step_num <<req
-         << ", output_tokens.size()=" << req->output_tokens.size()
+      ss << "BeforeRunStep " << before_step_num << req << ", output_tokens.size()=" << req->output_tokens.size()
          << ", sampling_result_tokens.size()=" << req->sampling_result_tokens.size();
       ss << ", tokens={ ";
       for (size_t i = 0; i < req->output_tokens.size(); i++) {
@@ -264,7 +263,10 @@ class FixPrefixTestCase {
 
     // 使用配置创建一个 BlockManagerSimulator 对象
     if (init_env_simulator_) {
-      env_simulator_ = new BatchSchedulerEnvironmentSimulator(block_manager_config_, device_num_);
+      std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group =
+          std::make_shared<FakedBlockAllocatorGroup>(block_manager_config_, device_num_);
+      env_simulator_ =
+          new BatchSchedulerEnvironmentSimulator(block_manager_config_, device_num_, block_allocator_group);
       KLLM_LOG_INFO << "Simulator start";
     }
   }

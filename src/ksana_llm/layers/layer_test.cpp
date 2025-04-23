@@ -5,7 +5,6 @@
 #include <random>
 
 #include "3rdparty/half/include/half.hpp"
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/add_layer.h"
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
@@ -73,30 +72,21 @@ class LayerTest : public testing::Test {
     KLLM_LOG_INFO << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
     block_manager_config.device_allocator_config.device = MEMORY_DEVICE;
 
-    context_ = std::make_shared<Context>(1, 1);
-
-    // 使用配置创建一个 BlockManager 对象
-    block_manager = new BlockManager(block_manager_config, context_);
-    SetBlockManager(block_manager);
+    Singleton<Environment>::GetInstance()->SetBlockManagerConfig(block_manager_config);
+    context_ = std::make_shared<Context>(1);
   }
 
   // 在每个测试用例执行之后调用的函数
-  void TearDown() override {
-    // 删除 BlockManager 对象
-    delete block_manager;
-  }
+  void TearDown() override {}
 
   Status CreateHalfDataTypeTensor(Tensor& tensor, const std::vector<size_t>& shape, const DataType data_type,
                                   size_t dtype_size = 2) {
-    SetDevice(0);
     tensor = Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape, 0);
     return Status();
   }
 
  protected:
   ModelConfig model_config;
-  BlockManager* block_manager = nullptr;
-
   std::shared_ptr<Context> context_{nullptr};
 };
 
@@ -106,7 +96,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
 #endif
 
 #ifdef ENABLE_CUDA
-  std::shared_ptr<Context> context = std::make_shared<Context>(1, 1);
+  std::shared_ptr<Context> context = std::make_shared<Context>(1);
   FlashAttentionLayer<half, half, llm_kernels::utils::KVCacheType::kAuto> flash_attention_layer;
   int head_num = 32;
   int kv_head_num = 32;
@@ -189,7 +179,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
   CreateHalfDataTypeTensor(output_tensor, input_shape, GetDataType<half>());
   std::vector<Tensor> output_tensors = {output_tensor};
 
-  int block_size = GetBlockManager()->GetBlockSize();
+  int block_size = Singleton<Environment>::GetInstance()->GetBlockSize();
   std::vector<int> h_block_offsets = {0, 1};
   Tensor block_offsets;
   CreateHalfDataTypeTensor(block_offsets, {h_block_offsets.size()}, GetDataType<int>(), sizeof(int));

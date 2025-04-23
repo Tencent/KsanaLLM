@@ -3,15 +3,22 @@
 ==============================================================================*/
 
 #include "ksana_llm/models/common_moe/common_moe_weight.h"
+
 #include <gtest/gtest.h>
+
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
 #include <nlohmann/json.hpp>
-#include "ksana_llm/block_manager/block_manager.h"
+
+#include "ksana_llm/cache_manager/block_allocator/block_allocator_manager.h"
+#include "ksana_llm/cache_manager/cache_manager_interface.h"
+#include "ksana_llm/cache_manager/prefix_cache_manager.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/singleton.h"
 
 using namespace ksana_llm;
@@ -74,25 +81,16 @@ class MockSafeTensorsLoader : public BaseFileTensorLoader {
     for (int layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
       for (int expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
         // up_proj
-        CreateMockTensor(
-            fmt::format("model.layers.{}.mlp.experts.{}.up_proj.weight", layer_idx, expert_idx),
-            {inter_size, hidden_size},
-            TYPE_FP16,
-            expert_idx);
+        CreateMockTensor(fmt::format("model.layers.{}.mlp.experts.{}.up_proj.weight", layer_idx, expert_idx),
+                         {inter_size, hidden_size}, TYPE_FP16, expert_idx);
 
         // gate_proj
-        CreateMockTensor(
-            fmt::format("model.layers.{}.mlp.experts.{}.gate_proj.weight", layer_idx, expert_idx),
-            {inter_size, hidden_size},
-            TYPE_FP16,
-            expert_idx);
+        CreateMockTensor(fmt::format("model.layers.{}.mlp.experts.{}.gate_proj.weight", layer_idx, expert_idx),
+                         {inter_size, hidden_size}, TYPE_FP16, expert_idx);
 
         // down_proj
-        CreateMockTensor(
-            fmt::format("model.layers.{}.mlp.experts.{}.down_proj.weight", layer_idx, expert_idx),
-            {hidden_size, inter_size},
-            TYPE_FP16,
-            expert_idx);
+        CreateMockTensor(fmt::format("model.layers.{}.mlp.experts.{}.down_proj.weight", layer_idx, expert_idx),
+                         {hidden_size, inter_size}, TYPE_FP16, expert_idx);
       }
     }
   }
@@ -139,7 +137,7 @@ class MockSafeTensorsLoader : public BaseFileTensorLoader {
 class CommonMoeWeightTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(2, 1);
+    context_ = std::make_shared<Context>(2);
 
     // Initialize ModelConfig
     model_config.hidden_units = 5;
@@ -149,19 +147,6 @@ class CommonMoeWeightTest : public testing::Test {
     model_config.moe_config.first_k_dense_replace = 0;
     model_config.has_shared_experts = false;
     model_config.weight_data_type = TYPE_FP16;
-
-    // Initializze BlockManager
-    BlockManagerConfig block_manager_config;
-    block_manager_config.block_host_memory_factor = 0;
-    block_manager_config.reserved_device_memory_ratio = 0.1;
-    block_manager_config.host_allocator_config.blocks_num = 0;
-    block_manager_config.host_allocator_config.block_size = 1024 * 1024;
-    block_manager_config.device_allocator_config.blocks_num = 10;
-    block_manager_config.device_allocator_config.block_size = 1024 * 1024;  // 1MB
-
-    block_manager = new BlockManager(block_manager_config, context_);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
 
     PipelineConfig pipeline_config;
     pipeline_config.lower_layer_idx = 0;
@@ -175,12 +160,9 @@ class CommonMoeWeightTest : public testing::Test {
     custom_name_list = tensor_names;
   }
 
-  void TearDown() override {
-    delete block_manager;
-    loguru::g_stderr_verbosity = origin_stderr_verbosity;
-  }
+  void TearDown() override { loguru::g_stderr_verbosity = origin_stderr_verbosity; }
 
-  std::vector<float16> GetFP16DeviceData(void* data_ptr, std::vector<size_t>& shape) {
+  std::vector<float16> GetFP16DeviceData(void* data_ptr, const std::vector<size_t>& shape) {
     size_t num_elements = 1;
     for (auto& dim : shape) {
       num_elements *= dim;
@@ -286,7 +268,7 @@ class CommonMoeWeightTest : public testing::Test {
     size_t elements_per_expert = moe_inter_size * hidden_units / model_config.tensor_para_size;
 
     // Load weight into rank 0
-    GetBlockManager()->SetDeviceId(0);
+    SetDevice(0);
     weight_rank_0->LoadWeightsFromFile(loader, weight_name_list, custom_name_list);
     weight_rank_0->ProcessWeights();
 
@@ -359,14 +341,14 @@ class CommonMoeWeightTest : public testing::Test {
     EXPECT_EQ(expert_map_tensor_rank_0.shape.size(), 1);
     EXPECT_EQ(expert_map_tensor_rank_0.shape[0], num_experts);
     std::vector<int> expert_map_rank_0(num_experts);
-    Memcpy(expert_map_rank_0.data(), expert_map_tensor_rank_0.GetPtr<void>(),
-           num_experts * sizeof(int), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(expert_map_rank_0.data(), expert_map_tensor_rank_0.GetPtr<void>(), num_experts * sizeof(int),
+           MEMCPY_DEVICE_TO_HOST);
     for (size_t i = 0; i < num_experts; ++i) {
       EXPECT_EQ(expert_map_rank_0[i], i);
     }
 
     // Load weight into rank 1
-    GetBlockManager()->SetDeviceId(1);
+    SetDevice(1);
     weight_rank_1->LoadWeightsFromFile(loader, weight_name_list, custom_name_list);
     weight_rank_1->ProcessWeights();
 
@@ -447,7 +429,7 @@ class CommonMoeWeightTest : public testing::Test {
       EXPECT_EQ(expert_map_rank_1[i], i);
     }
 
-    GetBlockManager()->SetDeviceId(0);
+    SetDevice(0);
   }
 
   void TestExpertParallel() {
@@ -465,7 +447,7 @@ class CommonMoeWeightTest : public testing::Test {
     size_t hidden_units = model_config.hidden_units;
 
     // Load weight into rank 0
-    GetBlockManager()->SetDeviceId(0);
+    SetDevice(0);
     weight_rank_0->LoadWeightsFromFile(loader, weight_name_list, custom_name_list);
     weight_rank_0->ProcessWeights();
 
@@ -525,8 +507,8 @@ class CommonMoeWeightTest : public testing::Test {
     EXPECT_EQ(expert_map_tensor_rank_0.shape.size(), 1);
     EXPECT_EQ(expert_map_tensor_rank_0.shape[0], num_experts);
     std::vector<int> expert_map_rank_0(num_experts);
-    Memcpy(expert_map_rank_0.data(), expert_map_tensor_rank_0.GetPtr<void>(),
-           num_experts * sizeof(int), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(expert_map_rank_0.data(), expert_map_tensor_rank_0.GetPtr<void>(), num_experts * sizeof(int),
+           MEMCPY_DEVICE_TO_HOST);
     for (size_t i = 0; i < num_experts; ++i) {
       if (i < num_experts / model_config.expert_para_size) {
         EXPECT_EQ(expert_map_rank_0[i], i);
@@ -536,7 +518,7 @@ class CommonMoeWeightTest : public testing::Test {
     }
 
     // Load weight into rank 1
-    GetBlockManager()->SetDeviceId(1);
+    SetDevice(1);
     weight_rank_1->LoadWeightsFromFile(loader, weight_name_list, custom_name_list);
     weight_rank_1->ProcessWeights();
 
@@ -596,8 +578,8 @@ class CommonMoeWeightTest : public testing::Test {
     EXPECT_EQ(expert_map_tensor_rank_1.shape.size(), 1);
     EXPECT_EQ(expert_map_tensor_rank_1.shape[0], num_experts);
     std::vector<int> expert_map_rank_1(num_experts);
-    Memcpy(expert_map_rank_1.data(), expert_map_tensor_rank_1.GetPtr<void>(),
-           num_experts * sizeof(int), MEMCPY_DEVICE_TO_HOST);
+    Memcpy(expert_map_rank_1.data(), expert_map_tensor_rank_1.GetPtr<void>(), num_experts * sizeof(int),
+           MEMCPY_DEVICE_TO_HOST);
     for (size_t i = 0; i < num_experts; ++i) {
       if (i < num_experts / model_config.expert_para_size) {
         EXPECT_EQ(expert_map_rank_1[i], num_experts / model_config.expert_para_size + 1);
@@ -606,12 +588,11 @@ class CommonMoeWeightTest : public testing::Test {
       }
     }
 
-    GetBlockManager()->SetDeviceId(0);
+    SetDevice(0);
   }
 
   int origin_stderr_verbosity;
   ModelConfig model_config;
-  BlockManager* block_manager = nullptr;
   std::shared_ptr<Context> context_{nullptr};
   std::vector<std::string> weight_name_list;
   std::vector<std::string> custom_name_list;

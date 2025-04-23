@@ -25,11 +25,10 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, s
   rank_ = rank;
   auto max_batch_size = batch_scheduler_config.max_batch_size;
   // need to allocate device buffer for sampling
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   auto allocator = [this](size_t size) -> void* {
-    GetBlockManager()->SetDeviceId(rank_);
-    GetBlockManager()->AllocateContiguous(size, device_buffer_block_id_);
-    GetBlockManager()->GetContiguousPtr(device_buffer_block_id_, device_buffer_);
+    SetDevice(rank_);
+    Malloc(&device_buffer_, size);
     return device_buffer_;
   };
   AlignedMemoryQueue aligned_memory_queue(kCudaMemAlignmentSize, allocator);
@@ -68,12 +67,13 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, s
 
 Sampler::~Sampler() {
   // free device buffer of output tokens
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   if (topk_sampling_ != nullptr) {
     delete topk_sampling_;
   }
-  if (device_buffer_block_id_ != -1) {
-    GetBlockManager()->FreeContiguous(device_buffer_block_id_);
+  if (device_buffer_ != nullptr) {
+    Free(device_buffer_);
+    device_buffer_ = nullptr;
   }
 }
 

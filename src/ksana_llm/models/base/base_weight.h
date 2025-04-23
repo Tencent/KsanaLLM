@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ksana_llm/utils/base_file_tensor_loader.h"
+#include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
 #include "ksana_llm/utils/tensor_manager.h"

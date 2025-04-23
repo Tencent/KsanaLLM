@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <filesystem>
 
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/models/quant/quant_weight.h"
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
@@ -17,7 +16,7 @@ using namespace ksana_llm;
 class QuantWeightTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -34,9 +33,6 @@ class QuantWeightTest : public testing::Test {
     env->GetBlockManagerConfig(block_manager_config);
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
-    block_manager = new BlockManager(block_manager_config, context_);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
     CUDA_CHECK(cudaGetDevice(&device_rank));
     tensor_manager = std::make_shared<TensorManager>(device_rank, weights_map);
   }
@@ -80,11 +76,10 @@ class QuantWeightTest : public testing::Test {
 
 #  endif
 
-  void TearDown() override { delete block_manager; }
+  void TearDown() override {}
 
  protected:
   ModelConfig model_config;
-  BlockManager* block_manager = nullptr;
   std::shared_ptr<Context> context_{nullptr};
   int32_t device_rank = 0;
   std::unordered_map<std::string, Tensor> weights_map;

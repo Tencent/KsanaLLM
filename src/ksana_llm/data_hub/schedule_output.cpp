@@ -259,6 +259,9 @@ Status ScheduleOutputParser::DeserializeWorkerInferRequest(
     // Get model instance from data hub.
     req->model_instance = GetModelInstance(req->model_name);
 
+    // Get cache manager from data hub.
+    req->cache_manager = GetCacheManager(0);
+
     worker_infer_reqs.push_back(req);
   }
   bytes = offset;

@@ -119,7 +119,6 @@ Status BaseModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataTyp
 
   input_tensor.dtype = new_dtype;
   if (GetTypeSize(new_dtype) > GetTypeSize(input_tensor.dtype)) {
-    input_tensor.Reset();
     input_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
   }
 

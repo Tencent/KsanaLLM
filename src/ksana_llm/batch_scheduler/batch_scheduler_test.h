@@ -17,7 +17,7 @@
 
 namespace ksana_llm {
 
-// 定义一个 BatchSchedulerTest 类，继承自 testing::Test;
+// 定义一个 BatchSchedulerTest 类，继承自 testing::Test
 class BatchSchedulerTest : public testing::Test {
  protected:
   static void SetUpTestSuite() { InitLoguru(); }
@@ -25,17 +25,18 @@ class BatchSchedulerTest : public testing::Test {
   void CommonSetUp(int dp_num = 1, int tp_num = 4) {
     dp_num_ = dp_num;
     tp_num_ = tp_num;
-
     // Init BatchSchedulerEnvironmentSimulator and BatchScheduler
     InitDefaultConfig();
-
     InitializeScheduleOutputPool();
-    env_simulator_ = new BatchSchedulerEnvironmentSimulator(block_manager_config_, tp_num_);
-    batch_scheduler_ = new BatchScheduler(batch_scheduler_config_, dp_num, tp_num_);
 
-    cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config_);
-    cache_manager_->InitializeCachedBlocks();
-    batch_scheduler_->SetCacheManager(cache_manager_, 0);
+    block_allocator_group = std::make_shared<FakedBlockAllocatorGroup>(block_manager_config_, tp_num_);
+
+    env_simulator_ = new BatchSchedulerEnvironmentSimulator(block_manager_config_, tp_num_, block_allocator_group);
+    batch_scheduler_ = new BatchScheduler(batch_scheduler_config_, dp_num_, tp_num_);
+
+    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
+    cache_manager->InitializeCachedBlocks();
+    batch_scheduler_->SetCacheManager(cache_manager, 0);
   }
 
   void TearDown() override {
@@ -62,22 +63,25 @@ class BatchSchedulerTest : public testing::Test {
     batch_scheduler_config_.launch_block_threshold = 2.0;
     batch_scheduler_config_.preempt_mode = static_cast<PreemptMode>(0);
 
-    cache_manager_config_.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
-    cache_manager_config_.tensor_para_size = tp_num_;
-    cache_manager_config_.swap_threadpool_size = 8;
-    cache_manager_config_.enable_prefix_caching = false;
+    cache_manager_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
+    cache_manager_config.tensor_para_size = tp_num_;
+    cache_manager_config.swap_threadpool_size = 8;
+    cache_manager_config.enable_prefix_caching = false;
   }
 
  protected:
   // 定义一个 BlockManager 指针，用于在测试用例中使用
   BatchSchedulerEnvironmentSimulator* env_simulator_ = nullptr;
   BatchSchedulerInterface* batch_scheduler_ = nullptr;
-  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
+
+  std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group = nullptr;
+  std::shared_ptr<CacheManagerInterface> cache_manager = nullptr;
 
   BlockManagerConfig block_manager_config_;
   BatchSchedulerConfig batch_scheduler_config_;
-  CacheManagerConfig cache_manager_config_;
+  CacheManagerConfig cache_manager_config;
   int tp_num_;
   int dp_num_;
 };
+
 }  // namespace ksana_llm

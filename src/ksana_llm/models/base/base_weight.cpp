@@ -98,7 +98,7 @@ bool BaseWeight::TryToLoadWeightsFromCache() {
               break;
             }
             MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr, weights_map_[tensor_name].GetTotalBytes(),
-                      MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+                        MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
           }
         }
       } catch (...) {

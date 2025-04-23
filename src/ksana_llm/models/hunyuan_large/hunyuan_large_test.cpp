@@ -6,13 +6,14 @@
 #include <stdlib.h>
 #include <filesystem>
 
-#include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/cache_manager/prefix_cache_manager.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_weight.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
@@ -26,7 +27,7 @@ using namespace ksana_llm;
 class HunyuanLargeTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -47,17 +48,35 @@ class HunyuanLargeTest : public testing::Test {
     block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
 
-    block_manager = new BlockManager(block_manager_config, context_);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
+    BlockAllocatorGroupConfig group_1_config;
+    group_1_config.devices = {0};
+    group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
+    group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
+    group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+
+    BlockAllocatorManagerConfig block_allocator_manager_config;
+    block_allocator_manager_config[1] = group_1_config;
+
+    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+    block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
+
+    cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
+    cache_manager_config.tensor_para_size = 1;
+    cache_manager_config.swap_threadpool_size = 2;
+    cache_manager_config.enable_prefix_caching = true;
+    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
   }
 
-  void TearDown() override { delete block_manager; }
+  void TearDown() override {}
 
  protected:
   ModelConfig model_config;
-  BlockManager *block_manager = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
   std::shared_ptr<Context> context_{nullptr};
+
+  CacheManagerConfig cache_manager_config;
+  std::shared_ptr<CacheManagerInterface> cache_manager = nullptr;
 
   template <typename weight_data_type>
   void TestHunyuanLargeForward() {
@@ -105,6 +124,7 @@ class HunyuanLargeTest : public testing::Test {
 
     // ContextDecode
     ForwardRequest forward;
+    forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {127958, 127958, 127958, 106360, 102146, 11571, 127966, 127962, 127957};
     forward.forwarding_tokens = &input_ids;
     forward.draft_token_num = 0;
@@ -120,27 +140,29 @@ class HunyuanLargeTest : public testing::Test {
     embedding_slice.embeddings = input_refit_embedding;
     forward.input_refit_embedding = &embedding_slice;
     std::vector<int> block_ids;
-    GetBlockManager()->AllocateBlocks(1, block_ids);
+    block_allocator_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
     forward.kv_cache_ptrs.resize(1);
-    GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
+    block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);
     // prepare base block ids in rank_0
-    int32_t origin_block_id =
-        (uintptr_t(forward.kv_cache_ptrs[0][0]) - uintptr_t(GetBlockManager()->GetBlockBasePtr())) /
-        (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
-         model_config.size_per_head) /
-        GetTypeSize(block_manager->GetBlockManagerConfig().device_allocator_config.kv_cache_dtype);
+    int32_t origin_block_id = (uintptr_t(forward.kv_cache_ptrs[0][0]) -
+                               uintptr_t(block_allocator_group->GetDeviceBlockAllocator(0)->GetBlocksBasePtr())) /
+                              (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
+                               model_config.size_per_head) /
+                              GetTypeSize(Singleton<Environment>::GetInstance()->GetKVCacheType());
     forward.atb_kv_cache_base_blk_ids[0].push_back(
         {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
 #endif
-    Memset(forward.kv_cache_ptrs[0][0], 0, GetBlockManager()->GetBlockSize());
-    KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
-                                  forward.kv_cache_ptrs[0][0] + (GetBlockManager()->GetBlockSize()));
+    Memset(forward.kv_cache_ptrs[0][0], 0, Singleton<Environment>::GetInstance()->GetBlockSize());
+    KLLM_LOG_DEBUG << fmt::format(
+        "kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
+        forward.kv_cache_ptrs[0][0] + (Singleton<Environment>::GetInstance()->GetBlockSize()));
 
     ForwardRequest decode_forward = forward;
+    decode_forward.cache_manager = cache_manager;
     std::vector<int> decode_ids = input_ids;
     decode_forward.forwarding_tokens = &decode_ids;
     decode_forward.infer_stage = InferStage::STATE_DECODE;

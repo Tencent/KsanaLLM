@@ -9,7 +9,6 @@
 #include <string>
 
 #include "ksana_llm/cache_manager/base_cache_manager.h"
-#include "ksana_llm/cache_manager/prefix_cache_manager_test_helper.h"
 #include "ksana_llm/runtime/request_state.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/ret_code.h"
@@ -18,8 +17,9 @@
 
 namespace ksana_llm {
 
-PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_config)
-    : BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>(cache_manager_config) {
+PrefixCacheManager::PrefixCacheManager(const CacheManagerConfig& cache_manager_config,
+                                       std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group)
+    : BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>(cache_manager_config, block_allocator_group) {
   cache_manager_config_ = cache_manager_config;
 
   root_cached_block_ = new PrefixCachedBlock();
@@ -32,7 +32,7 @@ PrefixCacheManager::~PrefixCacheManager() {
 }
 
 void PrefixCacheManager::InitializeCachedBlocks() {
-  size_t total_device_block_num = GetBlockManager()->GetDeviceFreeBlockNumber();
+  size_t total_device_block_num = block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber();
 
   // block id 0 is root, so here start with block id 1.
   for (size_t i = 1; i <= total_device_block_num; ++i) {
@@ -41,15 +41,18 @@ void PrefixCacheManager::InitializeCachedBlocks() {
     // allocate memory block on every device.
     for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
       std::vector<int> blocks;
-      GetBlockManager()->SetDeviceId(j);
-      GetBlockManager()->AllocateBlocks(1, blocks);
+      block_allocator_group_->GetDeviceBlockAllocator(j)->AllocateBlocks(1, blocks);
       cached_block->memory_block_ids[j] = blocks[0];
     }
     free_cached_blocks_.push(cached_block);
   }
   KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << cache_manager_config_.tensor_para_size
                  << ", device block num:" << free_cached_blocks_.size()
-                 << ", host block num:" << GetBlockManager()->GetHostFreeBlockNumber();
+                 << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
+}
+
+std::shared_ptr<BlockAllocatorGroupInterface> PrefixCacheManager::GetBlockAllocatorGroup() const {
+  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::GetBlockAllocatorGroup();
 }
 
 size_t PrefixCacheManager::GetFutureFreeBlockNumber() {
@@ -856,11 +859,12 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   }
 
   swapped_block_num = dev_swapout_blocks.size();
-  if (GetBlockManager()->GetHostFreeBlockNumber() < cache_manager_config_.tensor_para_size * swapped_block_num) {
+  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() <
+      cache_manager_config_.tensor_para_size * swapped_block_num) {
     return Status(RET_OUT_OF_DEVICE_EMORY,
                   FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
                             cache_manager_config_.tensor_para_size * swapped_block_num,
-                            GetBlockManager()->GetHostFreeBlockNumber()));
+                            block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
   // Update request state from all associated blocks.
@@ -899,7 +903,8 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   std::vector<PrefixCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     PrefixCachedBlock* cached_block = CreateEmptyCachedBlock();
-    GetBlockManager()->AllocateHostBlocks(cache_manager_config_.tensor_para_size, cached_block->memory_block_ids);
+    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(cache_manager_config_.tensor_para_size,
+                                                                    cached_block->memory_block_ids);
     host_swapout_blocks.push_back(cached_block);
 
     // Append new cached block to buffer list.
@@ -1061,7 +1066,7 @@ void PrefixCacheManager::DestroySwappedRequest(int64_t req_id) {
     if (!cb->is_device_location) {
       // free unique block directly, may be filled or unfilled.
       if (cb->active_requests.empty() && cb->inactive_requests.size() <= 1) {
-        GetBlockManager()->FreeHostBlocks(cb->memory_block_ids);
+        block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(cb->memory_block_ids);
         delete cb;
         continue;
       }

@@ -12,6 +12,7 @@
 
 #include "fmt/core.h"
 #include "gflags/gflags.h"
+#include "ksana_llm/utils/memory_utils.h"
 #include "nlohmann/json.hpp"
 
 #include "ksana_llm/models/chatglm/chatglm_config.h"
@@ -26,7 +27,6 @@
 #include "ksana_llm/utils/ret_code.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/string_utils.h"
-
 
 DEFINE_string(config_file, "examples/ksana_llm.yaml", "The config file path");
 DEFINE_string(host, "localhost", "HTTP service hostname, default is localhost");
@@ -416,9 +416,9 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
   }
 
-  if (!(pipeline_parallel_size_ > 0 && tensor_parallel_size_ > 0 && data_parallel_size_ > 0)) {
-    KLLM_THROW(fmt::format("Tensor Para Size {}, Data Para Size {} and Pipeline Para Size {} should > 0",
-                           tensor_parallel_size_, data_parallel_size_, pipeline_parallel_size_));
+  if (!(tensor_parallel_size_ > 0 && data_parallel_size_ > 0)) {
+    KLLM_THROW(
+        fmt::format("Tensor Para Size {}, Data Para Size {} should > 0", tensor_parallel_size_, data_parallel_size_));
   }
 
   // Read batch scheduler config.
@@ -463,12 +463,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   }
   block_manager_config_.reserved_device_memory_ratio = yaml_reader.GetScalar<float>(
       yaml_reader.GetRootNode(), "setting.block_manager.reserved_device_memory_ratio", 0.01);
-  block_manager_config_.lora_deivce_memory_ratio =
-      yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.block_manager.lora_deivce_memory_ratio", 0.0);
   block_manager_config_.block_device_memory_ratio =
       yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.block_manager.block_device_memory_ratio", -1.0);
-  block_manager_config_.lora_host_memory_factor =
-      yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.block_manager.lora_host_memory_factor", 10.0);
   block_manager_config_.block_host_memory_factor =
       yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.block_manager.block_host_memory_factor", 2.0);
 
@@ -571,15 +567,6 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
 
   block_manager_config_.host_allocator_config.kv_cache_dtype = kv_cache_dtype;
   block_manager_config_.device_allocator_config.kv_cache_dtype = kv_cache_dtype;
-
-  // Read lora models if needed.
-  if (enable_lora_adapter_) {
-    auto lora_nodes = yaml_reader.GetSequence(yaml_reader.GetRootNode(), "model_spec.lora_models");
-    for (size_t i = 0; i < lora_nodes.size(); ++i) {
-      std::string lora_model_name = yaml_reader.GetScalar<std::string>(lora_nodes[i], "model_name", "");
-      std::string lora_model_dir = yaml_reader.GetScalar<std::string>(lora_nodes[i], "model_dir", "");
-    }
-  }
 
   InitConnectorConfig(yaml_reader);
   return Status();
@@ -940,6 +927,127 @@ Status Environment::GetCacheManagerConfig(CacheManagerConfig &cache_manager_conf
 Status Environment::GetBlockManagerConfig(BlockManagerConfig &block_manager_config) {
   block_manager_config = block_manager_config_;
   return Status();
+}
+
+void Environment::SetBlockManagerConfig(const BlockManagerConfig &block_manager_config) {
+  block_manager_config_ = block_manager_config;
+}
+
+Status Environment::CalculateBlockNumber() {
+  size_t host_total, host_free;
+  size_t device_total, device_free;
+
+  // Allocate blocks according to the memory status of device 0.
+  SetDevice(0);
+  Status status =
+      GetDeviceMemoryInfo(block_manager_config_.device_allocator_config.device, &device_free, &device_total);
+  if (!status.OK()) {
+    return status;
+  }
+
+  status = GetHostMemoryInfo(&host_free, &host_total);
+  if (!status.OK()) {
+    return status;
+  }
+
+  KLLM_LOG_INFO << "Get memory info, host_total:" << host_total << ", host_free:" << host_free
+                << ", device_total:" << device_total << ", device_free:" << device_free
+                << ", block_device_memory_ratio:" << block_manager_config_.block_device_memory_ratio
+                << ", reserved_device_memory_ratio:" << block_manager_config_.reserved_device_memory_ratio
+                << ", block_host_memory_factor:" << block_manager_config_.block_host_memory_factor;
+
+  KLLM_CHECK_WITH_INFO(block_manager_config_.reserved_device_memory_ratio > 0.0,
+                       "reserved_device_memory_ratio must be large than 0.0");
+  KLLM_CHECK_WITH_INFO(block_manager_config_.block_host_memory_factor >= 0.0, "block_host_memory_factor should >= 0.0");
+
+  const size_t alignment_bytes = 8;
+  size_t device_block_memory_size = 0;
+  if (block_manager_config_.block_device_memory_ratio >= 0.0) {
+    device_block_memory_size =
+        DivRoundDown(std::min((static_cast<size_t>(device_total * block_manager_config_.block_device_memory_ratio)),
+                              device_free),
+                     alignment_bytes) *
+        alignment_bytes;
+  } else {
+    size_t reserved_memory_size =
+        DivRoundUp((device_total * block_manager_config_.reserved_device_memory_ratio), alignment_bytes) *
+        alignment_bytes;
+    device_block_memory_size =
+        DivRoundDown((reserved_memory_size < device_free ? device_free - reserved_memory_size : 0ul), alignment_bytes) *
+        alignment_bytes;
+  }
+
+  const float block_host_memory_ratio = 0.8;
+  size_t host_block_memory_size =
+      DivRoundDown(
+          static_cast<size_t>(std::min(device_block_memory_size * block_manager_config_.block_host_memory_factor,
+                                       host_free * block_host_memory_ratio)),
+          alignment_bytes) *
+      alignment_bytes;
+
+  KLLM_LOG_INFO << "Get block memory info, host_free:" << host_block_memory_size
+                << ", device_free:" << device_block_memory_size
+                << ", block_size:" << block_manager_config_.host_allocator_config.block_size;
+
+  size_t device_blocks_num = device_block_memory_size / block_manager_config_.device_allocator_config.block_size;
+  size_t host_blocks_num = host_block_memory_size / block_manager_config_.host_allocator_config.block_size;
+
+  // Control max device_blocks_num through KLLM_MAX_DEVICE_BLOCKS
+  const char *max_blocks_str = std::getenv("KLLM_MAX_DEVICE_BLOCKS");
+  if (max_blocks_str != nullptr) {
+    try {
+      size_t max_device_blocks = std::stoull(max_blocks_str);
+      if (max_device_blocks >= 1 && max_device_blocks <= device_blocks_num) {
+        device_blocks_num = max_device_blocks;
+        KLLM_LOG_INFO << "Using custom max device blocks limit: " << max_device_blocks;
+      }
+    } catch (const std::exception &e) {
+    }
+  }
+  KLLM_LOG_INFO << "Reset device_blocks_num:" << device_blocks_num << ", host_block_num:" << host_blocks_num;
+
+  block_manager_config_.device_allocator_config.blocks_num = device_blocks_num;
+  block_manager_config_.host_allocator_config.blocks_num = host_blocks_num;
+
+  return Status();
+}
+
+Status Environment::ResetPipelineBlockNumber() {
+  // Get block number from pipeline config if in distributed mode.
+  PipelineConfig pipeline_config;
+  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
+
+  size_t device_blocks_num = pipeline_config.device_block_num;
+  size_t host_block_num = pipeline_config.host_block_num;
+
+  KLLM_LOG_INFO << "Reset device_blocks_num:" << device_blocks_num << ", host_block_num:" << host_block_num;
+
+  block_manager_config_.device_allocator_config.blocks_num = device_blocks_num;
+  block_manager_config_.host_allocator_config.blocks_num = host_block_num;
+
+  return Status();
+}
+
+size_t Environment::GetBlockTokenNum() { return block_manager_config_.device_allocator_config.block_token_num; }
+
+size_t Environment::GetBlockSize() { return block_manager_config_.device_allocator_config.block_size; }
+
+size_t Environment::GetTotalDeviceBlockNum() { return block_manager_config_.device_allocator_config.blocks_num; }
+
+size_t Environment::GetTotalHostBlockNum() { return block_manager_config_.host_allocator_config.blocks_num; }
+
+DataType Environment::GetKVCacheType() { return block_manager_config_.device_allocator_config.kv_cache_dtype; }
+
+std::vector<int> Environment::GetDataParaGroupDevices(int dp_id) {
+  size_t device_count = tensor_parallel_size_;
+  size_t group_device_count = device_count / data_parallel_size_;
+
+  std::vector<int> group_devices;
+  for (size_t i = 0; i < group_device_count; ++i) {
+    group_devices.push_back(dp_id * group_device_count + i);
+  }
+
+  return group_devices;
 }
 
 Status Environment::GetEndpointConfig(EndpointConfig &endpoint_config) {

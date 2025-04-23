@@ -15,8 +15,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/block_manager/block_manager_interface.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager_test_helper.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/distributed/control_channel.h"
@@ -56,8 +54,6 @@ class DataChannelTest : public testing::Test {
     Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config);
 
     int tp_para = Singleton<Environment>::GetInstance()->GetTensorParallelSize();
-    BlockManager* block_manager = new BlockManager(block_manager_config, std::make_shared<Context>(tp_para, 1));
-    SetBlockManager(block_manager);
 
     // Must initialized before create data channel instance.
     master_hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();

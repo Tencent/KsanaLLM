@@ -5,6 +5,7 @@
 
 #include <torch/torch.h>
 
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -19,141 +20,306 @@
 
 namespace ksana_llm {
 
+template <typename T>
+NotAssignable<T>::NotAssignable(T val) {
+  value_ = val;
+}
+
+template <typename T>
+NotAssignable<T>& NotAssignable<T>::operator=(T val) {
+  throw std::runtime_error(error_message_);
+}
+
+template <typename T>
+NotAssignable<T>::NotAssignable(const NotAssignable<T>& other) {
+  throw std::runtime_error(error_message_);
+}
+
+template <typename T>
+NotAssignable<T>::operator T() const {
+  return value_;
+}
+
+template <typename T>
+void NotAssignable<T>::Set(const T& val) {
+  value_ = val;
+}
+
+template <typename T>
+const T& NotAssignable<T>::Get() const {
+  return value_;
+}
+
+template <typename T>
+T& NotAssignable<T>::Get() {
+  return value_;
+}
+
+template <typename T>
+void NotAssignable<T>::SetErrorMessage(const std::string& error_message) {
+  error_message_ = error_message;
+}
+
+template class NotAssignable<MemoryLocation>;
+template class NotAssignable<int>;
+template class NotAssignable<void*>;
+
+template <typename T>
+TypeWithCheck<T>::TypeWithCheck() {}
+
+template <typename T>
+TypeWithCheck<T>::TypeWithCheck(T val) {
+  value_ = val;
+}
+
+template <typename T>
+void TypeWithCheck<T>::SetChecker(std::function<void()> checker) {
+  checker_ = checker;
+}
+
+template <typename T>
+TypeWithCheck<T>& TypeWithCheck<T>::operator=(T val) {
+  value_ = val;
+  if (checker_) {
+    checker_();
+  }
+  return *this;
+}
+
+template <typename T>
+TypeWithCheck<T>::TypeWithCheck(const TypeWithCheck<T>& other) {
+  value_ = other.value_;
+  if (checker_) {
+    checker_();
+  }
+}
+
+template <typename T>
+TypeWithCheck<T>::operator T() const {
+  return value_;
+}
+
+template class TypeWithCheck<size_t>;
+template class TypeWithCheck<DataType>;
+
+ShapeTypeWithCheck::ShapeTypeWithCheck() {}
+
+ShapeTypeWithCheck::ShapeTypeWithCheck(const std::vector<size_t> val) {
+  val_.resize(val.size());
+  std::transform(val.begin(), val.end(), val_.begin(), [](size_t v) -> TypeWithCheck<size_t> { return size_t(v); });
+}
+
+ShapeTypeWithCheck::~ShapeTypeWithCheck() {}
+
+void ShapeTypeWithCheck::SetChecker(std::function<void()> checker) { checker_ = checker; }
+
+ShapeTypeWithCheck& ShapeTypeWithCheck::operator=(std::vector<size_t> val) {
+  val_.resize(val.size());
+  std::transform(val.begin(), val.end(), val_.begin(),
+                 [](size_t v) -> TypeWithCheck<size_t> { return TypeWithCheck<size_t>(v); });
+  if (checker_) {
+    checker_();
+  }
+  return *this;
+}
+
+TypeWithCheck<size_t>& ShapeTypeWithCheck::operator[](std::vector<size_t>::size_type index) {
+  val_[index].SetChecker(checker_);
+  return val_[index];
+}
+
+const TypeWithCheck<size_t>& ShapeTypeWithCheck::operator[](std::vector<size_t>::size_type index) const {
+  return val_[index];
+}
+
+ShapeTypeWithCheck::operator std::vector<size_t>() const {
+  std::vector<size_t> result(val_.size());
+  std::transform(val_.begin(), val_.end(), result.begin(), [](TypeWithCheck<size_t> v) -> size_t { return v; });
+  return result;
+}
+
+std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::begin() { return val_.begin(); }
+
+std::vector<TypeWithCheck<size_t>>::const_iterator ShapeTypeWithCheck::begin() const { return val_.begin(); }
+
+std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::end() { return val_.begin(); }
+
+std::vector<TypeWithCheck<size_t>>::const_iterator ShapeTypeWithCheck::end() const { return val_.begin(); }
+
+std::vector<size_t>::size_type ShapeTypeWithCheck::size() const { return val_.size(); }
+
+bool ShapeTypeWithCheck::empty() const { return val_.empty(); }
+
+void ShapeTypeWithCheck::resize(std::vector<size_t>::size_type count) {
+  val_.resize(count);
+  if (checker_) {
+    checker_();
+  }
+}
+
+void ShapeTypeWithCheck::resize(std::vector<size_t>::size_type count, const std::vector<size_t>::value_type& value) {
+  val_.resize(count, value);
+  if (checker_) {
+    checker_();
+  }
+}
+
+TypeWithCheck<size_t>& ShapeTypeWithCheck::back() { return val_.back(); }
+
+const TypeWithCheck<size_t>& ShapeTypeWithCheck::back() const { return val_.back(); }
+
+TypeWithCheck<size_t>& ShapeTypeWithCheck::front() { return val_.front(); }
+
+const TypeWithCheck<size_t>& ShapeTypeWithCheck::front() const { return val_.front(); }
+
+std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::erase(
+    std::vector<TypeWithCheck<size_t>>::iterator pos) {
+  auto result = val_.erase(pos);
+  if (checker_) {
+    checker_();
+  }
+  return result;
+}
+
+std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::insert(
+    std::vector<TypeWithCheck<size_t>>::const_iterator pos, const TypeWithCheck<size_t>& value) {
+  auto result = val_.insert(pos, value);
+  if (checker_) {
+    checker_();
+  }
+  return result;
+}
+
+bool ShapeTypeWithCheck::operator==(const ShapeTypeWithCheck& other) { return (val_ == other.val_); }
+
+Tensor::Tensor() { InitializeChecker(); }
+
 Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id, void* data_ptr)
     : location(location), device_id(device_id), dtype(dtype), shape(shape), data_ptr(data_ptr) {
-  if (shape.empty()) {
+  if (dtype == DataType::TYPE_INVALID) {
+    // For dummy tensor, with type TYPE_INVALID, checker is disabled.
+    return;
+  }
+
+  if (this->shape.empty()) {
     KLLM_THROW("Tensor could not be created with empty shape ");
   }
 
   if (data_ptr != nullptr) {
-    shared_buffer_ = true;
+    is_shared_buffer_ = true;
   } else {
     AllocateMemory();
   }
 
   reference_ = std::make_shared<int>(0);
+  max_buffer_size_ = GetTotalBytes();
+
+  InitializeChecker();
 }
 
 Tensor::~Tensor() {
   // Free underlying memory until no more tensor instances referenced.
   if (reference_.use_count() == 1) {
-    Reset();
+    checker_ = nullptr;
+    dtype.SetChecker(nullptr);
+    shape.SetChecker(nullptr);
+
+    FreeMemory();
+
+    location.Set(MemoryLocation::LOCATION_UNKNOWN);
+    device_id.Set(-1);
+
+    dtype = DataType::TYPE_INVALID;
+    shape.val_.clear();
   }
 }
 
 void Tensor::FreeMemory() {
-  if (data_ptr != nullptr && !shared_buffer_) {
+  if (data_ptr != nullptr && !is_shared_buffer_) {
     if (location == MemoryLocation::LOCATION_HOST) {
       HostFree(data_ptr);
     } else if (location == MemoryLocation::LOCATION_DEVICE) {
       SetDevice(device_id);
       Free(data_ptr);
     }
-    data_ptr = nullptr;
+    data_ptr.Set(nullptr);
   }
 }
 
 void Tensor::AllocateMemory() {
-  if (data_ptr == nullptr && !shared_buffer_) {
+  if (data_ptr == nullptr && !is_shared_buffer_) {
     size_t total_bytes = GetTotalBytes();
     if (location == MemoryLocation::LOCATION_HOST) {
-      HostAlloc(&data_ptr, total_bytes);
+      HostAlloc(&data_ptr.Get(), total_bytes);
     } else if (location == MemoryLocation::LOCATION_DEVICE) {
       SetDevice(device_id);
-      Malloc(&data_ptr, total_bytes);
+      Malloc(&data_ptr.Get(), total_bytes);
     }
   }
 }
 
-Status Tensor::Reset() {
-  FreeMemory();
+void Tensor::AssignMembers(const Tensor& other) {
+  location.Set(other.location.Get());
+  device_id.Set(other.device_id.Get());
+  data_ptr.Set(other.data_ptr.Get());
 
-  location = MemoryLocation::LOCATION_UNKNOWN;
-  device_id = -1;
-  dtype = DataType::TYPE_INVALID;
-  shape.clear();
+  dtype = other.dtype;
+  shape = other.shape;
+  data_format = other.data_format;
 
-  return Status();
+  is_shared_buffer_ = other.is_shared_buffer_;
+  reference_ = other.reference_;
+  max_buffer_size_ = other.max_buffer_size_;
+
+  // NOTE: Must bind current checker to new dtype & shape.
+  dtype.SetChecker(this->checker_);
+  shape.SetChecker(this->checker_);
+
+  scales = other.scales;
+  zeros = other.zeros;
+
+  g_idx = other.g_idx;
+  perm = other.perm;
+
+  input_scales = other.input_scales;
+  weight_scales = other.weight_scales;
 }
 
-Status Tensor::Clone(Tensor& new_tensor) {
-  if (data_ptr == nullptr) {
-    return Status(RET_INVALID_ARGUMENT, "Could not clone an empty tensor.");
-  }
+void Tensor::InitializeChecker() {
+  location.SetErrorMessage("The location could not be modified.");
 
-  if (new_tensor.data_ptr != nullptr) {
-    new_tensor.Reset();
-  }
+  checker_ = [this]() -> void {
+    DataType dtype_impl = DataType(this->dtype);
+    if (dtype_impl == DataType::TYPE_INVALID) {
+      return;
+    }
 
-  new_tensor.location = location;
-  new_tensor.device_id = device_id;
-  new_tensor.dtype = dtype;
-  new_tensor.shape = shape;
-
-  new_tensor.AllocateMemory();
-
-  size_t total_bytes = GetTotalBytes();
-  if (location == MemoryLocation::LOCATION_HOST) {
-    memcpy(new_tensor.data_ptr, data_ptr, total_bytes);
-  } else if (location == MemoryLocation::LOCATION_DEVICE) {
-    SetDevice(device_id);
-    Memcpy(&new_tensor.data_ptr, data_ptr, total_bytes, MEMCPY_DEVICE_TO_DEVICE);
-  }
-
-  return Status();
-}
-
-Status Tensor::Assign(void* buf, MemoryLocation from_location) {
-  static std::unordered_map<MemoryLocation, std::unordered_map<MemoryLocation, MemcpyKind>> memcpy_kinds = {
-      {MemoryLocation::LOCATION_HOST,
-       std::unordered_map<MemoryLocation, MemcpyKind>{
-           {MemoryLocation::LOCATION_HOST, MemcpyKind::MEMCPY_HOST_TO_HOST},
-           {MemoryLocation::LOCATION_DEVICE, MemcpyKind::MEMCPY_HOST_TO_DEVICE}}},
-      {MemoryLocation::LOCATION_DEVICE, std::unordered_map<MemoryLocation, MemcpyKind>{
-                                            {MemoryLocation::LOCATION_HOST, MemcpyKind::MEMCPY_DEVICE_TO_HOST},
-                                            {MemoryLocation::LOCATION_DEVICE, MemcpyKind::MEMCPY_DEVICE_TO_DEVICE},
-                                        }}};
-
-  if (location == MemoryLocation::LOCATION_DEVICE) {
-    SetDevice(device_id);
-  }
-
-  Memcpy(data_ptr, buf, GetTotalBytes(), memcpy_kinds[from_location][location]);
-  return Status();
-}
-
-Status Tensor::Assign(const Tensor& src_tensor) {
-  if (src_tensor.data_ptr == nullptr) {
-    return Status(RET_INVALID_ARGUMENT, "Could not assign from an empty tensor.");
-  }
-
-  // Free memory if memory size not matched, free memory only if not shared buffer.
-  if (data_ptr != nullptr && !shared_buffer_ &&
-      (location != src_tensor.location || GetTotalBytes() != src_tensor.GetTotalBytes())) {
-    FreeMemory();
-  }
-
-  location = src_tensor.location;
-  device_id = src_tensor.device_id;
-  dtype = src_tensor.dtype;
-  shape = src_tensor.shape;
-
-  if (data_ptr == nullptr && !shared_buffer_) {
-    AllocateMemory();
-  }
-
-  return Assign(src_tensor.data_ptr, src_tensor.location);
+    size_t bytes = GetTypeSize(dtype_impl);
+    std::vector<size_t> dims = this->shape;
+    for (auto dim : dims) {
+      bytes *= dim;
+    }
+    if (bytes > this->max_buffer_size_) {
+      KLLM_THROW(fmt::format("The tensor dtype {} and shape {} exceed max memory size {}.", dtype_impl,
+                             Vector2Str(dims), this->max_buffer_size_));
+    }
+  };
+  dtype.SetChecker(checker_);
+  shape.SetChecker(checker_);
 }
 
 size_t Tensor::GetElementNumber() const {
-  if (shape.empty()) {
+  if (shape.val_.empty()) {
     return 0;
   }
 
-  return std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>());
+  return std::accumulate(shape.val_.begin(), shape.val_.end(), static_cast<size_t>(1), std::multiplies<size_t>());
 }
 
-size_t Tensor::GetTotalBytes() const { return GetElementNumber() * GetTypeSize(dtype); }
+size_t Tensor::GetTotalBytes() const {
+  DataType dtype_impl = dtype;
+  return GetElementNumber() * GetTypeSize(dtype_impl);
+}
 
 std::string Tensor::GetLocationString() const {
   static const std::unordered_map<MemoryLocation, std::string> loc_to_string{
@@ -170,9 +336,10 @@ std::string Tensor::ToString() const {
       {TYPE_VOID, "VOID"},     {TYPE_POINTER, "POINTER"}, {TYPE_FP8_E5M2, "E5M2"},
   };
 
+  DataType dtype_impl = dtype;
   std::string loc_str = GetLocationString();
-  return FormatStr("Tensor[where=%s, dtype=%s, shape=%s]", loc_str.c_str(), dtype_to_string.at(dtype).c_str(),
-                   Vector2Str(shape).c_str());
+  return FormatStr("Tensor[where=%s, dtype=%s, shape=%s]", loc_str.c_str(), dtype_to_string.at(dtype_impl).c_str(),
+                   Vector2Str(shape.val_).c_str());
 }
 
 std::string GetNumpyType(DataType dtype) {
@@ -181,7 +348,9 @@ std::string GetNumpyType(DataType dtype) {
       {TYPE_UINT32, "u4"}, {TYPE_UINT64, "u8"},   {TYPE_POINTER, "u8"}, {TYPE_INT8, "i1"},  {TYPE_INT16, "i2"},
       {TYPE_INT32, "i4"},  {TYPE_INT64, "i8"},    {TYPE_FP16, "f2"},    {TYPE_BF16, "f4"},  {TYPE_FP32, "f4"},
       {TYPE_FP64, "f8"},   {TYPE_FP8_E4M3, "f4"}, {TYPE_FP8_E5M2, "f4"}};
-  return type_map.count(dtype) ? type_map.at(dtype) : "x";
+
+  DataType dtype_impl = dtype;
+  return type_map.count(dtype_impl) ? type_map.at(dtype_impl) : "x";
 }
 
 bool Tensor::Equal(const Tensor& other) const {
@@ -280,7 +449,9 @@ void Tensor::Fill(float f) {
   DeviceSynchronize();
   int device_rank;
   GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
-  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype));
+
+  DataType dtype_impl = dtype;
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype_impl));
   void* tensor_data_ptr = GetPtr<void>();
   torch::Tensor cast_tensor = torch::from_blob(tensor_data_ptr, {static_cast<int64_t>(GetElementNumber())}, options);
   cast_tensor.fill_(f);
@@ -303,7 +474,8 @@ void Tensor::AssignFromVector(const std::vector<float>& f_vector) {
       torch::from_blob(const_cast<float*>(f_vector.data()), {static_cast<int64_t>(f_vector.size())}, torch::kFloat32);
 
   // 创建目标GPU Tensor的options
-  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype));
+  DataType dtype_impl = dtype;
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype_impl));
 
   // 将数据拷贝到GPU Tensor
   void* tensor_data_ptr = GetPtr<void>();
@@ -316,12 +488,15 @@ void Tensor::AssignFromVector(const std::vector<float>& f_vector) {
 void Tensor::Print(const std::string& name) const {
   std::vector<float> cpu_fp32_data(GetElementNumber());
   DeviceSynchronize();
-  CastToFloat32Cpu(GetPtr<void>(), GetElementNumber(), dtype, location, reinterpret_cast<void*>(cpu_fp32_data.data()));
-  if (shape.size() != 2) {
-    KLLM_LOG_DEBUG << "Tensor::Print shape(" << shape << ") not support now";
+
+  DataType dtype_impl = dtype;
+  CastToFloat32Cpu(GetPtr<void>(), GetElementNumber(), dtype_impl, location,
+                   reinterpret_cast<void*>(cpu_fp32_data.data()));
+  if (shape.val_.size() != 2) {
+    KLLM_LOG_DEBUG << "Tensor::Print shape(" << shape.val_ << ") not support now";
     return;
   }
-  const size_t row = shape[0], col = shape[1];
+  const size_t row = shape.val_[0], col = shape.val_[1];
   bool row_skip = false, col_skip = false;
   std::string result = ToString();
   result += ", name = <" + name + "> data: \n";
@@ -366,11 +541,13 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
   }
   DeviceSynchronize();
   Memcpy(cpu_data, tensor_data_ptr, total_size, memcpy_type);
-  if (dtype == TYPE_BF16 || dtype == TYPE_FP8_E4M3 || dtype == TYPE_FP8_E5M2) {
+
+  DataType dtype_impl = dtype;
+  if (dtype_impl == TYPE_BF16 || dtype_impl == TYPE_FP8_E4M3 || dtype_impl == TYPE_FP8_E5M2) {
     total_size = GetElementNumber() * sizeof(float);
     cpu_fp32_data = malloc(total_size);
 
-    CastToFloat32Cpu(tensor_data_ptr, GetElementNumber(), dtype, location, cpu_fp32_data);
+    CastToFloat32Cpu(tensor_data_ptr, GetElementNumber(), dtype_impl, location, cpu_fp32_data);
     free(cpu_data);
     cpu_data = cpu_fp32_data;
   }
@@ -393,10 +570,10 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
   file.write(reinterpret_cast<const char*>(&major_version), sizeof(uint8_t));
   file.write(reinterpret_cast<const char*>(&minor_version), sizeof(uint8_t));
   std::stringstream header_stream;
-  header_stream << "{'descr': '" << GetNumpyType(dtype) << "', 'fortran_order': False, 'shape': (";
-  for (size_t i = 0; i < shape.size(); ++i) {
-    header_stream << shape[i];
-    if (shape.size() == 1 || i < shape.size() - 1) {
+  header_stream << "{'descr': '" << GetNumpyType(dtype_impl) << "', 'fortran_order': False, 'shape': (";
+  for (size_t i = 0; i < shape.val_.size(); ++i) {
+    header_stream << shape.val_[i];
+    if (shape.val_.size() == 1 || i < shape.val_.size() - 1) {
       header_stream << ",";
     }
   }
@@ -415,7 +592,7 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
   // Tensor Data
   file.write(reinterpret_cast<const char*>(cpu_data), total_size);
   file.close();
-  if (dtype == TYPE_BF16 || dtype == TYPE_FP8_E4M3 || dtype == TYPE_FP8_E5M2) {
+  if (dtype_impl == TYPE_BF16 || dtype_impl == TYPE_FP8_E4M3 || dtype_impl == TYPE_FP8_E5M2) {
     free(cpu_fp32_data);
   } else {
     free(cpu_data);
@@ -437,7 +614,8 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
   const size_t file_elems_num =
       std::accumulate(file_data_shape.begin(), file_data_shape.end(), 1, std::multiplies<size_t>());
 
-  size_t data_size = file_elems_num * GetTypeSize(dtype);
+  DataType dtype_impl = dtype;
+  size_t data_size = file_elems_num * GetTypeSize(dtype_impl);
 
   if (data_size > GetTotalBytes()) {
     KLLM_THROW(fmt::format("LoadFromFile {} {} Bytes is more than tensor's total {} Bytes.", file_path, data_size,
@@ -445,7 +623,7 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
   }
 
   void* file_host_data_ptr = malloc(data_size);
-  size_t n_elems = fread(file_host_data_ptr, GetTypeSize(dtype), file_elems_num, f_ptr);
+  size_t n_elems = fread(file_host_data_ptr, GetTypeSize(dtype_impl), file_elems_num, f_ptr);
   if (n_elems != file_elems_num) {
     KLLM_THROW(fmt::format("LoadFromFile {} to tensor failed.", file_path));
   }

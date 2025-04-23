@@ -36,7 +36,7 @@ CommonModel<T>::~CommonModel() {}
 
 template <typename T>
 void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight) {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
 
   prefix_caching_enabled_ = Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled();
   speculative_decoding_enabled_ = Singleton<Environment>::GetInstance()->IsSpeculativeDecodingEnabled();
@@ -126,7 +126,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
 template <typename T>
 float* CommonModel<T>::GetLogitsPtr() {
-  GetBlockManager()->SetDeviceId(rank_);
+  SetDevice(rank_);
   return ((Tensor)forwarding_context_.model_output_->logits_tensor).GetPtr<float>();
 }
 

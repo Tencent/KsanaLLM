@@ -9,6 +9,7 @@ namespace ksana_llm {
 
 size_t GetTypeSize(DataType dtype) {
   static const std::unordered_map<DataType, size_t> type_map{
+      {TYPE_INVALID, 0},
       {TYPE_BOOL, sizeof(bool)},
       {TYPE_BYTES, sizeof(char)},
       {TYPE_UINT8, sizeof(uint8_t)},
@@ -28,7 +29,8 @@ size_t GetTypeSize(DataType dtype) {
       {TYPE_FP8_E4M3, sizeof(__nv_fp8_e4m3)},
       {TYPE_FP8_E5M2, sizeof(__nv_fp8_e5m2)},
 #else
-      {TYPE_FP8_E4M3, sizeof(uint8_t)}, {TYPE_FP8_E5M2, sizeof(uint8_t)},
+      {TYPE_FP8_E4M3, sizeof(uint8_t)},
+      {TYPE_FP8_E5M2, sizeof(uint8_t)},
 #endif
   };
   return type_map.at(dtype);

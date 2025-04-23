@@ -68,9 +68,8 @@ Status BatchManager::Enqueue(std::shared_ptr<Request> &req) {
     std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
     infer_request_group.push_back(infer_req);
     infer_req->kv_cache_blocks.resize(context_->GetTensorParallelSize());
-    infer_req->block_token_num = GetBlockManager()->GetBlockTokenNum();
+    infer_req->block_token_num = Singleton<Environment>::GetInstance()->GetBlockTokenNum();
     infer_req->model_instance = model_instance;
-    infer_req->pad_id = model_instance->GetModelConfig().pad_id;
     infer_req->infer_stage = InferStage::STAGE_CONTEXT;
     infer_req->step = 0;
     infer_req->kv_cached_token_num = 0;
@@ -114,7 +113,7 @@ Status BatchManager::WaitAllDone() { return Status(); }
 Status BatchManager::MainProcess() {
   // Get block related information from device 0.
   // All devices have the same number of blocks.
-  GetBlockManager()->SetDeviceId(0);
+  SetDevice(0);
 
   while (!terminated_) {
     std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule();
@@ -230,7 +229,7 @@ Status BatchManager::MainProcess() {
 }
 
 Status BatchManager::WorkerProcess() {
-  GetBlockManager()->SetDeviceId(0);
+  SetDevice(0);
 
   while (!terminated_) {
     KLLM_LOG_DEBUG << "Wait schedule_output from upstream node.";

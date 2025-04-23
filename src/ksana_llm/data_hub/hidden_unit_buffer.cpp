@@ -5,6 +5,7 @@
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
 
 #include "ksana_llm/utils/device_types.h"
+#include "ksana_llm/utils/device_utils.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/singleton.h"
@@ -41,7 +42,7 @@ Status HiddenUnitBufferPool::ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* h
 #endif
 
   for (size_t i = 0; i < hidden_unit_host->tensor_parallel; ++i) {
-    GetBlockManager()->SetDeviceId(i);
+    SetDevice(i);
     if (buffer_bytes > 0) {
       Memcpy(hidden_unit_dev->tensors[i].GetPtr<void>(), hidden_unit_host->data, buffer_bytes, MEMCPY_HOST_TO_DEVICE);
       hidden_unit_dev->tensors[i].shape = buffer_shape;
@@ -91,7 +92,7 @@ Status HiddenUnitBufferPool::ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hid
       hidden_unit_host->prefill_shape_dims[0] * hidden_unit_host->prefill_shape_dims[1] * GetTypeSize(weight_type_);
 #endif
   for (size_t i = 0; i < hidden_unit_dev->tensors.size(); ++i) {
-    GetBlockManager()->SetDeviceId(i);
+    SetDevice(i);
     if (buffer_bytes > 0) {
       Memcpy(hidden_unit_host->data, hidden_unit_dev->tensors[i].GetPtr<void>(), buffer_bytes, MEMCPY_DEVICE_TO_HOST);
     }
@@ -149,7 +150,7 @@ Status HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBu
   hidden_unit_buffer->prefill_tensors.resize(tensor_para_size_);
 #endif
   for (int rank = 0; rank < tensor_para_size_; ++rank) {
-    GetBlockManager()->SetDeviceId(rank);
+    SetDevice(rank);
     hidden_unit_buffer->tensors[rank] =
         Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_}, rank);
 #ifdef ENABLE_ACL
@@ -166,8 +167,8 @@ Status HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBu
   hidden_unit_buffer->pipeline_para_comm_type = pipeline_para_comm_type_;
 
   KLLM_LOG_DEBUG << "HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffe, shape:"
-                 << Vector2Str(hidden_unit_buffer->tensors[0].shape) << ", max_token_num:" << max_token_num_
-                 << ", hidden_unit_size:" << hidden_unit_size_
+                 << Vector2Str(std::vector<size_t>(hidden_unit_buffer->tensors[0].shape))
+                 << ", max_token_num:" << max_token_num_ << ", hidden_unit_size:" << hidden_unit_size_
                  << ", Pipeline Parallel Communication Type: " << static_cast<int32_t>(pipeline_para_comm_type_);
 
   return Status();

@@ -35,17 +35,17 @@ Status AddLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
   reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
       ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
   atb_op_executor_.ResetVariantPack();
-  atb_op_executor_.SetInputTensor(a_ptr, a.shape, static_cast<aclDataType>(a.dtype));
+  atb_op_executor_.SetInputTensor(a_ptr, a.shape, static_cast<aclDataType>(DataType(a.dtype)));
 
   // only bias and decode scenarios are involved, a more accurate broadcast check is required in the future.
   if (a.shape.size() == b.shape.size()) {
-    atb_op_executor_.SetInputTensor(b_ptr, b.shape, static_cast<aclDataType>(b.dtype));
+    atb_op_executor_.SetInputTensor(b_ptr, b.shape, static_cast<aclDataType>(DataType(b.dtype)));
   } else {
     const std::vector<size_t> reshape({b.shape[0], b.GetElementNumber() / b.shape[0]});
-    atb_op_executor_.SetInputTensor(b_ptr, reshape, static_cast<aclDataType>(b.dtype));
+    atb_op_executor_.SetInputTensor(b_ptr, reshape, static_cast<aclDataType>(DataType(b.dtype)));
   }
 
-  atb_op_executor_.SetOutputTensor(out_ptr, output.shape, static_cast<aclDataType>(output.dtype));
+  atb_op_executor_.SetOutputTensor(out_ptr, output.shape, static_cast<aclDataType>(DataType(output.dtype)));
   atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
 
   return Status();

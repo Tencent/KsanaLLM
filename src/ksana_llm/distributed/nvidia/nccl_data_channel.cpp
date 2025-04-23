@@ -8,6 +8,7 @@
 #include <ios>
 
 #include "ksana_llm/data_hub/data_hub.h"
+#include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {

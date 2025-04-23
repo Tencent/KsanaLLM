@@ -25,8 +25,11 @@ class BatchSchedulerEnvironmentSimulatorTest : public testing::Test {
     block_manager_config.device_allocator_config.block_token_num = 6;
     device_num = 2;
 
+    std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group =
+        std::make_shared<FakedBlockAllocatorGroup>(block_manager_config, device_num);
+
     // 使用配置创建一个 BlockManagerSimulator 对象
-    env_simulator = new BatchSchedulerEnvironmentSimulator(block_manager_config, device_num);
+    env_simulator = new BatchSchedulerEnvironmentSimulator(block_manager_config, device_num, block_allocator_group);
     KLLM_LOG_INFO << "Simulator start";
   }
 
@@ -47,8 +50,7 @@ class BatchSchedulerEnvironmentSimulatorTest : public testing::Test {
                          FormatStr("req->kv_cache_blocks.size()=%d", req->kv_cache_blocks.size()));
     for (int i = 0; i < device_num; i++) {
       std::vector<int> blocks;
-      GetBlockManager()->SetDeviceId(i);
-      GetBlockManager()->AllocateBlocks(total_block_num, blocks);
+      env_simulator->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(i)->AllocateBlocks(total_block_num, blocks);
       req->kv_cache_blocks[i].insert(req->kv_cache_blocks[i].end(), blocks.begin(), blocks.end());
       KLLM_LOG_INFO << "req " << req->req_id << ", kv_cache_blocks[" << i
                     << "].size()=" << req->kv_cache_blocks[i].size();
@@ -254,8 +256,7 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
             std::vector<int> blocks_to_drop(prefix_block_num_);
             std::copy(req->kv_cache_blocks[device_id].begin(),
                       req->kv_cache_blocks[device_id].begin() + prefix_block_num_, blocks_to_drop.begin());
-            GetBlockManager()->SetDeviceId(device_id);
-            GetBlockManager()->FreeBlocks(blocks_to_drop);
+            env_simulator_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(device_id)->FreeBlocks(blocks_to_drop);
           }
           FillPrefixCacheBlocks(req);
         }
@@ -344,16 +345,15 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
       std::vector<int> free_blocks(kv_cache_blocks[device_id].size() - prefix_block_num_);
       std::copy(kv_cache_blocks[device_id].begin() + prefix_block_num_, kv_cache_blocks[device_id].end(),
                 free_blocks.begin());
-      GetBlockManager()->SetDeviceId(device_id);
-      GetBlockManager()->FreeBlocks(free_blocks);
+      env_simulator_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(device_id)->FreeBlocks(free_blocks);
     }
   }
 
   void PreparePrefixCacheBlocks() {
     for (int device_id = 0; device_id < tp_num_; device_id++) {
-      GetBlockManager()->SetDeviceId(device_id);
       std::vector<int> prefix_cache_block_tmp;
-      GetBlockManager()->AllocateBlocks(prefix_block_num_, prefix_cache_block_tmp);
+      env_simulator_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(device_id)->AllocateBlocks(
+          prefix_block_num_, prefix_cache_block_tmp);
       prefix_cache_blocks_.emplace_back(std::move(prefix_cache_block_tmp));
     }
     KLLM_LOG_INFO << "set prefix_cache_blocks =" << KvCaches2Str(prefix_cache_blocks_);
@@ -384,8 +384,8 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
         (req->output_tokens.size() + block_token_num_ - 1) / block_token_num_ - kv_cache_blocks[0].size();
     for (int i = 0; i < tp_num_; i++) {
       std::vector<int> new_blocks;
-      GetBlockManager()->SetDeviceId(i);
-      GetBlockManager()->AllocateBlocks(adding_block_num, new_blocks);
+      env_simulator_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(i)->AllocateBlocks(adding_block_num,
+                                                                                           new_blocks);
       kv_cache_blocks[i].insert(kv_cache_blocks[i].end(), new_blocks.begin(), new_blocks.end());
     }
     KLLM_LOG_DEBUG << "AdjustRequestKvCache, req_id= " << req->req_id

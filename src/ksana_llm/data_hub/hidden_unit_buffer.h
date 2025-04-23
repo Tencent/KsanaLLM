@@ -9,6 +9,7 @@
 
 #include "ksana_llm/distributed/raw_packet.h"
 #include "ksana_llm/utils/blocking_queue.h"
+#include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
 #include "ksana_llm/utils/waiter.h"

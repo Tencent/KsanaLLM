@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "ksana_llm/cache_manager/cache_manager_interface.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/utils/request.h"
 
@@ -93,6 +94,8 @@ struct ForwardRequest {
   uint64_t timestamp_in_ms;
 
   std::shared_ptr<std::unordered_map<std::string, std::string>> req_ctx;
+
+  std::shared_ptr<CacheManagerInterface> cache_manager;
 
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
   // NOTE(xingjinglu)When ENABLE_CUDA, if enable_blocked_multi_token_fowarding_kv is true, it

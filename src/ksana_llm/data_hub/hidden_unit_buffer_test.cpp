@@ -17,7 +17,6 @@
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
 
-#include "ksana_llm/helpers/block_manager_test_helper.h"
 #include "ksana_llm/helpers/environment_test_helper.h"
 
 #ifdef ENABLE_TOPS
@@ -31,7 +30,6 @@ class HiddenUnitBufferTest : public testing::Test {
   void SetUp() override {
     std::string config_file = GetTestConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
-    InitTestBlockManager(Singleton<Environment>::GetInstance().get());
   }
 
   void TearDown() override {}

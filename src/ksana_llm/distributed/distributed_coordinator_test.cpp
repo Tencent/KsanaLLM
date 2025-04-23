@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "ksana_llm/distributed/distributed_coordinator.h"
-#include "ksana_llm/distributed/distributed_test_helper.h"
 #include "ksana_llm/distributed/packet_util.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_utils.h"
@@ -27,7 +26,6 @@
 #include "ksana_llm/utils/status.h"
 #include "test.h"
 
-#include "ksana_llm/helpers/block_manager_test_helper.h"
 #include "ksana_llm/helpers/environment_test_helper.h"
 
 using namespace ksana_llm;
@@ -51,6 +49,20 @@ class DistributedCoordinatorTest : public testing::Test {
     master_env_->ParseConfig(config_file);
     worker_env_->ParseConfig(config_file);
 
+    BlockManagerConfig master_block_manager_config;
+    master_env_->InitializeBlockManagerConfig();
+    master_env_->GetBlockManagerConfig(master_block_manager_config);
+    master_block_manager_config.device_allocator_config.blocks_num = 10;
+    master_block_manager_config.host_allocator_config.blocks_num = 8;
+    master_env_->SetBlockManagerConfig(master_block_manager_config);
+
+    BlockManagerConfig worker_block_manager_config;
+    worker_env_->InitializeBlockManagerConfig();
+    worker_env_->GetBlockManagerConfig(worker_block_manager_config);
+    worker_block_manager_config.device_allocator_config.blocks_num = 6;
+    worker_block_manager_config.host_allocator_config.blocks_num = 4;
+    worker_env_->SetBlockManagerConfig(worker_block_manager_config);
+
     // default config.
     PipelineConfig default_pipeline_config;
     Singleton<Environment>::GetInstance()->GetPipelineConfig(default_pipeline_config);
@@ -66,7 +78,7 @@ class DistributedCoordinatorTest : public testing::Test {
 
     int master_tp_para = master_env_->GetTensorParallelSize();
     Singleton<Environment>::GetInstance()->SetPipelineConfig(master_pipeline_config);
-    master_context_ = std::make_shared<Context>(master_tp_para, 1);
+    master_context_ = std::make_shared<Context>(master_tp_para);
 
     // Set worker config.
     PipelineConfig worker_pipeline_config;
@@ -79,13 +91,10 @@ class DistributedCoordinatorTest : public testing::Test {
 
     int worker_tp_para = worker_env_->GetTensorParallelSize();
     Singleton<Environment>::GetInstance()->SetPipelineConfig(worker_pipeline_config);
-    worker_context_ = std::make_shared<Context>(worker_tp_para, 1);
+    worker_context_ = std::make_shared<Context>(worker_tp_para);
 
     // Restore pipeline config.
     Singleton<Environment>::GetInstance()->SetPipelineConfig(default_pipeline_config);
-
-    // Set block manager.
-    InitTestBlockManager(Singleton<Environment>::GetInstance().get());
 
     // Must initialized before create data channel instance.
     master_hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();
@@ -156,18 +165,12 @@ class DistributedCoordinatorTest : public testing::Test {
 };
 
 TEST_F(DistributedCoordinatorTest, TestDistributedCoordinator) {
-  FakedTestBlockManager* test_block_manager = new FakedTestBlockManager();
-  SetBlockManager(test_block_manager);
-
   // Check context.
   EXPECT_TRUE(master_context_->IsChief() == true);
   EXPECT_TRUE(worker_context_->IsChief() == false);
 
   // master node.
   auto master_fn = [&]() {
-    // Set block num for master.
-    test_block_manager->SetBlockNumber(10, 8);
-
     master_distributed_coordinator_->InitializeCluster();
     master_distributed_coordinator_->SynchronizeNodeLayers();
     master_distributed_coordinator_->SynchronizeCacheBlockNum();
@@ -177,9 +180,6 @@ TEST_F(DistributedCoordinatorTest, TestDistributedCoordinator) {
 
   // worker node.
   auto worker_fn = [&]() {
-    // Set block num for worker.
-    test_block_manager->SetBlockNumber(6, 4);
-
     worker_distributed_coordinator_->InitializeCluster();
     worker_distributed_coordinator_->SynchronizeNodeLayers();
     worker_distributed_coordinator_->SynchronizeCacheBlockNum();

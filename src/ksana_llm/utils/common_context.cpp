@@ -14,15 +14,9 @@
 namespace ksana_llm {
 
 template <int T>
-ContextT<T>::ContextT(const int tensor_parallel_size, const int pipeline_parallel_size)
-    : tensor_parallel_size_(tensor_parallel_size), pipeline_parallel_size_(pipeline_parallel_size) {
-  if (pipeline_parallel_size_ != 1) {
-    KLLM_THROW(fmt::format("Only support pipeline_parallel_size == 1. Current pipeline_parallel_size_ is: {}",
-                           pipeline_parallel_size_));
-  }
-
+ContextT<T>::ContextT(const int tensor_parallel_size) : tensor_parallel_size_(tensor_parallel_size) {
   GetDeviceCount(&device_num_);
-  if (device_num_ < tensor_parallel_size_ * pipeline_parallel_size_) {
+  if (device_num_ < tensor_parallel_size_) {
     KLLM_THROW(fmt::format("{} tensor_parallel_size should not bigger than devices num: {}", tensor_parallel_size_,
                            device_num_));
   }

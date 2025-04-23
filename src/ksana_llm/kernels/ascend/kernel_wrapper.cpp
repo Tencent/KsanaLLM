@@ -33,11 +33,13 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
     atb::Operation* cast_op = new llm_kernels::ascend::CastOperation(
         fmt::format("Cast{}To{}Inplace", GetTypeString(tensor.dtype), GetTypeString(target_dtype)), cast_param);
     atb_cast_op_executor.SetOperation(cast_op);
-    int32_t rank = GetBlockManager()->GetDeviceId();
+    int32_t rank;
+    GetDevice(&rank);
     reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
     Tensor tmp_tensor(MemoryLocation::LOCATION_DEVICE, target_dtype, tensor.shape, rank);
     atb_cast_op_executor.ResetVariantPack();
-    atb_cast_op_executor.SetInputTensor(tensor.GetPtr<void>(), tensor.shape, static_cast<aclDataType>(tensor.dtype));
+    atb_cast_op_executor.SetInputTensor(tensor.GetPtr<void>(), tensor.shape,
+                                        static_cast<aclDataType>(DataType(tensor.dtype)));
     atb_cast_op_executor.SetOutputTensor(tmp_tensor.GetPtr<void>(), tensor.shape,
                                          static_cast<aclDataType>(target_dtype));
     atb_cast_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
@@ -62,16 +64,17 @@ Status Permute(Tensor& input_tensor, Tensor& output_tensor, const std::vector<si
     output_shape[i] = input_shape[permutation[i]];
   }
   llm_kernels::utils::ATBOperationExecutor atb_op_executor;
-  int32_t rank = GetBlockManager()->GetDeviceId();
+  int32_t rank;
+  GetDevice(&rank);
   atb_op_executor.Init(rank, param);
   output_tensor.dtype = input_tensor.dtype;
   output_tensor.shape = output_shape;
   reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
   atb_op_executor.ResetVariantPack();
   atb_op_executor.SetInputTensor(input_tensor.GetPtr<void>(), input_tensor.shape,
-                                 static_cast<aclDataType>(input_tensor.dtype));
+                                 static_cast<aclDataType>(DataType(input_tensor.dtype)));
   atb_op_executor.SetOutputTensor(output_tensor.GetPtr<void>(), output_tensor.shape,
-                                  static_cast<aclDataType>(output_tensor.dtype));
+                                  static_cast<aclDataType>(DataType(output_tensor.dtype)));
   atb_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
   StreamSynchronize(stream);
   return Status();
@@ -120,7 +123,8 @@ template <typename T>
 Status ArgMax(const T* input, const int32_t batch_size, const int32_t vocab_size, uint32_t* result, Stream& stream,
               void* buffer_ptr) {
   if (std::is_same<T, float>::value) {
-    int32_t rank = GetBlockManager()->GetDeviceId();
+    int32_t rank;
+    GetDevice(&rank);
     reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
     ArgMaxATBExecutor<T>* arg_max_atb_executor_ptr = reinterpret_cast<ArgMaxATBExecutor<T>*>(buffer_ptr);
     return arg_max_atb_executor_ptr->Run(rank, input, batch_size, vocab_size, result, stream);

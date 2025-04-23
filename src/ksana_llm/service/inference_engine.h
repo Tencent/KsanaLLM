@@ -5,7 +5,6 @@
 
 #include <memory>
 #include "ksana_llm/batch_manager/batch_manager.h"
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/cache_manager/cache_manager_interface.h"
 #include "ksana_llm/distributed/distributed_coordinator.h"
 #include "ksana_llm/runtime/llm_runtime.h"
@@ -59,9 +58,6 @@ class InferenceEngine {
 
   // Used for pipeline mode.
   std::shared_ptr<DistributedCoordinator> distributed_coordinator_ = nullptr;
-
-  // The global block manager.
-  BlockManager *block_manager_ = nullptr;
 
   // The batch manager for the whole inference.
   std::unique_ptr<BatchManager> batch_manager_ = nullptr;

@@ -9,7 +9,6 @@ include_directories(
 
 add_subdirectory(batch_manager)
 add_subdirectory(batch_scheduler)
-add_subdirectory(block_manager)
 add_subdirectory(cache_manager)
 add_subdirectory(distributed)
 add_subdirectory(endpoints)
@@ -44,7 +43,6 @@ target_link_libraries(ksana_llm_libs INTERFACE
   data_hub
   batch_manager
   batch_scheduler
-  block_manager
   cache_manager
   distributed
   runtime

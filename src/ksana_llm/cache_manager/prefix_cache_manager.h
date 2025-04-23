@@ -85,11 +85,14 @@ struct PrefixCachedRequest {
 class PrefixCacheManager : public CacheManagerInterface,
                            public BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest> {
  public:
-  explicit PrefixCacheManager(const CacheManagerConfig& cache_manager_config);
+  explicit PrefixCacheManager(const CacheManagerConfig& cache_manager_config,
+                              std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group = nullptr);
   virtual ~PrefixCacheManager();
 
   // Initialize all the memory blocks.
   void InitializeCachedBlocks();
+
+  std::shared_ptr<BlockAllocatorGroupInterface> GetBlockAllocatorGroup() const;
 
   // Get block number that not usable now, but will be usable in future.
   // That is, the blocks used by swapout, but not merged yet.

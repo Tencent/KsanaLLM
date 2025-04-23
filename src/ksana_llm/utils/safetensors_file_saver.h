@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/tensor.h"
 

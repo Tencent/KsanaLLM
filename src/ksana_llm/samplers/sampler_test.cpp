@@ -4,7 +4,6 @@
 
 #include <cstdlib>
 
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "tests/test.h"
 
@@ -23,7 +22,7 @@ class SamplerTest : public testing::Test {
 
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -36,8 +35,6 @@ class SamplerTest : public testing::Test {
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();
     env->GetBlockManagerConfig(block_manager_config);
-    block_manager_ = new BlockManager(block_manager_config, context_);
-    SetBlockManager(block_manager_);
 
     vocab_size_ = model_config_.vocab_size;
     // logits_buf.shape = [max_batch_size, vocab_size]
@@ -65,7 +62,6 @@ class SamplerTest : public testing::Test {
   void TearDown() override {
     Free(logits_buf_);
     sampler_.reset();
-    delete block_manager_;
   }
 
   SamplingRequest GetSamlingRequest() {
@@ -113,7 +109,6 @@ class SamplerTest : public testing::Test {
   int device_id_ = 0;
   std::shared_ptr<Context> context_{nullptr};
   std::shared_ptr<DerivedSampler> sampler_{nullptr};
-  BlockManager *block_manager_ = nullptr;
   int vocab_size_;
   int max_batch_size_ = 4;
 

@@ -14,15 +14,16 @@
 
 namespace ksana_llm {
 
-DirectCacheManager::DirectCacheManager(const CacheManagerConfig& cache_manager_config)
-    : BaseCacheManager<DirectCachedBlock, DirectCachedRequest>(cache_manager_config) {
+DirectCacheManager::DirectCacheManager(const CacheManagerConfig& cache_manager_config,
+                                       std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group)
+    : BaseCacheManager<DirectCachedBlock, DirectCachedRequest>(cache_manager_config, block_allocator_group) {
   cache_manager_config_ = cache_manager_config;
 }
 
 DirectCacheManager::~DirectCacheManager() { KLLM_LOG_DEBUG << "DirectCacheManager destroyed."; }
 
 void DirectCacheManager::InitializeCachedBlocks() {
-  size_t total_device_block_num = GetBlockManager()->GetDeviceFreeBlockNumber();
+  size_t total_device_block_num = block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber();
 
   for (size_t i = 0; i < total_device_block_num; ++i) {
     DirectCachedBlock* cached_block = CreateCachedBlock(i);
@@ -30,15 +31,18 @@ void DirectCacheManager::InitializeCachedBlocks() {
     // allocate memory block on every device.
     for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
       std::vector<int> blocks;
-      GetBlockManager()->SetDeviceId(j);
-      GetBlockManager()->AllocateBlocks(1, blocks);
+      block_allocator_group_->GetDeviceBlockAllocator(j)->AllocateBlocks(1, blocks);
       cached_block->memory_block_ids[j] = blocks[0];
     }
     free_cached_blocks_.push(cached_block);
   }
   KLLM_LOG_DEBUG << "DirectCacheManager initialized, device num:" << cache_manager_config_.tensor_para_size
                  << ", device block num:" << free_cached_blocks_.size()
-                 << ", host block num:" << GetBlockManager()->GetHostFreeBlockNumber();
+                 << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
+}
+
+std::shared_ptr<BlockAllocatorGroupInterface> DirectCacheManager::GetBlockAllocatorGroup() const {
+  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::GetBlockAllocatorGroup();
 }
 
 size_t DirectCacheManager::GetFutureFreeBlockNumber() {
@@ -223,17 +227,19 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 
   free_block_num = 0;
   swapped_block_num = dev_swapout_blocks.size();
-  if (GetBlockManager()->GetHostFreeBlockNumber() < cache_manager_config_.tensor_para_size * swapped_block_num) {
+  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() <
+      cache_manager_config_.tensor_para_size * swapped_block_num) {
     return Status(RET_OUT_OF_DEVICE_EMORY,
                   FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
                             cache_manager_config_.tensor_para_size * swapped_block_num,
-                            GetBlockManager()->GetHostFreeBlockNumber()));
+                            block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
   std::vector<DirectCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     DirectCachedBlock* cached_block = CreateEmptyCachedBlock();
-    GetBlockManager()->AllocateHostBlocks(cache_manager_config_.tensor_para_size, cached_block->memory_block_ids);
+    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(cache_manager_config_.tensor_para_size,
+                                                                    cached_block->memory_block_ids);
     host_swapout_blocks.push_back(cached_block);
 
     // Append new cached block to buffer list.
@@ -368,7 +374,7 @@ void DirectCacheManager::DestroySwappedRequest(int64_t req_id) {
 
   DirectCachedRequest* cached_request = it->second.get();
   for (DirectCachedBlock* cb : cached_request->cached_blocks) {
-    GetBlockManager()->FreeHostBlocks(cb->memory_block_ids);
+    block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(cb->memory_block_ids);
     delete cb;
   }
 

@@ -22,8 +22,7 @@ Status SamplingConfig::VerifyArgs() {
   if (topk < 1 || topk > 1024) {
     return Status(RET_INVALID_ARGUMENT, fmt::format("topk should be between 1 and 1024, but {} was provided", topk));
   }
-  if ((encoder_no_repeat_ngram_size > 0)
-      + (decoder_no_repeat_ngram_size > 0) + (no_repeat_ngram_size > 0) > 1) {
+  if ((encoder_no_repeat_ngram_size > 0) + (decoder_no_repeat_ngram_size > 0) + (no_repeat_ngram_size > 0) > 1) {
     return Status(RET_INVALID_ARGUMENT,
                   "no_repeat_ngram_size/encoder_no_repeat_ngram_size/decoder_no_repeat_ngram_size"
                   " can not be used at the same time");
@@ -44,7 +43,6 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
                             1)),
       beam_search_group(),
       output_tokens(std::get<0>(output_group[0])),
-      padded_size(0),
       logprobs(std::get<1>(output_group[0])),
       sampling_config(ksana_python_input->sampling_config),
       waiter(nullptr),
@@ -80,7 +78,7 @@ KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
   finish_status = req->finish_status;
   input_tokens = req->input_tokens;
   for (const auto& [output, req_logprobs, total_score] : req->output_group) {
-    std::vector<int> req_output = {output.begin() + input_tokens.size() + req->padded_size, output.end()};
+    std::vector<int> req_output = {output.begin() + input_tokens.size(), output.end()};
     output_tokens.emplace_back(req_output);
     if (req->sampling_config.logprobs_num > 0) {
       logprobs.emplace_back(req_logprobs);

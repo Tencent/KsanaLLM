@@ -26,8 +26,7 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
 
   KLLM_LOG_DEBUG << "TopkSampling workspace_size_ " << workspace_size_;
 
-  GetBlockManager()->AllocateContiguous(workspace_size_ + sizeof(uint64_t) * max_batch_size, workspace_block_id_);
-  GetBlockManager()->GetContiguousPtr(workspace_block_id_, workspace_);
+  Malloc(&workspace_, workspace_size_ + sizeof(uint64_t) * max_batch_size);
   std::random_device rd;
   std::mt19937_64 gen(rd());
   std::uniform_int_distribution<uint64_t> dis;
@@ -40,7 +39,8 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
       device_curandstates, nullptr, max_batch_size, static_cast<uint64_t*>(workspace_ + workspace_size_), 0));
 #elif defined(ENABLE_ACL)
   // TODO(karlluo): support topk > 1 and toppp
-  int32_t rank = GetBlockManager()->GetDeviceId();
+  int32_t rank;
+  GetDevice(&rank);
   atb_executor_.Init(rank, max_batch_size);
   atb_executors_ptr_ = &atb_executor_;
 #endif
@@ -48,7 +48,7 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
 
 TopkSampling::~TopkSampling() {
   if (workspace_size_ > 0) {
-    GetBlockManager()->FreeContiguous(workspace_block_id_);
+    Free(workspace_);
   }
 }
 

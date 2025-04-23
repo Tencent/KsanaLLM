@@ -1,4 +1,3 @@
-
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
@@ -19,7 +18,6 @@ using namespace ksana_llm;
 class FakeWeightTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = SetTestBlockManager();
     nlohmann::json config_json = nlohmann::json::parse("{}");
     PrepareCommonModelAttributes(config_json, model_config_);
     model_config_.tensor_para_size = 1;
@@ -29,13 +27,12 @@ class FakeWeightTest : public testing::Test {
   void TearDown() override { ClearTestBlockManager(); }
 
  protected:
-  std::shared_ptr<Context> context_{nullptr};
   int rank_ = 0;
   ModelConfig model_config_;
 };
 
 TEST_F(FakeWeightTest, FakeWeightBasic) {
-  FakeWeight fake_weight(context_, rank_);
+  FakeWeight fake_weight(rank_);
 
   // 测试创建HOST内存的权重
   const std::vector<size_t> shape{2, 3};
@@ -43,7 +40,7 @@ TEST_F(FakeWeightTest, FakeWeightBasic) {
 
   // 验证权重属性
   Tensor weight = fake_weight.GetModelWeights("test.weight");
-  EXPECT_EQ(weight.shape, shape);
+  EXPECT_EQ(std::vector<size_t>(weight.shape), shape);
   EXPECT_EQ(weight.dtype, TYPE_FP32);
   EXPECT_EQ(weight.location, MemoryLocation::LOCATION_HOST);
 }
@@ -154,7 +151,7 @@ TEST_F(FakeWeightTest, DefaultWeightValueInitializerConsistency) {
 }
 
 TEST_F(FakeWeightTest, FakeLlamaWeightStructure) {
-  FakeSimpleWeight llama_weight(model_config_, context_, rank_, false, false);
+  FakeSimpleWeight llama_weight(model_config_, rank_, false, false);
 
   // 验证基础权重形状
   const auto& embed_shape = llama_weight.GetModelWeights("model.embed_tokens.weight").shape;

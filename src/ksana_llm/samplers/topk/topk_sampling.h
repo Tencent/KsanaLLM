@@ -22,7 +22,6 @@ class TopkSampling : public BaseSampling {
                      SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config,
                      Stream& stream) override;
 
-  int workspace_block_id_{-1};
   void* workspace_ = nullptr;
   size_t workspace_size_{0ul};
 

@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ksana_llm/cache_manager/block_allocator/block_allocator_manager.h"
 #include "ksana_llm/utils/request.h"
 #include "ksana_llm/utils/status.h"
 
@@ -18,6 +19,8 @@ class CacheManagerInterface {
  public:
   // Initialize all the memory blocks.
   virtual void InitializeCachedBlocks() = 0;
+
+  virtual std::shared_ptr<BlockAllocatorGroupInterface> GetBlockAllocatorGroup() const = 0;
 
   // Get all usable block number, including free and reusable ones.
   virtual size_t GetUsableBlockNumber() = 0;

@@ -60,8 +60,7 @@ class Sampler {
   BatchSchedulerConfig batch_schedule_config_;
   int rank_;
   TopkSampling* topk_sampling_{nullptr};
-  int device_buffer_block_id_{-1};
-  void* device_buffer_;
+  void* device_buffer_ = nullptr;
   uint32_t* device_output_tokens_;
   uint32_t* device_offset_;
   int* device_topKs_;

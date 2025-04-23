@@ -83,6 +83,8 @@ class BatchScheduler : public BatchSchedulerInterface {
 
   // group of all strategy schedule outputs
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group_;
+
+  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
 };
 
 }  // namespace ksana_llm

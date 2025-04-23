@@ -3,6 +3,8 @@
 ==============================================================================*/
 
 #include "ksana_llm/layers/attention_layer.h"
+#include "ksana_llm/utils/device_utils.h"
+#include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -46,8 +48,8 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
   (void)position_encoding;
   (void)cos_sin_cache_ptr;
 
-  block_size_ = GetBlockManager()->GetBlockSize();
-  block_token_num_ = GetBlockManager()->GetBlockTokenNum();
+  block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
+  block_token_num_ = Singleton<Environment>::GetInstance()->GetBlockTokenNum();
   return Status();
 }
 
@@ -56,22 +58,5 @@ template class AttentionLayer<float16>;
 #ifdef ENABLE_BFLOAT16
 template class AttentionLayer<bfloat16>;
 #endif
-
-template <typename T>
-void AttentionLayer<T>::PrepareWorkspaceBuffer(const size_t workspace_needed, void* workspace_buf_ptr) {
-  // NOTE(karlluo): allocate the workspace for float32
-  if (workspace_block_id_ == -1 || workspace_size_ == 0) {
-    workspace_size_ = workspace_needed;
-    GetBlockManager()->AllocateContiguous(workspace_size_, workspace_block_id_);
-  }
-  // NOTE(karlluo): not enough, reallocate
-  if (workspace_size_ < workspace_needed) {
-    GetBlockManager()->FreeContiguous(workspace_block_id_);
-    GetBlockManager()->AllocateContiguous(workspace_needed, workspace_block_id_);
-    workspace_size_ = workspace_needed;
-  }
-
-  GetBlockManager()->GetContiguousPtr(workspace_block_id_, workspace_buf_ptr);
-}
 
 }  // namespace ksana_llm

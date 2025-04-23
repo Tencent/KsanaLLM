@@ -276,14 +276,8 @@ struct BlockManagerConfig {
   // The ratio of reserved device memory.
   float reserved_device_memory_ratio = 0.05;
 
-  // The ratio of lora device memory.
-  float lora_deivce_memory_ratio = 0.0;
-
   // The ratio of block device memory. use all left memory if less than 0.0.
   float block_device_memory_ratio = -1.0;
-
-  // The scale fator of lora host memory.
-  float lora_host_memory_factor = 10.0;
 
   // The scale fator of block host memory.
   float block_host_memory_factor = 10.0;
@@ -465,6 +459,17 @@ class Environment {
 
   // Get the config of block manager.
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);
+
+  // TODO(yancyliu): remove from here later.
+  void SetBlockManagerConfig(const BlockManagerConfig &block_manager_config);
+  Status CalculateBlockNumber();
+  Status ResetPipelineBlockNumber();
+  size_t GetBlockTokenNum();
+  size_t GetBlockSize();
+  size_t GetTotalDeviceBlockNum();
+  size_t GetTotalHostBlockNum();
+  DataType GetKVCacheType();
+  std::vector<int> GetDataParaGroupDevices(int dp_id);
 
   // Get the config of endpoint.
   Status GetEndpointConfig(EndpointConfig &endpoint_config);

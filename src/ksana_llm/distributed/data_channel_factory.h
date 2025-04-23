@@ -6,6 +6,7 @@
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
 #include "ksana_llm/distributed/data_channel_interface.h"
 #include "ksana_llm/distributed/packet_util.h"
+#include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/status.h"
 
 namespace ksana_llm {

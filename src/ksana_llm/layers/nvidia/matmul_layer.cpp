@@ -16,8 +16,7 @@ Status MatMulLayer<T>::Init(const std::vector<std::any>& parameters, std::shared
   cublas_workspace_ptr_ = nullptr;
   cublaslt_algo_ptr_ = nullptr;
   if (context_->ext->GetGPUGemmAlgoHelper().IsInit()) {
-    GetBlockManager()->AllocateContiguous(llm_kernels::nvidia::GetCublasWorkspaceSize(), cublas_workspace_block_id_);
-    GetBlockManager()->GetContiguousPtr(cublas_workspace_block_id_, cublas_workspace_ptr_);
+    Malloc(&cublas_workspace_ptr_, llm_kernels::nvidia::GetCublasWorkspaceSize());
   }
   return Status();
 }

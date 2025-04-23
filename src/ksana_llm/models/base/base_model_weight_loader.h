@@ -7,6 +7,8 @@
 #include <unordered_map>
 
 #include "ksana_llm/models/base/base_model_config.h"
+#include "ksana_llm/utils/context.h"
+#include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
 

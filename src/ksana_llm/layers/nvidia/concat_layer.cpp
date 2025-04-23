@@ -22,27 +22,31 @@ Status ConcatLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::ve
   auto& output = output_tensors[0];
 
   // check shape
-  KLLM_CHECK_WITH_INFO(input_a.shape.size() == input_b.shape.size(), "shape size must be identical in cacat");
-  for (size_t i = 0; i < input_a.shape.size(); ++i) {
+  std::vector<size_t> input_a_shape = std::vector<size_t>(input_a.shape);
+  std::vector<size_t> input_b_shape = std::vector<size_t>(input_b.shape);
+  KLLM_CHECK_WITH_INFO(input_a_shape.size() == input_b_shape.size(), "shape size must be identical in cacat");
+  for (size_t i = 0; i < input_a_shape.size(); ++i) {
     if (i == concat_dim) {
       continue;
     }
     KLLM_CHECK_WITH_INFO(
-        input_a.shape[i] == input_b.shape[i],
+        input_a_shape[i] == input_b_shape[i],
         fmt::format("The shapes of all dimensions except the concatenation dimension must be identical. {} vs {}",
                     input_a.ToString(), input_b.ToString()));
   }
 
   output.dtype = input_a.dtype;
   output.shape = input_a.shape;
-  output.shape[concat_dim] = input_a.shape[concat_dim] + input_b.shape[concat_dim];
+  output.shape[concat_dim] = input_a_shape[concat_dim] + input_b_shape[concat_dim];
+
+  std::vector<size_t> output_shape = std::vector<size_t>(output.shape);
 
   const size_t inner_dim_size =
-      std::accumulate(output.shape.begin() + concat_dim + 1, output.shape.end(), 1, std::multiplies<>());
+      std::accumulate(output_shape.begin() + concat_dim + 1, output_shape.end(), 1, std::multiplies<>());
   const size_t outer_dim_size =
-      std::accumulate(output.shape.begin(), output.shape.begin() + concat_dim, 1, std::multiplies<>());
+      std::accumulate(output_shape.begin(), output_shape.begin() + concat_dim, 1, std::multiplies<>());
   Concat<T>(reinterpret_cast<const void*>(input_a.GetPtr<void>()),
-            reinterpret_cast<const void*>(input_b.GetPtr<void>()), input_a.shape[concat_dim], input_b.shape[concat_dim],
+            reinterpret_cast<const void*>(input_b.GetPtr<void>()), input_a_shape[concat_dim], input_b_shape[concat_dim],
             outer_dim_size, inner_dim_size, reinterpret_cast<void*>(output.GetPtr<void>()),
             context_->GetComputeStreams()[rank_].Get());
 

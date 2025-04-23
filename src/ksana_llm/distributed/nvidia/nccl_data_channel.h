@@ -4,8 +4,10 @@
 #pragma once
 
 #include <thread>
+
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
 #include "ksana_llm/distributed/data_channel_interface.h"
+#include "ksana_llm/utils/context.h"
 
 #include "ksana_llm/utils/nvidia/cuda_utils.h"
 #include "ksana_llm/utils/nvidia/nccl_utils.h"

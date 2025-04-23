@@ -11,9 +11,9 @@
 #include <filesystem>
 #include <random>
 
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/cache_manager/cache_manager_factory.h"
 #include "ksana_llm/runtime/weight_instance.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/yaml_reader.h"
 
@@ -29,7 +29,6 @@ ModelPerformanceRunner::ModelPerformanceRunner(const std::string& config_path) {
 
 ModelPerformanceRunner::~ModelPerformanceRunner() {
   model_instance_->Reset();
-  delete GetBlockManager();
   py::finalize_interpreter();
 }
 
@@ -42,7 +41,7 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   env->ParseConfig(config_path);
 
   // init context
-  context_.reset(new Context(env->GetTensorParallelSize(), env->GetPipeLineParallelSize()));
+  context_.reset(new Context(env->GetTensorParallelSize()));
 
   // init model_config
   env->GetModelConfig("", model_config_);
@@ -66,15 +65,33 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   env->InitializeBlockManagerConfig();
   env->GetBlockManagerConfig(block_manager_config);
   OptimizeBlockManagerConfig(block_manager_config);
-  SetBlockManager(new BlockManager(block_manager_config, context_));
-  GetBlockManager()->PreAllocateBlocks();
 
   // init CacheManager
   CacheManagerConfig cache_manager_config;
   env->GetCacheManagerConfig(cache_manager_config);
   // close prefix cache to simplify the management of kv cache
   cache_manager_config.enable_prefix_caching = false;
-  cache_manager_ = CacheManagerFactory::CreateCacheManager(cache_manager_config);
+
+  BlockAllocatorGroupConfig group_1_config;
+  group_1_config.devices = {0, 1};
+  group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
+  group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
+  group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+
+  BlockAllocatorManagerConfig block_allocator_manager_config;
+  block_allocator_manager_config[1] = group_1_config;
+
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+  BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+
+  cache_manager_config.block_token_num = 16;
+  cache_manager_config.tensor_para_size = 2;
+  cache_manager_config.swap_threadpool_size = 2;
+  cache_manager_config.enable_prefix_caching = true;
+
+  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
+      block_allocator_manager.GetBlockAllocatorGroup(1);
+  cache_manager_ = CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group);
 
   // init WorkerGroup
   worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_);
@@ -185,6 +202,7 @@ void ModelPerformanceRunner::InitRequests() {
   size_t req_id = 0;
   for (; req_id < total_req_num; req_id++) {
     ForwardRequest& req = forward_reqs_[req_id];
+    req.cache_manager = cache_manager_;
     req.req_id = req_id;
     req.sampling_config = &sampling_config_;
     req.draft_token_num = 0;
@@ -208,14 +226,18 @@ void ModelPerformanceRunner::InitRequests() {
     req.kv_cache_ptrs.resize(tp_size);
     std::vector<std::vector<int>> block_ids(tp_size);
     for (size_t rank = 0; rank < tp_size; ++rank) {
-      GetBlockManager()->SetDeviceId(rank);
-      KLLM_CHECK_WITH_INFO(GetBlockManager()->AllocateBlocks(GetBlockNum(req), block_ids[rank]).OK(),
+      SetDevice(rank);
+      KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
+                               ->GetDeviceBlockAllocator(rank)
+                               ->AllocateBlocks(GetBlockNum(req), block_ids[rank])
+                               .OK(),
                            "faild to allocate blocks");
-      GetBlockManager()->GetBlockPtrs(block_ids[rank], req.kv_cache_ptrs[rank]);
+      cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(rank)->GetBlockPtrs(block_ids[rank],
+                                                                                            req.kv_cache_ptrs[rank]);
     }
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     uint32_t layer_num = model_instance_->GetLayerNum();
-    LlmRuntime::BuildATBKVCacheBlkIds(layer_num, block_ids, req.atb_kv_cache_base_blk_ids);
+    LlmRuntime::BuildATBKVCacheBlkIds(layer_num, block_ids, req.atb_kv_cache_base_blk_ids, req.cache_manager);
 #endif
   }
 

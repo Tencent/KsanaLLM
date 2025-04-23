@@ -66,7 +66,7 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   }
 
   // TODO(karlluo): we needn't tensor's shape to transfer attribute
-  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("forward_shape", {1}, TYPE_INT32);
+  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("forward_shape", {1}, TYPE_INVALID);
   attn_ctx_.forward_shape = forward_shape_buffer->GetTensors()[0];
 
   std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};

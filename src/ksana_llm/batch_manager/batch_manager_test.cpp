@@ -5,7 +5,6 @@
 #include <gtest/gtest.h>
 
 #include "ksana_llm/batch_manager/batch_manager.h"
-#include "ksana_llm/helpers/block_manager_test_helper.h"
 #include "ksana_llm/helpers/environment_test_helper.h"
 
 using namespace ksana_llm;
@@ -15,8 +14,7 @@ class BatchManagerTest : public testing::Test {
   void SetUp() override {
     std::string config_file = GetTestConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
-    InitTestBlockManager(Singleton<Environment>::GetInstance().get());
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
     batch_manager_ = std::make_unique<BatchManager>(context_);
   }
 

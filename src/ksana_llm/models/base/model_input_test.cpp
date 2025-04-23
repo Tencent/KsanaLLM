@@ -9,7 +9,6 @@
 #include <cstring>
 #include <filesystem>
 #include <random>
-#include "ksana_llm/block_manager/block_manager.h"
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
@@ -26,7 +25,7 @@ class ModelInputTest : public testing::Test {
  protected:
   void SetUp() override {
     int rank = 0;
-    auto context = std::make_shared<Context>(1, 1);
+    auto context = std::make_shared<Context>(1);
 
     // Parse the yaml config file.
     const auto& env = Singleton<Environment>::GetInstance();
@@ -49,11 +48,6 @@ class ModelInputTest : public testing::Test {
     block_manager_config.block_host_memory_factor = 0.0;
     block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
-    block_manager_ = std::make_unique<BlockManager>(block_manager_config, context);
-    SetBlockManager(block_manager_.get());
-
-    // Allocate blocks.
-    block_manager_->PreAllocateBlocks();
 
     // Initialize the model input object.
     model_input = std::make_unique<ModelInput>(model_config, rank, context);
@@ -65,7 +59,6 @@ class ModelInputTest : public testing::Test {
   void TearDown() override { unsetenv("ENABLE_FLASH_MLA"); }
 
  protected:
-  std::unique_ptr<BlockManager> block_manager_;
   std::unique_ptr<ModelInput> model_input;
 };
 

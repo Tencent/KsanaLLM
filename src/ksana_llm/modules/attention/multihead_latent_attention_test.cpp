@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <filesystem>
 
-#include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/cache_manager/prefix_cache_manager.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/models/common_mla/common_mla_weight.h"
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
 #include "tests/test.h"
@@ -168,7 +169,7 @@ class MlaTest : public testing::Test {
   void SetUp() override {
     origin_stderr_verbosity = loguru::g_stderr_verbosity;
     loguru::g_stderr_verbosity = loguru::Verbosity_MAX;
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -192,20 +193,34 @@ class MlaTest : public testing::Test {
     block_manager_config.device_allocator_config.blocks_num = 10;
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
-    block_manager = new BlockManager(block_manager_config, context_);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
+    BlockAllocatorGroupConfig group_1_config;
+    group_1_config.devices = {0};
+    group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
+    group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
+    group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+
+    BlockAllocatorManagerConfig block_allocator_manager_config;
+    block_allocator_manager_config[1] = group_1_config;
+
+    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+    block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
+
+    CacheManagerConfig cache_manager_config;
+    cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
+    cache_manager_config.tensor_para_size = 1;
+    cache_manager_config.swap_threadpool_size = 2;
+    cache_manager_config.enable_prefix_caching = true;
+    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
   }
 
-  void TearDown() override {
-    delete block_manager;
-    loguru::g_stderr_verbosity = origin_stderr_verbosity;
-  }
+  void TearDown() override { loguru::g_stderr_verbosity = origin_stderr_verbosity; }
 
  protected:
   int origin_stderr_verbosity = loguru::Verbosity_MAX;
   ModelConfig model_config;
-  BlockManager* block_manager = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
+  std::shared_ptr<PrefixCacheManager> cache_manager = nullptr;
 
   std::shared_ptr<Context> context_{nullptr};
 
@@ -222,6 +237,7 @@ class MlaTest : public testing::Test {
     // ContextDecode
     SamplingConfig sampling_config;
     ForwardRequest forward;
+    forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {233, 1681};
     forward.forwarding_tokens = &input_ids;
     forward.sampling_config = &sampling_config;
@@ -237,19 +253,19 @@ class MlaTest : public testing::Test {
     embedding_slice.embeddings = input_refit_embedding;
     forward.input_refit_embedding = &embedding_slice;
     std::vector<int> block_ids;
-    GetBlockManager()->AllocateBlocks(1, block_ids);
+    block_allocator_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
     forward.kv_cache_ptrs.resize(1);
-    GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
+    block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 #if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);
     // prepare base block ids in rank_0
-    int32_t origin_block_id =
-        (uintptr_t(forward.kv_cache_ptrs[0][0]) - uintptr_t(GetBlockManager()->GetBlockBasePtr())) /
-        (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
-         model_config.size_per_head) /
-        GetTypeSize(block_manager->GetBlockManagerConfig().device_allocator_config.kv_cache_dtype);
+    int32_t origin_block_id = (uintptr_t(forward.kv_cache_ptrs[0][0]) -
+                               uintptr_t(block_allocator_group->GetDeviceBlockAllocator(0)->GetBlocksBasePtr())) /
+                              (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
+                               model_config.size_per_head) /
+                              GetTypeSize(Singleton<Environment>::GetInstance()->GetKVCacheType());
     forward.atb_kv_cache_base_blk_ids[0].push_back(
         {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
 #endif
@@ -274,30 +290,4 @@ TEST_F(MlaTest, ForwardTest) {
   TestMlaForward<float16>();
 #endif
   return;
-  // #ifdef ENABLE_FP8
-  //   // fp8 forward
-  //   model_config.is_quant = true;
-  //   model_config.quant_config.method = QUANT_FP8_E4M3;
-  //   model_config.quant_config.is_checkpoint_fp8_serialized = false;
-  //   std::cout << "Test TYPE_FP16 weight_data_type with QUANT_FP8_E4M3 forward" << std::endl;
-  //   TestMlaForward<float16>();
-  // #endif
-
-  // #ifdef ENABLE_CUDA
-  // #  ifdef ENABLE_BFLOAT16
-  //   model_config.is_quant = false;
-  //   model_config.weight_data_type = TYPE_BF16;
-  //   model_config.quant_config.method = QUANT_NONE;
-  //   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
-  //   TestMlaForward<bfloat16>();
-  // #    ifdef ENABLE_FP8
-  //   // fp8 forward
-  //   model_config.is_quant = true;
-  //   model_config.quant_config.method = QUANT_FP8_E4M3;
-  //   model_config.quant_config.is_checkpoint_fp8_serialized = false;
-  //   std::cout << "Test TYPE_BF16 weight_data_type with QUANT_FP8_E4M3 forward" << std::endl;
-  //   TestMlaForward<bfloat16>();
-  // #    endif
-  // #  endif
-  // #endif
 }

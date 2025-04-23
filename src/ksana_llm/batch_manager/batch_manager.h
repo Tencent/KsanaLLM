@@ -9,7 +9,6 @@
 #include <unordered_map>
 
 #include "ksana_llm/batch_scheduler/batch_scheduler.h"
-#include "ksana_llm/block_manager/block_manager.h"
 #include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/runtime/model_instance.h"
 #include "ksana_llm/samplers/sampler.h"

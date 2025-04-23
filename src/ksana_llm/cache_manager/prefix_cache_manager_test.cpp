@@ -10,6 +10,7 @@
 
 #include "ksana_llm/runtime/request_state.h"
 #include "ksana_llm/utils/logger.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
@@ -23,30 +24,39 @@ using namespace ksana_llm;
 class PrefixCacheManagerTest : public testing::Test {
  protected:
   void SetUp() override {
-    block_manager_config.host_allocator_config.blocks_num = device_block_num;
-    block_manager_config.device_allocator_config.blocks_num = host_block_num;
-    block_manager_config.device_allocator_config.block_token_num = block_token_num;
+    BlockAllocatorGroupConfig group_1_config;
+    group_1_config.devices = {0, 1};
+    group_1_config.device_block_num = device_block_num;
+    group_1_config.host_block_num = host_block_num;
+    group_1_config.block_size = block_token_num * 1024 * 1024;
 
-    faked_block_manager = new FakedBlockManager(block_manager_config, tensor_para_size);
-    faked_block_manager->PreAllocateBlocks();
-    SetBlockManager(faked_block_manager);
+    BlockAllocatorManagerConfig block_allocator_manager_config;
+    block_allocator_manager_config[1] = group_1_config;
+
+    block_allocator_creation_fn_ = [](MemoryLocation location, size_t block_num, size_t block_size, int rank,
+                                      std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
+                                      std::shared_ptr<Context> context) {
+      return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, memory_allocator, context);
+    };
+
+    context_ = std::make_shared<Context>(tensor_para_size);
+    memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_,
+                                                  block_allocator_creation_fn_);
 
     cache_manager_config.block_token_num = 16;
     cache_manager_config.tensor_para_size = 2;
     cache_manager_config.swap_threadpool_size = 2;
     cache_manager_config.enable_prefix_caching = true;
 
-    cache_manager = new PrefixCacheManager(cache_manager_config);
-
+    block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
+    cache_manager = new PrefixCacheManager(cache_manager_config, block_allocator_group_);
     faked_token_generator = new FakedTokenGenerator();
-
-    block_token_num = block_manager_config.device_allocator_config.block_token_num;
   }
 
   void TearDown() override {
     delete faked_token_generator;
     delete cache_manager;
-    delete faked_block_manager;
   }
 
   // All blocks except last should be on tree, check state of every block.
@@ -81,8 +91,12 @@ class PrefixCacheManagerTest : public testing::Test {
 
   PrefixCacheManager* cache_manager = nullptr;
 
-  FakedBlockManager* faked_block_manager = nullptr;
   FakedTokenGenerator* faked_token_generator = nullptr;
+
+  std::shared_ptr<Context> context_ = nullptr;
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
+  BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group_ = nullptr;
 
   size_t device_block_num = 100;
   size_t host_block_num = 100;
@@ -95,7 +109,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   cache_manager->InitializeCachedBlocks();
 
   // All blocks should be used.
-  EXPECT_EQ(GetBlockManager()->GetDeviceFreeBlockNumber(), 0);
+  EXPECT_EQ(block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber(), 0);
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num);
 
@@ -529,11 +543,11 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
     delete cache_manager;
   }
   cache_manager_config.min_flexible_cache_num = 32;
-  cache_manager = new PrefixCacheManager(cache_manager_config);
+  cache_manager = new PrefixCacheManager(cache_manager_config, block_allocator_group_);
   cache_manager->InitializeCachedBlocks();
 
   // All blocks should be used.
-  EXPECT_EQ(GetBlockManager()->GetDeviceFreeBlockNumber(), 0);
+  EXPECT_EQ(block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber(), 0);
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num);
 

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "ksana_llm/cache_manager/cache_manager_interface.h"
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/runtime/draft_generator/draft_tokens.h"
 #include "ksana_llm/runtime/infer_stage.h"
@@ -136,16 +137,13 @@ class InferRequest {
   // Protect parallel access for output token.
   std::mutex &output_mutex;
 
-  // The padded token num.
-  int &padded_size;
-
   std::vector<std::shared_ptr<InferRequest>> req_group;
 
   // The model instance pointer.
   std::shared_ptr<ModelInstance> model_instance;
 
-  // Padding token id of the model.
-  int pad_id;
+  // Different reqs may have different cache managers.
+  std::shared_ptr<CacheManagerInterface> cache_manager;
 
   /*******************************************************************
    * State info used in generation

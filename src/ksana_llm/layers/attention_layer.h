@@ -82,12 +82,6 @@ class AttentionLayer : public BaseLayer {
 #endif
 
 #ifdef ENABLE_ACL
-  // NOTE(karlluo): only need by ascend
-  int workspace_block_id_{-1};
-  size_t workspace_size_{0ul};
-
-  void PrepareWorkspaceBuffer(const size_t workspace_needed, void* workspace_buf_ptr);
-
   size_t max_batch_size_;
   bool is_multi_token_forward_;
 #endif

@@ -18,8 +18,6 @@
 #include <utility>
 #include <vector>
 
-#include "ksana_llm/block_manager/block_manager.h"
-#include "ksana_llm/block_manager/block_manager_interface.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager_test_helper.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/distributed/control_channel.h"
@@ -56,10 +54,7 @@ class NcclDataChannelTest : public testing::Test {
     Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config);
 
     int tp_para = Singleton<Environment>::GetInstance()->GetTensorParallelSize();
-    context_ = std::make_shared<Context>(tp_para, 1);
-
-    BlockManager* block_manager = new BlockManager(block_manager_config, context_);
-    SetBlockManager(block_manager);
+    context_ = std::make_shared<Context>(tp_para);
 
     // Must initialized before create data channel instance.
     hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();

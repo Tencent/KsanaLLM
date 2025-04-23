@@ -840,7 +840,7 @@ void CommonWeight<T>::ChunkGateWeight() {
 template <typename T>
 void CommonWeight<T>::PrintDebugMessage() {
   for (auto& [k, v] : weights_map_) {
-    KLLM_LOG_INFO << "CommonWeight have weight " << k << ", shapes " << Vector2Str(v.shape);
+    KLLM_LOG_INFO << "CommonWeight have weight " << k << ", shapes " << Vector2Str(std::vector<size_t>(v.shape));
   }
 }
 template class CommonWeight<float>;

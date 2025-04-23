@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <filesystem>
 
-#include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/cache_manager/prefix_cache_manager.h"
 #include "ksana_llm/models/common/model_test_helper.h"
 #include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
 #include "tests/test.h"
@@ -26,7 +27,7 @@ using namespace ksana_llm;
 class LlamaTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1);
+    context_ = std::make_shared<Context>(1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -43,18 +44,39 @@ class LlamaTest : public testing::Test {
     KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
     block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
-    block_manager = new BlockManager(block_manager_config, context_);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
+
+    BlockAllocatorGroupConfig group_1_config;
+    group_1_config.devices = {0};
+    group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
+    group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
+    group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+
+    BlockAllocatorManagerConfig block_allocator_manager_config;
+    block_allocator_manager_config[1] = group_1_config;
+
+    CacheManagerConfig cache_manager_config;
+    cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
+    cache_manager_config.tensor_para_size = 1;
+    cache_manager_config.swap_threadpool_size = 2;
+    cache_manager_config.enable_prefix_caching = true;
+
+    memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_,
+                                                  block_allocator_creation_fn_);
+    block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
+    cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
   }
 
-  void TearDown() override { delete block_manager; }
+  void TearDown() override {}
 
  protected:
   ModelConfig model_config;
-  BlockManager *block_manager = nullptr;
 
   std::shared_ptr<Context> context_{nullptr};
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
+  BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
+  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group_ = nullptr;
+  std::shared_ptr<PrefixCacheManager> cache_manager_ = nullptr;
 
   template <typename weight_data_type>
   void TestLlamaForward() {
@@ -112,7 +134,7 @@ class LlamaTest : public testing::Test {
     EXPECT_EQ(lm_head.location, MemoryLocation::LOCATION_DEVICE);
 #ifdef ENABLE_CUDA
     // TODO(karlluo): GPU weight load implement without trans is inefficient, karl will enhance it someday.
-    EXPECT_EQ(lm_head.shape, std::vector<size_t>({4096, 32000}));
+    EXPECT_EQ(std::vector<size_t>(lm_head.shape), std::vector<size_t>({4096, 32000}));
 #endif
 
     // 错误的 weight 名称
@@ -126,7 +148,7 @@ class LlamaTest : public testing::Test {
     // ContextDecode
     ForwardRequest forward;
     std::vector<int> input_ids = {233, 1681};
-    ForwardRequestBuilderForTest request_builder(model_config);
+    ForwardRequestBuilderForTest request_builder(model_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
     // TODO(robertyuan): these settings are used in Sampling, should be removed from ForwardRequest
@@ -134,8 +156,9 @@ class LlamaTest : public testing::Test {
     forward.logits_buf[0] = llama->GetLogitsPtr();
     forward.sampling_config = &sampling_config;
 
-    KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
-                                  forward.kv_cache_ptrs[0][0] + (GetBlockManager()->GetBlockSize()));
+    KLLM_LOG_DEBUG << fmt::format(
+        "kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
+        forward.kv_cache_ptrs[0][0] + (Singleton<Environment>::GetInstance()->GetBlockSize()));
     std::vector<ForwardRequest> forward_reqs = {forward};
     EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
 

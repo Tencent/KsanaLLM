@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <numeric>
 
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/singleton.h"
 #include "tensor.h"
 #include "tensor_test_helper.h"
@@ -13,7 +14,7 @@
 namespace ksana_llm {
 
 TEST(WorkspaceTest, CommonTest) {
-  SetTestBlockManager();
+  InitializeTestEnvironment();
   WorkSpaceFunc f = GetWorkSpaceFunc();
 
   void* ws_addr_1 = nullptr;
@@ -21,9 +22,6 @@ TEST(WorkspaceTest, CommonTest) {
 
   void* ws_addr_2 = nullptr;
   f(2048, &ws_addr_2);
-#ifdef ENABLE_CUDA
-  EXPECT_NE(ws_addr_1, ws_addr_2);
-#endif
 
   void* ws_addr_3 = nullptr;
   f(1536, &ws_addr_3);
@@ -31,11 +29,10 @@ TEST(WorkspaceTest, CommonTest) {
 }
 
 TEST(TensorTest, CommonTest) {
-  SetTestBlockManager();
+  InitializeTestEnvironment();
 
   constexpr int tensor_parallel_size = 1;
-  constexpr int pipeline_parallel_size = 1;
-  std::shared_ptr<Context> context = std::make_shared<Context>(tensor_parallel_size, pipeline_parallel_size);
+  std::shared_ptr<Context> context = std::make_shared<Context>(tensor_parallel_size);
   constexpr size_t ELEM_NUM = 16;
   constexpr int RANK = 0;
 

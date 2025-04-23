@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <filesystem>
 
-#include "ksana_llm/block_manager/block_manager.h"
+#include "ksana_llm/cache_manager/prefix_cache_manager.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
 #include "ksana_llm/runtime/layer_progress_tracker.h"
@@ -14,6 +14,7 @@
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
+#include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/search_path.h"
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
@@ -30,7 +31,7 @@ class DeepSeekV3Test : public testing::Test {
     InitLoguru();
     setenv("ENABLE_FLASH_MLA", "1", 1);
     setenv("ENABLE_COMPRESSED_KV", "1", 1);
-    context_ = std::make_shared<Context>(1, 1);
+    context = std::make_shared<Context>(1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -54,13 +55,28 @@ class DeepSeekV3Test : public testing::Test {
     block_manager_config.device_allocator_config.blocks_num = 32;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
 
-    block_manager = new BlockManager(block_manager_config, context_);
-    block_manager->PreAllocateBlocks();
-    SetBlockManager(block_manager);
+    BlockAllocatorGroupConfig group_1_config;
+    group_1_config.devices = {0};
+    group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
+    group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
+    group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+
+    BlockAllocatorManagerConfig block_allocator_manager_config;
+    block_allocator_manager_config[1] = group_1_config;
+
+    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
+    block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
+
+    CacheManagerConfig cache_manager_config;
+    cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
+    cache_manager_config.tensor_para_size = 1;
+    cache_manager_config.swap_threadpool_size = 2;
+    cache_manager_config.enable_prefix_caching = true;
+    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
   }
 
   void TearDown() override {
-    delete block_manager;
     setenv("ENABLE_FLASH_MLA", "0", 1);
     setenv("ENABLE_COMPRESSED_KV", "0", 1);
     std::cout << "TearDown" << std::endl;
@@ -68,8 +84,9 @@ class DeepSeekV3Test : public testing::Test {
 
  protected:
   ModelConfig model_config;
-  BlockManager *block_manager = nullptr;
-  std::shared_ptr<Context> context_{nullptr};
+  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
+  std::shared_ptr<PrefixCacheManager> cache_manager = nullptr;
+  std::shared_ptr<Context> context{nullptr};
 
   template <typename weight_data_type>
   void TestDeepSeekV3Forward() {
@@ -91,7 +108,7 @@ class DeepSeekV3Test : public testing::Test {
     EventCreate(&stop);
 
     std::shared_ptr<BaseWeight> deepseek_v3_weight =
-        std::make_shared<DeepSeekV3Weight<weight_data_type>>(model_config, 0, context_);
+        std::make_shared<DeepSeekV3Weight<weight_data_type>>(model_config, 0, context);
     // Start Loader Weight
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
@@ -109,14 +126,15 @@ class DeepSeekV3Test : public testing::Test {
 
       GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
       deepseek_v3_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-      StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
+      StreamSynchronize(context->GetMemoryManageStreams()[device_id]);
     }
     deepseek_v3_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<DeepSeekV3Model<weight_data_type>> deepseek_v3 =
-        std::make_shared<DeepSeekV3Model<weight_data_type>>(model_config, 0, context_, deepseek_v3_weight);
+        std::make_shared<DeepSeekV3Model<weight_data_type>>(model_config, 0, context, deepseek_v3_weight);
 
     // ContextDecode
     ForwardRequest forward;
+    forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {
         0,     0,     128803, 2788,  3655,   5979,   3099,  32200, 7624,  7524,   19,     16,     223,   1140,   2056,
         12519, 61320, 58788,  9090,  14721,  625,    303,   8040,  1612,  1049,   410,    31946,  303,   2788,   112467,
@@ -146,19 +164,21 @@ class DeepSeekV3Test : public testing::Test {
     forward.input_refit_embedding = &embedding_slice;
     std::vector<int> block_ids;
     int use_block_num = (input_ids.size() + model_config.block_token_num - 1) / model_config.block_token_num;
-    GetBlockManager()->AllocateBlocks(use_block_num, block_ids);
+    block_allocator_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     forward.kv_cache_ptrs.resize(1);  // rank num = 1
-    GetBlockManager()->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
+    block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 
     LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
-                                      forward.atb_kv_cache_base_blk_ids);
+                                      forward.atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
-      Memset(forward.kv_cache_ptrs[0][block_idx], 0, GetBlockManager()->GetBlockSize());
-      KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][block_idx],
-                                    forward.kv_cache_ptrs[0][block_idx] + (GetBlockManager()->GetBlockSize()));
+      Memset(forward.kv_cache_ptrs[0][block_idx], 0, Singleton<Environment>::GetInstance()->GetBlockSize());
+      KLLM_LOG_DEBUG << fmt::format(
+          "kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][block_idx],
+          forward.kv_cache_ptrs[0][block_idx] + (Singleton<Environment>::GetInstance()->GetBlockSize()));
     }
 
     ForwardRequest decode_forward = forward;
+    decode_forward.cache_manager = cache_manager;
     std::vector<int> decode_ids = input_ids;
     decode_forward.forwarding_tokens = &decode_ids;
     decode_forward.infer_stage = InferStage::STATE_DECODE;
@@ -173,11 +193,11 @@ class DeepSeekV3Test : public testing::Test {
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
     Singleton<LayerProgressTracker>::GetInstance()->Cleanup();
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
-    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    EventRecord(start, context->GetComputeStreams()[device_id]);
     for (int i = 0; i < rounds; ++i) {
       deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, false);
     }
-    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -217,8 +237,8 @@ class DeepSeekV3Test : public testing::Test {
     Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
 
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
-    std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
-    sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
+    std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
+    sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
     EXPECT_EQ(13550, generated_tokens0[0]);
     EXPECT_EQ(13550, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
@@ -231,7 +251,7 @@ class DeepSeekV3Test : public testing::Test {
     }
     // Decode
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
-    sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
+    sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
     EXPECT_EQ(13550, generated_tokens0[0]);
     EXPECT_EQ(13550, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
@@ -242,7 +262,7 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
 
-    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    EventRecord(start, context->GetComputeStreams()[device_id]);
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
@@ -250,7 +270,7 @@ class DeepSeekV3Test : public testing::Test {
     for (int i = 0; i < rounds; ++i) {
       deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, false);
     }
-    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -262,17 +282,17 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.kv_cached_token_num = 0;
     }
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN).OK());
-    sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
+    sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
     EXPECT_EQ(5120, generated_tokens0[0]);
     EXPECT_EQ(5120, generated_tokens1[0]);
     generated_tokens0.clear();
     generated_tokens1.clear();
 
-    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    EventRecord(start, context->GetComputeStreams()[device_id]);
     for (int i = 0; i < rounds; ++i) {
       deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN);
     }
-    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "prefill mtp milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -281,7 +301,7 @@ class DeepSeekV3Test : public testing::Test {
     deepseek_v3.reset();
     deepseek_v3_weight.reset();
 
-    StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
+    StreamSynchronize(context->GetMemoryManageStreams()[device_id]);
     EventDestroy(stop);
     EventDestroy(start);
     DeviceSynchronize();
