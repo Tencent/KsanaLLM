@@ -213,7 +213,7 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
 
     memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
     host_allocator_ = std::make_shared<FakedBlockAllocator>(MemoryLocation::LOCATION_HOST, 0, memory_allocator_);
-    for (size_t dev_id = 0; dev_id < device_num_; ++dev_id) {
+    for (size_t dev_id = 0; dev_id < static_cast<size_t>(device_num_); ++dev_id) {
       dev_allocators_[dev_id] =
           std::make_shared<FakedBlockAllocator>(MemoryLocation::LOCATION_DEVICE, dev_id, memory_allocator_);
     }

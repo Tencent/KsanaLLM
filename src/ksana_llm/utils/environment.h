@@ -144,6 +144,7 @@ struct ModelConfig {
   size_t max_scheduler_token_num;
 
   int tensor_para_size;
+  int attn_data_para_size;
 
   // The expert parallel size
   int expert_para_size;
@@ -479,7 +480,7 @@ class Environment {
 
   size_t GetTensorParallelSize() const { return tensor_parallel_size_; }
 
-  size_t GetDataParallelSize() const { return data_parallel_size_; }
+  size_t GetAttnDataParallelSize() const { return attn_data_parallel_size_; }
 
   size_t GetPipeLineParallelSize() const { return pipeline_parallel_size_; }
 
@@ -569,7 +570,7 @@ class Environment {
   ProfilerConfig profiler_config_;
 
   size_t tensor_parallel_size_{0};
-  size_t data_parallel_size_{0};
+  size_t attn_data_parallel_size_{0};
   size_t pipeline_parallel_size_{0};
   size_t expert_parallel_size_{0};
 

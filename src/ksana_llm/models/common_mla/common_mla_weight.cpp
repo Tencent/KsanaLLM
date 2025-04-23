@@ -41,8 +41,6 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 #endif
     // Split q_b_proj weight for easy to calculate
     if (tensor_name.find(".q_b_proj.weight") != std::string::npos) {
-      // KLLM_LOG_DEBUG << "weight_shape: " << Vector2Str(weight_shape);
-
       // 3072 is deepseek v2
       if (weight_shape[0] != 3072 && (qk_nope_head_dim + qk_rope_head_dim) * head_num != weight_shape[0]) {
         KLLM_THROW(fmt::format(
@@ -60,7 +58,8 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         std::vector<size_t> q_b_nope_shape = {q_b_nope_shape_0, weight_shape[1]};
         tensor_manager_->AddWeightTensor(q_b_nope_name, q_b_nope_shape, weight_data_type);
 
-        size_t tensor_para_offset = rank_;
+        size_t tensor_para_offset =
+            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
         size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + qk_rope_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
@@ -90,7 +89,8 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
                                          weight_data_type);
         weights_data_type_map_[tensor_name] = weight_data_type;
         Tensor& q_b_proj_tensor = weights_map_[tensor_name];
-        size_t tensor_para_offset = rank_;
+        size_t tensor_para_offset =
+            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
         size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + qk_rope_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
@@ -146,7 +146,8 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         std::vector<size_t> kv_b_nope_shape = {kv_b_nope_shape_0, weight_shape[1]};
         tensor_manager_->AddWeightTensor(kv_b_nope_name, kv_b_nope_shape, weight_data_type);
 
-        size_t tensor_para_offset = rank_;
+        size_t tensor_para_offset =
+            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
         size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + v_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
@@ -174,7 +175,8 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
                                          weight_data_type);
         weights_data_type_map_[tensor_name] = weight_data_type;
         Tensor& kv_b_proj_tensor = weights_map_[tensor_name];
-        size_t tensor_para_offset = rank_;
+        size_t tensor_para_offset =
+            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
         size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + v_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;

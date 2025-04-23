@@ -14,6 +14,8 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
     : reuse_prefix_caching_(attn_config.reuse_prefix_caching),
       context_(creation_context.context),
       rank_(creation_context.rank) {
+  attn_dp_group_id_ = rank_ / attn_config.tensor_para_size;
+
   uint32_t zero = 0;
   flash_attention_layer_ = CreateAttentionLayer<T, FlashAttentionLayer>(attn_config.data_type);
   std::vector<std::any> attention_param;

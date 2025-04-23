@@ -34,9 +34,9 @@ class BatchScheduler : public BatchSchedulerInterface {
   Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>> &infer_request_group);
 
   // Set the cache manager instance of batch scheduler.
-  void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int dp_idx);
+  void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int attn_dp_idx);
 
-  std::shared_ptr<CacheManagerInterface> &GetCacheManager(int dp_idx);
+  std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx);
 
   // Whether the scheduler is idle, that is, waiting buffer and swapped queue is both empty.
   bool IsIdle();
@@ -81,6 +81,7 @@ class BatchScheduler : public BatchSchedulerInterface {
   // Balance requests algorithm
   std::unique_ptr<BalanceReqsAlgo> balance_reqs_algo_ = nullptr;
 
+  // NOTE(karlluo, jackyjtang): The thread pool is not thread safe, so we need to be temp variable
   // group of all strategy schedule outputs
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group_;
 

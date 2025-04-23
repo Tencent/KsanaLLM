@@ -386,7 +386,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   // Read global setting.
   tensor_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.tensor_para_size", 0);
-  data_parallel_size_ = yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.data_para_size", 1);
+  attn_data_parallel_size_ =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.attn_data_para_size", 1);
   pipeline_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.pipeline_para_size", 1);
   expert_parallel_size_ =
@@ -416,9 +417,9 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
   }
 
-  if (!(tensor_parallel_size_ > 0 && data_parallel_size_ > 0)) {
-    KLLM_THROW(
-        fmt::format("Tensor Para Size {}, Data Para Size {} should > 0", tensor_parallel_size_, data_parallel_size_));
+  if (!(tensor_parallel_size_ > 0 && attn_data_parallel_size_ > 0)) {
+    KLLM_THROW(fmt::format("Tensor Para Size {}, Data Para Size {} should > 0", tensor_parallel_size_,
+                           attn_data_parallel_size_));
   }
 
   // Read batch scheduler config.
@@ -728,6 +729,7 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
   model_config.path = abs_model_dir_path.u8string();
   model_config.tokenizer_path = abs_tokenizer_dir_path.u8string();
   model_config.tensor_para_size = tensor_parallel_size_;
+  model_config.attn_data_para_size = attn_data_parallel_size_;
   model_config.expert_para_size = expert_parallel_size_;
   model_config.moe_tensor_para_size = tensor_parallel_size_ / expert_parallel_size_;
 
@@ -1040,7 +1042,7 @@ DataType Environment::GetKVCacheType() { return block_manager_config_.device_all
 
 std::vector<int> Environment::GetDataParaGroupDevices(int dp_id) {
   size_t device_count = tensor_parallel_size_;
-  size_t group_device_count = device_count / data_parallel_size_;
+  size_t group_device_count = device_count / attn_data_parallel_size_;
 
   std::vector<int> group_devices;
   for (size_t i = 0; i < group_device_count; ++i) {

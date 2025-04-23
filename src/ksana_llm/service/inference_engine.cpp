@@ -187,12 +187,12 @@ Status InferenceEngine::Initialize() {
   }
 
   // Create cache manager.
-  int dp_worker_num = env->GetDataParallelSize();
+  int attn_dp_worker_num = env->GetAttnDataParallelSize();
   CacheManagerConfig cache_manager_config;
   status = env->GetCacheManagerConfig(cache_manager_config);
 
   BlockAllocatorManagerConfig block_allocator_manager_config;
-  for (int dp_id = 0; dp_id < dp_worker_num; ++dp_id) {
+  for (int dp_id = 0; dp_id < attn_dp_worker_num; ++dp_id) {
     BlockAllocatorGroupConfig dp_group_config;
     dp_group_config.devices = env->GetDataParaGroupDevices(dp_id);
     dp_group_config.device_block_num = env->GetTotalDeviceBlockNum();
@@ -218,8 +218,8 @@ Status InferenceEngine::Initialize() {
 
   // Create batch scheduler.
   batch_scheduler_ =
-      std::make_shared<BatchScheduler>(batch_scheduler_config, dp_worker_num, context_->GetTensorParallelSize());
-  for (int i = 0; i < dp_worker_num; ++i) {
+      std::make_shared<BatchScheduler>(batch_scheduler_config, attn_dp_worker_num, context_->GetTensorParallelSize());
+  for (int i = 0; i < attn_dp_worker_num; ++i) {
     batch_scheduler_->SetCacheManager(cache_managers_[i], i);
   }
   batch_scheduler_->SetTokenizer(tokenizer_);

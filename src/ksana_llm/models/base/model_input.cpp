@@ -37,6 +37,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   int head_num_per_tp = head_num / tensor_para_size;
   int size_per_head = model_config.size_per_head;
 
+  attn_dp_group_id_ = rank_ / model_config.tensor_para_size;
+
   const int max_seq_len = model_config.max_token_num;  // max seq len for one request
   size_t max_block_num =
       (max_seq_len * max_batch_size_ + model_config.block_token_num - 1) / model_config.block_token_num;
@@ -116,7 +118,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   EventCreateWithFlags(&rotary_embedding_event, EVENT_DISABLE_TIMING);
   EventCreateWithFlags(&input_ids_event, EVENT_DISABLE_TIMING);
 #if defined(ENABLE_ACL)
-  // NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
+  // NOTE(karlluo): for ATB, all device blocks locate on a flatten plane memory space.
   // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
   // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
   // head_dim], where 2 represents key and value. The Ascend ATB kv cache consists of kcache and vcache, which are
@@ -215,8 +217,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
         fmt::format("ModelInput batch_size exceed max_batch_size. {} > {}", batch_size, model_config_.max_batch_size));
   }
 
-  multi_token_request_max_tokens = 0;
-
   max_forwarding_tokens = 0;
 
   single_token_request_max_tokens = 0;
@@ -237,8 +237,12 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   std::vector<int> src_flexible_token_idx_cpu;
 
   std::vector<uint64_t> flexible_offset_uint64_cpu = {0};
+
   total_prefix_len = 0;
   for (const auto& forward_req : forward_reqs) {
+    if (forward_req.attn_dp_group_id != attn_dp_group_id_) {
+      continue;
+    }
     infer_stage = forward_req.infer_stage;
     // Judging whether the current request needs to go through the multi-token forwarding or the single-token
     // forwarding.
@@ -257,6 +261,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
       }
       flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + forward_req.prefix_cache_len -
                                               forward_req.flexible_cache_len);
+
       multi_token_request_num++;
       total_prefix_len += forward_req.prefix_cache_len;
       multi_token_request_total_seq_len += forward_req.forwarding_tokens->size();
@@ -797,7 +802,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     all_seq_len += forward_reqs[f_req_idx].forwarding_tokens->size();
   }
   layers_slot_mapping_host.resize(layer_num_on_node_ * slot_mapping_dim_1, 0);
-  // NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
+  // NOTE(karlluo): for ATB, all device blocks locate on a flatten plane memory space.
   // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
   // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
   // head_dim], where 2 represents key and value. The Ascend ATB kv cache consists of kcache and vcache, which are

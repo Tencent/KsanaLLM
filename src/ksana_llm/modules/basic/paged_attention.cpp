@@ -10,6 +10,7 @@ namespace ksana_llm {
 template <typename T>
 PagedAttention<T>::PagedAttention(bool is_neox, const LayerCreationContext<T>& creation_context,
                                   const AttentionCreationConfig& attn_config) {
+  attn_dp_group_id_ = creation_context.rank / attn_config.tensor_para_size;
   paged_attention_layer_ = CreateAttentionLayer<T, PagedAttentionLayer>(attn_config.data_type);
   uint32_t zero = 0;
   std::vector<std::any> attention_param;

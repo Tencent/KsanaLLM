@@ -24,7 +24,7 @@ namespace llm_kernels {
 namespace nvidia {
 
 template <size_t num_dims, typename IndexType>
-PermuteKernelParams<num_dims, IndexType> generatePermuteParams(const size_t* src_dims, const void* src,
+PermuteKernelParams<num_dims, IndexType> GeneratePermuteParams(const size_t* src_dims, const void* src,
                                                                const size_t* permutation, void* dst, size_t count) {
   PermuteKernelParams<num_dims, IndexType> params;
   params.src_index_helper = NdIndexOffsetHelper<IndexType, num_dims>(src_dims);
@@ -67,7 +67,7 @@ void InvokePermute(void* input, void* output, std::vector<size_t> input_shape, s
   for (size_t& dim : input_shape) {
     total_size *= dim;
   }
-  PermuteKernelParams<num_dims, size_t> permute_params = generatePermuteParams<num_dims, size_t>(
+  PermuteKernelParams<num_dims, size_t> permute_params = GeneratePermuteParams<num_dims, size_t>(
       const_cast<const size_t*>(input_shape.data()), const_cast<const void*>(input),
       const_cast<const size_t*>(permutation.data()), output, total_size);
 
@@ -80,6 +80,7 @@ template void InvokePermute<4ul, 4ul>(void*, void*, std::vector<size_t>, std::ve
 template void InvokePermute<3ul, 4ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<2ul, 4ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<2ul, 1ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
+template void InvokePermute<2ul, 2ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<4ul, 2ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<3ul, 2ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);
 template void InvokePermute<4ul, 1ul>(void*, void*, std::vector<size_t>, std::vector<size_t>, cudaStream_t&);

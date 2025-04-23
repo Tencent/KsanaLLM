@@ -219,7 +219,7 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
     }
   }
 
-  std::shared_ptr<CacheManagerInterface>& GetCacheManager(int dp_idx) { return dummy_cache_mgr_; }
+  std::shared_ptr<CacheManagerInterface>& GetCacheManager(int attn_dp_idx) { return dummy_cache_mgr_; }
 
   std::shared_ptr<ScheduleOutputGroup> Schedule() override {
     std::this_thread::sleep_for(std::chrono::microseconds(1));

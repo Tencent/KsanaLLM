@@ -67,6 +67,13 @@ struct WorkerInferRequest {
     return block_ptrs;
   }
 
+  // current froward request related attention data para group id
+  // NOTE(karlluo): for example: machine has 4 GPUs, Attention Data Parallelism is 2, Tensor Parallelism is 2.
+  // |----Attn DP Group id 0----|----Attn DP Group id 1----|
+  // |     TP 0   |     TP1     |     TP0    |     TP1     |
+  // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
+  uint32_t attn_dp_group_id = 0;
+
   // Not used.
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
 

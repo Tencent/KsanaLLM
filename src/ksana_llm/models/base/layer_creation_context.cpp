@@ -36,6 +36,7 @@ void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_
   int head_num = model_config_.head_num;
   int size_per_head = model_config_.size_per_head;
   int tensor_para_size = model_config_.tensor_para_size;
+  int data_para_size = model_config_.attn_data_para_size;
   int rotary_embedding = model_config_.rotary_embedding;
   int head_num_per_tp = head_num / tensor_para_size;
   int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;
@@ -54,6 +55,7 @@ void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_
   attn_config.size_per_head = size_per_head;
   attn_config.stride_size = stride_size;
   attn_config.tensor_para_size = tensor_para_size;
+  attn_config.data_para_size = data_para_size;
   attn_config.data_type = model_config_.weight_data_type;
   attn_config.rotary_embedding = rotary_embedding;
   attn_config.rope_theta = rope_theta;

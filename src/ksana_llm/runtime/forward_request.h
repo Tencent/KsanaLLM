@@ -97,6 +97,13 @@ struct ForwardRequest {
 
   std::shared_ptr<CacheManagerInterface> cache_manager;
 
+  // current froward request related attention data para group id
+  // NOTE(karlluo): for example: machine has 4 GPUs, Attention Data Parallelism is 2, Tensor Parallelism is 2.
+  // |----Attn DP Group id 0----|----Attn DP Group id 1----|
+  // |     TP 0   |     TP1     |     TP0    |     TP1     |
+  // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
+  uint32_t attn_dp_group_id = 0;
+
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
   // NOTE(xingjinglu)When ENABLE_CUDA, if enable_blocked_multi_token_fowarding_kv is true, it
   // will use the variable the same as ACL. Now, regardless of whether  enable_blocked_multi_token_fowarding_kv is

@@ -117,8 +117,7 @@ Status BatchManager::MainProcess() {
 
   while (!terminated_) {
     std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule();
-    // TODO(yancyliu): add dp executors using these schedule outputs
-    auto schedule_output = schedule_output_group->outputs.at(0);
+    ScheduleOutput schedule_output = MergeScheduleOutputGroup(schedule_output_group);
     if (schedule_output_group->RunningSize() == 0) {
       if (batch_scheduler_->IsIdle()) {
         queue_waiter_->Wait();
@@ -133,7 +132,7 @@ Status BatchManager::MainProcess() {
     time_t start_time_ns = ProfileTimer::GetCurrentTimeInNs();
     uint64_t forward_token_num = 0;  // number of tokens computed in this step
     uint64_t input_token_num = 0;    // number of tokens may consume kv-cache
-    for (auto &req : schedule_output->running_reqs) {
+    for (auto &req : schedule_output.running_reqs) {
       input_token_num += req->output_tokens.size();
       // number of tokens computed in this step for current request
       int token_num =
@@ -150,7 +149,7 @@ Status BatchManager::MainProcess() {
     RECORD_TRACE_EVENT(std::to_string(forward_token_num), TraceEventType::ForwardTokenNum, TRACE_PROCESS_NAME_METRICS,
                        TRACE_THREAD_NAME_FORWARD_TOKEN_NUM, TraceEventPhase::Begin, start_time_ns);
 
-    for (auto &req : schedule_output->running_reqs) {
+    for (auto &req : schedule_output.running_reqs) {
       RECORD_TRACE_EVENT(req_infos[req->req_id].first, req_infos[req->req_id].second, std::to_string(req->req_id),
                          TRACE_THREAD_NAME_PREFILL_DECODE, TraceEventPhase::Begin, start_time_ns);
     }
@@ -159,14 +158,14 @@ Status BatchManager::MainProcess() {
     {
       // Send schedule result to all workers if in distributed mode.
       if (!context_->IsStandalone()) {
-        KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output->schedule_id << " to all workers.";
-        BroadcastScheduleOutput(schedule_output);
+        KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output.schedule_id << " to all workers.";
+        BroadcastScheduleOutput(&schedule_output);
 
         // Use a fixed hidden unit buffer.
         InitHiddenUnits();
       }
 
-      Status status = llm_runtime_->Step(schedule_output, false);
+      Status status = llm_runtime_->Step(&schedule_output, false);
       if (!status.OK()) {
         KLLM_LOG_ERROR << status.ToString();
       }
@@ -178,7 +177,7 @@ Status BatchManager::MainProcess() {
 
         // lm head & sampling
         ResetReceiveWaiter();
-        status = llm_runtime_->Step(schedule_output, true);
+        status = llm_runtime_->Step(&schedule_output, true);
         if (!status.OK()) {
           KLLM_LOG_ERROR << status.ToString();
         }
@@ -217,7 +216,7 @@ Status BatchManager::MainProcess() {
                        TRACE_THREAD_NAME_FUTURE_BLK_NUM, TraceEventPhase::End, end_time_ns);
 
     // Record end of trace events
-    for (auto &req : schedule_output->running_reqs) {
+    for (auto &req : schedule_output.running_reqs) {
       RECORD_TRACE_EVENT(req_infos[req->req_id].first, req_infos[req->req_id].second, std::to_string(req->req_id),
                          TRACE_THREAD_NAME_PREFILL_DECODE, TraceEventPhase::End, end_time_ns);
     }
@@ -306,6 +305,83 @@ Status BatchManager::Stop() {
 
   KLLM_LOG_INFO << "batch manager stopped.";
   return Status();
+}
+
+ScheduleOutput BatchManager::MergeScheduleOutputGroup(std::shared_ptr<ScheduleOutputGroup> &schedule_output_group) {
+  ScheduleOutput merged_schedule_output;
+  if (schedule_output_group->outputs.size() == 1) {
+    merged_schedule_output = *(schedule_output_group->outputs.at(0));
+  } else {
+    // NOTE(karlluo): merge all schedule group outputs into one schedule output instance
+    merged_schedule_output.schedule_id = schedule_output_group->schedule_id;
+
+    // NOTE(karlluo): calculate reserve vector space
+    size_t finish_req_ids_reserve_size = 0;
+    size_t merged_swapout_req_ids_reserve_size = 0;
+    size_t merged_swapin_req_ids_reserve_size = 0;
+    size_t swapout_req_block_ids_reserve_size = 0;
+    size_t swapin_req_block_ids_reserve_size = 0;
+    size_t running_reqs_reserve_size = 0;
+    size_t worker_running_reqs_reserve_size = 0;
+    for (size_t attn_dp_idx = 0; attn_dp_idx < schedule_output_group->outputs.size(); ++attn_dp_idx) {
+      ScheduleOutput *schedule_output = schedule_output_group->outputs.at(attn_dp_idx);
+      if (schedule_output == nullptr) {
+        continue;
+      }
+      finish_req_ids_reserve_size += schedule_output->finish_req_ids.size();
+      merged_swapout_req_ids_reserve_size += schedule_output->merged_swapout_req_ids.size();
+      merged_swapin_req_ids_reserve_size += schedule_output->merged_swapin_req_ids.size();
+      swapout_req_block_ids_reserve_size += schedule_output->swapout_req_block_ids.size();
+      swapin_req_block_ids_reserve_size += schedule_output->swapin_req_block_ids.size();
+      running_reqs_reserve_size += schedule_output->running_reqs.size();
+      worker_running_reqs_reserve_size += schedule_output->worker_running_reqs.size();
+    }
+
+    merged_schedule_output.finish_req_ids.reserve(finish_req_ids_reserve_size);
+    merged_schedule_output.merged_swapout_req_ids.reserve(merged_swapout_req_ids_reserve_size);
+    merged_schedule_output.merged_swapin_req_ids.reserve(merged_swapin_req_ids_reserve_size);
+    merged_schedule_output.swapout_req_block_ids.reserve(swapout_req_block_ids_reserve_size);
+    merged_schedule_output.swapin_req_block_ids.reserve(swapin_req_block_ids_reserve_size);
+    merged_schedule_output.running_reqs.reserve(running_reqs_reserve_size);
+    merged_schedule_output.worker_running_reqs.reserve(worker_running_reqs_reserve_size);
+
+    for (size_t attn_dp_idx = 0; attn_dp_idx < schedule_output_group->outputs.size(); ++attn_dp_idx) {
+      ScheduleOutput *schedule_output = schedule_output_group->outputs.at(attn_dp_idx);
+      if (schedule_output == nullptr) {
+        continue;
+      }
+
+      for (auto req = schedule_output->running_reqs.begin(); req != schedule_output->running_reqs.end(); ++req) {
+        (*req)->attn_dp_group_id = attn_dp_idx;
+      }
+      for (auto req = schedule_output->worker_running_reqs.begin(); req != schedule_output->worker_running_reqs.end();
+           ++req) {
+        (*req)->attn_dp_group_id = attn_dp_idx;
+      }
+
+      merged_schedule_output.finish_req_ids.insert(merged_schedule_output.finish_req_ids.end(),
+                                                   schedule_output->finish_req_ids.begin(),
+                                                   schedule_output->finish_req_ids.end());
+      merged_schedule_output.merged_swapout_req_ids.insert(merged_schedule_output.merged_swapout_req_ids.end(),
+                                                           schedule_output->merged_swapout_req_ids.begin(),
+                                                           schedule_output->merged_swapout_req_ids.end());
+      merged_schedule_output.merged_swapin_req_ids.insert(merged_schedule_output.merged_swapin_req_ids.end(),
+                                                          schedule_output->merged_swapin_req_ids.begin(),
+                                                          schedule_output->merged_swapin_req_ids.end());
+      merged_schedule_output.swapout_req_block_ids.insert(schedule_output->swapout_req_block_ids.begin(),
+                                                          schedule_output->swapout_req_block_ids.end());
+      merged_schedule_output.swapin_req_block_ids.insert(schedule_output->swapin_req_block_ids.begin(),
+                                                         schedule_output->swapin_req_block_ids.end());
+      merged_schedule_output.running_reqs.insert(merged_schedule_output.running_reqs.end(),
+                                                 schedule_output->running_reqs.begin(),
+                                                 schedule_output->running_reqs.end());
+      merged_schedule_output.worker_running_reqs.insert(merged_schedule_output.worker_running_reqs.end(),
+                                                        schedule_output->worker_running_reqs.begin(),
+                                                        schedule_output->worker_running_reqs.end());
+    }
+  }
+
+  return merged_schedule_output;
 }
 
 }  // namespace ksana_llm

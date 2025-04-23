@@ -145,6 +145,9 @@ class InferRequest {
   // Different reqs may have different cache managers.
   std::shared_ptr<CacheManagerInterface> cache_manager;
 
+  // data parallel id of this request.
+  uint32_t attn_dp_group_id = 0;
+
   /*******************************************************************
    * State info used in generation
    * TODO (robertyuan): Move them into a structure later

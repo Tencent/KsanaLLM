@@ -13,6 +13,8 @@ FlashMlaAttention<T>::FlashMlaAttention(const size_t layer_idx, bool is_neox,
                                         const LayerCreationContext<T>& creation_context,
                                         const AttentionCreationConfig& attn_config)
     : context_(creation_context.context), rank_(creation_context.rank) {
+  attn_dp_group_id_ = rank_ / attn_config.tensor_para_size;
+
   uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   uint32_t qk_nope_head_dim = attn_config.model_config.mla_config.qk_nope_head_dim;
   uint32_t q_lora_rank = attn_config.model_config.mla_config.q_lora_rank;

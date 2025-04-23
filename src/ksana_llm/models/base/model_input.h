@@ -257,6 +257,15 @@ class ModelInput {
 
   // for nextn layer(MTP), record each req's first token index in hidden output
   std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
+
+  // data parallel ranks number
+  size_t dp_num_ = 1;
+  // current rank related attention data para group id
+  // NOTE(karlluo): for example: machine has 4 GPUs, Attention Data Parallelism is 2, Tensor Parallelism is 2.
+  // |----Attn DP Group id 0----|----Attn DP Group id 1----|
+  // |     TP 0   |     TP1     |     TP0    |     TP1     |
+  // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
+  size_t attn_dp_group_id_ = 0;
 };
 
 }  // namespace ksana_llm

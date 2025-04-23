@@ -107,6 +107,7 @@ void LlmRuntime::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req
   forward_req.timestamp_in_ms = req_ptr->timestamp_in_ms;
   forward_req.req_ctx = req_ptr->req_ctx;
   forward_req.cache_manager = req_ptr->cache_manager;
+  forward_req.attn_dp_group_id = req_ptr->attn_dp_group_id;
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
   forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
   BuildATBKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids,
@@ -166,7 +167,7 @@ void LlmRuntime::BuildForwardRequests(
 }
 
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
-// NOTE(karlluo): for ATb, all device blocks locate on a flatten plane memory space.
+// NOTE(karlluo): for ATB, all device blocks locate on a flatten plane memory space.
 // The Ksana kv cache consists of blocks, each of which is an independent storage space. The blocks are not
 // guaranteed to be contiguous in memory. Each block has a shape of [2, layer_num, block_token_num, head_num,
 // head_dim], where 2 represents key and value. The Ascend ATB kv cache consists of kcache and vcache, which are

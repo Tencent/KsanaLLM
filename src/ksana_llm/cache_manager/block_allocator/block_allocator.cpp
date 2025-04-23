@@ -1,8 +1,6 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#pragma once
-
 #include "ksana_llm/cache_manager/block_allocator/block_allocator.h"
 
 #include "fmt/core.h"

@@ -173,6 +173,24 @@ TEST_F(HiddenUnitBufferTest, TestConvert) {
   DestroyHiddenUnitBufferPool();
 }
 
+TEST_F(HiddenUnitBufferTest, HiddenUnitBufferCommonTest) {
+  InitializeHiddenUnitBufferPool();
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = nullptr;
+
+  hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
+  EXPECT_TRUE(hidden_unit_buffer != nullptr);
+
+  SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+  EXPECT_TRUE(GetCurrentHiddenUnitBuffer() == hidden_unit_buffer);
+
+  GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+  EXPECT_TRUE(GetHiddenUnitBufferPool()->GetDeviceBuffer() == hidden_unit_buffer);
+
+  GetHiddenUnitBufferPool()->Stop();
+  DestroyHiddenUnitBufferPool();
+  EXPECT_TRUE(GetHiddenUnitBufferPool() == nullptr);
+}
+
 TEST_F(HiddenUnitBufferTest, TestHiddenUnitBufferPool) {
   InitializeHiddenUnitBufferPool();
   InitBufferSize();

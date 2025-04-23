@@ -84,21 +84,11 @@ __global__ void InvokeRotaryEmbeddingKernel(
   if (mask_i == 0) {
     return;
   }
-  
-  // if (threadIdx.x == 0)
-  // printf("%p %d %d %d %f\n", cos_sin_cache, int(pos), rotary_dim, int(pos * rotary_dim), float(cos_sin_cache[0]));
-  const T* cache_ptr = cos_sin_cache + pos * rotary_dim;
 
+  const T* cache_ptr = cos_sin_cache + pos * rotary_dim;
   const int embed_dim = rotary_dim / 2;
   const T* cos_ptr = cache_ptr;
   const T* sin_ptr = cache_ptr + embed_dim;
-  // const T* cos_ptr = cos_sin_cache;
-  // const T* sin_ptr = cos_sin_cache;
-  // if (threadIdx.x == 0)
-  // for (int i = 0; i < 1; i++) {
-  //   printf("%p %d %d %f %f %p %d %d %d %f\n", cos_ptr, int(pos), i, float(cos_ptr[i]), float(sin_ptr[i]), cos_sin_cache,
-  //          int(pos), rotary_dim, int(pos * rotary_dim), float(cos_sin_cache[0]));
-  // }
 
   const int nq = num_heads * embed_dim;
   for (int i = threadIdx.x; i < nq; i += blockDim.x) {
@@ -292,9 +282,6 @@ __global__ void InvokeYarnComputeCosSinWithCacheKernel(T* __restrict__ cos_sin_c
 
     float freq = pos * inv_freq;
     cos_sin_cache[pos * rotary_dim + rid] = (T)(cos(freq) * mscale);
-    // if (pos * rotary_dim + rid < 100) {
-    //   printf("%d %f\n",pos * rotary_dim + rid, float(cos_sin_cache[pos * rotary_dim + rid]));
-    // }
     cos_sin_cache[pos * rotary_dim + rotary_dim / 2 + rid] = (T)(sin(freq) * mscale);
   }
 }
@@ -435,7 +422,6 @@ void RotaryEmbeddingCuda<T>::SetConfig(T* cos_sin_cache, const int rotary_dim, c
     params_.key_stride = rotary_dim;
     params_.num_kv_heads = 1;
     params_.head_size = rotary_dim;
-    // printf("query_stride = %d key_stride = %d head_size = %d \n", params_.query_stride, params_.key_stride, params_.head_size);
   }
   ComputeCosSinWithCache(params_);
 }
