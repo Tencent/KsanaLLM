@@ -122,6 +122,9 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
 
     // mrotary_embedding_pos_offset
     serialized_bytes += sizeof(int64_t);
+
+    // attn_dp_group_id
+    serialized_bytes += sizeof(uint32_t);
   }
 
   return serialized_bytes;
@@ -185,6 +188,10 @@ Status ScheduleOutputParser::SerializeAsWorkerInferRequest(const std::vector<std
     // mrotary_embedding_pos_offset
     std::memcpy(data + offset, &req->mrotary_embedding_pos_offset, sizeof(int64_t));
     offset += sizeof(int64_t);
+
+    // attn_dp_group_id
+    std::memcpy(data + offset, &req->attn_dp_group_id, sizeof(uint32_t));
+    offset += sizeof(uint32_t);
   }
   bytes = offset;
 
@@ -255,6 +262,10 @@ Status ScheduleOutputParser::DeserializeWorkerInferRequest(
     // mrotary_embedding_pos_offset.
     req->mrotary_embedding_pos_offset = *reinterpret_cast<int64_t*>(data + offset);
     offset += sizeof(int64_t);
+
+    // attn_dp_group_id
+    req->attn_dp_group_id = *reinterpret_cast<uint32_t*>(data + offset);
+    offset += sizeof(uint32_t);
 
     // Get model instance from data hub.
     req->model_instance = GetModelInstance(req->model_name);
