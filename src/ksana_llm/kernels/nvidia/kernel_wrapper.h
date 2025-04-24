@@ -145,6 +145,10 @@ void InvokeMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle
                   cublasLtMatmulAlgo_t* cublaslt_algo);
 
 template <typename T>
+void InvokeBatchedMatMul(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int batch_size, int m, int n,
+                         int k, const void* a_ptr, const void* b_ptr, void* c_ptr);
+
+template <typename T>
 void InvokeAddBiasResidual(const void* input_a, const void* input_b, const void* bias, const int m, const int n,
                            void* output, cudaStream_t stream);
 

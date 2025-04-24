@@ -659,6 +659,23 @@ INVOKE_MATMUL(__nv_bfloat16, CUDA_R_16BF);
 #endif
 #undef INVOKE_MATMUL
 
+
+#define INVOKE_BATCHED_GEMM(T, CUDA_TYPE)                                                                             \
+  template <>                                                                                                         \
+  void InvokeBatchedMatMul<T>(cublasHandle_t cublas_handle, cublasLtHandle_t cublaslt_handle, int batch_size, int m,   \
+                             int n, int k, const void* a_ptr, const void* b_ptr, void* c_ptr) {                       \
+    CUDA_CHECK(llm_kernels::nvidia::InvokeCublasStridedBatchedGemm(                                                   \
+        cublas_handle, cublaslt_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, b_ptr, n, k* n, CUDA_TYPE, a_ptr, k, m* k, \
+        CUDA_TYPE, c_ptr, n, m* n, CUDA_TYPE, batch_size, CUDA_R_32F));                                               \
+  }
+  INVOKE_BATCHED_GEMM(float, CUDA_R_32F);
+  INVOKE_BATCHED_GEMM(half, CUDA_R_16F);
+#ifdef ENABLE_BFLOAT16
+INVOKE_BATCHED_GEMM(__nv_bfloat16, CUDA_R_16BF);
+#endif
+#undef INVOKE_BATCHED_GEMM
+
+
 template <typename T>
 void InvokeAddBiasResidual(const void* input_a, const void* input_b, const void* bias, const int m, const int n,
                            void* output, cudaStream_t stream) {
