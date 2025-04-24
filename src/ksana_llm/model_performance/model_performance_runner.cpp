@@ -65,33 +65,32 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   env->InitializeBlockManagerConfig();
   env->GetBlockManagerConfig(block_manager_config);
   OptimizeBlockManagerConfig(block_manager_config);
+  env->SetBlockManagerConfig(block_manager_config);
 
   // init CacheManager
   CacheManagerConfig cache_manager_config;
   env->GetCacheManagerConfig(cache_manager_config);
-  // close prefix cache to simplify the management of kv cache
   cache_manager_config.enable_prefix_caching = false;
 
-  BlockAllocatorGroupConfig group_1_config;
-  group_1_config.devices = {0, 1};
-  group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
-  group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
-  group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
-
   BlockAllocatorManagerConfig block_allocator_manager_config;
-  block_allocator_manager_config[1] = group_1_config;
+  attn_dp_worker_num_ = env->GetAttnDataParallelSize();
+  // TODO(rockcao): support attn_dp_worker_num_ > 1
+  KLLM_CHECK_WITH_INFO(attn_dp_worker_num_ == 1, "Currently only support attn_dp == 1");
+  for (int dp_id = 0; dp_id < attn_dp_worker_num_; ++dp_id) {
+    BlockAllocatorGroupConfig dp_group_config;
+    dp_group_config.devices = env->GetDataParaGroupDevices(dp_id);
+    dp_group_config.device_block_num = env->GetTotalDeviceBlockNum();
+    dp_group_config.host_block_num = env->GetTotalHostBlockNum();
+    dp_group_config.block_size = env->GetBlockSize();
+    block_allocator_manager_config[dp_id] = dp_group_config;
+    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+    std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
+        block_allocator_manager.GetBlockAllocatorGroup(dp_id);
 
-  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-  BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
-
-  cache_manager_config.block_token_num = 16;
-  cache_manager_config.tensor_para_size = 2;
-  cache_manager_config.swap_threadpool_size = 2;
-  cache_manager_config.enable_prefix_caching = true;
-
-  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
-      block_allocator_manager.GetBlockAllocatorGroup(1);
-  cache_manager_ = CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group);
+    cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group));
+  }
+  cache_manager_ = cache_managers_[0];
 
   // init WorkerGroup
   worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_);
@@ -210,6 +209,7 @@ void ModelPerformanceRunner::InitRequests() {
     req.input_refit_embedding = &embedding_slice_;
     req.logits_buf = model_instance_->GetLogitsPtr();
     req.logits_offset = 0;
+    req.attn_dp_group_id = 0;
     if (req_id < multi_token_request_num_) {  // multi_token_request
       input_ids_vec_[req_id].resize(multi_token_request_token_num_);
       req.forwarding_tokens = &input_ids_vec_[req_id];
