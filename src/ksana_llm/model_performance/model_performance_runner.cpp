@@ -216,6 +216,7 @@ void ModelPerformanceRunner::InitRequests() {
       std::generate(req.forwarding_tokens->begin(), req.forwarding_tokens->end(), [&]() { return dis(gen); });
       req.infer_stage = InferStage::STAGE_CONTEXT;
       req.kv_cached_token_num = multi_token_cached_token_num_;
+      req.prefix_cache_len = multi_token_cached_token_num_;
     } else {  // single_token_request
       input_ids_vec_[req_id].resize(single_token_request_cached_token_num_ + 1);
       req.forwarding_tokens = &input_ids_vec_[req_id];

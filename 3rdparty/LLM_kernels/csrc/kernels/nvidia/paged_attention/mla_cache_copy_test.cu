@@ -138,7 +138,6 @@ class MlaPagedAttentionTestSuit : public NvidiaTestSuitBase {
 
   void TearDown() override {
     NvidiaTestSuitBase::TearDown();
-
     // Free device memory.
     cudaFree(dev_k_src_);
     cudaFree(dev_v_src_);
@@ -190,15 +189,15 @@ class MlaPagedAttentionTestSuit : public NvidiaTestSuitBase {
   // without_prefix_offsets: [0, 1, 10]
   // block_offsets: [0, 2, 5]
 
-  int kv_lora_rank_ = 4;
-  int qk_rope_head_dim_ = 2;
-  int qk_nope_head_dim_ = 2;
-  int v_head_dim_ = 2;
+  int kv_lora_rank_ = 512;
+  int qk_rope_head_dim_ = 64;
+  int qk_nope_head_dim_ = 128;
+  int v_head_dim_ = qk_nope_head_dim_;
 
-  int num_heads_ = 2;
+  int num_heads_ = 8;
 
   int batch_size_ = 2;
-  size_t block_size_ = 16;
+  size_t block_size_ = 64;
 
   float k_scale_ = 1.0;
   float v_scale_ = 1.0;
@@ -207,8 +206,8 @@ class MlaPagedAttentionTestSuit : public NvidiaTestSuitBase {
   int total_len_with_prefix_;
   int total_len_without_prefix_;
 
-  std::vector<int> input_token_num_ = {17, 41};
-  std::vector<int> input_prefix_len_ = {16, 32};
+  std::vector<int> input_prefix_len_ = {1000, 1000};
+  std::vector<int> input_token_num_ = {1002, 1002};
 
   std::vector<size_t> host_input_offsets_ = {0};
   std::vector<int> host_block_offsets_ = {0};
@@ -328,10 +327,13 @@ TEST_F(MlaPagedAttentionTestSuit, MlaExtendKVPrefixWithEmptyTest) {
 
 TEST_F(MlaPagedAttentionTestSuit, MlaCopyKeyBlockWithReplicationTest) {
   // Initialize prefix cache block.
+  // kv_lora_rank_: The dimension of the downward projection matrix for keys and values, with a default value of 512.
   size_t kv_stride_size = kv_lora_rank_ + qk_rope_head_dim_;
   std::vector<std::vector<float>> host_block_list;
   for (size_t i = 0; i < host_block_offsets_.back(); ++i) {
     std::vector<float> block(block_size_ * kv_stride_size, 0);
+    // Each cache block stores the key data of block_size_ tokens.
+    // The size of each cache block is: block_size_ * kv_stride_size
     host_block_list.push_back(block);
   }
 
@@ -350,11 +352,38 @@ TEST_F(MlaPagedAttentionTestSuit, MlaCopyKeyBlockWithReplicationTest) {
     }
   }
 
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+
+  cudaEventRecord(start);
   MlaCopyKeyBlockWithReplication<float, float, llm_kernels::utils::KVCacheType::kAuto>(
-      dev_attn_k_states_, dev_k_list_, kv_lora_rank_ + qk_rope_head_dim_, kv_lora_rank_, qk_rope_head_dim_, num_heads_,
-      qk_nope_head_dim_ + qk_rope_head_dim_, qk_nope_head_dim_, dev_prefix_offsets_, dev_without_prefix_offsets_,
-      dev_block_offsets_, block_size_, total_prefix_len_, nullptr);
-  cudaDeviceSynchronize();
+      dev_attn_k_states_ /*k_out*/, dev_k_list_ /*k_list*/, kv_lora_rank_ + qk_rope_head_dim_ /*src_stride_size*/,
+      kv_lora_rank_ /*src_copy_offset*/, qk_rope_head_dim_ /*src_copy_len*/, num_heads_ /*dst_num_heads*/,
+      qk_nope_head_dim_ + qk_rope_head_dim_ /*dst_head_size*/, qk_nope_head_dim_ /*dst_copy_offset*/,
+      dev_prefix_offsets_ /*prefix_offsets*/, dev_without_prefix_offsets_ /*without_prefix_offsets*/,
+      dev_block_offsets_ /*block_offsets*/, block_size_ /*block_size*/, total_prefix_len_ /*total_prefix_len*/,
+      nullptr);
+  cudaEventRecord(stop);
+  cudaEventSynchronize(stop);
+  const int RUNS = 10;
+  float total_time = 0;
+  for (int i = 0; i < RUNS; ++i) {
+    cudaEventRecord(start);
+    MlaCopyKeyBlockWithReplication<float, float, llm_kernels::utils::KVCacheType::kAuto>(
+        dev_attn_k_states_ /*k_out*/, dev_k_list_ /*k_list*/, kv_lora_rank_ + qk_rope_head_dim_ /*src_stride_size*/,
+        kv_lora_rank_ /*src_copy_offset*/, qk_rope_head_dim_ /*src_copy_len*/, num_heads_ /*dst_num_heads*/,
+        qk_nope_head_dim_ + qk_rope_head_dim_ /*dst_head_size*/, qk_nope_head_dim_ /*dst_copy_offset*/,
+        dev_prefix_offsets_ /*prefix_offsets*/, dev_without_prefix_offsets_ /*without_prefix_offsets*/,
+        dev_block_offsets_ /*block_offsets*/, block_size_ /*block_size*/, total_prefix_len_ /*total_prefix_len*/,
+        nullptr);
+    cudaEventRecord(stop);
+    cudaEventSynchronize(stop);
+    float t;
+    cudaEventElapsedTime(&t, start, stop);
+    total_time += t;
+  }
+  printf("MlaCopyKeyBlockWithReplication Average time: %.3f ms\n", total_time / RUNS);
 
   // Copy result to host.
   std::vector<float> host_attn_k_dst(host_attn_k_states_.size());
@@ -423,10 +452,30 @@ TEST_F(MlaPagedAttentionTestSuit, MlaCopyValueBlockToBufferTest) {
     }
   }
 
+  cudaEvent_t start, stop;
+  cudaEventCreate(&start);
+  cudaEventCreate(&stop);
+
+  cudaEventRecord(start);
   MlaCopyValueBlockToBuffer<float, float, llm_kernels::utils::KVCacheType::kAuto>(
       dev_kv_buffer_, dev_v_list_, kv_stride_size, 0, kv_lora_rank_, kv_lora_rank_, dev_prefix_offsets_,
       dev_block_offsets_, block_size_, total_prefix_len_, nullptr);
-  cudaDeviceSynchronize();
+  cudaEventRecord(stop);
+  cudaEventSynchronize(stop);
+  const int RUNS = 10;
+  float total_time = 0;
+  for (int i = 0; i < RUNS; ++i) {
+    cudaEventRecord(start);
+    MlaCopyValueBlockToBuffer<float, float, llm_kernels::utils::KVCacheType::kAuto>(
+        dev_kv_buffer_, dev_v_list_, kv_stride_size, 0, kv_lora_rank_, kv_lora_rank_, dev_prefix_offsets_,
+        dev_block_offsets_, block_size_, total_prefix_len_, nullptr);
+    cudaEventRecord(stop);
+    cudaEventSynchronize(stop);
+    float t;
+    cudaEventElapsedTime(&t, start, stop);
+    total_time += t;
+  }
+  printf("MlaCopyValueBlockToBufferTest Average time: %.3f ms\n", total_time / RUNS);
 
   // Copy result to host.
   std::vector<float> host_kv_buffer_dst(host_kv_buffer_.size());
