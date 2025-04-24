@@ -96,17 +96,26 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   const Tensor& k_pe_tensor = input_tensors[16];
   auto skipped_k_pe_ptr =
       k_pe_tensor.GetPtr<void>() + context_tokens * (k_pe_tensor.GetTotalBytes() / k_pe_tensor.shape[0]);
+
   void* kv_b_nope_proj_weight = input_tensors[17].GetPtr<void>();
-  void* kv_b_nope_weight_scale =
-      input_tensors[17].weight_scales == nullptr ? nullptr : input_tensors[17].weight_scales->GetPtr<void>();
   void* v_head_proj_weight = input_tensors[18].GetPtr<void>();
-  void* v_head_weight_scale =
-      input_tensors[18].weight_scales == nullptr ? nullptr : input_tensors[18].weight_scales->GetPtr<void>();
   void* o_proj_weight = input_tensors[19].GetPtr<void>();
-  void* o_weight_scale =
-      input_tensors[19].weight_scales == nullptr ? nullptr : input_tensors[19].weight_scales->GetPtr<void>();
+
+  void* kv_b_nope_weight_scale = nullptr;
+  void* v_head_weight_scale = nullptr;
+  void* o_weight_scale = nullptr;
+  if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
+    kv_b_nope_weight_scale = input_tensors[17].weight_scales->GetPtr<void>();
+    v_head_weight_scale = input_tensors[18].weight_scales->GetPtr<void>();
+    o_weight_scale = input_tensors[19].weight_scales->GetPtr<void>();
+  } else if (this->mm_quant_mode_ == QUANT_GPTQ) {
+    kv_b_nope_weight_scale = input_tensors[17].scales->GetPtr<void>();
+    v_head_weight_scale = input_tensors[18].scales->GetPtr<void>();
+    o_weight_scale = input_tensors[19].scales->GetPtr<void>();
+  }
+
   size_t o_proj_dim = input_tensors[19].shape[1];
-  if (o_weight_scale) {
+  if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
     o_proj_dim = input_tensors[19].shape[0];
   }
   out.shape = {query.shape[0], o_proj_dim};
@@ -171,7 +180,8 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
       skipped_context_rotary_embedding_mask_ptr, total_tokens, this->attn_scale_, this->rotary_embedding_cuda_,
       workspace.GetPtr<void>(), this->layernorm_eps_, this->use_qk_norm_, input_tensors[9].GetPtr<void>(),
       input_tensors[10].GetPtr<void>(), workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_,
-      qkv_workspace.GetPtr<void>(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
+      qkv_workspace.GetPtr<void>(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq,
+      this->mm_quant_mode_);
 
   return Status();
 }

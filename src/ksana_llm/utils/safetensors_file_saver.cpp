@@ -11,7 +11,6 @@
 #include <nlohmann/json.hpp>
 #include "ksana_llm/utils/device_types.h"
 
-
 using json = nlohmann::json;
 
 namespace ksana_llm {
@@ -34,6 +33,8 @@ std::string SafetensorsFileSaver::ConvertDataTypeToSafetensorsDtype(DataType dat
       return "I32";
     case TYPE_FP8_E4M3:
       return "F8_E4M3";
+    case TYPE_UINT8:
+      return "UI8";
     default:
       KLLM_THROW(fmt::format("Unsupported data type: {}", GetTypeString(data_type)));
   }

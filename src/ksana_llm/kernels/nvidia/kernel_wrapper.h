@@ -17,9 +17,12 @@
 #include "csrc/utils/quant_type.h"
 
 #include "ksana_llm/utils/common_device.h"
+#include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/nvidia/nccl_utils.h"
 
 namespace ksana_llm {
+
+#define BITS_PER_BYTE 8
 
 void UpdateMoeWna16BlockConfig(std::unordered_map<std::string, int>& config, bool use_moe_wna16_cuda,
                                int num_valid_tokens, int size_k, int size_n, int num_experts, int group_size,
@@ -33,6 +36,9 @@ void InvokeMoeWna16Gemm(cudaStream_t stream, void* output, const void* input, co
                         const void* sorted_token_ids, const void* expert_ids, const void* num_tokens_post_pad,
                         int top_k, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int bit, int num_experts,
                         int size_m, int size_n, int size_k, int group_size, int num_token_blocks);
+
+template <typename T>
+llm_kernels::nvidia::machete::ScalarType GetMacheteDataType();
 
 std::vector<std::string> GetMacheteSupportedSchedules(
     llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
@@ -287,7 +293,8 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                     void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,
                     size_t* without_prefix_offsets, int max_forwarding_tokens, int total_prefix_len,
                     void* seqlens_q_ptr, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,
-                    void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer);
+                    void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer,
+                    QuantMode mm_quant_mode);
 
 size_t GetWorkspaceBuffer(int tokens_num, int num_heads, int seqlen_q, int head_size_v);
 
@@ -304,7 +311,7 @@ void InvokeMlaPagedAttention(
     std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr,
     float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,
     const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,
-    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq);
+    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode);
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokeAbsorbMlaPagedAttention(

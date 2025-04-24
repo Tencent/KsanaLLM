@@ -48,7 +48,8 @@ enum QuantMode {
   QUANT_BLOCK_FP8_E4M3,
   MOE_QUANT_NONE,
   MOE_QUANT_BLOCK_FP8_E4M3,
-  MOE_QUANT_FP8_E4M3
+  MOE_QUANT_FP8_E4M3,
+  MOE_QUANT_GTPQ
 };
 
 enum GroupQuantBackend { NONE_QUANT, CUTLASS_BACKEND, MARLIN_BACKEND, MACHETE_BACKEND };
@@ -96,7 +97,7 @@ struct MoeConfig {
 
   size_t moe_inter_size;
   size_t first_k_dense_replace = 0;
-  size_t shared_expert_inter_size;
+  size_t shared_expert_inter_size = 0;
 
   // For group topk
   uint32_t num_expert_group = 1;

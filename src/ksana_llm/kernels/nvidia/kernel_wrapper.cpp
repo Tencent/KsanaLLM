@@ -44,6 +44,7 @@
 
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/nvidia/cuda_utils.h"
+#include "ksana_llm/utils/search_status.h"
 
 #include "csrc/kernels/nvidia/gptq_marlin/awq_marlin_repack.h"
 #include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin.h"
@@ -143,6 +144,18 @@ INVOKE_MOE_WNA16_GEMM(half);
 INVOKE_MOE_WNA16_GEMM(__nv_bfloat16);
 #endif
 #undef INVOKE_MOE_WNA16_GEMM
+
+#define GET_MACHETE_DATA_TYPE(T, MACHETE_TYPE)                       \
+  template <>                                                        \
+  llm_kernels::nvidia::machete::ScalarType GetMacheteDataType<T>() { \
+    return MACHETE_TYPE;                                             \
+  }
+GET_MACHETE_DATA_TYPE(float, llm_kernels::nvidia::machete::kFloat);
+GET_MACHETE_DATA_TYPE(half, llm_kernels::nvidia::machete::kHalf);
+#ifdef ENABLE_BFLOAT16
+GET_MACHETE_DATA_TYPE(__nv_bfloat16, llm_kernels::nvidia::machete::kBFloat16);
+#endif
+#undef GET_MACHETE_DATA_TYPE
 
 std::vector<std::string> GetMacheteSupportedSchedules(
     llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
@@ -506,7 +519,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -1364,7 +1377,7 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
   } else {
     KLLM_THROW(fmt::format("CastInplace from type {} to {} is not yet implement", tensor.dtype, target_dtype));
   }
-  tensor.dtype = DataType::TYPE_FP16;
+  tensor.dtype = target_dtype;
   return Status();
 }
 
@@ -1558,7 +1571,8 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                     void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,
                     size_t* without_prefix_offsets, int max_forwarding_tokens, int total_prefix_len,
                     void* seqlens_q_ptr, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,
-                    void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer) {
+                    void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer,
+                    QuantMode mm_quant_mode) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -1575,18 +1589,33 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   // 1. kv_nope_proj
   if (kv_b_nope_weight_scale != nullptr) {
     if (workspace == nullptr) {
-      KLLM_THROW("FP8 quantized matmul has not workspace");
+      KLLM_THROW("Quantized matmul has not workspace");
     }
+    if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+      SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
+      void* a_q = workspace;
+      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
+      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
+                                                                                     kv_lora_rank, true, stream);
 
-    SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
-    void* a_q = workspace;
-    float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                   kv_lora_rank, true, stream);
-
-    float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
-                              num_heads * qk_nope_head_dim, stream);
+      float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
+      InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
+                                num_heads * qk_nope_head_dim, stream);
+    } else if (mm_quant_mode == QUANT_GPTQ) {
+      int64_t workspace_size = 0;
+      std::vector<std::string> machete_schedule_map =
+          Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(num_heads * qk_nope_head_dim, kv_lora_rank);
+      std::optional<std::string> best_schedule = std::nullopt;
+      if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+        best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+      }
+      InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
+                        compressed_kv_ptr, kv_b_nope_proj_weight, hidden_buffer_0, GetMacheteDataType<SCALAR_T>(),
+                        llm_kernels::nvidia::machete::kU4B8, kv_b_nope_weight_scale,
+                        std::optional<std::vector<size_t>>({static_cast<size_t>(kv_lora_rank / 128),
+                                                            static_cast<size_t>(num_heads * qk_nope_head_dim)}),
+                        GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+    }
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
                            reinterpret_cast<const void*>(compressed_kv_ptr),
@@ -1595,11 +1624,27 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   }
   // 2. v_head_proj
   if (v_head_weight_scale != nullptr) {
-    void* a_q = workspace;
-    float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-    float* b_scale = static_cast<float*>(v_head_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, out, total_tokens, kv_lora_rank,
-                              num_heads * v_head_dim, stream);
+    if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+      void* a_q = workspace;
+      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
+      float* b_scale = static_cast<float*>(v_head_weight_scale);
+      InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, out, total_tokens, kv_lora_rank,
+                                num_heads * v_head_dim, stream);
+    } else if (mm_quant_mode == QUANT_GPTQ) {
+      int64_t workspace_size = 0;
+      std::vector<std::string> machete_schedule_map =
+          Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(num_heads * v_head_dim, kv_lora_rank);
+      std::optional<std::string> best_schedule = std::nullopt;
+      if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+        best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+      }
+      InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * v_head_dim, kv_lora_rank,
+                        compressed_kv_ptr, v_head_proj_weight, out, GetMacheteDataType<SCALAR_T>(),
+                        llm_kernels::nvidia::machete::kU4B8, v_head_weight_scale,
+                        std::optional<std::vector<size_t>>(
+                            {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * v_head_dim)}),
+                        GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+    }
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * v_head_dim, kv_lora_rank,
                            reinterpret_cast<const void*>(compressed_kv_ptr),
@@ -1769,28 +1814,64 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
         if (workspace == nullptr) {
           KLLM_THROW("FP8 quantized matmul has not workspace");
         }
+        if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+          SCALAR_T* a = static_cast<SCALAR_T*>(prefix_kv_buffer);
+          void* a_q = workspace;
+          float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_prefix_len * kv_lora_rank);
+          Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_prefix_len,
+                                                                                         kv_lora_rank, true, stream);
 
-        SCALAR_T* a = static_cast<SCALAR_T*>(prefix_kv_buffer);
-        void* a_q = workspace;
-        float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_prefix_len * kv_lora_rank);
-        Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_prefix_len,
-                                                                                       kv_lora_rank, true, stream);
-
-        float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
-        InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, prefix_k_up_buffer, total_prefix_len,
-                                  kv_lora_rank, num_heads * qk_nope_head_dim, stream);
+          float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
+          InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, prefix_k_up_buffer, total_prefix_len,
+                                    kv_lora_rank, num_heads * qk_nope_head_dim, stream);
+        } else if (mm_quant_mode == QUANT_GPTQ) {
+          int64_t workspace_size = 0;
+          std::vector<std::string> machete_schedule_map =
+              Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(num_heads * qk_nope_head_dim,
+                                                                                kv_lora_rank);
+          std::optional<std::string> best_schedule = std::nullopt;
+          if (static_cast<size_t>(total_prefix_len) < machete_schedule_map.size()) {
+            best_schedule = std::optional<std::string>(machete_schedule_map[total_prefix_len]);
+          }
+          InvokeMacheteGemm(workspace_size, workspace, stream, total_prefix_len, num_heads * qk_nope_head_dim,
+                            kv_lora_rank, prefix_kv_buffer, kv_b_nope_proj_weight, prefix_k_up_buffer,
+                            GetMacheteDataType<SCALAR_T>(), llm_kernels::nvidia::machete::kU4B8, kv_b_nope_weight_scale,
+                            std::optional<std::vector<size_t>>({static_cast<size_t>(kv_lora_rank / 128),
+                                                                static_cast<size_t>(num_heads * qk_nope_head_dim)}),
+                            GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128,
+                            best_schedule);
+        } else {
+          KLLM_THROW(fmt::format("MLA not support quant mode: {}", mm_quant_mode));
+        }
       } else {
         InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_prefix_len, num_heads * qk_nope_head_dim,
                                kv_lora_rank, prefix_kv_buffer, kv_b_nope_proj_weight, prefix_k_up_buffer, stream,
                                nullptr, nullptr);
       }
       if (v_head_weight_scale != nullptr) {
-        void* a_q = workspace;
-        float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_prefix_len * kv_lora_rank);
+        if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+          void* a_q = workspace;
+          float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_prefix_len * kv_lora_rank);
 
-        float* b_scale = static_cast<float*>(v_head_weight_scale);
-        InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, prefix_v_up_buffer, total_prefix_len,
-                                  kv_lora_rank, num_heads * v_head_dim, stream);
+          float* b_scale = static_cast<float*>(v_head_weight_scale);
+          InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, prefix_v_up_buffer, total_prefix_len,
+                                    kv_lora_rank, num_heads * v_head_dim, stream);
+        } else if (mm_quant_mode == QUANT_GPTQ) {
+          int64_t workspace_size = 0;
+          std::vector<std::string> machete_schedule_map =
+              Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(num_heads * v_head_dim, kv_lora_rank);
+          std::optional<std::string> best_schedule = std::nullopt;
+          if (static_cast<size_t>(total_prefix_len) < machete_schedule_map.size()) {
+            best_schedule = std::optional<std::string>(machete_schedule_map[total_prefix_len]);
+          }
+          InvokeMacheteGemm(workspace_size, workspace, stream, total_prefix_len, num_heads * v_head_dim, kv_lora_rank,
+                            prefix_kv_buffer, v_head_proj_weight, prefix_v_up_buffer, GetMacheteDataType<SCALAR_T>(),
+                            llm_kernels::nvidia::machete::kU4B8, v_head_weight_scale,
+                            std::optional<std::vector<size_t>>(
+                                {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * v_head_dim)}),
+                            GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128,
+                            best_schedule);
+        }
       } else {
         InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_prefix_len, num_heads * v_head_dim, kv_lora_rank,
                                prefix_kv_buffer, v_head_proj_weight, prefix_v_up_buffer, stream, nullptr, nullptr);
@@ -1872,14 +1953,32 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   torch::Tensor out_ttt = torch::from_blob(hidden_buffer_0, {total_tokens, num_heads, v_head_dim}, options);
   // 3. o_proj
   if (o_weight_scale != nullptr) {
-    SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
-    void* a_q = workspace;
-    float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-        a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
-    float* b_scale = static_cast<float*>(o_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, out, total_tokens, num_heads * v_head_dim, o_proj_dim,
-                              stream);
+    if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+      SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
+      void* a_q = workspace;
+      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
+      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
+          a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+      float* b_scale = static_cast<float*>(o_weight_scale);
+      InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, out, total_tokens, num_heads * v_head_dim, o_proj_dim,
+                                stream);
+    } else if (mm_quant_mode == QUANT_GPTQ) {
+      int64_t workspace_size = 0;
+      std::vector<std::string> machete_schedule_map =
+          Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(o_proj_dim, num_heads * v_head_dim);
+      std::optional<std::string> best_schedule = std::nullopt;
+      if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+        best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+      }
+      InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, o_proj_dim, num_heads * v_head_dim,
+                        hidden_buffer_0, o_proj_weight, out, GetMacheteDataType<SCALAR_T>(),
+                        llm_kernels::nvidia::machete::kU4B8, o_weight_scale,
+                        std::optional<std::vector<size_t>>(
+                            {static_cast<size_t>(num_heads * v_head_dim / 128), static_cast<size_t>(o_proj_dim)}),
+                        GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+    } else {
+      KLLM_THROW(fmt::format("MLA Prefill not support quant mode: {}", mm_quant_mode));
+    }
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, o_proj_dim, num_heads * v_head_dim,
                            reinterpret_cast<const void*>(hidden_buffer_0), reinterpret_cast<const void*>(o_proj_weight),
@@ -1906,7 +2005,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,                   \
       int max_blocks_per_seq, size_t* without_prefix_offsets, int max_forwarding_tokens, int total_len_with_prefix, \
       void* seqlens_q_ptr, void* prefix_k_buffer, void* prefix_v_buffer, void* prefix_o_buffer,                     \
-      void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer)
+      void* prefix_kv_buffer, void* prefix_k_up_buffer, void* prefix_v_up_buffer, QuantMode mm_quant_mode)
 MLA_ATTEN_VARLEN(float, float, llm_kernels::utils::KVCacheType::kAuto);
 MLA_ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 MLA_ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -1933,7 +2032,7 @@ void InvokeMlaPagedAttention(
     std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr,
     float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,
     const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,
-    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq) {
+    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -1944,15 +2043,33 @@ void InvokeMlaPagedAttention(
     if (workspace == nullptr) {
       KLLM_THROW("FP8 quantized matmul has not workspace");
     }
-    SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
-    void* a_q = workspace;
-    float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                   kv_lora_rank, true, stream);
+    if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+      SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
+      void* a_q = workspace;
+      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
+      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
+                                                                                     kv_lora_rank, true, stream);
 
-    float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
-                              num_heads * qk_nope_head_dim, stream);
+      float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
+      InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
+                                num_heads * qk_nope_head_dim, stream);
+    } else if (mm_quant_mode == QUANT_GPTQ) {
+      int64_t workspace_size = 0;
+      std::vector<std::string> machete_schedule_map =
+          Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(num_heads * qk_nope_head_dim, kv_lora_rank);
+      std::optional<std::string> best_schedule = std::nullopt;
+      if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+        best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+      }
+      InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
+                        compressed_kv_ptr, kv_b_nope_proj_weight, hidden_buffer_0, GetMacheteDataType<SCALAR_T>(),
+                        llm_kernels::nvidia::machete::kU4B8, kv_b_nope_weight_scale,
+                        std::optional<std::vector<size_t>>({static_cast<size_t>(kv_lora_rank / 128),
+                                                            static_cast<size_t>(num_heads * qk_nope_head_dim)}),
+                        GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+    } else {
+      KLLM_THROW(fmt::format("MLA Decode not support quant mode: {}", mm_quant_mode));
+    }
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
                            reinterpret_cast<const void*>(compressed_kv_ptr),
@@ -1961,15 +2078,31 @@ void InvokeMlaPagedAttention(
   }
   // 2. v_head_proj
   if (v_head_weight_scale != nullptr) {
-    SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
-    void* a_q = workspace;
-    float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-    // TODO(winminkong): 两个矩阵乘的输入一致，应该可以只求一次input_scale, 后期验证后改成只求一次
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                   kv_lora_rank, true, stream);
-    float* b_scale = static_cast<float*>(v_head_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, output_ptr, total_tokens, kv_lora_rank,
-                              num_heads * v_head_dim, stream);
+    if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+      SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
+      void* a_q = workspace;
+      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
+      // TODO(winminkong): 两个矩阵乘的输入一致，应该可以只求一次input_scale, 后期验证后改成只求一次
+      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
+                                                                                     kv_lora_rank, true, stream);
+      float* b_scale = static_cast<float*>(v_head_weight_scale);
+      InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, output_ptr, total_tokens, kv_lora_rank,
+                                num_heads * v_head_dim, stream);
+    } else if (mm_quant_mode == QUANT_GPTQ) {
+      int64_t workspace_size = 0;
+      std::vector<std::string> machete_schedule_map =
+          Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(num_heads * v_head_dim, kv_lora_rank);
+      std::optional<std::string> best_schedule = std::nullopt;
+      if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+        best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+      }
+      InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * v_head_dim, kv_lora_rank,
+                        compressed_kv_ptr, v_head_proj_weight, output_ptr, GetMacheteDataType<SCALAR_T>(),
+                        llm_kernels::nvidia::machete::kU4B8, v_head_weight_scale,
+                        std::optional<std::vector<size_t>>(
+                            {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * v_head_dim)}),
+                        GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+    }
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, num_heads * v_head_dim, kv_lora_rank,
                            reinterpret_cast<const void*>(compressed_kv_ptr),
@@ -2104,14 +2237,32 @@ void InvokeMlaPagedAttention(
                                cudaMemcpyDeviceToDevice, stream));
   // 3. o_proj
   if (o_weight_scale != nullptr) {
-    SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
-    void* a_q = workspace;
-    float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-        a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
-    float* b_scale = static_cast<float*>(o_weight_scale);
-    InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
-                              o_proj_dim, stream);
+    if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+      SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
+      void* a_q = workspace;
+      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
+      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
+          a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+      float* b_scale = static_cast<float*>(o_weight_scale);
+      InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
+                                o_proj_dim, stream);
+    } else if (mm_quant_mode == QUANT_GPTQ) {
+      int64_t workspace_size = 0;
+      std::vector<std::string> machete_schedule_map =
+          Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(o_proj_dim, num_heads * v_head_dim);
+      std::optional<std::string> best_schedule = std::nullopt;
+      if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+        best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+      }
+      InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, o_proj_dim, num_heads * v_head_dim,
+                        hidden_buffer_0, o_proj_weight, output_ptr, GetMacheteDataType<SCALAR_T>(),
+                        llm_kernels::nvidia::machete::kU4B8, o_weight_scale,
+                        std::optional<std::vector<size_t>>(
+                            {static_cast<size_t>(num_heads * v_head_dim / 128), static_cast<size_t>(o_proj_dim)}),
+                        GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+    } else {
+      KLLM_THROW(fmt::format("MLA not support quant mode: {}", mm_quant_mode));
+    }
   } else {
     InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, o_proj_dim, num_heads * v_head_dim,
                            reinterpret_cast<const void*>(hidden_buffer_0), reinterpret_cast<const void*>(o_proj_weight),
@@ -2133,7 +2284,7 @@ void InvokeMlaPagedAttention(
       std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr, \
       float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,   \
       const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
-      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq)
+      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode)
 RUN_MLA_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 RUN_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -2436,8 +2587,8 @@ INVOKE_GROUPED_TOPK(__nv_bfloat16);
 template <typename T>
 void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,
                      cudaStream_t& stream, void* cutlass_buf, size_t cutlass_buf_size) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales, output, m, k, n,
-                                                                    stream, cutlass_buf, cutlass_buf_size));
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales, output, m, k, n, stream,
+                                                                    cutlass_buf, cutlass_buf_size));
 }
 
 #define BLOCKWISE_GEMM(T)                                                                                          \
@@ -2451,14 +2602,15 @@ BLOCKWISE_GEMM(__nv_bfloat16);
 #undef BLOCKWISE_GEMM
 
 // Adapted from
-// [vLLM Project] https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L624
+// [vLLM Project]
+// https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L624
 template <typename T>
 void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scale, void* b_scale, void* b_zp,
                               void* topk_weights, void* topk_ids, void* sorted_token_ids, void* expert_ids,
                               void* num_tokens_post_padded, bool mul_routed_weight, int topk, int chunk_num_tokens,
                               int numel, int m, int k, int n, int max_num_tokens_padded,
                               const std::unordered_map<std::string, int>& config, bool use_fp8_w8a8,
-                              bool use_int8_w8a16, bool use_int4_w4a16, std::vector<int>& block_shape,
+                              bool use_int8_w8a16, bool use_int4_w4a16, std::vector<int>& block_shape, int num_experts,
                               const cudaStream_t& stream) {
   if (use_fp8_w8a8) {
     // https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L688
@@ -2470,9 +2622,43 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
   if (chunk_num_tokens < config.at("block_size_m")) {
     max_num_tokens_padded = std::min(max_num_tokens_padded, chunk_num_tokens * topk * config.at("block_size_m"));
   }
-  if ((use_int8_w8a16 || use_int8_w8a16) && block_shape.size() > 1 && block_shape[1] > 0) {
-    KLLM_LOG_ERROR << fmt::format("Unsupported use_int8_w8a16 or use_int8_w8a16");
-    return;
+  if ((use_int8_w8a16 || use_int4_w4a16) && block_shape.size() > 1 && block_shape[1] > 0) {
+    int group_size = block_shape[1];
+    bool has_zp = !(b_zp == nullptr);
+    int weight_bits = 1;
+    if (use_int8_w8a16 && !use_int4_w4a16) {
+      weight_bits = BITS_PER_BYTE;
+    } else if (!use_int8_w8a16 && use_int4_w4a16) {
+      weight_bits = BITS_PER_BYTE / 2;
+    } else {
+      KLLM_LOG_ERROR << fmt::format("Error with use_int8_w8a16 and use_int4_w4a16");
+    }
+
+    bool use_moe_wna16_cuda = ShouldMoeWna16UseCuda(numel, group_size, num_experts, weight_bits);
+    std::unordered_map<std::string, int> moe_wna16_config = config;  // shallow copy
+    UpdateMoeWna16BlockConfig(moe_wna16_config, use_moe_wna16_cuda, numel, k, n, n, group_size, topk,
+                              moe_wna16_config.at("block_size_m"));
+    // A [m, k]
+    // B [exprts_num, n, k / pack_factor]
+    // C [m, topk, n]
+    // B_scale [experts_num, n, k / group_size]
+    // B_zp [experts_num, n / pack_factor, k / group_size]
+    if (use_moe_wna16_cuda) {
+      void* topk_weights_input = mul_routed_weight ? topk_weights : nullptr;
+      int num_token_blocks =
+          (max_num_tokens_padded + moe_wna16_config.at("block_size_m") - 1) / moe_wna16_config.at("block_size_m");
+      InvokeMoeWna16Gemm<T>(stream, c, a, b, b_scale, b_zp, topk_weights_input, sorted_token_ids, expert_ids,
+                            num_tokens_post_padded, topk, moe_wna16_config.at("block_size_m"),
+                            moe_wna16_config.at("block_size_n"), moe_wna16_config.at("block_size_k"), weight_bits,
+                            num_experts, m, n, k, group_size, num_token_blocks);
+    } else {
+      int pack_factor = 8 / weight_bits;
+      Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeGptqAwqKernel<T>(
+          a, b, c, b_scale, b_zp, topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded, n, k,
+          max_num_tokens_padded, numel, k, 1, n * k / pack_factor, 1, k / pack_factor, n, 1, n * k / group_size, 1,
+          k / group_size, n / pack_factor * k / group_size, 1, k / group_size, mul_routed_weight, topk, has_zp,
+          weight_bits, group_size, moe_wna16_config, stream);
+    }
   } else {
     // A [m, k]
     // B [exprts_num, n, k]
@@ -2543,7 +2729,18 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
               {"group_size_m", 32},
               {"num_warps", 4},
               {"num_stages", 3}};
-    // TODO(jinxcwu): 增加int4_w4a16和int8_w8a16的专用config
+  } else if ((use_int8_w8a16 || use_int4_w4a16) && (!block_shape.empty())) {
+    int bit = use_int4_w4a16 ? 4 : 8;
+    bool use_moe_wna16_cuda = ShouldMoeWna16UseCuda(M * topk, block_shape[1], num_experts, bit);
+    if (use_moe_wna16_cuda) {
+      config = {{"block_size_m", std::min(16, M)}};
+    } else if (M <= 20) {
+      config = {{"block_size_m", 16}, {"group_size_m", 1}};
+    } else if (M <= 40) {
+      config = {{"block_size_m", 32}, {"group_size_m", 1}};
+    } else {
+      config = {{"block_size_m", 64}, {"group_size_m", 1}};
+    }
   } else {
     config = {{"block_size_m", 64}, {"block_size_n", 64}, {"block_size_k", 32}, {"group_size_m", 8}};
     if (M <= num_experts || (M <= 32 && is_marlin)) {
@@ -2617,7 +2814,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                 expert_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(), false, topk,
                                 tokens_in_chunk, numel, tokens_in_chunk, hidden_size, inter_size * 2,
                                 max_num_tokens_padded, config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16,
-                                block_shape, stream);
+                                block_shape, num_experts, stream);
     size_t elements_num = static_cast<size_t>(tokens_in_chunk) * topk * inter_size * 2;
     llm_kernels::nvidia::InvokeSiluAndMul<T, UseExpertParallel>(
         reinterpret_cast<const T*>(curr_intermediate_cache1), reinterpret_cast<T*>(curr_intermediate_cache2),
@@ -2629,7 +2826,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                 expert_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(), true, 1,
                                 tokens_in_chunk * topk, numel, tokens_in_chunk * topk, inter_size, hidden_size,
                                 max_num_tokens_padded, config, use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16,
-                                block_shape, stream);
+                                block_shape, num_experts, stream);
 
     void* curr_out_hidden_states = output_hidden_states + sizeof(T) * chunk_size * hidden_size * i;
     llm_kernels::nvidia::InvokeMoeSum<T, UseExpertParallel>(intermediate_cache3, curr_out_hidden_states, curr_topk_ids,

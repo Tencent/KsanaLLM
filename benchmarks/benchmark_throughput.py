@@ -507,6 +507,7 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "stream": args.stream,
         }
     elif args.backend in ["vllm", "evart", "mindie-service"]:
+        prompt = PROMPT_AFFIX_DICT[args.model_type].replace("%s", prompt)
         data = {
             "prompt": prompt,
             "n": 1,
@@ -848,7 +849,7 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
             output_token_num = len(tokenizer.encode(output_text))
     elif args.backend == "vllm":
         prompt_len = len(prompt)
-        output_text = output["text"][0][prompt_len:].strip()
+        output_text = output["text"][0].strip()
         if tokenizer is None:
             input_token_num = 0
             output_token_num = 0

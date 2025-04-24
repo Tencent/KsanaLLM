@@ -60,7 +60,8 @@ CommonWeight<T>::CommonWeight(const ModelConfig& model_config, int rank, std::sh
     KLLM_THROW(fmt::format("Load model config file error."));
   }
   tensor_manager_ = std::make_shared<TensorManager>(rank, weights_map_);
-  quant_weight_solver_ = std::make_shared<QuantWeight<T>>(model_config, rank, context, weights_map_);
+  quant_weight_solver_ =
+      std::make_shared<QuantWeight<T>>(model_config, rank, context, weights_map_, weights_data_type_map_);
 }
 
 int CheckQKVWeight(const std::string& str, const int head_num, const int num_kv_heads) {
@@ -186,8 +187,9 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
 
     // filter out moe or mla model weight
     // TODO(winminkong): suport mla and moe weight type from fp32 to fp16/bf16 cast
-    if (tensor_name.find(".experts.") != std::string::npos || tensor_name.find("q_b_proj") != std::string::npos ||
-        tensor_name.find("kv_a_proj") != std::string::npos || tensor_name.find("kv_b_proj.") != std::string::npos) {
+    if (!quant_weight_solver_->IsEnable() &&
+        (tensor_name.find(".experts.") != std::string::npos || tensor_name.find("q_b_proj") != std::string::npos ||
+         tensor_name.find("kv_a_proj") != std::string::npos || tensor_name.find("kv_b_proj.") != std::string::npos)) {
       moe_weight_data_type_ = weight_data_type;
       continue;
     }
@@ -717,7 +719,8 @@ void CommonWeight<T>::ProcessWeights() {
   }
 
   if (quant_weight_solver_->IsEnable()) {
-    quant_weight_solver_->ConvertGroupTensor(hidden_units, inter_size);
+    quant_weight_solver_->ConvertGroupTensor();
+    ConvertNextnProjTensor();
   } else if (model_config_.is_quant &&
              (model_config_.quant_config.method == QUANT_FP8_E4M3 ||
               model_config_.quant_config.method == QUANT_BLOCK_FP8_E4M3) &&
@@ -840,7 +843,8 @@ void CommonWeight<T>::ChunkGateWeight() {
 template <typename T>
 void CommonWeight<T>::PrintDebugMessage() {
   for (auto& [k, v] : weights_map_) {
-    KLLM_LOG_INFO << "CommonWeight have weight " << k << ", shapes " << Vector2Str(std::vector<size_t>(v.shape));
+    KLLM_LOG_INFO << "CommonWeight have weight " << k << ", shapes " << Vector2Str(std::vector<size_t>(v.shape))
+                  << ", dtype " << v.dtype;
   }
 }
 template class CommonWeight<float>;

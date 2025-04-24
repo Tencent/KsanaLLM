@@ -99,6 +99,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
 #ifdef ENABLE_CUDA
   std::shared_ptr<Context> context = std::make_shared<Context>(1);
   FlashAttentionLayer<half, half, llm_kernels::utils::KVCacheType::kAuto> flash_attention_layer;
+  QuantMode quant_mode = QUANT_NONE;
   int head_num = 32;
   int kv_head_num = 32;
   int size_per_head = 128;
@@ -119,7 +120,8 @@ TEST_F(LayerTest, AttentionLayerTest) {
   CreateHalfDataTypeTensor(cos_sin_cache_tensor, {(size_t)rotary_embedding, (size_t)max_position_embeddings},
                            GetDataType<half>());
   EXPECT_TRUE(flash_attention_layer
-                  .Init({static_cast<float>(0),
+                  .Init({quant_mode,
+                         static_cast<float>(0),
                          static_cast<bool>(false),
                          static_cast<int>(0),
                          static_cast<int>(1),
@@ -242,7 +244,8 @@ TEST_F(LayerTest, AttentionLayerTest) {
                   .OK());
   PagedAttentionLayer<half, half, llm_kernels::utils::KVCacheType::kAuto> attention_layer;
   EXPECT_TRUE(attention_layer
-                  .Init({static_cast<float>(0),
+                  .Init({quant_mode,
+                         static_cast<float>(0),
                          static_cast<bool>(false),
                          static_cast<int>(1),
                          static_cast<int>(2),
@@ -1031,6 +1034,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   float routed_scaling_factor = 1.0f;
   bool use_e_score_correction_bias = false;
   bool use_fp8_w8a8 = false;
+  bool use_int4_w4a16 = false;
 
   std::vector<std::any> params;
   params.push_back(moe_scale_norm_mode);
@@ -1049,6 +1053,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   params.push_back(routed_scaling_factor);
   params.push_back(use_e_score_correction_bias);
   params.push_back(use_fp8_w8a8);
+  params.push_back(use_int4_w4a16);
   params.push_back(group_size);
   params.push_back(num_bits);
 

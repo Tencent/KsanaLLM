@@ -71,6 +71,9 @@ class AttentionLayer : public BaseLayer {
   uint32_t qk_rope_head_dim_;
   uint32_t v_head_dim_;
   float attn_scale_;
+  // TODO(winminkong): the matmul op will be removed from mla attn in the subsequent steps.
+  QuantMode mm_quant_mode_;
+
 #ifdef ENABLE_CUDA
   // for deepseek yarn
   float deepseek_yarn_get_mscale(const float scale, const float mscale);

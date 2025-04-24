@@ -19,6 +19,7 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
   uint32_t zero = 0;
   flash_attention_layer_ = CreateAttentionLayer<T, FlashAttentionLayer>(attn_config.data_type);
   std::vector<std::any> attention_param;
+  attention_param.push_back(attn_config.model_config.quant_config.method);  // for quant method
   attention_param.push_back(attn_config.model_config.layernorm_eps);  // for q k layernorm
   attention_param.push_back(attn_config.model_config.use_qk_norm);
   attention_param.push_back(attn_config.idx);

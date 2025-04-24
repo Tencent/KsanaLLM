@@ -59,9 +59,6 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
   if (model_config.is_quant) {
     std::string quant_method = config_json["quantization_config"].at("quant_method");
     if (quant_method == "gptq") {
-      if (model_config.is_moe) {
-        KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", quant_method));
-      }
       model_config.quant_config.method = QUANT_GPTQ;
       model_config.quant_config.bits = config_json["quantization_config"].at("bits");
       model_config.quant_config.group_size = config_json["quantization_config"].at("group_size");
@@ -95,9 +92,9 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
         KLLM_THROW(fmt::format("Not support dyanmic fp8 quant_method for moe model."));
       }
       KLLM_LOG_INFO << fmt::format(
-          "using quant model, quant method: {}, is_checkpoint_fp8_serialized: {}, "
+          "using quant model, quant method: {}, method type: {}, is_checkpoint_fp8_serialized: {}, "
           "is_activation_scheme_static: {}",
-          quant_method, model_config.quant_config.is_checkpoint_fp8_serialized,
+          quant_method, model_config.quant_config.method, model_config.quant_config.is_checkpoint_fp8_serialized,
           model_config.quant_config.is_activation_scheme_static);
     } else {
       KLLM_THROW(fmt::format("Not support quant_method {}.", quant_method));
@@ -135,6 +132,12 @@ void ParseModelQuantConfig(const nlohmann::json &config_json, ModelConfig &model
       KLLM_LOG_INFO << "Using MARLIN Quant Backend";
     } else {
       KLLM_THROW(fmt::format("Not support quant backend {}.", yaml_gptq_backend));
+    }
+    if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
+      // TODO(winminkong): MACHETE_BACKEND will be compatible with all models, int4 matmul layer will be able to
+      // automatically select the optimal backend based on conditions such as sm and performance.
+      model_config.quant_config.backend = MACHETE_BACKEND;
+      KLLM_LOG_INFO << "Using MACHETE Quant Backend, DeepSeek only support MACHETE backend at present";
     }
   } else {
     KLLM_LOG_INFO << "Not using any Quant Backend";

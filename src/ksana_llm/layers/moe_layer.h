@@ -64,6 +64,8 @@ class MoeLayer : public BaseLayer {
 
   // for FP8_w8a8
   bool use_fp8_w8a8_ = false;
+  // for Int4_w4a16
+  bool use_int4_w4a16_ = false;
   std::vector<int> block_shape_;
   void* a1_q_;
   void* a2_q_;

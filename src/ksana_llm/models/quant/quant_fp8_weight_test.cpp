@@ -83,6 +83,7 @@ class QuantWeightTest : public testing::Test {
   std::shared_ptr<Context> context_{nullptr};
   int32_t device_rank = 0;
   std::unordered_map<std::string, Tensor> weights_map;
+  std::unordered_map<std::string, DataType> weights_data_type_map;
   std::shared_ptr<TensorManager> tensor_manager;
 };
 
@@ -142,7 +143,8 @@ TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
 
   StreamSynchronize(context_->GetMemoryManageStreams()[device_rank]);
 
-  QuantWeight<half> quant_weight = QuantWeight<half>(model_config, device_rank, context_, weights_map);
+  QuantWeight<half> quant_weight =
+      QuantWeight<half>(model_config, device_rank, context_, weights_map, weights_data_type_map);
   EXPECT_TRUE(quant_weight.BindFp8E4m3ScaleOfMoeWeight(num_experts).OK());
 
   // check scales

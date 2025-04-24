@@ -33,6 +33,28 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
   CommonMlaWeight<T>::ProcessWeights();
   CommonWeight<T>::ProcessWeights();
   CommonWeight<T>::PrintDebugMessage();
+  // Cast some quant model's e_score_correction_bias to float32 type
+  for (auto it = weights_map_.begin(); it != weights_map_.end(); ++it) {
+    if ((it->first.find("e_score_correction_bias") != std::string::npos) && (it->second.dtype != DataType::TYPE_FP32)) {
+      tensor_manager_->AddWeightTensor("empty_score_bias", it->second.shape, DataType::TYPE_FP32);
+
+      if (it->second.dtype == DataType::TYPE_BF16) {
+#  ifdef ENABLE_BFLOAT16
+        DataToFloat<__nv_bfloat16>(it->second.template GetPtr<void>(), it->second.shape[0], 1, 1,
+                                   weights_map_["empty_score_bias"].template GetPtr<void>(),
+                                   context_->GetMemoryManageStreams()[rank_].Get());
+#  endif
+      } else if (it->second.dtype == DataType::TYPE_FP16) {
+        DataToFloat<half>(it->second.template GetPtr<void>(), it->second.shape[0], 1, 1,
+                          weights_map_["empty_score_bias"].template GetPtr<void>(),
+                          context_->GetMemoryManageStreams()[rank_].Get());
+      } else {
+        KLLM_LOG_ERROR << "Unsupported e_score_correction_bias data type: " << it->second.dtype;
+      }
+      it->second = weights_map_["empty_score_bias"];
+      weights_map_.erase("empty_score_bias");
+    }
+  }
   KLLM_LOG_DEBUG << "******************-------------******************";
   // Absorb
 
@@ -92,6 +114,14 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
         v_head_proj_weight = quant_weight_solver_->DequantMlaFp8E4m3BlockWiseTensor(v_head_proj_name);
         attn_o_proj_weight = quant_weight_solver_->DequantMlaFp8E4m3BlockWiseTensor(attn_o_proj_name);
         transpose_matrix = true;
+      } else if (model_config_.quant_config.method == QUANT_GPTQ) {
+        int pack_factor = 32 / model_config_.quant_config.bits;
+        q *= pack_factor;
+        is_dequant = "_dequant";
+        q_b_lora_proj_weight = quant_weight_solver_->CommonDequantTensor(q_b_lora_proj_name);
+        kv_b_nope_proj_weight = quant_weight_solver_->CommonDequantTensor(kv_b_nope_proj_name);
+        v_head_proj_weight = quant_weight_solver_->CommonDequantTensor(v_head_proj_name);
+        attn_o_proj_weight = quant_weight_solver_->CommonDequantTensor(attn_o_proj_name);
       }
       std::string w_q_uk_name = fmt::format("model.layers.{}.self_attn.w_q_uk.weight", layer_idx);
       // W_Q_UK [2048, 8192]
@@ -116,17 +146,25 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
         // w_uv_o_weight.SaveToFile("d.w_uv_o_d");
         Tensor quant_w_q_uk_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_q_uk_name);
         Tensor quant_w_uv_o_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_uv_o_name);
-        for (auto it = weights_map_.begin(); it != weights_map_.end();) {
-          if (it->first.find(is_dequant) != std::string::npos) {
-            it = weights_map_.erase(it);
-          } else {
-            ++it;
-          }
-        }
         // quant_w_q_uk_weight.SaveToFile("d.w_q_uk_quant");
         // quant_w_uv_o_weight.SaveToFile("d.w_uv_o_quant");
         // quant_w_q_uk_weight.weight_scales->SaveToFile("d.w_q_uk_quant.weight_scales");
         // quant_w_uv_o_weight.weight_scales->SaveToFile("d.w_uv_o_quant.weight_scales");
+      } else if (model_config_.quant_config.method == QUANT_GPTQ) {
+        is_dequant = "_dequant";
+        weights_map_[w_q_uk_name] = weights_map_[w_q_uk_name + is_dequant];
+        weights_map_.erase(w_q_uk_name + is_dequant);
+        weights_map_[w_uv_o_name] = weights_map_[w_uv_o_name + is_dequant];
+        weights_map_.erase(w_uv_o_name + is_dequant);
+      }
+
+      for (auto it = weights_map_.begin(); it != weights_map_.end();) {
+        // free unused dequant weight
+        if ((!is_dequant.empty()) && (it->first.find(is_dequant) != std::string::npos)) {
+          it = weights_map_.erase(it);
+        } else {
+          ++it;
+        }
       }
       KLLM_LOG_DEBUG << "******************-------------******************";
     }

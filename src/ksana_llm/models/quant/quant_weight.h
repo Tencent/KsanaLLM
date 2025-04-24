@@ -20,7 +20,8 @@ template <typename T>
 class QuantWeight {
  public:
   QuantWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context,
-              std::unordered_map<std::string, Tensor>& weights_map);
+              std::unordered_map<std::string, Tensor>& weights_map,
+              std::unordered_map<std::string, DataType>& weights_data_type_map);
   ~QuantWeight();
 
   // Enable quantized loading if the model is a quantized model
@@ -30,14 +31,19 @@ class QuantWeight {
   bool FilterOutQuantWeight(const std::string& tensor_name);
 
   // Group weight conversion for weight transformation, partitioning, transposition, etc.
-  Status ConvertGroupTensor(int hidden_units, int inter_size);
+  Status PackAndBindGroupTensor(int layer_idx, const std::string& needed_slove_weight_name);
+  Status ConvertGroupTensor();
 
+  void LoadMoeIntQuantWeight(const std::string& tensor_name, std::vector<size_t>& weight_shape,
+                             DataType& weight_data_type, void* weight_ptr);
   // Load the weight if it is a quantized weight.
   // Currently, for q/k/v, they are loaded separately first,
   // then merged into qkv in ConvertGroupTensor, and finally q/k/v are deleted.
   // This is because weight layout conversion requires individual weight processing.
   bool LoadQuantWeight(const std::string& tensor_name, std::vector<size_t>& weight_shape, DataType& weight_data_type,
                        void* weight_ptr);
+
+  Tensor CommonDequantTensor(const std::string& weight_name, bool remove_weight = false);
 
 #ifdef ENABLE_FP8
   // Copy scale from weights_loader_ to weights_map_
@@ -114,6 +120,7 @@ class QuantWeight {
 
   // Weigth list for storing model weights, it needs to come from CommonWeight
   std::unordered_map<std::string, Tensor>& weights_map_;
+  std::unordered_map<std::string, DataType>& weights_data_type_map_;
 
   // TensorManager for adding weights, it needs to come from CommonWeight
   std::shared_ptr<TensorManager> tensor_manager_;

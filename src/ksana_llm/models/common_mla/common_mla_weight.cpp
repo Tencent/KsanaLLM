@@ -29,6 +29,9 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
       continue;
     }
 
+    if (quant_weight_solver_->IsEnable()) {
+      break;
+    }
     void* weight_ptr;
     size_t weight_size;
     std::tie(weight_ptr, weight_size) = weights_loader->GetTensor(weight_name);
@@ -131,10 +134,10 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     // Split kv_b_proj weight for easy to calculate
     if (tensor_name.find(".kv_b_proj.weight") != std::string::npos) {
       if (head_num * (qk_nope_head_dim + v_head_dim) != weight_shape[0]) {
-        KLLM_THROW(fmt::format(
-            "The shape of the 0th dim of the weight named '{}' is not equal to the sum of qk_nope_head_dim {} "
-            "and v_head_dim {}.",
-            tensor_name, kv_lora_rank, qk_rope_head_dim));
+        KLLM_THROW(
+            fmt::format("The shape of the 1th dim of the weight named '{}' is not equal to (num_head {} * "
+                        "(qk_nope_head_dim {} + v_head_dim {})).",
+                        tensor_name, head_num, qk_nope_head_dim, v_head_dim));
       }
 
       if (!model_config_.quant_config.is_fp8_blockwise) {
@@ -347,7 +350,7 @@ void CommonMlaWeight<T>::ProcessWeights() {
 #else
     KLLM_THROW("Device not support Fp8");
 #endif
-  } else {
+  } else if (!quant_weight_solver_->IsEnable()) {
     PermuteMlaWeight(false);
   }
 }

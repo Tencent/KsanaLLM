@@ -66,6 +66,9 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
       continue;
     }
 
+    if (quant_weight_solver_->IsEnable()) {
+      break;
+    }
     void* weight_ptr;
     size_t weight_size;
     std::tie(weight_ptr, weight_size) = weights_loader->GetTensor(weight_name);
@@ -261,7 +264,7 @@ void CommonMoeWeight<T>::ProcessWeights() {
 #else
       KLLM_THROW("Device not support Fp8");
 #endif
-    } else {
+    } else if (!quant_weight_solver_->IsEnable()) {
       ConvertShareMLPWeight(false);
     }
   }

@@ -43,6 +43,8 @@ class MatMulLayerFactory {
 
     builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_GPTQ, MARLIN_BACKEND}] =
         &MatMulLayerFactory<T>::BuildLayer<MarlinMatMulLayer<T, TYPE_I4_GROUP>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_BF16, TYPE_BF16, QUANT_GPTQ, MARLIN_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MarlinMatMulLayer<T, TYPE_I4_GROUP>>;
     builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_AWQ, MARLIN_BACKEND}] =
         &MatMulLayerFactory<T>::BuildLayer<MarlinMatMulLayer<T, TYPE_I4_GROUP>>;
 
@@ -50,17 +52,26 @@ class MatMulLayerFactory {
         &MatMulLayerFactory<T>::BuildLayer<MacheteMatMulLayer<T, TYPE_I4_GROUP>>;
     builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_AWQ, MACHETE_BACKEND}] =
         &MatMulLayerFactory<T>::BuildLayer<MacheteMatMulLayer<T, TYPE_I4_GROUP>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_BF16, TYPE_BF16, QUANT_GPTQ, MACHETE_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MacheteMatMulLayer<T, TYPE_I4_GROUP>>;
+    builder_map_[{TYPE_I4_GROUP, TYPE_BF16, TYPE_BF16, QUANT_AWQ, MACHETE_BACKEND}] =
+        &MatMulLayerFactory<T>::BuildLayer<MacheteMatMulLayer<T, TYPE_I4_GROUP>>;
 
     if (model_config_.is_moe) {
+      // TODO(winminkong): Organize the quantization backend and quantization types of the MoE layer.
       builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, MOE_QUANT_NONE, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
       builder_map_[{TYPE_FP16, TYPE_FP16, TYPE_FP16, MOE_QUANT_NONE, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
       builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, MOE_QUANT_NONE, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
+      // for fused_moe_gtpq_triton
+      builder_map_[{TYPE_UINT8, TYPE_FP16, TYPE_FP16, MOE_QUANT_GTPQ, NONE_QUANT}] =
+          &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
+      builder_map_[{TYPE_UINT8, TYPE_BF16, TYPE_BF16, MOE_QUANT_GTPQ, NONE_QUANT}] =
+          &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
 
 #  ifdef ENABLE_FP8
-      // TODO(winminkong): 封装fp8_blockwise moe layer 替换 MoeLayer
       builder_map_[{TYPE_FP8_E4M3, TYPE_FP32, TYPE_FP32, MOE_QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
           &MatMulLayerFactory<T>::BuildLayer<MoeLayer<T>>;
       builder_map_[{TYPE_FP8_E4M3, TYPE_FP16, TYPE_FP16, MOE_QUANT_BLOCK_FP8_E4M3, NONE_QUANT}] =
@@ -111,6 +122,13 @@ class MatMulLayerFactory {
         (model_config_.quant_config.method == QUANT_GPTQ || model_config_.quant_config.method == QUANT_AWQ)) {
       size_t hidden_size = model_config_.hidden_units;
       size_t inter_size = model_config_.inter_size;
+      size_t shared_expert_inter_size = model_config_.moe_config.shared_expert_inter_size;
+      uint32_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
+      uint32_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
+      uint32_t q_lora_rank = model_config_.mla_config.q_lora_rank;
+      uint32_t kv_lora_rank = model_config_.mla_config.kv_lora_rank;
+      uint32_t v_head_dim = model_config_.mla_config.v_head_dim;
+      size_t head_num = model_config_.head_num;
       // The inter size in config.json for the qwen1 model is twice the true inter size.
       if (model_config_.type == "qwen") {
         inter_size /= 2;
@@ -121,9 +139,18 @@ class MatMulLayerFactory {
       std::map<std::string, std::tuple<size_t, size_t, bool>> kn_pairs;
       kn_pairs["query_key_value"] = std::make_tuple(hidden_size, qkv_size / tp, true);
       kn_pairs["o_proj"] = std::make_tuple(hidden_size / tp, hidden_size, false);
-      kn_pairs["gate_proj"] = std::make_tuple(hidden_size, inter_size / tp, true);
-      kn_pairs["up_proj"] = kn_pairs["gate_proj"];
-      kn_pairs["down_proj"] = std::make_tuple(inter_size / tp, hidden_size, false);
+      kn_pairs["mlp.gate_proj"] = std::make_tuple(hidden_size, inter_size / tp, true);
+      kn_pairs["mlp.up_proj"] = kn_pairs["mlp.gate_proj"];
+      kn_pairs["mlp.down_proj"] = std::make_tuple(inter_size / tp, hidden_size, false);
+      kn_pairs["mlp.shared_expert.gate_proj"] = std::make_tuple(hidden_size, shared_expert_inter_size / tp, true);
+      kn_pairs["mlp.shared_expert.up_proj"] = kn_pairs["mlp.shared_expert.gate_proj"];
+      kn_pairs["mlp.shared_expert.down_proj"] = std::make_tuple(shared_expert_inter_size / tp, hidden_size, false);
+      kn_pairs["q_a_proj"] = std::make_tuple(hidden_size, q_lora_rank, false);
+      kn_pairs["kv_a_lora_proj"] = std::make_tuple(hidden_size, kv_lora_rank, false);
+      kn_pairs["kv_a_rope_proj"] = std::make_tuple(hidden_size, qk_rope_head_dim, false);
+      kn_pairs["q_b_nope_proj"] = std::make_tuple(q_lora_rank, head_num / tp * qk_nope_head_dim, true);
+      kn_pairs["q_b_rope_proj"] = std::make_tuple(q_lora_rank, head_num / tp * qk_rope_head_dim, true);
+      kn_pairs["v_head_proj"] = std::make_tuple(kv_lora_rank, head_num / tp * v_head_dim, true);
       for (const auto& kn : kn_pairs) {
         if (weight_name.find(kn.first) != std::string::npos) {
           std::vector<std::any> group_matmul_param;
@@ -135,6 +162,9 @@ class MatMulLayerFactory {
           group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.desc_act));             // gptq desc
           group_matmul_param.push_back(static_cast<bool>(std::get<2>(kn.second)));                          // k full
           group_matmul_param.push_back(true);                                                               // cuda gemv
+          if (weight_name.find("kv_a_rope_proj") != std::string::npos) {
+            return CreateLayer(TYPE_I4_GROUP, input_type, output_type, group_matmul_param, QUANT_GPTQ, MARLIN_BACKEND);
+          }
           return CreateLayer(TYPE_I4_GROUP, input_type, output_type, group_matmul_param, QUANT_GPTQ, backend);
         }
       }
@@ -181,26 +211,34 @@ class MatMulLayerFactory {
     moe_matmul_param.push_back(model_config_.moe_config.num_experts / model_config_.expert_para_size);  // num_experts
     size_t up_gate_hidden_size = base_weight->GetModelWeights(weight_names[0]).shape[2];
     size_t down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[1];
+    if (model_config_.quant_config.method == QUANT_GPTQ) {
+      up_gate_hidden_size = up_gate_hidden_size / 4 * (32 / model_config_.quant_config.bits);
+    }
     if (up_gate_hidden_size != down_hidden_size) {
       KLLM_THROW(
           fmt::format("Moe Weights Load Error: up_gate_experts hidden_size {} and down_experts hidden_size {} should "
                       "should be equal",
                       up_gate_hidden_size, down_hidden_size));
     }
-    moe_matmul_param.push_back(size_t(base_weight->GetModelWeights(weight_names[0]).shape[2]));  // hidden_size
-    moe_matmul_param.push_back(size_t(base_weight->GetModelWeights(weight_names[1]).shape[2]));  // Inter_size
-    moe_matmul_param.push_back(model_config_.moe_config.experts_topk);                           // experts topk
-    moe_matmul_param.push_back(model_config_.tensor_para_size);                                  // TP_size
-    moe_matmul_param.push_back(model_config_.moe_config.use_vllm_moe);                           // use_vllm_moe
-    moe_matmul_param.push_back(model_config_.moe_config.num_expert_group);                       // num_expert_group
-    moe_matmul_param.push_back(model_config_.moe_config.expert_groups_topk);                     // expert_groups_topk
-    moe_matmul_param.push_back(model_config_.moe_config.scoring_func);                           // scoring_func
-    moe_matmul_param.push_back(model_config_.moe_config.topk_method);                            // topk_method
-    moe_matmul_param.push_back(model_config_.moe_config.norm_topk_prob);                         // norm_topk_prob
+
+    size_t hidden_size = static_cast<size_t>(model_config_.hidden_units);
+    size_t moe_inter_size_per_rank =
+        static_cast<size_t>(DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.tensor_para_size));
+    moe_matmul_param.push_back(hidden_size);                                           // hidden_size
+    moe_matmul_param.push_back(moe_inter_size_per_rank);                               // Inter_size
+    moe_matmul_param.push_back(model_config_.moe_config.experts_topk);                 // experts topk
+    moe_matmul_param.push_back(model_config_.tensor_para_size);                        // TP_size
+    moe_matmul_param.push_back(model_config_.moe_config.use_vllm_moe);                 // use_vllm_moe
+    moe_matmul_param.push_back(model_config_.moe_config.num_expert_group);             // num_expert_group
+    moe_matmul_param.push_back(model_config_.moe_config.expert_groups_topk);           // expert_groups_topk
+    moe_matmul_param.push_back(model_config_.moe_config.scoring_func);                 // scoring_func
+    moe_matmul_param.push_back(model_config_.moe_config.topk_method);                  // topk_method
+    moe_matmul_param.push_back(model_config_.moe_config.norm_topk_prob);               // norm_topk_prob
     moe_matmul_param.push_back(model_config_.moe_config.routed_scaling_factor);        // routed_scaling_factor
     moe_matmul_param.push_back(model_config_.moe_config.use_e_score_correction_bias);  // use_e_score_correction_bias
-    // TODO(winminkong): 修改为 model_config_.quant_config.method 判断
-    moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise);  // use_fp8_w8a8
+    moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise);           // use_fp8_w8a8
+    moe_matmul_param.push_back(
+        (model_config_.quant_config.method == QUANT_GPTQ && model_config_.quant_config.bits == 4));  // use_int4_w4a16
 
     weight_type = base_weight->GetModelWeights(weight_names[0]).dtype;
     DataType down_weight_type = base_weight->GetModelWeights(weight_names[1]).dtype;
@@ -216,6 +254,9 @@ class MatMulLayerFactory {
       } else {
         return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_FP8_E4M3, NONE_QUANT);
       }
+    }
+    if (weight_type == TYPE_UINT8 && model_config_.quant_config.method == QUANT_GPTQ) {
+      return CreateLayer(TYPE_UINT8, input_type, output_type, moe_matmul_param, MOE_QUANT_GTPQ, NONE_QUANT);
     }
     return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_NONE, NONE_QUANT);
   }

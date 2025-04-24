@@ -59,16 +59,24 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   void* compressed_kv_ptr = input_tensors[24].GetPtr<void>();
   void* k_pe_ptr = input_tensors[25].GetPtr<void>();
   void* kv_b_nope_proj_weight = input_tensors[26].GetPtr<void>();
-  void* kv_b_nope_weight_scale =
-      input_tensors[26].weight_scales == nullptr ? nullptr : input_tensors[26].weight_scales->GetPtr<void>();
   void* v_head_proj_weight = input_tensors[27].GetPtr<void>();
-  void* v_head_weight_scale =
-      input_tensors[27].weight_scales == nullptr ? nullptr : input_tensors[27].weight_scales->GetPtr<void>();
   void* o_proj_weight = input_tensors[28].GetPtr<void>();
-  void* o_weight_scale =
-      input_tensors[28].weight_scales == nullptr ? nullptr : input_tensors[28].weight_scales->GetPtr<void>();
+
+  void* kv_b_nope_weight_scale = nullptr;
+  void* v_head_weight_scale = nullptr;
+  void* o_weight_scale = nullptr;
+  if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
+    kv_b_nope_weight_scale = input_tensors[26].weight_scales->GetPtr<void>();
+    v_head_weight_scale = input_tensors[27].weight_scales->GetPtr<void>();
+    o_weight_scale = input_tensors[28].weight_scales->GetPtr<void>();
+  } else if (this->mm_quant_mode_ == QUANT_GPTQ) {
+    kv_b_nope_weight_scale = input_tensors[26].scales->GetPtr<void>();
+    v_head_weight_scale = input_tensors[27].scales->GetPtr<void>();
+    o_weight_scale = input_tensors[28].scales->GetPtr<void>();
+  }
+
   size_t o_proj_dim = input_tensors[28].shape[1];
-  if (o_weight_scale) {
+  if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
     o_proj_dim = input_tensors[28].shape[0];
   }
 
@@ -112,7 +120,7 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
       input_tensors[17].GetPtr<void>(), use_cache, this->context_->GetComputeStreams()[this->rank_].Get(), k_cache_ptr,
       v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset,
       max_forwarding_tokens, total_prefix_len, seqlens_q_ptr, prefix_k_buffer, prefix_v_buffer, prefix_o_buffer,
-      prefix_kv_buffer, prefix_k_up_buffer, prefix_v_up_buffer);
+      prefix_kv_buffer, prefix_k_up_buffer, prefix_v_up_buffer, this->mm_quant_mode_);
 
   // 通知 LayerProgressTracker 该层已完成，它会在内部记录 event 并在单独的线程中监控完成情况
   Singleton<LayerProgressTracker>::GetInstance()->RecordLayerProgress(this->rank_, this->layer_index_,

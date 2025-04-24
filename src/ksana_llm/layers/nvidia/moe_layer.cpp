@@ -32,10 +32,13 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
   routed_scaling_factor_ = std::any_cast<float>(parameters[parameter_index++]);
   use_e_score_correction_bias_ = std::any_cast<bool>(parameters[parameter_index++]);
   use_fp8_w8a8_ = std::any_cast<bool>(parameters[parameter_index++]);
+  use_int4_w4a16_ = std::any_cast<bool>(parameters[parameter_index++]);
 
   block_shape_.resize(2);
   if (use_fp8_w8a8_) {
     block_shape_ = {128, 128};
+  } else if (use_int4_w4a16_) {
+    block_shape_ = {0, 128};
   }
   return Status();
 }
@@ -130,10 +133,15 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
   }
   if (use_vllm_moe_) {
     // input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
-    void* w1_scale =
-        input_tensors[2].weight_scales != nullptr ? input_tensors[2].weight_scales->GetPtr<void>() : nullptr;
-    void* w2_scale =
-        input_tensors[3].weight_scales != nullptr ? input_tensors[3].weight_scales->GetPtr<void>() : nullptr;
+    void* w1_scale = nullptr;
+    void* w2_scale = nullptr;
+    if (use_fp8_w8a8_) {
+      w1_scale = input_tensors[2].weight_scales->GetPtr<void>();
+      w2_scale = input_tensors[3].weight_scales->GetPtr<void>();
+    } else if (use_int4_w4a16_) {
+      w1_scale = input_tensors[2].scales->GetPtr<void>();
+      w2_scale = input_tensors[3].scales->GetPtr<void>();
+    }
     int expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
     if (expert_para_size == 1) {
       InvokeFusedMoe<T, false>(input_tensors[0].GetPtr<void>(),              // hidden_states
@@ -151,7 +159,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                                expert_groups_topk_,                          // topk_group
                                use_fp8_w8a8_,                                // use_fp8_w8a8
                                false,                                        // use_int8_w8a16
-                               false,                                        // use_int4_w4a16
+                               use_int4_w4a16_,                              // use_int4_w4a16
                                false,                                        // is_marlin
                                false,                                        // use_triton
                                w1_scale,                                     // w1_scale
@@ -192,7 +200,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                               expert_groups_topk_,                          // topk_group
                               use_fp8_w8a8_,                                // use_fp8_w8a8
                               false,                                        // use_int8_w8a16
-                              false,                                        // use_int4_w4a16
+                              use_int4_w4a16_,                              // use_int4_w4a16
                               false,                                        // is_marlin
                               false,                                        // use_triton
                               w1_scale,                                     // w1_scale

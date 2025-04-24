@@ -42,8 +42,19 @@ class DeepSeekV3Test : public testing::Test {
     env->ParseConfig(config_path);
     env->batch_scheduler_config_.max_token_len = 256;
     env->batch_scheduler_config_.enable_mtp_module = true;
-    env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp", "/model/DeepSeek-R1-17832-fix-mtp");
+
+    const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const std::string test_name = test_info->name();
+    if (test_name.find("ForwardFP8BlockWiseTest") != std::string::npos) {
+      KLLM_LOG_INFO << "Exec Test DeepSeekV3ForwardFP8BlockWiseTest";
+      env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp", "/model/DeepSeek-R1-17832-fix-mtp");
+    } else if (test_name.find("ForwardGPTQInt4Test") != std::string::npos) {
+      KLLM_LOG_INFO << "Exec Test DeepSeekV3ForwardGPTQInt4Test";
+      env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp-bf16-w4g128-auto-gptq",
+                            "/model/DeepSeek-R1-17832-fix-mtp-bf16-w4g128-auto-gptq");
+    }
     env->GetModelConfig("", model_config);
+    KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config.quant_config.method;
     AttnBackendConfig attn_backend_config;
     attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     env->SetAttnBackendConfig(attn_backend_config);
@@ -202,7 +213,9 @@ class DeepSeekV3Test : public testing::Test {
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
-    EXPECT_TRUE((milliseconds / rounds) < 25);
+    if (model_config.quant_config.method == QUANT_BLOCK_FP8_E4M3) {
+      EXPECT_TRUE((milliseconds / rounds) < 25);
+    }
 
     // Sampling
     SamplingRequest sample_req;
@@ -239,8 +252,8 @@ class DeepSeekV3Test : public testing::Test {
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
     sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
-    EXPECT_EQ(13550, generated_tokens0[0]);
-    EXPECT_EQ(13550, generated_tokens1[0]);
+    EXPECT_EQ(5306, generated_tokens0[0]);
+    EXPECT_EQ(5306, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -252,8 +265,8 @@ class DeepSeekV3Test : public testing::Test {
     // Decode
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
-    EXPECT_EQ(13550, generated_tokens0[0]);
-    EXPECT_EQ(13550, generated_tokens1[0]);
+    EXPECT_EQ(13245, generated_tokens0[0]);
+    EXPECT_EQ(13245, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -283,8 +296,10 @@ class DeepSeekV3Test : public testing::Test {
     }
     EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, false, RunMode::kNextN).OK());
     sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
-    EXPECT_EQ(5120, generated_tokens0[0]);
-    EXPECT_EQ(5120, generated_tokens1[0]);
+
+    EXPECT_EQ(15354, generated_tokens0[0]);
+    EXPECT_EQ(15354, generated_tokens1[0]);
+
     generated_tokens0.clear();
     generated_tokens1.clear();
 
@@ -308,13 +323,26 @@ class DeepSeekV3Test : public testing::Test {
   }
 };
 
-TEST_F(DeepSeekV3Test, ForwardTest) {
+TEST_F(DeepSeekV3Test, ForwardFP8BlockWiseTest) {
 #ifdef ENABLE_CUDA
 #  ifdef ENABLE_BFLOAT16
   model_config.is_quant = true;
   model_config.weight_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_FP8_E4M3;
-  std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
+  // deepseek only support fp8 block-wise quantization, don't support fp8 per-tensor quantization
+  model_config.quant_config.method = QUANT_BLOCK_FP8_E4M3;
+  std::cout << "Test FP8-BlockWise TYPE_BF16 weight_data_type forward." << std::endl;
+  TestDeepSeekV3Forward<bfloat16>();
+#  endif
+#endif
+}
+
+TEST_F(DeepSeekV3Test, ForwardGPTQInt4Test) {
+#ifdef ENABLE_CUDA
+#  ifdef ENABLE_BFLOAT16
+  model_config.is_quant = true;
+  model_config.weight_data_type = TYPE_BF16;
+  model_config.quant_config.method = QUANT_GPTQ;
+  std::cout << "Test GPTQ-Quant TYPE_BF16 weight_data_type forward." << std::endl;
   TestDeepSeekV3Forward<bfloat16>();
 #  endif
 #endif
