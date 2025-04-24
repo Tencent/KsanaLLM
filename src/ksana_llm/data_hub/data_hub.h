@@ -28,7 +28,7 @@ HiddenUnitBufferPool* GetHiddenUnitBufferPool();
 // Set and get current device buffer for compute thread.
 void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer);
 
-HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer();
+HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer(size_t schedule_id);
 
 Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank, bool is_prefill);
 Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& tensor, int rank, bool is_prefill);
@@ -37,19 +37,19 @@ Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& ten
 Status BroadcastScheduleOutput(ScheduleOutput* schedule_output);
 
 // Set default current hidden units.
-Status InitHiddenUnits();
+Status InitHiddenUnits(size_t schedule_id);
 
 // Send hidden_units to downstream.
-Status SendHiddenUnits();
+Status SendHiddenUnits(size_t schedule_id);
 
 // Reset waiter for recv operation.
 Status ResetReceiveWaiter();
 
 // Recv from remote and set as current device buffer.
-Status RecvHiddenUnits(bool do_recv);
+Status RecvHiddenUnits(bool do_recv, size_t schedule_id);
 
 // Free current hidden_unit.
-Status FreeHiddenUnits();
+Status FreeHiddenUnits(size_t schedule_id);
 
 // Set and get hidden unit.
 Status GetHiddenUnitMeta(std::vector<size_t>& shape, DataType& data_type);

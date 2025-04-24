@@ -6,17 +6,10 @@
 
 namespace ksana_llm {
 
-template <typename T>
-void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-                                const PipelineConfig& pipeline_config, BufferManager* buffer_mgr,
-                                PerfProfiler* perf_profiler) {
-  pipeline_config_ = pipeline_config;
-  context_ = context;
-  rank_ = rank;
-  perf_profiler_ = perf_profiler;
-
-  vocab_size_ = model_config.vocab_size;
-  vocab_size_pad_ = DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
+void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
+                             BufferManager* buffer_mgr) {
+  size_t vocab_size_pad_ =
+      DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
 
   int head_num = model_config.head_num;
   int size_per_head = model_config.size_per_head;
@@ -24,9 +17,6 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   int tensor_para_size = model_config.tensor_para_size;
   int head_num_per_tp = head_num / tensor_para_size;
   int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
-  int rotary_embedding = model_config.rotary_embedding;
-  int max_position_embeddings = model_config.max_position_embeddings;
-  float scale_factor = model_config.rope_scaling_factor_config.factor;
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t max_batch_size = model_config.max_batch_size;
@@ -42,22 +32,63 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
 
   const size_t residual_buffer_size = max_token_num * hidden_units;
-  // `buffers_.shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
+  // `shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
   const size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
 
   const DataType weight_type = model_config.weight_data_type;
   // TODO(karlluo): all create tensor used dynamic memory pool
-  buffers_.hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", {hidden_buffer_size}, weight_type);
-  buffers_.hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", {hidden_buffer_size}, weight_type);
-  buffers_.shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer_", {shared_buffer_size}, weight_type);
+  hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", {hidden_buffer_size}, weight_type);
+  hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", {hidden_buffer_size}, weight_type);
+  shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer", {shared_buffer_size}, weight_type);
 
-  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer)) {
+  const int max_seq_len = model_config.max_token_num;  // max seq len for one request
+
+  // TODO(robertyuan): This buffer is too large
+  kv_cache_buffer = buffer_mgr->CreateBufferTensor(
+      "kv_cache_buffer",
+      {static_cast<uint64_t>(max_batch_size), static_cast<uint64_t>((max_seq_len + 511) / 512),
+       static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
+      TYPE_FP32);
+
+  if (use_mtp) {
     // mtp_hidden_buffer_tensors will used across main forward and nextn forward
     TensorBuffer* mtp_hidden_buffer =
         buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", {2 * residual_buffer_size}, weight_type);
-    buffers_.mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
+    mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
   }
+}
 
+template <typename T>
+void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
+                                const PipelineConfig& pipeline_config, BufferManager* buffer_mgr,
+                                PerfProfiler* perf_profiler) {
+  pipeline_config_ = pipeline_config;
+  context_ = context;
+  rank_ = rank;
+  perf_profiler_ = perf_profiler;
+
+  bool use_mtp = pipeline_config.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer);
+  buffers_ = std::make_shared<ForwardingBuffers>();
+  buffers_->Init(context, rank, model_config, use_mtp, buffer_mgr);
+
+  vocab_size_ = model_config.vocab_size;
+  vocab_size_pad_ = DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
+  const DataType weight_type = model_config.weight_data_type;
+
+  int head_num = model_config.head_num;
+  int size_per_head = model_config.size_per_head;
+  int hidden_units = size_per_head * head_num;
+  int tensor_para_size = model_config.tensor_para_size;
+  int rotary_embedding = model_config.rotary_embedding;
+  int max_position_embeddings = model_config.max_position_embeddings;
+  float scale_factor = model_config.rope_scaling_factor_config.factor;
+
+  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_batch_size = model_config.max_batch_size;
+  KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
+                                model_config.max_batch_size, model_config.max_token_num, max_token_num);
+
+  const size_t residual_buffer_size = max_token_num * hidden_units;
   // For distributed mode, the device buffer is used directly.
   if (context_->IsStandalone()) {
     TensorBuffer* local_residual_buffer =
@@ -103,8 +134,8 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
     // Currently, custom all reduce is only enabled when `tp == 2`, so the
     // `buffers_.hidden_buffer_0_` will not be used.
 
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, buffers_.hidden_buffer_0);
-    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, buffers_.shared_buffer);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, buffers_->hidden_buffer_0);
+    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, buffers_->shared_buffer);
     model_communicator_ = std::make_shared<ModelCommunicator<T>>(
         /* buffer */ &(hidden_buffer_tensors_0[0]),
         /* input */ &(reduce_buffer_tensors[0]), rank_, context_);

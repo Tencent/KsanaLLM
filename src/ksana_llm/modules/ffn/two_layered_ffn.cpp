@@ -39,7 +39,7 @@ template <typename T>
 Status TwoLayeredFFN<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                  std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
                                  ForwardingContext<T>& forwarding_context) {
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
   auto& gated_buffer_ = reduce_buffer_tensors;
 
   // Mlp gate_proj MatMul

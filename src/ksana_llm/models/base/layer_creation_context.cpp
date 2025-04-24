@@ -32,7 +32,7 @@ template class LayerCreationContext<bfloat16>;
 
 void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_tensor_,
                                PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node_,
-                               std::shared_ptr<ModelInput> model_input) {
+                               const int* mrope_section_ptr) {
   int head_num = model_config_.head_num;
   int size_per_head = model_config_.size_per_head;
   int tensor_para_size = model_config_.tensor_para_size;
@@ -63,7 +63,7 @@ void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_
   attn_config.cos_sin_cache_ptr = std::any(cos_sin_cache_ptr);
   attn_config.max_batch_size = model_config_.max_batch_size;
 
-  attn_config.model_input = model_input;
+  attn_config.mrope_section_ptr = mrope_section_ptr;
 
   attn_config.reuse_prefix_caching = reuse_prefix_caching;
 }

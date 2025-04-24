@@ -19,7 +19,7 @@ namespace ksana_llm {
 // Describe the hidden_units buffer
 struct HiddenUnitDeviceBuffer {
   // The unique id for one schedule step.
-  size_t schedule_id;
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
   // The device Tensor.
   std::vector<Tensor> tensors;
@@ -42,7 +42,7 @@ struct HiddenUnitDeviceBuffer {
 // or hidden units from device bdefore send to network.
 struct HiddenUnitHostBuffer {
   // The unique id for one schedule step.
-  size_t schedule_id;
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
   // hidden unit shape, for one device, [max_token_num, hidden_unit_size]
   size_t shape_dims[2];

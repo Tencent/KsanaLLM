@@ -50,7 +50,7 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
   attention_param.push_back(attn_config.max_batch_size);
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);
-  flash_attention_param.push_back(attn_config.model_input->mrotary_section_tensor.GetPtr<const int>());
+  flash_attention_param.push_back(attn_config.mrope_section_ptr);
   flash_attention_layer_->Init(flash_attention_param, context_, rank_);
 
   if (attn_config.model_config.rope_scaling_factor_config.type == "mrope") {

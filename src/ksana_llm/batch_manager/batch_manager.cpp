@@ -156,13 +156,14 @@ Status BatchManager::MainProcess() {
 #endif
 
     {
+      schedule_output.schedule_id = DEFAULT_SCHEDULE_ID;
       // Send schedule result to all workers if in distributed mode.
       if (!context_->IsStandalone()) {
         KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output.schedule_id << " to all workers.";
         BroadcastScheduleOutput(&schedule_output);
 
-        // Use a fixed hidden unit buffer.
-        InitHiddenUnits();
+        // Use a fixed hidden unit buffer with schedule_id from schedule_output.
+        InitHiddenUnits(schedule_output.schedule_id);
       }
 
       Status status = llm_runtime_->Step(&schedule_output, false);
@@ -172,8 +173,8 @@ Status BatchManager::MainProcess() {
 
       // Wait until last worker done.
       if (!context_->IsStandalone()) {
-        SendHiddenUnits();
-        FreeHiddenUnits();
+        SendHiddenUnits(schedule_output.schedule_id);
+        FreeHiddenUnits(schedule_output.schedule_id);
 
         // lm head & sampling
         ResetReceiveWaiter();
@@ -182,7 +183,7 @@ Status BatchManager::MainProcess() {
           KLLM_LOG_ERROR << status.ToString();
         }
         // free again.
-        FreeHiddenUnits();
+        FreeHiddenUnits(schedule_output.schedule_id);
       }
     }
 
@@ -237,11 +238,6 @@ Status BatchManager::WorkerProcess() {
       break;
     }
 
-    // Set current hidden unit buffer, and then make it resuable again.
-    // So that the following model inference could get a corrent buffer reference.
-    InitHiddenUnits();
-    FreeHiddenUnits();
-
     ResetReceiveWaiter();
     Status status = llm_runtime_->Step(schedule_output, false);
     if (!status.OK()) {
@@ -249,14 +245,14 @@ Status BatchManager::WorkerProcess() {
     }
 
     // Send hidden units to downstream node.
-    SendHiddenUnits();
+    SendHiddenUnits(schedule_output->schedule_id);
 
     // Free schedule output and hidden_unit..
     KLLM_LOG_DEBUG << "Free schedule output and hidden_unit.";
     GetScheduleOutputPool()->FreeScheduleOutput(schedule_output);
 
     // Free hidden units.
-    FreeHiddenUnits();
+    FreeHiddenUnits(schedule_output->schedule_id);
   }
 
   return Status();

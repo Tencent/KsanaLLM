@@ -33,7 +33,12 @@ struct ForwardingBuffers {
   TensorBuffer* hidden_buffer_0;
   TensorBuffer* hidden_buffer_1;
   TensorBuffer* shared_buffer;
+  TensorBuffer* kv_cache_buffer;
+
   std::vector<Tensor> mtp_hidden_buffer_tensors;  // This buffer is used among multiple forward calls
+
+  void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
+            BufferManager* buffer_mgr);
 };
 
 // Too many obj, try to clear later
@@ -49,7 +54,8 @@ class ForwardingContext {
   void UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs);
 
  public:
-  ForwardingBuffers buffers_;
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
+  std::shared_ptr<ForwardingBuffers> buffers_;
 
   /*
    * These variables must be set through functions, do not set them

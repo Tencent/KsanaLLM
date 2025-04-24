@@ -43,11 +43,11 @@ TEST_F(DataHubTest, TestDataHub) {
   EXPECT_TRUE(GetScheduleOutputPool() != nullptr);
   EXPECT_TRUE(GetHiddenUnitBufferPool() != nullptr);
 
-  // Get device buffer, set and get.
-  HiddenUnitDeviceBuffer* dev_hidden_unit = GetHiddenUnitBufferPool()->GetDeviceBuffer();
-  dev_hidden_unit->schedule_id = SCHEDULE_ID;
-  SetCurrentHiddenUnitBuffer(dev_hidden_unit);
-  HiddenUnitDeviceBuffer* cur_dev_hidden_unit = GetCurrentHiddenUnitBuffer();
+  // Initialize hidden units with schedule_id
+  Status status = InitHiddenUnits(SCHEDULE_ID);
+  EXPECT_TRUE(status.OK());
+
+  HiddenUnitDeviceBuffer* cur_dev_hidden_unit = GetCurrentHiddenUnitBuffer(SCHEDULE_ID);
   EXPECT_EQ(cur_dev_hidden_unit->schedule_id, SCHEDULE_ID);
 
   // Get schedule output.
@@ -65,9 +65,6 @@ TEST_F(DataHubTest, TestDataHub) {
 
   EXPECT_EQ(send_schedule_output->schedule_id, SCHEDULE_ID);
 
-  // Send hidden unit.
-  SetCurrentHiddenUnitBuffer(cur_dev_hidden_unit);
-
   // get from conv queue
   HiddenUnitDeviceBuffer* send_dev_hidden_unit;
   auto send_fn = [&]() {
@@ -76,17 +73,21 @@ TEST_F(DataHubTest, TestDataHub) {
   };
   std::thread send_thread(send_fn);
 
-  SendHiddenUnits();
+  SendHiddenUnits(SCHEDULE_ID);
 
   send_thread.join();
   EXPECT_EQ(send_dev_hidden_unit->schedule_id, SCHEDULE_ID);
 
-  Tensor tmp_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, GetCurrentHiddenUnitBuffer()->tensors[rank].dtype,
-                             GetCurrentHiddenUnitBuffer()->tensors[rank].shape, rank);
-  CopyFromHiddenUnitBuffer(tmp_tensor, GetCurrentHiddenUnitBuffer(), rank, is_prefill);
-  CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(), tmp_tensor, rank, is_prefill);
+  Tensor tmp_tensor =
+      Tensor(MemoryLocation::LOCATION_DEVICE, GetCurrentHiddenUnitBuffer(SCHEDULE_ID)->tensors[rank].dtype,
+             GetCurrentHiddenUnitBuffer(SCHEDULE_ID)->tensors[rank].shape, rank);
+  CopyFromHiddenUnitBuffer(tmp_tensor, GetCurrentHiddenUnitBuffer(SCHEDULE_ID), rank, is_prefill);
+  CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(SCHEDULE_ID), tmp_tensor, rank, is_prefill);
 
-  GetHiddenUnitBufferPool()->FreeDeviceBuffer(dev_hidden_unit);
+  // Test FreeHiddenUnits
+  Status free_status = FreeHiddenUnits(SCHEDULE_ID);
+  EXPECT_TRUE(free_status.OK());
+
   GetScheduleOutputPool()->FreeScheduleOutput(schedule_output);
 
   DestroyScheduleOutputPool();

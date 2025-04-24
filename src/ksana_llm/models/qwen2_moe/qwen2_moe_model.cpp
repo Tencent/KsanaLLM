@@ -54,8 +54,8 @@ Qwen2MoeDecoderLayer<T>::Qwen2MoeDecoderLayer(int layer_idx, TensorBuffer* moe_b
 template <typename T>
 Status Qwen2MoeDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                         ForwardingContext<T>& forwarding_context) {
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_.hidden_buffer_0);
-  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_.shared_buffer);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
+  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
 
   // Pre attn layernorm
   // Pre layernorm uses layernorm input for residual connection.
@@ -113,7 +113,7 @@ Status Qwen2MoeDecoderLayer<T>::ForwardMlp(std::vector<Tensor>& hidden_buffer_te
   STATUS_CHECK_RETURN(sigmoids_->Forward(share_gating_buffer_tensors, share_gating_buffer_tensors));
 
   // hidden_buffer_1_ is used in shared_mlps_
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
 
   // Expert share gating mul
   if (forwarding_context.model_communicator_) {

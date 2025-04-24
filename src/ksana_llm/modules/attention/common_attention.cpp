@@ -36,7 +36,7 @@ template <typename T>
 Status CommonAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                    std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
                                    ForwardingContext<T>& forwarding_context) {
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
   auto& shared_buffer_tensors = reduce_buffer_tensors;
   auto& paged_buffer_tensors = reduce_buffer_tensors;
 
@@ -58,9 +58,10 @@ Status CommonAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   }
 
   if (forwarding_context.model_input_->single_token_request_num) {
+    CREATE_BUFFER_SCOPE(kv_cache_buffer_tensors, forwarding_context.buffers_->kv_cache_buffer);
     paged_attentions_->Forward(hidden_buffer_tensors_0, forwarding_context.model_input_, hidden_buffer_tensors_1,
-                               paged_buffer_tensors, forwarding_context.attn_ctx_, query_layernorm_weight_,
-                               key_layernorm_weight_);
+                               paged_buffer_tensors, kv_cache_buffer_tensors[0], forwarding_context.attn_ctx_,
+                               query_layernorm_weight_, key_layernorm_weight_);
   }
 
   // Attn o_proj MatMul

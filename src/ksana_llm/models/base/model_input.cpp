@@ -66,10 +66,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
                    {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2}, rank_);
-  kv_cache_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                           {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len + 511) / 512),
-                            static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
-                           rank_);
 
   input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   prefill_q_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
@@ -198,9 +194,6 @@ void ModelInput::CreateVLTensors() {
   max_token_num_ = model_config_.max_scheduler_token_num;
   if (model_config_.type == "qwen2_vl") {
     mrotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, max_token_num_}, rank_);
-    mrotary_section_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3}, rank_);
-    MemcpyAsync(mrotary_section_tensor.GetPtr<void>(), model_config_.rope_scaling_factor_config.mrope_section.data(),
-                3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
   }
   if (model_config_.type == "internlmxcomposer2") {
     im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_token_num_}, rank_);

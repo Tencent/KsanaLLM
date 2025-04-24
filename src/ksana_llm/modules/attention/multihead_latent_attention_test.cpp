@@ -90,8 +90,8 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
 #endif
     };
 
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_.buffers_.hidden_buffer_0);
-    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_.buffers_.shared_buffer);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_.buffers_->hidden_buffer_0);
+    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_.buffers_->shared_buffer);
 
     forwarding_context_.attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = forwarding_context_.model_input_->use_cache;
     auto& attention_input = hidden_buffer_tensors_0;
@@ -104,7 +104,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     Status status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context_);
     forwarding_context_.attn_ctx_.forward_shape.shape = {0, 1, 1};
     {
-      CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_.buffers_.hidden_buffer_1);
+      CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_.buffers_->hidden_buffer_1);
       hidden_buffer_tensors_1[0].Fill(0);
       STATUS_CHECK_RETURN(cast_layer_->Forward(
           {hidden_buffer_tensors_0[0], forwarding_context_.attn_ctx_.forward_shape}, hidden_buffer_tensors_1));

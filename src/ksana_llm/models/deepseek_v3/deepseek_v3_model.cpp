@@ -65,8 +65,8 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
 template <typename T>
 Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                           ForwardingContext<T>& forwarding_context) {
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_.hidden_buffer_0);
-  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_.shared_buffer);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
+  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
   // Pre attn layernorm
   input_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
 
@@ -172,10 +172,10 @@ DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationCont
 
 template <typename T>
 Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context) {
-  auto& mtp_hidden_buffer = forwarding_context.buffers_.mtp_hidden_buffer_tensors;
+  auto& mtp_hidden_buffer = forwarding_context.buffers_->mtp_hidden_buffer_tensors;
   const auto& model_input = forwarding_context.model_input_;
   {
-    CREATE_BUFFER_SCOPE(shared_buffer, forwarding_context.buffers_.shared_buffer);
+    CREATE_BUFFER_SCOPE(shared_buffer, forwarding_context.buffers_->shared_buffer);
 
     // Embedding Norm
     enorm_->Forward(residual_buffer, residual_buffer);

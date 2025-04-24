@@ -140,7 +140,7 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   set_torch_stream_layers_->Forward(empty_tensors, empty_tensors);
 #endif
 
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
   CREATE_BUFFER_SCOPE(kv_buffer_tensors, mla_buffers_.kv_buffer);
   CREATE_BUFFER_SCOPE(k_rope_buffer_tensors, mla_buffers_.k_rope_buffer);
   CREATE_BUFFER_SCOPE(q_buffer_tensors, mla_buffers_.q_buffer);
@@ -314,12 +314,13 @@ Status MultiHeadLatentAttention<T>::PagedAttentionForward(std::vector<Tensor>& h
   if (forwarding_context.model_communicator_) {
     std::swap(hidden_buffer_tensors_1, reduce_buffer_tensors);
   }
-
-  STATUS_CHECK_RETURN(paged_mla_attention_layers_->Forward(
-      hidden_buffer_tensors_0, forwarding_context.model_input_, hidden_buffer_tensors_1, forwarding_context.attn_ctx_,
-      paged_buffer_tensors[0], /* workspace */
-      decode_q_buffer_tensor, q_rope_buffer_tensor, kv_buffer_tensor, k_rope_buffer_tensor));
-
+  {
+    CREATE_BUFFER_SCOPE(kv_cache_buffer_tensors, forwarding_context.buffers_->kv_cache_buffer);
+    STATUS_CHECK_RETURN(paged_mla_attention_layers_->Forward(
+        hidden_buffer_tensors_0, forwarding_context.model_input_, hidden_buffer_tensors_1, kv_cache_buffer_tensors[0],
+        forwarding_context.attn_ctx_, paged_buffer_tensors[0], /* workspace */
+        decode_q_buffer_tensor, q_rope_buffer_tensor, kv_buffer_tensor, k_rope_buffer_tensor));
+  }
   if (forwarding_context.model_communicator_) {
     std::swap(hidden_buffer_tensors_1, reduce_buffer_tensors);
   }

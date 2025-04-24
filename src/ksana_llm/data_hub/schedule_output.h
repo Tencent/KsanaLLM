@@ -136,7 +136,7 @@ struct ScheduleOutput {
   }
 
   // The unique id for one schedule step.
-  size_t schedule_id;
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
   // finished
   std::vector<int64_t> finish_req_ids;
@@ -158,11 +158,13 @@ struct ScheduleOutput {
 
 struct ScheduleOutputGroup {
  public:
-  size_t schedule_id = 0;
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
   std::vector<ScheduleOutput*> outputs;
 
  public:
-  explicit ScheduleOutputGroup(size_t dp_num = 1) : schedule_id(0) { outputs.resize(dp_num, nullptr); }
+  explicit ScheduleOutputGroup(size_t dp_num = 1) : schedule_id(DEFAULT_SCHEDULE_ID) {
+    outputs.resize(dp_num, nullptr);
+  }
 
   size_t RunningSize() const {
     size_t size = 0;

@@ -92,4 +92,6 @@ class Status {
     return _status;                                                                                            \
   } while (0)
 
+#define DEFAULT_SCHEDULE_ID 0
+
 }  // namespace ksana_llm

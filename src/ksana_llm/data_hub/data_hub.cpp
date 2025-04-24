@@ -23,7 +23,7 @@ ScheduleOutputPool* g_schedule_output_pool = nullptr;
 HiddenUnitBufferPool* g_hidden_unit_buffer_pool = nullptr;
 
 // The current device hidden unit buffer.
-HiddenUnitDeviceBuffer* g_hidden_unit_buffer = nullptr;
+std::unordered_map<size_t, HiddenUnitDeviceBuffer*> g_hidden_unit_buffer_map;
 
 std::unordered_map<std::string, std::shared_ptr<ModelInstance>> g_model_instances;
 
@@ -54,10 +54,22 @@ void DestroyHiddenUnitBufferPool() {
 }
 
 void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer) {
-  g_hidden_unit_buffer = hidden_unit_buffer;
+  if (hidden_unit_buffer != nullptr) {
+    auto schedule_id = hidden_unit_buffer->schedule_id;
+    KLLM_CHECK_WITH_INFO(g_hidden_unit_buffer_map.find(schedule_id) == g_hidden_unit_buffer_map.end(),
+                         FormatStr("schedule_id %d exists.", schedule_id));
+    g_hidden_unit_buffer_map[schedule_id] = hidden_unit_buffer;
+  }
 }
 
-HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer() { return g_hidden_unit_buffer; }
+HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer(size_t schedule_id) {
+  auto it = g_hidden_unit_buffer_map.find(schedule_id);
+  if (it != g_hidden_unit_buffer_map.end()) {
+    return it->second;
+  }
+  KLLM_CHECK_WITH_INFO(false, FormatStr("schedule_id %d not exists.", schedule_id));
+  return nullptr;
+}
 
 Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank, bool is_prefill) {
 #ifdef ENABLE_ACL
@@ -108,18 +120,24 @@ Status BroadcastScheduleOutput(ScheduleOutput* schedule_output) {
   return Status();
 }
 
-Status InitHiddenUnits() {
+Status InitHiddenUnits(size_t schedule_id) {
   HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
   if (!hidden_unit_buffer) {
     return Status(RET_RUNTIME_FAILED, "GetDeviceBuffer error, empty result.");
   }
 
+  // Set the schedule_id for the buffer
+  hidden_unit_buffer->schedule_id = schedule_id;
   SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
   return Status();
 }
 
-Status SendHiddenUnits() {
-  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer();
+Status SendHiddenUnits(size_t schedule_id) {
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer(schedule_id);
+  if (!hidden_unit_buffer) {
+    return Status(RET_RUNTIME_FAILED,
+                  "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
+  }
   GetHiddenUnitBufferPool()->PutToSendQueue(hidden_unit_buffer);
   return Status();
 }
@@ -129,7 +147,7 @@ Status ResetReceiveWaiter() {
   return Status();
 }
 
-Status RecvHiddenUnits(bool do_recv) {
+Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
   // All the model inference will call this method.
   // But only the thread that have true do_recv actually do the receiving operation.
   // Other threads are blocked until receiving operation finished, then start to do computation.
@@ -139,6 +157,8 @@ Status RecvHiddenUnits(bool do_recv) {
       return Status(RET_RUNTIME_FAILED, "GetFromDeviceRecvQueue error, empty result.");
     }
 
+    // Set the schedule_id for the buffer
+    hidden_unit_buffer->schedule_id = schedule_id;
     SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
     g_waiter->Notify();
     return Status();
@@ -148,9 +168,15 @@ Status RecvHiddenUnits(bool do_recv) {
   return Status();
 }
 
-Status FreeHiddenUnits() {
-  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer();
+Status FreeHiddenUnits(size_t schedule_id) {
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer(schedule_id);
+  if (!hidden_unit_buffer) {
+    return Status(RET_RUNTIME_FAILED,
+                  "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
+  }
+
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+  g_hidden_unit_buffer_map.erase(schedule_id);
   return Status();
 }
 

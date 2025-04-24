@@ -51,7 +51,7 @@ struct AttentionCreationConfig {
   int idx;  // TODO(robertyuan): this param is strange, try to remove later
 
   // Only for flash attention. need to remove later
-  std::shared_ptr<ModelInput> model_input;
+  const int* mrope_section_ptr;
   bool reuse_prefix_caching;
 };
 
@@ -65,7 +65,7 @@ struct ModelCreationConfig {
   LayernormCreationConfig layernorm_config;
 
   void Init(ModelConfig& model_config_, Tensor cos_sin_cache_tensor_, PositionEncoding position_encoding,
-            bool reuse_prefix_caching, int layer_num_on_node_, std::shared_ptr<ModelInput> model_input);
+            bool reuse_prefix_caching, int layer_num_on_node_, const int* mrope_section_ptr);
 };
 
 // Temp, remove later

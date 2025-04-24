@@ -177,11 +177,14 @@ TEST_F(HiddenUnitBufferTest, HiddenUnitBufferCommonTest) {
   InitializeHiddenUnitBufferPool();
   HiddenUnitDeviceBuffer* hidden_unit_buffer = nullptr;
 
+  size_t schedule_id = 123;
+
   hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
   EXPECT_TRUE(hidden_unit_buffer != nullptr);
 
+  hidden_unit_buffer->schedule_id = schedule_id;
   SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
-  EXPECT_TRUE(GetCurrentHiddenUnitBuffer() == hidden_unit_buffer);
+  EXPECT_TRUE(GetCurrentHiddenUnitBuffer(schedule_id) == hidden_unit_buffer);
 
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
   EXPECT_TRUE(GetHiddenUnitBufferPool()->GetDeviceBuffer() == hidden_unit_buffer);

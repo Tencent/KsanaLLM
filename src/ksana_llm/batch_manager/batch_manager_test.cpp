@@ -96,6 +96,27 @@ class BatchManagerTest : public testing::Test {
   }
 };
 
+TEST_F(BatchManagerTest, HiddenUnitBufferTest) {
+  InitializeHiddenUnitBufferPool();
+  HiddenUnitDeviceBuffer* hidden_unit_buffer = nullptr;
+  const size_t test_schedule_id = 123;  // Define a test schedule_id
+
+  hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
+  EXPECT_TRUE(hidden_unit_buffer != nullptr);
+
+  // Set the schedule_id for the buffer
+  hidden_unit_buffer->schedule_id = test_schedule_id;
+  SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
+  EXPECT_TRUE(GetCurrentHiddenUnitBuffer(test_schedule_id) == hidden_unit_buffer);
+
+  GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
+  EXPECT_TRUE(GetHiddenUnitBufferPool()->GetDeviceBuffer() == hidden_unit_buffer);
+
+  GetHiddenUnitBufferPool()->Stop();
+  DestroyHiddenUnitBufferPool();
+  EXPECT_TRUE(GetHiddenUnitBufferPool() == nullptr);
+}
+
 TEST_F(BatchManagerTest, Constructor) { EXPECT_NE(batch_manager_, nullptr); }
 
 TEST_F(BatchManagerTest, RegisterModelInstance) {

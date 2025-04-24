@@ -20,9 +20,9 @@ class PagedMlaAttention {
 
   // TODO(robertyuan): param after output tensor should be removed
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::shared_ptr<ModelInput>& model_input,
-                 std::vector<Tensor>& hidden_buffer_tensors_1, const AttentionForwardContext& attn_ctx,
-                 Tensor& paged_buffer_tensors, Tensor& decode_q_buffer_tensor, Tensor& q_rope_buffer_tensor,
-                 Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor);
+                 std::vector<Tensor>& hidden_buffer_tensors_1, Tensor& kv_cache_buffer_tensor,
+                 const AttentionForwardContext& attn_ctx, Tensor& paged_buffer_tensors, Tensor& decode_q_buffer_tensor,
+                 Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor);
 
  protected:
   std::shared_ptr<BaseLayer> paged_mla_attention_layer_;

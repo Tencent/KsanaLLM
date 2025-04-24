@@ -346,14 +346,6 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
                                    const std::vector<int64_t>& expected_offsets) {
     EXPECT_EQ(model_input->mrotary_embedding_pos.shape.size(), 2);
     EXPECT_GE(model_input->mrotary_embedding_pos.shape[1], expected_mrotary_embedding_pos.size());
-    EXPECT_EQ(model_input->mrotary_section_tensor.shape.size(), 1);
-    EXPECT_EQ(model_input->mrotary_section_tensor.shape[0], 3);
-    std::vector<int> mrope_section(3);
-    Memcpy(mrope_section.data(), model_input->mrotary_section_tensor.GetPtr<void>(), 3 * sizeof(int),
-           MEMCPY_DEVICE_TO_HOST);
-    EXPECT_EQ(mrope_section[0], 16);
-    EXPECT_EQ(mrope_section[1], 24);
-    EXPECT_EQ(mrope_section[2], 24);
 
     // Verify the offsets.
     EXPECT_EQ(expected_offsets.size(), forward_reqs.size());

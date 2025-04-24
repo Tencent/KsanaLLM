@@ -92,7 +92,7 @@ Status CrossLayerAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensor
   set_torch_stream_layer_->Forward(empty_tensors, empty_tensors);
 #endif
   {
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_.hidden_buffer_1);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
     attn_qkv_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1);
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 

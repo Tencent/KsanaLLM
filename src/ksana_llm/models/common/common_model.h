@@ -86,18 +86,18 @@ class CommonModel : public BaseModel {
 
  private:
   // Execute the embedding lookup.
-  Status LookupEmbedding(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                         const RunMode run_mode = RunMode::kMain);
+  Status LookupEmbedding(ForwardingContext<T>& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                         std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
   // Execute the forward of specific layers.
   virtual Status LayerForward(ForwardingContext<T>& forwarding_context, const RunMode run_mode = RunMode::kMain) = 0;
 
   // Execute the lm head, and generate the logits.
-  Status LmHead(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                RunMode run_mode);
+  Status LmHead(ForwardingContext<T>& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 
   // Get a reference for hidden buffer.
-  std::vector<Tensor>& GetHiddenUnitBufferRef();
+  std::vector<Tensor>& GetHiddenUnitBufferRef(ForwardingContext<T>& forwarding_context);
 
  protected:
   // Get hidden state from previous pipeline block
@@ -157,12 +157,16 @@ class CommonModel : public BaseModel {
 
   std::shared_ptr<Tensor> shared_matmul_workspace_buffer_ = nullptr;
 
+  // Only used for QWenVL
+  Tensor mrotary_section_tensor_;
+
  protected:
   bool IsPrefixCachingComputationReuse();
 
-  Status EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs);
+  Status EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,
+                           ForwardingContext<T>& forwarding_context);
 
-  virtual Status EmbedTokensUseGpu(Tensor& embedding_weight);
+  virtual Status EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext<T>& forwarding_context);
 };
 
 }  // namespace ksana_llm

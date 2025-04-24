@@ -39,8 +39,8 @@ MixtralDecoderLayer<T>::MixtralDecoderLayer(int layer_idx, LayerCreationContext<
 template <typename T>
 Status MixtralDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                                        ForwardingContext<T>& forwarding_context) {
-  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_.hidden_buffer_0);
-  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_.shared_buffer);
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
+  CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
   auto& gated_buffer_ = reduce_buffer_tensors;
 
   // Pre attn layernorm

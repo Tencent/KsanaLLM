@@ -150,10 +150,6 @@ class ModelInput {
   // The 3-dimentional index position for multimodal rotarty embedding.
   Tensor mrotary_embedding_pos;
 
-  // The mrope sections for multimodal rotary embedding.
-  // Corresponds to `model_config.rope_scaling_factor_config.mrope_section`.
-  Tensor mrotary_section_tensor;
-
   // The input's prefix length
   Tensor input_prefix_uint64_tensor;
 
@@ -170,7 +166,6 @@ class ModelInput {
   std::vector<int> input_offset_list;
   std::vector<int> input_prefix_list;
 
-  Tensor kv_cache_buffer;
   Tensor kv_cache_offset_tensor;
   Tensor kv_list;
   std::vector<void*> cpu_kv_list;

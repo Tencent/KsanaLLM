@@ -74,19 +74,20 @@ void CommunicationPerformanceRunner::TestCommunicatePerformance(const std::vecto
   static constexpr size_t rounds = 100;
   SetHiddenUnitMeta(shape, data_type);
   if (context_->IsChief()) {  // master node send tensors
-    InitHiddenUnits();
+    // Use DEFAULT_SCHEDULE_ID for performance testing
+    InitHiddenUnits(DEFAULT_SCHEDULE_ID);
     // warm up
     for (size_t i = 0; i < warm_up_rounds; ++i) {
-      SendHiddenUnits();
+      SendHiddenUnits(DEFAULT_SCHEDULE_ID);
     }
     KLLM_LOG_INFO << fmt::format("Start run model performance of {} rounds", rounds);
     auto start = std::chrono::high_resolution_clock::now();
     // send tensors
     for (size_t i = 0; i < rounds; ++i) {
-      SendHiddenUnits();
+      SendHiddenUnits(DEFAULT_SCHEDULE_ID);
     }
     std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start;
-    FreeHiddenUnits();
+    FreeHiddenUnits(DEFAULT_SCHEDULE_ID);
     std::cout << fmt::format("Master elapsed time: {} seconds of {} rounds\n", elapsed.count(), rounds);
     std::cout << fmt::format("Tensor shape: {}, Tensor dtype: {} TP: {}\n", Vector2Str(shape), GetTypeString(data_type),
                              model_config_.tensor_para_size);
@@ -95,15 +96,15 @@ void CommunicationPerformanceRunner::TestCommunicatePerformance(const std::vecto
   } else {  // worker node receive tensors
     // warm up
     for (size_t i = 0; i < warm_up_rounds; ++i) {
-      RecvHiddenUnits(true);
-      FreeHiddenUnits();
+      RecvHiddenUnits(true, DEFAULT_SCHEDULE_ID);
+      FreeHiddenUnits(DEFAULT_SCHEDULE_ID);
     }
     KLLM_LOG_INFO << fmt::format("Start Receive Tensors  of {} rounds", rounds);
     auto start = std::chrono::high_resolution_clock::now();
     // receive
     for (size_t i = 0; i < rounds; ++i) {
-      RecvHiddenUnits(true);
-      FreeHiddenUnits();
+      RecvHiddenUnits(true, DEFAULT_SCHEDULE_ID);
+      FreeHiddenUnits(DEFAULT_SCHEDULE_ID);
     }
     std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start;
 

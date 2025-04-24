@@ -48,9 +48,15 @@ class FakeModel {
     int layer_num_on_node = model_config.num_layer / model_config.tensor_para_size;
     ModelRunConfig model_run_config;
     model_->GetModelRunConfig(model_run_config, model_config);
+
+    if (model_config.type == "qwen2_vl") {
+      mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3}, rank_);
+      MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config.rope_scaling_factor_config.mrope_section.data(),
+                  3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+    }
     model_creation_config.Init(model_config, forwarding_context_.GetCosSinCacheTensor(),
                                model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,
-                               forwarding_context_.model_input_);
+                               mrotary_section_tensor_.GetPtr<const int>());
 
     model_->CreateLayers(layer_creation_context_, model_creation_config);
 
@@ -142,6 +148,9 @@ class FakeModel {
   Tensor host_residual_buffer_tensor_;
   std::vector<Tensor> residual_fp32_buffer_{1};
   std::shared_ptr<BaseLayer> cast_layer_;
+
+  // Only used for QWenVL
+  Tensor mrotary_section_tensor_;
 };
 
 class ForwardRequestBuilderForTest {

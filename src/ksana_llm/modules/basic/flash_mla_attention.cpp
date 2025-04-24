@@ -57,7 +57,7 @@ FlashMlaAttention<T>::FlashMlaAttention(const size_t layer_idx, bool is_neox,
   // NOTE(karlluo): bool for
   // is_multi_token_forward
   flash_attention_param.push_back(true);
-  flash_attention_param.push_back(attn_config.model_input->mrotary_section_tensor.template GetPtr<const int>());
+  flash_attention_param.push_back(attn_config.mrope_section_ptr);
 
   flash_mla_attention_layer_->Init(flash_attention_param, context_, rank_);
 
