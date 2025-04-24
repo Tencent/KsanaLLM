@@ -75,4 +75,12 @@ TEST(TensorTest, CommonTest) {
   EXPECT_EQ(tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(), tensor_with_block_id_on_dev.GetPtr<int32_t>());
 }
 
+TEST(TensorTest, ShapeTypeWithCheckTest) {
+  ShapeTypeWithCheck shape = std::vector<size_t>(2, 2);
+  EXPECT_EQ(shape.end() - shape.begin(), 2);
+
+  const ShapeTypeWithCheck const_shape = std::vector<size_t>(2, 2);
+  EXPECT_EQ(const_shape.end() - const_shape.begin(), 2);
+}
+
 }  // namespace ksana_llm

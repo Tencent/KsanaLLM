@@ -142,9 +142,9 @@ std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::begin() { retur
 
 std::vector<TypeWithCheck<size_t>>::const_iterator ShapeTypeWithCheck::begin() const { return val_.begin(); }
 
-std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::end() { return val_.begin(); }
+std::vector<TypeWithCheck<size_t>>::iterator ShapeTypeWithCheck::end() { return val_.end(); }
 
-std::vector<TypeWithCheck<size_t>>::const_iterator ShapeTypeWithCheck::end() const { return val_.begin(); }
+std::vector<TypeWithCheck<size_t>>::const_iterator ShapeTypeWithCheck::end() const { return val_.end(); }
 
 std::vector<size_t>::size_type ShapeTypeWithCheck::size() const { return val_.size(); }
 
