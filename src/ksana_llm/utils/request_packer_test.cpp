@@ -1,13 +1,17 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 
-#include "request_packer.h"
+#include "ksana_llm/utils/request_packer.h"
+
 #include "base64.hpp"
-#include "ksana_llm/utils/device_utils.h"
 #include "logger.h"
 #include "msgpack.hpp"
 #include "request_serial.h"
 #include "tests/test.h"
+
+#include "ksana_llm/utils/device_utils.h"
+#include "ksana_llm/utils/singleton.h"
+#include "ksana_llm/utils/tokenizer.h"
 
 namespace ksana_llm {
 
@@ -15,11 +19,11 @@ class RequestPackerTest : public testing::Test {
  protected:
   void SetUp() override {
     // Any tokenizer works here.
-    request_packer_.InitTokenizer("/model/llama-hf/7B");
+    Singleton<Tokenizer>::GetInstance()->InitTokenizer("/model/llama-hf/7B");
   }
   void TearDown() override {
     // Destroy the tokenizer.
-    request_packer_.DestroyTokenizer();
+    Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();
   }
 
   RequestPacker request_packer_;

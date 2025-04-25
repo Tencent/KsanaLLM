@@ -24,7 +24,6 @@
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/string_utils.h"
-#include "ksana_llm/utils/tokenizer.h"
 
 namespace ksana_llm {
 
@@ -64,12 +63,6 @@ void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cach
       FormatStr("dp_idx %d is out of range, schedule_strategies_size %d.", dp_idx, schedule_strategies_.size()));
   cache_manager_ = cache_manager;
   schedule_strategies_.at(dp_idx)->SetCacheManager(cache_manager_);
-}
-
-void BatchScheduler::SetTokenizer(std::shared_ptr<Tokenizer> tokenizer) {
-  for (auto& strategy : schedule_strategies_) {
-    strategy->SetTokenizer(tokenizer);
-  }
 }
 
 std::shared_ptr<CacheManagerInterface>& BatchScheduler::GetCacheManager(int dp_idx) {

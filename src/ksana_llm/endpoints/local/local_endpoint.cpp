@@ -14,21 +14,7 @@ namespace ksana_llm {
 LocalEndpoint::LocalEndpoint(const EndpointConfig &endpoint_config,
                              Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue)
     : endpoint_config_(endpoint_config), request_queue_(request_queue) {
-  ModelConfig model_config;
-  STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetModelConfig("", model_config));
-  try {
-    request_packer_.InitTokenizer(model_config.tokenizer_path);
-  } catch (const py::error_already_set &e) {
-    PyErr_Clear();
-    if (model_config.model_file_format == GGUF) {
-      // TODO(shawnding): Load tokenizer from GGUF model file.
-      KLLM_LOG_ERROR << "GGUF model, should set tokenizer path in python.";
-    }
-    KLLM_THROW(fmt::format("Failed to init the tokenizer from {}.", model_config.path));
-  }
 }
-
-LocalEndpoint::~LocalEndpoint() { request_packer_.DestroyTokenizer(); }
 
 Status LocalEndpoint::Handle(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                              const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,

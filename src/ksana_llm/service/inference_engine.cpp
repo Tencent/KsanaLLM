@@ -17,7 +17,6 @@
 #include "ksana_llm/runtime/weight_instance.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_allocator.h"
-#include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/ret_code.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
@@ -213,8 +212,7 @@ Status InferenceEngine::Initialize() {
   SetCacheManagers(cache_managers_);
 
   // Initialize tokenzier
-  tokenizer_ = std::make_shared<Tokenizer>();
-  tokenizer_->InitTokenizer(model_instances_[0]->GetModelConfig().path);
+  Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_instances_[0]->GetModelConfig().path);
 
   // Create batch scheduler.
   batch_scheduler_ =
@@ -222,7 +220,6 @@ Status InferenceEngine::Initialize() {
   for (int i = 0; i < attn_dp_worker_num; ++i) {
     batch_scheduler_->SetCacheManager(cache_managers_[i], i);
   }
-  batch_scheduler_->SetTokenizer(tokenizer_);
 
   // Create llm runtime
   llm_runtime_ = std::make_shared<LlmRuntime>(batch_scheduler_config, context_);
@@ -429,8 +426,7 @@ Status InferenceEngine::Stop() {
   }
 
   // Destroy the tokenizer.
-  tokenizer_->DestroyTokenizer();
-
+  Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();
   if (!context_->IsStandalone()) {
     KLLM_LOG_INFO << "Destroy distributed coordinator.";
     distributed_coordinator_->DestroyCluster();

@@ -39,7 +39,6 @@ class TrpcEndpointTest : public testing::Test {
   void TearDown() override {
     // Stop the inference server.
     inference_server_->Stop();
-    inference_server_->local_endpoint_->request_packer_.DestroyTokenizer();
 
     // Delete the python interpreter.
     py::finalize_interpreter();

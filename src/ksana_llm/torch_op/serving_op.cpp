@@ -33,7 +33,6 @@ void SignalHandler(int signal_num) { GetServiceLifetimeManager()->ShutdownServic
 ServingOp::ServingOp() {}
 
 ServingOp::~ServingOp() {
-  Singleton<RequestPacker>::GetInstance()->DestroyTokenizer();
   inference_server_->Stop();
 
   // unreferenced inference_server.
@@ -45,15 +44,6 @@ void ServingOp::InitServing(const std::string &config_file) {
 
   inference_server_ = std::make_shared<InferenceServer>(config_file, endpoint_config_);
   STATUS_CHECK_FAILURE(inference_server_->Start());
-
-  ModelConfig model_config;
-  STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetModelConfig("", model_config));
-  try {
-    Singleton<RequestPacker>::GetInstance()->InitTokenizer(model_config.path);
-  } catch (const py::error_already_set &e) {
-    PyErr_Clear();
-    KLLM_THROW(fmt::format("Failed to init the tokenizer from {}.", model_config.path));
-  }
 
   // Create lifetime manager.
   SetServiceLifetimeManager(std::make_shared<KsanaServiceLifetimeManager>(inference_server_));

@@ -12,9 +12,9 @@
 #include "re2/regexp.h"
 
 #include "ksana_llm/utils/logger.h"
-#include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/string_utils.h"
+#include "ksana_llm/utils/tokenizer.h"
 
 namespace ksana_llm {
 
@@ -61,7 +61,7 @@ void FiniteStateMachine::TokenizeString2Tokens(const std::string& str, std::vect
 
   tokens.clear();
   if (IsUTF8Supported(str)) {
-    Singleton<RequestPacker>::GetInstance()->Tokenize(str, tokens, false);
+    Singleton<Tokenizer>::GetInstance()->Encode(str, tokens, /* add_special_tokens */ false);
     string_tokens_map_[str] = tokens;
   }
 }

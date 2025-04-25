@@ -1,10 +1,10 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
  * ==============================================================================*/
 
-#include "finite_state_machine.h"
+#include "ksana_llm/utils/finite_state_machine.h"
 #include "ksana_llm/utils/logger.h"
-#include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/singleton.h"
+#include "ksana_llm/utils/tokenizer.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -13,13 +13,11 @@ class FiniteStateMachineTest : public testing::Test {
  protected:
   void SetUp() override {
     fsm_controller_ = std::make_shared<FiniteStateMachineController>();
-    request_packer_ = Singleton<RequestPacker>::GetInstance();
-    request_packer_->InitTokenizer("/model/llama-hf/7B");
+    Singleton<Tokenizer>::GetInstance()->InitTokenizer("/model/llama-hf/7B");
   }
-  void TearDown() override { request_packer_->DestroyTokenizer(); }
+  void TearDown() override { Singleton<Tokenizer>::GetInstance()->DestroyTokenizer(); }
 
   std::shared_ptr<FiniteStateMachineController> fsm_controller_;
-  std::shared_ptr<RequestPacker> request_packer_;
 
   size_t start_state_id_ = 0;
   std::unordered_set<size_t> node_set_;

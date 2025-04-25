@@ -21,13 +21,13 @@ class Tokenizer {
   void DestroyTokenizer();
 
   // Decode the given input token ids into string
-  Status Decode(std::vector<int>& input_tokens, std::string& output);
+  Status Decode(std::vector<int>& input_tokens, std::string& output, bool skip_special_tokens = true);
 
   // Encode the given prompt into token ids
-  Status Encode(const std::string& prompt, std::vector<int>& input_tokens);
+  Status Encode(const std::string& prompt, std::vector<int>& input_tokens, bool add_special_tokens = true);
 
  public:
-  py::object tokenizer;
+  py::object tokenizer_;
 };
 
 }  // namespace ksana_llm

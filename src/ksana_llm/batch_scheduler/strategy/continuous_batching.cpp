@@ -13,11 +13,11 @@
 #include "ksana_llm/runtime/infer_request.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
-#include "ksana_llm/utils/request_packer.h"
 #include "ksana_llm/utils/ret_code.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/stop_checker.h"
+#include "ksana_llm/utils/tokenizer.h"
 
 namespace ksana_llm {
 
@@ -46,19 +46,18 @@ bool ContinuousBatchingStrategy::CheckRequestFinish(const std::shared_ptr<InferR
        req->output_tokens.size() >= req->input_tokens.size() + req->sampling_config.max_new_tokens) ||
       req->output_tokens.size() >= batch_scheduler_config_.max_token_len ||
       (req->req_fsm != nullptr && req->req_fsm->IsStopState(req->fsm_state_id))) {
-    stop_checker_->CheckCompleteStopStrings(req, tokenizer_);
+    stop_checker_->CheckCompleteStopStrings(req);
     return true;
   }
 
   // When stop strings are checked and matched, stop early
-  return stop_checker_->CheckIncrementalStopStrings(req, tokenizer_);
+  return stop_checker_->CheckIncrementalStopStrings(req);
 }
 
 void ContinuousBatchingStrategy::ExtendTokensWithRetokenization(std::shared_ptr<InferRequest> req) {
   // First, convert the output_tokens into a string A (excluding the input_tokens part).
   // Then, concatenate the original prompt, the string A, and the fixed string defined in the structured output regex.
   // Finally, the combined string is encoded using a tokenizer to obtain the new output_tokens.
-  std::shared_ptr<RequestPacker> request_packer = Singleton<RequestPacker>::GetInstance();
   std::shared_ptr<FiniteStateNode> state = req->req_fsm->GetState(req->fsm_state_id);
 
   // detokenize the newly generated token sequence to obtain the corresponding string.
@@ -66,7 +65,7 @@ void ContinuousBatchingStrategy::ExtendTokensWithRetokenization(std::shared_ptr<
   std::vector<int> new_tokens;
   if (req->output_tokens.size() > req->input_tokens.size()) {
     new_tokens = std::vector<int>(req->output_tokens.begin() + req->input_tokens.size(), req->output_tokens.end());
-    request_packer->DeTokenize(new_tokens, structure_text);
+    Singleton<Tokenizer>::GetInstance()->Decode(new_tokens, structure_text);
   }
 
   // collapse consecutive non-generation states into one.
@@ -80,7 +79,7 @@ void ContinuousBatchingStrategy::ExtendTokensWithRetokenization(std::shared_ptr<
   new_tokens.clear();
 
   // Assign values.
-  request_packer->Tokenize(structure_text, new_tokens, false);
+  Singleton<Tokenizer>::GetInstance()->Encode(structure_text, new_tokens, /* add_special_tokens */ false);
   // TODO(robertyuan): if tokens have kv-caches are replaced, kv_cached_token_num should be adjusted.
   req->output_tokens.insert(req->output_tokens.end(), new_tokens.begin(), new_tokens.end());
 
