@@ -11,24 +11,47 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   size_t vocab_size_pad_ =
       DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
 
-  int head_num = model_config.head_num;
-  int size_per_head = model_config.size_per_head;
-  int hidden_units = size_per_head * head_num;
-  int tensor_para_size = model_config.tensor_para_size;
-  int head_num_per_tp = head_num / tensor_para_size;
-  int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
+  size_t head_num = model_config.head_num;
+  size_t size_per_head = model_config.size_per_head;
+  size_t hidden_units = size_per_head * head_num;
+  size_t tensor_para_size = model_config.tensor_para_size;
+  size_t head_num_per_tp = head_num / tensor_para_size;
+  size_t num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t max_batch_size = model_config.max_batch_size;
   KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
                                 model_config.max_batch_size, model_config.max_token_num, max_token_num);
 
-  int inter_size_per_tp = model_config.inter_size / tensor_para_size;
+  size_t inter_size_per_tp = model_config.inter_size / tensor_para_size;
   if (model_config.has_shared_experts) {
-    inter_size_per_tp = model_config.moe_config.shared_expert_inter_size / tensor_para_size;
+    size_t shared = model_config.moe_config.shared_expert_inter_size / tensor_para_size;
+    inter_size_per_tp = std::max(inter_size_per_tp, shared);
   }
-  int max_dim =
+  size_t max_dim =
       std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
+  if (model_config.use_mla) {
+    size_t qk_nope_head_dim = model_config.mla_config.qk_nope_head_dim;
+    size_t qk_rope_head_dim = model_config.mla_config.qk_rope_head_dim;
+    size_t v_head_dim = model_config.mla_config.v_head_dim;
+    size_t kv_lora_rank = model_config.mla_config.kv_lora_rank;
+    KLLM_LOG_DEBUG << fmt::format(
+        "head_num_per_tp = {}, qk_nope_head_dim = {}, qk_rope_head_dim = {}, v_head_dim = {}, kv_lora_rank = {}",
+        head_num_per_tp, qk_nope_head_dim, qk_rope_head_dim, v_head_dim, kv_lora_rank);
+
+    max_dim = std::max(std::max(max_dim, head_num_per_tp * v_head_dim), head_num_per_tp * qk_nope_head_dim);
+
+    // For buffer reuse of MlaFlashAtten, see MlaAttenVarlen for details.
+    size_t mla_flash_attn_size =
+        std::max((qk_nope_head_dim * 3 + qk_rope_head_dim * 2), (v_head_dim + qk_nope_head_dim + qk_rope_head_dim * 3));
+    max_dim = std::max(max_dim, head_num_per_tp * mla_flash_attn_size);
+
+    // For buffer reuse of MlaPageAtten, see MlaPagedAttention for details.
+    size_t mla_page_attn_size = kv_lora_rank * (head_num_per_tp * 2 + 1) + qk_rope_head_dim * (head_num_per_tp + 1);
+    mla_page_attn_size = std::max(mla_page_attn_size, head_num_per_tp * mla_flash_attn_size);
+    vocab_size_pad_ = std::max(vocab_size_pad_, mla_page_attn_size);
+  }
+
   const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
 
   const size_t residual_buffer_size = max_token_num * hidden_units;
