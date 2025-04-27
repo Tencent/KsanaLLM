@@ -1480,7 +1480,27 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
 
       weights_map_.erase(dequant_weight_name);
 
-      // Quant q_b_nope_proj and q_b_rope_proj
+      // For the latest weight absorption version process
+      static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+      if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "2") == 0) {
+        // Copy dequant kv_b_nope_proj to w_uk_t
+        Tensor w_uk_t_tensor = weights_map_[dequant_nope_weight_name];
+        w_uk_t_tensor.shape = {head_num_tp, qk_nope_head_dim, weights_map_[dequant_nope_weight_name].shape[1]};
+        std::string w_uk_t_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.w_uk_t.weight";
+        weights_map_[w_uk_t_name] = w_uk_t_tensor;
+
+        // Permute dequant_nope_weight_name to w_uv
+        std::string w_uv_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.w_uv.weight";
+        tensor_manager_->AddWeightTensor(
+            w_uv_name, {head_num_tp, weights_map_[dequant_vhead_weight_name].shape[1], v_head_dim}, weight_data_type_);
+        weights_map_[dequant_vhead_weight_name].shape = {head_num_tp, v_head_dim,
+                                                         weights_map_[dequant_vhead_weight_name].shape[1]};
+        Permute(weights_map_[dequant_vhead_weight_name], weights_map_[w_uv_name], {0, 2, 1},
+                context_->GetMemoryManageStreams()[rank_]);
+        weights_map_[dequant_vhead_weight_name].shape = {head_num_tp * v_head_dim,
+                                                         weights_map_[dequant_vhead_weight_name].shape[1]};
+      }
+      // Quant kv_b_nope_proj and v_head_proj
       std::string quant_nope_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.kv_b_nope_proj.weight";
       tensor_manager_->AddWeightTensor(
