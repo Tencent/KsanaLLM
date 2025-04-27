@@ -23,6 +23,12 @@ Status SiluMul<T>::Forward(Tensor bias, Tensor gated_bias, std::vector<Tensor>& 
   return Status();
 }
 
+template <typename T>
+Status SiluMul<T>::Forward(Tensor fused_tensor, std::vector<Tensor>& output_tensors) {
+  STATUS_CHECK_RETURN(silu_mul_layer_->Forward({fused_tensor}, output_tensors));
+  return Status();
+}
+
 template class SiluMul<float>;
 template class SiluMul<float16>;
 #ifdef ENABLE_BFLOAT16

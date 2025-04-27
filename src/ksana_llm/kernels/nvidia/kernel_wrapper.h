@@ -158,6 +158,11 @@ template <typename T>
 void InvokeAddBiasResidual(const void* input_a, const void* input_b, const void* bias, const int m, const int n,
                            void* output, cudaStream_t stream);
 
+// for the tensor input with shape [m, n]
+//  out = act(input[:, :n/2]) * input[:, n/2:]
+template <template <typename T> class Activation, typename T>
+void InvokeRowBasedGatedActivation(const void* input, const int m, const int n, void* output, cudaStream_t stream);
+
 // Invoke activation in-place, `output` must be the same as `input`.
 template <template <typename T> class Activation, typename T>
 void InvokeGatedActivation(const void* input, const void* bias, const void* gated_weights, const void* gated_bias,

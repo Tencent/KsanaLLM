@@ -25,11 +25,8 @@ HunyuanDecoderLayer<T>::HunyuanDecoderLayer(int layer_idx, TensorBuffer* moe_buf
   cla_ = std::make_shared<CrossLayerAttention<T>>(layer_idx, cla_share_factor, cla_buffers, creation_context,
                                                   model_creation_config);
 
-  std::vector<std::string> shared_expert_weight_names = {".mlp.shared_expert.gate_proj.weight",
-                                                         ".mlp.shared_expert.up_proj.weight",
-                                                         ".mlp.shared_expert.down_proj.weight"};
   shared_mlps_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config,
-                                                    shared_expert_weight_names);
+                                                    ".mlp.shared_expert.{}.weight");
 
   // MoE related blocks
   expert_gates_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate.weight", creation_context,

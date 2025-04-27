@@ -726,6 +726,21 @@ void InvokeGatedActivation(const void* input, const void* bias, const void* gate
       padding_offsets, seq_len, stream));
 }
 
+template <template <typename T> class Activation, typename T>
+void InvokeRowBasedGatedActivation(const void* input, const int m, const int n, void* output, cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeRowBasedActivation<Activation, T>(
+      reinterpret_cast<T*>(output), reinterpret_cast<const T*>(input), m, n, stream));
+}
+
+#define INVOKE_ROW_BASED_GATED_ACTIVATION(Activation, T)                                                  \
+  template void InvokeRowBasedGatedActivation<Activation, T>(const void* input, const int m, const int n, \
+                                                             void* output, cudaStream_t stream)
+INVOKE_ROW_BASED_GATED_ACTIVATION(llm_kernels::nvidia::SiluActivation, float);
+INVOKE_ROW_BASED_GATED_ACTIVATION(llm_kernels::nvidia::SiluActivation, half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_ROW_BASED_GATED_ACTIVATION(llm_kernels::nvidia::SiluActivation, __nv_bfloat16);
+#endif
+
 #define INVOKE_GATED_ACTIVATION(Activation, T)                                                                       \
   template void InvokeGatedActivation<Activation, T>(const void* input, const void* bias, const void* gated_weights, \
                                                      const void* gated_bias, const int m, const int n, void* output, \

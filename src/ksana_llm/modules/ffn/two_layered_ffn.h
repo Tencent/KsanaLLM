@@ -16,7 +16,7 @@ class TwoLayeredFFN {
  public:
   TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config);
   TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
-                std::vector<std::string>& weight_names);
+                const std::string& weight_name_format);
   ~TwoLayeredFFN() {}
 
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
@@ -24,13 +24,17 @@ class TwoLayeredFFN {
 
  private:
   void InitLayers(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
-                  std::vector<std::string>& weight_names);
+                  const std::string& weight_name_format);
+
+  void InitConfig(int layer_idx, LayerCreationContext<T>& creation_context, const std::string& weight_name_format);
 
  private:
+  bool fuse_gate_up_proj_ = false;
   std::shared_ptr<Add<T>> adds_;
   std::shared_ptr<SiluMul<T>> silu_muls_;
-  std::shared_ptr<Linear<T>> mlp_gate_projs_;
+  std::shared_ptr<Linear<T>> mlp_gate_up_projs_;
   std::shared_ptr<Linear<T>> mlp_up_projs_;
+  std::shared_ptr<Linear<T>> mlp_gate_projs_;
   std::shared_ptr<Linear<T>> mlp_down_projs_;
 };  // namespace ksana_llm
 

@@ -191,48 +191,9 @@ Status CommonMoeWeight<T>::PermuteGatingWeight(Tensor& last_gating_tensor) {
 }
 
 template <typename T>
-Status CommonMoeWeight<T>::PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor,
-                                                 bool is_weight_scale) {
-  SetDevice(rank_);
-  for (const auto layer_idx : required_layer_idx_.moe) {
-    std::string share_down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert.down_proj" +
-                                       (is_weight_scale ? ".weight_scale_inv" : ".weight");
-    CommonWeight<T>::CommonPermuteWeight(share_down_proj_name, last_share_down_up_tensor);
-
-    std::string share_gate_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert.gate_proj" +
-                                       (is_weight_scale ? ".weight_scale_inv" : ".weight");
-    CommonWeight<T>::CommonPermuteWeight(share_gate_proj_name, last_share_gate_tensor);
-
-    std::string share_up_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.shared_expert.up_proj" +
-                                     (is_weight_scale ? ".weight_scale_inv" : ".weight");
-    // up_proj is optional
-    if (weights_map_.find(share_up_proj_name) != weights_map_.end()) {
-      CommonWeight<T>::CommonPermuteWeight(share_up_proj_name, last_share_down_up_tensor);
-    }
-  }
-  return Status();
-}
-
-template <typename T>
 Status CommonMoeWeight<T>::ConvertShareMLPWeight(bool is_weight_scale) {
-  if (!required_layer_idx_.moe.empty()) {
-    const auto permute_idx = *(required_layer_idx_.moe.begin());  // a random idx, just for shape
-    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) +
-                                                   ".mlp.shared_expert.down_proj" +
-                                                   (is_weight_scale ? ".weight_scale_inv" : ".weight"),
-                                               "empty_share_down_up_tensor");
-    tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) +
-                                                   ".mlp.shared_expert.gate_proj" +
-                                                   (is_weight_scale ? ".weight_scale_inv" : ".weight"),
-                                               "empty_share_gate_tensor");
-    Tensor& last_share_down_up_tensor = weights_map_["empty_share_down_up_tensor"];
-    Tensor& last_share_gate_tensor = weights_map_["empty_share_gate_tensor"];
-    PermuteShareMLPWeight(last_share_down_up_tensor, last_share_gate_tensor, is_weight_scale);
-
-    weights_map_.erase("empty_share_down_up_tensor");
-    weights_map_.erase("empty_share_gate_tensor");
-  }
-  return Status();
+  return CommonWeight<T>::ConvertMLPWeight("model.layers.{}.mlp.shared_expert.{}.{}", required_layer_idx_.moe,
+                                           is_weight_scale);
 }
 
 template <typename T>

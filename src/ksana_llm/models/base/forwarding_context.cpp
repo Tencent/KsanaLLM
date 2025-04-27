@@ -28,8 +28,9 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
     size_t shared = model_config.moe_config.shared_expert_inter_size / tensor_para_size;
     inter_size_per_tp = std::max(inter_size_per_tp, shared);
   }
-  size_t max_dim =
-      std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
+  // inter_size_per_tp * 2 is used for the output of the fused gate_proj and up_proj in mlp
+  size_t max_dim = std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units),
+                            inter_size_per_tp * 2);
   if (model_config.use_mla) {
     size_t qk_nope_head_dim = model_config.mla_config.qk_nope_head_dim;
     size_t qk_rope_head_dim = model_config.mla_config.qk_rope_head_dim;

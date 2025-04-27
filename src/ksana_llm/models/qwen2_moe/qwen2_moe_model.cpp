@@ -36,11 +36,8 @@ Qwen2MoeDecoderLayer<T>::Qwen2MoeDecoderLayer(int layer_idx, TensorBuffer* moe_b
   moes_ = std::make_shared<MoE<T>>(layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                    layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                    MoeScaleNormMode::NO_NORM);
-  std::vector<std::string> shared_expert_weight_names = {".mlp.shared_expert.gate_proj.weight",
-                                                         ".mlp.shared_expert.up_proj.weight",
-                                                         ".mlp.shared_expert.down_proj.weight"};
   shared_mlps_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config,
-                                                    shared_expert_weight_names);
+                                                    ".mlp.shared_expert.{}.weight");
   shared_expert_gates_ =
       std::make_shared<Linear<T>>(layer_prefix + ".mlp.shared_expert_gate.weight", creation_context,
                                   model_creation_config.attn_config.model_config.quant_config.backend);

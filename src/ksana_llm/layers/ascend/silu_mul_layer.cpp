@@ -59,6 +59,9 @@ Status SiluMulLayer<T>::Init(const std::vector<std::any>& parameters, std::share
 
 template <typename T>
 Status SiluMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
+  if (input_tensors.size() != 2) {
+    KLLM_THROW(fmt::format("SiluMulLayer only support 2 input tensors, but got {}", input_tensors.size()));
+  }
   output_tensors[0].shape = input_tensors[0].shape;
   output_tensors[0].dtype = input_tensors[0].dtype;
   void* silu_input_buf_ptr = input_tensors[0].GetPtr<void>();

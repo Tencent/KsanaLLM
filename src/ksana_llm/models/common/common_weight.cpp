@@ -88,6 +88,24 @@ void CommonWeight<T>::SetEmbeddingsConfig() {
 }
 
 template <typename T>
+bool CommonWeight<T>::ShouldUseFusedGateUpWeights() {
+#ifdef ENABLE_CUDA
+  const std::vector<std::string> enabled_type_list = {"llama", "qwen", "baichuan", "deepseek_v3"};
+  std::string unified_model_type = model_config_.type;
+  // unify type to lower case
+  std::transform(unified_model_type.begin(), unified_model_type.end(), unified_model_type.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  for (const auto& type : enabled_type_list) {
+    if (unified_model_type.find(type) != std::string::npos) {
+      KLLM_LOG_INFO << "using fused gate up weights for " << unified_model_type;
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
+template <typename T>
 Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vector<size_t>& weight_shape,
                                           bool& transpose_first, const std::string& tensor_name) {
   // per tensor fp8 scale does not require slice
@@ -133,6 +151,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
                                             std::vector<std::string>& weight_name_list,
                                             std::vector<std::string>& custom_name_list) {
   SetDevice(rank_);
+  bool use_fused_gate_up_weights = ShouldUseFusedGateUpWeights();
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
     // tensor_para_offset 用于标记读取 weights_data 时是否做分卡处理:
     //     input_layernorm:          不做分卡处理
@@ -301,6 +320,13 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
           LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first,
                             tensor_para_offset, weight_size);
         }
+      } else if (use_fused_gate_up_weights &&
+                 (tensor_name.find("mlp.up_proj.weight") != std::string::npos ||
+                  tensor_name.find("mlp.gate_proj.weight") != std::string::npos ||
+                  tensor_name.find("mlp.shared_expert.up_proj.weight") != std::string::npos ||
+                  tensor_name.find("mlp.shared_expert.gate_proj.weight") != std::string::npos)) {
+        LoadMlpUpGateTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first,
+                            tensor_para_offset);
       } else {
         LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first, tensor_para_offset,
                           weight_size);
@@ -464,23 +490,26 @@ Status CommonWeight<T>::CommonPermuteWeight(const std::string& origin_tensor_nam
 }
 
 template <typename T>
-Status CommonWeight<T>::PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor,
-                                         const bool is_weight_scale) {
+Status CommonWeight<T>::PermuteMLPWeight(Tensor& last_down_tensor, Tensor& last_gate_tensor,
+                                         const std::string& weight_name_format,
+                                         const std::unordered_set<int16_t>& layers, const bool is_weight_scale) {
   SetDevice(rank_);
-  for (const auto layer_idx : required_layer_idx_.dense) {
-    std::string down_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.down_proj" +
-                                 (is_weight_scale ? ".weight_scale_inv" : ".weight");
-    CommonPermuteWeight(down_proj_name, last_down_up_tensor);
+  const std::string weight_type = is_weight_scale ? "weight_scale_inv" : "weight";
+  for (const auto layer_idx : layers) {
+    std::string down_proj_name = fmt::format(weight_name_format, layer_idx, "down_proj", weight_type);
+    CommonPermuteWeight(down_proj_name, last_down_tensor);
+    std::string gate_up_proj_name = fmt::format(weight_name_format, layer_idx, "gate_up_proj", weight_type);
+    if (weights_map_.find(gate_up_proj_name) != weights_map_.end()) {  // gate_up proj is optional
+      CommonPermuteWeight(gate_up_proj_name, last_gate_tensor);
+    } else {
+      std::string gate_proj_name = fmt::format(weight_name_format, layer_idx, "gate_proj", weight_type);
+      CommonPermuteWeight(gate_proj_name, last_gate_tensor);
 
-    std::string gate_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.gate_proj" +
-                                 (is_weight_scale ? ".weight_scale_inv" : ".weight");
-    CommonPermuteWeight(gate_proj_name, last_gate_tensor);
-
-    std::string up_proj_name = "model.layers." + std::to_string(layer_idx) + ".mlp.up_proj" +
-                               (is_weight_scale ? ".weight_scale_inv" : ".weight");
-    // up_proj is optional
-    if (weights_map_.find(up_proj_name) != weights_map_.end()) {
-      CommonPermuteWeight(up_proj_name, last_down_up_tensor);
+      std::string up_proj_name = fmt::format(weight_name_format, layer_idx, "up_proj", weight_type);
+      // up_proj is optional
+      if (weights_map_.find(up_proj_name) != weights_map_.end()) {
+        CommonPermuteWeight(up_proj_name, last_down_tensor);
+      }
     }
   }
   return Status();
@@ -533,23 +562,71 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
 }
 
 template <typename T>
-Status CommonWeight<T>::ConvertMLPWeight(bool is_weight_scale) {
-  if (required_layer_idx_.dense.empty()) {
-    return Status();
+Status CommonWeight<T>::LoadMlpUpGateTensor(void* weight_ptr, std::string tensor_name,
+                                            std::vector<size_t>& weight_shape, DataType& weight_data_type,
+                                            bool transpose_first, size_t tensor_para_offset) {
+  if (transpose_first) {
+    KLLM_THROW("not implemented");
+  }
+  std::string another_weights_name;
+  std::string up_gate_weights_name;
+  int concat_offset = 0;
+  std::string replacement = "gate_up_proj";
+  if (tensor_name.find("gate_proj") != std::string::npos) {
+    concat_offset = 0;
+    std::regex pattern("gate_proj");
+    up_gate_weights_name = std::regex_replace(tensor_name, pattern, replacement);
+  } else if (tensor_name.find("up_proj") != std::string::npos) {
+    concat_offset = 1;
+    std::regex pattern("up_proj");
+    up_gate_weights_name = std::regex_replace(tensor_name, pattern, replacement);
+  } else {
+    KLLM_THROW("tensor name should contain gate_proj or up_proj");
   }
 
-  const auto permute_idx = *(required_layer_idx_.dense.begin());  // a random idx, just for shape
-  tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) + ".mlp.down_proj" +
-                                                 (is_weight_scale ? ".weight_scale_inv" : ".weight"),
-                                             "empty_down_up_tensor");
-  tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(permute_idx) + ".mlp.gate_proj" +
-                                                 (is_weight_scale ? ".weight_scale_inv" : ".weight"),
-                                             "empty_gate_tensor");
-  Tensor& last_down_up_tensor = weights_map_["empty_down_up_tensor"];
-  Tensor& last_gate_tensor = weights_map_["empty_gate_tensor"];
-  STATUS_CHECK_RETURN(PermuteMLPWeight(last_down_up_tensor, last_gate_tensor, is_weight_scale));
+  // concat gate and up weights
+  weight_shape[0] *= 2;
+  tensor_manager_->AddWeightTensor(up_gate_weights_name, weight_shape, weight_data_type);
+  weights_data_type_map_[up_gate_weights_name] = weight_data_type;
 
-  weights_map_.erase("empty_down_up_tensor");
+  size_t total_bytes = weights_map_[up_gate_weights_name].GetTotalBytes() / 2;
+  tensor_para_offset *= total_bytes;
+  SetDevice(rank_);
+  MemcpyAsync(weights_map_[up_gate_weights_name].GetPtr<void>() + concat_offset * total_bytes,
+              weight_ptr + tensor_para_offset, total_bytes, MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[rank_]);
+  return Status();
+}
+
+template <typename T>
+Status CommonWeight<T>::ConvertMLPWeight(bool is_weight_scale) {
+  return ConvertMLPWeight("model.layers.{}.mlp.{}.{}", required_layer_idx_.dense, is_weight_scale);
+}
+
+template <typename T>
+Status CommonWeight<T>::ConvertMLPWeight(const std::string& weight_name_format,
+                                         const std::unordered_set<int16_t>& layers, bool is_weight_scale) {
+  if (layers.empty()) {
+    return Status();
+  }
+  const std::string weight_type = is_weight_scale ? "weight_scale_inv" : "weight";
+  const auto permute_idx = *(layers.begin());  // a random idx, just for shape
+  tensor_manager_->CreateTensorWithSameShape(fmt::format(weight_name_format, permute_idx, "down_proj", weight_type),
+                                             "empty_down_tensor");
+
+  const std::string gate_up_proj_name = fmt::format(weight_name_format, permute_idx, "gate_up_proj", weight_type);
+  if (weights_map_.find(gate_up_proj_name) != weights_map_.end()) {
+    tensor_manager_->CreateTensorWithSameShape(gate_up_proj_name, "empty_gate_tensor");
+  } else {
+    tensor_manager_->CreateTensorWithSameShape(fmt::format(weight_name_format, permute_idx, "gate_proj", weight_type),
+                                               "empty_gate_tensor");
+  }
+  Tensor& last_down_tensor = weights_map_["empty_down_tensor"];
+  Tensor& last_gate_tensor = weights_map_["empty_gate_tensor"];
+  STATUS_CHECK_RETURN(
+      PermuteMLPWeight(last_down_tensor, last_gate_tensor, weight_name_format, layers, is_weight_scale));
+
+  weights_map_.erase("empty_down_tensor");
   weights_map_.erase("empty_gate_tensor");
   return Status();
 }

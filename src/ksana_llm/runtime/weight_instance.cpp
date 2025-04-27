@@ -222,7 +222,6 @@ void WeightInstance::LoadWeightsAndModelsMap(bool& loaded_from_cache) {
 }
 
 bool WeightInstance::SaveWeightsToCache() {
-  KLLM_LOG_INFO << "rockstart ro save";
   std::vector<std::future<void>> save_weight_tasks;
 
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
@@ -236,7 +235,6 @@ bool WeightInstance::SaveWeightsToCache() {
   for (auto&& save_weight_task : save_weight_tasks) {
     save_weight_task.get();
   }
-  KLLM_LOG_INFO << "rock end ro save rock";
   return true;
 }
 

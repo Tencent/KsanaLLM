@@ -17,7 +17,12 @@ class SiluMul {
 
   ~SiluMul();
 
+  //  output_tensors = Silu(bias) * gated_bias
   Status Forward(Tensor bias, Tensor gated_bias, std::vector<Tensor>& output_tensors);
+
+  // n = fused_tensor.shape[1]
+  // output_tensors = Silu(fused_tensor[:, :n/2]) * fused_tensor[:, n/2:]
+  Status Forward(Tensor fused_tensor, std::vector<Tensor>& output_tensors);
 
  protected:
   std::shared_ptr<BaseLayer> silu_mul_layer_;

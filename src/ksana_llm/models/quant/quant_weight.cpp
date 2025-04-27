@@ -1024,9 +1024,10 @@ Status QuantWeight<T>::ConvertFp8E4m3() {
     KLLM_THROW("Cublas is insufficient to support FP8.");
   }
   DataType quant_type = TYPE_FP8_E4M3;
-  // KLLM_LOG_INFO << "Converting weight to fp8_e4m3";
+  KLLM_LOG_DEBUG << "Converting weight to fp8_e4m3";
   SetDevice(rank_);
-  std::vector<std::string> names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight",
+  std::vector<std::string> names = {".mlp.gate_proj.weight",    ".mlp.up_proj.weight",
+                                    ".mlp.gate_up_proj.weight", ".mlp.down_proj.weight",
                                     ".self_attn.o_proj.weight", ".self_attn.query_key_value.weight"};
   for (const auto layer_idx : required_layer_idx_.all) {
     for (auto name : names) {
@@ -1041,6 +1042,10 @@ template <typename T>
 Status QuantWeight<T>::ConvertFp8E4m3Tensor(const std::string& weight_name, DataType quant_type) {
   // replace weight tensor with quantized tensor in weights_map_
   // and add scale tensor to weights_map_
+  if (weights_map_.find(weight_name) == weights_map_.end()) {  // some weight is optional
+    return Status();
+  }
+
   std::string trans_name = weight_name + "_trans";
   std::string quant_name = weight_name + "_quant";
   std::string scale_name = weight_name + "_scale";
@@ -1588,9 +1593,11 @@ Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
                                           ".self_attn.kv_b_nope_proj.",
                                           ".self_attn.v_head_proj.",
                                           ".self_attn.o_proj.",
+                                          ".mlp.gate_up_proj.",
                                           ".mlp.gate_proj.",
                                           ".mlp.up_proj.",
                                           ".mlp.down_proj."};
+  const std::unordered_set<std::string> optional_names = {".mlp.gate_up_proj.", ".mlp.gate_proj.", ".mlp.up_proj."};
   for (auto name : names) {
     const auto& layer_range =
         name.find(".mlp.") == std::string::npos ? required_layer_idx_.all : required_layer_idx_.dense;
@@ -1600,7 +1607,7 @@ Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
       if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
         // KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
         weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
-      } else {
+      } else if (optional_names.find(name) == optional_names.end()) {
         KLLM_THROW("Bind error: Not find scale: " + weight_scale_name);
       }
     }
@@ -1611,10 +1618,11 @@ Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
 template <typename T>
 Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
   SetDevice(rank_);
-  // KLLM_LOG_INFO << "Start binding mla scale";
-  const std::vector<std::string> names = {".mlp.shared_expert.gate_proj.", ".mlp.shared_expert.up_proj.",
-                                          ".mlp.shared_expert.down_proj.", ".mlp.experts.down_proj.",
-                                          ".mlp.experts.up_gate_proj."};
+  const std::vector<std::string> names = {".mlp.shared_expert.gate_up_proj.", ".mlp.shared_expert.gate_proj.",
+                                          ".mlp.shared_expert.up_proj.",      ".mlp.shared_expert.down_proj.",
+                                          ".mlp.experts.down_proj.",          ".mlp.experts.up_gate_proj."};
+  const std::unordered_set<std::string> optional_names = {
+      ".mlp.shared_expert.gate_up_proj.", ".mlp.shared_expert.gate_proj.", ".mlp.shared_expert.up_proj."};
   for (auto name : names) {
     for (const auto layer_idx : required_layer_idx_.moe) {
       const std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
@@ -1622,7 +1630,7 @@ Status QuantWeight<T>::BindMoeFp8E4m3BlockWiseScaleOfWeight() {
       if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
         KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
         weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
-      } else {
+      } else if (optional_names.find(name) == optional_names.end()) {
         KLLM_THROW("Bind error: Not find scale: " + weight_scale_name);
       }
     }

@@ -44,7 +44,6 @@ class CommonMoeWeight : virtual public CommonWeight<T> {
   Status GetExpertsIdx(const std::string& expert_name, int& layer_idx, int& expert_idx);
   Status PermuteGatingWeight(Tensor& last_gating_tensor);
   Status ConvertShareMLPWeight(bool is_weight_scale);
-  Status PermuteShareMLPWeight(Tensor& last_share_down_up_tensor, Tensor& last_share_gate_tensor, bool is_weight_scale);
 
   // represents the contiguous arrangement of actual_expert_id that each expert_id is mapped to in current rank.
   // For example, if num_experts = 4 and expert_para_size = 2, then:

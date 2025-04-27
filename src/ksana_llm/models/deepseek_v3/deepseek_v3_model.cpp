@@ -35,11 +35,8 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
   add_ = std::make_shared<Add<T>>(creation_context);
 
   if (is_moe) {
-    std::vector<std::string> shared_expert_weight_names = {".mlp.shared_expert.gate_proj.weight",
-                                                           ".mlp.shared_expert.up_proj.weight",
-                                                           ".mlp.shared_expert.down_proj.weight"};
     shared_mlp_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config,
-                                                     shared_expert_weight_names);
+                                                     ".mlp.shared_expert.{}.weight");
     expert_gate_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate.weight", creation_context,
                                                model_creation_config.attn_config.model_config.quant_config.backend);
     if (model_creation_config.attn_config.model_config.moe_config.use_e_score_correction_bias) {

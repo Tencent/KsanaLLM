@@ -9,28 +9,47 @@ namespace ksana_llm {
 template <typename T>
 TwoLayeredFFN<T>::TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context,
                                 ModelCreationConfig& model_creation_config) {
-  std::vector<std::string> weight_names = {".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"};
-  InitLayers(layer_idx, creation_context, model_creation_config, weight_names);
+  const std::string weight_name_format = ".mlp.{}.weight";
+  InitConfig(layer_idx, creation_context, weight_name_format);
+  InitLayers(layer_idx, creation_context, model_creation_config, weight_name_format);
 }
 
 template <typename T>
 TwoLayeredFFN<T>::TwoLayeredFFN(int layer_idx, LayerCreationContext<T>& creation_context,
-                                ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
-  InitLayers(layer_idx, creation_context, model_creation_config, weight_names);
+                                ModelCreationConfig& model_creation_config, const std::string& weight_name_format) {
+  InitConfig(layer_idx, creation_context, weight_name_format);
+  InitLayers(layer_idx, creation_context, model_creation_config, weight_name_format);
+}
+
+template <typename T>
+void TwoLayeredFFN<T>::InitConfig(int layer_idx, LayerCreationContext<T>& creation_context,
+                                  const std::string& weight_name_format) {
+  std::string up_gate_proj_weights_name =
+      fmt::format("model.layers.{}" + weight_name_format, layer_idx, "gate_up_proj");
+  if (creation_context.base_weight->GetModelWeights(up_gate_proj_weights_name).GetElementNumber() > 0) {
+    fuse_gate_up_proj_ = true;
+  } else {
+    fuse_gate_up_proj_ = false;
+  }
 }
 
 template <typename T>
 void TwoLayeredFFN<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creation_context,
-                                  ModelCreationConfig& model_creation_config, std::vector<std::string>& weight_names) {
+                                  ModelCreationConfig& model_creation_config, const std::string& weight_name_format) {
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   GroupQuantBackend linear_group_quant_backend = model_creation_config.attn_config.model_config.quant_config.backend;
-  mlp_gate_projs_ =
-      std::make_shared<Linear<T>>(layer_prefix + weight_names[0], creation_context, linear_group_quant_backend);
-  mlp_up_projs_ =
-      std::make_shared<Linear<T>>(layer_prefix + weight_names[1], creation_context, linear_group_quant_backend);
-  mlp_down_projs_ =
-      std::make_shared<Linear<T>>(layer_prefix + weight_names[2], creation_context, linear_group_quant_backend);
+  if (fuse_gate_up_proj_) {
+    mlp_gate_up_projs_ = std::make_shared<Linear<T>>(fmt::format(layer_prefix + weight_name_format, "gate_up_proj"),
+                                                     creation_context, linear_group_quant_backend);
+  } else {
+    mlp_gate_projs_ = std::make_shared<Linear<T>>(fmt::format(layer_prefix + weight_name_format, "gate_proj"),
+                                                  creation_context, linear_group_quant_backend);
+    mlp_up_projs_ = std::make_shared<Linear<T>>(fmt::format(layer_prefix + weight_name_format, "up_proj"),
+                                                creation_context, linear_group_quant_backend);
+  }
 
+  mlp_down_projs_ = std::make_shared<Linear<T>>(fmt::format(layer_prefix + weight_name_format, "down_proj"),
+                                                creation_context, linear_group_quant_backend);
   adds_ = std::make_shared<Add<T>>(creation_context);
   silu_muls_ = std::make_shared<SiluMul<T>>(creation_context);
 }
@@ -40,17 +59,24 @@ Status TwoLayeredFFN<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                  std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
                                  ForwardingContext<T>& forwarding_context) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
-  auto& gated_buffer_ = reduce_buffer_tensors;
+  if (fuse_gate_up_proj_) {
+    // Mlp gate_up_proj MatMul
+    STATUS_CHECK_RETURN(mlp_gate_up_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
+    STATUS_CHECK_RETURN(silu_muls_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_1));
+    std::swap(hidden_buffer_tensors_0, hidden_buffer_tensors_1);
+  } else {
+    auto& gated_buffer_ = reduce_buffer_tensors;
+    // Mlp gate_proj MatMul
+    STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
+    // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
+    STATUS_CHECK_RETURN(mlp_up_projs_->Forward(hidden_buffer_tensors_0, gated_buffer_));
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
-  // Mlp gate_proj MatMul
-  STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
-  // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
-  STATUS_CHECK_RETURN(mlp_up_projs_->Forward(hidden_buffer_tensors_0, gated_buffer_));
-  std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
-
-  // Activation is an in-place operation, just put the output in `hidden_buffer_tensors_0`, the
-  // same as the input.
-  STATUS_CHECK_RETURN(silu_muls_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], hidden_buffer_tensors_0));
+    // Activation is an in-place operation, just put the output in `hidden_buffer_tensors_0`, the
+    // same as the input.
+    STATUS_CHECK_RETURN(silu_muls_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], hidden_buffer_tensors_0));
+  }
 
   // Mlp down_proj MatMul
   if (forwarding_context.model_communicator_) {

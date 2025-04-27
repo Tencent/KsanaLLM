@@ -45,6 +45,9 @@ class CommonWeight : public BaseWeight {
 
   std::string ConcatLayerName(std::string layer_flag, int& layer_index, bool is_bias = false);
 
+  Status LoadMlpUpGateTensor(void* weight_ptr, std::string tensor_name, std::vector<size_t>& weight_shape,
+                             DataType& weight_data_type, bool transpose_first, size_t tensor_para_offset);
+
   Status LoadRegularTensor(void* weight_ptr, std::string tensor_name, std::vector<size_t>& weight_shape,
                            DataType& weight_data_type, bool transpose_first, size_t tensor_para_offset,
                            size_t& weight_size);
@@ -57,12 +60,18 @@ class CommonWeight : public BaseWeight {
 
   Status ConvertMLPWeight(bool is_weight_scale);
 
-  Status PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const bool is_weight_scale);
+  Status ConvertMLPWeight(const std::string& weight_name_format, const std::unordered_set<int16_t>& layers,
+                          bool is_weight_scale);
+
+  Status PermuteMLPWeight(Tensor& last_down_up_tensor, Tensor& last_gate_tensor, const std::string& weight_name_format,
+                          const std::unordered_set<int16_t>& layers, const bool is_weight_scale);
 
   Status PermuteOutputProjectWeight(Tensor& last_o_proj_tensor);
 
   Status PrepareLoadOpMeta(size_t& tensor_para_offset, std::vector<size_t>& weight_shape, bool& transpose_first,
                            const std::string& tensor_name);
+
+  bool ShouldUseFusedGateUpWeights();
 
   void ChunkGateWeight();
 
