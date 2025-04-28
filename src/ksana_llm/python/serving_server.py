@@ -21,7 +21,7 @@ from ksana_llm.arg_utils import EngineArgs
 # 配置常量
 CONFIG = {
     "TIMEOUT_KEEP_ALIVE": 200,
-    "FIELDS_TO_EXTRACT": ["x-remote-ip", "traceparent"],
+    "FIELDS_TO_EXTRACT": ["x-remote-ip", "communication-pair", "communication-id"],
     "DEFAULT_LOG_LEVEL": "INFO",
 }
 
