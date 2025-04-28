@@ -528,7 +528,7 @@ if __name__ == "__main__":
                 A, B, C, B_scale, B_zp,
                 topk_weights, topk_ids, sorted_token_ids, expert_ids, num_tokens_post_padded,
                 mul_routed_weight, topk,
-                config, compute_type, has_zp, use_int8_w8a16, use_int4_w4a16, block_shape)
+                opt_config, compute_type, has_zp, use_int8_w8a16, use_int4_w4a16, block_shape)
             candidate_configs["configs"].append({
                 "config": opt_config,
                 "kernel_time": kernel_time,
