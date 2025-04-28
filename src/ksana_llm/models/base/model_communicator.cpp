@@ -39,8 +39,12 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   tp_size_ = context_->GetTensorParallelSize();
   size_t max_size = input->GetTotalBytes();
   size_t largest_part = max_size / tp_size_ + max_size % tp_size_;
+  if (select_all_reduce_by_size_) {
+    largest_part = kAllReduceThreshold;
+  }
   size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
   signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {signal_sz}, rank_);
+  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for signal_tensor_ by custom all reduce", rank, signal_sz);
 
   // This is a buffer for storing the tuples of pointers pointing to
   // IPC buffers from all ranks. Each registered tuple has size of
@@ -49,6 +53,7 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   // needs less than 10000 of registered tuples.
   constexpr size_t rank_data_sz = 8 * 1024 * 1024;
   rank_tensor_0_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rank_data_sz}, rank_);
+  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for rank_tensor_0_ by custom all reduce", rank, rank_data_sz);
   custom_all_reduce_sum_layer_0_->Init(
       {input->GetPtr<void>(), signal_tensor_.GetPtr<void>(), signal_sz, rank_tensor_0_.GetPtr<void>(), rank_data_sz},
       context_, rank_);
