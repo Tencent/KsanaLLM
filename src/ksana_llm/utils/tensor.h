@@ -144,6 +144,9 @@ class Tensor {
   // Get the element number of this tensor.
   size_t GetElementNumber() const;
 
+  // Get the byte of this tensor dtype.
+  size_t GetDTypeSize() const;
+
   // Get the total bytes of this tensor.
   size_t GetTotalBytes() const;
 

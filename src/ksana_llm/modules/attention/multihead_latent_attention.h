@@ -26,12 +26,14 @@ struct MlaBuffers {
   TensorBuffer* k_rope_buffer;
 
   // The tensor buffer used for flash attn, used to store qkv data with prefix part.
-  TensorBuffer* prefix_k_buffer;
-  TensorBuffer* prefix_v_buffer;
   TensorBuffer* prefix_o_buffer;
-  TensorBuffer* prefix_kv_buffer;
   TensorBuffer* prefix_k_up_buffer;
   TensorBuffer* prefix_v_up_buffer;
+
+  // shared
+  TensorBuffer* shared_prefix_k_v_kv_buffer;
+  size_t prefix_k_buffer_size;
+  size_t prefix_v_buffer_size;
 };
 
 template <typename T>

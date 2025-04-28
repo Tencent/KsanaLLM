@@ -838,6 +838,9 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
                                              1.0f);  // default k scale value
   model_config.v_scales = std::vector<float>(model_config.num_layer + model_config.num_nextn_predict_layers,
                                              1.0f);  // default v scale value
+
+  model_config.enable_prefix_caching = cache_manager_config_.enable_prefix_caching;
+
   model_configs_[model_config.name] = model_config;
 
   KLLM_LOG_INFO << fmt::format(

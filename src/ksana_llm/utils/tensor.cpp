@@ -316,6 +316,11 @@ size_t Tensor::GetElementNumber() const {
   return std::accumulate(shape.val_.begin(), shape.val_.end(), static_cast<size_t>(1), std::multiplies<size_t>());
 }
 
+size_t Tensor::GetDTypeSize() const {
+  DataType dtype_impl = dtype;
+  return GetTypeSize(dtype_impl);
+}
+
 size_t Tensor::GetTotalBytes() const {
   DataType dtype_impl = dtype;
   return GetElementNumber() * GetTypeSize(dtype_impl);

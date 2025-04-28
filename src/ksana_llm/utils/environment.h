@@ -202,6 +202,9 @@ struct ModelConfig {
   // For mla model
   bool use_mla = false;
   MlaConfig mla_config;
+
+  // Whether enable prefix caching.
+  bool enable_prefix_caching = false;
 };
 
 enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };
