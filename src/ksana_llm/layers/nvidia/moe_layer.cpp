@@ -63,8 +63,9 @@ size_t MoeLayer<T>::GetWorkSpaceSize() {
       a1_scale_size = AlignAddress(m * expert_hidden_size_ / 128 * sizeof(float));
       a2_scale_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * 2 / 128 * sizeof(float));
     }
+    max_fused_id_buffer_size = 2 * m * expert_topk_ * sizeof(int32_t);
     return topk_weights_ptr_size + topk_ids_ptr_size + intermediate_cache1_size + intermediate_cache2_size +
-           intermediate_cache3_size + a1_q_size + a2_q_size + a1_scale_size + a2_scale_size;
+           intermediate_cache3_size + a1_q_size + a2_q_size + a1_scale_size + a2_scale_size + max_fused_id_buffer_size;
   }
   return max_ws_bytes_;
 }
@@ -103,13 +104,17 @@ Status MoeLayer<T>::SetWorkSpaceBuffer(const std::shared_ptr<Tensor>& workspace_
       a2_q_ = a1_q_ + a1_q_size;
       a1_scale_ = a2_q_ + a2_q_size;
       a2_scale_ = a1_scale_ + a1_scale_size;
+      fused_id_buffer_ = a2_scale_ + a2_scale_size;
+    } else {
+      fused_id_buffer_ = intermediate_cache3_ + intermediate_cache3_size;
     }
   }
-  KLLM_LOG_DEBUG << fmt::format(
-      "Check workspace buffer address is aligned: {} {} {} {} {} {} {} {} {}", static_cast<void*>(topk_weights_ptr_),
-      static_cast<void*>(topk_ids_ptr_), static_cast<void*>(intermediate_cache1_),
-      static_cast<void*>(intermediate_cache2_), static_cast<void*>(intermediate_cache3_), static_cast<void*>(a1_q_),
-      static_cast<void*>(a2_q_), static_cast<void*>(a1_scale_), static_cast<void*>(a2_scale_));
+  KLLM_LOG_DEBUG << fmt::format("Check workspace buffer address is aligned: {} {} {} {} {} {} {} {} {} {}",
+                                static_cast<void*>(topk_weights_ptr_), static_cast<void*>(topk_ids_ptr_),
+                                static_cast<void*>(intermediate_cache1_), static_cast<void*>(intermediate_cache2_),
+                                static_cast<void*>(intermediate_cache3_), static_cast<void*>(a1_q_),
+                                static_cast<void*>(a2_q_), static_cast<void*>(a1_scale_), static_cast<void*>(a2_scale_),
+                                static_cast<void*>(fused_id_buffer_));
   return Status();
 }
 
@@ -178,6 +183,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                                intermediate_cache1_,                         // intermediate_cache1
                                intermediate_cache2_,                         // intermediate_cache2
                                intermediate_cache3_,                         // intermediate_cache3
+                               fused_id_buffer_,                             // buffer_of_ids_in_kernel
                                num_tokens,                                   // num_tokens
                                expert_num_,                                  // num_experts
                                expert_hidden_size_,                          // hidden_size
@@ -219,6 +225,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                               intermediate_cache1_,                         // intermediate_cache1
                               intermediate_cache2_,                         // intermediate_cache2
                               intermediate_cache3_,                         // intermediate_cache3
+                              fused_id_buffer_,                             // buffer_of_ids_in_kernel
                               num_tokens,                                   // num_tokens
                               expert_num_,                                  // num_experts
                               expert_hidden_size_,                          // hidden_size

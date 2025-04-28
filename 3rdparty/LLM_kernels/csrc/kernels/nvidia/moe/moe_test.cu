@@ -307,6 +307,38 @@ TEST_F(LlamaNvidiaMoeTestSuit, MoeAlignBlockKernelTest) {
   }
 }
 
+TEST_F(LlamaNvidiaMoeTestSuit, FillIntToBufferTest) {
+  std::vector<int> fill_info;
+  std::vector<int> test_fill_length = {32684, 7, 10};
+  fill_info.insert(fill_info.end(), {0, test_fill_length[0], -1});
+  fill_info.insert(fill_info.end(), {test_fill_length[0], test_fill_length[1], 0});
+  fill_info.insert(fill_info.end(), {test_fill_length[0] + test_fill_length[1], test_fill_length[2], 1});
+  size_t total_length = std::accumulate(test_fill_length.begin(), test_fill_length.end(), 0);
+
+  void* output_ptr;
+  void* fill_info_ptr;
+  cudaMalloc(&output_ptr, total_length * sizeof(int));
+  cudaMalloc(&fill_info_ptr, fill_info.size() * sizeof(int));
+  InvokeFillIntToBuffer(static_cast<int*>(output_ptr), fill_info_ptr, fill_info.data(), fill_info.size(), stream);
+  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+  std::vector<int> device_output(total_length);
+  CHECK_NVIDIA_CUDA_ERROR(cudaMemcpy(static_cast<void*>(device_output.data()), output_ptr, total_length * sizeof(int),
+                                     cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < total_length; ++i) {
+    if (i < test_fill_length[0]) {
+      EXPECT_EQ(device_output[i], -1);
+    } else if (i < test_fill_length[0] + test_fill_length[1]) {
+      EXPECT_EQ(device_output[i], 0);
+    } else {
+      EXPECT_EQ(device_output[i], 1);
+    }
+  }
+
+  cudaFree(output_ptr);
+  cudaFree(fill_info_ptr);
+}
+
 }  // namespace test
 }  // namespace nvidia
 }  // namespace llm_kernels

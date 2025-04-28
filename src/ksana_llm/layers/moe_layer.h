@@ -61,6 +61,9 @@ class MoeLayer : public BaseLayer {
   size_t intermediate_cache2_size;
   void* intermediate_cache3_;
   size_t intermediate_cache3_size;
+  // buffer_of_ids_in_kernel
+  void* fused_id_buffer_;
+  size_t max_fused_id_buffer_size;
 
   // for FP8_w8a8
   bool use_fp8_w8a8_ = false;

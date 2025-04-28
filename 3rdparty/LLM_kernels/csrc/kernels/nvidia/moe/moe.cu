@@ -845,5 +845,29 @@ void InvokeMapExpertIds(const int* expert_map, int* expert_ids, int total_num) {
   map_expert_ids_kernel<<<num_blocks, BLOCK_SIZE>>>(expert_map, expert_ids, total_num);
 }
 
+__global__ void fill_buffer_kernel(int* buffer, const int* fill_info, int fill_info_length) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  for (int32_t i = 0; i < fill_info_length; i += 3) {
+    int32_t start_offset = fill_info[i];
+    int32_t length = fill_info[i + 1];
+    if (idx >= start_offset && idx < start_offset + length) {
+      buffer[idx] = fill_info[i + 2];
+      break;
+    }
+  }
+}
+
+void InvokeFillIntToBuffer(int* output, void* fill_info, int* fill_info_on_host, int fill_info_length,
+                           const cudaStream_t& stream) {
+  cudaMemcpyAsync(fill_info, reinterpret_cast<void*>(fill_info_on_host), fill_info_length * sizeof(int),
+                  cudaMemcpyHostToDevice, stream);
+  // [start_offset0, length0, fill_value0, ... , start_offsetN, lengthN, fill_valueN]
+  const int total_elems = fill_info_on_host[fill_info_length - 2] + fill_info_on_host[fill_info_length - 3];
+
+  const int BLOCK_SIZE = 256;
+  int num_blocks = ceil(static_cast<float>(total_elems) / BLOCK_SIZE);
+  fill_buffer_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(output, static_cast<int*>(fill_info), fill_info_length);
+}
+
 }  // namespace nvidia
 }  // namespace llm_kernels

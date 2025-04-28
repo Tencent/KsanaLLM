@@ -74,5 +74,8 @@ void InvokeWeightDequant(const uint8_t* x, const float* s, T* output, int M, int
 
 void InvokeMapExpertIds(const int* expert_map, int* expert_ids, int total_num);
 
+void InvokeFillIntToBuffer(int* output, void* fill_info, int* fill_info_on_host, int fill_info_length,
+                           const cudaStream_t& stream);
+
 }  // namespace nvidia
 }  // namespace llm_kernels
