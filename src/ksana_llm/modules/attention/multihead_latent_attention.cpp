@@ -12,6 +12,9 @@ template <typename T>
 uint32_t MultiHeadLatentAttention<T>::qk_nope_head_dim_ = 0;
 
 template <typename T>
+uint32_t MultiHeadLatentAttention<T>::kv_lora_rank_ = 0;
+
+template <typename T>
 int MultiHeadLatentAttention<T>::head_num_per_tp_ = 0;
 
 template <typename T>
@@ -22,7 +25,11 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
     : layer_idx_(layer_idx), mla_buffers_(mla_buffers) {
   auto& attn_config = model_creation_config.attn_config;
   const char* env_enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-  enable_compressed_kv_ = (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "1") == 0);
+  if (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "1") == 0) {
+    enable_compressed_kv_ = 1;
+  } else if (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "2") == 0) {
+    enable_compressed_kv_ = 2;
+  }
 
   use_q_lora_ = (attn_config.model_config.mla_config.q_lora_rank != 0);
 
@@ -64,6 +71,8 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
                                                    linear_group_quant_backend);
   attn_w_q_uks_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.w_q_uk.weight", creation_context,
                                               linear_group_quant_backend);
+  attn_w_uk_t_bmm_ =
+      std::make_shared<Bmm<T>>(layer_prefix + ".self_attn.w_uk_t.weight", creation_context, linear_group_quant_backend);
 
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layers_ = std::make_shared<SetTorchStreamLayer<T>>();
@@ -83,11 +92,11 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
   head_num_per_tp_ = head_num / tensor_para_size;
   uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   qk_nope_head_dim_ = attn_config.model_config.mla_config.qk_nope_head_dim;
-  uint32_t kv_lora_rank = attn_config.model_config.mla_config.kv_lora_rank;
+  kv_lora_rank_ = attn_config.model_config.mla_config.kv_lora_rank;
   uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
   // 权重吸收后要考虑decode的q维度有变化需要对比。
   size_t q_buffer_size =
-      max_token_num * head_num_per_tp_ * qk_nope_head_dim_ + max_batch_size * head_num_per_tp_ * kv_lora_rank;
+      max_token_num * head_num_per_tp_ * qk_nope_head_dim_ + max_batch_size * head_num_per_tp_ * kv_lora_rank_;
   mla_buffers.q_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.q_buffer", {q_buffer_size}, weight_type);
 
   size_t q_rope_buffer_size = max_token_num * head_num_per_tp_ * qk_rope_head_dim;
@@ -105,7 +114,7 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
   size_t prefix_k_buffer_size = max_token_num * head_num_per_tp_ * (qk_nope_head_dim_ + qk_rope_head_dim);
   size_t prefix_v_buffer_size = prefix_k_buffer_size;
   size_t prefix_o_buffer_size = 0;
-  size_t prefix_kv_buffer_size = max_token_num * head_num_per_tp_ * kv_lora_rank;
+  size_t prefix_kv_buffer_size = max_token_num * head_num_per_tp_ * kv_lora_rank_;
   size_t prefix_k_up_buffer_size = max_token_num * head_num_per_tp_ * qk_nope_head_dim_;
   size_t prefix_v_up_buffer_size = max_token_num * head_num_per_tp_ * v_head_dim;
 
@@ -243,12 +252,32 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   -----------decode
   */
   if (decode_tokens) {
-    if (enable_compressed_kv_) {
+    if (enable_compressed_kv_ == 1) {
       forwarding_context.perf_profiler_->PushProfileEvent(" decode_tokens w_q_uk");
       STATUS_CHECK_RETURN(attn_w_q_uks_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
       KLLM_LOG_DEBUG << "decode_q_buffer_tensors_tmp[0].shape "
                      << Vector2Str(std::vector<size_t>(decode_q_buffer_tensors_tmp[0].shape));
       forwarding_context.perf_profiler_->PopProfileEvent();
+    } else if (enable_compressed_kv_ == 2) {
+      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens q_b_nope_proj");
+      STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
+      KLLM_LOG_DEBUG << "decode_q_buffer_tensors_tmp[0].shape "
+                     << Vector2Str(std::vector<size_t>(decode_q_buffer_tensors_tmp[0].shape));
+      forwarding_context.perf_profiler_->PopProfileEvent();
+      // transpose and w_uk_t bmm
+      Tensor decode_q_permuted_buffer_tmp = decode_q_buffer_tensors_tmp[0];
+      decode_q_permuted_buffer_tmp.shape = {decode_q_buffer_tensors_tmp[0].shape[0], head_num_per_tp_,
+                                            qk_nope_head_dim_};
+      hidden_buffer_tensors_1[0].shape = {head_num_per_tp_, decode_q_buffer_tensors_tmp[0].shape[0], qk_nope_head_dim_};
+      decode_q_buffer_tensors_tmp[0].shape = {decode_q_buffer_tensors_tmp[0].shape[0], head_num_per_tp_, kv_lora_rank_};
+      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens attn_w_uk_t_bmm");
+      STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(
+          {decode_q_permuted_buffer_tmp, hidden_buffer_tensors_1[0], hidden_buffer_tensors_0[0]},
+          decode_q_buffer_tensors_tmp));
+      forwarding_context.perf_profiler_->PopProfileEvent();
+
+      hidden_buffer_tensors_0[0].shape[0] = seq_len;
+      hidden_buffer_tensors_1[0].shape[0] = seq_len;
     } else {
       forwarding_context.perf_profiler_->PushProfileEvent(" decode_tokens q_b_nope_proj");
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));

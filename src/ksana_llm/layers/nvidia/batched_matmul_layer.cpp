@@ -22,6 +22,9 @@ Status BatchedMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors, 
   KLLM_CHECK_WITH_INFO(input_tensors[0].shape.size() == 3, "input tensors shape size should be 3.");
   KLLM_CHECK_WITH_INFO(input_tensors[1].shape.size() == 3, "input tensors shape size should be 3.");
   KLLM_CHECK_WITH_INFO(input_tensors[0].shape[0] == input_tensors[1].shape[0], "input batch size should be equal.");
+  KLLM_CHECK_WITH_INFO(input_tensors[0].shape[2] == input_tensors[1].shape[1],
+                       "input and output k value should be equal.");
+
   int bs = input_tensors[0].shape[0];
   int m = input_tensors[0].shape[1];
   int n = input_tensors[1].shape[2];

@@ -11,6 +11,7 @@
 #include "ksana_llm/utils/utils.h"
 
 #include "ksana_llm/models/communicator/tp_communicator.h"
+#include "ksana_llm/modules/basic/bmm.h"
 #include "ksana_llm/modules/basic/flash_mla_attention.h"
 #include "ksana_llm/modules/basic/linear.h"
 #include "ksana_llm/modules/basic/paged_mla_attention.h"
@@ -78,15 +79,17 @@ class MultiHeadLatentAttention {
   std::shared_ptr<Linear<T>> attn_kv_b_nope_projs_;
   std::shared_ptr<Linear<T>> attn_v_head_projs_;
   std::shared_ptr<Linear<T>> attn_w_q_uks_;
+  std::shared_ptr<Bmm<T>> attn_w_uk_t_bmm_;
   std::shared_ptr<FlashMlaAttention<T>> flash_mla_attention_layers_;
   std::shared_ptr<PagedMlaAttention<T>> paged_mla_attention_layers_;
   static uint32_t qk_nope_head_dim_;
+  static uint32_t kv_lora_rank_;
   static int head_num_per_tp_;
 
   std::shared_ptr<Layernorm<T>> kv_a_layernorms_;
   std::shared_ptr<Layernorm<T>> q_a_layernorms_;
 
-  bool enable_compressed_kv_;
+  int enable_compressed_kv_ = 0;
 };
 
 }  // namespace ksana_llm

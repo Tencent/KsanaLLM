@@ -1498,7 +1498,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
         Permute(weights_map_[dequant_vhead_weight_name], weights_map_[w_uv_name], {0, 2, 1},
                 context_->GetMemoryManageStreams()[rank_]);
         weights_map_[dequant_vhead_weight_name].shape = {head_num_tp * v_head_dim,
-                                                         weights_map_[dequant_vhead_weight_name].shape[1]};
+                                                         weights_map_[dequant_vhead_weight_name].shape[2]};
       }
       // Quant kv_b_nope_proj and v_head_proj
       std::string quant_nope_weight_name =

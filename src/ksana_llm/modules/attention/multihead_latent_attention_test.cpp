@@ -115,7 +115,14 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     if (is_multi_token_forward) {
       output = {-1977, 2088, -3386, 772.5, 125.68, -575.5};
     } else {
-      output = {-133.75, 824, -1569, 678.5, -360.25, 518.5};
+      const int weight_absorb_version = GetEnvAsPositiveInt("ENABLE_COMPRESSED_KV", 0);
+      if (weight_absorb_version == 2) {
+        // NOTE(winminkong): After the attn post-processing code is merged, the values of the output will likely need to
+        // be modified.
+        output = {1159, 35.9, -225.13, 734.5, -919.5, 1424};
+      } else {
+        output = {-133.75, 824, -1569, 678.5, -360.25, 518.5};
+      }
     }
 
     for (int i = 0; i < output.size(); i++) {
@@ -150,6 +157,7 @@ class MultiHeadLatentAttentionTestWeight : public CommonMlaWeight<T> {
       add_tensor_map[fmt::format("model.layers.{}.self_attn.kv_b_nope_proj.weight", i)] = {512, 2048};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", i)] = {2048, 1024};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", i)] = {2048, 1024};
+      add_tensor_map[fmt::format("model.layers.{}.self_attn.w_uk_t.weight", i)] = {16, 128, 512};
     }
     DataType weight_type = GetKsanaDataType<T>();
     for (auto& [tensor_name, shape] : add_tensor_map) {
@@ -288,6 +296,24 @@ TEST_F(MlaTest, ForwardTest) {
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestMlaForward<float16>();
+#endif
+  return;
+}
+
+TEST_F(MlaTest, ForwardNewAbsorbTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+// TODO(zakwang): 支持更多类型
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  setenv("ENABLE_COMPRESSED_KV", "2", 1);
+  // fp16 forward
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.quant_config.method = QUANT_NONE;
+  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
+  TestMlaForward<float16>();
+  setenv("ENABLE_COMPRESSED_KV", "0", 1);
 #endif
   return;
 }
