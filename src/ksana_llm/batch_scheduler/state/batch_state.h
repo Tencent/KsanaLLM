@@ -82,6 +82,9 @@ struct BatchState {
   // The waiting queue, double end queue.
   std::deque<std::shared_ptr<InferRequest>> waiting_queue;
 
+  // The kv transfer queue, vector.
+  std::vector<std::shared_ptr<InferRequest>> transfer_queue;
+
   // The buffer queue used to save finished swapin request temporary.
   std::vector<std::shared_ptr<InferRequest>> running_pending_reqs;
 

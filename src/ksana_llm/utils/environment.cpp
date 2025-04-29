@@ -1074,6 +1074,8 @@ bool Environment::IsFlexibleCachingEnabled() { return cache_manager_config_.min_
 
 bool Environment::IsSpeculativeDecodingEnabled() { return batch_scheduler_config_.enable_speculative_decoding; }
 
+bool Environment::IsPrefillDecodeSeparation() { return connector_config_.group_role != GroupRole::NONE; }
+
 bool Environment::IsMTPEnabled() { return batch_scheduler_config_.enable_mtp_module; }
 
 }  // namespace ksana_llm

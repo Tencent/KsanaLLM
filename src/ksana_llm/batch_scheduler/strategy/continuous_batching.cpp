@@ -11,6 +11,7 @@
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
+#include "ksana_llm/transfer/transfer_engine.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/ret_code.h"
@@ -22,8 +23,13 @@
 namespace ksana_llm {
 
 ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config, int tp_num,
-                                                       std::shared_ptr<BatchState> batch_state)
-    : BaseScheduleStrategy(batch_scheduler_config, tp_num, batch_state) {}
+                                                      std::shared_ptr<BatchState> batch_state)
+    : BaseScheduleStrategy(batch_scheduler_config, tp_num, batch_state) {
+  auto transfer_engine = TransferEngine::GetInstance();
+  auto env = Singleton<Environment>::GetInstance();
+  env->GetConnectorConfigs(connector_config_);
+  transfer_engine->Initialize(connector_config_.group_role);
+}
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {
   return batch_state_->schedule_time_in_ms >= req->timestamp_in_ms + batch_scheduler_config_.waiting_timeout_in_ms;
@@ -333,6 +339,9 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
 
       StopRequest(req, Status(RET_SUCCESS), false);
+      if (connector_config_.group_role == GroupRole::PREFILL) {
+        batch_state_->transfer_queue.emplace_back(req);
+      }
       it = batch_state_->schedule_output->running_reqs.erase(it);
 
       continue;
@@ -845,8 +854,14 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
           KLLM_LOG_DEBUG << "shared token not equal forwaing size, " << req;
           req->kv_cached_token_num = shared_token_num;
           req->mtp_kv_cached_token_num = req->kv_cached_token_num;
-          batch_state_->schedule_output->running_reqs.emplace_back(req);
-          DetermineDraftNum(req);
+          if (connector_config_.group_role == GroupRole::DECODE) {
+            batch_state_->transfer_queue.emplace_back(req);
+            it = batch_state_->waiting_queue.erase(it);
+            continue;
+          } else {
+            batch_state_->schedule_output->running_reqs.emplace_back(req);
+            DetermineDraftNum(req);
+          }
         }
 
         it = batch_state_->waiting_queue.erase(it);
@@ -956,12 +971,24 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
   return Status();
 }
 
+void ContinuousBatchingStrategy::ProcessTransferQueue() {
+  if (connector_config_.group_role == GroupRole::DECODE) {
+    ProcessDecodeTransferQueue();
+    AddTransferMeta(batch_state_->transfer_queue);
+  }
+  if (connector_config_.group_role == GroupRole::PREFILL) {
+    ProcessPrefillTransferQueue();
+    AddTransferMeta(batch_state_->schedule_output->running_reqs);
+  }
+}
+
 void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferRequest>> &waiting_reqs) {
   batch_state_->ResetInfoBeforeSchedule();
   batch_state_->MergeWaitingReqs(waiting_reqs);
   ProcessRunningQueue();
   ProcessSwappedQueue();
   ProcessWaitingQueue();
+  ProcessTransferQueue();
 
   REPORT_COUNTER(batch_scheduler_pending_swapin_size, batch_state_->swapin_pending_requests_.size());
   REPORT_COUNTER(batch_scheduler_pending_swapout_size, batch_state_->swapout_pending_requests_.size());

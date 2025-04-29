@@ -1041,7 +1041,7 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
 // and all the caching optimizations are disabled, then the kv cache is unnecessary.
 void ModelInput::CheckUseCache(const std::vector<ForwardRequest>& forward_reqs) {
   const auto& env = Singleton<Environment>::GetInstance();
-  use_cache = env->IsPrefixCachingEnabled() || env->IsFlexibleCachingEnabled();
+  use_cache = env->IsPrefixCachingEnabled() || env->IsFlexibleCachingEnabled() || env->IsPrefillDecodeSeparation();
 
   if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) use_cache = true;
 

@@ -9,6 +9,7 @@
 
 #include "ksana_llm/cache_manager/block_allocator/block_allocator_manager.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager.h"
+#include "ksana_llm/transfer/transfer_engine.h"
 #include "ksana_llm/utils/memory_allocator.h"
 
 #include "test.h"
@@ -17,24 +18,29 @@ using namespace ksana_llm;
 
 class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
  public:
+  using ContinuousBatchingStrategy::AddTransferMeta;
   using ContinuousBatchingStrategy::ContinuousBatchingStrategy;
+  using ContinuousBatchingStrategy::ProcessDecodeTransferQueue;
+  using ContinuousBatchingStrategy::ProcessPrefillTransferQueue;
   using ContinuousBatchingStrategy::ProcessSplitFuseToken;
 
   void SetSplitFuseTokenNum(const size_t val) { batch_scheduler_config_.split_fuse_token_num = val; }
+
+  void SetConnectorRole(GroupRole role) { connector_config_.group_role = role; }
 };
 
 class ContinuousBatchingTest : public testing::Test {
  protected:
   ContinuousBatchingTest() {
     InitializeScheduleOutputPool();
-    constexpr int kTpNum = 1;
+    constexpr int kTpNum = 2;
     BatchSchedulerConfig batch_scheduler_config;
     batch_scheduler_config.split_fuse_token_num = 256;
     continuous_batching_strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(
         batch_scheduler_config, kTpNum, std::make_shared<BatchState>(batch_scheduler_config));
 
     BlockAllocatorGroupConfig group_1_config;
-    group_1_config.devices = {0};
+    group_1_config.devices = {0, 1};
     group_1_config.device_block_num = 100;
     group_1_config.host_block_num = 100;
     group_1_config.block_size = 16 * 1024 * 1024;
@@ -42,7 +48,7 @@ class ContinuousBatchingTest : public testing::Test {
     BlockAllocatorManagerConfig block_allocator_manager_config;
     block_allocator_manager_config[1] = group_1_config;
 
-    std::shared_ptr<Context> context = std::make_shared<Context>(1);
+    std::shared_ptr<Context> context = std::make_shared<Context>(kTpNum);
     std::shared_ptr<MemoryAllocator> memory_allocator_ = std::make_shared<MemoryAllocator>();
     BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
 
@@ -56,7 +62,10 @@ class ContinuousBatchingTest : public testing::Test {
     continuous_batching_strategy_->SetCacheManager(cache_manager);
   }
 
-  ~ContinuousBatchingTest() { DestroyScheduleOutputPool(); }
+  ~ContinuousBatchingTest() {
+    DestroyScheduleOutputPool();
+    TransferEngine::GetInstance()->CleanupTransferMeta(123);
+  }
 
   void SetUp() {}
 
@@ -185,4 +194,162 @@ TEST_F(ContinuousBatchingTest, ProcessSplitFuseTokenTest) {
     EXPECT_FALSE(stop_schedule);
     EXPECT_EQ(req->forwarding_tokens.size(), expect_len);
   }
+}
+
+// 测试AddTransferMeta函数
+TEST_F(ContinuousBatchingTest, AddTransferMetaTest) {
+  // 设置为PREFILL节点
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::PREFILL);
+
+  // 创建测试请求
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 123;
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+  // 设置KV缓存块
+  req->kv_cache_blocks.resize(2);
+  for (size_t i = 0; i < 2; ++i) {
+    req->kv_cache_blocks[i].resize(3);
+    for (size_t j = 0; j < 3; ++j) {
+      req->kv_cache_blocks[i][j] = j + i * 10;
+    }
+  }
+
+  // 设置已缓存的token数量
+  req->kv_cached_token_num = 10;
+
+  // 创建请求队列
+  std::vector<std::shared_ptr<InferRequest>> queue;
+  queue.push_back(req);
+
+  // 调用AddTransferMeta函数
+  continuous_batching_strategy_->AddTransferMeta(queue);
+
+  // 验证结果
+  // 对于PREFILL节点，max_new_tokens应该被设置为1
+  ASSERT_EQ(req->sampling_config.max_new_tokens, 1);
+
+  // 验证传输元数据是否已添加
+  auto transfer_engine = TransferEngine::GetInstance();
+  auto meta = transfer_engine->GetTransferMeta(req->req_id);
+  ASSERT_NE(meta, nullptr);
+}
+
+// 测试ProcessDecodeTransferQueue函数
+TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
+  // 设置为DECODE节点
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::DECODE);
+
+  // 创建测试请求
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 123;
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+  // 设置转发token
+  req->forwarding_tokens = {1, 2, 3, 4, 5};
+
+  // 将请求添加到传输队列
+  continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
+
+  // 调用ProcessDecodeTransferQueue函数
+  continuous_batching_strategy_->ProcessDecodeTransferQueue();
+
+  // 验证结果
+  // 由于TransferEngine::IsRecvDone返回-1（未完成），请求应该仍在传输队列中
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), 1);
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->schedule_output->running_reqs.size(), 0);
+
+  // 清理
+  continuous_batching_strategy_->batch_state_->transfer_queue.clear();
+}
+
+// 测试ProcessPrefillTransferQueue函数
+TEST_F(ContinuousBatchingTest, ProcessPrefillTransferQueueTest) {
+  // 设置为PREFILL节点
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::PREFILL);
+
+  // 创建测试请求
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 123;
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+  // 将请求添加到传输队列
+  continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
+
+  // 调用ProcessPrefillTransferQueue函数
+  continuous_batching_strategy_->ProcessPrefillTransferQueue();
+
+  // 验证结果
+  // 由于TransferEngine::IsSendDone返回false（未完成），请求应该仍在传输队列中
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), 1);
+
+  // 清理
+  continuous_batching_strategy_->batch_state_->transfer_queue.clear();
+}
+
+// 测试ProcessTransferQueue函数（DECODE节点）
+TEST_F(ContinuousBatchingTest, ProcessTransferQueueDecodeTest) {
+  // 设置为DECODE节点
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::DECODE);
+
+  // 创建测试请求
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 123;
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+  // 设置转发token
+  req->forwarding_tokens = {1, 2, 3, 4, 5};
+
+  // 将请求添加到传输队列
+  continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
+
+  // 调用ProcessTransferQueue函数
+  continuous_batching_strategy_->ProcessTransferQueue();
+
+  // 验证结果
+  // 由于TransferEngine::IsRecvDone返回-1（未完成），请求应该仍在传输队列中
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), 1);
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->schedule_output->running_reqs.size(), 0);
+
+  // 清理
+  continuous_batching_strategy_->batch_state_->transfer_queue.clear();
+}
+
+// 测试ProcessTransferQueue函数（PREFILL节点）
+TEST_F(ContinuousBatchingTest, ProcessTransferQueuePrefillTest) {
+  // 设置为PREFILL节点
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::PREFILL);
+
+  // 创建测试请求
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+  auto req = std::make_shared<InferRequest>(request, 0);
+  req->req_id = 123;
+  req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+  // 将请求添加到传输队列
+  continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
+
+  // 调用ProcessTransferQueue函数
+  continuous_batching_strategy_->ProcessTransferQueue();
+
+  // 验证结果
+  // 由于TransferEngine::IsSendDone返回false（未完成），请求应该仍在传输队列中
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), 1);
+
+  // 清理
+  continuous_batching_strategy_->batch_state_->transfer_queue.clear();
 }

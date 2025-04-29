@@ -105,8 +105,8 @@ bool BatchScheduler::IsIdle() {
   bool batch_state_queue_empty = true;
   for (auto& batch_state : batch_states_) {
     std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
-    batch_state_queue_empty =
-        batch_state_queue_empty && batch_state->swapped_queue.empty() && batch_state->waiting_queue.empty();
+    batch_state_queue_empty = batch_state_queue_empty && batch_state->swapped_queue.empty() &&
+                              batch_state->waiting_queue.empty() && batch_state->transfer_queue.empty();
   }
 
   return (waiting_buffer_emtpy && batch_state_queue_empty);

@@ -15,6 +15,7 @@
 #include "ksana_llm/runtime/draft_generator/trie_generator.h"
 #include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/runtime/weight_instance.h"
+#include "ksana_llm/transfer/transfer_engine.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/ret_code.h"
@@ -64,6 +65,10 @@ Status InferenceEngine::Initialize() {
   Singleton<LayerProgressTracker>::GetInstance()->Initialize(
       env->GetTensorParallelSize(),
       model_configs.begin()->second.num_layer + model_configs.begin()->second.num_nextn_predict_layers);
+
+  Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback([&](int device_id, int layer_index) {
+    TransferEngine::GetInstance()->Send(device_id, layer_index);
+  });
 
   // Only for distributed mode.
   if (!context_->IsStandalone()) {

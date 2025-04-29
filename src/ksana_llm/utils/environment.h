@@ -460,6 +460,8 @@ class Environment {
 
   bool IsSpeculativeDecodingEnabled();
 
+  bool IsPrefillDecodeSeparation();
+
   bool IsMTPEnabled();
 
   // Get the config of block manager.

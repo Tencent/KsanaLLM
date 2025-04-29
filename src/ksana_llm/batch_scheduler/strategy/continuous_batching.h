@@ -81,6 +81,32 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   void ProcessRunningQueue();
   void ProcessSwappedQueue();
   void ProcessWaitingQueue();
+  void ProcessTransferQueue();
+  /**
+   * @brief 处理prefill节点的传输队列
+   *
+   * 检查传输队列中的每个请求，判断是否已发送完成。
+   * 如果发送完成，则将请求从传输队列中移除。
+   */
+  void ProcessPrefillTransferQueue();
+
+  /**
+   * @brief 处理decode节点的传输队列
+   *
+   * 检查传输队列中的每个请求，判断是否已接收完成。
+   * 如果接收完成，则将请求从传输队列移至运行队列，并更新相关状态。
+   */
+  void ProcessDecodeTransferQueue();
+
+  /**
+   * @brief 为请求队列中的每个请求添加传输元数据
+   *
+   * 为队列中的每个推理请求添加传输元数据，包括KV缓存块的物理指针和
+   * 已缓存的token数量。如果是prefill节点，则将推理token数设为1。
+   *
+   * @param queue 需要添加传输元数据的请求队列
+   */
+  void AddTransferMeta(std::vector<std::shared_ptr<InferRequest>>& queue);
 
  private:
   // Wait pending swap out/in requests done, and merge these requests.
@@ -90,6 +116,7 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   Status MergePendingSwapoutRequests(bool blocking, bool early_stop);
 
   friend class ContinuousBatchingStrategyTest;  // for test
+  ConnectorConfig connector_config_;
 };
 
 }  // namespace ksana_llm
