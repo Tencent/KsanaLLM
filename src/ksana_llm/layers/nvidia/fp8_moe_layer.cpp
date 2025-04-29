@@ -21,33 +21,19 @@ size_t Fp8MoeLayer<T, WT>::GetWorkSpaceSize() {
                                      this->use_lora_, this->max_ws_bytes_);
   quant_buffer_size_ = this->max_token_num_ * this->expert_hidden_size_ * GetTypeSize(TYPE_FP8_E4M3);
   this->max_ws_bytes_ += quant_buffer_size_;
+  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for Fp8MoeLayer", this->rank_, this->max_ws_bytes_);
   return this->max_ws_bytes_;
 }
 
 template <typename T, typename WT>
 Status Fp8MoeLayer<T, WT>::SetWorkSpaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) {
   this->workspace_buffer_ = workspace_buffer;
-  size_t scale_probabilities_size = this->max_token_num_ * this->expert_num_ * sizeof(float);
-  size_t src_to_dest_map_size = this->expert_topk_ * this->max_token_num_ * sizeof(int);
-  size_t selected_expert_size = this->expert_topk_ * this->max_token_num_ * sizeof(int);
-  size_t lora_workspace_size = 0;  // NO support for lora
-  size_t moe_workspace_size = this->max_ws_bytes_ - scale_probabilities_size - src_to_dest_map_size -
-                              selected_expert_size - lora_workspace_size - quant_buffer_size_;
-
-  std::shared_ptr<Tensor> buffer = this->workspace_buffer_;
-  void* ws = buffer->GetPtr<void>();
-  if (ws) {
-    this->workspace_info_.size = this->max_ws_bytes_ - quant_buffer_size_;
-    this->workspace_info_.workspace = ws + quant_buffer_size_;
-    this->workspace_info_.scale_probs = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(this->workspace_info_.workspace), moe_workspace_size);
-    this->workspace_info_.src_to_dest_map = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(this->workspace_info_.scale_probs), scale_probabilities_size);
-    this->workspace_info_.selected_experts = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(this->workspace_info_.src_to_dest_map), src_to_dest_map_size);
-    this->workspace_info_.lora_workspace = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(this->workspace_info_.selected_experts), selected_expert_size);
-  }
+  this->scale_probabilities_size_ = this->max_token_num_ * this->expert_num_ * sizeof(float);
+  this->src_to_dest_map_size_ = this->expert_topk_ * this->max_token_num_ * sizeof(int);
+  this->selected_expert_size_ = this->expert_topk_ * this->max_token_num_ * sizeof(int);
+  this->lora_workspace_size_ = 0;  // NO support for lora
+  this->moe_workspace_size_ = this->max_ws_bytes_ - this->scale_probabilities_size_ - this->src_to_dest_map_size_ -
+                              this->selected_expert_size_ - this->lora_workspace_size_ - quant_buffer_size_;
   return Status();
 }
 
@@ -68,6 +54,22 @@ Status Fp8MoeLayer<T, WT>::Forward(const std::vector<Tensor>& input_tensors, std
   void* fc2_dequant_scale = nullptr;
   std::shared_ptr<Tensor> buffer = this->workspace_buffer_;
   void* input_activations = buffer->GetPtr<void>();
+
+  if (this->set_workspace_buffer_info_) {
+    this->set_workspace_buffer_info_ = false;
+
+    this->workspace_info_.size = this->max_ws_bytes_ - quant_buffer_size_;
+    this->workspace_info_.workspace = buffer->GetPtr<void>() + quant_buffer_size_;
+    this->workspace_info_.scale_probs = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(this->workspace_info_.workspace), this->moe_workspace_size_);
+    this->workspace_info_.src_to_dest_map = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(this->workspace_info_.scale_probs), this->scale_probabilities_size_);
+    this->workspace_info_.selected_experts = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(this->workspace_info_.src_to_dest_map), this->src_to_dest_map_size_);
+    this->workspace_info_.lora_workspace = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(this->workspace_info_.selected_experts), this->selected_expert_size_);
+  }
+
   if (input_tensors[2].weight_scales && input_tensors[2].input_scales) {
     float* fc1_quant_scale = static_cast<float*>(input_tensors[2].input_scales->GetPtr<void>());
     // convert input to fp8

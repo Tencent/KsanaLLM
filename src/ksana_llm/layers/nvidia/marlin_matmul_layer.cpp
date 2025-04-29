@@ -34,8 +34,6 @@ Status MarlinMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, s
 template <typename T, DataType WT>
 size_t MarlinMatMulLayer<T, WT>::GetWorkSpaceSize() {
   if constexpr (WT == TYPE_I4_GROUP) {
-    size_t max_ws_bytes = 0;
-
     int reduce_n = max_n_;
     int reduce_max_m = GetMarlinReduceMaxM(max_m_, llm_kernels::nvidia::marlin::max_par);
     int workspace_size = (max_n_ / llm_kernels::nvidia::marlin::min_thread_n) * llm_kernels::nvidia::marlin::max_par;
@@ -48,7 +46,10 @@ size_t MarlinMatMulLayer<T, WT>::GetWorkSpaceSize() {
     marlin_input_tmp_offset_ = marlin_workspace_offset_ + marlin_workspace_size_;
     marlin_output_tmp_offset_ = marlin_input_tmp_offset_ + marlin_input_tmp_size_;
 
-    return marlin_workspace_size_ + marlin_input_tmp_size_ + marlin_output_tmp_size_;
+    size_t max_ws_bytes = marlin_workspace_size_ + marlin_input_tmp_size_ + marlin_output_tmp_size_;
+
+    KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for MarlinMatMulLayer", rank_, max_ws_bytes);
+    return max_ws_bytes;
   } else {
     KLLM_THROW(fmt::format("Not supported weight data type: {}. MarlinMatMul only supports TYPE_I4_GROUP.", WT));
   }

@@ -281,18 +281,25 @@ class MatMulLayerFactory {
       std::shared_ptr<BaseLayer> layer = (this->*(it->second))();
       layer->Init(init_params, context_, rank_);
       size_t workspace_size = layer->GetWorkSpaceSize();
-      if (workspace_buffer_ == nullptr && workspace_size > 0) {
-        KLLM_LOG_DEBUG << fmt::format("Create WorkSpace Buffer: {}", workspace_size);
-        workspace_buffer_ = std::shared_ptr<Tensor>(
-            new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
-      } else if (workspace_buffer_ && workspace_buffer_->GetTotalBytes() < workspace_size) {
-        KLLM_LOG_DEBUG << fmt::format("Increase WorkSpace Buffer from: {} to: {}", workspace_buffer_->GetTotalBytes(),
-                                      workspace_size);
-        workspace_buffer_.reset();
-        workspace_buffer_ = std::shared_ptr<Tensor>(
-            new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
+      if (workspace_buffer_ == nullptr) {
+        if (workspace_size > 0) {
+          KLLM_LOG_INFO << fmt::format("Rank[{}] Create WorkSpace Buffer: {}", rank_, workspace_size);
+          workspace_buffer_ = std::shared_ptr<Tensor>(
+              new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
+        } else {
+          KLLM_LOG_INFO << fmt::format("Rank[{}] No need any WorkSpace Buffer", rank_);
+        }
       } else {
-        KLLM_LOG_DEBUG << "WorkSpace Buffer is big enough.";
+        if (workspace_buffer_->GetTotalBytes() < workspace_size) {
+          KLLM_LOG_INFO << fmt::format("Rank[{}] Increase WorkSpace Buffer from: {} to: {}", rank_,
+                                       workspace_buffer_->GetTotalBytes(), workspace_size);
+          workspace_buffer_.reset();
+          workspace_buffer_ = std::shared_ptr<Tensor>(
+              new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
+        } else {
+          KLLM_LOG_INFO << fmt::format("Rank[{}] WorkSpace Buffer {} is big enough", rank_,
+                                       workspace_buffer_->GetTotalBytes());
+        }
       }
       layer->SetWorkSpaceBuffer(workspace_buffer_);
 

@@ -51,70 +51,40 @@ size_t MoeLayer<T>::GetWorkSpaceSize() {
   GetMoeGemmWorkspaceSize<T, T, T>(max_token_num_, expert_num_, expert_hidden_size_, expert_inter_size_, expert_topk_,
                                    tp_size_, rank_, use_lora_, max_ws_bytes_);
   if (use_vllm_moe_) {
+    size_t m = VLLM_FUSED_MOE_CHUNK_SIZE;
     topk_weights_ptr_size = AlignAddress(max_token_num_ * expert_topk_ * sizeof(float));
     topk_ids_ptr_size = AlignAddress(max_token_num_ * expert_topk_ * sizeof(int64_t));
-    size_t m = VLLM_FUSED_MOE_CHUNK_SIZE;
+    max_fused_id_buffer_size = 2 * m * expert_topk_ * sizeof(int32_t);
     intermediate_cache1_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * 2 * sizeof(T));
     intermediate_cache2_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * sizeof(T));
     intermediate_cache3_size = AlignAddress(m * expert_topk_ * expert_hidden_size_ * sizeof(T));
+    intermediate_cache1_and_cache3_size = std::max(intermediate_cache1_size, intermediate_cache3_size);  // 共享
     if (use_fp8_w8a8_) {
       a1_q_size = AlignAddress(m * expert_hidden_size_ * sizeof(char));
-      a2_q_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * 2 * sizeof(char));
+      a2_q_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * sizeof(char));
       a1_scale_size = AlignAddress(m * expert_hidden_size_ / 128 * sizeof(float));
-      a2_scale_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * 2 / 128 * sizeof(float));
+      a2_scale_size = AlignAddress(m * expert_topk_ * expert_inter_size_ / 128 * sizeof(float));
+      a1_and_a2_q_size = std::max(a1_q_size, a2_q_size);              // 共享
+      a1_and_a2_scale_size = std::max(a1_scale_size, a2_scale_size);  // 共享
     }
-    max_fused_id_buffer_size = 2 * m * expert_topk_ * sizeof(int32_t);
-    return topk_weights_ptr_size + topk_ids_ptr_size + intermediate_cache1_size + intermediate_cache2_size +
-           intermediate_cache3_size + a1_q_size + a2_q_size + a1_scale_size + a2_scale_size + max_fused_id_buffer_size;
+    max_ws_bytes_ = topk_weights_ptr_size + topk_ids_ptr_size + max_fused_id_buffer_size +
+                    intermediate_cache1_and_cache3_size + intermediate_cache2_size + a1_and_a2_q_size +
+                    a1_and_a2_scale_size;
   }
+  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for MoeLayer", rank_, max_ws_bytes_);
   return max_ws_bytes_;
 }
 
 template <typename T>
 Status MoeLayer<T>::SetWorkSpaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) {
   workspace_buffer_ = workspace_buffer;
-  size_t scale_probabilities_size = max_token_num_ * expert_num_ * sizeof(float);
-  size_t src_to_dest_map_size = expert_topk_ * max_token_num_ * sizeof(int);
-  size_t selected_expert_size = expert_topk_ * max_token_num_ * sizeof(int);
-  size_t lora_workspace_size = 0;  // NO support for lora
-  size_t moe_workspace_size =
-      max_ws_bytes_ - scale_probabilities_size - src_to_dest_map_size - selected_expert_size - lora_workspace_size;
+  scale_probabilities_size_ = max_token_num_ * expert_num_ * sizeof(float);
+  src_to_dest_map_size_ = expert_topk_ * max_token_num_ * sizeof(int);
+  selected_expert_size_ = expert_topk_ * max_token_num_ * sizeof(int);
+  lora_workspace_size_ = 0;  // NO support for lora
+  moe_workspace_size_ =
+      max_ws_bytes_ - scale_probabilities_size_ - src_to_dest_map_size_ - selected_expert_size_ - lora_workspace_size_;
 
-  void* ws = workspace_buffer_->GetPtr<void>();
-  if (ws) {
-    workspace_info_.size = max_ws_bytes_;
-    workspace_info_.workspace = ws;
-    workspace_info_.scale_probs =
-        llm_kernels::utils::nextWorkspacePtr(reinterpret_cast<int8_t*>(workspace_info_.workspace), moe_workspace_size);
-    workspace_info_.src_to_dest_map = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(workspace_info_.scale_probs), scale_probabilities_size);
-    workspace_info_.selected_experts = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(workspace_info_.src_to_dest_map), src_to_dest_map_size);
-    workspace_info_.lora_workspace = llm_kernels::utils::nextWorkspacePtr(
-        reinterpret_cast<int8_t*>(workspace_info_.selected_experts), selected_expert_size);
-  }
-  if (use_vllm_moe_) {
-    topk_weights_ptr_ = workspace_buffer->GetPtr<void>();
-    topk_ids_ptr_ = topk_weights_ptr_ + topk_weights_ptr_size;
-    intermediate_cache1_ = topk_ids_ptr_ + topk_ids_ptr_size;
-    intermediate_cache2_ = intermediate_cache1_ + intermediate_cache1_size;
-    intermediate_cache3_ = intermediate_cache2_ + intermediate_cache2_size;
-    if (use_fp8_w8a8_) {
-      a1_q_ = intermediate_cache3_ + intermediate_cache3_size;
-      a2_q_ = a1_q_ + a1_q_size;
-      a1_scale_ = a2_q_ + a2_q_size;
-      a2_scale_ = a1_scale_ + a1_scale_size;
-      fused_id_buffer_ = a2_scale_ + a2_scale_size;
-    } else {
-      fused_id_buffer_ = intermediate_cache3_ + intermediate_cache3_size;
-    }
-  }
-  KLLM_LOG_DEBUG << fmt::format("Check workspace buffer address is aligned: {} {} {} {} {} {} {} {} {} {}",
-                                static_cast<void*>(topk_weights_ptr_), static_cast<void*>(topk_ids_ptr_),
-                                static_cast<void*>(intermediate_cache1_), static_cast<void*>(intermediate_cache2_),
-                                static_cast<void*>(intermediate_cache3_), static_cast<void*>(a1_q_),
-                                static_cast<void*>(a2_q_), static_cast<void*>(a1_scale_), static_cast<void*>(a2_scale_),
-                                static_cast<void*>(fused_id_buffer_));
   return Status();
 }
 
@@ -136,6 +106,38 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
   if (use_e_score_correction_bias_) {
     e_score_correction_bias_weight_void = input_tensors[5].GetPtr<void>();
   }
+
+  // SetWorkSpaceBuffer只保证空间足够大，不能保证后续地址不发生改变，要写死就只能在Forward中做
+  if (set_workspace_buffer_info_) {
+    set_workspace_buffer_info_ = false;
+
+    workspace_info_.size = max_ws_bytes_;
+    workspace_info_.workspace = workspace_buffer_->GetPtr<void>();
+    workspace_info_.scale_probs =
+        llm_kernels::utils::nextWorkspacePtr(reinterpret_cast<int8_t*>(workspace_info_.workspace), moe_workspace_size_);
+    workspace_info_.src_to_dest_map = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(workspace_info_.scale_probs), scale_probabilities_size_);
+    workspace_info_.selected_experts = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(workspace_info_.src_to_dest_map), src_to_dest_map_size_);
+    workspace_info_.lora_workspace = llm_kernels::utils::nextWorkspacePtr(
+        reinterpret_cast<int8_t*>(workspace_info_.selected_experts), selected_expert_size_);
+
+    if (use_vllm_moe_) {
+      topk_weights_ptr_ = workspace_buffer_->GetPtr<void>();
+      topk_ids_ptr_ = topk_weights_ptr_ + topk_weights_ptr_size;
+      fused_id_buffer_ = topk_ids_ptr_ + topk_ids_ptr_size;
+      intermediate_cache1_ = fused_id_buffer_ + max_fused_id_buffer_size;
+      intermediate_cache2_ = intermediate_cache1_ + intermediate_cache1_and_cache3_size;
+      intermediate_cache3_ = intermediate_cache1_;  // 共享
+      if (use_fp8_w8a8_) {
+        a1_q_ = intermediate_cache2_ + intermediate_cache2_size;
+        a2_q_ = a1_q_;  // 共享
+        a1_scale_ = a1_q_ + a1_and_a2_q_size;
+        a2_scale_ = a1_scale_;  // 共享
+      }
+    }
+  }
+
   if (use_vllm_moe_) {
     // input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     void* w1_scale = nullptr;

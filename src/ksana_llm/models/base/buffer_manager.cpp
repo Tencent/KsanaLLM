@@ -21,6 +21,7 @@ TensorBuffer* BufferManager::CreateBufferTensor(const std::string& name, const s
   TensorBuffer* buffer_ptr = buffer.get();
   buffer_tensor_heap_.push_back(std::move(buffer));
 
+  KLLM_LOG_INFO << fmt::format("Rank[{}] Create Buffer[{}]: {}", rank_, name, tensor.GetTotalBytes());
   return buffer_ptr;
 }
 

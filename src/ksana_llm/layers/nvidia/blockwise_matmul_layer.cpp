@@ -28,6 +28,7 @@ size_t BlockwiseMatMulLayer<T>::GetWorkSpaceSize() {
   size_t scale_size = max_m_ * DivRoundUp(max_k_, block_size_) * GetTypeSize(TYPE_FP32);
   size_t cutlass_buffer_size = max_m_ * max_k_ * GetTypeSize(TYPE_FP8_E4M3);
   workspace_size_ = input_size + scale_size + cutlass_buffer_size;
+  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for BlockwiseMatMulLayer", rank_, workspace_size_);
   return workspace_size_;
 }
 
