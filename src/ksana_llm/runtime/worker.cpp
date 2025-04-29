@@ -13,15 +13,16 @@
 
 namespace ksana_llm {
 
-Status Worker::Forward(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                       std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
+Status Worker::Forward(size_t schedule_id, std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight,
+                       InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   // TODO(karlluo): confirm redundant usage
   SetDevice(rank_);
   opentelemetry::trace::StartSpanOptions options;
 
-  return model->Forward(weight, forward_reqs, epilogue, run_mode);
+  return model->Forward(schedule_id, weight, forward_reqs, epilogue, run_mode);
 }
 
+// This function is designed to be run by multiple threads in parallel
 void Worker::ThreadLoop() {
   while (running_) {
     WorkerTask task;
@@ -36,7 +37,8 @@ void Worker::ThreadLoop() {
 
     switch (task.type) {
       case WorkerTask::TaskType::kForward: {
-        Status status = Forward(task.model, task.weight, task.stage, *task.forward_reqs, task.epilogue, task.run_mode);
+        Status status = Forward(task.schedule_id, task.model, task.weight, task.stage, *task.forward_reqs,
+                                task.epilogue, task.run_mode);
         task.promise.set_value(status);
         break;
       }
@@ -53,15 +55,16 @@ void Worker::ThreadLoop() {
   }
 }
 
-std::future<Status> Worker::ForwardAsync(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight,
-                                         InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue,
-                                         RunMode run_mode) {
+std::future<Status> Worker::ForwardAsync(size_t schedule_id, std::shared_ptr<BaseModel> model,
+                                         std::shared_ptr<BaseWeight> weight, InferStage stage,
+                                         std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
   std::promise<Status> promise;
   std::future<Status> future = promise.get_future();
 
   WorkerTask task;
   task.type = WorkerTask::TaskType::kForward;
   task.promise = std::move(promise);
+  task.schedule_id = schedule_id;
   task.model = model;
   task.weight = weight;
   task.stage = stage;
@@ -72,7 +75,7 @@ std::future<Status> Worker::ForwardAsync(std::shared_ptr<BaseModel> model, std::
   {
     std::lock_guard<std::mutex> lock(task_mutex_);
     task_queue_.push(std::move(task));
-    task_cv_.notify_one();
+    task_cv_.notify_one();  // Notify one thread is sufficient as we only need one thread to handle this task
   }
 
   return future;
@@ -98,17 +101,17 @@ std::future<Status> Worker::SamplingAsync(std::shared_ptr<Sampler> sampler,
   {
     std::lock_guard<std::mutex> lock(task_mutex_);
     task_queue_.push(std::move(task));
-    task_cv_.notify_one();
+    task_cv_.notify_one();  // Notify one thread is sufficient as we only need one thread to handle this task
   }
 
   return future;
 }
 
-WorkerGroup::WorkerGroup(size_t tensor_parallel_size, std::shared_ptr<Context> context)
+WorkerGroup::WorkerGroup(size_t tensor_parallel_size, size_t pp_batch_num, std::shared_ptr<Context> context)
     : tensor_parallel_size_(tensor_parallel_size) {
   workers_.resize(tensor_parallel_size_);
   for (size_t worker_id = 0; worker_id < tensor_parallel_size_; ++worker_id) {
-    workers_[worker_id].reset(new Worker(worker_id, context));
+    workers_[worker_id].reset(new Worker(worker_id, pp_batch_num, context));
   }
 }
 

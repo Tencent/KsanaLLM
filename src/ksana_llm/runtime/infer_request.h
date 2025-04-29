@@ -42,9 +42,6 @@ class InferRequest {
   // Notify after step finished.
   void NotifyStep();
 
-  // Get logits ptr on every device, that is, output of forward and input of sampling.
-  std::vector<float *> GetLogitsPtr();
-
   // Get addr ptr of blocks.
   std::vector<std::vector<void *>> GetBlockPtrs();
 
@@ -196,7 +193,6 @@ class InferRequest {
 
   // The prefix cache tokens number
   int prefix_cache_len = 0;
-
   // The prefix cache blocks number
   int prefix_cache_blocks_number = 0;
 

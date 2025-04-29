@@ -22,9 +22,8 @@
 
 namespace ksana_llm {
 
-ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config, int tp_num,
-                                                      std::shared_ptr<BatchState> batch_state)
-    : BaseScheduleStrategy(batch_scheduler_config, tp_num, batch_state) {
+ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config, int tp_num)
+    : BaseScheduleStrategy(batch_scheduler_config, tp_num) {
   auto transfer_engine = TransferEngine::GetInstance();
   auto env = Singleton<Environment>::GetInstance();
   env->GetConnectorConfigs(connector_config_);
@@ -894,6 +893,8 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
     std::vector<int64_t> swapin_req_ids;
     Status status = cache_manager_->WaitSwapinRequests(swapin_req_ids, swapin_left_req_num, blocking);
     if (!status.OK()) {
+      KLLM_LOG_DEBUG << "Error MergePendingSwapinRequests WaitSwapinRequests failed. swapin_req_ids:"
+                     << swapin_req_ids << ", info: " << status.GetMessage();
       return status;
     }
 
@@ -937,6 +938,8 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
     std::vector<int64_t> swapout_req_ids;
     Status status = cache_manager_->WaitSwapoutRequests(swapout_req_ids, swapout_left_req_num, blocking);
     if (!status.OK()) {
+      KLLM_LOG_DEBUG << "Error MergePendingSwapoutRequests WaitSwapoutRequests failed. swapout_req_ids:"
+                     << swapout_req_ids << ", info: " << status.GetMessage();
       return status;
     }
 

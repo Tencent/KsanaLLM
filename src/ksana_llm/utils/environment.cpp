@@ -438,6 +438,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_step_tokens", 4096);
   batch_scheduler_config_.max_batch_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_batch_size", 128);
+  batch_scheduler_config_.max_pp_batch_num =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_pp_batch_num", 1);
   batch_scheduler_config_.swapout_block_threshold =
       yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.batch_scheduler.swapout_block_threshold", 1.0);
   batch_scheduler_config_.swapin_block_threshold =
@@ -833,6 +835,7 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
       std::max(batch_scheduler_config_.max_step_tokens, model_config.max_token_num + 1);
   model_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
   model_config.max_batch_size = batch_scheduler_config_.max_batch_size;
+  model_config.max_pp_batch_num = batch_scheduler_config_.max_pp_batch_num;
   model_config.max_scheduler_token_num = batch_scheduler_config_.max_step_tokens;
   model_config.k_scales = std::vector<float>(model_config.num_layer + model_config.num_nextn_predict_layers,
                                              1.0f);  // default k scale value

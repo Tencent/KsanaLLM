@@ -138,8 +138,6 @@ std::vector<int> InferRequest::GetVerifiedTokens() {
   return tokens;
 }
 
-std::vector<float *> InferRequest::GetLogitsPtr() { return model_instance->GetLogitsPtr(); }
-
 std::vector<std::vector<void *>> InferRequest::GetBlockPtrs() {
   std::vector<std::vector<void *>> block_ptrs;
   for (size_t rank = 0; rank < kv_cache_blocks.size(); ++rank) {

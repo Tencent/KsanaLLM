@@ -36,8 +36,9 @@ class ContinuousBatchingTest : public testing::Test {
     constexpr int kTpNum = 2;
     BatchSchedulerConfig batch_scheduler_config;
     batch_scheduler_config.split_fuse_token_num = 256;
-    continuous_batching_strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(
-        batch_scheduler_config, kTpNum, std::make_shared<BatchState>(batch_scheduler_config));
+    continuous_batching_strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, kTpNum);
+    size_t pp_batch_idx = 0;
+    continuous_batching_strategy_->SetBatchState(std::make_shared<BatchState>(pp_batch_idx, batch_scheduler_config));
 
     BlockAllocatorGroupConfig group_1_config;
     group_1_config.devices = {0, 1};

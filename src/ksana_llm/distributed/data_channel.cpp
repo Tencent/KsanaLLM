@@ -167,6 +167,8 @@ Status DataChannel::ProcessHostToDeviceLoop() {
     HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
 
     hidden_unit_buffer_pool_->ConvertHostBufferToDevice(hidden_unit_dev, hidden_unit_host);
+    KLLM_LOG_DEBUG << "DataChannel::ProcessHostToDeviceLoop. schedule_id=" << hidden_unit_dev->schedule_id
+                   << ", hidden_unit_dev=" << hidden_unit_dev;
     hidden_unit_buffer_pool_->PutToDeviceRecvQueue(hidden_unit_dev);
 
     // Free host packet.
@@ -202,12 +204,15 @@ Status DataChannel::ProcessSendPacketLoop() {
     std::string downstream_host = pipeline_config.downstream_host;
     uint16_t downstream_port = pipeline_config.downstream_port;
 
-    KLLM_LOG_DEBUG << "DataChannel::ProcessSendPacketLoop send hidden_unit to downstream worker.";
+    KLLM_LOG_DEBUG << "DataChannel::ProcessSendPacketLoop send hidden_unit to downstream worker. schedule_id="
+                   << hidden_unit->schedule_id;
     Status status = client_raw_socket_->Send({downstream_host, downstream_port}, packet);
 
     if (!status.OK()) {
-      KLLM_LOG_ERROR << "DataChannel process send packet loop error, send packet failed, info:" << status.GetMessage();
+      KLLM_LOG_ERROR << "DataChannel process send packet loop error, send packet failed. schedule_id="
+                     << hidden_unit->schedule_id << ", info:" << status.GetMessage();
     }
+    KLLM_LOG_DEBUG << "DataChannel::ProcessSendPacketLoop send success. schedule_id=" << hidden_unit->schedule_id;
 
     // Resue the packet buffer
     hidden_unit_buffer_pool_->FreeHostBuffer(packet);

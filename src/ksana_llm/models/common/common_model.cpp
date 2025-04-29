@@ -49,7 +49,27 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   model_run_config_.return_hidden_states =
       pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer);
 
-  forwarding_context_.Init(context_, rank_, model_config_, pipeline_config_, GetBufferManager(), GetPerfProfiler());
+  model_buffers_.Init(context_, rank_, model_config_, model_run_config_.return_hidden_states, GetBufferManager());
+
+  // Initialize the buffer of forwarding contexts based on max_pp_batch_num
+  size_t forwarding_context_buffer_size = model_config_.max_pp_batch_num > 0 ? model_config_.max_pp_batch_num : 1;
+  // Clear any existing contexts in the buffer
+  {
+    std::lock_guard<std::mutex> lock(forwarding_context_mutex_);
+    forwarding_context_buffer_.clear();
+    schedule_to_context_map_.clear();
+
+    // Initialize all forwarding contexts in the buffer
+    forwarding_context_buffer_.reserve(forwarding_context_buffer_size);
+    for (size_t i = 0; i < forwarding_context_buffer_size; ++i) {
+      auto forwarding_context = std::make_unique<ForwardingContext<T>>();
+      forwarding_context->Init(context_, rank_, model_config_, pipeline_config_, model_buffers_.buffers_.get(),
+                               GetBufferManager(), GetPerfProfiler());
+      forwarding_context_buffer_.push_back(std::move(forwarding_context));
+    }
+
+    KLLM_LOG_DEBUG << "Initialized forwarding context buffer with " << forwarding_context_buffer_size << " contexts";
+  }
 
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
@@ -94,10 +114,11 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 #endif
 
   if (Singleton<Environment>::GetInstance()->EmbedTokensUseCpu()) {
-    cpu_input_tokens_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, forwarding_context_.model_input_->input_ids.dtype,
-                                      forwarding_context_.model_input_->input_ids.shape, rank_);
-    cpu_tokens_emb_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, forwarding_context_.model_input_->input_ids.dtype,
-                                    {forwarding_context_.model_input_->input_ids.shape[0] * hidden_units}, rank_);
+    DataType input_data_type = TYPE_INT32;
+    size_t max_token_num = model_config_.max_scheduler_token_num;
+    cpu_input_tokens_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num}, rank_);
+    cpu_tokens_emb_tensor_ =
+        Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num * hidden_units}, rank_);
   }
 
   KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
@@ -112,9 +133,8 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
                 3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
   }
   bool reuse_prefix_config = prefix_caching_enabled_ || speculative_decoding_enabled_;
-  model_creation_config.Init(model_config_, forwarding_context_.GetCosSinCacheTensor(),
-                             model_run_config_.position_encoding, reuse_prefix_config, layer_num_on_node_,
-                             mrotary_section_tensor_.GetPtr<const int>());
+  model_creation_config.Init(model_config_, model_buffers_.cos_sin_cache_tensor_, model_run_config_.position_encoding,
+                             reuse_prefix_config, layer_num_on_node_, mrotary_section_tensor_.GetPtr<const int>());
 
   // create matmul layer
   CreateLayers(layer_creation_context_, model_creation_config);
@@ -130,9 +150,10 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 }
 
 template <typename T>
-float* CommonModel<T>::GetLogitsPtr() {
+float* CommonModel<T>::GetLogitsPtr(size_t schedule_id) {
   SetDevice(rank_);
-  return ((Tensor)forwarding_context_.model_output_->logits_tensor).GetPtr<float>();
+  ForwardingContext<T>* forwarding_context = GetForwardingContext(schedule_id);
+  return ((Tensor)forwarding_context->model_output_->logits_tensor).GetPtr<float>();
 }
 
 template <typename T>
@@ -232,7 +253,7 @@ bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, T
 template <typename T>
 std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBufferRef(ForwardingContext<T>& forwarding_context) {
   if (context_->IsStandalone()) {
-    return forwarding_context.GetResidualBuffer();
+    return model_buffers_.local_residual_buffer_tensors_;
   }
 
 #ifdef ENABLE_ACL
@@ -289,6 +310,60 @@ std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& f
 }
 
 template <typename T>
+Status CommonModel<T>::AllocResources(size_t schedule_id) {
+  std::lock_guard<std::mutex> lock(forwarding_context_mutex_);
+
+  // Check if this schedule_id already has an allocated context
+  if (schedule_to_context_map_.find(schedule_id) != schedule_to_context_map_.end()) {
+    KLLM_LOG_DEBUG << "ForwardingContext for schedule_id " << schedule_id << " already allocated";
+    return Status();
+  }
+
+  // Find an available context in the buffer
+  for (size_t i = 0; i < forwarding_context_buffer_.size(); ++i) {
+    // Check if this context is not assigned to any schedule_id
+    bool is_assigned = false;
+    for (const auto& pair : schedule_to_context_map_) {
+      if (pair.second == i) {
+        is_assigned = true;
+        break;
+      }
+    }
+
+    if (!is_assigned) {
+      // Assign this context to the schedule_id
+      schedule_to_context_map_[schedule_id] = i;
+      forwarding_context_buffer_[i]->schedule_id = schedule_id;
+
+      KLLM_LOG_DEBUG << "Allocated ForwardingContext at index " << i << " for schedule_id " << schedule_id;
+      return Status();
+    }
+  }
+
+  // If we get here, all contexts are assigned
+  KLLM_LOG_ERROR << "No available ForwardingContext for schedule_id " << schedule_id;
+  return Status(RET_RUNTIME_FAILED, "No available ForwardingContext");
+}
+
+template <typename T>
+Status CommonModel<T>::FreeResources(size_t schedule_id) {
+  std::lock_guard<std::mutex> lock(forwarding_context_mutex_);
+
+  // Check if this schedule_id has an allocated context
+  auto it = schedule_to_context_map_.find(schedule_id);
+  if (it == schedule_to_context_map_.end()) {
+    KLLM_LOG_ERROR << "No ForwardingContext found for schedule_id " << schedule_id;
+    return Status(RET_RUNTIME_FAILED, "No ForwardingContext found for schedule_id");
+  }
+
+  // Remove the context from the map
+  schedule_to_context_map_.erase(it);
+
+  KLLM_LOG_DEBUG << "Freed ForwardingContext for schedule_id " << schedule_id;
+  return Status();
+}
+
+template <typename T>
 void CommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer,
                                          ForwardingContext<T>& forwarding_context) {
   // Copy to hidden_unit_buffer if not standalone.
@@ -301,26 +376,41 @@ void CommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer,
 }
 
 template <typename T>
-Status CommonModel<T>::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+ForwardingContext<T>* CommonModel<T>::GetForwardingContext(size_t schedule_id) {
+  {
+    std::lock_guard<std::mutex> lock(forwarding_context_mutex_);
+    auto it = schedule_to_context_map_.find(schedule_id);
+    if (it == schedule_to_context_map_.end()) {
+      KLLM_LOG_ERROR << "No ForwardingContext found for schedule_id " << schedule_id;
+      return nullptr;
+    }
+    return forwarding_context_buffer_[it->second].get();
+  }
+}
+
+template <typename T>
+Status CommonModel<T>::Forward(size_t schedule_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
-  forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
+  // Get the forwarding context for this schedule_id
+  ForwardingContext<T>* forwarding_context = GetForwardingContext(schedule_id);
+
+  forwarding_context->UpdateBeforeForward(forward_reqs, run_mode);
 
   // Set shape and type of hidden unit.
-  SetHiddenUnitMeta({forwarding_context_.model_input_->input_ids.shape[0], model_config_.hidden_units},
+  SetHiddenUnitMeta({forwarding_context->model_input_->input_ids.shape[0], model_config_.hidden_units},
                     model_config_.weight_data_type);
 
   if (!epilogue || run_mode == RunMode::kNextN) {
     if (context_->IsChief()) {
-      LookupEmbedding(forwarding_context_, base_weight, forward_reqs);
+      LookupEmbedding(*forwarding_context, base_weight, forward_reqs);
     }
-    LayerForward(forwarding_context_, run_mode);
+    LayerForward(*forwarding_context, run_mode);
   }
 
   // Invode lm head only in standalone mode.
   if (context_->IsStandalone() || epilogue) {
-    LmHead(forwarding_context_, base_weight, forward_reqs, run_mode);
+    LmHead(*forwarding_context, base_weight, forward_reqs, run_mode);
   }
-
   return Status();
 }
 

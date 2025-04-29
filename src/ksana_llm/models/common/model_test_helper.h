@@ -30,12 +30,15 @@ class FakeModel {
     buffer_mgr_.SetRank(rank_);
     perf_profiler_.SetRank(rank_);
 
-    forwarding_context_.Init(context, rank, model_config, pipeline_config, &buffer_mgr_, &perf_profiler_);
+    bool return_hidden_states = pipeline_config.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer);
+    buffers_.Init(context_, rank_, model_config, return_hidden_states, &buffer_mgr_);
+    forwarding_context_.Init(context, rank, model_config, pipeline_config, buffers_.buffers_.get(), &buffer_mgr_,
+                             &perf_profiler_);
     // Initialize instances for each layer.
     layer_creation_context_.Init(base_weight, shared_matmul_workspace_buffer_, context, rank, pipeline_config,
                                  model_config, &buffer_mgr_);
 
-    Tensor& residual_buffer_tensor = forwarding_context_.GetResidualBuffer()[0];
+    Tensor& residual_buffer_tensor = buffers_.local_residual_buffer_tensors_[0];
     host_residual_buffer_tensor_ =
         Tensor(MemoryLocation::LOCATION_HOST, residual_buffer_tensor.dtype, residual_buffer_tensor.shape, rank_);
     TensorBuffer* residual_fp32_buffer =
@@ -54,9 +57,8 @@ class FakeModel {
       MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config.rope_scaling_factor_config.mrope_section.data(),
                   3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
     }
-    model_creation_config.Init(model_config, forwarding_context_.GetCosSinCacheTensor(),
-                               model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,
-                               mrotary_section_tensor_.GetPtr<const int>());
+    model_creation_config.Init(model_config, buffers_.cos_sin_cache_tensor_, model_run_config.position_encoding,
+                               reuse_prefix_config, layer_num_on_node, mrotary_section_tensor_.GetPtr<const int>());
 
     model_->CreateLayers(layer_creation_context_, model_creation_config);
 
@@ -69,16 +71,16 @@ class FakeModel {
   Status Forward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode = RunMode::kMain) {
     forwarding_context_.UpdateBeforeForward(forward_reqs, run_mode);
     LookupEmbedding();
-    model_->Forward(forwarding_context_.GetResidualBuffer(), forwarding_context_);
+    model_->Forward(buffers_.local_residual_buffer_tensors_, forwarding_context_);
     forwarding_context_.UpdateAfterForward(forward_reqs);
     return Status();
   }
 
   Status GetOutputToCPU(std::vector<float>& cpu_fp32_data) {
-    cpu_fp32_data.resize(forwarding_context_.GetResidualBuffer()[0].GetElementNumber());
-    STATUS_CHECK_RETURN(
-        cast_layer_->Forward({forwarding_context_.GetResidualBuffer()[0], forwarding_context_.attn_ctx_.forward_shape},
-                             residual_fp32_buffer_));
+    auto& residula_buffer_tensor = buffers_.local_residual_buffer_tensors_[0];
+    cpu_fp32_data.resize(residula_buffer_tensor.GetElementNumber());
+    STATUS_CHECK_RETURN(cast_layer_->Forward({residula_buffer_tensor, forwarding_context_.attn_ctx_.forward_shape},
+                                             residual_fp32_buffer_));
     DeviceSynchronize();
     Memcpy(cpu_fp32_data.data(), residual_fp32_buffer_[0].template GetPtr<void>(),
            sizeof(float) * residual_fp32_buffer_[0].GetElementNumber(), MEMCPY_DEVICE_TO_HOST);
@@ -120,7 +122,7 @@ class FakeModel {
 
     FakeEmbeddingResults(input_ids_cpu, residual_buffer_vector, head_num_, size_per_head_);
 
-    Tensor& gpu_tensor = forwarding_context_.GetResidualBuffer()[0];
+    Tensor& gpu_tensor = buffers_.local_residual_buffer_tensors_[0];
     gpu_tensor.shape = {input_ids_num, head_num_ * size_per_head_};
     host_residual_buffer_tensor_.shape = gpu_tensor.shape;
     CopyVectorToHostTensor(host_residual_buffer_tensor_, host_residual_buffer_tensor_.dtype, residual_buffer_vector);
@@ -136,6 +138,7 @@ class FakeModel {
 
   LayerCreationContext<T> layer_creation_context_;
 
+  ModelBuffers buffers_;
   ForwardingContext<T> forwarding_context_;
   std::shared_ptr<Tensor> shared_matmul_workspace_buffer_ = nullptr;
 

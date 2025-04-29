@@ -16,13 +16,15 @@
 #include "ksana_llm/runtime/sampling_request.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/transfer/transfer_engine.h"
+#include "ksana_llm/utils/critical_zone.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/status.h"
 
 namespace ksana_llm {
 LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::shared_ptr<Context> context)
     : context_(context) {
-  worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(), context_);
+  worker_group_ = std::make_shared<WorkerGroup>(context_->GetTensorParallelSize(),
+                                                batch_scheduler_config.max_pp_batch_num, context_);
 
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     samplers_.push_back(std::make_shared<Sampler>(batch_scheduler_config, worker_id, context_));
@@ -53,7 +55,7 @@ static std::unordered_map<InferStage, InferStage> kGroupStageMap = {
 #endif
 
 void LlmRuntime::BuildForwardRequests(
-    std::vector<std::shared_ptr<InferRequest>>& reqs,
+    size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs) {
   int logits_offset = 0;
   for (auto& req_ptr : reqs) {
@@ -74,7 +76,7 @@ void LlmRuntime::BuildForwardRequests(
 
     ForwardRequest forward_req;
     BuildForwardRequestFromInferRequest(forward_req, req_ptr, req_ptr->model_instance->GetLayerNum(),
-                                        req_ptr->GetLogitsPtr());
+                                        key->GetLogitsPtr(schedule_id));
     grouped_reqs[key][grouped_stage].push_back(forward_req);
   }
 }
@@ -220,13 +222,14 @@ void LlmRuntime::BuildATBKVCacheBlkIds(uint32_t layer_num, const std::vector<std
 #endif
 
 Status LlmRuntime::RunSerially(
+    size_t schedule_id,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs,
     bool epilogue, RunMode run_mode) {
   Status result_status = Status();
   for (auto& [model_inst, stage_vec_reqs] : grouped_reqs) {
     for (auto& [stage, vec_req] : stage_vec_reqs) {
       std::vector<std::future<Status>> inst_results =
-          model_inst->ForwardAsync(worker_group_, stage, vec_req, epilogue, run_mode);
+          model_inst->ForwardAsync(schedule_id, worker_group_, stage, vec_req, epilogue, run_mode);
       for (auto& worker_result : inst_results) {
         Status status = worker_result.get();
         if (!status.OK()) {
@@ -256,31 +259,33 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<T>>& reqs) {
   });
 }
 
-Status LlmRuntime::Forward(std::vector<std::shared_ptr<InferRequest>>& reqs, bool epilogue, RunMode run_mode) {
+Status LlmRuntime::Forward(size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs, bool epilogue,
+                           RunMode run_mode) {
   std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
-  BuildForwardRequests(reqs, grouped_reqs);
-  return AuxForward(grouped_reqs, epilogue, run_mode);
+  BuildForwardRequests(schedule_id, reqs, grouped_reqs);
+  return AuxForward(schedule_id, grouped_reqs, epilogue, run_mode);
 }
 
-Status LlmRuntime::Forward(std::vector<std::shared_ptr<WorkerInferRequest>>& reqs, bool epilogue) {
+Status LlmRuntime::Forward(size_t schedule_id, std::vector<std::shared_ptr<WorkerInferRequest>>& reqs, bool epilogue) {
   std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
   BuildForwardRequests(reqs, grouped_reqs);
-  return AuxForward(grouped_reqs, epilogue);
+  return AuxForward(schedule_id, grouped_reqs, epilogue);
 }
 
 Status LlmRuntime::AuxForward(
+    size_t schedule_id,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs,
     bool epilogue, RunMode run_mode) {
   // context decode and decode run serially in single thread
   if (context_->IsRunContextDecodeAndDecodeSerially()) {
     // Wait all instances done and check status.
-    return RunSerially(grouped_reqs, epilogue, run_mode);
+    return RunSerially(schedule_id, grouped_reqs, epilogue, run_mode);
   }
 
   std::vector<std::vector<std::future<Status>>> results;
   for (auto& [model_inst, stage_vec_reqs] : grouped_reqs) {
     for (auto& [stage, vec_req] : stage_vec_reqs) {
-      results.push_back(model_inst->ForwardAsync(worker_group_, stage, vec_req, epilogue, run_mode));
+      results.push_back(model_inst->ForwardAsync(schedule_id, worker_group_, stage, vec_req, epilogue, run_mode));
     }
   }
 
@@ -298,7 +303,7 @@ Status LlmRuntime::AuxForward(
   return result_status;
 }
 
-void LlmRuntime::BuildSamplingRequest(std::vector<std::shared_ptr<InferRequest>>& reqs,
+void LlmRuntime::BuildSamplingRequest(size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs,
                                       std::vector<SamplingRequest>& sampling_reqs) {
   for (std::shared_ptr<InferRequest> req_ptr : reqs) {
     SamplingRequest sampling_req;
@@ -313,7 +318,7 @@ void LlmRuntime::BuildSamplingRequest(std::vector<std::shared_ptr<InferRequest>>
     sampling_req.request_target = &(req_ptr->request_target);
     sampling_req.logprobs = &(req_ptr->logprobs);
     sampling_req.logits_offset = req_ptr->logits_offset;
-    sampling_req.logits_buf = req_ptr->GetLogitsPtr();
+    sampling_req.logits_buf = req_ptr->model_instance->GetLogitsPtr(schedule_id);
     sampling_req.sampling_config = &(req_ptr->sampling_config);
     sampling_req.req_group = &(req_ptr->req_group);
     sampling_req.req_ctx = req_ptr->req_ctx;
@@ -329,9 +334,9 @@ void LlmRuntime::BuildSamplingRequest(std::vector<std::shared_ptr<InferRequest>>
   }
 }
 
-Status LlmRuntime::Sampling(std::vector<std::shared_ptr<InferRequest>>& reqs) {
+Status LlmRuntime::Sampling(size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs) {
   std::vector<SamplingRequest> sampling_reqs;
-  BuildSamplingRequest(reqs, sampling_reqs);
+  BuildSamplingRequest(schedule_id, reqs, sampling_reqs);
 
   std::vector<std::future<Status>> results;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
@@ -396,7 +401,8 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
   TransferEngine::GetInstance()->Send(reqs_tokens);
 }
 
-Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, const bool epilogue) {
+Status LlmRuntime::MTPForward(size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs,
+                              const bool epilogue) {
   if (!mtp_forward_ || !context_->IsChief()) {
     return Status();
   }
@@ -437,8 +443,8 @@ Status LlmRuntime::MTPForward(std::vector<std::shared_ptr<InferRequest>>& reqs, 
   }
 
   ReorderInferRequests(mtp_reqs);
-  Forward(mtp_reqs, epilogue, RunMode::kNextN);
-  Sampling(mtp_reqs);
+  Forward(schedule_id, mtp_reqs, epilogue, RunMode::kNextN);
+  Sampling(schedule_id, mtp_reqs);
 
   for (size_t i = 0; i < mtp_reqs.size(); ++i) {
     auto& req = mtp_reqs[i];
@@ -471,63 +477,93 @@ void LlmRuntime::GenerateDraftToken(std::vector<std::shared_ptr<InferRequest>>& 
 }
 
 Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
-  KLLM_LOG_DEBUG << "llm runtime step invoked.";
-
   if (context_->IsChief()) {
-    ReorderInferRequests(schedule_output->running_reqs);
-  } else {
-    ReorderInferRequests(schedule_output->worker_running_reqs);
+    return StepOnChief(schedule_output, epilogue);
   }
+  return StepOnWorker(schedule_output, epilogue);
+}
+
+Status LlmRuntime::StepOnChief(ScheduleOutput* schedule_output, bool epilogue) {
+  KLLM_LOG_DEBUG << "Enter llm runtime StepOnChief. schedule_id=" << schedule_output->schedule_id
+                 << ", epilogue=" << epilogue;
+
+  std::shared_ptr<ModelInstance> model_instance = schedule_output->running_reqs[0]->model_instance;
+  ReorderInferRequests(schedule_output->running_reqs);
 
   if (!epilogue) {
-    if (!context_->IsChief()) {
-      if (!schedule_output->swapout_req_block_ids.empty()) {
-        for (auto it = schedule_output->swapout_req_block_ids.begin();
-             it != schedule_output->swapout_req_block_ids.end(); ++it) {
-          KLLM_LOG_DEBUG << "Swapout req " << it->first << ", block num:" << it->second.size();
-          Status status = cache_manager_->SwapoutRequestMemoryBlockAsync(it->first, it->second);
-          if (!status.OK()) {
-            return status;
-          }
-        }
-      }
-
-      if (!schedule_output->swapin_req_block_ids.empty()) {
-        for (auto it = schedule_output->swapin_req_block_ids.begin(); it != schedule_output->swapin_req_block_ids.end();
-             ++it) {
-          KLLM_LOG_DEBUG << "Swapin req " << it->first << ", block num:" << it->second.size();
-          Status status = cache_manager_->SwapinRequestMemoryBlockAsync(it->first, it->second);
-          if (!status.OK()) {
-            return status;
-          }
-        }
-      }
-
-      // For worker, Waiting necessary swappiness finished.
-      // Must invoked after SwapxxxRequestMemoryBlockAsync,
-      // because we may need swap and wait same block id in one step.
-      KLLM_LOG_DEBUG << "Wait swapout reqs finish, size:" << schedule_output->merged_swapout_req_ids.size();
-      cache_manager_->WaitSwapoutRequestMemoryBlock(schedule_output->merged_swapout_req_ids);
-
-      KLLM_LOG_DEBUG << "Wait swapin reqs finish, size:" << schedule_output->merged_swapin_req_ids.size();
-      cache_manager_->WaitSwapinRequestMemoryBlock(schedule_output->merged_swapin_req_ids);
-    }
+    // Alloc resources before forwarding
+    KLLM_LOG_DEBUG << "Start EnterDeviceComputingCriticalZone. schedule_id=" << schedule_output->schedule_id;
+    EnterDeviceComputingCriticalZone();
+    KLLM_LOG_DEBUG << "EnterDeviceComputingCriticalZone success. schedule_id=" << schedule_output->schedule_id;
+    model_instance->AllocResources(schedule_output->schedule_id);
   }
 
   // Inference forward.
-  if (context_->IsChief()) {
-    Forward(schedule_output->running_reqs, epilogue);
-  } else {
-    Forward(schedule_output->worker_running_reqs, epilogue);
+  Forward(schedule_output->schedule_id, schedule_output->running_reqs, epilogue);
+
+  // Sampling only in standalone mode or epilogue=true in distributed mode
+  if (context_->IsStandalone() || epilogue) {
+    Sampling(schedule_output->schedule_id, schedule_output->running_reqs);
+    DraftTokenFilter(schedule_output->running_reqs);
+    MTPForward(schedule_output->schedule_id, schedule_output->running_reqs, epilogue);
+    GenerateDraftToken(schedule_output->running_reqs);
+
+    // Forwarding finished, free resources.
+    model_instance->FreeResources(schedule_output->schedule_id);
+    LeaveDeviceComputingCriticalZone();
+    KLLM_LOG_DEBUG << "LeaveDeviceComputingCriticalZone. schedule_id=" << schedule_output->schedule_id;
+  }
+  KLLM_LOG_DEBUG << "Leave llm runtime StepOnChief. schedule_id=" << schedule_output->schedule_id
+                 << ", epilogue=" << epilogue;
+  return Status();
+}
+
+Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) {
+  KLLM_LOG_DEBUG << "llm runtime StepOnWorker invoked.";
+  EnterDeviceComputingCriticalZone();
+  // Worker always pass result to next step
+  KLLM_CHECK(epilogue == false);
+
+  ReorderInferRequests(schedule_output->worker_running_reqs);
+
+  if (!schedule_output->swapout_req_block_ids.empty()) {
+    for (auto it = schedule_output->swapout_req_block_ids.begin(); it != schedule_output->swapout_req_block_ids.end();
+         ++it) {
+      KLLM_LOG_DEBUG << "Swapout req " << it->first << ", block num:" << it->second.size();
+      Status status = cache_manager_->SwapoutRequestMemoryBlockAsync(it->first, it->second);
+      if (!status.OK()) {
+        return status;
+      }
+    }
   }
 
-  // Sampling only in standalone mode.
-  if (context_->IsStandalone() || epilogue) {
-    Sampling(schedule_output->running_reqs);
-    DraftTokenFilter(schedule_output->running_reqs);
-    MTPForward(schedule_output->running_reqs, epilogue);
-    GenerateDraftToken(schedule_output->running_reqs);
+  if (!schedule_output->swapin_req_block_ids.empty()) {
+    for (auto it = schedule_output->swapin_req_block_ids.begin(); it != schedule_output->swapin_req_block_ids.end();
+         ++it) {
+      KLLM_LOG_DEBUG << "Swapin req " << it->first << ", block num:" << it->second.size();
+      Status status = cache_manager_->SwapinRequestMemoryBlockAsync(it->first, it->second);
+      if (!status.OK()) {
+        return status;
+      }
+    }
   }
+
+  // For worker, Waiting necessary swappiness finished.
+  // Must invoked after SwapxxxRequestMemoryBlockAsync,
+  // because we may need swap and wait same block id in one step.
+  KLLM_LOG_DEBUG << "Wait swapout reqs finish, size:" << schedule_output->merged_swapout_req_ids.size();
+  cache_manager_->WaitSwapoutRequestMemoryBlock(schedule_output->merged_swapout_req_ids);
+
+  KLLM_LOG_DEBUG << "Wait swapin reqs finish, size:" << schedule_output->merged_swapin_req_ids.size();
+  cache_manager_->WaitSwapinRequestMemoryBlock(schedule_output->merged_swapin_req_ids);
+
+  std::shared_ptr<ModelInstance> model_instance = schedule_output->worker_running_reqs[0]->model_instance;
+
+  // Inference forward.
+  model_instance->AllocResources(schedule_output->schedule_id);
+  Forward(schedule_output->schedule_id, schedule_output->worker_running_reqs, epilogue);
+  model_instance->FreeResources(schedule_output->schedule_id);
+  LeaveDeviceComputingCriticalZone();
 
   return Status();
 }

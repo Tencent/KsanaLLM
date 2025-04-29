@@ -21,9 +21,17 @@
 
 namespace ksana_llm {
 
-BatchManager::BatchManager(std::shared_ptr<Context> context) {
+BatchManager::BatchManager(std::shared_ptr<Context> context, size_t max_pp_batch_num) {
   context_ = context;
   queue_waiter_ = std::make_shared<Waiter>(1);
+
+  // Check that max_pp_batch_num is not zero
+  if (max_pp_batch_num == 0) {
+    KLLM_LOG_WARNING << "max_pp_batch_num cannot be 0, setting to default value of 1";
+    max_pp_batch_num_ = 1;
+  } else {
+    max_pp_batch_num_ = max_pp_batch_num;
+  }
 }
 
 Status BatchManager::RegisterModelInstance(const std::shared_ptr<ModelInstance> &model_instance) {
@@ -110,119 +118,68 @@ Status BatchManager::Enqueue(std::shared_ptr<Request> &req) {
 
 Status BatchManager::WaitAllDone() { return Status(); }
 
-Status BatchManager::MainProcess() {
+Status BatchManager::MainProcess(size_t pp_batch_idx) {
   // Get block related information from device 0.
   // All devices have the same number of blocks.
   SetDevice(0);
-
+  static time_t last_end_time_ms = ProfileTimer::GetCurrentTimeInMs();
   while (!terminated_) {
-    std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule();
+    std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule(pp_batch_idx);
     ScheduleOutput schedule_output = MergeScheduleOutputGroup(schedule_output_group);
+    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", RunningSize=" << schedule_output.running_reqs.size();
     if (schedule_output_group->RunningSize() == 0) {
-      if (batch_scheduler_->IsIdle()) {
+      if (batch_scheduler_->IsIdle() && !terminated_) {
         queue_waiter_->Wait();
         queue_waiter_->Reset(1);
+      } else {
+        KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << " not idle, sleep 1s";
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
       continue;
     }
+    schedule_output.schedule_id = pp_batch_idx;
+    time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
 
-#ifdef ENABLE_RECORD_EVENT
-    // Cache some request info because they may be changed in Step()
-    std::unordered_map<uint64_t, std::pair<std::string, TraceEventType>> req_infos;
-    time_t start_time_ns = ProfileTimer::GetCurrentTimeInNs();
-    uint64_t forward_token_num = 0;  // number of tokens computed in this step
-    uint64_t input_token_num = 0;    // number of tokens may consume kv-cache
-    for (auto &req : schedule_output.running_reqs) {
-      input_token_num += req->output_tokens.size();
-      // number of tokens computed in this step for current request
-      int token_num =
-          (req->infer_stage == InferStage::STAGE_CONTEXT) ? (req->output_tokens.size() - req->prefix_cache_len) : 1;
-      forward_token_num += token_num;
-      std::string name = ((req->infer_stage == InferStage::STAGE_CONTEXT) ? "P" : "D") + std::to_string(token_num);
-      TraceEventType type =
-          req->infer_stage == InferStage::STAGE_CONTEXT ? TraceEventType::Prefill : TraceEventType::Decode;
-      req_infos[req->req_id] = std::make_pair(name, type);
+    // Send schedule result to all workers if in distributed mode and init hidden unit buffer.
+    if (!context_->IsStandalone()) {
+      KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output.schedule_id << " to all workers.";
+      BroadcastScheduleOutput(&schedule_output);
+      InitHiddenUnits(schedule_output.schedule_id);
     }
 
-    RECORD_TRACE_EVENT(std::to_string(input_token_num), TraceEventType::InputTokenNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_INPUT_TOKEN_NUM, TraceEventPhase::Begin, start_time_ns);
-    RECORD_TRACE_EVENT(std::to_string(forward_token_num), TraceEventType::ForwardTokenNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_FORWARD_TOKEN_NUM, TraceEventPhase::Begin, start_time_ns);
-
-    for (auto &req : schedule_output.running_reqs) {
-      RECORD_TRACE_EVENT(req_infos[req->req_id].first, req_infos[req->req_id].second, std::to_string(req->req_id),
-                         TRACE_THREAD_NAME_PREFILL_DECODE, TraceEventPhase::Begin, start_time_ns);
+    Status status = llm_runtime_->Step(&schedule_output, false);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << status.ToString();
     }
-#endif
 
-    {
-      schedule_output.schedule_id = DEFAULT_SCHEDULE_ID;
-      // Send schedule result to all workers if in distributed mode.
-      if (!context_->IsStandalone()) {
-        KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output.schedule_id << " to all workers.";
-        BroadcastScheduleOutput(&schedule_output);
+    time_t middle_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", RunningSize=" << schedule_output.running_reqs.size()
+                   << ", first step cost " << (middle_time_ms - start_time_ms) << "ms";
 
-        // Use a fixed hidden unit buffer with schedule_id from schedule_output.
-        InitHiddenUnits(schedule_output.schedule_id);
-      }
+    // Wait until last worker done.
+    if (!context_->IsStandalone()) {
+      SendHiddenUnits(schedule_output.schedule_id);
 
-      Status status = llm_runtime_->Step(&schedule_output, false);
+      // lm head & sampling
+      ResetReceiveWaiter();
+      status = llm_runtime_->Step(&schedule_output, true);
       if (!status.OK()) {
         KLLM_LOG_ERROR << status.ToString();
       }
-
-      // Wait until last worker done.
-      if (!context_->IsStandalone()) {
-        SendHiddenUnits(schedule_output.schedule_id);
-        FreeHiddenUnits(schedule_output.schedule_id);
-
-        // lm head & sampling
-        ResetReceiveWaiter();
-        status = llm_runtime_->Step(&schedule_output, true);
-        if (!status.OK()) {
-          KLLM_LOG_ERROR << status.ToString();
-        }
-        // free again.
-        FreeHiddenUnits(schedule_output.schedule_id);
-      }
+      // free again.
+      FreeHiddenUnits(schedule_output.schedule_id);
     }
 
-#ifdef ENABLE_RECORD_EVENT
-    // Record metrics
-    time_t end_time_ns = ProfileTimer::GetCurrentTimeInNs();
-
-    // Record input_token_num,forward_token_num and forward_token_per_sec
-    RECORD_TRACE_EVENT(std::to_string(input_token_num), TraceEventType::InputTokenNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_INPUT_TOKEN_NUM, TraceEventPhase::End, end_time_ns);
-    RECORD_TRACE_EVENT(std::to_string(forward_token_num), TraceEventType::ForwardTokenNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_FORWARD_TOKEN_NUM, TraceEventPhase::End, end_time_ns);
-
-    std::string token_per_sec_str =
-        std::to_string(forward_token_num * 1000 * 1000 * 1000 / (end_time_ns - start_time_ns));
-    RECORD_TRACE_EVENT(token_per_sec_str, TraceEventType::TokenNumPerSec, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_FORWARD_TOKEN_PER_SEC, TraceEventPhase::Begin, start_time_ns);
-    RECORD_TRACE_EVENT(token_per_sec_str, TraceEventType::TokenNumPerSec, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_FORWARD_TOKEN_PER_SEC, TraceEventPhase::End, end_time_ns);
-
-    // Record usable block num, future block num
-    std::string usable_block_num_str = std::to_string(batch_scheduler_->GetCacheManager()->GetUsableBlockNumber());
-    RECORD_TRACE_EVENT(usable_block_num_str, TraceEventType::UsableBlockNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_USABLE_BLK_NUM, TraceEventPhase::Begin, start_time_ns);
-    RECORD_TRACE_EVENT(usable_block_num_str, TraceEventType::UsableBlockNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_USABLE_BLK_NUM, TraceEventPhase::End, end_time_ns);
-    std::string future_block_num_str = std::to_string(batch_scheduler_->GetCacheManager()->GetFutureFreeBlockNumber());
-    RECORD_TRACE_EVENT(future_block_num_str, TraceEventType::FutureBlockNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_FUTURE_BLK_NUM, TraceEventPhase::Begin, start_time_ns);
-    RECORD_TRACE_EVENT(future_block_num_str, TraceEventType::FutureBlockNum, TRACE_PROCESS_NAME_METRICS,
-                       TRACE_THREAD_NAME_FUTURE_BLK_NUM, TraceEventPhase::End, end_time_ns);
-
-    // Record end of trace events
-    for (auto &req : schedule_output.running_reqs) {
-      RECORD_TRACE_EVENT(req_infos[req->req_id].first, req_infos[req->req_id].second, std::to_string(req->req_id),
-                         TRACE_THREAD_NAME_PREFILL_DECODE, TraceEventPhase::End, end_time_ns);
-    }
-
-#endif
+    time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    int global_req_throughput = (end_time_ms - last_end_time_ms) > 0
+                                    ? schedule_output.running_reqs.size() * 1000 / (end_time_ms - last_end_time_ms)
+                                    : -1;
+    int local_req_throughput = schedule_output.running_reqs.size() * 1000 / (end_time_ms - start_time_ms);
+    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", RunningSize=" << schedule_output.running_reqs.size()
+                   << ", second step cost " << (end_time_ms - middle_time_ms) << "ms, total cost "
+                   << (end_time_ms - start_time_ms) << "ms, local req throughput(req/s): " << local_req_throughput
+                   << ", global req throughput(req/s): " << global_req_throughput;
+    last_end_time_ms = end_time_ms;
   }
 
   return Status();
@@ -230,19 +187,24 @@ Status BatchManager::MainProcess() {
 
 Status BatchManager::WorkerProcess() {
   SetDevice(0);
-
   while (!terminated_) {
     KLLM_LOG_DEBUG << "Wait schedule_output from upstream node.";
     ScheduleOutput *schedule_output = GetScheduleOutputPool()->GetFromRecvQueue();
     if (!schedule_output) {
       break;
     }
+    InitHiddenUnits(schedule_output->schedule_id);
 
+    time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
     ResetReceiveWaiter();
     Status status = llm_runtime_->Step(schedule_output, false);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();
     }
+    time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    KLLM_LOG_DEBUG << "schedule_id=" << schedule_output->schedule_id
+                   << ", runningSize=" << schedule_output->running_reqs.size() << ", step cost "
+                   << (end_time_ms - start_time_ms) << "ms";
 
     // Send hidden units to downstream node.
     SendHiddenUnits(schedule_output->schedule_id);
@@ -259,9 +221,13 @@ Status BatchManager::WorkerProcess() {
 }
 
 Status BatchManager::Start() {
-  // Start main thread for standalone or master node of distributed mode.
+  // Start main threads for standalone or master node of distributed mode.
   if (context_->IsChief()) {
-    main_thread_ = std::unique_ptr<std::thread>(new std::thread(&BatchManager::MainProcess, this));
+    main_threads_.reserve(max_pp_batch_num_);
+    for (size_t pp_batch_idx = 0; pp_batch_idx < max_pp_batch_num_; ++pp_batch_idx) {
+      main_threads_.push_back(
+          std::unique_ptr<std::thread>(new std::thread(&BatchManager::MainProcess, this, pp_batch_idx)));
+    }
   } else {
     // Start worker thread only if in distributed mode, for worker node only.
     worker_thread_ = std::unique_ptr<std::thread>(new std::thread(&BatchManager::WorkerProcess, this));
@@ -276,7 +242,7 @@ Status BatchManager::Stop() {
   terminated_ = true;
 
   // Break process loop.
-  queue_waiter_->Notify();
+  queue_waiter_->Stop();
 
   // stop data hub pool, will unlock the blocking Get().
   KLLM_LOG_INFO << "Stop data hub pool.";
@@ -287,9 +253,12 @@ Status BatchManager::Stop() {
 
   KLLM_LOG_INFO << "Stop work thread.";
   if (context_->IsChief()) {
-    if (main_thread_ && main_thread_->joinable()) {
-      main_thread_->join();
+    for (auto &thread : main_threads_) {
+      if (thread && thread->joinable()) {
+        thread->join();
+      }
     }
+    main_threads_.clear();
   } else {
     if (worker_thread_ && worker_thread_->joinable()) {
       worker_thread_->join();
@@ -307,6 +276,7 @@ ScheduleOutput BatchManager::MergeScheduleOutputGroup(std::shared_ptr<ScheduleOu
   ScheduleOutput merged_schedule_output;
   if (schedule_output_group->outputs.size() == 1) {
     merged_schedule_output = *(schedule_output_group->outputs.at(0));
+    merged_schedule_output.schedule_id = schedule_output_group->schedule_id;
   } else {
     // NOTE(karlluo): merge all schedule group outputs into one schedule output instance
     merged_schedule_output.schedule_id = schedule_output_group->schedule_id;

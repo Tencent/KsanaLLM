@@ -88,49 +88,30 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
         buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", {2 * residual_buffer_size}, weight_type);
     mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
   }
+  KLLM_LOG_INFO << "BufferManager used " << buffer_mgr->GetBufferTensorsMemoryUsed() / (1024 * 1024) << "MB";
 }
 
-template <typename T>
-void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-                                const PipelineConfig& pipeline_config, BufferManager* buffer_mgr,
-                                PerfProfiler* perf_profiler) {
-  pipeline_config_ = pipeline_config;
-  context_ = context;
-  rank_ = rank;
-  perf_profiler_ = perf_profiler;
-
-  bool use_mtp = pipeline_config.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer);
-  buffers_ = std::make_shared<ForwardingBuffers>();
+void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
+                        BufferManager* buffer_mgr) {
+  buffers_ = std::make_unique<ForwardingBuffers>();
   buffers_->Init(context, rank, model_config, use_mtp, buffer_mgr);
-
-  vocab_size_ = model_config.vocab_size;
-  vocab_size_pad_ = DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
-  const DataType weight_type = model_config.weight_data_type;
 
   int head_num = model_config.head_num;
   int size_per_head = model_config.size_per_head;
   int hidden_units = size_per_head * head_num;
-  int tensor_para_size = model_config.tensor_para_size;
+  size_t max_token_num = model_config.max_scheduler_token_num;
+  const size_t residual_buffer_size = max_token_num * hidden_units;
+  const DataType weight_type = model_config.weight_data_type;
+  // For distributed mode, the device buffer is used directly.
+  if (context->IsStandalone()) {
+    TensorBuffer* local_residual_buffer =
+        buffer_mgr->CreateBufferTensor("local_residual_buffer_", {residual_buffer_size}, weight_type);
+    local_residual_buffer_tensors_ = local_residual_buffer->GetTensors();
+  }
+
   int rotary_embedding = model_config.rotary_embedding;
   int max_position_embeddings = model_config.max_position_embeddings;
   float scale_factor = model_config.rope_scaling_factor_config.factor;
-
-  size_t max_token_num = model_config.max_scheduler_token_num;
-  size_t max_batch_size = model_config.max_batch_size;
-  KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
-                                model_config.max_batch_size, model_config.max_token_num, max_token_num);
-
-  const size_t residual_buffer_size = max_token_num * hidden_units;
-  // For distributed mode, the device buffer is used directly.
-  if (context_->IsStandalone()) {
-    TensorBuffer* local_residual_buffer =
-        buffer_mgr->CreateBufferTensor("local_residual_buffer_", {residual_buffer_size}, weight_type);
-    local_residual_buffer_ = local_residual_buffer->GetTensors();
-  }
-
-  // TODO(karlluo): we needn't tensor's shape to transfer attribute
-  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("forward_shape", {1}, TYPE_INVALID);
-  attn_ctx_.forward_shape = forward_shape_buffer->GetTensors()[0];
 
   std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};
   if (possible_rope_types.find(model_config.rope_scaling_factor_config.type) == possible_rope_types.end() &&
@@ -153,6 +134,35 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
         weight_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   }
+}
+
+template <typename T>
+void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
+                                const PipelineConfig& pipeline_config, ForwardingBuffers* buffers,
+                                BufferManager* buffer_mgr, PerfProfiler* perf_profiler) {
+  pipeline_config_ = pipeline_config;
+  context_ = context;
+  rank_ = rank;
+  perf_profiler_ = perf_profiler;
+  buffers_ = buffers;
+
+  vocab_size_ = model_config.vocab_size;
+  vocab_size_pad_ = DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
+  const DataType weight_type = model_config.weight_data_type;
+
+  int head_num = model_config.head_num;
+  int size_per_head = model_config.size_per_head;
+  int hidden_units = size_per_head * head_num;
+  int tensor_para_size = model_config.tensor_para_size;
+
+  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_batch_size = model_config.max_batch_size;
+  KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
+                                model_config.max_batch_size, model_config.max_token_num, max_token_num);
+
+  // TODO(karlluo): we needn't tensor's shape to transfer attribute
+  TensorBuffer* forward_shape_buffer = buffer_mgr->CreateBufferTensor("forward_shape", {1}, TYPE_INVALID);
+  attn_ctx_.forward_shape = forward_shape_buffer->GetTensors()[0];
 
   model_input_ = std::make_shared<ModelInput>(model_config, rank_, context_);
 

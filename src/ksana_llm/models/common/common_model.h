@@ -3,6 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include <mutex>
+#include <unordered_map>
+
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
 #include "ksana_llm/layers/add_layer.h"
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
@@ -70,12 +73,16 @@ class CommonModel : public BaseModel {
   // Initialize the run config.
   void InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
-  float* GetLogitsPtr() override;
+  float* GetLogitsPtr(size_t schedule_id) override;
 
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
-  Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
-                 bool epilogue, const RunMode run_mode = RunMode::kMain) override;
+  Status Forward(size_t schedule_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                 std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                 const RunMode run_mode = RunMode::kMain) override;
+
+  Status AllocResources(size_t schedule_id);
+  Status FreeResources(size_t schedule_id);
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
@@ -105,6 +112,8 @@ class CommonModel : public BaseModel {
 
   // Set hidden state, it will be send  to next pipeline block
   void SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context);
+
+  ForwardingContext<T>* GetForwardingContext(size_t schedule_id);
 
  public:
   using BaseModel::context_;
@@ -146,7 +155,13 @@ class CommonModel : public BaseModel {
   // Fix this after CommonModel is deleted.
   LayerCreationContext<T> layer_creation_context_;
 
-  ForwardingContext<T> forwarding_context_;
+  ModelBuffers model_buffers_;
+  // Buffer of forwarding contexts for parallel batch processing
+  std::vector<std::unique_ptr<ForwardingContext<T>>> forwarding_context_buffer_;
+  // Map from schedule_id to index in the forwarding_context_buffer_
+  std::unordered_map<size_t, size_t> schedule_to_context_map_;
+  // Mutex to protect access to the buffer and map
+  std::mutex forwarding_context_mutex_;
 
   // Be a replacement of residual_buffer_, for distributed mode only.
   std::vector<Tensor> distributed_device_buffer_;

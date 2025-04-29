@@ -146,6 +146,7 @@ struct ModelConfig {
 
   int tensor_para_size;
   int attn_data_para_size;
+  size_t max_pp_batch_num = 1;  // max number of batchs in pipeline parallel.
 
   // The expert parallel size
   int expert_para_size;
@@ -226,6 +227,8 @@ struct BatchSchedulerConfig {
 
   // The max batch size.
   size_t max_batch_size = 8;
+
+  size_t max_pp_batch_num = 1;  // max number of batchs in pipeline parallel.
 
   // The max vocab size.
   size_t max_vocab_size = 32000;

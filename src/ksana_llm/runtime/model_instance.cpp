@@ -21,8 +21,8 @@
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
-#include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
+#include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
 namespace ksana_llm {
 
@@ -107,34 +107,58 @@ void ModelInstance::Load() {
   }
 }
 
-std::vector<float*> ModelInstance::GetLogitsPtr() {
+std::vector<float*> ModelInstance::GetLogitsPtr(size_t schedule_id) {
   std::vector<float*> results;
   for (auto& model : models_) {
-    results.push_back(model->GetLogitsPtr());
+    results.push_back(model->GetLogitsPtr(schedule_id));
   }
   return results;
 }
 
-std::vector<Status> ModelInstance::Forward(std::shared_ptr<WorkerGroup> worker_group, InferStage stage,
-                                           std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
+std::vector<Status> ModelInstance::Forward(size_t schedule_id, std::shared_ptr<WorkerGroup> worker_group,
+                                           InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue) {
   std::vector<Status> results;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     results.push_back(worker_group->GetWorker(worker_id)->Forward(
-        models_[worker_id], weight_instance_->GetWeight(worker_id), stage, forward_reqs, epilogue));
+        schedule_id, models_[worker_id], weight_instance_->GetWeight(worker_id), stage, forward_reqs, epilogue));
   }
   return results;
 }
 
-std::vector<std::future<Status>> ModelInstance::ForwardAsync(std::shared_ptr<WorkerGroup> worker_group,
+std::vector<std::future<Status>> ModelInstance::ForwardAsync(size_t schedule_id,
+                                                             std::shared_ptr<WorkerGroup> worker_group,
                                                              InferStage stage,
                                                              std::vector<ForwardRequest>& forward_reqs, bool epilogue,
                                                              RunMode run_mode) {
   std::vector<std::future<Status>> results;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
-    results.push_back(worker_group->GetWorker(worker_id)->ForwardAsync(
-        models_[worker_id], weight_instance_->GetWeight(worker_id), stage, forward_reqs, epilogue, run_mode));
+    results.push_back(worker_group->GetWorker(worker_id)->ForwardAsync(schedule_id, models_[worker_id],
+                                                                       weight_instance_->GetWeight(worker_id), stage,
+                                                                       forward_reqs, epilogue, run_mode));
   }
   return results;
+}
+
+Status ModelInstance::AllocResources(size_t schedule_id) {
+  std::vector<Status> results;
+  for (auto& model : models_) {
+    Status status = model->AllocResources(schedule_id);
+    if (!status.OK()) {
+      return status;
+    }
+  }
+  return Status();
+}
+
+Status ModelInstance::FreeResources(size_t schedule_id) {
+  std::vector<Status> results;
+  for (auto& model : models_) {
+    Status status = model->FreeResources(schedule_id);
+    if (!status.OK()) {
+      return status;
+    }
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

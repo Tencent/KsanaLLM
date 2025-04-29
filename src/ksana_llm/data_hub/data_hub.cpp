@@ -6,12 +6,14 @@
 
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include "ksana_llm/data_hub/schedule_output.h"
 #include "ksana_llm/distributed/control_message.h"
 #include "ksana_llm/distributed/packet_type.h"
 #include "ksana_llm/distributed/raw_packet.h"
+#include "ksana_llm/utils/critical_zone.h"
 #include "ksana_llm/utils/status.h"
 
 namespace ksana_llm {
@@ -24,6 +26,8 @@ HiddenUnitBufferPool* g_hidden_unit_buffer_pool = nullptr;
 
 // The current device hidden unit buffer.
 std::unordered_map<size_t, HiddenUnitDeviceBuffer*> g_hidden_unit_buffer_map;
+// Mutex to protect g_hidden_unit_buffer_map
+std::mutex g_hidden_unit_buffer_map_mutex;
 
 std::unordered_map<std::string, std::shared_ptr<ModelInstance>> g_model_instances;
 
@@ -56,18 +60,22 @@ void DestroyHiddenUnitBufferPool() {
 void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer) {
   if (hidden_unit_buffer != nullptr) {
     auto schedule_id = hidden_unit_buffer->schedule_id;
-    KLLM_CHECK_WITH_INFO(g_hidden_unit_buffer_map.find(schedule_id) == g_hidden_unit_buffer_map.end(),
-                         FormatStr("schedule_id %d exists.", schedule_id));
-    g_hidden_unit_buffer_map[schedule_id] = hidden_unit_buffer;
+    {
+      std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
+      KLLM_CHECK_WITH_INFO(g_hidden_unit_buffer_map.find(schedule_id) == g_hidden_unit_buffer_map.end(),
+                           FormatStr("schedule_id %d exists.", schedule_id));
+      KLLM_LOG_DEBUG << "set schedule_id=" << schedule_id;
+      g_hidden_unit_buffer_map[schedule_id] = hidden_unit_buffer;
+    }
   }
 }
 
 HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer(size_t schedule_id) {
+  std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
   auto it = g_hidden_unit_buffer_map.find(schedule_id);
   if (it != g_hidden_unit_buffer_map.end()) {
     return it->second;
   }
-  KLLM_CHECK_WITH_INFO(false, FormatStr("schedule_id %d not exists.", schedule_id));
   return nullptr;
 }
 
@@ -121,6 +129,7 @@ Status BroadcastScheduleOutput(ScheduleOutput* schedule_output) {
 }
 
 Status InitHiddenUnits(size_t schedule_id) {
+  KLLM_LOG_DEBUG << "Enter schedule_id=" << schedule_id;
   HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
   if (!hidden_unit_buffer) {
     return Status(RET_RUNTIME_FAILED, "GetDeviceBuffer error, empty result.");
@@ -138,6 +147,8 @@ Status SendHiddenUnits(size_t schedule_id) {
     return Status(RET_RUNTIME_FAILED,
                   "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
   }
+  KLLM_LOG_DEBUG << "PutToSendQueue. schedule_id=" << hidden_unit_buffer->schedule_id
+                 << ", hidden_unit_buffer=" << hidden_unit_buffer;
   GetHiddenUnitBufferPool()->PutToSendQueue(hidden_unit_buffer);
   return Status();
 }
@@ -152,7 +163,16 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
   // But only the thread that have true do_recv actually do the receiving operation.
   // Other threads are blocked until receiving operation finished, then start to do computation.
   if (do_recv) {
+    LeaveDeviceComputingCriticalZone();
+    KLLM_LOG_DEBUG << "LeaveDeviceComputingCriticalZone. schedule_id=" << schedule_id;
+    // Free old hidden units.
+    FreeHiddenUnits(schedule_id);
     HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue();
+    // TODO(robertyuan): There is a risk that others schedule id enter first. Replace with condition_variable later.
+    KLLM_LOG_DEBUG << "try EnterDeviceComputingCriticalZone schedule_id: " << schedule_id
+                   << ", hidden_unit_buffer=" << hidden_unit_buffer;
+    EnterDeviceComputingCriticalZone();
+    KLLM_LOG_DEBUG << "EnterDeviceComputingCriticalZone schedule_id: " << schedule_id;
     if (!hidden_unit_buffer) {
       return Status(RET_RUNTIME_FAILED, "GetFromDeviceRecvQueue error, empty result.");
     }
@@ -169,14 +189,25 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
 }
 
 Status FreeHiddenUnits(size_t schedule_id) {
-  HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer(schedule_id);
-  if (!hidden_unit_buffer) {
-    return Status(RET_RUNTIME_FAILED,
-                  "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
+  HiddenUnitDeviceBuffer* hidden_unit_buffer;
+  {
+    std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
+    auto it = g_hidden_unit_buffer_map.find(schedule_id);
+    if (it == g_hidden_unit_buffer_map.end()) {
+      KLLM_CHECK_WITH_INFO(false, FormatStr("FreeHiddenUnits schedule_id %d not exists.", schedule_id));
+      return Status(RET_RUNTIME_FAILED,
+                    "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
+    }
+    hidden_unit_buffer = it->second;
   }
 
+  KLLM_LOG_DEBUG << "FreeHiddenUnits schedule_id=" << schedule_id;
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
-  g_hidden_unit_buffer_map.erase(schedule_id);
+
+  {
+    std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
+    g_hidden_unit_buffer_map.erase(schedule_id);
+  }
   return Status();
 }
 

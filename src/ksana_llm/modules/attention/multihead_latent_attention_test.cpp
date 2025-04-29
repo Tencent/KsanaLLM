@@ -34,12 +34,14 @@ GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
 #endif
 #undef GET_KSANA_DATA_TYPE
 
+size_t schedule_id = 123;
+
 template <typename T>
 class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
  public:
   using CommonModel<T>::model_config_;
 
-  using CommonModel<T>::forwarding_context_;
+  ForwardingContext<T>* forwarding_context_;
 
   using CommonModel<T>::cast_layer_;
 
@@ -52,7 +54,11 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
     CommonModel<T>::InitRunConfig(model_run_config, base_weight);
+    CommonModel<T>::AllocResources(schedule_id);
+    forwarding_context_ = CommonModel<T>::GetForwardingContext(schedule_id);
   }
+
+  ~MultiHeadLatentAttentionTestModel() { CommonModel<T>::FreeResources(schedule_id); }
 
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override {
     MultiHeadLatentAttention<T>::CreateBuffers(CommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
@@ -70,44 +76,45 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
 
   Status CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                          const bool is_multi_token_forward, const std::vector<ForwardRequest>& forward_reqs) {
-    forwarding_context_.model_input_->ParseFromRequests(forward_reqs);
+    forwarding_context_->model_input_->ParseFromRequests(forward_reqs);
 
     // Set shape and type of hidden unit.
-    SetHiddenUnitMeta({forwarding_context_.model_input_->input_ids.shape[0], model_config_.hidden_units},
+    SetHiddenUnitMeta({forwarding_context_->model_input_->input_ids.shape[0], model_config_.hidden_units},
                       model_config_.weight_data_type);
 
     // create forward shape tensor
-    forwarding_context_.attn_ctx_.forward_shape.shape = {
-        forwarding_context_.model_input_->multi_token_request_num,
-        forwarding_context_.model_input_->multi_token_request_max_tokens,
-        forwarding_context_.model_input_->multi_token_request_total_block_num,
-        forwarding_context_.model_input_->single_token_request_num,
-        forwarding_context_.model_input_->single_token_request_max_tokens,
-        forwarding_context_.model_input_->single_token_request_total_block_num
+    forwarding_context_->attn_ctx_.forward_shape.shape = {
+        forwarding_context_->model_input_->multi_token_request_num,
+        forwarding_context_->model_input_->multi_token_request_max_tokens,
+        forwarding_context_->model_input_->multi_token_request_total_block_num,
+        forwarding_context_->model_input_->single_token_request_num,
+        forwarding_context_->model_input_->single_token_request_max_tokens,
+        forwarding_context_->model_input_->single_token_request_total_block_num
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
         ,
-        forwarding_context_.model_input_->max_forwarding_tokens
+        forwarding_context_->model_input_->max_forwarding_tokens
 #endif
     };
 
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_.buffers_->hidden_buffer_0);
-    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_.buffers_->shared_buffer);
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
+    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_->buffers_->shared_buffer);
 
-    forwarding_context_.attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = forwarding_context_.model_input_->use_cache;
+    forwarding_context_->attn_ctx_.flag_tensor.template GetPtr<bool>()[0] =
+        forwarding_context_->model_input_->use_cache;
     auto& attention_input = hidden_buffer_tensors_0;
-    hidden_buffer_tensors_0[0].shape = {forwarding_context_.model_input_->input_ids.shape[0], 2048};
+    hidden_buffer_tensors_0[0].shape = {forwarding_context_->model_input_->input_ids.shape[0], 2048};
     std::vector<float> input_data(hidden_buffer_tensors_0[0].GetElementNumber());
     for (int i = 0; i < input_data.size(); i++) {
       input_data[i] = 1.0f / (i % 97 * 0.1f + 1.0f) * pow(-1, (i % 7));
     }
     hidden_buffer_tensors_0[0].AssignFromVector(input_data);
-    Status status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context_);
-    forwarding_context_.attn_ctx_.forward_shape.shape = {0, 1, 1};
+    Status status = mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, *forwarding_context_);
+    forwarding_context_->attn_ctx_.forward_shape.shape = {0, 1, 1};
     {
-      CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_.buffers_->hidden_buffer_1);
+      CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_->buffers_->hidden_buffer_1);
       hidden_buffer_tensors_1[0].Fill(0);
       STATUS_CHECK_RETURN(cast_layer_->Forward(
-          {hidden_buffer_tensors_0[0], forwarding_context_.attn_ctx_.forward_shape}, hidden_buffer_tensors_1));
+          {hidden_buffer_tensors_0[0], forwarding_context_->attn_ctx_.forward_shape}, hidden_buffer_tensors_1));
       Memcpy(input_data.data(), hidden_buffer_tensors_1[0].template GetPtr<void>(),
              sizeof(float) * hidden_buffer_tensors_0[0].GetElementNumber(), MEMCPY_DEVICE_TO_HOST);
     }
@@ -252,7 +259,7 @@ class MlaTest : public testing::Test {
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_buf.resize(1);
-    forward.logits_buf[0] = test_mla_model->GetLogitsPtr();
+    forward.logits_buf[0] = test_mla_model->GetLogitsPtr(schedule_id);
     forward.logits_offset = 0;
     std::vector<int> input_refit_pos;
     std::vector<std::vector<float>> input_refit_embedding;

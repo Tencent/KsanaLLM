@@ -16,13 +16,13 @@ namespace ksana_llm {
 
 class BaseScheduleStrategy {
  public:
-  BaseScheduleStrategy(const BatchSchedulerConfig& batch_scheduler_config, int tp_num,
-                       std::shared_ptr<BatchState> batch_state)
-      : batch_state_(batch_state), batch_scheduler_config_(batch_scheduler_config), tp_num_(tp_num) {}
+  BaseScheduleStrategy(const BatchSchedulerConfig& batch_scheduler_config, int tp_num)
+      : batch_scheduler_config_(batch_scheduler_config), tp_num_(tp_num) {}
 
   // Get the next infer reqs that ready to run.
   virtual void Schedule(std::vector<std::shared_ptr<InferRequest>>& waiting_reqs) = 0;
 
+  void SetBatchState(std::shared_ptr<BatchState> batch_state);
   // Set the cache manager instance of scheduler strategy.
   void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager);
 

@@ -77,6 +77,7 @@ class LlamaTest : public testing::Test {
   BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
   std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group_ = nullptr;
   std::shared_ptr<PrefixCacheManager> cache_manager_ = nullptr;
+  size_t schedule_id = 123;
 
   template <typename weight_data_type>
   void TestLlamaForward() {
@@ -126,6 +127,7 @@ class LlamaTest : public testing::Test {
     llama_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<LlamaModel<weight_data_type>> llama =
         std::make_shared<LlamaModel<weight_data_type>>(model_config, 0, context_, llama_weight);
+    llama->AllocResources(schedule_id);
 
     // Weight Name Check
     // 正确的 weight 名称
@@ -153,19 +155,19 @@ class LlamaTest : public testing::Test {
 
     // TODO(robertyuan): these settings are used in Sampling, should be removed from ForwardRequest
     forward.logits_buf.resize(1);
-    forward.logits_buf[0] = llama->GetLogitsPtr();
+    forward.logits_buf[0] = llama->GetLogitsPtr(schedule_id);
     forward.sampling_config = &sampling_config;
 
     KLLM_LOG_DEBUG << fmt::format(
         "kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
         forward.kv_cache_ptrs[0][0] + (Singleton<Environment>::GetInstance()->GetBlockSize()));
     std::vector<ForwardRequest> forward_reqs = {forward};
-    EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(llama->Forward(schedule_id, llama_weight, forward_reqs, false).OK());
 
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     EventRecord(start, context_->GetComputeStreams()[device_id]);
     for (int i = 0; i < rounds; ++i) {
-      llama->Forward(llama_weight, multi_forward_reqs, false);
+      llama->Forward(schedule_id, llama_weight, multi_forward_reqs, false);
     }
     EventRecord(stop, context_->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
@@ -208,7 +210,7 @@ class LlamaTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     // Decode
-    EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(llama->Forward(schedule_id, llama_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
     EXPECT_EQ(29896, sampling_result_tokens[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
@@ -218,7 +220,7 @@ class LlamaTest : public testing::Test {
     }
 
 #ifdef ENABLE_CUDA
-    EXPECT_TRUE(llama->Forward(llama_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(llama->Forward(schedule_id, llama_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context_->GetComputeStreams()[device_id]);
     EXPECT_EQ(29929, sampling_result_tokens[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
@@ -231,7 +233,7 @@ class LlamaTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      llama->Forward(llama_weight, multi_forward_reqs, false);
+      llama->Forward(schedule_id, llama_weight, multi_forward_reqs, false);
     }
     EventRecord(stop, context_->GetComputeStreams()[device_id]);
     EventSynchronize(stop);
@@ -265,7 +267,7 @@ class LlamaTest : public testing::Test {
       EXPECT_EQ(result[i], dst[i]);
     }
     EXPECT_TRUE(model_input.use_logits_custom_length);
-    EXPECT_TRUE(llama->Forward(llama_weight, prompt_probs_forward_reqs, false).OK());
+    EXPECT_TRUE(llama->Forward(schedule_id, llama_weight, prompt_probs_forward_reqs, false).OK());
 #else
     // NOTE(karlluo): ACL inference is slower than CUDA
     EXPECT_TRUE((milliseconds / rounds) < 300) << "milliseconds / " << rounds << " is: " << milliseconds / rounds;

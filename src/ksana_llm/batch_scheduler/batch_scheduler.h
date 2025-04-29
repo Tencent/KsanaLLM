@@ -27,18 +27,18 @@ class BatchScheduler : public BatchSchedulerInterface {
   ~BatchScheduler();
 
   // Get the next infer reqs that ready to run.
-  std::shared_ptr<ScheduleOutputGroup> Schedule();
+  std::shared_ptr<ScheduleOutputGroup> Schedule(size_t pp_batch_idx) override;
 
   // Add infer request to waiting list.
-  Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>> &infer_request_group);
+  Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>> &infer_request_group) override;
 
   // Set the cache manager instance of batch scheduler.
-  void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int attn_dp_idx);
+  void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int attn_dp_idx) override;
 
-  std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx);
+  std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) override;
 
   // Whether the scheduler is idle, that is, waiting buffer and swapped queue is both empty.
-  bool IsIdle();
+  bool IsIdle() override;
 
  private:
   // Add infer requests to waiting buffer queue, and reject requests if the queue is full.
@@ -57,11 +57,14 @@ class BatchScheduler : public BatchSchedulerInterface {
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
 
+  size_t dp_num_;
+  size_t pp_batch_num_;
+
   // The thread pool of batch scheduler.
   std::unique_ptr<ThreadPool> threadpool_ = nullptr;
 
-  // The batch state informations, include some queues and mutexes.
-  std::vector<std::shared_ptr<BatchState>> batch_states_;
+  // The batch state informations, include some queues and mutexes. [dp_idx, pp_batch_idx]
+  std::vector<std::vector<std::shared_ptr<BatchState>>> batch_states_;
 
   // The buffer queue needed be scheduled in strategy.
   std::vector<std::shared_ptr<InferRequest>> waiting_reqs_;
@@ -82,6 +85,8 @@ class BatchScheduler : public BatchSchedulerInterface {
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group_;
 
   std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
+
+  std::mutex schedule_mutex_;
 };
 
 }  // namespace ksana_llm

@@ -17,7 +17,7 @@ class BatchSchedulerInterface {
   virtual ~BatchSchedulerInterface() {}
 
   // Get the next infer reqs that ready to run.
-  virtual std::shared_ptr<ScheduleOutputGroup> Schedule() = 0;
+  virtual std::shared_ptr<ScheduleOutputGroup> Schedule(size_t pp_batch_idx) = 0;
 
   // Add infer request to waiting list.
   virtual Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>> &infer_request_group) = 0;

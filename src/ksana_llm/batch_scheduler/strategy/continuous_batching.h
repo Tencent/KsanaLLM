@@ -11,8 +11,7 @@ namespace ksana_llm {
 // The auto-prefix-caching continuous batching implementation.
 class ContinuousBatchingStrategy : public BaseScheduleStrategy {
  public:
-  ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config, int tp_num,
-                             std::shared_ptr<BatchState> batch_state);
+  ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config, int tp_num);
 
   virtual ~ContinuousBatchingStrategy() {}
 

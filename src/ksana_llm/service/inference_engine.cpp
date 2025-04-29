@@ -66,9 +66,8 @@ Status InferenceEngine::Initialize() {
       env->GetTensorParallelSize(),
       model_configs.begin()->second.num_layer + model_configs.begin()->second.num_nextn_predict_layers);
 
-  Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback([&](int device_id, int layer_index) {
-    TransferEngine::GetInstance()->Send(device_id, layer_index);
-  });
+  Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback(
+      [&](int device_id, int layer_index) { TransferEngine::GetInstance()->Send(device_id, layer_index); });
 
   // Only for distributed mode.
   if (!context_->IsStandalone()) {
@@ -150,13 +149,18 @@ Status InferenceEngine::Initialize() {
 
   batch_scheduler_config.max_batch_size = max_batch_size;
   batch_scheduler_config.max_vocab_size = max_vocab_size;
+  if (!context_->IsChief()) {
+    batch_scheduler_config.max_pp_batch_num = 1;
+  }
   KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size = " << max_batch_size
-                 << " Max Vocab Size = " << max_vocab_size;
-  batch_manager_ = std::make_unique<BatchManager>(context_);
+                 << " Max Vocab Size = " << max_vocab_size
+                 << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;
+  batch_manager_ = std::make_unique<BatchManager>(context_, batch_scheduler_config.max_pp_batch_num);
 
   // Register model instance.
   for (auto &[model_name, model_config] : model_configs) {
     // Update pipeline_config first, and then load model.
+    model_config.max_pp_batch_num = batch_scheduler_config.max_pp_batch_num;
     std::shared_ptr<WeightInstanceInterface> weight_instance = std::make_shared<WeightInstance>(model_config, context_);
     weight_instance->Load();
     std::shared_ptr<ModelInstance> model_instance =

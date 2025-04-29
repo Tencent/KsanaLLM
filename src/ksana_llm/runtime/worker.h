@@ -31,6 +31,8 @@ struct WorkerTask {
   TaskType type;
   std::promise<Status> promise;
 
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
+
   // Forward task parameters
   std::shared_ptr<BaseModel> model;
   std::shared_ptr<BaseWeight> weight;
@@ -47,32 +49,44 @@ struct WorkerTask {
 // The worker executed on every device.
 class Worker {
  public:
-  Worker(int rank, std::shared_ptr<Context> context) : rank_(rank), context_(context), running_(true) {
-    worker_thread_ = std::thread(&Worker::ThreadLoop, this);
+  Worker(int rank, size_t pp_batch_num, std::shared_ptr<Context> context)
+      : rank_(rank), pp_batch_num_(pp_batch_num), context_(context), running_(true) {
+    // Create pp_batch_num worker threads
+    worker_threads_.reserve(pp_batch_num_);
+    for (size_t i = 0; i < pp_batch_num_; ++i) {
+      worker_threads_.emplace_back(&Worker::ThreadLoop, this);
+    }
   }
 
   ~Worker() {
-    // Signal the thread to stop and wait for it
+    // Signal all threads to stop and wait for them
     {
       std::lock_guard<std::mutex> lock(task_mutex_);
-      WorkerTask stop_task;
-      stop_task.type = WorkerTask::TaskType::kStop;
-      task_queue_.push(std::move(stop_task));
-      task_cv_.notify_one();
+      for (size_t i = 0; i < pp_batch_num_; ++i) {
+        WorkerTask stop_task;
+        stop_task.type = WorkerTask::TaskType::kStop;
+        task_queue_.push(std::move(stop_task));
+      }
+      task_cv_.notify_all();  // Notify all threads
     }
 
-    if (worker_thread_.joinable()) {
-      worker_thread_.join();
+    // Join all worker threads
+    for (auto& thread : worker_threads_) {
+      if (thread.joinable()) {
+        thread.join();
+      }
     }
   }
 
   // The async forward and sampling.
-  std::future<Status> ForwardAsync(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight,
-                                   InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+  std::future<Status> ForwardAsync(size_t schedule_id, std::shared_ptr<BaseModel> model,
+                                   std::shared_ptr<BaseWeight> weight, InferStage stage,
+                                   std::vector<ForwardRequest>& forward_reqs, bool epilogue,
                                    RunMode run_mode = RunMode::kMain);
 
-  Status Forward(std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                 std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode = RunMode::kMain);
+  Status Forward(size_t schedule_id, std::shared_ptr<BaseModel> model, std::shared_ptr<BaseWeight> weight,
+                 InferStage stage, std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                 RunMode run_mode = RunMode::kMain);
 
   std::future<Status> SamplingAsync(std::shared_ptr<Sampler> sampler, std::vector<SamplingRequest>& sampling_reqs);
 
@@ -85,11 +99,14 @@ class Worker {
   // Current worker rank.
   int rank_;
 
+  // Number of parallel threads to use
+  size_t pp_batch_num_;
+
   // GPU related context
   std::shared_ptr<Context> context_ = nullptr;
 
-  // Worker thread
-  std::thread worker_thread_;
+  // Worker threads
+  std::vector<std::thread> worker_threads_;
   std::atomic<bool> running_;
 
   // Task queue
@@ -101,7 +118,7 @@ class Worker {
 // The worker group that used to manager multiple workers.
 class WorkerGroup {
  public:
-  WorkerGroup(size_t tensor_parallel_size, std::shared_ptr<Context> context);
+  WorkerGroup(size_t tensor_parallel_size, size_t pp_batch_num, std::shared_ptr<Context> context);
   ~WorkerGroup();
 
   // Get worker of specified rank.

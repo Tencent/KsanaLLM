@@ -41,13 +41,24 @@ struct ForwardingBuffers {
             BufferManager* buffer_mgr);
 };
 
+struct ModelBuffers {
+  std::unique_ptr<ForwardingBuffers> buffers_;
+
+  std::vector<Tensor> local_residual_buffer_tensors_{1};
+  Tensor cos_sin_cache_tensor_;
+
+  void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
+            BufferManager* buffer_mgr);
+};
+
 // Too many obj, try to clear later
 template <typename T>
 class ForwardingContext {
  public:
   ~ForwardingContext() {}
   void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-            const PipelineConfig& pipeline_config, BufferManager* buffer_mgr, PerfProfiler* perf_profiler);
+            const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr,
+            PerfProfiler* perf_profiler);
 
   void UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 
@@ -55,7 +66,7 @@ class ForwardingContext {
 
  public:
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
-  std::shared_ptr<ForwardingBuffers> buffers_;
+  ForwardingBuffers* buffers_;
 
   /*
    * These variables must be set through functions, do not set them
@@ -78,18 +89,12 @@ class ForwardingContext {
 
   PerfProfiler* perf_profiler_;
 
-  std::vector<Tensor>& GetResidualBuffer() { return local_residual_buffer_; }
-  Tensor& GetCosSinCacheTensor() { return cos_sin_cache_tensor_; }
 
  private:
   // The original vocab size of the model
   size_t vocab_size_;
 
-  std::vector<Tensor> local_residual_buffer_{1};
-
   // Vocab size aligned and padded with tensor_para_size
   size_t vocab_size_pad_;
-
-  Tensor cos_sin_cache_tensor_;
 };
 }  // namespace ksana_llm

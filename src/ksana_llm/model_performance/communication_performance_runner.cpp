@@ -95,17 +95,17 @@ void CommunicationPerformanceRunner::TestCommunicatePerformance(const std::vecto
 
   } else {  // worker node receive tensors
     // warm up
+    InitHiddenUnits(DEFAULT_SCHEDULE_ID);
     for (size_t i = 0; i < warm_up_rounds; ++i) {
       RecvHiddenUnits(true, DEFAULT_SCHEDULE_ID);
-      FreeHiddenUnits(DEFAULT_SCHEDULE_ID);
     }
     KLLM_LOG_INFO << fmt::format("Start Receive Tensors  of {} rounds", rounds);
     auto start = std::chrono::high_resolution_clock::now();
     // receive
     for (size_t i = 0; i < rounds; ++i) {
       RecvHiddenUnits(true, DEFAULT_SCHEDULE_ID);
-      FreeHiddenUnits(DEFAULT_SCHEDULE_ID);
     }
+    FreeHiddenUnits(DEFAULT_SCHEDULE_ID);
     std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start;
 
     std::cout << fmt::format("Worker elapsed time: {} seconds of {} rounds\n", elapsed.count(), rounds);

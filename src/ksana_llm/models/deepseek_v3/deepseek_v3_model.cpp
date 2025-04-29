@@ -252,10 +252,20 @@ Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
 
   if (run_mode == RunMode::kMain) {
+    time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
     for (int layer_idx = forwarding_context.pipeline_config_.lower_layer_idx;
          layer_idx <= forwarding_context.pipeline_config_.upper_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
     }
+    time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    size_t batch_size = forwarding_context.model_input_->batch_size;
+    size_t forwarding_token_num = forwarding_context.model_input_->input_ids.shape[0];
+    time_t time_cost_ms = end_time_ms - start_time_ms;
+    KLLM_LOG_DEBUG << "Forward layer[" << forwarding_context.pipeline_config_.lower_layer_idx << ", "
+                   << forwarding_context.pipeline_config_.upper_layer_idx << "] cost " << time_cost_ms
+                   << "ms, reqs throughput(req/s): " << batch_size * 1000 / time_cost_ms
+                   << ", forwarding_token throughput(token/s): " << forwarding_token_num * 1000 / time_cost_ms;
+
     SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   } else if (run_mode == RunMode::kNextN && !nextn_layers_.empty()) {
     for (int layer_idx = forwarding_context.pipeline_config_.lower_nextn_layer_idx;

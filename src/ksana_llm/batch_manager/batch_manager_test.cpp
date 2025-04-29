@@ -15,6 +15,8 @@
 
 using namespace ksana_llm;
 
+#define PP_BATCH_NUM 2
+
 class BatchManagerTest : public testing::Test {
  protected:
   static void SetUpTestSuite() { InitLoguru(); }
@@ -23,7 +25,7 @@ class BatchManagerTest : public testing::Test {
     std::string config_file = GetTestConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
     context_ = std::make_shared<Context>(1);
-    batch_manager_ = std::make_unique<BatchManager>(context_);
+    batch_manager_ = std::make_unique<BatchManager>(context_, PP_BATCH_NUM);
     memory_allocator_ = std::make_shared<MemoryAllocator>();
   }
 
@@ -55,6 +57,7 @@ class BatchManagerTest : public testing::Test {
     batch_scheduler_config_.max_waiting_queue_len = 256;
     batch_scheduler_config_.max_step_tokens = 4096;
     batch_scheduler_config_.max_batch_size = 1;
+    batch_scheduler_config_.max_pp_batch_num = PP_BATCH_NUM;
     batch_scheduler_config_.max_token_len = 1024;
     batch_scheduler_config_.swapout_block_threshold = 1.0;
     batch_scheduler_config_.swapin_block_threshold = 2.0;
