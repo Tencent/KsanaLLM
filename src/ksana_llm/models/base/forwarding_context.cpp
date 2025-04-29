@@ -68,11 +68,19 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   const int max_seq_len = model_config.max_token_num;  // max seq len for one request
 
   // TODO(robertyuan): This buffer is too large
-  kv_cache_buffer = buffer_mgr->CreateBufferTensor(
-      "kv_cache_buffer",
-      {static_cast<uint64_t>(max_batch_size), static_cast<uint64_t>((max_seq_len + 511) / 512),
-       static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
-      TYPE_FP32);
+  // TODO(jinxcwu): Move all env to environment
+  const char* env_enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
+  bool enable_compressed_kv = (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "1") == 0);
+  // 双重判断，避免非mla模型但设置了环境变量的情况
+  if (enable_compressed_kv && model_config.use_mla) {
+    kv_cache_buffer = buffer_mgr->CreateBufferTensor("kv_cache_buffer", {0}, TYPE_FP32);
+  } else {
+    kv_cache_buffer = buffer_mgr->CreateBufferTensor(
+        "kv_cache_buffer",
+        {static_cast<uint64_t>(max_batch_size), static_cast<uint64_t>((max_seq_len + 511) / 512),
+         static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
+        TYPE_FP32);
+  }
 
   if (use_mtp) {
     // mtp_hidden_buffer_tensors will used across main forward and nextn forward
