@@ -91,6 +91,7 @@ class ControlChannelTest : public testing::Test {
 
   std::string master_host_;
   uint16_t master_port_;
+
   size_t world_size_ = 2;
 };
 
@@ -99,6 +100,8 @@ TEST_F(ControlChannelTest, TestControlChannel) {
   size_t master_host_block_num;
   size_t worker_device_block_num;
   size_t worker_host_block_num;
+
+  size_t master_offload_layer_num = 1;
 
   int16_t master_lower_layer_idx, master_upper_layer_idx, master_nextn_lower_layer_idx, master_nextn_upper_layer_idx;
   int16_t worker_lower_layer_idx, worker_upper_layer_idx, worker_nextn_lower_layer_idx, worker_nextn_upper_layer_idx;
@@ -112,7 +115,7 @@ TEST_F(ControlChannelTest, TestControlChannel) {
     ctrl_channel_master_->Barrier();
 
     // synchronize layers.
-    ctrl_channel_master_->SynchronizeNodeLayers();
+    ctrl_channel_master_->SynchronizeNodeLayers(master_offload_layer_num);
 
     // synchronize cache block num.
     ctrl_channel_master_->SynchronizeCacheBlockNum();
@@ -144,7 +147,7 @@ TEST_F(ControlChannelTest, TestControlChannel) {
     ctrl_channel_worker_->Barrier();
 
     // Wait layer result.
-    ctrl_channel_worker_->SynchronizeNodeLayers();
+    ctrl_channel_worker_->SynchronizeNodeLayers(master_offload_layer_num);
 
     // synchronize cache block num.
     ctrl_channel_worker_->SynchronizeCacheBlockNum();
@@ -169,10 +172,10 @@ TEST_F(ControlChannelTest, TestControlChannel) {
 
   // Check layer range.
   EXPECT_EQ(master_lower_layer_idx, 0);
-  EXPECT_EQ(master_upper_layer_idx, 15);
+  EXPECT_EQ(master_upper_layer_idx, 15 - master_offload_layer_num);
   EXPECT_EQ(master_nextn_lower_layer_idx, -1);
   EXPECT_EQ(master_nextn_upper_layer_idx, -1);
-  EXPECT_EQ(worker_lower_layer_idx, 16);
+  EXPECT_EQ(worker_lower_layer_idx, 16 - master_offload_layer_num);
   EXPECT_EQ(worker_upper_layer_idx, 31);
   EXPECT_EQ(worker_nextn_lower_layer_idx, -1);
   EXPECT_EQ(worker_nextn_upper_layer_idx, -1);

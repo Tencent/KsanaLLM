@@ -82,9 +82,9 @@ Status DistributedCoordinator::InitializeCluster() {
   return control_channel_->Barrier();
 }
 
-Status DistributedCoordinator::SynchronizeNodeLayers() {
+Status DistributedCoordinator::SynchronizeNodeLayers(size_t master_offload_layer_num) {
   // This method tell the downstream data port of every node.
-  control_channel_->SynchronizeNodeLayers();
+  control_channel_->SynchronizeNodeLayers(master_offload_layer_num);
 
   // Connect downstream node.
   int try_times = 600;
@@ -107,6 +107,8 @@ Status DistributedCoordinator::SynchronizeNodeLayers() {
 }
 
 Status DistributedCoordinator::SynchronizeCacheBlockNum() { return control_channel_->SynchronizeCacheBlockNum(); }
+
+Status DistributedCoordinator::Barrier() { return control_channel_->Barrier(); }
 
 Status DistributedCoordinator::DestroyCluster() {
   // Close all data channels.

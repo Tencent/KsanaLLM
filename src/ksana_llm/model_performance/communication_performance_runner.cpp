@@ -56,7 +56,7 @@ void CommunicationPerformanceRunner::InitEnvs(const std::string& config_path) {
   KLLM_LOG_INFO << "Initialize distributed coordinator.";
   distributed_coordinator_->InitializeCluster();
   KLLM_LOG_INFO << "Start to synchronize node layers.";
-  distributed_coordinator_->SynchronizeNodeLayers();
+  distributed_coordinator_->SynchronizeNodeLayers(0);
 
   GetHiddenUnitBufferPool()->PreAllocateDeviceBuffer();
 }

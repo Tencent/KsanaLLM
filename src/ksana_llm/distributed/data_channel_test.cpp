@@ -53,8 +53,6 @@ class DataChannelTest : public testing::Test {
     Singleton<Environment>::GetInstance()->InitializeBlockManagerConfig();
     Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config);
 
-    int tp_para = Singleton<Environment>::GetInstance()->GetTensorParallelSize();
-
     // Must initialized before create data channel instance.
     master_hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();
     worker_hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();

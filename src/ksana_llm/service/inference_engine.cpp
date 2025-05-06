@@ -98,7 +98,11 @@ Status InferenceEngine::Initialize() {
                   << pipeline_config.upper_layer_idx << "].";
   } else {
     KLLM_LOG_INFO << "Start to synchronize node layers.";
-    distributed_coordinator_->SynchronizeNodeLayers();
+    // Get master_offload_layer_num from environment variable, default is 1
+    const char *master_offload_layer_num_env = std::getenv("MASTER_OFFLOAD_LAYER_NUM");
+    size_t master_offload_layer_num = master_offload_layer_num_env ? std::stoi(master_offload_layer_num_env) : 1;
+    KLLM_LOG_INFO << "Master offload layer num: " << master_offload_layer_num;
+    distributed_coordinator_->SynchronizeNodeLayers(master_offload_layer_num);
 
     PipelineConfig pipeline_config;
     Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
@@ -398,6 +402,10 @@ Status InferenceEngine::Start() {
     StartHandler();
   }
 
+  if (!context_->IsStandalone()) {
+    distributed_coordinator_->Barrier();
+    KLLM_LOG_INFO << "All Nodes are ready, ready to server";
+  }
 #ifndef ENABLE_ACL
   // Start warmup run
   if (context_->IsChief()) {

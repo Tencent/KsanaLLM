@@ -168,11 +168,11 @@ TEST_F(DistributedCoordinatorTest, TestDistributedCoordinator) {
   // Check context.
   EXPECT_TRUE(master_context_->IsChief() == true);
   EXPECT_TRUE(worker_context_->IsChief() == false);
-
+  size_t master_offload_layer_num = 1;
   // master node.
   auto master_fn = [&]() {
     master_distributed_coordinator_->InitializeCluster();
-    master_distributed_coordinator_->SynchronizeNodeLayers();
+    master_distributed_coordinator_->SynchronizeNodeLayers(master_offload_layer_num);
     master_distributed_coordinator_->SynchronizeCacheBlockNum();
     master_distributed_coordinator_->DestroyCluster();
   };
@@ -181,7 +181,7 @@ TEST_F(DistributedCoordinatorTest, TestDistributedCoordinator) {
   // worker node.
   auto worker_fn = [&]() {
     worker_distributed_coordinator_->InitializeCluster();
-    worker_distributed_coordinator_->SynchronizeNodeLayers();
+    worker_distributed_coordinator_->SynchronizeNodeLayers(master_offload_layer_num);
     worker_distributed_coordinator_->SynchronizeCacheBlockNum();
     worker_distributed_coordinator_->DestroyCluster();
   };
@@ -197,8 +197,8 @@ TEST_F(DistributedCoordinatorTest, TestDistributedCoordinator) {
   worker_env_->GetPipelineConfig(worker_pipeline_config);
 
   EXPECT_EQ(master_pipeline_config.lower_layer_idx, 0);
-  EXPECT_EQ(master_pipeline_config.upper_layer_idx, 15);
-  EXPECT_EQ(worker_pipeline_config.lower_layer_idx, 16);
+  EXPECT_EQ(master_pipeline_config.upper_layer_idx, 15 - master_offload_layer_num);
+  EXPECT_EQ(worker_pipeline_config.lower_layer_idx, 16 - master_offload_layer_num);
   EXPECT_EQ(worker_pipeline_config.upper_layer_idx, 31);
 
   EXPECT_EQ(master_pipeline_config.device_block_num, 6);

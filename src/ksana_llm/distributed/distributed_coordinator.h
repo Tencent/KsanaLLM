@@ -28,8 +28,9 @@ class DistributedCoordinator {
   Status DestroyCluster();
 
   // Synchronize layers and block num.
-  Status SynchronizeNodeLayers();
+  Status SynchronizeNodeLayers(size_t master_offload_layer_num);
   Status SynchronizeCacheBlockNum();
+  Status Barrier();
 
  private:
   PipelineConfig pipeline_config_;

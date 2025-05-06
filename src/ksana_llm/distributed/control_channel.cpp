@@ -3,7 +3,7 @@
 ==============================================================================*/
 #include "ksana_llm/distributed/control_channel.h"
 #include <torch/csrc/utils/variadic.h>
-
+#include <cassert>
 #include <chrono>
 #include <complex>
 #include <mutex>
@@ -510,86 +510,130 @@ Status ControlChannel::AddNode() {
   return status;
 }
 
-Status ControlChannel::SynchronizeNodeLayers() {
-  ModelConfig model_config;
-  env_->GetModelConfig("", model_config);
-  const int num_layer = model_config.num_layer;
-  const int quotient = num_layer / world_size_;
-  const int remainder = num_layer % world_size_;
+std::map<int, std::pair<int, int>> ControlChannel::GenerateLayerDistribution(int num_layer,
+                                                                             size_t master_offload_layer_num) {
+  std::map<int, std::pair<int, int>> layer_distribution;
 
-  // For master node.
-  if (node_rank_ == 0) {
-    PipelineConfig pipeline_config;
-    env_->GetPipelineConfig(pipeline_config);
+  // Fast path for single node case
+  if (world_size_ <= 1) {
+    layer_distribution[0] = std::make_pair(0, num_layer - 1);
+    return layer_distribution;
+  }
 
-    // update master pipeline config.
-    pipeline_config.lower_layer_idx = 0;
-    pipeline_config.upper_layer_idx = quotient - 1;
-    // only master node do nextn predict
-    if (model_config.num_nextn_predict_layers != 0 && env_->IsMTPEnabled()) {
-      pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
-      pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+  int quotient = num_layer / world_size_;
+  int remainder = num_layer % world_size_;
+
+  // Calculate how many layers the master node has
+  int master_layers = quotient;  // reminders are assigned to workers
+
+  // If offloading layers, assert that we're not trying to offload more layers than the master has (minus 1)
+  if (master_offload_layer_num > 0) {
+    assert(master_offload_layer_num < static_cast<size_t>(master_layers) &&
+           "Cannot offload more layers than the master node has (minus 1)");
+  }
+
+  // Set master node's range (with or without offloading)
+  master_layers = master_layers - static_cast<int>(master_offload_layer_num);
+  layer_distribution[0] = std::make_pair(0, master_layers - 1);
+
+  // Distribute layers to worker nodes
+  int current_upper_layer = master_layers - 1;
+
+  // Recompute layer distribution for remaining nodes
+  size_t remaining_worker_nodes = world_size_ - 1;
+  int num_layer_left = num_layer - master_layers;
+  quotient = num_layer_left / remaining_worker_nodes;
+  remainder = num_layer_left % remaining_worker_nodes;
+
+  for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+    int remainder_pad = 0;
+    if (remainder > 0) {
+      remainder_pad++;
+      remainder--;
     }
-    pipeline_config.downstream_host = rank_data_nodes_[1].host;
-    pipeline_config.downstream_port = rank_data_nodes_[1].port;
-    env_->SetPipelineConfig(pipeline_config);
 
-    KLLM_LOG_INFO << "ControlChannel set master node " << node_rank_ << ", data downstream endpoint "
-                  << pipeline_config.downstream_host << ":" << pipeline_config.downstream_port
-                  << ", normal layer range [" << pipeline_config.lower_layer_idx << ", "
-                  << pipeline_config.upper_layer_idx << "], nextn layer range ["
-                  << pipeline_config.lower_nextn_layer_idx << ", " << pipeline_config.upper_nextn_layer_idx << "].";
+    const int lower_layer_idx = current_upper_layer + 1;
+    const int upper_layer_idx = lower_layer_idx + quotient - 1 + remainder_pad;
+    current_upper_layer = upper_layer_idx;
 
-    // Send to every node.
-    int padding = 0;
-    int current_upper_layer = pipeline_config.upper_layer_idx;
-    for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
-      if (padding < remainder) {
-        ++padding;
-      }
+    layer_distribution[node_rank] = std::make_pair(lower_layer_idx, upper_layer_idx);
+  }
 
-      const int lower_layer_idx = current_upper_layer + 1;
-      const int upper_layer_idx = (node_rank + 1) * quotient - 1 + padding;
-      current_upper_layer = upper_layer_idx;
+  return layer_distribution;
+}
 
-      Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
-      if (req_packet == nullptr) {
-        throw std::runtime_error("ControlChannel::SynchronizeNodeLayers allocate memory error.");
-      }
-
-      AllocateLayerRequest* layer_req = reinterpret_cast<AllocateLayerRequest*>(req_packet->body);
-      layer_req->lower_layer_idx = lower_layer_idx;
-      layer_req->upper_layer_idx = upper_layer_idx;
-      // only master node do nextn predict
-      layer_req->lower_nextn_layer_idx = -1;
-      layer_req->upper_nextn_layer_idx = -1;
-
-      // post-data_node
-      if (node_rank == world_size_ - 1) {
-        strcpy(layer_req->downstream_host, pipeline_config.data_host.c_str());
-        layer_req->downstream_port = pipeline_config.data_port;
-      } else {
-        strcpy(layer_req->downstream_host, rank_data_nodes_[node_rank + 1].host.c_str());
-        layer_req->downstream_port = rank_data_nodes_[node_rank + 1].port;
-      }
-
-      // Broadcast nccl unique_id for all nodes.
-      memcpy(layer_req->nccl_unique_id, pipeline_config.nccl_unique_id, sizeof(pipeline_config.nccl_unique_id));
-      KLLM_LOG_INFO << "ControlChannel set worker node " << node_rank << ", data downstream endpoint "
-                    << layer_req->downstream_host << ":" << layer_req->downstream_port << ", layer range ["
-                    << lower_layer_idx << ", " << upper_layer_idx << "].";
-      Status status = raw_socket_->Send(rank_nodes_[node_rank], req_packet);
-      free(req_packet);
-
-      if (!status.OK()) {
-        KLLM_LOG_ERROR << "ControlChannel sync node layers error, send packet failed, info:" << status.GetMessage();
-      }
-    }
-  } else {
-    // for worker node,  wait master response
+Status ControlChannel::SynchronizeNodeLayers(size_t master_offload_layer_num) {
+  if (node_rank_ != 0) {
+    // for worker node, wait master response
     std::unique_lock<std::mutex> lock(mutex_);
 
     layer_allocation_cv_.wait(lock, [this]() -> bool { return layer_allocated_; });
+    return Status();
+  }
+
+  // For master node.
+  ModelConfig model_config;
+  env_->GetModelConfig("", model_config);
+
+  // Generate layer distribution for all nodes
+  auto layer_distribution = GenerateLayerDistribution(model_config.num_layer, master_offload_layer_num);
+
+  PipelineConfig pipeline_config;
+  env_->GetPipelineConfig(pipeline_config);
+
+  // update master pipeline config.
+  pipeline_config.lower_layer_idx = layer_distribution[0].first;
+  pipeline_config.upper_layer_idx = layer_distribution[0].second;
+
+  // only master node do nextn predict
+  if (model_config.num_nextn_predict_layers != 0 && env_->IsMTPEnabled()) {
+    pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
+    pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+  }
+  pipeline_config.downstream_host = rank_data_nodes_[1].host;
+  pipeline_config.downstream_port = rank_data_nodes_[1].port;
+  env_->SetPipelineConfig(pipeline_config);
+
+  KLLM_LOG_INFO << "ControlChannel set master node " << node_rank_ << ", data downstream endpoint "
+                << pipeline_config.downstream_host << ":" << pipeline_config.downstream_port << ", normal layer range ["
+                << pipeline_config.lower_layer_idx << ", " << pipeline_config.upper_layer_idx
+                << "], nextn layer range [" << pipeline_config.lower_nextn_layer_idx << ", "
+                << pipeline_config.upper_nextn_layer_idx << "].";
+
+  // Send to every worker node.
+  for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+    Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
+    if (req_packet == nullptr) {
+      throw std::runtime_error("ControlChannel::SynchronizeNodeLayers allocate memory error.");
+    }
+
+    AllocateLayerRequest* layer_req = reinterpret_cast<AllocateLayerRequest*>(req_packet->body);
+    layer_req->lower_layer_idx = layer_distribution[node_rank].first;
+    layer_req->upper_layer_idx = layer_distribution[node_rank].second;
+    // only master node do nextn predict
+    layer_req->lower_nextn_layer_idx = -1;
+    layer_req->upper_nextn_layer_idx = -1;
+
+    // post-data_node
+    if (node_rank == world_size_ - 1) {
+      strcpy(layer_req->downstream_host, pipeline_config.data_host.c_str());
+      layer_req->downstream_port = pipeline_config.data_port;
+    } else {
+      strcpy(layer_req->downstream_host, rank_data_nodes_[node_rank + 1].host.c_str());
+      layer_req->downstream_port = rank_data_nodes_[node_rank + 1].port;
+    }
+
+    // Broadcast nccl unique_id for all nodes.
+    memcpy(layer_req->nccl_unique_id, pipeline_config.nccl_unique_id, sizeof(pipeline_config.nccl_unique_id));
+    KLLM_LOG_INFO << "ControlChannel set worker node " << node_rank << ", data downstream endpoint "
+                  << layer_req->downstream_host << ":" << layer_req->downstream_port << ", layer range ["
+                  << layer_distribution[node_rank].first << ", " << layer_distribution[node_rank].second << "].";
+    Status status = raw_socket_->Send(rank_nodes_[node_rank], req_packet);
+    free(req_packet);
+
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "ControlChannel sync node layers error, send packet failed, info:" << status.GetMessage();
+    }
   }
 
   return Status();
