@@ -43,7 +43,7 @@ The system uses a hierarchical data model:
   - Tracks its online status via heartbeats
 
 - **Communication Group Pair**: Links a prefill group with a decode group
-  - Contains a unique NCCL ID for inter-group communication
+  - Contains a unique Communication ID for inter-group communication
   - Tracks its last active timestamp
 
 #### 2.1 Detailed Data Structure Diagrams
@@ -68,7 +68,7 @@ The system uses a hierarchical data model:
 ├─────────────────────────┤  │ ││
 │ prefill_group: str      │  │ ││
 │ decode_group: str       │  │ ││
-│ nccl_id: str            │◄─┘ ││
+│ comm_id: str            │◄─┘ ││
 │ created_at: datetime    │    ││
 │ last_active: datetime   │    ││
 └─────────────────────────┘    ││
@@ -101,7 +101,7 @@ The system uses a hierarchical data model:
 │ device_count: int       │     │
 │ last_heartbeat: datetime│     │
 │ is_online: bool         │     │
-│ nccl_id: str            │     │
+│ comm_id: str            │     │
 │ job_id: str             │     │
 │ start_time: str         │     │
 └─────────────────────────┘     │
@@ -228,7 +228,7 @@ The system maintains node state through:
 ### 6. Communication Coordination
 
 The system coordinates inter-group communication by:
-- Managing NCCL IDs for each prefill-decode group pair
+- Managing Communication IDs for each prefill-decode group pair
 - Distributing communication group information via heartbeat responses
 - Supporting registration of communication IDs by prefill master nodes
 
@@ -240,8 +240,8 @@ The system coordinates inter-group communication by:
 │ Master Node   │     │   Service     │     │ Nodes         │
 ├───────────────┤     ├───────────────┤     ├───────────────┤
 │ Generate      │     │               │     │               │
-│ NCCL ID       │────►│ Store NCCL ID │     │               │
-│               │     │               │────►│ Get NCCL ID   │
+│ Comm ID       │────►│ Store Comm ID │     │               │
+│               │     │               │────►│ Get Comm ID   │
 │               │     │               │     │ via Heartbeat │
 │ Connect to    │◄───────────────────────►│ Connect to    │
 │ Decode Nodes  │     │               │     │ Prefill Nodes │
@@ -430,20 +430,20 @@ curl -X GET http://localhost:9080/api/v1/nodes/e39920b3-46a1-43d5-8fef-f458823dc
 }
 ```
 
-#### Prefill Master Node Register nccl_id
+#### Prefill Master Node Register Communication_id
 
 ```bash
 # Request
-curl -X POST http://localhost:9080/api/v1/nodes/registerNncclId \
+curl -X POST http://localhost:9080/api/v1/nodes/registerCommId \
   -H "Content-Type: application/json" \
   -d '{
   "node_id":"node_id",
   "comm_key":"prefill_group_0_decode_group_0",
-  "nccl_id":"6666666-66666-666666-6666-6666666666"
+  "comm_id":"6666666-66666-666666-6666-6666666666"
   }'
 
 # Response
-{"status":"OK", "nccl_id": "6666666-66666-666666-6666-6666666666"}
+{"status":"OK", "comm_id": "6666666-66666-666666-6666-6666666666"}
 ```
 
 
@@ -477,8 +477,8 @@ curl -X POST http://localhost:9080/api/v1/nodes/heartbeat \
   "prefill_groups":{"prefill_group_0":{"node_rank_0":"192.168.0.1:12345"}},
   "decode_groups":{"decode_group_0":{"node_rank_0":"192.168.0.2:12346"}},
     "comm_groups": {
-    "prefill_group_1_decode_group_1": "base64(nccl_id_1)",
-    "prefill_group_2_decode_group_1": "base64(nccl_id_3)"
+    "prefill_group_1_decode_group_1": "base64(comm_id_1)",
+    "prefill_group_2_decode_group_1": "base64(comm_id_3)"
   }
 ```
 
@@ -502,8 +502,8 @@ curl -X POST http://localhost:9080/api/v1/nodes/heartbeat \
     "decode_group_1": {"node_rank_0": "10.0.0.6:12306", "node_rank_1": "10.0.0.7:12307"}
   },
   "comm_groups": {
-    "prefill_group_1_decode_group_1": "base64(nccl_id_1)",
-    "prefill_group_2_decode_group_1": "base64(nccl_id_3)"
+    "prefill_group_1_decode_group_1": "base64(comm_id_1)",
+    "prefill_group_2_decode_group_1": "base64(comm_id_3)"
   }
 }
 ```

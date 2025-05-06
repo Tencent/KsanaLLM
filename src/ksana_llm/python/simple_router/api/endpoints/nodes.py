@@ -20,7 +20,7 @@ from db import db
 from models import NodeInfo
 
 # Configure logging
-logger = logging.getLogger("nccl_coordinator")
+logger = logging.getLogger("comm_coordinator")
 
 
 # Request and response models
@@ -54,7 +54,7 @@ class RegisterNodeRequest(BaseModel):
         device_count: Number of devices (optional).
         job_id: Job ID (optional).
         start_time: Start time (optional).
-        nccl_id: NCCL ID (optional).
+        comm_id: Communication ID (optional).
     """
 
     host_address: str
@@ -67,7 +67,7 @@ class RegisterNodeRequest(BaseModel):
     device_count: Optional[int] = None
     job_id: Optional[str] = None
     start_time: Optional[str] = None
-    nccl_id: Optional[str] = None
+    comm_id: Optional[str] = None
 
 
 class NodeResponse(BaseModel):
@@ -186,18 +186,18 @@ class RankAssignmentResponse(BaseModel):
     world_size: Optional[int] = None
 
 
-class RegisterNCCLIDRequest(BaseModel):
-    """Register NCCL ID request model.
+class RegisterCommIDRequest(BaseModel):
+    """Register Communication ID request model.
 
     Attributes:
         node_id: ID of the node.
         comm_key: Communication key.
-        nccl_id: NCCL ID.
+        comm_id: Communication ID.
     """
 
     node_id: str
     comm_key: str
-    nccl_id: str
+    comm_id: str
 
 
 # Create router
@@ -227,7 +227,7 @@ async def register_node(request: RegisterNodeRequest):
         # Handle hostname - if not provided, use IP address
         hostname = request.hostname or request.host_address.replace(".", "-")
 
-        # Create node - removed nccl_id related content
+        # Create node - removed comm_id related content
         cluster_name = (
             request.cluster_name if request.cluster_name else settings.cluster_name
         )
@@ -342,18 +342,18 @@ async def get_node(node_id: str = Path(..., description="Node ID")):
     )
 
 
-@router.post("/registerNncclId", status_code=200)
-async def register_nccl_id(request: RegisterNCCLIDRequest):
-    """Register NCCL ID for a communication group.
+@router.post("/registerCommId", status_code=200)
+async def register_comm_id(request: RegisterCommIDRequest):
+    """Register Communication ID for a communication group.
 
-    This endpoint is used to update the NCCL ID of an existing communication group,
+    This endpoint is used to update the Communication ID of an existing communication group,
     typically called by the rank 0 of a prefill node.
 
     Args:
-        request: The NCCL ID registration request.
+        request: The Communication ID registration request.
 
     Returns:
-        A status message and the registered NCCL ID.
+        A status message and the registered Communication ID.
 
     Raises:
         HTTPException: If registration fails or the node is not authorized.
@@ -369,19 +369,19 @@ async def register_nccl_id(request: RegisterNCCLIDRequest):
 
     if node_info.group_role != "prefill":
         raise HTTPException(
-            status_code=403, detail="Only prefill nodes can register NCCL ID"
+            status_code=403, detail="Only prefill nodes can register Communication ID"
         )
 
     if node_info.node_rank != 0:
         raise HTTPException(
-            status_code=403, detail="Only rank 0 of prefill nodes can register NCCL ID"
+            status_code=403, detail="Only rank 0 of prefill nodes can register Communication ID"
         )
 
-    if not request.nccl_id:
-        raise HTTPException(status_code=400, detail="NCCL ID cannot be empty")
+    if not request.comm_id:
+        raise HTTPException(status_code=400, detail="Communication ID cannot be empty")
 
     try:
-        success = db.register_nccl_id(request.comm_key, request.nccl_id)
+        success = db.register_comm_id(request.comm_key, request.comm_id)
         if not success:
             raise HTTPException(
                 status_code=404,
@@ -389,9 +389,9 @@ async def register_nccl_id(request: RegisterNCCLIDRequest):
             )
 
         # Return response in specified format
-        return {"status": "OK", "nccl_id": request.nccl_id}
+        return {"status": "OK", "comm_id": request.comm_id}
     except Exception as e:
-        logger.error(f"Failed to register NCCL ID: {str(e)}")
+        logger.error(f"Failed to register Communication ID: {str(e)}")
         raise HTTPException(
-            status_code=500, detail=f"Failed to register NCCL ID: {str(e)}"
+            status_code=500, detail=f"Failed to register Communication ID: {str(e)}"
         )

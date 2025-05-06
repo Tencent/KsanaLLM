@@ -24,7 +24,7 @@ logging.basicConfig(
     level=getattr(logging, settings.log_level),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger("nccl_coordinator")
+logger = logging.getLogger("comm_coordinator")
 
 
 def create_default_cluster():

@@ -25,7 +25,7 @@ class NodeInfo(BaseModel):
     device_count: int  # Changed from gpu_count to device_count
     last_heartbeat: datetime = Field(default_factory=datetime.now)
     is_online: bool = True
-    nccl_id: Optional[str] = None
+    comm_id: Optional[str] = None
     job_id: Optional[str] = None
     start_time: Optional[str] = None
 
@@ -61,7 +61,7 @@ class NodeInfo(BaseModel):
             "is_online": self.is_online,
             "last_heartbeat": self.last_heartbeat.isoformat(),
             "device": self.device,
-            "nccl_id": self.nccl_id,
+            "comm_id": self.comm_id,
             "job_id": self.job_id,
             "start_time": self.start_time,
         }
@@ -72,7 +72,7 @@ class CommGroupPair(BaseModel):
 
     prefill_group: str
     decode_group: str
-    nccl_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    comm_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     created_at: datetime = Field(default_factory=datetime.now)
     last_active: datetime = Field(default_factory=lambda: datetime.now())
 
@@ -181,7 +181,7 @@ class ClusterInfo(BaseModel):
                     self.comm_groups[comm_key] = CommGroupPair(
                         prefill_group=group.group_name,
                         decode_group=decode_group_name,
-                        nccl_id="",  # Initially set to empty string
+                        comm_id="",  # Initially set to empty string
                     )
 
         elif group.group_role == "decode":
@@ -194,7 +194,7 @@ class ClusterInfo(BaseModel):
                     self.comm_groups[comm_key] = CommGroupPair(
                         prefill_group=prefill_group_name,
                         decode_group=group.group_name,
-                        nccl_id="",  # Initially set to empty string
+                        comm_id="",  # Initially set to empty string
                     )
 
         else:
@@ -294,4 +294,4 @@ class ClusterInfo(BaseModel):
 
     def get_comm_groups(self) -> Dict[str, str]:
         """Get NCCL IDs for all communication group pairs"""
-        return {k: v.nccl_id for k, v in self.comm_groups.items()}
+        return {k: v.comm_id for k, v in self.comm_groups.items()}

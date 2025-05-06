@@ -34,7 +34,7 @@ class GroupResponse(BaseModel):
 class GroupDetailResponse(GroupResponse):
     """Detailed group information response"""
 
-    nccl_id: Optional[str] = None
+    comm_id: Optional[str] = None
     nodes: Dict[str, Any] = {}
 
 
@@ -49,9 +49,9 @@ async def get_group(
     cluster_name: str = Path(..., description="Cluster name"),
     group_role: str = Path(..., description="Group type (prefill/decode)"),
     group_name: str = Path(..., description="Group name"),
-    include_nccl_id: bool = Query(
+    include_comm_id: bool = Query(
         False,
-        description="Include NCCL ID (only for ready prefill groups or any decode group)",
+        description="Include Communication ID (only for ready prefill groups or any decode group)",
     ),
 ):
     """Get specific group detailed information"""
@@ -68,12 +68,12 @@ async def get_group(
             status_code=404, detail=f"{group_role} group '{group_name}' does not exist"
         )
 
-    # Decide whether to include NCCL ID
-    nccl_id = None
-    if include_nccl_id and (
+    # Decide whether to include Communication ID
+    comm_id = None
+    if include_comm_id and (
         group_role == "decode" or (group_role == "prefill" and group.is_ready)
     ):
-        nccl_id = group.nccl_id
+        comm_id = group.comm_id
 
     # Convert nodes to dictionary
     nodes_dict = {}
@@ -91,6 +91,6 @@ async def get_group(
         world_size=group.world_size,
         created_at=group.created_at,
         last_updated=group.last_updated,
-        nccl_id=nccl_id,
+        comm_id=comm_id,
         nodes=nodes_dict,
     )

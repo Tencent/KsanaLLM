@@ -5,7 +5,7 @@
 """Database coordinator for the KsanaLLM Router service.
 
 This module contains the main database coordinator logic for managing clusters,
-groups, nodes, and NCCL communication in the router service.
+groups, nodes, and Communication communication in the router service.
 """
 
 import logging
@@ -23,11 +23,11 @@ logging.basicConfig(
     level=getattr(logging, settings.log_level),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger("nccl_coordinator")
+logger = logging.getLogger("comm_coordinator")
 
 
 class CoordinatorDB:
-    """NCCL Coordinator Database.
+    """Communication Coordinator Database.
 
     This class manages the coordination between prefill and decode nodes,
     including node registration, heartbeat tracking, and communication group setup.
@@ -78,7 +78,7 @@ class CoordinatorDB:
         self.decode_change_listeners = []
 
         logger.info(
-            f"NCCL coordinator database initialized, using {settings.storage_mode} storage mode"
+            f"Communication coordinator database initialized, using {settings.storage_mode} storage mode"
         )
 
     def register_cluster(self, cluster_name: str) -> str:
@@ -215,11 +215,12 @@ class CoordinatorDB:
         if node.node_id not in group.nodes:
             group.add_node(node)
 
-            # If this is the first node and a prefill Master node (rank 0), update all related comm group NCCL IDs
-            if node.group_role == "prefill" and node.node_rank == 0 and node.nccl_id:
-                # Use the provided nccl_id
+            # If this is the first node and a prefill Master node (rank 0), 
+            # update all related comm group Communication IDs
+            if node.group_role == "prefill" and node.node_rank == 0 and node.comm_id:
+                # Use the provided comm_id
                 logger.info(
-                    f"Getting NCCL ID from prefill group '{node.group_name}' master node: {node.nccl_id}"
+                    f"Getting Communication ID from prefill group '{node.group_name}' master node: {node.comm_id}"
                 )
 
                 # Iterate through all decode groups to update or create comm groups
@@ -227,17 +228,17 @@ class CoordinatorDB:
                     comm_key = f"{node.group_name}_{decode_group_name}"
                     # Check if comm group already exists
                     if comm_key in cluster.comm_groups:
-                        # Update existing comm group NCCL ID
-                        cluster.comm_groups[comm_key].nccl_id = node.nccl_id
-                        logger.info(f"Updated NCCL ID for comm group {comm_key}")
+                        # Update existing comm group Communication ID
+                        cluster.comm_groups[comm_key].comm_id = node.comm_id
+                        logger.info(f"Updated Communication ID for comm group {comm_key}")
                     else:
                         # Create new comm group
                         cluster.comm_groups[comm_key] = CommGroupPair(
                             prefill_group=node.group_name,
                             decode_group=decode_group_name,
-                            nccl_id=node.nccl_id,
+                            comm_id=node.comm_id,
                         )
-                        logger.info(f"Created comm group {comm_key} and set NCCL ID")
+                        logger.info(f"Created comm group {comm_key} and set Communication ID")
         else:
             # Update existing node
             group.nodes[node.node_id] = node
@@ -452,14 +453,14 @@ class CoordinatorDB:
                         if comm_key in cluster.comm_groups:
                             comm_groups[comm_key] = cluster.comm_groups[
                                 comm_key
-                            ].nccl_id
+                            ].comm_id
                         else:
                             # If comm group doesn't exist, try to create it
-                            nccl_id = self.register_uuid_for_comm_group(
+                            comm_id = self.register_uuid_for_comm_group(
                                 group_name, c_name, cluster_name
                             )
-                            if nccl_id:
-                                comm_groups[comm_key] = nccl_id
+                            if comm_id:
+                                comm_groups[comm_key] = comm_id
         else:  # decode node
             # Add current decode group
             own_group = {f"node_rank_{node.node_rank}": node_address}
@@ -483,14 +484,14 @@ class CoordinatorDB:
                         if comm_key in cluster.comm_groups:
                             comm_groups[comm_key] = cluster.comm_groups[
                                 comm_key
-                            ].nccl_id
+                            ].comm_id
                         else:
                             # If comm group doesn't exist, try to create it
-                            nccl_id = self.register_uuid_for_comm_group(
+                            comm_id = self.register_uuid_for_comm_group(
                                 p_name, group_name, cluster_name
                             )
-                            if nccl_id:
-                                comm_groups[comm_key] = nccl_id
+                            if comm_id:
+                                comm_groups[comm_key] = comm_id
 
         # Add dictionaries to response
         minimal_response["prefill_groups"] = prefill_groups
@@ -708,10 +709,10 @@ class CoordinatorDB:
         if total_timeouts > 0:
             logger.info(f"Cleanup complete, total {total_timeouts} nodes timed out")
 
-    def get_nccl_id(
+    def get_comm_id(
         self, cluster_name: str, prefill_group_name: str, decode_group_name: str
     ) -> Optional[str]:
-        """Get NCCL ID between prefill and decode groups.
+        """Get Communication ID between prefill and decode groups.
 
         Args:
             cluster_name: Cluster name.
@@ -719,7 +720,7 @@ class CoordinatorDB:
             decode_group_name: Decode group name.
 
         Returns:
-            NCCL ID or None (if doesn't exist).
+            Communication ID or None (if doesn't exist).
         """
         # Check if cluster exists
         cluster = self.storage.get_cluster(cluster_name)
@@ -737,13 +738,13 @@ class CoordinatorDB:
                 prefill_group_name, decode_group_name, cluster_name
             )
 
-        # Return existing NCCL ID
-        return comm_group.nccl_id
+        # Return existing Communication ID
+        return comm_group.comm_id
 
     def register_uuid_for_comm_group(
         self, prefill_group: str, decode_group: str, cluster_name: str
     ) -> Optional[str]:
-        """Register a unique NCCL ID for a prefill-decode group pair.
+        """Register a unique Communication ID for a prefill-decode group pair.
 
         Args:
             prefill_group: The name of the prefill group.
@@ -751,7 +752,7 @@ class CoordinatorDB:
             cluster_name: The name of the cluster.
 
         Returns:
-            The registered NCCL ID, or None if registration failed.
+            The registered Communication ID, or None if registration failed.
         """
         cluster = self.storage.get_cluster(cluster_name)
         if not cluster:
@@ -761,7 +762,7 @@ class CoordinatorDB:
 
         # Check if comm group already exists
         if comm_key in cluster.comm_groups:
-            return cluster.comm_groups[comm_key].nccl_id
+            return cluster.comm_groups[comm_key].comm_id
 
         # Check if prefill and decode groups exist
         prefill = cluster.prefill_groups.get(prefill_group)
@@ -782,22 +783,22 @@ class CoordinatorDB:
         self.storage.save_cluster(cluster)
 
         logger.info(
-            f"NCCL ID for prefill group '{prefill_group}' decode group '{decode_group}'"
+            f"Communication ID for prefill group '{prefill_group}' decode group '{decode_group}'"
         )
 
-        return comm_pair.nccl_id
+        return comm_pair.comm_id
 
-    def register_nccl_id(self, comm_key: str, nccl_id: str) -> bool:
-        """Update NCCL ID for a comm group.
+    def register_comm_id(self, comm_key: str, comm_id: str) -> bool:
+        """Update Communication ID for a comm group.
 
         Args:
             comm_key: Communication group key, format is "prefill_group_decode_group".
-            nccl_id: Corresponding NCCL ID value.
+            comm_id: Corresponding Communication ID value.
 
         Returns:
             Whether update was successful.
         """
-        logger.info(f"Updating NCCL ID for comm group {comm_key}: {nccl_id}")
+        logger.info(f"Updating Communication ID for comm group {comm_key}: {comm_id}")
 
         # Parse comm group key to extract prefill and decode group
         try:
@@ -810,8 +811,8 @@ class CoordinatorDB:
             for cluster in self.storage.list_clusters():
                 # Check if key exists in cluster comm groups
                 if comm_key in cluster.comm_groups:
-                    # Update NCCL ID
-                    cluster.comm_groups[comm_key].nccl_id = nccl_id
+                    # Update Communication ID
+                    cluster.comm_groups[comm_key].comm_id = comm_id
                     cluster.comm_groups[comm_key].last_active = datetime.now()
                     cluster.last_updated = datetime.now()
 
@@ -819,7 +820,7 @@ class CoordinatorDB:
                     self.storage.save_cluster(cluster)
 
                     logger.info(
-                        f"Successfully updated NCCL ID for comm group {comm_key}"
+                        f"Successfully updated Communication ID for comm group {comm_key}"
                     )
                     return True
 
@@ -827,7 +828,7 @@ class CoordinatorDB:
             return False
 
         except Exception as e:    # pylint: disable=broad-except
-            logger.error(f"Error updating comm group NCCL ID: {str(e)}")
+            logger.error(f"Error updating comm group Communication ID: {str(e)}")
             return False
 
     def _notify_prefill_change(self, action: str, cluster_name: str, group_name: str):

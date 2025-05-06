@@ -132,10 +132,10 @@ async def generate(req: Request):
         # Use fixed configuration
         prefill = pick(PREFILL_NODES)
         prefill_name = prefill[0]
-        prefill_url = prefill[1] + "/generate"
+        prefill_url = f"http://{prefill[1]}/generate"
         decode = pick(DECODE_NODES)
         decode_name = decode[0]
-        decode_url = decode[1] + "/generate"
+        decode_url = f"http://{decode[1]}/generate"
 
     logger.info(f"Routing to prefill: {prefill_url}, decode: {decode_url}")
     

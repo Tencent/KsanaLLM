@@ -9,7 +9,7 @@ import logging
 from models import ClusterInfo
 from storage import StorageBackend
 
-logger = logging.getLogger("nccl_coordinator")
+logger = logging.getLogger("comm_coordinator")
 
 
 class MemoryStorage(StorageBackend):

@@ -17,7 +17,7 @@ import etcd3
 from config import settings
 
 
-logger = logging.getLogger("nccl_coordinator")
+logger = logging.getLogger("comm_coordinator")
 
 
 class EtcdStorage(StorageBackend):
@@ -180,7 +180,7 @@ class EtcdStorage(StorageBackend):
                         node_data.get("last_heartbeat", datetime.now().isoformat())
                     ),
                     is_online=node_data.get("is_online", True),
-                    nccl_id=node_data.get("nccl_id"),
+                    comm_id=node_data.get("comm_id"),
                     job_id=node_data.get("job_id"),
                     start_time=node_data.get("start_time"),
                 )
@@ -214,7 +214,7 @@ class EtcdStorage(StorageBackend):
             comm_pair = CommGroupPair(
                 prefill_group=comm_data.get("prefill_group", ""),
                 decode_group=comm_data.get("decode_group", ""),
-                nccl_id=comm_data.get("nccl_id", ""),
+                comm_id=comm_data.get("comm_id", ""),
                 created_at=datetime.fromisoformat(
                     comm_data.get("created_at", datetime.now().isoformat())
                 ),
@@ -284,7 +284,7 @@ class EtcdStorage(StorageBackend):
                 "device_count": node.device_count,
                 "last_heartbeat": node.last_heartbeat.isoformat(),
                 "is_online": node.is_online,
-                "nccl_id": node.nccl_id,
+                "comm_id": node.comm_id,
                 "job_id": node.job_id,
                 "start_time": node.start_time,
             }
@@ -297,7 +297,7 @@ class EtcdStorage(StorageBackend):
         return {
             "prefill_group": comm_pair.prefill_group,
             "decode_group": comm_pair.decode_group,
-            "nccl_id": comm_pair.nccl_id,
+            "comm_id": comm_pair.comm_id,
             "created_at": comm_pair.created_at.isoformat(),
             "last_active": comm_pair.last_active.isoformat(),
         }
