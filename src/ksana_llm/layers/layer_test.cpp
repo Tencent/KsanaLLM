@@ -130,7 +130,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          kv_head_num,
                          size_per_head,
                          stride_size,
-                         static_cast<int>(1),
+                         static_cast<size_t>(1),
                          TYPE_FP16,
                          k_scale,
                          v_scale,
@@ -254,7 +254,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          kv_head_num,
                          static_cast<int>(size_per_head),
                          stride_size,
-                         static_cast<int>(1),
+                         static_cast<size_t>(1),
                          TYPE_FP16,
                          k_scale,
                          v_scale,
@@ -1021,7 +1021,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   size_t expert_hidden_size = 1024;
   size_t expert_inter_size = 2688;
   size_t expert_topk = 1;
-  int tp_size = 1;
+  size_t tp_size = 1;
   size_t group_size = 128;
   size_t num_bits = 4;
   int pack_factor = 32;

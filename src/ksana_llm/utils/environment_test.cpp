@@ -734,4 +734,33 @@ TEST_F(EnvironmentTest, LoadBalancingConfig) {
   EXPECT_TRUE(status.OK());
 }
 
+// 测试Expert-Parallel配置读取
+TEST_F(EnvironmentTest, InitExpertParaConfig) {
+  setenv("EXPERT_WORLD_SIZE", "8", 1);
+  setenv("EXPERT_NODE_RANK", "5", 1);
+  setenv("EXPERT_MASTER_HOST", "localhost", 1);
+  setenv("EXPERT_MASTER_PORT", "12345", 1);
+
+  env_.tensor_parallel_size_ = 12;
+  env_.expert_parallel_size_ = 6;
+  env_.InitializeExpertParallelConfig();
+  ExpertParallelConfig expert_parallel_config;
+  env_.GetExpertParallelConfig(expert_parallel_config);
+  EXPECT_EQ(expert_parallel_config.expert_para_size, 6);
+  EXPECT_EQ(expert_parallel_config.expert_tensor_para_size, 2);
+  EXPECT_EQ(expert_parallel_config.expert_world_size, 8);
+  EXPECT_EQ(expert_parallel_config.expert_node_rank, 5);
+  EXPECT_EQ(expert_parallel_config.expert_master_host, "localhost");
+  EXPECT_EQ(expert_parallel_config.expert_master_port, 12345);
+
+  // 验证计算的值
+  EXPECT_EQ(expert_parallel_config.global_expert_para_size,
+            expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size);
+
+  unsetenv("EXPERT_MASTER_HOST");
+  unsetenv("EXPERT_MASTER_PORT");
+  unsetenv("EXPERT_WORLD_SIZE");
+  unsetenv("EXPERT_NODE_RANK");
+}
+
 }  // namespace ksana_llm

@@ -88,7 +88,7 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
   size_t max_token_num = attn_config.model_config.max_scheduler_token_num;
   size_t max_batch_size = attn_config.model_config.max_batch_size;
   int head_num = attn_config.model_config.head_num;
-  int tensor_para_size = attn_config.model_config.tensor_para_size;
+  size_t tensor_para_size = attn_config.model_config.tensor_para_size;
   head_num_per_tp_ = head_num / tensor_para_size;
   uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   qk_nope_head_dim_ = attn_config.model_config.mla_config.qk_nope_head_dim;

@@ -33,7 +33,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   }
 
   int head_num = model_config.head_num;
-  int tensor_para_size = model_config.tensor_para_size;
+  size_t tensor_para_size = model_config.tensor_para_size;
   int head_num_per_tp = head_num / tensor_para_size;
   int size_per_head = model_config.size_per_head;
 
@@ -1091,7 +1091,7 @@ void ModelInput::PrepareFlashMla() {
   if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
     Stream stream = context_->GetH2DStreams()[rank_];
     int head_num = model_config_.head_num;
-    int tensor_para_size = model_config_.tensor_para_size;
+    size_t tensor_para_size = model_config_.tensor_para_size;
     int head_num_per_tp = head_num / tensor_para_size;
     llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
     GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, stream.Get());

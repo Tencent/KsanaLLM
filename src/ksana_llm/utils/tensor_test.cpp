@@ -31,7 +31,7 @@ TEST(WorkspaceTest, CommonTest) {
 TEST(TensorTest, CommonTest) {
   InitializeTestEnvironment();
 
-  constexpr int tensor_parallel_size = 1;
+  constexpr size_t tensor_parallel_size = 1;
   std::shared_ptr<Context> context = std::make_shared<Context>(tensor_parallel_size);
   constexpr size_t ELEM_NUM = 16;
   constexpr int RANK = 0;

@@ -800,7 +800,7 @@ template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType K
 void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,
                  std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
                  int total_tokens, int max_tokens, int batch, int num_heads, int num_kv_heads, int head_size,
-                 int stride_size, float k_scale, float v_scale, int tensor_para_size, bool is_causal, int rank,
+                 int stride_size, float k_scale, float v_scale, size_t tensor_para_size, bool is_causal, int rank,
                  int block_size, void** k_list, void** v_list, void* prefix_offsets, void* block_offsets,
                  const std::optional<void*>& alibi_slopes, int layer_index, void* flexible_rotary_embedding_pos_ptr,
                  void* flexible_rotary_embedding_mask_ptr, void* dst_flexible_kv_cache_ptr,
@@ -974,18 +974,18 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
 #endif
 }
 
-#define ATTEN_VARLEN(SCALAR_T, CACHE_T, KV_DTYPE)                                                                  \
-  template void AttenVarlen<SCALAR_T, CACHE_T, KV_DTYPE>(                                                          \
-      void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,             \
-      std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, int total_tokens,  \
-      int max_tokens, int batch, int num_heads, int num_kv_heads, int head_size, int stride_size, float k_scale,   \
-      float v_scale, int tensor_para_size, bool is_causal, int rank, int block_size, void** k_list, void** v_list, \
-      void* prefix_offsets, void* block_offsets, const std::optional<void*>& alibi_slopes, int layer_index,        \
-      void* flexible_rotary_embedding_pos_ptr, void* flexible_rotary_embedding_mask_ptr,                           \
-      void* dst_flexible_kv_cache_ptr, void* src_flexible_kv_cache_ptr, void* dst_flexible_token_idx_ptr,          \
-      void* src_flexible_token_idx_ptr, void* flexible_offset_uint64_ptr, int flexible_len, float layernorm_eps,   \
-      bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,             \
-      void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,                  \
+#define ATTEN_VARLEN(SCALAR_T, CACHE_T, KV_DTYPE)                                                                     \
+  template void AttenVarlen<SCALAR_T, CACHE_T, KV_DTYPE>(                                                             \
+      void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,                \
+      std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, int total_tokens,     \
+      int max_tokens, int batch, int num_heads, int num_kv_heads, int head_size, int stride_size, float k_scale,      \
+      float v_scale, size_t tensor_para_size, bool is_causal, int rank, int block_size, void** k_list, void** v_list, \
+      void* prefix_offsets, void* block_offsets, const std::optional<void*>& alibi_slopes, int layer_index,           \
+      void* flexible_rotary_embedding_pos_ptr, void* flexible_rotary_embedding_mask_ptr,                              \
+      void* dst_flexible_kv_cache_ptr, void* src_flexible_kv_cache_ptr, void* dst_flexible_token_idx_ptr,             \
+      void* src_flexible_token_idx_ptr, void* flexible_offset_uint64_ptr, int flexible_len, float layernorm_eps,      \
+      bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,                \
+      void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,                     \
       int max_blocks_per_seq, size_t* without_prefix_offsets, int max_forwarding_tokens)
 ATTEN_VARLEN(float, float, llm_kernels::utils::KVCacheType::kAuto);
 ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
@@ -1574,7 +1574,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                     std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
                     int total_tokens, int max_tokens, int batch, int num_heads, int qk_rope_head_dim,
                     int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int num_kv_heads, int head_size,
-                    int stride_size, float k_scale, float v_scale, int tensor_para_size, bool is_causal, int rank,
+                    int stride_size, float k_scale, float v_scale, size_t tensor_para_size, bool is_causal, int rank,
                     int block_size, void** k_list, void** v_list, void* prefix_offsets, void* block_offsets,
                     const std::optional<void*>& alibi_slopes, int layer_index, void* flexible_rotary_embedding_pos_ptr,
                     void* flexible_rotary_embedding_mask_ptr, void* dst_flexible_kv_cache_ptr,
@@ -2009,7 +2009,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, int total_tokens,   \
       int max_tokens, int batch, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank,       \
       int v_head_dim, int num_kv_heads, int head_size, int stride_size, float k_scale, float v_scale,               \
-      int tensor_para_size, bool is_causal, int rank, int block_size, void** k_list, void** v_list,                 \
+      size_t tensor_para_size, bool is_causal, int rank, int block_size, void** k_list, void** v_list,              \
       void* prefix_offsets, void* block_offsets, const std::optional<void*>& alibi_slopes, int layer_index,         \
       void* flexible_rotary_embedding_pos_ptr, void* flexible_rotary_embedding_mask_ptr,                            \
       void* dst_flexible_kv_cache_ptr, void* src_flexible_kv_cache_ptr, void* dst_flexible_token_idx_ptr,           \
@@ -2614,7 +2614,6 @@ BLOCKWISE_GEMM(__nv_bfloat16);
 #endif
 #undef BLOCKWISE_GEMM
 
-
 // Adapted from
 // [vLLM Project]
 // https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L624
@@ -2713,8 +2712,10 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
   // expert_map [num_experts]
 
   // a1_q, a2_q: FP8  需要将 FP16 输入量化成 FP8 + FLOAT32,这两个是两个对应空间
-  int expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
-  int total_num_experts = num_experts * expert_para_size;
+  // TODO(zezhao): 使用 num_experts / expert_para_size 来替换 total_num_experts. 不再维护 ExpertParallelSize
+  size_t expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
+  size_t expert_world_size = Singleton<Environment>::GetInstance()->GetExpertWorldSize();
+  int total_num_experts = num_experts * expert_para_size * expert_world_size;
   if (use_grouped_topk) {
     InvokeGroupedTopk<T>(gating_output, topk_weights_ptr, topk_ids_ptr, num_tokens, total_num_experts, topk,
                          renormalize, num_expert_group, topk_group, scoring_func_, e_bias, routed_scaling_factor, rank,
@@ -2809,6 +2810,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     fill_info.insert(fill_info.end(), {id_buffer_offset, 1, 0});
     void* num_tokens_post_pad_ptr = curr_fused_id_buffer + sizeof(int32_t) * id_buffer_offset;
     id_buffer_offset += 1;
+    // TODO(zezhao): SglMoe need support Expert-Parallel
     if (num_experts >= 224) {
       // torch::Tensor cumsum = torch::zeros({num_experts + 1}, int32_options);
       fill_info.insert(fill_info.end(), {id_buffer_offset, num_experts + 1, 0});
@@ -2831,27 +2833,10 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
       llm_kernels::nvidia::InvokeFillIntToBuffer(reinterpret_cast<int32_t*>(curr_fused_id_buffer),
                                                  fill_info_buffer_on_device, reinterpret_cast<int*>(fill_info.data()),
                                                  fill_info.size(), stream);
-      int num_thread = 256;
-      int total_experts_num = num_experts * expert_para_size;
-      int device_max_shared_mem;
-      CUDA_CHECK_LAST_ERROR(
-          cudaDeviceGetAttribute(&device_max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, rank));
-      int shared_mem =
-          ((num_thread + 2) * total_experts_num) * sizeof(uint16_t) + (total_experts_num + 1) * sizeof(int32_t);
-      if (shared_mem < device_max_shared_mem) {
-        llm_kernels::nvidia::InvokeMoeAlignBlockSize<int32_t, uint16_t, UseExpertParallel>(
-            reinterpret_cast<int32_t*>(curr_topk_ids), reinterpret_cast<int32_t*>(sorted_ids_ptr),
-            reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), expert_map,
-            topk, num_thread, shared_mem, num_experts, block_size, numel, stream);
-      } else {
-        torch::Tensor token_cnts_buffer = torch::empty({(num_experts + 1) * num_experts}, int32_options);
-        torch::Tensor cumsum_buffer = torch::empty({num_experts + 1}, int32_options);
-        llm_kernels::nvidia::InvokeMoeAlignBlockSizeGlobalMem<int32_t>(
-            reinterpret_cast<int32_t*>(curr_topk_ids), reinterpret_cast<int32_t*>(sorted_ids_ptr),
-            reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), num_thread,
-            num_experts, block_size, numel, token_cnts_buffer.data_ptr<int32_t>(), cumsum_buffer.data_ptr<int32_t>(),
-            stream);
-      }
+      llm_kernels::nvidia::InvokeMoeAlignBlockSize<int32_t, uint16_t, UseExpertParallel>(
+          reinterpret_cast<int32_t*>(curr_topk_ids), reinterpret_cast<int32_t*>(sorted_ids_ptr),
+          reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), expert_map,
+          topk, num_experts, expert_para_size, block_size, numel, rank, stream);
     }
 
     // invoke_fused_moe_kernel
@@ -2873,12 +2858,10 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                 reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), true, 1, tokens_in_chunk * topk,
                                 numel, tokens_in_chunk * topk, inter_size, hidden_size, max_num_tokens_padded, config,
                                 use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16, block_shape, num_experts, stream);
-
     void* curr_out_hidden_states = output_hidden_states + sizeof(T) * chunk_size * hidden_size * i;
     llm_kernels::nvidia::InvokeMoeSum<T, UseExpertParallel>(intermediate_cache3, curr_out_hidden_states, curr_topk_ids,
                                                             expert_map, tokens_in_chunk, num_experts, topk, hidden_size,
                                                             stream);
-
     fill_info.clear();
   }
 }

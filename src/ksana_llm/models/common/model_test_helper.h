@@ -230,7 +230,7 @@ class ForwardRequestBuilderForTest {
  private:
   uint32_t layer_num_;
   size_t block_token_num_;
-  int tensor_para_size_;
+  size_t tensor_para_size_;
   std::map<int, std::shared_ptr<KsanaPythonInput>> python_inputs_;
   std::map<int, std::shared_ptr<Request>> reqs_;
   std::map<int, std::shared_ptr<InferRequest>> infer_reqs_;

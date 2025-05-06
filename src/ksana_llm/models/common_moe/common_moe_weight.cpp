@@ -6,21 +6,30 @@
 #include <numeric>
 #include <regex>
 
+#include "ksana_llm/utils/singleton.h"
+
 namespace ksana_llm {
 
 template <typename T>
 CommonMoeWeight<T>::CommonMoeWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
     : CommonWeight<T>(model_config, rank, context) {
   SetDevice(rank_);
-  int num_experts = model_config_.moe_config.num_experts;
-  int num_experts_per_rank = num_experts / expert_para_size_;
-  KLLM_LOG_INFO << fmt::format("CommonMoeWeight Init expert num per rank = {}, total num = {}", num_experts_per_rank,
-                               num_experts);
-  int expert_offset = expert_para_size_ > 1 ? rank * num_experts_per_rank : 0;
-  expert_map_ = std::vector<int>(num_experts, expert_para_size_ > 1 ? (num_experts_per_rank + 1) : 0);
-  for (int i = 0; i < num_experts_per_rank; ++i) {
-    expert_map_[expert_offset + i] = i;
+  ExpertParallelConfig expert_parallel_config;
+  Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config);
+  size_t expert_node_rank = expert_parallel_config.expert_node_rank;
+  size_t num_experts = model_config_.moe_config.num_experts;
+  size_t expert_rank_count = expert_para_size_ * expert_world_size_;
+  size_t num_experts_per_rank = (num_experts + expert_rank_count - 1) / expert_rank_count;
+  expert_map_ = std::vector<int>(num_experts, num_experts_per_rank + 1);
+  size_t node_expert_offset = expert_node_rank * expert_para_size_;
+  size_t expert_offset = (expert_rank_count > 1) ? ((rank % expert_para_size_) * num_experts_per_rank) : 0;
+  size_t expert_start_id = node_expert_offset + expert_offset;
+  size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
+  for (size_t i = expert_start_id; i < expert_end_id; ++i) {
+    expert_map_[i] = i - expert_start_id;
   }
+  KLLM_LOG_DEBUG << fmt::format("In Rank {}, valid expert range is from {} to {}", rank, expert_start_id,
+                                expert_end_id - 1);
   std::string expert_map_name = "expert_map";
   tensor_manager_->AddWeightTensor(expert_map_name, {num_experts}, TYPE_INT32);
   weights_data_type_map_[expert_map_name] = TYPE_INT32;
@@ -88,9 +97,10 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     if (tensor_name.find(".experts.") != std::string::npos) {
       int layer_idx, expert_idx;
       STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name, layer_idx, expert_idx));
-      size_t num_experts = static_cast<size_t>(model_config_.moe_config.num_experts / model_config_.expert_para_size);
-      if (expert_para_size_ > 1 && expert_map_[expert_idx] >= num_experts) {
-        // Skip load weight when using Expert-Parallel and the expert_id will be not used in current rank.
+      size_t num_experts = static_cast<size_t>(model_config_.moe_config.num_experts /
+                                               (model_config_.expert_para_size * model_config_.expert_world_size));
+      if (expert_map_[expert_idx] >= num_experts) {
+        // Skip load weight when the expert_id will be not used in current rank.
         continue;
       }
       expert_idx = expert_map_[expert_idx];
@@ -140,7 +150,8 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
 
         size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(weight_data_type);
         size_t double_expert_pitch = expert_pitch * 2;
-        size_t src_upgate_offset = expert_para_size_ > 1 ? 0 : rank_ * expert_pitch;
+        size_t src_upgate_offset =
+            model_config_.moe_tensor_para_size > 1 ? (rank_ / expert_para_size_) * expert_pitch : 0;
         Tensor& up_gate_experts_tensor = weights_map_[up_gate_experts_name];
         if (tensor_name.find(".up_proj.") != std::string::npos) {
           MemcpyAsync(up_gate_experts_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx) * double_expert_pitch +
@@ -167,7 +178,7 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         size_t dst_pitch = moe_inter_size_per_rank * GetTypeSize(weight_data_type);
         size_t src_pitch = moe_inter_size_per_rank * model_config_.moe_tensor_para_size * GetTypeSize(weight_data_type);
         size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(weight_data_type);
-        size_t src_down_offset = expert_para_size_ > 1 ? 0 : rank_ * dst_pitch;
+        size_t src_down_offset = model_config_.moe_tensor_para_size > 1 ? (rank_ / expert_para_size_) * dst_pitch : 0;
         Tensor& down_expert_tensor = weights_map_[down_experts_name];
         Memcpy2DAsync(down_expert_tensor.GetPtr<void>() + static_cast<size_t>(expert_idx) * expert_pitch, dst_pitch,
                       down_weight_ptr + src_down_offset, src_pitch, dst_pitch, hidden_units, MEMCPY_HOST_TO_DEVICE,

@@ -348,6 +348,16 @@ inline int getMaxSharedMemoryPerBlockOptin() {
   return max_shared_memory_per_block;
 }
 
+inline int getMaxThreadPerBlock() {
+  int device_id;
+  int max_threads_per_block;
+  CHECK_NVIDIA_CUDA_ERROR(cudaGetDevice(&device_id));
+  CHECK_NVIDIA_CUDA_ERROR(
+      cudaDeviceGetAttribute(&max_threads_per_block, cudaDevAttrMaxThreadsPerBlock, device_id));
+  return max_threads_per_block;
+
+}
+
 /// Get the memory info
 /// \return The free and total amount of memory in bytes
 inline std::tuple<size_t, size_t> getDeviceMemoryInfo(bool const useUvm) {

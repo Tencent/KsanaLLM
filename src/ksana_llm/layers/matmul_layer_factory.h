@@ -208,7 +208,8 @@ class MatMulLayerFactory {
       KLLM_THROW(fmt::format("Moe Weights Load Error: up_gate experts {} and down_experts {} should should be equal",
                              up_gate_experts_num, down_experts_num));
     }
-    moe_matmul_param.push_back(model_config_.moe_config.num_experts / model_config_.expert_para_size);  // num_experts
+    moe_matmul_param.push_back(model_config_.moe_config.num_experts /
+                               (model_config_.expert_para_size * model_config_.expert_world_size));  // num_experts
     size_t up_gate_hidden_size = base_weight->GetModelWeights(weight_names[0]).shape[2];
     size_t down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[1];
     if (model_config_.quant_config.method == QUANT_GPTQ) {
@@ -223,7 +224,7 @@ class MatMulLayerFactory {
 
     size_t hidden_size = static_cast<size_t>(model_config_.hidden_units);
     size_t moe_inter_size_per_rank =
-        static_cast<size_t>(DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.tensor_para_size));
+        static_cast<size_t>(DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.moe_tensor_para_size));
     moe_matmul_param.push_back(hidden_size);                                           // hidden_size
     moe_matmul_param.push_back(moe_inter_size_per_rank);                               // Inter_size
     moe_matmul_param.push_back(model_config_.moe_config.experts_topk);                 // experts topk

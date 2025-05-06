@@ -250,8 +250,8 @@ TEST_F(LlamaNvidiaMoeTestSuit, MoeAlignBlockKernelTest) {
       InvokeMoeAlignBlockSize<int, uint16_t, true>(
           reinterpret_cast<int*>(d_topk_ids), reinterpret_cast<int*>(d_sorted_token_ids),
           reinterpret_cast<int*>(d_experts_ids), reinterpret_cast<int*>(d_total_tokens_post_pad),
-          reinterpret_cast<int*>(d_expert_map), topk, num_thread, shared_mem, num_experts_per_rank, block_size, numel,
-          stream);
+          reinterpret_cast<int*>(d_expert_map), topk, num_experts_per_rank, expert_para_size, block_size, numel,
+          0, stream);
     }
 
     cudaEvent_t start, stop;
@@ -266,7 +266,7 @@ TEST_F(LlamaNvidiaMoeTestSuit, MoeAlignBlockKernelTest) {
       InvokeMoeAlignBlockSize<int, uint16_t, true>(
           reinterpret_cast<int*>(d_topk_ids), reinterpret_cast<int*>(d_sorted_token_ids),
           reinterpret_cast<int*>(d_experts_ids), reinterpret_cast<int*>(d_total_tokens_post_pad),
-          reinterpret_cast<int*>(d_expert_map), topk, num_thread, shared_mem, num_experts_per_rank, block_size, numel,
+          reinterpret_cast<int*>(d_expert_map), topk, num_experts_per_rank, expert_para_size, block_size, numel, 0,
           stream);
     }
 

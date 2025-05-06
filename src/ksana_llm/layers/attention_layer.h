@@ -52,7 +52,7 @@ class AttentionLayer : public BaseLayer {
   int num_kv_heads_;
   int head_size_;
   int stride_size_;
-  int tensor_para_size_;
+  size_t tensor_para_size_;
   int max_position_embeddings_;
   float base_;
   bool use_qk_norm_;     // Check if normlize the attention out q and k.

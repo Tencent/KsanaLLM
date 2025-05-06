@@ -35,8 +35,8 @@ void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_
                                const int* mrope_section_ptr) {
   int head_num = model_config_.head_num;
   int size_per_head = model_config_.size_per_head;
-  int tensor_para_size = model_config_.tensor_para_size;
-  int data_para_size = model_config_.attn_data_para_size;
+  size_t tensor_para_size = model_config_.tensor_para_size;
+  size_t data_para_size = model_config_.attn_data_para_size;
   int rotary_embedding = model_config_.rotary_embedding;
   int head_num_per_tp = head_num / tensor_para_size;
   int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;

@@ -43,6 +43,7 @@
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/optional_file.h"
+#include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -58,6 +59,7 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   enable_ = CheckQuantModel();
   tensor_manager_ = std::make_shared<TensorManager>(rank, weights_map_);
   tensor_para_size_ = model_config.tensor_para_size;
+  expert_world_size_ = model_config.expert_world_size;
   expert_para_size_ = model_config.expert_para_size;
   weight_data_type_ = model_config.weight_data_type;
 
@@ -90,12 +92,20 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
 
   // init expert map
   // TODO(zezhao) 与 common_moe_weight.cpp 复用一份
-  int num_experts = model_config_.moe_config.num_experts;
-  int num_experts_per_rank = num_experts / expert_para_size_;
-  expert_map_ = std::vector<int>(num_experts, expert_para_size_ > 1 ? (num_experts_per_rank + 1) : 0);
-  int expert_offset = expert_para_size_ > 1 ? rank * num_experts_per_rank : 0;
-  for (int i = 0; i < num_experts_per_rank; ++i) {
-    expert_map_[expert_offset + i] = i;
+  ExpertParallelConfig expert_parallel_config;
+  Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config);
+  size_t expert_node_rank = expert_parallel_config.expert_node_rank;
+  size_t num_experts = model_config_.moe_config.num_experts;
+  size_t expert_rank_count = expert_para_size_ * expert_world_size_;
+  size_t num_experts_per_rank = (num_experts + expert_rank_count - 1) / expert_rank_count;
+  expert_map_ = std::vector<int>(num_experts, num_experts_per_rank + 1);
+  size_t node_expert_offset = expert_node_rank * expert_para_size_;
+  size_t expert_offset =
+      (expert_rank_count > 1) ? ((rank % expert_para_size_) * num_experts_per_rank) : 0;
+  size_t expert_start_id = node_expert_offset + expert_offset;
+  size_t expert_end_id = std::min(num_experts, expert_start_id+ num_experts_per_rank);
+  for (size_t i = expert_start_id; i < expert_end_id; ++i) {
+    expert_map_[i] = i - expert_start_id;
   }
 }
 
@@ -1248,9 +1258,10 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
     if (layer_idx == -1) {
       return false;
     }
-    int num_experts_per_rank = model_config_.moe_config.num_experts / model_config_.expert_para_size;
-    if (expert_para_size_ > 1 && expert_map_[expert_idx] >= num_experts_per_rank) {
-      // Skip load weight when using Expert-Parallel and the expert_id will be not used in current rank.
+    int num_experts_per_rank =
+        model_config_.moe_config.num_experts / (model_config_.expert_para_size * model_config_.expert_world_size);
+    if (expert_map_[expert_idx] >= num_experts_per_rank) {
+      // Skip load weight when the expert_id will be not used in current rank.
       return false;
     }
     expert_idx = expert_map_[expert_idx];
@@ -1292,7 +1303,8 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
       size_t expert_scale_pitch =
           up_gate_experts_scale_shape[1] / 2 * up_gate_experts_scale_shape[2] * GetTypeSize(weight_data_type);
       size_t double_expert_scale_pitch = expert_scale_pitch * 2;
-      size_t src_upgate_offset = expert_para_size_ > 1 ? 0 : rank_ * expert_scale_pitch;
+      size_t src_upgate_offset =
+          model_config_.moe_tensor_para_size > 1 ? (rank_ / expert_para_size_) * expert_scale_pitch : 0;
       if (tensor_name.find(".gate_proj.") != std::string::npos) {
         MemcpyAsync(weights_map_[up_gate_experts_scale_name].GetPtr<void>() +
                         static_cast<size_t>(expert_idx) * double_expert_scale_pitch,

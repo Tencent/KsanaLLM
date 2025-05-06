@@ -63,7 +63,7 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
     size_t max_token_num = model_config_.max_scheduler_token_num;
     size_t max_batch_size = model_config_.max_batch_size;
     int head_num = model_config_.head_num;
-    int tensor_para_size = model_config_.tensor_para_size;
+    size_t tensor_para_size = model_config_.tensor_para_size;
     uint32_t head_num_per_tp = head_num / tensor_para_size;
     uint32_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
     uint32_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;

@@ -125,8 +125,9 @@ class QuantWeight {
   // TensorManager for adding weights, it needs to come from CommonWeight
   std::shared_ptr<TensorManager> tensor_manager_;
 
-  int tensor_para_size_ = 1;
-  int expert_para_size_ = 1;
+  size_t tensor_para_size_ = 1;
+  size_t expert_world_size_ = 1;
+  size_t expert_para_size_ = 1;
 
   struct {
     std::unordered_set<int16_t> all, moe, dense;

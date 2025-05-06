@@ -35,10 +35,9 @@ void InvokeMoeAlignBlockSizeGlobalMem(T* topk_ids, int32_t* sorted_token_ids, in
 
 template <typename T, typename TOKEN_CNTS_T, bool UseExpertParallel>
 void InvokeMoeAlignBlockSize(T* topk_ids, int32_t* sorted_token_ids, int32_t* experts_ids,
-                             int32_t* total_tokens_post_pad, const int32_t* expert_map,
-                             const int32_t topk, const int32_t num_thread, const int32_t shared_mem,
-                             const int32_t num_experts, const int32_t block_size, const size_t numel,
-                             const cudaStream_t& stream);
+                             int32_t* total_tokens_post_pad, const int32_t* expert_map, const int32_t topk,
+                             const int32_t num_experts, const int32_t expert_para_size, const int32_t block_size,
+                             const size_t numel, const int32_t rank, const cudaStream_t& stream);
 
 template <typename T>
 void InvokeSglMoeAlignBlockSize(T* topk_ids, int32_t* sorted_token_ids, int32_t* expert_ids,
@@ -59,10 +58,10 @@ void InvokeDynamicScaledFP8Quant(const T* input, float* scale, void* output, con
 
 template <typename T, bool UseExpertParallel>
 void InvokeMoeSum(void* input,      // [num_tokens, topk, hidden_size]
-                   void* output,     // [num_tokens, hidden_size]
-                   void* topk_ids,   // [..., topk]
-                   int* expert_map,  // [expert_nums]
-                   int num_tokens, const int num_experts, int topk, int hidden_size, const cudaStream_t& stream);
+                  void* output,     // [num_tokens, hidden_size]
+                  void* topk_ids,   // [..., topk]
+                  int* expert_map,  // [expert_nums]
+                  int num_tokens, const int num_experts, int topk, int hidden_size, const cudaStream_t& stream);
 
 template <typename T, bool UseExpertParallel>
 void InvokeSiluAndMul(const T* input, T* output, const int* topk_ids, const int* expert_map, int num_experts,

@@ -22,7 +22,7 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
   expert_hidden_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   expert_inter_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   expert_topk_ = std::any_cast<const size_t>(parameters[parameter_index++]);
-  tp_size_ = std::any_cast<const int>(parameters[parameter_index++]);
+  tp_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   use_vllm_moe_ = std::any_cast<bool>(parameters[parameter_index++]);
   num_expert_group_ = std::any_cast<uint32_t>(parameters[parameter_index++]);
   expert_groups_topk_ = std::any_cast<uint32_t>(parameters[parameter_index++]);
@@ -149,7 +149,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
       w1_scale = input_tensors[2].scales->GetPtr<void>();
       w2_scale = input_tensors[3].scales->GetPtr<void>();
     }
-    int expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
+    size_t expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
     if (expert_para_size == 1) {
       InvokeFusedMoe<T, false>(input_tensors[0].GetPtr<void>(),              // hidden_states
                                input_tensors[2].GetPtr<void>(),              // w1

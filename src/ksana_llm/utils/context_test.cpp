@@ -36,7 +36,7 @@ TEST_F(ContextTest, NvidiaInitTest) {
 }
 
 TEST_F(ContextTest, NvidiaCommonTest) {
-  constexpr int tensor_parallel_size = 2;
+  constexpr size_t tensor_parallel_size = 2;
   std::shared_ptr<Context> context = std::make_shared<Context>(tensor_parallel_size);
   size_t total_rank_num = tensor_parallel_size;
 

@@ -300,7 +300,7 @@ void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
   }
 
   // TODO(zhongzhicao): load kv scale for tensor_para_size > 1
-  int tensor_parallel_size_kv_ = kv_scale_json.at("kv_cache").at("scaling_factor").size();
+  size_t tensor_parallel_size_kv_ = kv_scale_json.at("kv_cache").at("scaling_factor").size();
   if (tensor_parallel_size_kv_ != 1) {
     KLLM_LOG_WARNING << fmt::format(
         "Loading KV cache scaling factors from TP=0. Currently only tp_size = 1 is supported.");
@@ -393,6 +393,7 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.attn_data_para_size", 1);
   pipeline_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.pipeline_para_size", 1);
+  expert_world_size_ = yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_world_size", 1);
   expert_parallel_size_ =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
   enable_lora_adapter_ =
@@ -735,8 +736,15 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
   model_config.tokenizer_path = abs_tokenizer_dir_path.u8string();
   model_config.tensor_para_size = tensor_parallel_size_;
   model_config.attn_data_para_size = attn_data_parallel_size_;
+  model_config.expert_world_size = expert_world_size_;
   model_config.expert_para_size = expert_parallel_size_;
   model_config.moe_tensor_para_size = tensor_parallel_size_ / expert_parallel_size_;
+
+  KLLM_LOG_INFO << fmt::format(
+      "ParseModelConfig: tensor_para_size {}, attn_data_para_size {}, expert_world_size {}, expert_para_size {}, "
+      "moe_tensor_para_size {}",
+      model_config.tensor_para_size, model_config.attn_data_para_size, model_config.expert_world_size,
+      model_config.expert_para_size, model_config.moe_tensor_para_size);
 
   std::vector<std::string> weights_file_list = SearchLocalPath(model_dir, model_file_format);
   model_config.model_file_format = model_file_format;
@@ -814,6 +822,13 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
         fmt::format("The size of key_value_heads cannot be evenly divided by the size of tensor_parallel_size_. "
                     "{} % {} != 0 ",
                     model_config.num_key_value_heads, tensor_parallel_size_));
+  }
+
+  if (tensor_parallel_size_ < expert_parallel_size_ || tensor_parallel_size_ % expert_parallel_size_ != 0) {
+    KLLM_THROW(
+        fmt::format("The size of tensor_parallel_size_ cannot be evenly divided by the size of expert_parallel_size_. "
+                    "{} % {} != 0 ",
+                    tensor_parallel_size_, expert_parallel_size_));
   }
 
   if (batch_scheduler_config_.max_token_len > 0) {
@@ -1080,5 +1095,40 @@ bool Environment::IsSpeculativeDecodingEnabled() { return batch_scheduler_config
 bool Environment::IsPrefillDecodeSeparation() { return connector_config_.group_role != GroupRole::NONE; }
 
 bool Environment::IsMTPEnabled() { return batch_scheduler_config_.enable_mtp_module; }
+
+void Environment::InitializeExpertParallelConfig() {
+  const char *expert_master_host = std::getenv("EXPERT_MASTER_HOST");
+  const char *expert_master_port = std::getenv("EXPERT_MASTER_PORT");
+  const char *expert_world_size = std::getenv("EXPERT_WORLD_SIZE");
+  const char *expert_node_rank = std::getenv("EXPERT_NODE_RANK");
+
+  ExpertParallelConfig expert_parallel_config;
+  GetExpertParallelConfig(expert_parallel_config);
+  expert_parallel_config.expert_world_size = expert_world_size ? std::stoi(expert_world_size) : 1;
+  expert_parallel_config.expert_node_rank = expert_node_rank ? std::stoi(expert_node_rank) : 0;
+  expert_parallel_config.expert_para_size = expert_parallel_size_;
+  expert_parallel_config.expert_tensor_para_size = tensor_parallel_size_ / expert_parallel_size_;
+  expert_parallel_config.global_expert_para_size =
+      expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
+  if (expert_parallel_config.expert_world_size > 1) {
+    if (!expert_master_host || !expert_master_port) {
+      throw std::runtime_error(
+          "The environment variable MASTER_HOST and MASTER_PORT must be set in "
+          "distributed expert parallel mode.");
+    }
+  }
+
+  expert_parallel_config.expert_master_host = expert_master_host ? expert_master_host : "";
+  expert_parallel_config.expert_master_port = expert_master_port ? std::stoi(expert_master_port) : 0;
+
+  KLLM_LOG_INFO << "InferenceServer initialize expert parallel config, expert_master_host:"
+                << expert_parallel_config.expert_master_host
+                << ", expert_master_port:" << expert_parallel_config.expert_master_port
+                << ", expert_world_size:" << expert_parallel_config.expert_world_size
+                << ", expert_para_size:" << expert_parallel_config.expert_para_size
+                << ", gloal_expert_para_size:" << expert_parallel_config.global_expert_para_size
+                << ", expert_node_rank:" << expert_parallel_config.expert_node_rank;
+  SetExpertParallelConfig(expert_parallel_config);
+}
 
 }  // namespace ksana_llm

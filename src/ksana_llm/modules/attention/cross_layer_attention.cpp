@@ -37,7 +37,7 @@ CrossLayerAttention<T>::CrossLayerAttention(int layer_idx, int cla_share_factor,
   if (cla_share_factor_) {
     auto& model_config = model_creation_config.attn_config.model_config;
     int size_per_head = model_config.size_per_head;
-    int tensor_para_size = model_config.tensor_para_size;
+    size_t tensor_para_size = model_config.tensor_para_size;
     int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
     int head_num_per_tp = model_creation_config.attn_config.head_num_per_tp;
     qkv_pitch_ = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head * sizeof(T);
@@ -115,7 +115,7 @@ Status CrossLayerAttention<T>::CreateBuffers(BufferManager* buffer_mgr, const At
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   int size_per_head = model_config.size_per_head;
-  int tensor_para_size = model_config.tensor_para_size;
+  size_t tensor_para_size = model_config.tensor_para_size;
   int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
   int cla_buffer_size = max_token_num * num_kv_heads_per_tp * size_per_head;
 

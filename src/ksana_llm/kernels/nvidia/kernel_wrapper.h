@@ -189,7 +189,7 @@ template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType K
 void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embedding_mask, void* out, void* seqlen,
                  std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
                  int total_tokens, int max_tokens, int batch, int num_heads, int num_kv_heads, int head_size,
-                 int stride_size, float k_scale, float v_scale, int tensor_para_size, bool is_causal, int rank,
+                 int stride_size, float k_scale, float v_scale, size_t tensor_para_size, bool is_causal, int rank,
                  int block_size, void** k_list, void** v_list, void* prefix_offsets, void* block_offsets,
                  const std::optional<void*>& alibi_slopes, int layer_index, void* flexible_rotary_embedding_pos_ptr,
                  void* flexible_rotary_embedding_mask_ptr, void* dst_flexible_kv_cache_ptr,
@@ -288,7 +288,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
                     std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,
                     int total_tokens, int max_tokens, int batch, int num_heads, int qk_rope_head_dim,
                     int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int num_kv_heads, int head_size,
-                    int stride_size, float k_scale, float v_scale, int tensor_para_size, bool is_causal, int rank,
+                    int stride_size, float k_scale, float v_scale, size_t tensor_para_size, bool is_causal, int rank,
                     int block_size, void** k_list, void** v_list, void* prefix_offsets, void* block_offsets,
                     const std::optional<void*>& alibi_slopes, int layer_index, void* flexible_rotary_embedding_pos_ptr,
                     void* flexible_rotary_embedding_mask_ptr, void* dst_flexible_kv_cache_ptr,
@@ -341,6 +341,11 @@ void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* o
 template <typename T>
 void MlaAbsorbWeight(void* w_q, void* w_uk, void* w_uv, void* w_o, void* w_q_uk, void* w_uv_o, size_t q, size_t n,
                      size_t d, size_t l, size_t h, bool transpose_matrix, int rank, cudaStream_t& stream);
+
+template <typename T>
+void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, int num_experts,
+                       int topk, bool renormalize, int num_expert_group, int topk_group, std::string scoring_func,
+                       void* e_bias, float routed_scaling_factor, int rank, cudaStream_t stream);
 
 template <typename T, bool UseExpertParallel>
 void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output, int* expert_map, int topk,

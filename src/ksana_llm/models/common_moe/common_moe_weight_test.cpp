@@ -176,6 +176,7 @@ class CommonMoeWeightTest : public testing::Test {
     // Create model config
     model_config.tensor_para_size = 1;
     model_config.expert_para_size = 1;
+    model_config.expert_world_size = 1;
     model_config.moe_tensor_para_size = 1;
     std::shared_ptr<CommonMoeWeight<float16>> weight =
         std::make_shared<CommonMoeWeight<float16>>(model_config, 0, context_);
@@ -256,6 +257,7 @@ class CommonMoeWeightTest : public testing::Test {
     // Create model_config
     model_config.tensor_para_size = 2;
     model_config.expert_para_size = 1;
+    model_config.expert_world_size = 1;
     model_config.moe_tensor_para_size = 2;
     std::shared_ptr<CommonMoeWeight<float16>> weight_rank_0 =
         std::make_shared<CommonMoeWeight<float16>>(model_config, 0, context_);
@@ -436,6 +438,7 @@ class CommonMoeWeightTest : public testing::Test {
     // Create model_config
     model_config.tensor_para_size = 2;
     model_config.expert_para_size = 2;
+    model_config.expert_world_size = 1;
     model_config.moe_tensor_para_size = 1;
     std::shared_ptr<CommonMoeWeight<float16>> weight_rank_0 =
         std::make_shared<CommonMoeWeight<float16>>(model_config, 0, context_);

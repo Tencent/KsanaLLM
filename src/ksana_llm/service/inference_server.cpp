@@ -29,6 +29,8 @@ InferenceServer::InferenceServer(const std::string &config_file, const EndpointC
   pipeline_config.SetDistributeRelatedConfig();
   env->SetPipelineConfig(pipeline_config);
 
+  Singleton<Environment>::GetInstance()->InitializeExpertParallelConfig();
+
   // Init inference engine.
   inference_engine_ = std::make_shared<InferenceEngine>(request_queue_);
 

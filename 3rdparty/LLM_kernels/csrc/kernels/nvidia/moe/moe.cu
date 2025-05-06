@@ -24,8 +24,11 @@
  * [DeepSeek-V3 Project] https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/kernel.py#L84
  * [SGLang Project] https://github.com/sgl-project/sglang/commit/ded9fcd09a43d5e7d5bb31a2bc3e9fc21bf65d2a
  */
-#include <cub/cub.cuh>
 #include "moe.h"
+
+#include <cub/cub.cuh>
+#include "csrc/utils/nvidia/cuda_utils.h"
+
 
 #define CEILDIV(x, y) (((x) + (y)-1) / (y))
 
@@ -666,30 +669,73 @@ INVOKE_MOE_ALIGN_BLOCK_SIZE_GLOBAL_MEM(int32_t);
 template <typename T, typename TOKEN_CNTS_T, bool UseExpertParallel>
 void InvokeMoeAlignBlockSize(T* topk_ids, int32_t* sorted_token_ids, int32_t* experts_ids,
                              int32_t* total_tokens_post_pad, const int32_t* expert_map, const int32_t topk,
-                             const int32_t num_thread, const int32_t shared_mem, const int32_t num_experts,
-                             const int32_t block_size, const size_t numel, const cudaStream_t& stream) {
+                             const int32_t num_experts, const int32_t expert_para_size, const int32_t block_size,
+                             const size_t numel, const int32_t rank, const cudaStream_t& stream) {
+  static int device_count = llm_kernels::utils::getDeviceCount();
+  static std::vector<bool> initialized(device_count, false);
+  static std::vector<int> num_threads(device_count, 0);
+  static std::vector<int> shared_mems(device_count, 0);
+  static std::vector<int> num_experts_list(device_count, 0);
+  static std::mutex init_mutex;
+  if (!initialized[rank] || num_experts_list[rank] != num_experts) {
+    std::lock_guard<std::mutex> lock(init_mutex);
+    if (!initialized[rank] || num_experts_list[rank] != num_experts) {
+      cudaSetDevice(rank);
+
+      int device_max_shared_mem = llm_kernels::utils::getMaxSharedMemoryPerBlockOptin();
+      int device_max_threads_per_block = llm_kernels::utils::getMaxThreadPerBlock();
+
+      // 为该rank设置内核属性
+      cudaError_t err = cudaFuncSetAttribute(moe_align_block_size_kernel_expert_parallel<T, TOKEN_CNTS_T>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, device_max_shared_mem);
+      if (err != cudaSuccess) {
+        printf(
+            "CUDA error in InvokeMoeAlignBlockSize: cudaFuncSetAttribute(moe_align_block_size_kernel_expert_parallel) "
+            "error in rank %d - %s\n",
+            rank, cudaGetErrorString(err));
+      }
+
+      err = cudaFuncSetAttribute(moe_align_block_size_kernel<T, TOKEN_CNTS_T>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, device_max_shared_mem);
+      if (err != cudaSuccess) {
+        printf(
+            "CUDA error in InvokeMoeAlignBlockSize: cudaFuncSetAttribute(moe_align_block_size_kernel) error in rank %d "
+            "- %s\n",
+            rank, cudaGetErrorString(err));
+      }
+
+      int target_num_thread = (device_max_shared_mem - (num_experts * expert_para_size + 1) * sizeof(int32_t)) /
+                                  (num_experts * expert_para_size * sizeof(uint16_t)) -
+                              2;
+      target_num_thread = std::min(target_num_thread, device_max_threads_per_block);
+
+      num_threads[rank] = target_num_thread;
+      shared_mems[rank] = device_max_shared_mem;
+      num_experts_list[rank] = num_experts;
+      initialized[rank] = true;
+    }
+  }
+
+  int num_thread = num_threads[rank];
+  int shared_mem = shared_mems[rank];
   if constexpr (UseExpertParallel) {
-    cudaFuncSetAttribute(moe_align_block_size_kernel_expert_parallel<T, TOKEN_CNTS_T>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, shared_mem);
     moe_align_block_size_kernel_expert_parallel<T, TOKEN_CNTS_T>
         <<<1, num_thread, shared_mem, stream>>>(topk_ids, sorted_token_ids, experts_ids, total_tokens_post_pad,
                                                 expert_map, topk, num_experts, block_size, numel);
   } else {
-    cudaFuncSetAttribute(moe_align_block_size_kernel<T, TOKEN_CNTS_T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         shared_mem);
     moe_align_block_size_kernel<T, TOKEN_CNTS_T><<<1, num_thread, shared_mem, stream>>>(
         topk_ids, sorted_token_ids, experts_ids, total_tokens_post_pad, num_experts, block_size, numel);
   }
 }
-#define INVOKE_MOE_ALIGN_BLOCK_SIZE(T, TOKEN_CNTS_T)                                                        \
-  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T, true>(                                             \
-      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,     \
-      const int32_t* expert_map, const int32_t topk, const int32_t num_thread, const int32_t shared_mem,    \
-      const int32_t num_experts, const int32_t block_size, const size_t numel, const cudaStream_t& stream); \
-  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T, false>(                                            \
-      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,     \
-      const int32_t* expert_map, const int32_t topk, const int32_t num_thread, const int32_t shared_mem,    \
-      const int32_t num_experts, const int32_t block_size, const size_t numel, const cudaStream_t& stream);
+#define INVOKE_MOE_ALIGN_BLOCK_SIZE(T, TOKEN_CNTS_T)                                                            \
+  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T, true>(                                                 \
+      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,         \
+      const int32_t* expert_map, const int32_t topk, const int32_t expert_para_size, const int32_t num_experts, \
+      const int32_t block_size, const size_t numel, const int32_t rank, const cudaStream_t& stream);            \
+  template void InvokeMoeAlignBlockSize<T, TOKEN_CNTS_T, false>(                                                \
+      T * topk_ids, int32_t * sorted_token_ids, int32_t * experts_ids, int32_t * total_tokens_post_pad,         \
+      const int32_t* expert_map, const int32_t topk, const int32_t expert_para_size, const int32_t num_experts, \
+      const int32_t block_size, const size_t numel, const int32_t rank, const cudaStream_t& stream);
 INVOKE_MOE_ALIGN_BLOCK_SIZE(int32_t, uint16_t);
 INVOKE_MOE_ALIGN_BLOCK_SIZE(int32_t, int32_t);
 #undef INVOKE_MOE_ALIGN_BLOCK_SIZE

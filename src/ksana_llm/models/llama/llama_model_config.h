@@ -24,7 +24,7 @@ struct LlamaModelConfig : public BaseModelConfig {
 
   size_t max_scheduler_token_num;
 
-  int tensor_para_size;
+  size_t tensor_para_size;
 
   size_t head_num;
   uint32_t size_per_head;

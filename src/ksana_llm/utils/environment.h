@@ -144,13 +144,14 @@ struct ModelConfig {
   // The max token number of step
   size_t max_scheduler_token_num;
 
-  int tensor_para_size;
-  int attn_data_para_size;
+  size_t tensor_para_size;
+  size_t attn_data_para_size;
   size_t max_pp_batch_num = 1;  // max number of batchs in pipeline parallel.
 
   // The expert parallel size
-  int expert_para_size;
-  int moe_tensor_para_size;
+  size_t expert_world_size;
+  size_t expert_para_size;
+  size_t moe_tensor_para_size;
 
   size_t head_num;
   uint32_t size_per_head;
@@ -424,6 +425,21 @@ struct ConnectorConfig {
   int heartbeat_interval_ms = 5000;
 };
 
+struct ExpertParallelConfig {
+  // Maser node info for expert parallelism.
+  std::string expert_master_host;
+  uint16_t expert_master_port;
+
+  // Default for standalone mode.
+  size_t expert_world_size = 1;
+  size_t expert_para_size = 1;
+  size_t expert_node_rank = 0;
+  // expert_tensor_para_size = tensor_para_size / expert_para_size;
+  size_t expert_tensor_para_size = 1;
+  // expert_global_para_size = expert_para_size * expert_world_size;
+  size_t global_expert_para_size = 1;
+};
+
 // The config of attention backend.
 struct AttnBackendConfig {
   bool enable_blocked_multi_token_forwarding_kv;
@@ -495,6 +511,8 @@ class Environment {
 
   size_t GetExpertParallelSize() { return expert_parallel_size_; }
 
+  size_t GetExpertWorldSize() { return expert_world_size_; }
+
   bool EmbedTokensUseCpu() { return embed_tokens_use_cpu_; }
 
   bool IsReportVersion() { return is_version_report_; }
@@ -510,6 +528,15 @@ class Environment {
   Status GetPipelineConfig(PipelineConfig &pipeline_config) const {
     pipeline_config = pipeline_config_;
     return Status();
+  }
+
+  Status GetExpertParallelConfig(ExpertParallelConfig &expert_parallel_config) const {
+    expert_parallel_config = expert_parallel_config_;
+    return Status();
+  }
+
+  void SetExpertParallelConfig(const ExpertParallelConfig &expert_parallel_config) {
+    expert_parallel_config_ = expert_parallel_config;
   }
 
   Status GetAttnBackendConfig(AttnBackendConfig &attn_backend_config) const {
@@ -535,6 +562,9 @@ class Environment {
 
   // Calculate block size via model configs.
   Status InitializeBlockManagerConfig();
+
+  // Init Expert-Parallel Config from env.
+  void InitializeExpertParallelConfig();
 
  private:
   // Check Whether the environment config is valid.
@@ -582,6 +612,7 @@ class Environment {
   size_t attn_data_parallel_size_{0};
   size_t pipeline_parallel_size_{0};
   size_t expert_parallel_size_{0};
+  size_t expert_world_size_{0};
 
   // Whether lora is enabled.
   bool enable_lora_adapter_ = false;
@@ -596,6 +627,9 @@ class Environment {
 
   // For distributed multiple node pipeline.
   PipelineConfig pipeline_config_;
+
+  // For expert parallel.
+  ExpertParallelConfig expert_parallel_config_;
 
   // Store parsed connector configurations
   ConnectorConfig connector_config_;

@@ -46,7 +46,7 @@ class BatchManagerTest : public testing::Test {
   CacheManagerConfig cache_manager_config_;
 
  protected:
-  void InitDefaultConfig(const int data_para_size, const int tensor_para_size) {
+  void InitDefaultConfig(const size_t data_para_size, const size_t tensor_para_size) {
     int device_block_num = 100;
     block_manager_config_.host_allocator_config.blocks_num = device_block_num * tensor_para_size * 2;
     block_manager_config_.device_allocator_config.blocks_num = device_block_num;
@@ -70,7 +70,7 @@ class BatchManagerTest : public testing::Test {
     cache_manager_config_.enable_prefix_caching = false;
   }
 
-  void PrepareTestCaseMeterial(const int data_para_size, const int tensor_para_size,
+  void PrepareTestCaseMeterial(const size_t data_para_size, const size_t tensor_para_size,
                                std::shared_ptr<BatchSchedulerInterface>& batch_scheduler,
                                std::shared_ptr<CacheManagerInterface>& cache_manager) {
     InitDefaultConfig(data_para_size, tensor_para_size);
@@ -93,7 +93,7 @@ class BatchManagerTest : public testing::Test {
 
     cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config_, block_allocator_group_);
     cache_manager->InitializeCachedBlocks();
-    for (int attn_dp_id = 0; attn_dp_id < data_para_size; ++attn_dp_id) {
+    for (size_t attn_dp_id = 0; attn_dp_id < data_para_size; ++attn_dp_id) {
       batch_scheduler->SetCacheManager(cache_manager, attn_dp_id);
     }
   }

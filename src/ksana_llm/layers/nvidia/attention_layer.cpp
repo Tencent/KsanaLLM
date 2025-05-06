@@ -21,7 +21,7 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
   num_kv_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
   head_size_ = std::any_cast<const int>(parameters[parameter_index++]);
   stride_size_ = std::any_cast<const int>(parameters[parameter_index++]);
-  tensor_para_size_ = std::any_cast<const int>(parameters[parameter_index++]);
+  tensor_para_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   kv_cache_dtype_ = std::any_cast<DataType>(parameters[parameter_index++]);
   k_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
   v_scale_ = std::any_cast<const float>(parameters[parameter_index++]);

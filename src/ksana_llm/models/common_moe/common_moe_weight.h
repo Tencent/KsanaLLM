@@ -24,6 +24,7 @@ class CommonMoeWeight : virtual public CommonWeight<T> {
   using BaseWeight::context_;
   using BaseWeight::rank_;
   using CommonWeight<T>::tensor_para_size_;
+  using CommonWeight<T>::expert_world_size_;
   using CommonWeight<T>::expert_para_size_;
 
   using CommonWeight<T>::weight_data_type_;
