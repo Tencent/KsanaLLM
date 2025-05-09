@@ -2741,7 +2741,7 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
     config = {{"block_size_m", 64},
               {"block_size_n", block_shape[0]},
               {"block_size_k", block_shape[1]},
-              {"group_size_m", 32},
+              {"group_size_m", 1},
               {"num_warps", 4},
               {"num_stages", 3}};
   } else if ((use_int8_w8a16 || use_int4_w4a16) && (!block_shape.empty())) {

@@ -394,8 +394,9 @@ if __name__ == "__main__":
     candidate_configs["default"]["kernel_time"] = kernel_time
     candidate_configs["default"]["kernel"] = default_kernel
 
+    # using the same search space as vllm in vllm/benchmarks/kernels/benchmark_moe.py
     for num_warps in [4, 8]:
-        for num_stages in [2, 4, 8]:
+        for num_stages in [2, 3, 4, 5]:
             opt_config = {"num_warps": num_warps, "num_stages": num_stages}
             opt_config.update(config)
 
