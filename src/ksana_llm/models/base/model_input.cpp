@@ -298,8 +298,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
                  << ", Single-Token Forwarding Reqs num: " << single_token_request_num;
   kv_cache_offset_list = {0};
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    KLLM_LOG_DEBUG << "multi Block Num " << forward_reqs[idx].kv_cache_ptrs[rank_].size() << ", rank " << rank_;
-
     kv_cache_offset_list.push_back(forward_reqs[idx].kv_cache_ptrs[rank_].size() + kv_cache_offset_list.back());
   }
   multi_token_request_total_block_num = kv_cache_offset_list.back();
@@ -310,16 +308,14 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   kv_cache_offset_list.push_back(0);
 #endif
   for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
-    KLLM_LOG_DEBUG << "sing Block Num " << forward_reqs[idx].kv_cache_ptrs[rank_].size();
-
     kv_cache_offset_list.push_back(forward_reqs[idx].kv_cache_ptrs[rank_].size() + kv_cache_offset_list.back());
   }
   single_token_request_total_block_num = kv_cache_offset_list.back();
   kv_cache_offset_tensor.shape = {kv_cache_offset_list.size()};
   MemcpyAsync(kv_cache_offset_tensor.GetPtr<void>(), kv_cache_offset_list.data(),
               kv_cache_offset_list.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetD2HStreams()[rank_]);
-  KLLM_LOG_DEBUG << "Total Block Num " << multi_token_request_total_block_num + single_token_request_total_block_num;
-  KLLM_LOG_DEBUG << "multi_token_request_total_block_num=" << multi_token_request_total_block_num
+  KLLM_LOG_DEBUG << "total_block_num=" << multi_token_request_total_block_num + single_token_request_total_block_num
+                 << ", multi_token_request_total_block_num=" << multi_token_request_total_block_num
                  << ", single_token_request_total_block_num=" << single_token_request_total_block_num
                  << ", kv_cache_offset_list.size=" << kv_cache_offset_list.size();
   input_offset_list_uint64.assign(1, 0);

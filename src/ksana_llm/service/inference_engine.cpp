@@ -98,9 +98,9 @@ Status InferenceEngine::Initialize() {
                   << pipeline_config.upper_layer_idx << "].";
   } else {
     KLLM_LOG_INFO << "Start to synchronize node layers.";
-    // Get master_offload_layer_num from environment variable, default is 1
+    // Get master_offload_layer_num from environment variable, default is 0
     const char *master_offload_layer_num_env = std::getenv("MASTER_OFFLOAD_LAYER_NUM");
-    size_t master_offload_layer_num = master_offload_layer_num_env ? std::stoi(master_offload_layer_num_env) : 1;
+    size_t master_offload_layer_num = master_offload_layer_num_env ? std::stoi(master_offload_layer_num_env) : 0;
     KLLM_LOG_INFO << "Master offload layer num: " << master_offload_layer_num;
     distributed_coordinator_->SynchronizeNodeLayers(master_offload_layer_num);
 

@@ -83,7 +83,7 @@ class HiddenUnitBufferPool {
 
   // Put to and get from device received buffer.
   Status PutToDeviceRecvQueue(HiddenUnitDeviceBuffer* hidden_unit);
-  HiddenUnitDeviceBuffer* GetFromDeviceRecvQueue();
+  HiddenUnitDeviceBuffer* GetFromDeviceRecvQueue(size_t schedule_id);
 
   // Put to and get from send buffer.
   Status PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit);
@@ -128,7 +128,7 @@ class HiddenUnitBufferPool {
   BlockingQueue<HiddenUnitDeviceBuffer*> free_device_buffers_;
 
   // received device buffer.
-  BlockingQueue<HiddenUnitDeviceBuffer*> recv_device_buffers_;
+  BlockingQueueWithId<HiddenUnitDeviceBuffer*, size_t> recv_device_buffers_;
 
   // Recv buffer.
   BlockingQueue<Packet*> recv_host_buffers_;

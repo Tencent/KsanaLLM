@@ -34,6 +34,9 @@
 
 using namespace ksana_llm;
 
+// TODO(robertyuan): nccl only transmitted tensor, no schedule_id. Use default value.
+#define SCHEDULE_ID DEFAULT_SCHEDULE_ID
+
 class NcclDataChannelTest : public testing::Test {
  protected:
   void SetUp() override {}
@@ -121,6 +124,7 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
     Memcpy(tensor.GetPtr<void>(), buffer_data.data(), buffer_data.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
     SetHiddenUnitMeta({1, 8}, DataType::TYPE_FP32);
 
+    dev_hidden_unit->schedule_id = SCHEDULE_ID;
     hidden_unit_buffer_pool_->PutToSendQueue(dev_hidden_unit);
 
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -157,7 +161,7 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
     SetHiddenUnitMeta({1, 8}, DataType::TYPE_FP32);
 
     // Recv from upstream
-    HiddenUnitDeviceBuffer* dev_hidden_unit = hidden_unit_buffer_pool_->GetFromDeviceRecvQueue();
+    HiddenUnitDeviceBuffer* dev_hidden_unit = hidden_unit_buffer_pool_->GetFromDeviceRecvQueue(SCHEDULE_ID);
 
     CUDA_CHECK(cudaDeviceSynchronize());
 

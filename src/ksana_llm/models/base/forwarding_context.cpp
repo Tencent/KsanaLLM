@@ -88,7 +88,6 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
         buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", {2 * residual_buffer_size}, weight_type);
     mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
   }
-  KLLM_LOG_INFO << "BufferManager used " << buffer_mgr->GetBufferTensorsMemoryUsed() / (1024 * 1024) << "MB";
 }
 
 void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,

@@ -73,7 +73,6 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
 
   int64_t kv_cache_block_num = *(input_tensors[11].GetPtr<int64_t>());
 
-  KLLM_LOG_DEBUG << "kv_cache_block_num " << kv_cache_block_num;
   void** layer_kv_cache_ptr = input_tensors[11].GetPtr<void*>() + 1;
   void* k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
   void* v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
@@ -143,7 +142,6 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   void* w_q_uk_weight = input_tensors[20].GetPtr<void>();
   // Absorb
   if (w_q_uk_weight) {
-    KLLM_LOG_DEBUG << "InvokeAbsorbMlaPagedAttention";
     void* w_q_uk_weight_scale =
         input_tensors[20].weight_scales == nullptr ? nullptr : input_tensors[20].weight_scales->GetPtr<void>();
     void* w_uv_o_weight = input_tensors[21].GetPtr<void>();

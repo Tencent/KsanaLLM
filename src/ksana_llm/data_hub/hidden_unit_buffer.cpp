@@ -235,7 +235,7 @@ Status HiddenUnitBufferPool::PutToHostRecvQueue(Packet* packet) {
 Packet* HiddenUnitBufferPool::GetFromHostRecvQueue() { return recv_host_buffers_.Get(); }
 
 Status HiddenUnitBufferPool::PutToDeviceRecvQueue(HiddenUnitDeviceBuffer* hidden_unit) {
-  recv_device_buffers_.Put(hidden_unit);
+  recv_device_buffers_.Put(hidden_unit->schedule_id, hidden_unit);
   return Status();
 }
 
@@ -246,9 +246,9 @@ void HiddenUnitBufferPool::WaitUtilReadyToRecv() {
 
 void HiddenUnitBufferPool::NotifySendFinished() { send_waiter_->Notify(); }
 
-HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetFromDeviceRecvQueue() {
+HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetFromDeviceRecvQueue(size_t schedule_id) {
   recv_waiter_->Notify();
-  return recv_device_buffers_.Get();
+  return recv_device_buffers_.Get(schedule_id);
 }
 
 Status HiddenUnitBufferPool::PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit) {

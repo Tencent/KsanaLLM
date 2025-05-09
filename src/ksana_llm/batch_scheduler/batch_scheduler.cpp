@@ -247,17 +247,23 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t pp_batch_id
   }
 
   size_t total_running_size = 0;
+  size_t total_waiting_size_in_batch_states = 0;
+  size_t total_dp_waiting_queue_size = 0;
   for (size_t i = 0; i < dp_num_; i++) {
     auto& batch_state = batch_states_[i][pp_batch_idx];
     ReportBatchState(batch_state);
     schedule_output_group_->outputs[i] = batch_state->schedule_output;
     total_running_size += batch_state->schedule_output->running_reqs.size();
+    total_waiting_size_in_batch_states += batch_state->waiting_queue.size();
+    total_dp_waiting_queue_size += dp_waiting_reqs_[i].size();
   }
   schedule_output_group_->schedule_id++;
 
   KLLM_LOG_DEBUG << "Finish schedule. pp_batch_idx=" << pp_batch_idx
                  << ", schedule_id=" << schedule_output_group_->schedule_id
-                 << " running_req.size(): " << total_running_size;
+                 << ", running_req.size(): " << total_running_size
+                 << ", total_waiting_size_in_batch_states=" << total_waiting_size_in_batch_states
+                 << ", total_dp_waiting_queue_size=" << total_dp_waiting_queue_size;
   return schedule_output_group_;
 }
 

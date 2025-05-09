@@ -2390,7 +2390,6 @@ void InvokeAbsorbMlaPagedAttention(
     auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
     torch::Tensor block_table_tensor = torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
     torch::Tensor seqlens_k_tensor = torch::from_blob(context_lens_ptr, {batch}, int32_options);
-    KLLM_LOG_DEBUG << k_cache_ptr;
     torch::Tensor k_cache_tensor = torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, 1, 576}, options);
   }
   static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");

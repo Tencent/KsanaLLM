@@ -232,9 +232,6 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
                              decode_q_buffer_tensors[0].device_id,
                              decode_q_buffer_tensors[0].GetPtr<void>() + prefill_q_buffer_tensors[0].GetTotalBytes());
   std::vector<Tensor> decode_q_buffer_tensors_tmp = {decode_q_buffer_tmp};
-  KLLM_LOG_DEBUG << "prefill_q_buffer_tensors[0].shape "
-                 << Vector2Str(std::vector<size_t>(prefill_q_buffer_tensors[0].shape));
-  KLLM_LOG_DEBUG << "prefill " << context_tokens << " decode " << decode_tokens;
 
   /*
   -----------prefiil
@@ -243,8 +240,6 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
     // q_b_lora proj MatMul
     forwarding_context.perf_profiler_->PushProfileEvent("context_tokens q_b_nope_proj");
     STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(prefill_hidden_buffer_1, prefill_q_buffer_tensors));
-    KLLM_LOG_DEBUG << "prefill_q_buffer_tensors[0].shape "
-                   << Vector2Str(std::vector<size_t>(prefill_q_buffer_tensors[0].shape));
     forwarding_context.perf_profiler_->PopProfileEvent();
   }
 
@@ -255,14 +250,10 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
     if (enable_compressed_kv_ == 1) {
       forwarding_context.perf_profiler_->PushProfileEvent(" decode_tokens w_q_uk");
       STATUS_CHECK_RETURN(attn_w_q_uks_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
-      KLLM_LOG_DEBUG << "decode_q_buffer_tensors_tmp[0].shape "
-                     << Vector2Str(std::vector<size_t>(decode_q_buffer_tensors_tmp[0].shape));
       forwarding_context.perf_profiler_->PopProfileEvent();
     } else if (enable_compressed_kv_ == 2) {
       forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens q_b_nope_proj");
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
-      KLLM_LOG_DEBUG << "decode_q_buffer_tensors_tmp[0].shape "
-                     << Vector2Str(std::vector<size_t>(decode_q_buffer_tensors_tmp[0].shape));
       forwarding_context.perf_profiler_->PopProfileEvent();
       // transpose and w_uk_t bmm
       Tensor decode_q_permuted_buffer_tmp = decode_q_buffer_tensors_tmp[0];
@@ -281,8 +272,6 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
     } else {
       forwarding_context.perf_profiler_->PushProfileEvent(" decode_tokens q_b_nope_proj");
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
-      KLLM_LOG_DEBUG << "decode_q_buffer_tensors_tmp[0].shape "
-                     << Vector2Str(std::vector<size_t>(decode_q_buffer_tensors_tmp[0].shape));
       forwarding_context.perf_profiler_->PopProfileEvent();
     }
   }

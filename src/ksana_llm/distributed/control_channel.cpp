@@ -655,6 +655,8 @@ Status ControlChannel::SynchronizeCacheBlockNum() {
     // Get minimum block num.
     size_t real_device_block_num = std::numeric_limits<size_t>::max();
     size_t real_host_block_num = std::numeric_limits<size_t>::max();
+    size_t i = 0;
+    std::stringstream ss;
     for (auto pair : rank_cach_block_num_) {
       if (real_device_block_num > pair.second.first) {
         real_device_block_num = pair.second.first;
@@ -662,7 +664,11 @@ Status ControlChannel::SynchronizeCacheBlockNum() {
       if (real_host_block_num > pair.second.second) {
         real_host_block_num = pair.second.second;
       }
+      ss << "[" << i << "] device_block_num=" << pair.second.first << ", host_block_num=" << pair.second.second;
+      i++;
     }
+    KLLM_LOG_INFO << "Reset block nums after sync. real_device_block_num=" << real_device_block_num
+                  << ", real_host_block_num=" << real_host_block_num << ", node block infos: " << ss.str();
 
     // Set master config.
     PipelineConfig pipeline_config;

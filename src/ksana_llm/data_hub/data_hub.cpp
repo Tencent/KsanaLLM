@@ -37,7 +37,9 @@ std::vector<std::shared_ptr<CacheManagerInterface>> g_cache_managers;
 DataType g_hidden_unit_data_type;
 std::vector<size_t> g_hidden_unit_shape;
 
-std::shared_ptr<Waiter> g_waiter = std::make_shared<Waiter>(1);
+// Map from schedule_id to waiter
+std::unordered_map<size_t, std::shared_ptr<Waiter>> g_waiters;
+std::mutex g_waiters_mutex;
 
 void InitializeScheduleOutputPool() { g_schedule_output_pool = new ScheduleOutputPool(); }
 
@@ -63,7 +65,7 @@ void SetCurrentHiddenUnitBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer) {
     {
       std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
       KLLM_CHECK_WITH_INFO(g_hidden_unit_buffer_map.find(schedule_id) == g_hidden_unit_buffer_map.end(),
-                           FormatStr("schedule_id %d exists.", schedule_id));
+                           FormatStr("schedule_id=%d exists.", schedule_id));
       KLLM_LOG_DEBUG << "set schedule_id=" << schedule_id;
       g_hidden_unit_buffer_map[schedule_id] = hidden_unit_buffer;
     }
@@ -76,6 +78,7 @@ HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer(size_t schedule_id) {
   if (it != g_hidden_unit_buffer_map.end()) {
     return it->second;
   }
+  KLLM_LOG_DEBUG << "Return nullptr. schedule_id=" << schedule_id;
   return nullptr;
 }
 
@@ -145,7 +148,7 @@ Status SendHiddenUnits(size_t schedule_id) {
   HiddenUnitDeviceBuffer* hidden_unit_buffer = GetCurrentHiddenUnitBuffer(schedule_id);
   if (!hidden_unit_buffer) {
     return Status(RET_RUNTIME_FAILED,
-                  "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
+                  "GetCurrentHiddenUnitBuffer error, empty result for schedule_id=" + std::to_string(schedule_id));
   }
   KLLM_LOG_DEBUG << "PutToSendQueue. schedule_id=" << hidden_unit_buffer->schedule_id
                  << ", hidden_unit_buffer=" << hidden_unit_buffer;
@@ -154,7 +157,11 @@ Status SendHiddenUnits(size_t schedule_id) {
 }
 
 Status ResetReceiveWaiter() {
-  g_waiter->Reset(1);
+  std::lock_guard<std::mutex> lock(g_waiters_mutex);
+  // Reset all waiters
+  for (auto& pair : g_waiters) {
+    pair.second->Reset(1);
+  }
   return Status();
 }
 
@@ -162,29 +169,44 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
   // All the model inference will call this method.
   // But only the thread that have true do_recv actually do the receiving operation.
   // Other threads are blocked until receiving operation finished, then start to do computation.
+
+  // Get or create waiter for this schedule_id
+  std::shared_ptr<Waiter> waiter;
+  {
+    std::lock_guard<std::mutex> lock(g_waiters_mutex);
+    auto it = g_waiters.find(schedule_id);
+    if (it == g_waiters.end()) {
+      waiter = std::make_shared<Waiter>(1);
+      g_waiters[schedule_id] = waiter;
+    } else {
+      waiter = it->second;
+    }
+  }
+
   if (do_recv) {
     LeaveDeviceComputingCriticalZone();
     KLLM_LOG_DEBUG << "LeaveDeviceComputingCriticalZone. schedule_id=" << schedule_id;
     // Free old hidden units.
     FreeHiddenUnits(schedule_id);
-    HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue();
+    HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue(schedule_id);
     // TODO(robertyuan): There is a risk that others schedule id enter first. Replace with condition_variable later.
-    KLLM_LOG_DEBUG << "try EnterDeviceComputingCriticalZone schedule_id: " << schedule_id
+    KLLM_LOG_DEBUG << "try EnterDeviceComputingCriticalZone schedule_id=" << schedule_id
                    << ", hidden_unit_buffer=" << hidden_unit_buffer;
     EnterDeviceComputingCriticalZone();
-    KLLM_LOG_DEBUG << "EnterDeviceComputingCriticalZone schedule_id: " << schedule_id;
+    KLLM_LOG_DEBUG << "EnterDeviceComputingCriticalZone schedule_id=" << schedule_id;
     if (!hidden_unit_buffer) {
+      KLLM_LOG_ERROR << "GetFromDeviceRecvQueue error, empty result. schedule_id=" << schedule_id;
       return Status(RET_RUNTIME_FAILED, "GetFromDeviceRecvQueue error, empty result.");
     }
 
     // Set the schedule_id for the buffer
-    hidden_unit_buffer->schedule_id = schedule_id;
+    assert(hidden_unit_buffer->schedule_id == schedule_id);
     SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
-    g_waiter->Notify();
+    waiter->Notify();
     return Status();
   }
 
-  g_waiter->Wait();
+  waiter->Wait();
   return Status();
 }
 
@@ -194,14 +216,14 @@ Status FreeHiddenUnits(size_t schedule_id) {
     std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
     auto it = g_hidden_unit_buffer_map.find(schedule_id);
     if (it == g_hidden_unit_buffer_map.end()) {
-      KLLM_CHECK_WITH_INFO(false, FormatStr("FreeHiddenUnits schedule_id %d not exists.", schedule_id));
+      KLLM_CHECK_WITH_INFO(false, FormatStr("FreeHiddenUnits schedule_id=%d not exists.", schedule_id));
       return Status(RET_RUNTIME_FAILED,
-                    "GetCurrentHiddenUnitBuffer error, empty result for schedule_id: " + std::to_string(schedule_id));
+                    "GetCurrentHiddenUnitBuffer error, empty result for schedule_id=" + std::to_string(schedule_id));
     }
     hidden_unit_buffer = it->second;
   }
 
-  KLLM_LOG_DEBUG << "FreeHiddenUnits schedule_id=" << schedule_id;
+  KLLM_LOG_DEBUG << "FreeHiddenUnits schedule_id=" << schedule_id << ", hidden_unit_buffer=" << hidden_unit_buffer;
   GetHiddenUnitBufferPool()->FreeDeviceBuffer(hidden_unit_buffer);
 
   {

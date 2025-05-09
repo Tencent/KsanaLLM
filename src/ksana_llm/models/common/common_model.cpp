@@ -41,6 +41,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   prefix_caching_enabled_ = Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled();
   speculative_decoding_enabled_ = Singleton<Environment>::GetInstance()->IsSpeculativeDecodingEnabled();
 
+  size_t free_device_mem_before_init, free_device_mem_after_init, total_device_mem;
+  MemGetInfo(&free_device_mem_before_init, &total_device_mem);
+
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
   model_run_config_ = model_run_config;
@@ -147,6 +150,13 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
           std::make_shared<Layernorm<T>>("model.norm.weight", model_config_.layernorm_eps, layer_creation_context_);
     }
   }
+
+  MemGetInfo(&free_device_mem_after_init, &total_device_mem);
+  KLLM_LOG_INFO << "rank=" << rank_ << ": BufferManager used "
+                << GetBufferManager()->GetBufferTensorsMemoryUsed() / (1024 * 1024)
+                << "MB, total_device_mem=" << total_device_mem / (1024 * 1024)
+                << "MB, free_device_mem_before_init=" << free_device_mem_before_init / (1024 * 1024)
+                << "MB, free_device_mem_after_init=" << free_device_mem_after_init / (1024 * 1024) << "MB";
 }
 
 template <typename T>
@@ -295,6 +305,7 @@ template <typename T>
 std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context, bool do_recv) {
   if (do_recv) {
     // Wait recv if first layer and not chief, SetCurrentHiddenUnitBuffer will be called.
+    KLLM_LOG_DEBUG << "Enter recv, schedule_id=" << forwarding_context.schedule_id;
     Status status = RecvHiddenUnits(forwarding_context.rank_ == 0, forwarding_context.schedule_id);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();
@@ -315,7 +326,7 @@ Status CommonModel<T>::AllocResources(size_t schedule_id) {
 
   // Check if this schedule_id already has an allocated context
   if (schedule_to_context_map_.find(schedule_id) != schedule_to_context_map_.end()) {
-    KLLM_LOG_DEBUG << "ForwardingContext for schedule_id " << schedule_id << " already allocated";
+    KLLM_LOG_DEBUG << "ForwardingContext for schedule_id=" << schedule_id << " already allocated";
     return Status();
   }
 
@@ -334,14 +345,12 @@ Status CommonModel<T>::AllocResources(size_t schedule_id) {
       // Assign this context to the schedule_id
       schedule_to_context_map_[schedule_id] = i;
       forwarding_context_buffer_[i]->schedule_id = schedule_id;
-
-      KLLM_LOG_DEBUG << "Allocated ForwardingContext at index " << i << " for schedule_id " << schedule_id;
       return Status();
     }
   }
 
   // If we get here, all contexts are assigned
-  KLLM_LOG_ERROR << "No available ForwardingContext for schedule_id " << schedule_id;
+  KLLM_LOG_ERROR << "No available ForwardingContext for schedule_id=" << schedule_id;
   return Status(RET_RUNTIME_FAILED, "No available ForwardingContext");
 }
 
@@ -352,14 +361,12 @@ Status CommonModel<T>::FreeResources(size_t schedule_id) {
   // Check if this schedule_id has an allocated context
   auto it = schedule_to_context_map_.find(schedule_id);
   if (it == schedule_to_context_map_.end()) {
-    KLLM_LOG_ERROR << "No ForwardingContext found for schedule_id " << schedule_id;
+    KLLM_LOG_ERROR << "No ForwardingContext found for schedule_id=" << schedule_id;
     return Status(RET_RUNTIME_FAILED, "No ForwardingContext found for schedule_id");
   }
 
   // Remove the context from the map
   schedule_to_context_map_.erase(it);
-
-  KLLM_LOG_DEBUG << "Freed ForwardingContext for schedule_id " << schedule_id;
   return Status();
 }
 
@@ -381,7 +388,7 @@ ForwardingContext<T>* CommonModel<T>::GetForwardingContext(size_t schedule_id) {
     std::lock_guard<std::mutex> lock(forwarding_context_mutex_);
     auto it = schedule_to_context_map_.find(schedule_id);
     if (it == schedule_to_context_map_.end()) {
-      KLLM_LOG_ERROR << "No ForwardingContext found for schedule_id " << schedule_id;
+      KLLM_LOG_ERROR << "No ForwardingContext found for schedule_id=" << schedule_id;
       return nullptr;
     }
     return forwarding_context_buffer_[it->second].get();
