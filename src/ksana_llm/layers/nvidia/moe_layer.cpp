@@ -149,7 +149,8 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
       w1_scale = input_tensors[2].scales->GetPtr<void>();
       w2_scale = input_tensors[3].scales->GetPtr<void>();
     }
-    size_t expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize();
+    size_t expert_para_size = Singleton<Environment>::GetInstance()->GetExpertParallelSize() *
+                              Singleton<Environment>::GetInstance()->GetExpertWorldSize();
     if (expert_para_size == 1) {
       InvokeFusedMoe<T, false>(input_tensors[0].GetPtr<void>(),              // hidden_states
                                input_tensors[2].GetPtr<void>(),              // w1

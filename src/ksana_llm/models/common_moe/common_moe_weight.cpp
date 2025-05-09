@@ -21,10 +21,15 @@ CommonMoeWeight<T>::CommonMoeWeight(const ModelConfig& model_config, int rank, s
   size_t expert_rank_count = expert_para_size_ * expert_world_size_;
   size_t num_experts_per_rank = (num_experts + expert_rank_count - 1) / expert_rank_count;
   expert_map_ = std::vector<int>(num_experts, num_experts_per_rank + 1);
-  size_t node_expert_offset = expert_node_rank * expert_para_size_;
+  size_t node_expert_offset = expert_node_rank * expert_para_size_ * num_experts_per_rank;
   size_t expert_offset = (expert_rank_count > 1) ? ((rank % expert_para_size_) * num_experts_per_rank) : 0;
   size_t expert_start_id = node_expert_offset + expert_offset;
   size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
+  KLLM_LOG_INFO << fmt::format(
+      "num_experts = {}, machine number = {}, Expert-Parallel in each machine {}, num_experts in each rank {}, rank "
+      "node in current machine {}",
+      num_experts, expert_world_size_, expert_para_size_, num_experts_per_rank, expert_node_rank);
+
   for (size_t i = expert_start_id; i < expert_end_id; ++i) {
     expert_map_[i] = i - expert_start_id;
   }
