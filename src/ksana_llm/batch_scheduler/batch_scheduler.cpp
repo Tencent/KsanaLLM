@@ -147,18 +147,30 @@ inline bool BatchScheduler::CheckRequestExceedLength(const std::shared_ptr<Infer
 }
 
 void BatchScheduler::BalanceWaitingReqs() {
-  // inputs are waiting_reqs_ and batch_states_
-  // output is dp_waiting_reqs_
-  if (waiting_reqs_.empty()) {
-    return;
+  std::vector<std::pair<size_t, std::shared_ptr<InferRequest>>> waiting_reqs_with_index;
+  {
+    std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
+    // inputs are waiting_reqs_ and batch_states_
+    // output is dp_waiting_reqs_
+    if (waiting_reqs_.empty()) {
+      return;
+    }
+
+    if (dp_waiting_reqs_.size() == 1) {
+      dp_waiting_reqs_[0].insert(dp_waiting_reqs_[0].end(), waiting_reqs_.begin(), waiting_reqs_.end());
+      waiting_reqs_.clear();
+      return;
+    }
+
+    for (auto& req : waiting_reqs_) {
+      int64_t tokens_num = req->forwarding_tokens.size() - req->kv_cached_token_num;
+      tokens_num = tokens_num > 0 ? tokens_num : 1;
+      waiting_reqs_with_index.emplace_back(
+          std::make_pair<size_t, std::shared_ptr<InferRequest>>(static_cast<size_t>(tokens_num), std::move(req)));
+    }
+    waiting_reqs_.clear();
   }
 
-  if (dp_waiting_reqs_.size() == 1) {
-    std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
-    dp_waiting_reqs_[0].insert(dp_waiting_reqs_[0].end(), waiting_reqs_.begin(), waiting_reqs_.end());
-    waiting_reqs_.clear();
-    return;
-  }
   std::vector<float> workload(dp_num_, 0);
   for (size_t i = 0; i < dp_num_; ++i) {
     auto& waiting_reqs = dp_waiting_reqs_[i];
@@ -176,18 +188,6 @@ void BatchScheduler::BalanceWaitingReqs() {
     }
     // 计算负载，根据优先级分配不同权重，数值越低，权重越低
     workload[i] = running_size * 0.7f + waiting_size + swapped_size * 1.6f;
-  }
-
-  std::vector<std::pair<size_t, std::shared_ptr<InferRequest>>> waiting_reqs_with_index;
-  {
-    std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
-    for (auto& req : waiting_reqs_) {
-      int64_t tokens_num = req->forwarding_tokens.size() - req->kv_cached_token_num;
-      tokens_num = tokens_num > 0 ? tokens_num : 1;
-      waiting_reqs_with_index.emplace_back(
-          std::make_pair<size_t, std::shared_ptr<InferRequest>>(static_cast<size_t>(tokens_num), std::move(req)));
-    }
-    waiting_reqs_.clear();
   }
 
   balance_reqs_algo_->BalanceReqs(workload, waiting_reqs_with_index, dp_waiting_reqs_);
