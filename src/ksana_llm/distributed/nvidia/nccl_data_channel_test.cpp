@@ -57,7 +57,8 @@ class NcclDataChannelTest : public testing::Test {
     Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config);
 
     int tp_para = Singleton<Environment>::GetInstance()->GetTensorParallelSize();
-    context_ = std::make_shared<Context>(tp_para);
+    uint32_t attn_data_parallel_size = Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
+    context_ = std::make_shared<Context>(tp_para, attn_data_parallel_size);
 
     // Must initialized before create data channel instance.
     hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();

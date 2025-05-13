@@ -253,11 +253,15 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
 
   virtual std::shared_ptr<BlockAllocatorInterface> GetHostBlockAllocator() const override { return host_allocator_; }
 
-  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator() const override {
-    return dev_allocators_.begin()->second;
+  virtual std::vector<int> GetBlockAllocatorDevices() const override {
+    std::vector<int> devices;
+    for (size_t dev_id = 0; dev_id < static_cast<size_t>(device_num_); ++dev_id) {
+      devices.push_back(dev_id);
+    }
+    return devices;
   }
 
-  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int device_id) const override {
+  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int device_id = 0) const override {
     return dev_allocators_.at(device_id);
   }
 

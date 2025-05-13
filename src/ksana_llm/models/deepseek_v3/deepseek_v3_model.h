@@ -29,6 +29,15 @@ class DeepSeekV3DecoderLayer {
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
+  Status PrepareAttnDataParallelInput(std::vector<Tensor>& dp_input_buffer_tensors,
+                                      std::vector<Tensor>& hidden_buffer_tensors_0,
+                                      ForwardingContext<T>& forwarding_context);
+
+  Status ReorderAttnDataParallelOutput(std::vector<Tensor>& reduce_buffer_tensors,
+                                       std::vector<Tensor>& hidden_buffer_tensors_0,
+                                       std::vector<Tensor>& dp_input_buffer_tensors,
+                                       ForwardingContext<T>& forwarding_context);
+
  private:
   std::shared_ptr<Layernorm<T>> input_layernorm_;
   std::shared_ptr<Layernorm<T>> post_attention_layernorm_;

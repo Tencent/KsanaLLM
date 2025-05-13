@@ -86,13 +86,21 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     forwarding_context_->attn_ctx_.forward_shape.shape = {
         forwarding_context_->model_input_->multi_token_request_num,
         forwarding_context_->model_input_->multi_token_request_max_tokens,
-        forwarding_context_->model_input_->multi_token_request_total_block_num,
+        forwarding_context_->model_input_->dp_multi_token_request_total_block_num,
         forwarding_context_->model_input_->single_token_request_num,
         forwarding_context_->model_input_->single_token_request_max_tokens,
-        forwarding_context_->model_input_->single_token_request_total_block_num
+        forwarding_context_->model_input_->dp_single_token_request_total_block_num,
+        forwarding_context_->model_input_->dp_max_forwarding_tokens,
+        forwarding_context_->model_input_->total_prefix_len,
+        forwarding_context_->model_input_->dp_multi_token_request_num,
+        forwarding_context_->model_input_->dp_multi_token_request_max_tokens,
+        forwarding_context_->model_input_->dp_single_token_request_num,
+        forwarding_context_->model_input_->dp_single_token_request_max_tokens,
+        forwarding_context_->model_input_->dp_single_token_request_total_block_num
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
         ,
-        forwarding_context_->model_input_->max_forwarding_tokens
+        forwarding_context_->model_input_->dp_max_forwarding_tokens,
+        forwarding_context_->model_input_->dp_total_prefix_len
 #endif
     };
 
@@ -184,7 +192,7 @@ class MlaTest : public testing::Test {
   void SetUp() override {
     origin_stderr_verbosity = loguru::g_stderr_verbosity;
     loguru::g_stderr_verbosity = loguru::Verbosity_MAX;
-    context_ = std::make_shared<Context>(1);
+    context_ = std::make_shared<Context>(1, 1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -252,6 +260,7 @@ class MlaTest : public testing::Test {
     // ContextDecode
     SamplingConfig sampling_config;
     ForwardRequest forward;
+    forward.attn_dp_group_id = 0;
     forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {233, 1681};
     forward.forwarding_tokens = &input_ids;

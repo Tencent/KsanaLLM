@@ -38,6 +38,8 @@ class BaseCacheManager {
     cache_manager_config_ = cache_manager_config;
     block_allocator_group_ = block_allocator_group;
 
+    block_device_num_ = block_allocator_group_->GetBlockAllocatorDevices().size();
+
     threadpool_ = std::make_shared<ThreadPool>(cache_manager_config_.swap_threadpool_size);
     threadpool_->Start();
   }
@@ -159,7 +161,7 @@ class BaseCacheManager {
     std::vector<int> dev_block_ids = dev_cached_block->memory_block_ids;
 
     // Swap out cached block to host.
-    for (size_t i = 0; i < cache_manager_config_.tensor_para_size; ++i) {
+    for (size_t i = 0; i < block_device_num_; ++i) {
       block_allocator_group_->SwapOut(i, host_cached_block->memory_block_ids[i], dev_cached_block->memory_block_ids[i]);
       dev_cached_block->memory_block_ids[i] = host_cached_block->memory_block_ids[i];
     }
@@ -180,7 +182,7 @@ class BaseCacheManager {
     }
 
     // Swap in cached block to dev.
-    for (size_t i = 0; i < cache_manager_config_.tensor_para_size; ++i) {
+    for (size_t i = 0; i < block_device_num_; ++i) {
       block_allocator_group_->SwapIn(i, dev_cached_block->memory_block_ids[i], host_cached_block->memory_block_ids[i]);
 
       // Free the host memory.
@@ -202,10 +204,10 @@ class BaseCacheManager {
     RequestMemoryBlockSwappinessTask req_memory_block_swappiness;
 
     req_memory_block_swappiness.device_memory_blocks = memory_block_ids;
-    for (int i = 0; i < memory_block_ids.size(); ++i) {
+    for (size_t i = 0; i < memory_block_ids.size(); ++i) {
       std::vector<int> host_block_ids;
-      Status status = block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(
-          cache_manager_config_.tensor_para_size, host_block_ids);
+      Status status =
+          block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, host_block_ids);
       if (!status.OK()) {
         return status;
       }
@@ -215,9 +217,9 @@ class BaseCacheManager {
     request_memory_block_swap_task_[req_id] = req_memory_block_swappiness;
 
     request_memory_block_swap_result_[req_id] = threadpool_->Submit([=] {
-      for (int i = 0; i < memory_block_ids.size(); ++i) {
+      for (size_t i = 0; i < memory_block_ids.size(); ++i) {
         int dev_block_id = memory_block_ids[i];
-        for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+        for (size_t j = 0; j < block_device_num_; ++j) {
           block_allocator_group_->SwapOut(j, req_memory_block_swappiness.host_memory_blocks[i][j], dev_block_id);
         }
       }
@@ -243,7 +245,7 @@ class BaseCacheManager {
 
     request_memory_block_swap_result_[req_id] = threadpool_->Submit([=] {
       for (int i = 0; i < memory_block_ids.size(); ++i) {
-        for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+        for (size_t j = 0; j < block_device_num_; ++j) {
           block_allocator_group_->SwapIn(j, req_memory_block_swappiness.device_memory_blocks[j],
                                          req_memory_block_swappiness.host_memory_blocks[i][j]);
           block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(
@@ -303,6 +305,9 @@ class BaseCacheManager {
 
   // The block allocators for this cache manager instance.
   std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group_ = nullptr;
+
+  // The devices of current cache manager.
+  size_t block_device_num_;
 
   // The cached blocks that have no computed data, and could be reused freely.
   std::queue<CachedBlockType*> free_cached_blocks_;

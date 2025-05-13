@@ -28,6 +28,11 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
   auto env = Singleton<Environment>::GetInstance();
   env->GetConnectorConfigs(connector_config_);
   transfer_engine->Initialize(connector_config_.group_role);
+
+  dp_max_step_tokens_ =
+      batch_scheduler_config_.max_step_tokens / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
+  dp_max_batch_size_ =
+      batch_scheduler_config_.max_batch_size / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
 }
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {
@@ -168,7 +173,7 @@ std::vector<std::shared_ptr<InferRequest>>::iterator ContinuousBatchingStrategy:
 
   // Add request to the begining of waiting queue.
   req->kv_cache_blocks.clear();
-  req->kv_cache_blocks.resize(tp_num_);
+  req->kv_cache_blocks.resize(Singleton<Environment>::GetInstance()->GetAttentionTensorParallel());
   req->infer_stage = InferStage::STAGE_CONTEXT;
   req->step = 0;
   req->kv_cached_token_num = 0;
@@ -229,15 +234,13 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     const bool is_multi_token_forward = not_kv_cached_token_num > kStepGenerateTokenNum;
     const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : kStepGenerateTokenNum;
     // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
-    if (step_token_num + current_token_num > batch_scheduler_config_.max_step_tokens ||
-        total_sampling_token_num + req->sampling_token_num > batch_scheduler_config_.max_batch_size) {
+    if (step_token_num + current_token_num > dp_max_step_tokens_ ||
+        total_sampling_token_num + req->sampling_token_num > dp_max_batch_size_) {
       KLLM_LOG_DEBUG
           << "The Running Queue has exceeded the max_step_token/max_batch_size limit. Remove the req from the queue."
           << *req << ", step_token_num:" << step_token_num << ",current_token_num:" << current_token_num
-          << ", max_step_tokens:" << batch_scheduler_config_.max_step_tokens
-          << ", total_sampling_token_num: " << total_sampling_token_num
-          << ", max_batch_size:" << batch_scheduler_config_.max_batch_size
-          << ", not_kv_cached_token_num:" << not_kv_cached_token_num
+          << ", max_step_tokens:" << dp_max_step_tokens_ << ", total_sampling_token_num: " << total_sampling_token_num
+          << ", max_batch_size:" << dp_max_batch_size_ << ", not_kv_cached_token_num:" << not_kv_cached_token_num
           << ", step_not_kv_cached_token_num:" << step_not_kv_cached_token_num;
       it = RecomputeRequest(it);
       continue;
@@ -335,7 +338,13 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       }
 
       // Record finish req_id
-      batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id >= batch_state_->schedule_output->finish_req_ids.size()) {
+        size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->finish_req_ids.size() + 1;
+        for (size_t idx = 0; idx < needed_push_size; ++idx) {
+          batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{});
+        }
+      }
+      batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
 
       StopRequest(req, Status(RET_SUCCESS), false);
       if (connector_config_.group_role == GroupRole::PREFILL) {
@@ -355,7 +364,11 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       it = batch_state_->schedule_output->running_reqs.erase(it);
 
       // Record finish req_id
-      batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id == batch_state_->schedule_output->finish_req_ids.size()) {
+        batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{req->req_id});
+      } else {
+        batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+      }
 
       continue;
     }
@@ -368,7 +381,11 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
       it = batch_state_->schedule_output->running_reqs.erase(it);
 
       // Record finish req_id
-      batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id == batch_state_->schedule_output->finish_req_ids.size()) {
+        batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{req->req_id});
+      } else {
+        batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+      }
 
       REPORT_COUNTER(forward_req_aborted_num, static_cast<size_t>(1), attributes);
 
@@ -511,7 +528,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
           // Note(TJ): maybe cloud use StopRequest
           cache_manager_->DestroyFinishedRequest(req->req_id);
           req->kv_cache_blocks.clear();
-          req->kv_cache_blocks.resize(tp_num_);
+          req->kv_cache_blocks.resize(Singleton<Environment>::GetInstance()->GetAttentionTensorParallel());
           KLLM_LOG_WARNING << fmt::format("Split fuse disabled due to allocation failure for request ID {}",
                                           req->req_id);
         }
@@ -549,7 +566,13 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
           total_needed_block_num -= step_block_num;
 
           // Record swapout operation.
-          batch_state_->schedule_output->swapout_req_block_ids[req->req_id] = swapout_memory_blocks;
+          if (req->attn_dp_group_id == batch_state_->schedule_output->swapout_req_block_ids.size()) {
+            batch_state_->schedule_output->swapout_req_block_ids.push_back(
+                std::unordered_map<int64_t, std::vector<int>>());
+          }
+          batch_state_->schedule_output->swapout_req_block_ids[req->attn_dp_group_id][req->req_id] =
+              swapout_memory_blocks;
+
           continue;
         }
         KLLM_LOG_ERROR << "Swap out request error, recompute it. info: " << status.GetMessage();
@@ -613,7 +636,11 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
       it = batch_state_->swapped_queue.erase(it);
 
       // Record finish req_id
-      batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id == batch_state_->schedule_output->finish_req_ids.size()) {
+        batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{req->req_id});
+      } else {
+        batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+      }
 
       continue;
     }
@@ -626,7 +653,11 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
       it = batch_state_->swapped_queue.erase(it);
 
       // Record finish req_id
-      batch_state_->schedule_output->finish_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id == batch_state_->schedule_output->finish_req_ids.size()) {
+        batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{req->req_id});
+      } else {
+        batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+      }
 
       continue;
     }
@@ -640,13 +671,13 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     const size_t step_needed_block_num =
         cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
-    if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
-        step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= batch_scheduler_config_.max_step_tokens &&
+    if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
+        step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= dp_max_step_tokens_ &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       KLLM_LOG_DEBUG << "start launching to swapin: " << *req << *batch_state_
                      << ", step_batch_size:" << step_batch_size << ", step_token_num:" << step_token_num
-                     << ", configed_max_batch_size:" << batch_scheduler_config_.max_batch_size
-                     << ", configed_max_step_tokens:" << batch_scheduler_config_.max_step_tokens
+                     << ", configed_max_batch_size:" << dp_max_batch_size_
+                     << ", configed_max_step_tokens:" << dp_max_step_tokens_
                      << ", swapin_needed_block_num:" << swapin_needed_block_num
                      << ", step_needed_block_num:" << step_needed_block_num
                      << ", swapin_block_threshold:" << swapin_block_threshold
@@ -669,7 +700,11 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
         it = batch_state_->swapped_queue.erase(it);
 
         // Record swapin operation.
-        batch_state_->schedule_output->swapin_req_block_ids[req->req_id] = swapin_memory_blocks;
+        if (req->attn_dp_group_id == batch_state_->schedule_output->swapin_req_block_ids.size()) {
+          batch_state_->schedule_output->swapin_req_block_ids.push_back(
+              std::unordered_map<int64_t, std::vector<int>>());
+        }
+        batch_state_->schedule_output->swapin_req_block_ids[req->attn_dp_group_id][req->req_id] = swapin_memory_blocks;
 
         continue;
       }
@@ -753,6 +788,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
   for (auto it = batch_state_->waiting_queue.begin(); it != batch_state_->waiting_queue.end();) {
     auto req = *it;
+    req->cache_manager = cache_manager_;
     JumpForwardRequest(req);
 
     if (req->req_fsm != nullptr && CheckRequestFinish(req)) {
@@ -817,15 +853,14 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
     // Get usable block number every time, the blocks matched by req are not reusable here.
     const size_t total_free_block_num = cache_manager_->GetRequestUsableBlockNumber(req->req_id);
-    if (step_batch_size + req->sampling_token_num <= batch_scheduler_config_.max_batch_size &&
-        step_token_num + current_token_num <= batch_scheduler_config_.max_step_tokens &&
+    if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
+        step_token_num + current_token_num <= dp_max_step_tokens_ &&
         unique_block_num + launch_block_threshold <= total_free_block_num) {
       Status status = cache_manager_->AllocateRequestBlocks(req->req_id, unique_block_num, req->kv_cache_blocks);
       KLLM_LOG_DEBUG << "launching waiting req: " << *req << ", step_batch_size:" << step_batch_size
-                     << ", config_max_batch_size:" << batch_scheduler_config_.max_batch_size
-                     << ", step_token_num:" << step_token_num << ", current_token_num:" << current_token_num
-                     << ", config_max_step_tokens:" << batch_scheduler_config_.max_step_tokens
-                     << ", unique_block_num:" << unique_block_num
+                     << ", config_max_batch_size:" << dp_max_batch_size_ << ", step_token_num:" << step_token_num
+                     << ", current_token_num:" << current_token_num
+                     << ", config_max_step_tokens:" << dp_max_step_tokens_ << ", unique_block_num:" << unique_block_num
                      << ", launch_block_threshold:" << launch_block_threshold
                      << ", shared_token_num:" << shared_token_num << ", total_free_block_num:" << total_free_block_num
                      << ", step_not_kv_cached_token_num:" << step_not_kv_cached_token_num
@@ -893,8 +928,8 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
     std::vector<int64_t> swapin_req_ids;
     Status status = cache_manager_->WaitSwapinRequests(swapin_req_ids, swapin_left_req_num, blocking);
     if (!status.OK()) {
-      KLLM_LOG_DEBUG << "Error MergePendingSwapinRequests WaitSwapinRequests failed. swapin_req_ids:"
-                     << swapin_req_ids << ", info: " << status.GetMessage();
+      KLLM_LOG_DEBUG << "Error MergePendingSwapinRequests WaitSwapinRequests failed. swapin_req_ids:" << swapin_req_ids
+                     << ", info: " << status.GetMessage();
       return status;
     }
 
@@ -914,7 +949,11 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
       }
 
       // Record merged swapin request.
-      batch_state_->schedule_output->merged_swapin_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id == batch_state_->schedule_output->merged_swapin_req_ids.size()) {
+        batch_state_->schedule_output->merged_swapin_req_ids.push_back(std::vector<int64_t>{req->req_id});
+      } else {
+        batch_state_->schedule_output->merged_swapin_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+      }
 
       RECORD_TRACE_EVENT_END("SI", TraceEventType::SwapIn, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
       KLLM_LOG_DEBUG << "MergePendingSwapinRequests swap in " << req
@@ -959,7 +998,11 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
       }
 
       // Record merged swapout request.
-      batch_state_->schedule_output->merged_swapout_req_ids.push_back(req->req_id);
+      if (req->attn_dp_group_id == batch_state_->schedule_output->merged_swapout_req_ids.size()) {
+        batch_state_->schedule_output->merged_swapout_req_ids.push_back(std::vector<int64_t>{req->req_id});
+      } else {
+        batch_state_->schedule_output->merged_swapout_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+      }
 
       KLLM_LOG_DEBUG << "after finish swapout " << *req << ", current_block_num:" << req->kv_cache_blocks[0].size()
                      << batch_state_;

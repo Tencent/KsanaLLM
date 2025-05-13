@@ -12,7 +12,7 @@ template <typename T>
 PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, bool enable_compressed_kv,
                                         const LayerCreationContext<T>& creation_context,
                                         const AttentionCreationConfig& attn_config) {
-  attn_dp_group_id_ = creation_context.rank / attn_config.tensor_para_size;
+  attn_dp_group_id_ = creation_context.rank / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
   uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   uint32_t qk_nope_head_dim = attn_config.model_config.mla_config.qk_nope_head_dim;
   uint32_t q_lora_rank = attn_config.model_config.mla_config.q_lora_rank;
@@ -83,11 +83,11 @@ Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                      Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
   STATUS_CHECK_RETURN(paged_mla_attention_layer_->Forward({hidden_buffer_tensors_0[0],
-                                                           model_input->input_length_int32_tensor,
-                                                           model_input->kv_list,
-                                                           model_input->kv_cache_offset_tensor,
-                                                           model_input->rotary_embedding_pos,
-                                                           model_input->rotary_embedding_mask,
+                                                           model_input->dp_input_length_int32_tensor,
+                                                           model_input->dp_kv_list,
+                                                           model_input->dp_kv_cache_offset_tensor,
+                                                           model_input->dp_rotary_embedding_pos,
+                                                           model_input->dp_rotary_embedding_mask,
                                                            kv_cache_buffer_tensor,
                                                            attn_ctx.forward_shape,
                                                            paged_buffer_tensors,   /* workspace */
@@ -95,8 +95,8 @@ Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                                            key_layernorm_weight    /* for use_qk_norm */
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
                                                            ,
-                                                           model_input->layer_kv_cache_ptr_tensor,
-                                                           model_input->single_token_request_block_table
+                                                           model_input->dp_layer_kv_cache_ptr_tensor,
+                                                           model_input->dp_single_token_request_block_table
 #endif
                                                            ,
                                                            decode_q_buffer_tensor,

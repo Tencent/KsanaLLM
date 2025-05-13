@@ -43,7 +43,7 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   env->ParseConfig(config_path);
 
   // init context
-  context_.reset(new Context(env->GetTensorParallelSize()));
+  context_.reset(new Context(env->GetTensorParallelSize(), env->GetAttnDataParallelSize()));
 
   // init model_config
   env->GetModelConfig("", model_config_);
@@ -78,7 +78,7 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path) {
   attn_dp_worker_num_ = env->GetAttnDataParallelSize();
   // TODO(rockcao): support attn_dp_worker_num_ > 1
   KLLM_CHECK_WITH_INFO(attn_dp_worker_num_ == 1, "Currently only support attn_dp == 1");
-  for (int dp_id = 0; dp_id < attn_dp_worker_num_; ++dp_id) {
+  for (int dp_id = 0; dp_id < static_cast<uint32_t>(attn_dp_worker_num_); ++dp_id) {
     BlockAllocatorGroupConfig dp_group_config;
     dp_group_config.devices = env->GetDataParaGroupDevices(dp_id);
     dp_group_config.device_block_num = env->GetTotalDeviceBlockNum();

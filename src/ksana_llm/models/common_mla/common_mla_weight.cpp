@@ -5,6 +5,8 @@
 
 #include <numeric>
 
+#include "ksana_llm/utils/singleton.h"
+
 namespace ksana_llm {
 
 template <typename T>
@@ -21,6 +23,10 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
   size_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
   size_t v_head_dim = model_config_.mla_config.v_head_dim;
   size_t head_num = model_config_.head_num;
+
+  int dp_tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+  int dp_rank = rank_ % dp_tensor_para_size;
+
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
     std::string& tensor_name = custom_name_list[idx];
     std::string& weight_name = weight_name_list[idx];
@@ -57,13 +63,12 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         std::string q_b_nope_name =
             tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.q_b_nope_proj.weight";
         weights_data_type_map_[q_b_nope_name] = weight_data_type;
-        size_t q_b_nope_shape_0 = DivRoundUp(head_num * qk_nope_head_dim, tensor_para_size_);
+        size_t q_b_nope_shape_0 = DivRoundUp(head_num * qk_nope_head_dim, dp_tensor_para_size);
         std::vector<size_t> q_b_nope_shape = {q_b_nope_shape_0, weight_shape[1]};
         tensor_manager_->AddWeightTensor(q_b_nope_name, q_b_nope_shape, weight_data_type);
 
-        size_t tensor_para_offset =
-            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
-        size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + qk_rope_head_dim) *
+        size_t tensor_para_offset = dp_rank;
+        size_t para_pitch = DivRoundUp(head_num, dp_tensor_para_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
 
@@ -71,30 +76,29 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         size_t nope_dst_pitch = qk_nope_head_dim * weight_shape[1] * GetTypeSize(weight_data_type);
         size_t nope_src_pitch = (qk_nope_head_dim + qk_rope_head_dim) * weight_shape[1] * GetTypeSize(weight_data_type);
         Memcpy2DAsync(q_b_nope_tensor.GetPtr<void>(), nope_dst_pitch, weight_ptr + tensor_para_offset, nope_src_pitch,
-                      nope_dst_pitch, DivRoundUp(head_num, tensor_para_size_), MEMCPY_HOST_TO_DEVICE,
+                      nope_dst_pitch, DivRoundUp(head_num, dp_tensor_para_size), MEMCPY_HOST_TO_DEVICE,
                       context_->GetMemoryManageStreams()[rank_]);
 
         // For q_b_rope_proj weight load
         std::string q_b_rope_name =
             tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.q_b_rope_proj.weight";
-        size_t q_b_rope_shape_0 = DivRoundUp(head_num * qk_rope_head_dim, tensor_para_size_);
+        size_t q_b_rope_shape_0 = DivRoundUp(head_num * qk_rope_head_dim, dp_tensor_para_size);
         std::vector<size_t> q_b_rope_shape = {q_b_rope_shape_0, weight_shape[1]};
         tensor_manager_->AddWeightTensor(q_b_rope_name, q_b_rope_shape, weight_data_type);
         weights_data_type_map_[q_b_rope_name] = weight_data_type;
         Tensor& q_b_rope_tensor = weights_map_[q_b_rope_name];
         size_t rope_dst_pitch = qk_rope_head_dim * weight_shape[1] * GetTypeSize(weight_data_type);
         Memcpy2DAsync(q_b_rope_tensor.GetPtr<void>(), rope_dst_pitch, weight_ptr + nope_dst_pitch + tensor_para_offset,
-                      nope_src_pitch, rope_dst_pitch, DivRoundUp(head_num, tensor_para_size_), MEMCPY_HOST_TO_DEVICE,
+                      nope_src_pitch, rope_dst_pitch, DivRoundUp(head_num, dp_tensor_para_size), MEMCPY_HOST_TO_DEVICE,
                       context_->GetMemoryManageStreams()[rank_]);
       } else {
         // For fp8 blockwise quant, do not split the weights initially, split them after dequantization later.
-        tensor_manager_->AddWeightTensor(tensor_name, {DivRoundUp(weight_shape[0], tensor_para_size_), weight_shape[1]},
-                                         weight_data_type);
+        tensor_manager_->AddWeightTensor(
+            tensor_name, {DivRoundUp(weight_shape[0], dp_tensor_para_size), weight_shape[1]}, weight_data_type);
         weights_data_type_map_[tensor_name] = weight_data_type;
         Tensor& q_b_proj_tensor = weights_map_[tensor_name];
-        size_t tensor_para_offset =
-            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
-        size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + qk_rope_head_dim) *
+        size_t tensor_para_offset = dp_rank;
+        size_t para_pitch = DivRoundUp(head_num, dp_tensor_para_size) * (qk_nope_head_dim + qk_rope_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
         MemcpyAsync(q_b_proj_tensor.GetPtr<void>(), weight_ptr + tensor_para_offset, para_pitch, MEMCPY_HOST_TO_DEVICE,
@@ -145,13 +149,12 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         std::string kv_b_nope_name =
             tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.kv_b_nope_proj.weight";
         weights_data_type_map_[kv_b_nope_name] = weight_data_type;
-        size_t kv_b_nope_shape_0 = DivRoundUp(head_num * qk_nope_head_dim, tensor_para_size_);
+        size_t kv_b_nope_shape_0 = DivRoundUp(head_num * qk_nope_head_dim, dp_tensor_para_size);
         std::vector<size_t> kv_b_nope_shape = {kv_b_nope_shape_0, weight_shape[1]};
         tensor_manager_->AddWeightTensor(kv_b_nope_name, kv_b_nope_shape, weight_data_type);
 
-        size_t tensor_para_offset =
-            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
-        size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + v_head_dim) *
+        size_t tensor_para_offset = dp_rank;
+        size_t para_pitch = DivRoundUp(head_num, dp_tensor_para_size) * (qk_nope_head_dim + v_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
 
@@ -159,28 +162,27 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         size_t nope_dst_pitch = qk_nope_head_dim * weight_shape[1] * GetTypeSize(weight_data_type);
         size_t nope_src_pitch = (qk_nope_head_dim + v_head_dim) * weight_shape[1] * GetTypeSize(weight_data_type);
         Memcpy2DAsync(kv_b_nope_tensor.GetPtr<void>(), nope_dst_pitch, weight_ptr + tensor_para_offset, nope_src_pitch,
-                      nope_dst_pitch, DivRoundUp(head_num, tensor_para_size_), MEMCPY_HOST_TO_DEVICE,
+                      nope_dst_pitch, DivRoundUp(head_num, dp_tensor_para_size), MEMCPY_HOST_TO_DEVICE,
                       context_->GetMemoryManageStreams()[rank_]);
 
         // For v_head_proj weight load
         std::string v_head_name = tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.v_head_proj.weight";
         weights_data_type_map_[v_head_name] = weight_data_type;
-        size_t v_head_shape_0 = DivRoundUp(head_num * v_head_dim, tensor_para_size_);
+        size_t v_head_shape_0 = DivRoundUp(head_num * v_head_dim, dp_tensor_para_size);
         std::vector<size_t> v_head_shape = {v_head_shape_0, weight_shape[1]};
         tensor_manager_->AddWeightTensor(v_head_name, v_head_shape, weight_data_type);
         Tensor& v_head_tensor = weights_map_[v_head_name];
         size_t v_head_dst_pitch = v_head_dim * weight_shape[1] * GetTypeSize(weight_data_type);
         Memcpy2DAsync(v_head_tensor.GetPtr<void>(), v_head_dst_pitch, weight_ptr + nope_dst_pitch + tensor_para_offset,
-                      nope_src_pitch, v_head_dst_pitch, DivRoundUp(head_num, tensor_para_size_), MEMCPY_HOST_TO_DEVICE,
-                      context_->GetMemoryManageStreams()[rank_]);
+                      nope_src_pitch, v_head_dst_pitch, DivRoundUp(head_num, dp_tensor_para_size),
+                      MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
       } else {
-        tensor_manager_->AddWeightTensor(tensor_name, {DivRoundUp(weight_shape[0], tensor_para_size_), weight_shape[1]},
-                                         weight_data_type);
+        tensor_manager_->AddWeightTensor(
+            tensor_name, {DivRoundUp(weight_shape[0], dp_tensor_para_size), weight_shape[1]}, weight_data_type);
         weights_data_type_map_[tensor_name] = weight_data_type;
         Tensor& kv_b_proj_tensor = weights_map_[tensor_name];
-        size_t tensor_para_offset =
-            (model_config_.attn_data_para_size > 1) ? rank_ % model_config_.attn_data_para_size : rank_;
-        size_t para_pitch = DivRoundUp(head_num, tensor_para_size_) * (qk_nope_head_dim + v_head_dim) *
+        size_t tensor_para_offset = dp_rank;
+        size_t para_pitch = DivRoundUp(head_num, dp_tensor_para_size) * (qk_nope_head_dim + v_head_dim) *
                             weight_shape[1] * GetTypeSize(weight_data_type);
         tensor_para_offset *= para_pitch;
         MemcpyAsync(kv_b_proj_tensor.GetPtr<void>(), weight_ptr + tensor_para_offset, para_pitch, MEMCPY_HOST_TO_DEVICE,

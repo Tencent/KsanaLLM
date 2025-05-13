@@ -62,16 +62,16 @@ void BlockAllocatorGroup::Initialize() {
   }
 }
 
+std::vector<int> BlockAllocatorGroup::GetBlockAllocatorDevices() const { return block_allocator_group_config_.devices; }
+
 std::shared_ptr<BlockAllocatorInterface> BlockAllocatorGroup::GetHostBlockAllocator() const { return host_allocator; }
 
-std::shared_ptr<BlockAllocatorInterface> BlockAllocatorGroup::GetDeviceBlockAllocator() const {
-  if (dev_allocators.empty()) {
+std::shared_ptr<BlockAllocatorInterface> BlockAllocatorGroup::GetDeviceBlockAllocator(int index) const {
+  if (index >= block_allocator_group_config_.devices.size()) {
     return nullptr;
   }
-  return dev_allocators.cbegin()->second;
-}
 
-std::shared_ptr<BlockAllocatorInterface> BlockAllocatorGroup::GetDeviceBlockAllocator(int device_id) const {
+  int device_id = block_allocator_group_config_.devices[index];
   auto device_it = dev_allocators.find(device_id);
   if (device_it == dev_allocators.end()) {
     return nullptr;
@@ -79,14 +79,15 @@ std::shared_ptr<BlockAllocatorInterface> BlockAllocatorGroup::GetDeviceBlockAllo
   return device_it->second;
 }
 
-Status BlockAllocatorGroup::SwapIn(int device_id, int device_block_id, int host_block_id) {
+Status BlockAllocatorGroup::SwapIn(int index, int device_block_id, int host_block_id) {
   std::shared_ptr<BlockAllocatorInterface> host_allocator = GetHostBlockAllocator();
-  std::shared_ptr<BlockAllocatorInterface> device_allocator = GetDeviceBlockAllocator(device_id);
+  std::shared_ptr<BlockAllocatorInterface> device_allocator = GetDeviceBlockAllocator(index);
 
   if (device_allocator == nullptr) {
-    return Status(RET_RUNTIME_FAILED, fmt::format("Swapin error, deivce {} not found.", device_id));
+    return Status(RET_RUNTIME_FAILED, fmt::format("Swapin error, device index {} not found.", index));
   }
 
+  int device_id = block_allocator_group_config_.devices[index];
   SetDevice(device_id);
 
   // Get host and device address.
@@ -105,14 +106,15 @@ Status BlockAllocatorGroup::SwapIn(int device_id, int device_block_id, int host_
   return Status();
 }
 
-Status BlockAllocatorGroup::SwapOut(int device_id, int host_block_id, int device_block_id) {
+Status BlockAllocatorGroup::SwapOut(int index, int host_block_id, int device_block_id) {
   std::shared_ptr<BlockAllocatorInterface> host_allocator = GetHostBlockAllocator();
-  std::shared_ptr<BlockAllocatorInterface> device_allocator = GetDeviceBlockAllocator(device_id);
+  std::shared_ptr<BlockAllocatorInterface> device_allocator = GetDeviceBlockAllocator(index);
 
   if (device_allocator == nullptr) {
-    return Status(RET_RUNTIME_FAILED, fmt::format("Swapin error, deivce {} not found.", device_id));
+    return Status(RET_RUNTIME_FAILED, fmt::format("Swapin error, device index {} not found.", index));
   }
 
+  int device_id = block_allocator_group_config_.devices[index];
   SetDevice(device_id);
 
   // Get host and device address.

@@ -100,10 +100,9 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   size_t num_experts_per_rank = (num_experts + expert_rank_count - 1) / expert_rank_count;
   expert_map_ = std::vector<int>(num_experts, num_experts_per_rank + 1);
   size_t node_expert_offset = expert_node_rank * expert_para_size_;
-  size_t expert_offset =
-      (expert_rank_count > 1) ? ((rank % expert_para_size_) * num_experts_per_rank) : 0;
+  size_t expert_offset = (expert_rank_count > 1) ? ((rank % expert_para_size_) * num_experts_per_rank) : 0;
   size_t expert_start_id = node_expert_offset + expert_offset;
-  size_t expert_end_id = std::min(num_experts, expert_start_id+ num_experts_per_rank);
+  size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
   for (size_t i = expert_start_id; i < expert_end_id; ++i) {
     expert_map_[i] = i - expert_start_id;
   }
@@ -1131,7 +1130,6 @@ bool QuantWeight<T>::LoadFp8E4m3Scale(const std::string& tensor_name, std::vecto
   } else {
     KLLM_THROW("Not support scale:" + tensor_name);
   }
-  // KLLM_LOG_DEBUG << "Success loading scale:" << weight_name;
   return true;
 }
 
@@ -1149,14 +1147,6 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
   if (weight_data_type != TYPE_FP32) {
     KLLM_THROW("Not support data type of scale:" + tensor_name);
   }
-  // KLLM_LOG_INFO << "Start loading mla scale: " << tensor_name;
-  // For q_a_proj scale
-  // if (tensor_name.find(".q_a_proj.weight_scale") != std::string::npos) {
-  //   tensor_manager_->AddWeightTensor(tensor_name, weight_shape, weight_data_type);
-  //   MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr, weights_map_[tensor_name].GetTotalBytes(),
-  //               MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
-  //   KLLM_LOG_DEBUG << "Success loading scale:" << tensor_name;
-  // }
   // For q_b_proj scale
   if (tensor_name.find(".q_b_proj.weight_scale") != std::string::npos) {
     size_t tensor_para_offset = rank_;
@@ -1169,7 +1159,6 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
     MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + tensor_para_offset,
                 weights_map_[tensor_name].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                 context_->GetMemoryManageStreams()[rank_]);
-    // KLLM_LOG_DEBUG << "Success loading scale:" << tensor_name;
   }
   // For kv_a_proj scale
   if (tensor_name.find(".kv_a_proj_with_mqa.weight_scale") != std::string::npos) {
@@ -1200,7 +1189,6 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
     size_t kv_a_rope_scale_size = kv_a_rope_scale_shape_0 * weight_shape[1] * GetTypeSize(weight_data_type);
     MemcpyAsync(weights_map_[kv_a_rope_scale_name].GetPtr<void>(), weight_ptr + kv_a_lora_scale_size,
                 kv_a_rope_scale_size, MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
-    // KLLM_LOG_DEBUG << "Success loading scale:" << tensor_name;
   }
   // For kv_b_proj scale
   if (tensor_name.find(".kv_b_proj.weight_scale") != std::string::npos) {
@@ -1214,27 +1202,7 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
     MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + tensor_para_offset,
                 weights_map_[tensor_name].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                 context_->GetMemoryManageStreams()[rank_]);
-    // KLLM_LOG_DEBUG << "Success loading scale:" << tensor_name;
   }
-  // For o_proj scale
-  // TODO(winminkong): 增加o_proj权重(非scale)的shape[1]/4 /8不等于奇数的逻辑
-  // if (tensor_name.find(".o_proj.weight_scale_inv") != std::string::npos) {
-  //   size_t tensor_para_offset = rank_;
-  //   size_t para_pitch =
-  //       weight_shape[0] * DivRoundUp(weight_shape[1], tensor_para_size_) * GetTypeSize(weight_data_type);
-  //   tensor_para_offset *= para_pitch;
-
-  //   tensor_manager_->AddWeightTensor(tensor_name, {weight_shape[0], DivRoundUp(weight_shape[1], tensor_para_size_)},
-  //                                    weight_data_type);
-  //   Tensor& o_proj_scale_tensor = weights_map_[tensor_name];
-  //   size_t scale_dst_pitch = DivRoundUp(weight_shape[1], tensor_para_size_) * GetTypeSize(weight_data_type);
-  //   size_t scale_src_pitch = weight_shape[1] * GetTypeSize(weight_data_type);
-  //   Memcpy2DAsync(o_proj_scale_tensor.GetPtr<void>(), scale_dst_pitch, weight_ptr + tensor_para_offset,
-  //   scale_src_pitch,
-  //                 scale_dst_pitch, weight_shape[0], MEMCPY_HOST_TO_DEVICE,
-  //                 context_->GetMemoryManageStreams()[rank_]);
-  //  KLLM_LOG_DEBUG << "Success loading scale:" << tensor_name;
-  // }
   return true;
 }
 
@@ -1268,7 +1236,6 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
 
     size_t block_n = model_config_.quant_config.weight_block_size[0];
     size_t block_k = model_config_.quant_config.weight_block_size[1];
-    // KLLM_LOG_DEBUG << "block_n : " << block_n << " block_k : " << block_k;
 
     size_t moe_inter_size_per_rank =
         DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.moe_tensor_para_size);
@@ -1346,11 +1313,11 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
 template <typename T>
 Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
   SetDevice(rank_);
-  // KLLM_LOG_DEBUG << "dequant output default weight data type: " << weight_data_type_;
   size_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
   size_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
   size_t v_head_dim = model_config_.mla_config.v_head_dim;
-  size_t head_num_tp = DivRoundUp(model_config_.head_num, tensor_para_size_);
+  size_t tp_size = model_config_.tensor_para_size / model_config_.attn_data_para_size;
+  size_t head_num_tp = DivRoundUp(model_config_.head_num, tp_size);
   for (const auto layer_idx : required_layer_idx_.all) {
     // Process q_b_proj
     std::string weight_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_proj.weight";
@@ -1358,7 +1325,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
         "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_proj.weight_scale_inv";
     if (weights_map_.find(weight_name) != weights_map_.end() &&
         weights_map_.find(weight_scale_name) != weights_map_.end()) {
-      // KLLM_LOG_INFO << "Start process q_b_proj on layer: " << layer_idx << ", on rank: " << rank_ << "";
       // Dequant q_b_proj
       std::string dequant_weight_name =
           "model.layers." + std::to_string(layer_idx) + ".self_attn.q_b_proj.weight_dequant";
@@ -1556,7 +1522,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             size_t(weights_map_[dequant_vhead_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_vhead_weight_name);
     }  // end if
-  }  // end for loop
+  }    // end for loop
   return Status();
 }
 #  endif

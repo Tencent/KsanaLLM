@@ -13,7 +13,7 @@ FlashMlaAttention<T>::FlashMlaAttention(const size_t layer_idx, bool is_neox,
                                         const LayerCreationContext<T>& creation_context,
                                         const AttentionCreationConfig& attn_config)
     : context_(creation_context.context), rank_(creation_context.rank) {
-  attn_dp_group_id_ = rank_ / attn_config.tensor_para_size;
+  attn_dp_group_id_ = rank_ / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
 
   uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   uint32_t qk_nope_head_dim = attn_config.model_config.mla_config.qk_nope_head_dim;
@@ -84,28 +84,28 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                      Tensor& prefix_v_up_buffer_tensor) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
   STATUS_CHECK_RETURN(flash_mla_attention_layer_->Forward({hidden_buffer_tensors_0[0],
-                                                           model_input->input_offset_uint64_tensor,
-                                                           model_input->kv_list,
-                                                           model_input->input_prefix_uint64_tensor,
-                                                           model_input->prefill_q_offset_uint64_tensor,
-                                                           model_input->kv_cache_offset_tensor,
-                                                           model_input->rotary_embedding_pos,
-                                                           model_input->rotary_embedding_mask,
-                                                           model_input->flexible_rotary_embedding_pos,
-                                                           model_input->flexible_rotary_embedding_mask,
-                                                           model_input->dst_flexible_kv_cache_tensor,
-                                                           model_input->src_flexible_kv_cache_tensor,
-                                                           model_input->dst_flexible_token_idx_tensor,
-                                                           model_input->src_flexible_token_idx_tensor,
-                                                           model_input->flexible_offset_uint64_tensor,
+                                                           model_input->dp_input_offset_uint64_tensor,
+                                                           model_input->dp_kv_list,
+                                                           model_input->dp_input_prefix_uint64_tensor,
+                                                           model_input->dp_prefill_q_offset_uint64_tensor,
+                                                           model_input->dp_kv_cache_offset_tensor,
+                                                           model_input->dp_rotary_embedding_pos,
+                                                           model_input->dp_rotary_embedding_mask,
+                                                           model_input->dp_flexible_rotary_embedding_pos,
+                                                           model_input->dp_flexible_rotary_embedding_mask,
+                                                           model_input->dp_dst_flexible_kv_cache_tensor,
+                                                           model_input->dp_src_flexible_kv_cache_tensor,
+                                                           model_input->dp_dst_flexible_token_idx_tensor,
+                                                           model_input->dp_src_flexible_token_idx_tensor,
+                                                           model_input->dp_flexible_offset_uint64_tensor,
                                                            attn_ctx.forward_shape,
                                                            query_layernorm_weight, /* for use_qk_norm */
                                                            key_layernorm_weight,   /* for use_qk_norm */
                                                            attn_ctx.flag_tensor,
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                           model_input->layer_kv_cache_ptr_tensor,
-                                                           model_input->multi_token_request_block_table,
-                                                           model_input->input_without_prefix_uint64_tensor,
+                                                           model_input->dp_layer_kv_cache_ptr_tensor,
+                                                           model_input->dp_multi_token_request_block_table,
+                                                           model_input->dp_input_without_prefix_uint64_tensor,
 #endif
                                                            prefill_q_buffer_tensor,
                                                            q_rope_buffer_tensor,

@@ -4,9 +4,13 @@
 
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 
+#include <vector>
+
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/concat_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
+#include "ksana_llm/utils/common_device.h"
+#include "ksana_llm/utils/device_utils.h"
 
 namespace ksana_llm {
 
@@ -64,14 +68,43 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
                                           ForwardingContext<T>& forwarding_context) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
+  CREATE_BUFFER_SCOPE(dp_input_buffer_tensors, forwarding_context.buffers_->dp_input_buffer);
   // Pre attn layernorm
   input_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
+
+  STATUS_CHECK_RETURN(
+      PrepareAttnDataParallelInput(dp_input_buffer_tensors, hidden_buffer_tensors_0, forwarding_context));
 
   // Common attention
   mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
 
-  forwarding_context.perf_profiler_->PushProfileEvent("CommonAllReduce");
-  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+  forwarding_context.perf_profiler_->PushProfileEvent("PostAttentionAllReduce");
+  if (forwarding_context.attn_data_parallel_size_ > 1) {
+    // NOTE(karlluo): for attention data parallel, we need to do allreduce inner attention dp and then allgather the
+    // alreduce result. for example, if we have 4 GPUs(tensor_para_size = 4), and each 2 GPUs relate to 1 attention
+    // dp(attn_data_para_size = 2).
+    // |-----------------TP 4------------------|
+    // |  GPU 0  |  GPU 1  |  GPU 2  |  GPU 3  |
+    // |  attn dp size = 2 |  attn dp size = 2 |
+    // |  dp group id = 0  |  dp group id = 1  |
+    // |    embedding tensor para forward      |
+    // |              all gather               |
+    // |----------------barrier----------------|
+    // |    layernorm tensor para forward      |
+    // |---------------------------------------|
+    // |   attn data para  |   attn data para  |
+    // |---------------------------------------|
+    // | group all reduce  | group all reduce  |
+    // |---------------------------------------|
+    // |              all gather               |
+    // |----------------barrier----------------|
+    // |       MOE tensor para forward         |
+    // |---------------------------------------|
+    STATUS_CHECK_RETURN(ReorderAttnDataParallelOutput(reduce_buffer_tensors, hidden_buffer_tensors_0,
+                                                      dp_input_buffer_tensors, forwarding_context));
+  } else {
+    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+  }
   forwarding_context.perf_profiler_->PopProfileEvent();
   // Attn residual add
   STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
@@ -136,6 +169,84 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
   }
 
   forwarding_context.perf_profiler_->PopProfileEvent();
+  return Status();
+}
+
+template <typename T>
+Status DeepSeekV3DecoderLayer<T>::PrepareAttnDataParallelInput(std::vector<Tensor>& dp_input_buffer_tensors,
+                                                               std::vector<Tensor>& hidden_buffer_tensors_0,
+                                                               ForwardingContext<T>& forwarding_context) {
+  // Extract tokens of current dp group.
+  if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+    forwarding_context.perf_profiler_->PushProfileEvent("PostAttentionDataParallelDataPrepare");
+    int dp_group_id = forwarding_context.model_input_->attn_dp_group_id_;
+    std::vector<int> dp_token_offset = forwarding_context.model_input_->attn_dp_group_offsets_;
+    int total_token_num = hidden_buffer_tensors_0[0].shape[0];
+    size_t token_hidden_stat_bytes = hidden_buffer_tensors_0[0].GetTotalBytes() / total_token_num;
+    int prefill_beg = dp_token_offset[dp_group_id * 4];
+    int prefill_end = dp_token_offset[dp_group_id * 4 + 1];
+    int decode_beg = dp_token_offset[dp_group_id * 4 + 2];
+    int decode_end = dp_token_offset[dp_group_id * 4 + 3];
+    if (prefill_beg != prefill_end) {
+      MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>(),
+                  hidden_buffer_tensors_0[0].GetPtr<void>() + prefill_beg * token_hidden_stat_bytes,
+                  (prefill_end - prefill_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+    }
+    if (decode_beg != decode_end) {
+      MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + (prefill_end - prefill_beg) * token_hidden_stat_bytes,
+                  hidden_buffer_tensors_0[0].GetPtr<void>() + decode_beg * token_hidden_stat_bytes,
+                  (decode_end - decode_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
+                  forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+    }
+    dp_input_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
+    dp_input_buffer_tensors[0].shape[0] = (prefill_end - prefill_beg) + (decode_end - decode_beg);
+    std::swap(hidden_buffer_tensors_0, dp_input_buffer_tensors);
+    forwarding_context.perf_profiler_->PopProfileEvent();
+  }
+
+  return Status();
+}
+
+template <typename T>
+Status DeepSeekV3DecoderLayer<T>::ReorderAttnDataParallelOutput(std::vector<Tensor>& reduce_buffer_tensors,
+                                                                std::vector<Tensor>& hidden_buffer_tensors_0,
+                                                                std::vector<Tensor>& dp_input_buffer_tensors,
+                                                                ForwardingContext<T>& forwarding_context) {
+  if (Singleton<Environment>::GetInstance()->GetAttentionTensorParallel() > 1) {
+    tp_comm_->GroupAllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, forwarding_context);
+    tp_comm_->GroupAllGather(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], forwarding_context);
+  }
+
+  if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+    tp_comm_->BatchAllGather(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], forwarding_context);
+
+    // Restore memory layout.
+    // Note: Here should restore data of all dp groups.
+    for (int dp_group_id = 0; dp_group_id < forwarding_context.model_input_->attn_dp_group_size_; ++dp_group_id) {
+      std::vector<int> dp_token_offset = forwarding_context.model_input_->attn_dp_group_offsets_;
+      int total_token_num = hidden_buffer_tensors_0[0].shape[0];
+      size_t token_hidden_stat_bytes = hidden_buffer_tensors_0[0].GetTotalBytes() / total_token_num;
+      int prefill_beg = dp_token_offset[dp_group_id * 4];
+      int prefill_end = dp_token_offset[dp_group_id * 4 + 1];
+      int decode_beg = dp_token_offset[dp_group_id * 4 + 2];
+      int decode_end = dp_token_offset[dp_group_id * 4 + 3];
+      if (prefill_beg != prefill_end) {
+        MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + prefill_beg * token_hidden_stat_bytes,
+                    hidden_buffer_tensors_0[0].GetPtr<void>(), (prefill_end - prefill_beg) * token_hidden_stat_bytes,
+                    MEMCPY_DEVICE_TO_DEVICE,
+                    forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+      }
+      if (decode_beg != decode_end) {
+        MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + decode_beg * token_hidden_stat_bytes,
+                    hidden_buffer_tensors_0[0].GetPtr<void>() + (prefill_end - prefill_beg) * token_hidden_stat_bytes,
+                    (decode_end - decode_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
+                    forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+      }
+    }
+    std::swap(hidden_buffer_tensors_0, dp_input_buffer_tensors);
+  }
+
   return Status();
 }
 

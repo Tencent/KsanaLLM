@@ -34,6 +34,7 @@ class ContinuousBatchingTest : public testing::Test {
   ContinuousBatchingTest() {
     InitializeScheduleOutputPool();
     constexpr int kTpNum = 2;
+    constexpr int kAttnDpNum = 2;
     BatchSchedulerConfig batch_scheduler_config;
     batch_scheduler_config.split_fuse_token_num = 256;
     continuous_batching_strategy_ = std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, kTpNum);
@@ -49,7 +50,7 @@ class ContinuousBatchingTest : public testing::Test {
     BlockAllocatorManagerConfig block_allocator_manager_config;
     block_allocator_manager_config[1] = group_1_config;
 
-    std::shared_ptr<Context> context = std::make_shared<Context>(kTpNum);
+    std::shared_ptr<Context> context = std::make_shared<Context>(kTpNum, kAttnDpNum);
     std::shared_ptr<MemoryAllocator> memory_allocator_ = std::make_shared<MemoryAllocator>();
     BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
 

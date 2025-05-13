@@ -447,7 +447,7 @@ struct AttnBackendConfig {
 
 class Environment {
  public:
-  Environment() {}
+  Environment();
 
   // Parse environment from YAML config file.
   Status ParseConfig(const std::string &config_file, const std::string &model_dir_override = "");
@@ -496,6 +496,11 @@ class Environment {
   size_t GetTotalHostBlockNum();
   DataType GetKVCacheType();
   std::vector<int> GetDataParaGroupDevices(int dp_id);
+  size_t GetAttentionTensorParallel();
+
+  // Whether specific dp group is enabled in current step.
+  void SetDataParaGroupStatus(int dp_group_id, bool enabled);
+  bool GetDataParaGroupStatus(int dp_group_id);
 
   // Get the config of endpoint.
   Status GetEndpointConfig(EndpointConfig &endpoint_config);
@@ -609,7 +614,7 @@ class Environment {
   ProfilerConfig profiler_config_;
 
   size_t tensor_parallel_size_{0};
-  size_t attn_data_parallel_size_{0};
+  size_t attn_data_parallel_size_{1};
   size_t pipeline_parallel_size_{0};
   size_t expert_parallel_size_{0};
   size_t expert_world_size_{0};
@@ -627,6 +632,9 @@ class Environment {
 
   // For distributed multiple node pipeline.
   PipelineConfig pipeline_config_;
+
+  // For attn data parallel status
+  std::vector<bool> dp_group_status_;
 
   // For expert parallel.
   ExpertParallelConfig expert_parallel_config_;

@@ -4,6 +4,8 @@
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
 #include <numeric>
 
+#include "ksana_llm/utils/singleton.h"
+
 #ifdef ENABLE_CUDA
 #  include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
 #endif
@@ -64,7 +66,7 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
     size_t max_batch_size = model_config_.max_batch_size;
     int head_num = model_config_.head_num;
     size_t tensor_para_size = model_config_.tensor_para_size;
-    uint32_t head_num_per_tp = head_num / tensor_para_size;
+    uint32_t head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
     uint32_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
     uint32_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
     uint32_t q_lora_rank = model_config_.mla_config.q_lora_rank;

@@ -39,14 +39,14 @@ void PrefixCacheManager::InitializeCachedBlocks() {
     PrefixCachedBlock* cached_block = CreateCachedBlock(i);
 
     // allocate memory block on every device.
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       std::vector<int> blocks;
       block_allocator_group_->GetDeviceBlockAllocator(j)->AllocateBlocks(1, blocks);
       cached_block->memory_block_ids[j] = blocks[0];
     }
     free_cached_blocks_.push(cached_block);
   }
-  KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << cache_manager_config_.tensor_para_size
+  KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
 }
@@ -168,7 +168,7 @@ PrefixCachedBlock* PrefixCacheManager::FindChildCacheBlock(PrefixCachedBlock* bl
 
 PrefixCachedBlock* PrefixCacheManager::CreateEmptyCachedBlock() {
   PrefixCachedBlock* cached_block = new PrefixCachedBlock();
-  cached_block->memory_block_ids.resize(cache_manager_config_.tensor_para_size);
+  cached_block->memory_block_ids.resize(block_device_num_);
   cached_block->token_ids.resize(cache_manager_config_.block_token_num);
 
   cached_block->is_shareable = false;
@@ -276,7 +276,7 @@ void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<i
   auto new_shared_token_num = shared_token_num + prefix_append_len;
 
   // Iterate through the token_ids to find the best matching block for flexible caching
-  for (int offset = new_shared_token_num; offset < new_shared_token_num + block_token_num; offset++) {
+  for (uint32_t offset = new_shared_token_num; offset < new_shared_token_num + block_token_num; offset++) {
     if (min_flexible_cache_num + offset > token_ids.size()) {
       break;
     }
@@ -285,8 +285,8 @@ void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<i
     auto map_it = flexible_cache_map_.find(dst_token_ids);
     if (map_it != flexible_cache_map_.end()) {
       for (auto block : map_it->second) {
-        int hit_num = block_token_num;
-        int start_idx = block_token_num - (offset - new_shared_token_num);
+        size_t hit_num = block_token_num;
+        uint32_t start_idx = block_token_num - (offset - new_shared_token_num);
         cached_block = block;
         if (!cached_block->inactive_requests.empty()) {
           continue;
@@ -350,9 +350,9 @@ void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<i
   }
 
   // Calculate the number of flexible cached tokens to resize the tasks vector
-  int new_flexible_cached_tokens = flexible_cache_len + prefix_append_len;
+  size_t new_flexible_cached_tokens = flexible_cache_len + prefix_append_len;
   flexible_cached_copy_tasks.resize(new_flexible_cached_tokens);
-  int idx = 0;
+  size_t idx = 0;
   int src_shared_token_num = GetPrefixLen(prefix_append_block);
   // Copy the prefix append block tokens to the flexible cache tasks
   for (; idx < prefix_append_len; idx++) {
@@ -497,7 +497,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
       PrefixCachedBlock* cb = cached_request->cached_blocks[i];
 
       // Fill prefix memory blocks.
-      for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+      for (size_t j = 0; j < block_device_num_; ++j) {
         req_block_ids[j].push_back(cb->memory_block_ids[j]);
       }
 
@@ -517,7 +517,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     free_cached_blocks_.pop();
 
     // Fill memory block ids,
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
     }
 
@@ -586,7 +586,7 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
   cached_request->cached_blocks[block_index] = dst_cached_block;
 
   // Update internal memory block ids of the request.
-  for (size_t i = 0; i < cache_manager_config_.tensor_para_size; ++i) {
+  for (size_t i = 0; i < block_device_num_; ++i) {
     req_block_ids[i][block_index] = dst_cached_block->memory_block_ids[i];
   }
 
@@ -643,7 +643,7 @@ Status PrefixCacheManager::MergeSwapinCachedBlocks(PrefixCachedRequest* cached_r
 
   // Update internal memory block ids of current request.
   // Other request's memory blocks will be updated in its self merge progress.
-  for (size_t i = 0; i < cache_manager_config_.tensor_para_size; ++i) {
+  for (size_t i = 0; i < block_device_num_; ++i) {
     req_block_ids[i][block_index] = dst_cached_block->memory_block_ids[i];
   }
 
@@ -674,7 +674,7 @@ Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_r
   InsertFlexibleCacheMap(cached_block);
 
   // Update internal memory block ids of current request.
-  for (size_t i = 0; i < cache_manager_config_.tensor_para_size; ++i) {
+  for (size_t i = 0; i < block_device_num_; ++i) {
     req_block_ids[i][block_index] = cached_block->memory_block_ids[i];
   }
 
@@ -859,11 +859,10 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   }
 
   swapped_block_num = dev_swapout_blocks.size();
-  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() <
-      cache_manager_config_.tensor_para_size * swapped_block_num) {
+  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() < block_device_num_ * swapped_block_num) {
     return Status(RET_OUT_OF_DEVICE_EMORY,
                   FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
-                            cache_manager_config_.tensor_para_size * swapped_block_num,
+                            block_device_num_ * swapped_block_num,
                             block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
@@ -903,8 +902,7 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   std::vector<PrefixCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     PrefixCachedBlock* cached_block = CreateEmptyCachedBlock();
-    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(cache_manager_config_.tensor_para_size,
-                                                                    cached_block->memory_block_ids);
+    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, cached_block->memory_block_ids);
     host_swapout_blocks.push_back(cached_block);
 
     // Append new cached block to buffer list.
@@ -972,7 +970,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     free_cached_blocks_.pop();
 
     // Fill memory block ids,
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
     }
 
@@ -1024,7 +1022,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
     // Already on the tree, this node maybe merged by other request.
     if (cb->parent != nullptr) {
       // Update internal memory block ids of merged block.
-      for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+      for (size_t j = 0; j < block_device_num_; ++j) {
         req_block_ids[j][i] = cb->memory_block_ids[j];
       }
       continue;
@@ -1035,7 +1033,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
       AppendSwapinCachedBlock(it->second.get(), i, cb, req_block_ids);
     } else {
       // Update internal memory block ids of unfilled block.
-      for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+      for (size_t j = 0; j < block_device_num_; ++j) {
         req_block_ids[j][i] = cb->memory_block_ids[j];
       }
     }

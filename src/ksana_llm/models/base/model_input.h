@@ -77,26 +77,33 @@ class ModelInput {
  public:
   // The input batch size.
   size_t batch_size;
+  size_t dp_batch_size;
 
   // The multi-token forwarding request total sequence length.
   size_t multi_token_request_total_seq_len = 0;
+  size_t dp_multi_token_request_total_seq_len = 0;
 
   // Number of requests who are forwarding multi-tokens in this step.
   size_t multi_token_request_num = 0;
+  size_t dp_multi_token_request_num = 0;
 
   // Number of requests who are forwarding single-token in this step.
   size_t single_token_request_num = 0;
+  size_t dp_single_token_request_num = 0;
 
   // The total block number.
-  size_t multi_token_request_total_block_num = 0;
-  size_t single_token_request_total_block_num = 0;
+  size_t dp_multi_token_request_total_block_num = 0;
+  size_t dp_single_token_request_total_block_num = 0;
 
   // The max tokens.
   size_t multi_token_request_max_tokens = 0;
   size_t single_token_request_max_tokens = 0;
+  size_t dp_multi_token_request_max_tokens = 0;
+  size_t dp_single_token_request_max_tokens = 0;
 
   // The total prefix length.
   size_t total_prefix_len = 0;
+  size_t dp_total_prefix_len = 0;
 
   size_t cudagraph_batch_size = 0;
 
@@ -110,9 +117,14 @@ class ModelInput {
   bool use_cache = true;
 
   // The cache offset list.
-  std::vector<int> kv_cache_offset_list;
+  std::vector<int> dp_kv_cache_offset_list;
+
   std::vector<size_t> input_offset_list_uint64;
+  std::vector<size_t> dp_input_offset_list_uint64;
+
   std::vector<size_t> input_prefix_list_uint64;
+  std::vector<size_t> dp_input_prefix_list_uint64;
+
   std::vector<int> input_ids_cpu;
 
   // The infer stage, context decode or decode.
@@ -123,35 +135,37 @@ class ModelInput {
 
   // The ids offset tensor, uint64
   Tensor input_offset_uint64_tensor;
+  Tensor dp_input_offset_uint64_tensor;
 
-  Tensor prefill_q_offset_uint64_tensor;
+  Tensor dp_prefill_q_offset_uint64_tensor;
 
   // The input length tensor, int32
-  Tensor input_length_int32_tensor;
+  Tensor dp_input_length_int32_tensor;
 
   // Flag to indicate if custom logits length is used.
   bool use_logits_custom_length = false;
 
   // Indicate the corresponding index position of the input during rotary_embedding kernel.
-  Tensor rotary_embedding_pos;
+  Tensor dp_rotary_embedding_pos;
 
   // Due to the optimization of PrefixCaching for computation reuse, a mask is used during
   // rotary_embedding computation to avoid multiple executions of rotary_embedding on the prefix block.
-  Tensor rotary_embedding_mask;
+  Tensor dp_rotary_embedding_mask;
   // Indicate the corresponding index position of the input during the flexible rotary_embedding kernel computation,
   // considering the impact of flexible cache optimization.
-  Tensor flexible_rotary_embedding_pos;
+  Tensor dp_flexible_rotary_embedding_pos;
 
   // Due to the optimization of PrefixCaching for computation reuse, incorporating the effects of flexible caching, a
   // mask is used during the flexible rotary_embedding computation to avoid multiple executions of flexible
   // rotary_embedding on the prefix block.
-  Tensor flexible_rotary_embedding_mask;
+  Tensor dp_flexible_rotary_embedding_mask;
 
   // The 3-dimentional index position for multimodal rotarty embedding.
-  Tensor mrotary_embedding_pos;
+  Tensor dp_mrotary_embedding_pos;
 
   // The input's prefix length
   Tensor input_prefix_uint64_tensor;
+  Tensor dp_input_prefix_uint64_tensor;
 
   // Record which logits in the output of all tokens need to be extracted for subsequent sampling calculations
   // Due to the presence of logits_custom_length and speculative_decoding, a single request may require extracting more
@@ -166,15 +180,15 @@ class ModelInput {
   std::vector<int> input_offset_list;
   std::vector<int> input_prefix_list;
 
-  Tensor kv_cache_offset_tensor;
-  Tensor kv_list;
-  std::vector<void*> cpu_kv_list;
+  Tensor dp_kv_cache_offset_tensor;
+  Tensor dp_kv_list;
+  std::vector<void*> dp_cpu_kv_list;
 
-  Tensor dst_flexible_kv_cache_tensor;
-  Tensor src_flexible_kv_cache_tensor;
-  Tensor dst_flexible_token_idx_tensor;
-  Tensor src_flexible_token_idx_tensor;
-  Tensor flexible_offset_uint64_tensor;
+  Tensor dp_dst_flexible_kv_cache_tensor;
+  Tensor dp_src_flexible_kv_cache_tensor;
+  Tensor dp_dst_flexible_token_idx_tensor;
+  Tensor dp_src_flexible_token_idx_tensor;
+  Tensor dp_flexible_offset_uint64_tensor;
 
   // MLA metadata tensors
   Tensor tile_scheduler_metadata_tensor;
@@ -224,11 +238,28 @@ class ModelInput {
 
   // For blocked_prefill.
   std::vector<int32_t> block_table_host;
-  Tensor multi_token_request_block_table, single_token_request_block_table;
-  Tensor layer_kv_cache_ptr_tensor;
-  std::vector<size_t> input_without_prefix_list_uint64;
-  Tensor input_without_prefix_uint64_tensor;
-  size_t max_forwarding_tokens = 0;
+  Tensor dp_multi_token_request_block_table;
+  Tensor dp_single_token_request_block_table;
+  Tensor dp_layer_kv_cache_ptr_tensor;
+  std::vector<size_t> dp_input_without_prefix_list_uint64;
+  Tensor dp_input_without_prefix_uint64_tensor;
+  size_t dp_max_forwarding_tokens = 0;
+
+  // data parallel ranks number
+  size_t dp_num_ = 1;
+  // current rank related attention data para group id
+  // NOTE(karlluo): for example: machine has 4 GPUs, Attention Data Parallelism is 2, Tensor Parallelism is 2.
+  // |----Attn DP Group id 0----|----Attn DP Group id 1----|
+  // |     TP 0   |     TP1     |     TP0    |     TP1     |
+  // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
+  size_t attn_dp_group_id_ = 0;
+  int attn_dp_rank_id_ = 0;
+
+  size_t attn_dp_group_size_;
+
+  // The beg and end token offset of every dp group,
+  // in format [dp0_prefill_beg, dp0_prefill_end, dp1_prefill_beg, dp1_prefill_end, ...]
+  std::vector<int> attn_dp_group_offsets_;
 
  private:
   ModelConfig model_config_;
@@ -245,22 +276,16 @@ class ModelInput {
   size_t total_sampling_token_num_ = 0;
 
   // Used for assisant.
-  std::vector<int64_t> multi_token_cpu_rotary_pos_;
-  std::vector<int64_t> multi_token_cpu_rotary_mask_;
-  std::vector<int64_t> single_token_cpu_rotary_pos_;
-  std::vector<int64_t> single_token_cpu_rotary_mask_;
+  std::vector<int64_t> dp_multi_token_cpu_rotary_pos_;
+  std::vector<int64_t> dp_multi_token_cpu_rotary_mask_;
+  std::vector<int64_t> dp_single_token_cpu_rotary_pos_;
+  std::vector<int64_t> dp_single_token_cpu_rotary_mask_;
 
   // for nextn layer(MTP), record each req's first token index in hidden output
   std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
 
-  // data parallel ranks number
-  size_t dp_num_ = 1;
-  // current rank related attention data para group id
-  // NOTE(karlluo): for example: machine has 4 GPUs, Attention Data Parallelism is 2, Tensor Parallelism is 2.
-  // |----Attn DP Group id 0----|----Attn DP Group id 1----|
-  // |     TP 0   |     TP1     |     TP0    |     TP1     |
-  // |     GPU0   |     GPU1    |     GPU2   |     GPU3    |
-  size_t attn_dp_group_id_ = 0;
+  // cache manager for this model_input。
+  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
 };
 
 }  // namespace ksana_llm

@@ -29,7 +29,7 @@ class LlmRuntime {
   }
 
   // Set cache manager, used to operate the kv cache block.
-  void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager);
+  void SetCacheManagers(std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers);
 
   // Set draft generator
   void SetDraftGenerator(std::shared_ptr<DraftGeneratorInterface> draft_generator);
@@ -106,7 +106,7 @@ class LlmRuntime {
   bool mtp_forward_ = false;
 
   // The cache manager inference used for inference engine.
-  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
+  std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers_;
 
   // The runtime context.
   std::shared_ptr<Context> context_ = nullptr;

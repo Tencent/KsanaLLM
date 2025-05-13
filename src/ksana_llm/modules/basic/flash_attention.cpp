@@ -14,13 +14,13 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
     : reuse_prefix_caching_(attn_config.reuse_prefix_caching),
       context_(creation_context.context),
       rank_(creation_context.rank) {
-  attn_dp_group_id_ = rank_ / attn_config.tensor_para_size;
+  attn_dp_group_id_ = rank_ / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
 
   uint32_t zero = 0;
   flash_attention_layer_ = CreateAttentionLayer<T, FlashAttentionLayer>(attn_config.data_type);
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.model_config.quant_config.method);  // for quant method
-  attention_param.push_back(attn_config.model_config.layernorm_eps);  // for q k layernorm
+  attention_param.push_back(attn_config.model_config.layernorm_eps);        // for q k layernorm
   attention_param.push_back(attn_config.model_config.use_qk_norm);
   attention_param.push_back(attn_config.idx);
   attention_param.push_back(attn_config.layer_num_on_node);
@@ -79,32 +79,31 @@ Status FlashAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(flash_attention_layer_->Forward(
       {hidden_buffer_tensors_0[0],
-       model_input->input_offset_uint64_tensor,
-       model_input->kv_list,
-       model_input->input_prefix_uint64_tensor,
-       model_input->kv_cache_offset_tensor,
-       use_mrotary_ ? model_input->mrotary_embedding_pos : model_input->rotary_embedding_pos,
-       model_input->rotary_embedding_mask,
-       model_input->flexible_rotary_embedding_pos,
-       model_input->flexible_rotary_embedding_mask,
-       model_input->dst_flexible_kv_cache_tensor,
-       model_input->src_flexible_kv_cache_tensor,
-       model_input->dst_flexible_token_idx_tensor,
-       model_input->src_flexible_token_idx_tensor,
-       model_input->flexible_offset_uint64_tensor,
+       model_input->dp_input_offset_uint64_tensor,
+       model_input->dp_kv_list,
+       model_input->dp_input_prefix_uint64_tensor,
+       model_input->dp_kv_cache_offset_tensor,
+       use_mrotary_ ? model_input->dp_mrotary_embedding_pos : model_input->dp_rotary_embedding_pos,
+       model_input->dp_rotary_embedding_mask,
+       model_input->dp_flexible_rotary_embedding_pos,
+       model_input->dp_flexible_rotary_embedding_mask,
+       model_input->dp_dst_flexible_kv_cache_tensor,
+       model_input->dp_src_flexible_kv_cache_tensor,
+       model_input->dp_dst_flexible_token_idx_tensor,
+       model_input->dp_src_flexible_token_idx_tensor,
+       model_input->dp_flexible_offset_uint64_tensor,
        forward_context.forward_shape,
        query_layernorm_weight, /* for use_qk_norm */
        key_layernorm_weight,   /* for use_qk_norm */
        forward_context.flag_tensor,
-       model_input->layer_kv_cache_ptr_tensor,
-       model_input->multi_token_request_block_table,
-       model_input->input_without_prefix_uint64_tensor},
+       model_input->dp_layer_kv_cache_ptr_tensor,
+       model_input->dp_multi_token_request_block_table,
+       model_input->dp_input_without_prefix_uint64_tensor},
       hidden_buffer_tensors_1));
 #elif defined(ENABLE_ACL)
-
   // inference on NPU with ATB
   STATUS_CHECK_RETURN(flash_attention_layer_->Forward(
-      {hidden_buffer_tensors_0[0], model_input->rotary_embedding_pos, model_input->layers_slot_mapping,
+      {hidden_buffer_tensors_0[0], model_input->dp_rotary_embedding_pos, model_input->layers_slot_mapping,
        model_input->k_cache_blocks_base, model_input->v_cache_blocks_base, model_input->seq_len_host,
        forward_context.forward_shape, model_input->atb_attention_attr},
       hidden_buffer_tensors_1));

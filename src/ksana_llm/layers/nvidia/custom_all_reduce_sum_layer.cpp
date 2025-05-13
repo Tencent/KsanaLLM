@@ -14,6 +14,7 @@ Status CustomAllReduceSumLayer<T>::Init(const std::vector<std::any>& parameters,
                                         int rank) {
   context_ = context;
   rank_ = rank;
+
   // No need to initialize custom reduce sum when `tp == 1`.
   if (context_->GetTensorParallelSize() == 1) {
     return Status();
@@ -25,6 +26,27 @@ Status CustomAllReduceSumLayer<T>::Init(const std::vector<std::any>& parameters,
   size_t signal_sz = std::any_cast<size_t>(parameters[parameter_index++]);
   rank_data_ = std::any_cast<void*>(parameters[parameter_index++]);
   rank_data_sz_ = std::any_cast<size_t>(parameters[parameter_index++]);
+  is_group_custom_all_reduce_ = std::any_cast<bool>(parameters[parameter_index++]);
+
+  // NOTE(karlluo): For attention data parallelism, we do all reduce as group allreduce: just do allreduce with between
+  // some gpus. The root rank is the first rank of the attention data parallel group. For example, if the rank is 0, 1,
+  // 2, 3, and the attention data parallel size is 2, the root rank is 0. If the rank is 4, 5, 6, 7, and the attention
+  // data parallel size is 2, the root rank is 4. The root rank is used to determine the group of ranks that will
+  // perform the all-reduce operation. The root rank is the first rank of the attention data parallel group.
+  uint32_t attn_dp_para_size = context_->GetAttnDataParallelSize();
+  if (attn_dp_para_size > 1 && is_group_custom_all_reduce_) {
+    uint32_t tp_para_size = context_->GetTensorParallelSize();
+    uint32_t world_size = tp_para_size / attn_dp_para_size;
+    uint32_t attn_dp_group_id = rank_ / world_size;
+    world_size_ = world_size;
+    if (world_size_ == 1) {
+      // NOTE(karlluo): We do not need to do all reduce for attention data parallelism when the world size is 1.
+      return Status();
+    }
+    root_rank_ = attn_dp_group_id * world_size;
+  } else {
+    world_size_ = context_->GetTensorParallelSize();
+  }
 
   CUDA_CHECK(cudaMemset(signal, 0x0, signal_sz));
   CUDA_CHECK(cudaMemset(rank_data_, 0x0, rank_data_sz_));
@@ -62,8 +84,8 @@ Status CustomAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tens
     int data_size = input_tensors[0].GetElementNumber();
     if (!is_init_) {
       // TODO(jinxcwu): layer的init是卡间串行的，但allreduce的init需要卡间并行，可以考虑并行创建commonmodel
-      int tp_size = context_->GetTensorParallelSize();
-      CustomAllReduceInit<T>(&reduce_op_, signals_, rank_data_, rank_data_sz_, rank_, tp_size, is_full_nvlink_);
+      CustomAllReduceInit<T>(&reduce_op_, signals_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_,
+                             root_rank_);
       CustomAllReduceRegisterBuffer<T>(reduce_op_, input_handles_, *stream);
       is_init_ = true;
     }

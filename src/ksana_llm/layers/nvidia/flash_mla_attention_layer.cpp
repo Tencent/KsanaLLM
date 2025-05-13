@@ -45,10 +45,10 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
 #endif
   // output_tensors:
   //     0: flash_mla_attention_output shape: [std::max(max_batch_size * vocab_size, max_token_num * hidden_units * 3)]
-  int max_tokens = input_tensors[15].shape[1];
-  int batch_size = input_tensors[15].shape[0];
+  int max_tokens = input_tensors[15].shape[9];
+  int batch_size = input_tensors[15].shape[8];
   int layer_block_num = input_tensors[15].shape[2];
-  int total_tokens = input_tensors[0].shape[0] - input_tensors[15].shape[3];
+  int total_tokens = input_tensors[0].shape[0] - input_tensors[15].shape[10];
   bool use_cache = input_tensors[18].GetPtr<bool>()[0];
 
   void** k_list = (input_tensors[2].GetPtr<void*>()) + this->layer_index_ * layer_block_num * 2;
@@ -97,7 +97,7 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   int max_forwarding_tokens = input_tensors[15].shape[6];
 
   // The total length of prefix part.
-  int total_prefix_len = input_tensors[15].shape[7];
+  int total_prefix_len = input_tensors[15].shape[14];
   std::shared_ptr<Tensor>& work_buffer = this->workspace_buffer_;
   void* fp8_work_buffer = work_buffer == nullptr ? nullptr : work_buffer->GetPtr<void>();
 
@@ -111,7 +111,7 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
       input_tensors[7].GetPtr<void>(), output_tensors[0].GetPtr<void>(), input_tensors[1].GetPtr<void>(),
       this->attn_scale_, this->rotary_embedding_cuda_, total_tokens, max_tokens, batch_size, this->num_heads_,
       this->qk_rope_head_dim_, this->qk_nope_head_dim_, this->kv_lora_rank_, this->v_head_dim_, this->num_kv_heads_,
-      this->head_size_, this->stride_size_, this->k_scale_, this->v_scale_, this->tensor_para_size_, this->is_causal_,
+      this->head_size_, this->stride_size_, this->k_scale_, this->v_scale_, this->attn_dp_atp_size_, this->is_causal_,
       this->rank_, this->block_token_num_, k_list, v_list, input_tensors[3].GetPtr<void>(),
       input_tensors[5].GetPtr<void>(), this->alibi_slopes_, this->layer_index_, input_tensors[8].GetPtr<void>(),
       input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(), input_tensors[11].GetPtr<void>(),

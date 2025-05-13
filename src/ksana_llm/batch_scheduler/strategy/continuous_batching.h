@@ -105,7 +105,7 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
    *
    * @param queue 需要添加传输元数据的请求队列
    */
-  void AddTransferMeta(std::vector<std::shared_ptr<InferRequest>>& queue);
+  void AddTransferMeta(std::vector<std::shared_ptr<InferRequest>> &queue);
 
  private:
   // Wait pending swap out/in requests done, and merge these requests.
@@ -116,6 +116,10 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
 
   friend class ContinuousBatchingStrategyTest;  // for test
   ConnectorConfig connector_config_;
+
+  // For one schedule instance.
+  size_t dp_max_step_tokens_ = 0;
+  size_t dp_max_batch_size_ = 0;
 };
 
 }  // namespace ksana_llm

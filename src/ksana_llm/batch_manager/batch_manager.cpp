@@ -75,7 +75,7 @@ Status BatchManager::Enqueue(std::shared_ptr<Request> &req) {
   for (size_t i = 0; i < req->output_group.size(); i++) {
     std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
     infer_request_group.push_back(infer_req);
-    infer_req->kv_cache_blocks.resize(context_->GetTensorParallelSize());
+    infer_req->kv_cache_blocks.resize(Singleton<Environment>::GetInstance()->GetAttentionTensorParallel());
     infer_req->block_token_num = Singleton<Environment>::GetInstance()->GetBlockTokenNum();
     infer_req->model_instance = model_instance;
     infer_req->infer_stage = InferStage::STAGE_CONTEXT;
@@ -281,16 +281,20 @@ ScheduleOutput BatchManager::MergeScheduleOutputGroup(std::shared_ptr<ScheduleOu
   if (schedule_output_group->outputs.size() == 1) {
     merged_schedule_output = *(schedule_output_group->outputs.at(0));
     merged_schedule_output.schedule_id = schedule_output_group->schedule_id;
+  } else if (schedule_output_group->outputs.size() == 0) {
+    return merged_schedule_output;
   } else {
     // NOTE(karlluo): merge all schedule group outputs into one schedule output instance
     merged_schedule_output.schedule_id = schedule_output_group->schedule_id;
 
+    // schedule_output_group->outputs.size() equal to the number of attention data parallelism size
+    merged_schedule_output.finish_req_ids.resize(schedule_output_group->outputs.size());
+    merged_schedule_output.merged_swapout_req_ids.resize(schedule_output_group->outputs.size());
+    merged_schedule_output.merged_swapin_req_ids.resize(schedule_output_group->outputs.size());
+    merged_schedule_output.swapout_req_block_ids.resize(schedule_output_group->outputs.size());
+    merged_schedule_output.swapin_req_block_ids.resize(schedule_output_group->outputs.size());
+
     // NOTE(karlluo): calculate reserve vector space
-    size_t finish_req_ids_reserve_size = 0;
-    size_t merged_swapout_req_ids_reserve_size = 0;
-    size_t merged_swapin_req_ids_reserve_size = 0;
-    size_t swapout_req_block_ids_reserve_size = 0;
-    size_t swapin_req_block_ids_reserve_size = 0;
     size_t running_reqs_reserve_size = 0;
     size_t worker_running_reqs_reserve_size = 0;
     for (size_t attn_dp_idx = 0; attn_dp_idx < schedule_output_group->outputs.size(); ++attn_dp_idx) {
@@ -298,20 +302,27 @@ ScheduleOutput BatchManager::MergeScheduleOutputGroup(std::shared_ptr<ScheduleOu
       if (schedule_output == nullptr) {
         continue;
       }
-      finish_req_ids_reserve_size += schedule_output->finish_req_ids.size();
-      merged_swapout_req_ids_reserve_size += schedule_output->merged_swapout_req_ids.size();
-      merged_swapin_req_ids_reserve_size += schedule_output->merged_swapin_req_ids.size();
-      swapout_req_block_ids_reserve_size += schedule_output->swapout_req_block_ids.size();
-      swapin_req_block_ids_reserve_size += schedule_output->swapin_req_block_ids.size();
+
+      if (schedule_output->finish_req_ids.size() >= 1) {
+        merged_schedule_output.finish_req_ids[attn_dp_idx] = schedule_output->finish_req_ids[0];
+      }
+      if (schedule_output->merged_swapout_req_ids.size() >= 1) {
+        merged_schedule_output.merged_swapout_req_ids[attn_dp_idx] = schedule_output->merged_swapout_req_ids[0];
+      }
+      if (schedule_output->merged_swapin_req_ids.size() >= 1) {
+        merged_schedule_output.merged_swapin_req_ids[attn_dp_idx] = schedule_output->merged_swapin_req_ids[0];
+      }
+      if (schedule_output->swapout_req_block_ids.size() >= 1) {
+        merged_schedule_output.swapout_req_block_ids[attn_dp_idx] = schedule_output->swapout_req_block_ids[0];
+      }
+      if (schedule_output->swapin_req_block_ids.size() >= 1) {
+        merged_schedule_output.swapin_req_block_ids[attn_dp_idx] = schedule_output->swapin_req_block_ids[0];
+      }
+
       running_reqs_reserve_size += schedule_output->running_reqs.size();
       worker_running_reqs_reserve_size += schedule_output->worker_running_reqs.size();
     }
 
-    merged_schedule_output.finish_req_ids.reserve(finish_req_ids_reserve_size);
-    merged_schedule_output.merged_swapout_req_ids.reserve(merged_swapout_req_ids_reserve_size);
-    merged_schedule_output.merged_swapin_req_ids.reserve(merged_swapin_req_ids_reserve_size);
-    merged_schedule_output.swapout_req_block_ids.reserve(swapout_req_block_ids_reserve_size);
-    merged_schedule_output.swapin_req_block_ids.reserve(swapin_req_block_ids_reserve_size);
     merged_schedule_output.running_reqs.reserve(running_reqs_reserve_size);
     merged_schedule_output.worker_running_reqs.reserve(worker_running_reqs_reserve_size);
 
@@ -329,19 +340,6 @@ ScheduleOutput BatchManager::MergeScheduleOutputGroup(std::shared_ptr<ScheduleOu
         (*req)->attn_dp_group_id = attn_dp_idx;
       }
 
-      merged_schedule_output.finish_req_ids.insert(merged_schedule_output.finish_req_ids.end(),
-                                                   schedule_output->finish_req_ids.begin(),
-                                                   schedule_output->finish_req_ids.end());
-      merged_schedule_output.merged_swapout_req_ids.insert(merged_schedule_output.merged_swapout_req_ids.end(),
-                                                           schedule_output->merged_swapout_req_ids.begin(),
-                                                           schedule_output->merged_swapout_req_ids.end());
-      merged_schedule_output.merged_swapin_req_ids.insert(merged_schedule_output.merged_swapin_req_ids.end(),
-                                                          schedule_output->merged_swapin_req_ids.begin(),
-                                                          schedule_output->merged_swapin_req_ids.end());
-      merged_schedule_output.swapout_req_block_ids.insert(schedule_output->swapout_req_block_ids.begin(),
-                                                          schedule_output->swapout_req_block_ids.end());
-      merged_schedule_output.swapin_req_block_ids.insert(schedule_output->swapin_req_block_ids.begin(),
-                                                         schedule_output->swapin_req_block_ids.end());
       merged_schedule_output.running_reqs.insert(merged_schedule_output.running_reqs.end(),
                                                  schedule_output->running_reqs.begin(),
                                                  schedule_output->running_reqs.end());

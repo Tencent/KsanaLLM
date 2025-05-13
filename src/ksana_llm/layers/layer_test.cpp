@@ -74,7 +74,7 @@ class LayerTest : public testing::Test {
     block_manager_config.device_allocator_config.device = MEMORY_DEVICE;
 
     Singleton<Environment>::GetInstance()->SetBlockManagerConfig(block_manager_config);
-    context_ = std::make_shared<Context>(1);
+    context_ = std::make_shared<Context>(1, 1);
   }
 
   // 在每个测试用例执行之后调用的函数
@@ -97,7 +97,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
 #endif
 
 #ifdef ENABLE_CUDA
-  std::shared_ptr<Context> context = std::make_shared<Context>(1);
+  std::shared_ptr<Context> context = std::make_shared<Context>(1, 1);
   FlashAttentionLayer<half, half, llm_kernels::utils::KVCacheType::kAuto> flash_attention_layer;
   QuantMode quant_mode = QUANT_NONE;
   int head_num = 32;
@@ -783,89 +783,88 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
 #endif
 }
 
-
 TEST_F(LayerTest, BatchedMatMulLayerTest) {
-  #ifdef ENABLE_CUDA
-    constexpr int kDeviceRank = 0;
-    using dtype = half_float::half;
-    using device_type = half;
-    cublasHandle_t cublas_handle;
-    cublasLtHandle_t cublaslt_handle;
-    cublasCreate(&cublas_handle);
-    cublasLtCreate(&cublaslt_handle);
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+  using device_type = half;
+  cublasHandle_t cublas_handle;
+  cublasLtHandle_t cublaslt_handle;
+  cublasCreate(&cublas_handle);
+  cublasLtCreate(&cublaslt_handle);
 
-    const int batch_size = 4;
-    const int m = 32;
-    const int n = 64;
-    const int k = 128;
+  const int batch_size = 4;
+  const int m = 32;
+  const int n = 64;
+  const int k = 128;
 
-    BatchedMatMulLayer<device_type> batched_matmul_layer;
-    batched_matmul_layer.Init({}, context_, kDeviceRank);
+  BatchedMatMulLayer<device_type> batched_matmul_layer;
+  batched_matmul_layer.Init({}, context_, kDeviceRank);
 
-    Tensor input_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, m, k}, kDeviceRank);
-    Tensor input_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, k, n}, kDeviceRank);
-    Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, m, n}, kDeviceRank);
+  Tensor input_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, m, k}, kDeviceRank);
+  Tensor input_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, k, n}, kDeviceRank);
+  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, m, n}, kDeviceRank);
 
-    std::vector<dtype> input_a_host(input_a.GetElementNumber());
-    std::vector<dtype> input_b_host(input_b.GetElementNumber());
-    std::default_random_engine eng;
-    std::uniform_real_distribution<float> random_range(-1, 1);
+  std::vector<dtype> input_a_host(input_a.GetElementNumber());
+  std::vector<dtype> input_b_host(input_b.GetElementNumber());
+  std::default_random_engine eng;
+  std::uniform_real_distribution<float> random_range(-1, 1);
 
-    for (size_t i = 0; i < input_a.GetElementNumber(); ++i) {
-      input_a_host[i] = static_cast<dtype>(random_range(eng));
-    }
-    MemcpyAsync(input_a.GetPtr<void>(), input_a_host.data(), input_a.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (size_t i = 0; i < input_a.GetElementNumber(); ++i) {
+    input_a_host[i] = static_cast<dtype>(random_range(eng));
+  }
+  MemcpyAsync(input_a.GetPtr<void>(), input_a_host.data(), input_a.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
 
-    for (size_t i = 0; i < input_b.GetElementNumber(); ++i) {
-      input_b_host[i] = static_cast<dtype>(random_range(eng));
-    }
-    MemcpyAsync(input_b.GetPtr<void>(), input_b_host.data(), input_b.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[kDeviceRank]);
+  for (size_t i = 0; i < input_b.GetElementNumber(); ++i) {
+    input_b_host[i] = static_cast<dtype>(random_range(eng));
+  }
+  MemcpyAsync(input_b.GetPtr<void>(), input_b_host.data(), input_b.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetMemoryManageStreams()[kDeviceRank]);
 
-    StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
 
-    std::vector<Tensor> output_tensors = {output};
-    EXPECT_TRUE(batched_matmul_layer.Forward({input_a, input_b}, output_tensors).OK());
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  std::vector<Tensor> output_tensors = {output};
+  EXPECT_TRUE(batched_matmul_layer.Forward({input_a, input_b}, output_tensors).OK());
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
 
-    // 验证输出形状
-    EXPECT_EQ(output.shape.size(), 3);
-    EXPECT_EQ(output.shape[0], batch_size);
-    EXPECT_EQ(output.shape[1], m);
-    EXPECT_EQ(output.shape[2], n);
+  // 验证输出形状
+  EXPECT_EQ(output.shape.size(), 3);
+  EXPECT_EQ(output.shape[0], batch_size);
+  EXPECT_EQ(output.shape[1], m);
+  EXPECT_EQ(output.shape[2], n);
 
-    // 使用cublas计算参考结果进行验证
-    Tensor ref_output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, m, n}, kDeviceRank);
+  // 使用cublas计算参考结果进行验证
+  Tensor ref_output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, m, n}, kDeviceRank);
 
-    // 对每个batch单独计算矩阵乘法作为参考
-    for (int b = 0; b < batch_size; ++b) {
-      float alpha = 1.0f;
-      float beta = 0.0f;
+  // 对每个batch单独计算矩阵乘法作为参考
+  for (int b = 0; b < batch_size; ++b) {
+    float alpha = 1.0f;
+    float beta = 0.0f;
 
-      void* a_ptr = static_cast<char*>(input_a.GetPtr<void>()) + b * m * k * sizeof(device_type);
-      void* b_ptr = static_cast<char*>(input_b.GetPtr<void>()) + b * k * n * sizeof(device_type);
-      void* c_ptr = static_cast<char*>(ref_output.GetPtr<void>()) + b * m * n * sizeof(device_type);
+    void* a_ptr = static_cast<char*>(input_a.GetPtr<void>()) + b * m * k * sizeof(device_type);
+    void* b_ptr = static_cast<char*>(input_b.GetPtr<void>()) + b * k * n * sizeof(device_type);
+    void* c_ptr = static_cast<char*>(ref_output.GetPtr<void>()) + b * m * n * sizeof(device_type);
 
-      cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, b_ptr, CUDA_R_16F, n, a_ptr, CUDA_R_16F, k,
-                   &beta, c_ptr, CUDA_R_16F, n, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
-    }
+    cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, b_ptr, CUDA_R_16F, n, a_ptr, CUDA_R_16F, k,
+                 &beta, c_ptr, CUDA_R_16F, n, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+  }
 
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
 
-    // 比较结果
-    std::vector<dtype> output_host(output.GetElementNumber());
-    std::vector<dtype> ref_output_host(ref_output.GetElementNumber());
+  // 比较结果
+  std::vector<dtype> output_host(output.GetElementNumber());
+  std::vector<dtype> ref_output_host(ref_output.GetElementNumber());
 
-    Memcpy(output_host.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-    Memcpy(ref_output_host.data(), ref_output.GetPtr<void>(), ref_output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(output_host.data(), output.GetPtr<void>(), output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  Memcpy(ref_output_host.data(), ref_output.GetPtr<void>(), ref_output.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
 
-    for (size_t i = 0; i < output.GetElementNumber(); ++i) {
-      EXPECT_NEAR(static_cast<float>(output_host[i]), static_cast<float>(ref_output_host[i]), 1e-2);
-    }
+  for (size_t i = 0; i < output.GetElementNumber(); ++i) {
+    EXPECT_NEAR(static_cast<float>(output_host[i]), static_cast<float>(ref_output_host[i]), 1e-2);
+  }
 
-    cublasDestroy(cublas_handle);
-    cublasLtDestroy(cublaslt_handle);
+  cublasDestroy(cublas_handle);
+  cublasLtDestroy(cublaslt_handle);
 #endif
 }
 

@@ -29,14 +29,14 @@ void DirectCacheManager::InitializeCachedBlocks() {
     DirectCachedBlock* cached_block = CreateCachedBlock(i);
 
     // allocate memory block on every device.
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       std::vector<int> blocks;
       block_allocator_group_->GetDeviceBlockAllocator(j)->AllocateBlocks(1, blocks);
       cached_block->memory_block_ids[j] = blocks[0];
     }
     free_cached_blocks_.push(cached_block);
   }
-  KLLM_LOG_DEBUG << "DirectCacheManager initialized, device num:" << cache_manager_config_.tensor_para_size
+  KLLM_LOG_DEBUG << "DirectCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();
 }
@@ -94,7 +94,7 @@ Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std
 
 DirectCachedBlock* DirectCacheManager::CreateEmptyCachedBlock() {
   DirectCachedBlock* cached_block = new DirectCachedBlock();
-  cached_block->memory_block_ids.resize(cache_manager_config_.tensor_para_size);
+  cached_block->memory_block_ids.resize(block_device_num_);
 
   return cached_block;
 }
@@ -128,7 +128,7 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     free_cached_blocks_.pop();
 
     // Fill memory block ids,
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
     }
 
@@ -227,19 +227,17 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 
   free_block_num = 0;
   swapped_block_num = dev_swapout_blocks.size();
-  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() <
-      cache_manager_config_.tensor_para_size * swapped_block_num) {
+  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() < block_device_num_ * swapped_block_num) {
     return Status(RET_OUT_OF_DEVICE_EMORY,
                   FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
-                            cache_manager_config_.tensor_para_size * swapped_block_num,
+                            block_device_num_ * swapped_block_num,
                             block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
   std::vector<DirectCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     DirectCachedBlock* cached_block = CreateEmptyCachedBlock();
-    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(cache_manager_config_.tensor_para_size,
-                                                                    cached_block->memory_block_ids);
+    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, cached_block->memory_block_ids);
     host_swapout_blocks.push_back(cached_block);
 
     // Append new cached block to buffer list.
@@ -304,7 +302,7 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     free_cached_blocks_.pop();
 
     // Fill memory block ids,
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
     }
 
@@ -352,7 +350,7 @@ Status DirectCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
     DirectCachedBlock* cb = it->second->cached_blocks[i];
 
     // Update internal memory block ids of unfilled block.
-    for (size_t j = 0; j < cache_manager_config_.tensor_para_size; ++j) {
+    for (size_t j = 0; j < block_device_num_; ++j) {
       req_block_ids[j][i] = cb->memory_block_ids[j];
     }
   }

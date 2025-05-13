@@ -62,8 +62,7 @@ BatchScheduler::~BatchScheduler() { threadpool_->Stop(); }
 
 void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int dp_idx) {
   KLLM_CHECK_WITH_INFO(dp_idx < dp_num_, FormatStr("dp_idx %d is out of range, dp_num_ %d.", dp_idx, dp_num_));
-  cache_manager_ = cache_manager;
-  schedule_strategies_[dp_idx]->SetCacheManager(cache_manager_);
+  schedule_strategies_.at(dp_idx)->SetCacheManager(cache_manager);
 }
 
 std::shared_ptr<CacheManagerInterface>& BatchScheduler::GetCacheManager(int dp_idx) {
@@ -135,7 +134,6 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
   }
 
   for (const auto& infer_request : infer_request_group) {
-    infer_request->cache_manager = cache_manager_;
     waiting_reqs_.push_back(infer_request);
   }
   return Status();
@@ -210,20 +208,7 @@ void BatchScheduler::ReportBatchState(std::shared_ptr<BatchState> batch_state) {
       REPORT_METRIC(req_total_cost_in_queue_ms, current_time - req->timestamp_in_ms);
     }
     REPORT_METRIC(token_num_in_batch, token_num);
-
-    // token_fill_ratio represents token number per block compared to BlockTokenNum
-    // It is always less than 1. If kv caches are shared, it may be greater than 1.
-    if (cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetUsedBlockNumber() > 0) {
-      REPORT_METRIC(token_fill_ratio,
-                    token_num * 1.0 /
-                        (cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetUsedBlockNumber() *
-                         Singleton<Environment>::GetInstance()->GetBlockTokenNum()));
-    }
   }
-  REPORT_METRIC(block_num_free,
-                cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetFreeBlockNumber());
-  REPORT_METRIC(block_num_used,
-                cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator()->GetUsedBlockNumber());
 }
 
 std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t pp_batch_idx) {

@@ -3,6 +3,9 @@
 ==============================================================================*/
 
 #include "ksana_llm/layers/paged_mla_attention_layer.h"
+
+#include <thread>
+
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
 
 namespace ksana_llm {
@@ -54,15 +57,16 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   // cache_offset是0,3,9
   const Tensor& kv_list = input_tensors[2];
   const Tensor& cache_offset = input_tensors[3];
-  size_t multi_token_request_num = input_tensors[7].shape[0];
+  size_t multi_token_request_num = input_tensors[7].shape[8];
   const Tensor& rotary_embedding_pos = input_tensors[4];
   const Tensor& rotary_embedding_mask = input_tensors[5];
   const Tensor& workspace = input_tensors[6];
   const Tensor& qkv_workspace = input_tensors[8];
   int layer_block_num = input_tensors[7].shape[5];
   int context_layer_block_num = input_tensors[7].shape[2];
-  int max_tokens = input_tensors[7].shape[4];
-  int batch_size = input_tensors[7].shape[3];
+  int max_tokens = input_tensors[7].shape[11];
+  int batch_size = input_tensors[7].shape[10];
+
   int total_tokens = batch_size;
   size_t context_tokens = query.shape[0] - batch_size;
   void** k_list_base = (kv_list.GetPtr<void*>() + this->layer_num_ * context_layer_block_num * 2);
@@ -72,6 +76,10 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   out.dtype = query.dtype;
 
   int64_t kv_cache_block_num = *(input_tensors[11].GetPtr<int64_t>());
+  if (kv_cache_block_num == 0) {
+    KLLM_LOG_DEBUG << "Zero kv_cache_block_num, skip running.";
+    return Status();
+  }
 
   void** layer_kv_cache_ptr = input_tensors[11].GetPtr<void*>() + 1;
   void* k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];
@@ -79,10 +87,7 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   int32_t* block_table_ptr = input_tensors[12].GetPtr<int32_t>();
   int max_blocks_per_seq = input_tensors[12].shape[1];
   // for mla
-
   const Tensor& q_nope_tensor = input_tensors[13];
-  // auto skipped_q_nope_ptr =
-  //     q_nope_tensor.GetPtr<void>() + context_tokens * (q_nope_tensor.GetTotalBytes() / q_nope_tensor.shape[0]);
   // 权重吸收时外部已经做了偏移处理
   auto skipped_q_nope_ptr = q_nope_tensor.GetPtr<void>();
   const Tensor& q_pe_tensor = input_tensors[14];
@@ -112,20 +117,11 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
     v_head_weight_scale = input_tensors[18].scales->GetPtr<void>();
     o_weight_scale = input_tensors[19].scales->GetPtr<void>();
   }
-
   size_t o_proj_dim = input_tensors[19].shape[1];
   if (this->mm_quant_mode_ == QUANT_BLOCK_FP8_E4M3) {
     o_proj_dim = input_tensors[19].shape[0];
   }
   out.shape = {query.shape[0], o_proj_dim};
-  // end for mla
-
-  // KLLM_LOG_DEBUG << "context_tokens " << context_tokens;
-  // KLLM_LOG_DEBUG << "skipped_q_nope_ptr " << skipped_q_nope_ptr << " " << q_nope_tensor.GetPtr<void>();
-  // KLLM_LOG_DEBUG << "skipped_q_pe_ptr " << skipped_q_pe_ptr << " " << q_pe_tensor.GetPtr<void>();
-  // KLLM_LOG_DEBUG << "skipped_compressed_kv_ptr " << skipped_compressed_kv_ptr << " " <<
-  // compressed_kv_tensor.GetPtr<void>(); KLLM_LOG_DEBUG << "skipped_k_pe_ptr " << skipped_k_pe_ptr << " " <<
-  // k_pe_tensor.GetPtr<void>();
   auto skipped_context_out_ptr = out.GetPtr<void>() + context_tokens * (out.GetTotalBytes() / out.shape[0]);
   auto skipped_context_query_ptr = query.GetPtr<void>() + context_tokens * (query.GetTotalBytes() / query.shape[0]);
   auto skipped_context_cache_offset_ptr =

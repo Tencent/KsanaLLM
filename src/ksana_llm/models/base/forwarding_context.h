@@ -35,6 +35,9 @@ struct ForwardingBuffers {
   TensorBuffer* shared_buffer;
   TensorBuffer* kv_cache_buffer;
 
+  // Use for dp only.
+  TensorBuffer* dp_input_buffer;
+
   std::vector<Tensor> mtp_hidden_buffer_tensors;  // This buffer is used among multiple forward calls
 
   void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
@@ -89,6 +92,7 @@ class ForwardingContext {
 
   PerfProfiler* perf_profiler_;
 
+  size_t attn_data_parallel_size_ = 1;
 
  private:
   // The original vocab size of the model

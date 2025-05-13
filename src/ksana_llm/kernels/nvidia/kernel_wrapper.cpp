@@ -7,6 +7,9 @@
 #include <fstream>
 #include <iostream>
 
+#include "ksana_llm/utils/device_types.h"
+#include "ksana_llm/utils/device_utils.h"
+
 #include "ksana_llm/utils/singleton.h"
 #if defined(ENABLE_FLASH_ATTN_2) || defined(ENABLE_VLLM_FLASH_ATTN_2)
 #  include "ksana_llm/kernels/nvidia/flash_attn_cpp_wrapper.h"
@@ -1248,14 +1251,14 @@ INVOKE_EXPAND(__nv_bfloat16);
 // rank_data & rank_data_sz: 当前GPU的中间结果数据
 template <typename T>
 void CustomAllReduceInit(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank,
-                         int total_ranks, bool is_full_nvlink) {
+                         int total_ranks, bool is_full_nvlink, uint32_t root_rank) {
   *ptr = new llm_kernels::nvidia::CustomAllreduce((llm_kernels::nvidia::Signal**)signals, rank_data, rank_data_sz,
-                                                  cur_rank, total_ranks, is_full_nvlink);
+                                                  cur_rank, total_ranks, is_full_nvlink, root_rank);
 }
 
 #define CUSTOM_ALL_REDUCE_INIT(T)                                                                                      \
   template void CustomAllReduceInit<T>(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank, \
-                                       int total_ranks, bool is_full_nvlink);
+                                       int total_ranks, bool is_full_nvlink, uint32_t root_rank);
 CUSTOM_ALL_REDUCE_INIT(float);
 CUSTOM_ALL_REDUCE_INIT(half);
 #ifdef ENABLE_BFLOAT16
@@ -1598,6 +1601,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   auto int_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt64);
   torch::Tensor seqlen_tensor = torch::from_blob(seqlen, {batch + 1}, int_options);
   torch::Tensor prefill_seq_q_tensor = torch::from_blob(seqlens_q_ptr, {batch + 1}, int_options);
+
   // kv_b_proj升维矩阵乘
   // 1. kv_nope_proj
   if (kv_b_nope_weight_scale != nullptr) {
@@ -2221,6 +2225,7 @@ void InvokeMlaPagedAttention(
     auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
     alibi_slopes_tensor = torch::from_blob(alibi_slopes.value(), {num_heads}, float32_options);
   }
+
   mha_fwd_kvcache(q_tensor,             // batch_size x seqlen_q x num_heads x head_size
                   k_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.
                   v_cache_tensor,       // num_blocks x page_block_size x num_heads_k x head_size.

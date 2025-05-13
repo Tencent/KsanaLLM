@@ -33,8 +33,8 @@ LlmRuntime::LlmRuntime(const BatchSchedulerConfig& batch_scheduler_config, std::
   threadpool_->Start();
 }
 
-void LlmRuntime::SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager) {
-  cache_manager_ = cache_manager;
+void LlmRuntime::SetCacheManagers(std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers) {
+  cache_managers_ = cache_managers;
 }
 
 void LlmRuntime::SetDraftGenerator(std::shared_ptr<DraftGeneratorInterface> draft_generator) {
@@ -247,15 +247,27 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<T>>& reqs) {
   // the requests are first sorted to utilize contiguous space for accelerated inference.
   // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
   std::sort(reqs.begin(), reqs.end(), [](const auto& a, const auto& b) {
+    // For dp case, the order is: [group1_prefill, group2_prefill, group1_decode, group2_decode]
     const int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
     const int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
-    if (a_token_num != b_token_num) {
+
+    // Both prefill or decode
+    if ((a_token_num > 1 && b_token_num > 1) || (a_token_num == 1 && b_token_num == 1)) {
+      if (a->attn_dp_group_id != b->attn_dp_group_id) {
+        return a->attn_dp_group_id < b->attn_dp_group_id;
+      } else {
+        if (a_token_num != b_token_num) {
+          return a_token_num > b_token_num;
+        }
+        if (a->kv_cached_token_num != b->kv_cached_token_num) {
+          return a->kv_cached_token_num < b->kv_cached_token_num;
+        }
+        return a->req_id < b->req_id;
+      }
+    } else {
+      // One is prefill, another is decode
       return a_token_num > b_token_num;
     }
-    if (a->kv_cached_token_num != b->kv_cached_token_num) {
-      return a->kv_cached_token_num < b->kv_cached_token_num;
-    }
-    return a->req_id < b->req_id;
   });
 }
 
@@ -415,7 +427,7 @@ Status LlmRuntime::MTPForward(size_t schedule_id, std::vector<std::shared_ptr<In
     if (req->suggested_draft_num == 0) {
       continue;
     }
-    if (req->mtp_kv_cached_token_num != req->kv_cached_token_num) {
+    if (req->mtp_kv_cached_token_num != static_cast<size_t>(req->kv_cached_token_num)) {
       continue;
     }
     mtp_reqs.emplace_back(req);
@@ -524,24 +536,34 @@ Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) 
 
   ReorderInferRequests(schedule_output->worker_running_reqs);
 
-  if (!schedule_output->swapout_req_block_ids.empty()) {
-    for (auto it = schedule_output->swapout_req_block_ids.begin(); it != schedule_output->swapout_req_block_ids.end();
-         ++it) {
-      KLLM_LOG_DEBUG << "Swapout req " << it->first << ", block num:" << it->second.size();
-      Status status = cache_manager_->SwapoutRequestMemoryBlockAsync(it->first, it->second);
-      if (!status.OK()) {
-        return status;
+  for (size_t dp_swapout_req_block_ids_idx = 0;
+       dp_swapout_req_block_ids_idx < schedule_output->swapout_req_block_ids.size(); ++dp_swapout_req_block_ids_idx) {
+    if (!schedule_output->swapout_req_block_ids[dp_swapout_req_block_ids_idx].empty()) {
+      for (auto it = schedule_output->swapout_req_block_ids[dp_swapout_req_block_ids_idx].begin();
+           it != schedule_output->swapout_req_block_ids[dp_swapout_req_block_ids_idx].end(); ++it) {
+        KLLM_LOG_DEBUG << "Swapout req dp idx " << dp_swapout_req_block_ids_idx << ": " << it->first
+                       << ", block num:" << it->second.size();
+        Status status =
+            cache_managers_[dp_swapout_req_block_ids_idx]->SwapoutRequestMemoryBlockAsync(it->first, it->second);
+        if (!status.OK()) {
+          return status;
+        }
       }
     }
   }
 
-  if (!schedule_output->swapin_req_block_ids.empty()) {
-    for (auto it = schedule_output->swapin_req_block_ids.begin(); it != schedule_output->swapin_req_block_ids.end();
-         ++it) {
-      KLLM_LOG_DEBUG << "Swapin req " << it->first << ", block num:" << it->second.size();
-      Status status = cache_manager_->SwapinRequestMemoryBlockAsync(it->first, it->second);
-      if (!status.OK()) {
-        return status;
+  for (size_t dp_swapin_req_block_ids_idx = 0;
+       dp_swapin_req_block_ids_idx < schedule_output->swapin_req_block_ids.size(); ++dp_swapin_req_block_ids_idx) {
+    if (!schedule_output->swapin_req_block_ids[dp_swapin_req_block_ids_idx].empty()) {
+      for (auto it = schedule_output->swapin_req_block_ids[dp_swapin_req_block_ids_idx].begin();
+           it != schedule_output->swapin_req_block_ids[dp_swapin_req_block_ids_idx].end(); ++it) {
+        KLLM_LOG_DEBUG << "Swapin req dp idx " << dp_swapin_req_block_ids_idx << ": " << it->first
+                       << ", block num:" << it->second.size();
+        Status status =
+            cache_managers_[dp_swapin_req_block_ids_idx]->SwapinRequestMemoryBlockAsync(it->first, it->second);
+        if (!status.OK()) {
+          return status;
+        }
       }
     }
   }
@@ -549,11 +571,22 @@ Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) 
   // For worker, Waiting necessary swappiness finished.
   // Must invoked after SwapxxxRequestMemoryBlockAsync,
   // because we may need swap and wait same block id in one step.
-  KLLM_LOG_DEBUG << "Wait swapout reqs finish, size:" << schedule_output->merged_swapout_req_ids.size();
-  cache_manager_->WaitSwapoutRequestMemoryBlock(schedule_output->merged_swapout_req_ids);
+  for (size_t dp_merged_swapout_req_ids_idx = 0;
+       dp_merged_swapout_req_ids_idx < schedule_output->merged_swapout_req_ids.size();
+       ++dp_merged_swapout_req_ids_idx) {
+    KLLM_LOG_DEBUG << "Wait dp " << dp_merged_swapout_req_ids_idx << " swapout reqs finish, size:"
+                   << schedule_output->merged_swapout_req_ids[dp_merged_swapout_req_ids_idx].size();
+    cache_managers_[dp_merged_swapout_req_ids_idx]->WaitSwapoutRequestMemoryBlock(
+        schedule_output->merged_swapout_req_ids[dp_merged_swapout_req_ids_idx]);
+  }
 
-  KLLM_LOG_DEBUG << "Wait swapin reqs finish, size:" << schedule_output->merged_swapin_req_ids.size();
-  cache_manager_->WaitSwapinRequestMemoryBlock(schedule_output->merged_swapin_req_ids);
+  for (size_t dp_merged_swapin_req_ids_idx = 0;
+       dp_merged_swapin_req_ids_idx < schedule_output->merged_swapin_req_ids.size(); ++dp_merged_swapin_req_ids_idx) {
+    KLLM_LOG_DEBUG << "Wait dp " << dp_merged_swapin_req_ids_idx << " swapin reqs finish, size:"
+                   << schedule_output->merged_swapin_req_ids[dp_merged_swapin_req_ids_idx].size();
+    cache_managers_[dp_merged_swapin_req_ids_idx]->WaitSwapinRequestMemoryBlock(
+        schedule_output->merged_swapin_req_ids[dp_merged_swapin_req_ids_idx]);
+  }
 
   std::shared_ptr<ModelInstance> model_instance = schedule_output->worker_running_reqs[0]->model_instance;
 

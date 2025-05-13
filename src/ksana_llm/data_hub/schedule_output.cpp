@@ -14,19 +14,44 @@ std::string ScheduleOutput::ToString() {
   std::string result;
   result += "{\n";
   result += "  schedule_id: " + std::to_string(schedule_id) + "\n";
-  result += "  finish_req_ids: " + Vector2Str(finish_req_ids) + "\n";
-  result += "  merged_swapout_req_ids: " + Vector2Str(merged_swapout_req_ids) + "\n";
-  result += "  merged_swapin_req_ids: " + Vector2Str(merged_swapin_req_ids) + "\n";
-  result += "  merged_swapin_req_ids: " + Vector2Str(merged_swapin_req_ids) + "\n";
+
+  result += "  finish_req_ids:\n";
+  for (size_t finish_req_ids_on_attn_dp_idx = 0; finish_req_ids_on_attn_dp_idx < finish_req_ids.size();
+       ++finish_req_ids_on_attn_dp_idx) {
+    result += "    " + std::to_string(finish_req_ids_on_attn_dp_idx) + ": ";
+    result += Vector2Str(finish_req_ids[finish_req_ids_on_attn_dp_idx]) + "\n";
+  }
+
+  result += "  merged_swapout_req_ids:\n";
+  for (size_t merged_swapout_req_ids_on_attn_dp_idx = 0;
+       merged_swapout_req_ids_on_attn_dp_idx < merged_swapout_req_ids.size(); ++merged_swapout_req_ids_on_attn_dp_idx) {
+    result += "    " + std::to_string(merged_swapout_req_ids_on_attn_dp_idx) + ": ";
+    result += Vector2Str(merged_swapout_req_ids[merged_swapout_req_ids_on_attn_dp_idx]) + "\n";
+  }
+
+  result += "  merged_swapin_req_ids:\n";
+  for (size_t merged_swapin_req_ids_on_attn_dp_idx = 0;
+       merged_swapin_req_ids_on_attn_dp_idx < merged_swapin_req_ids.size(); ++merged_swapin_req_ids_on_attn_dp_idx) {
+    result += "    " + std::to_string(merged_swapin_req_ids_on_attn_dp_idx) + ": ";
+    result += Vector2Str(merged_swapin_req_ids[merged_swapin_req_ids_on_attn_dp_idx]) + "\n";
+  }
 
   result += "  swapout_req_block_ids:\n";
-  for (auto pair : swapout_req_block_ids) {
-    result += "    " + std::to_string(pair.first) + ": " + Vector2Str(pair.second) + "\n";
+  for (size_t swapout_req_block_ids_on_attn_dp_idx = 0;
+       swapout_req_block_ids_on_attn_dp_idx < swapout_req_block_ids.size(); ++swapout_req_block_ids_on_attn_dp_idx) {
+    result += "    " + std::to_string(swapout_req_block_ids_on_attn_dp_idx) + ": ";
+    for (auto pair : swapout_req_block_ids[swapout_req_block_ids_on_attn_dp_idx]) {
+      result += "    " + std::to_string(pair.first) + ": " + Vector2Str(pair.second) + "\n";
+    }
   }
 
   result += "  swapin_req_block_ids:\n";
-  for (auto pair : swapin_req_block_ids) {
-    result += "    " + std::to_string(pair.first) + ": " + Vector2Str(pair.second) + "\n";
+  for (size_t swapin_req_block_ids_on_attn_dp_idx = 0;
+       swapin_req_block_ids_on_attn_dp_idx < swapin_req_block_ids.size(); ++swapin_req_block_ids_on_attn_dp_idx) {
+    result += "    " + std::to_string(swapin_req_block_ids_on_attn_dp_idx) + ": ";
+    for (auto pair : swapin_req_block_ids[swapin_req_block_ids_on_attn_dp_idx]) {
+      result += "    " + std::to_string(pair.first) + ": " + Vector2Str(pair.second) + "\n";
+    }
   }
 
   result += "  running_reqs:\n";
@@ -48,36 +73,53 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
 
   // finish_req_ids
   serialized_bytes += sizeof(int);
-  serialized_bytes += schedule_output->finish_req_ids.size() * sizeof(int64_t);
+  for (size_t dp_idx = 0; dp_idx < schedule_output->finish_req_ids.size(); ++dp_idx) {
+    serialized_bytes += sizeof(int);
+    serialized_bytes += schedule_output->finish_req_ids[dp_idx].size() * sizeof(int64_t);
+  }
 
   // merged swapout reqs
   serialized_bytes += sizeof(int);
-  serialized_bytes += schedule_output->merged_swapout_req_ids.size() * sizeof(int64_t);
+  for (size_t dp_idx = 0; dp_idx < schedule_output->merged_swapout_req_ids.size(); ++dp_idx) {
+    serialized_bytes += sizeof(int);
+    serialized_bytes += schedule_output->merged_swapout_req_ids[dp_idx].size() * sizeof(int64_t);
+  }
 
   // merged swapin reqs
   serialized_bytes += sizeof(int);
-  serialized_bytes += schedule_output->merged_swapin_req_ids.size() * sizeof(int64_t);
+  for (size_t dp_idx = 0; dp_idx < schedule_output->merged_swapin_req_ids.size(); ++dp_idx) {
+    serialized_bytes += sizeof(int);
+    serialized_bytes += schedule_output->merged_swapin_req_ids[dp_idx].size() * sizeof(int64_t);
+  }
 
   // swapout req with blocks.
   serialized_bytes += sizeof(int);
-  for (auto& [k, v] : schedule_output->swapout_req_block_ids) {
-    // key
-    serialized_bytes += sizeof(int64_t);
-
-    // value
+  for (size_t dp_idx = 0; dp_idx < schedule_output->swapout_req_block_ids.size(); ++dp_idx) {
+    auto& swapout_req_block_ids = schedule_output->swapout_req_block_ids[dp_idx];
     serialized_bytes += sizeof(int);
-    serialized_bytes += v.size() * sizeof(int);
+    for (auto& [k, v] : swapout_req_block_ids) {
+      // key
+      serialized_bytes += sizeof(int64_t);
+
+      // value
+      serialized_bytes += sizeof(int);
+      serialized_bytes += v.size() * sizeof(int);
+    }
   }
 
   // swapin req with blocks.
   serialized_bytes += sizeof(int);
-  for (auto& [k, v] : schedule_output->swapin_req_block_ids) {
-    // key
-    serialized_bytes += sizeof(int64_t);
-
-    // value
+  for (size_t dp_idx = 0; dp_idx < schedule_output->swapin_req_block_ids.size(); ++dp_idx) {
+    auto& swapin_req_block_ids = schedule_output->swapin_req_block_ids[dp_idx];
     serialized_bytes += sizeof(int);
-    serialized_bytes += v.size() * sizeof(int);
+    for (auto& [k, v] : swapin_req_block_ids) {
+      // key
+      serialized_bytes += sizeof(int64_t);
+
+      // value
+      serialized_bytes += sizeof(int);
+      serialized_bytes += v.size() * sizeof(int);
+    }
   }
 
   // running reqs.
@@ -207,7 +249,7 @@ Status ScheduleOutputParser::DeserializeWorkerInferRequest(
 
   size_t inner_bytes;
 
-  for (size_t i = 0; i < req_num; ++i) {
+  for (size_t i = 0; i < static_cast<size_t>(req_num); ++i) {
     std::shared_ptr<WorkerInferRequest> req = std::make_shared<WorkerInferRequest>();
 
     // req_id
@@ -290,24 +332,49 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   size_t bytes;
 
   // finished reqs.
-  SerializeVector(schedule_output->finish_req_ids, data + offset, bytes);
-  offset += bytes;
+  int vec_size = schedule_output->finish_req_ids.size();
+  std::memcpy(data + offset, &vec_size, sizeof(int));
+  offset += sizeof(int);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    SerializeVector(schedule_output->finish_req_ids[dp_idx], data + offset, bytes);
+    offset += bytes;
+  }
 
   // merged swapout reqs
-  SerializeVector(schedule_output->merged_swapout_req_ids, data + offset, bytes);
-  offset += bytes;
+  vec_size = schedule_output->merged_swapout_req_ids.size();
+  std::memcpy(data + offset, &vec_size, sizeof(int));
+  offset += sizeof(int);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    SerializeVector(schedule_output->merged_swapout_req_ids[dp_idx], data + offset, bytes);
+    offset += bytes;
+  }
 
   // merged swapin reqs
-  SerializeVector(schedule_output->merged_swapin_req_ids, data + offset, bytes);
-  offset += bytes;
+  vec_size = schedule_output->merged_swapin_req_ids.size();
+  std::memcpy(data + offset, &vec_size, sizeof(int));
+  offset += sizeof(int);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    SerializeVector(schedule_output->merged_swapin_req_ids[dp_idx], data + offset, bytes);
+    offset += bytes;
+  }
 
   // swapout req with blocks.
-  SerializeKeyToVector(schedule_output->swapout_req_block_ids, data + offset, bytes);
-  offset += bytes;
+  vec_size = schedule_output->swapout_req_block_ids.size();
+  std::memcpy(data + offset, &vec_size, sizeof(int));
+  offset += sizeof(int);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    SerializeKeyToVector(schedule_output->swapout_req_block_ids[dp_idx], data + offset, bytes);
+    offset += bytes;
+  }
 
   // swapin req with blocks.
-  SerializeKeyToVector(schedule_output->swapin_req_block_ids, data + offset, bytes);
-  offset += bytes;
+  vec_size = schedule_output->swapin_req_block_ids.size();
+  std::memcpy(data + offset, &vec_size, sizeof(int));
+  offset += sizeof(int);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    SerializeKeyToVector(schedule_output->swapin_req_block_ids[dp_idx], data + offset, bytes);
+    offset += bytes;
+  }
 
   // running reqs.
   SerializeAsWorkerInferRequest(schedule_output->running_reqs, data + offset, bytes);
@@ -326,34 +393,59 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(void* data, ScheduleOutpu
   size_t bytes;
 
   // finished reqs
-  std::vector<int64_t> finish_req_ids;
-  DeserializeVector(data + offset, finish_req_ids, bytes);
-  schedule_output->finish_req_ids = finish_req_ids;
-  offset += bytes;
+  int vec_size = *reinterpret_cast<int*>(data + offset);
+  offset += sizeof(int);
+  schedule_output->finish_req_ids.resize(vec_size);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    std::vector<int64_t> finish_req_ids;
+    DeserializeVector(data + offset, finish_req_ids, bytes);
+    schedule_output->finish_req_ids[dp_idx] = finish_req_ids;
+    offset += bytes;
+  }
 
   // merged swapout reqs
-  std::vector<int64_t> merged_swapout_req_ids;
-  DeserializeVector(data + offset, merged_swapout_req_ids, bytes);
-  schedule_output->merged_swapout_req_ids = merged_swapout_req_ids;
-  offset += bytes;
+  vec_size = *reinterpret_cast<int*>(data + offset);
+  offset += sizeof(int);
+  schedule_output->merged_swapout_req_ids.resize(vec_size);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    std::vector<int64_t> merged_swapout_req_ids;
+    DeserializeVector(data + offset, merged_swapout_req_ids, bytes);
+    schedule_output->merged_swapout_req_ids[dp_idx] = merged_swapout_req_ids;
+    offset += bytes;
+  }
 
   // merged swapin reqs
-  std::vector<int64_t> merged_swapin_req_ids;
-  DeserializeVector(data + offset, merged_swapin_req_ids, bytes);
-  schedule_output->merged_swapin_req_ids = merged_swapin_req_ids;
-  offset += bytes;
+  vec_size = *reinterpret_cast<int*>(data + offset);
+  offset += sizeof(int);
+  schedule_output->merged_swapin_req_ids.resize(vec_size);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    std::vector<int64_t> merged_swapin_req_ids;
+    DeserializeVector(data + offset, merged_swapin_req_ids, bytes);
+    schedule_output->merged_swapin_req_ids[dp_idx] = merged_swapin_req_ids;
+    offset += bytes;
+  }
 
   // swapout req with blocks.
-  std::unordered_map<int64_t, std::vector<int>> swapout_req_block_ids;
-  DeserializeKeyToVector(data + offset, swapout_req_block_ids, bytes);
-  schedule_output->swapout_req_block_ids = swapout_req_block_ids;
-  offset += bytes;
+  vec_size = *reinterpret_cast<int*>(data + offset);
+  offset += sizeof(int);
+  schedule_output->swapout_req_block_ids.resize(vec_size);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    std::unordered_map<int64_t, std::vector<int>> swapout_req_block_ids;
+    DeserializeKeyToVector(data + offset, swapout_req_block_ids, bytes);
+    schedule_output->swapout_req_block_ids[dp_idx] = swapout_req_block_ids;
+    offset += bytes;
+  }
 
   // swapin req with blocks.
-  std::unordered_map<int64_t, std::vector<int>> swapin_req_block_ids;
-  DeserializeKeyToVector(data + offset, swapin_req_block_ids, bytes);
-  schedule_output->swapin_req_block_ids = swapin_req_block_ids;
-  offset += bytes;
+  vec_size = *reinterpret_cast<int*>(data + offset);
+  offset += sizeof(int);
+  schedule_output->swapin_req_block_ids.resize(vec_size);
+  for (int dp_idx = 0; dp_idx < vec_size; ++dp_idx) {
+    std::unordered_map<int64_t, std::vector<int>> swapin_req_block_ids;
+    DeserializeKeyToVector(data + offset, swapin_req_block_ids, bytes);
+    schedule_output->swapin_req_block_ids[dp_idx] = swapin_req_block_ids;
+    offset += bytes;
+  }
 
   // running reqs.
   std::vector<std::shared_ptr<WorkerInferRequest>> worker_running_reqs;

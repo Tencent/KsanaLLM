@@ -4,6 +4,8 @@
 
 #include "ksana_llm/models/base/layer_creation_context.h"
 
+#include "ksana_llm/utils/singleton.h"
+
 namespace ksana_llm {
 
 template <typename T>
@@ -38,8 +40,9 @@ void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_
   size_t tensor_para_size = model_config_.tensor_para_size;
   size_t data_para_size = model_config_.attn_data_para_size;
   int rotary_embedding = model_config_.rotary_embedding;
-  int head_num_per_tp = head_num / tensor_para_size;
-  int num_kv_heads_per_tp = model_config_.num_key_value_heads / tensor_para_size;
+  int head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+  int num_kv_heads_per_tp =
+      model_config_.num_key_value_heads / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
   int stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
   int max_position_embeddings = model_config_.max_position_embeddings;
   float rope_theta = model_config_.rope_theta;

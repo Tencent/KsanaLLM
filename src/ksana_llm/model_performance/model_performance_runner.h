@@ -39,7 +39,7 @@ class ModelPerformanceRunner {
   std::shared_ptr<WorkerGroup> worker_group_ = nullptr;
   std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
   std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers_;
-  size_t attn_dp_worker_num_ = 0;
+  uint32_t attn_dp_worker_num_ = 0;
 
   // input_config
   size_t single_token_request_num_ = 0;

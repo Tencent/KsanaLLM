@@ -314,6 +314,8 @@ void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
       "Successfully Loaded KV cache scaling factors. Currently K and V are using the same scaling factors.");
 }
 
+Environment::Environment() { dp_group_status_.resize(16, false); }
+
 size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                        const BlockManagerConfig &block_manager_config) {
   const bool predict_nextn =
@@ -323,14 +325,15 @@ size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const Pi
   const size_t node_layer_num =
       pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1 + node_nextn_layer_num;
 
-  const size_t token_size =
-      node_layer_num * (model_config.num_key_value_heads / model_config.tensor_para_size) * model_config.size_per_head;
+  const size_t token_size = node_layer_num *
+                            (model_config.num_key_value_heads / (tensor_parallel_size_ / attn_data_parallel_size_)) *
+                            model_config.size_per_head;
   const size_t block_token_num = block_manager_config.device_allocator_config.block_token_num;
   const size_t block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
 
   const size_t cache_block_size = token_size * block_token_num * 2 * block_dtype_size;
   KLLM_LOG_INFO << fmt::format("Init block num for key or value: ({} / {}) * ({} / {}) * {} = {}", node_layer_num, 1,
-                               model_config.num_key_value_heads, model_config.tensor_para_size,
+                               model_config.num_key_value_heads, (tensor_parallel_size_ / attn_data_parallel_size_),
                                model_config.size_per_head, token_size);
 
   KLLM_LOG_INFO << fmt::format("Init token size (bytes) of init block for both key and value: {} * {} * 2 * {} = {}",
@@ -407,6 +410,26 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     GetDeviceCount(&device_size);
     tensor_parallel_size_ = static_cast<size_t>(device_size);
   }
+
+  if (tensor_parallel_size_ < attn_data_parallel_size_) {
+    KLLM_THROW(
+        fmt::format("Tensor Para Size(tensor_para_size) {} should >= Attention Data Para Size(attn_data_para_size) {}",
+                    tensor_parallel_size_, attn_data_parallel_size_));
+  }
+
+  if (tensor_parallel_size_ % attn_data_parallel_size_ != 0) {
+    KLLM_THROW(
+        fmt::format("Tensor Para Size(tensor_para_size) {} % Attention Data Para Size(attn_data_para_size) {} != 0",
+                    tensor_parallel_size_, attn_data_parallel_size_));
+  }
+
+#ifdef ENABLE_ACL
+  if (attn_data_parallel_size_ > 1) {
+    KLLM_THROW(
+        fmt::format("Huawei Ascend does not support data parallelism, please set attn_data_parallel_size to 1."));
+  }
+#endif
+
   // NOTE(karlluo): When using PP parallelism (pipeline parallelism), the communication mode is selected, with the
   // default value being "default". The "default" mode is the send-receive mode. When node0 completes the inference of
   // the previous task, device0 on node0 sends data to device0 on node1, and device1 on node0 sends data to device1 on
@@ -1075,6 +1098,12 @@ std::vector<int> Environment::GetDataParaGroupDevices(int dp_id) {
 
   return group_devices;
 }
+
+size_t Environment::GetAttentionTensorParallel() { return tensor_parallel_size_ / attn_data_parallel_size_; }
+
+void Environment::SetDataParaGroupStatus(int dp_group_id, bool enabled) { dp_group_status_[dp_group_id] = enabled; }
+
+bool Environment::GetDataParaGroupStatus(int dp_group_id) { return dp_group_status_[dp_group_id]; }
 
 Status Environment::GetEndpointConfig(EndpointConfig &endpoint_config) {
   endpoint_config = endpoint_config_;

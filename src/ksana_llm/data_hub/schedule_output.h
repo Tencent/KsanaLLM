@@ -123,11 +123,11 @@ struct ScheduleOutput {
         result += Vector2Str(v) + ", ";
       }
       result += "\n";
-
       result += "        is_use_prefix_cache:" + std::to_string(req->is_use_prefix_cache) + "\n";
       result += "        prefix_cache_blocks_number:" + std::to_string(req->prefix_cache_blocks_number) + "\n";
       result += "        kv_cached_token_num:" + std::to_string(req->kv_cached_token_num) + "\n";
       result += "        mrotary_embedding_pos_offset:" + std::to_string(req->mrotary_embedding_pos_offset) + "\n";
+      result += "        attn_dp_group_id:" + std::to_string(req->attn_dp_group_id) + "\n";
       result += "      }\n";
     }
     result += "    ]\n";
@@ -138,16 +138,16 @@ struct ScheduleOutput {
   // The unique id for one schedule step.
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
-  // finished
-  std::vector<int64_t> finish_req_ids;
+  // NOTE(karlluo): finished req ids, outer vector is for attention data parallelism.
+  std::vector<std::vector<int64_t>> finish_req_ids;
 
-  // merged requests.
-  std::vector<int64_t> merged_swapout_req_ids;
-  std::vector<int64_t> merged_swapin_req_ids;
+  // NOTE(karlluo): merged requests ids, outer vector is for attention data parallelism.
+  std::vector<std::vector<int64_t>> merged_swapout_req_ids;
+  std::vector<std::vector<int64_t>> merged_swapin_req_ids;
 
-  // swapped
-  std::unordered_map<int64_t, std::vector<int>> swapout_req_block_ids;
-  std::unordered_map<int64_t, std::vector<int>> swapin_req_block_ids;
+  // NOTE(karlluo): swapped requests ids, outer vector is for attention data parallelism.
+  std::vector<std::unordered_map<int64_t, std::vector<int>>> swapout_req_block_ids;
+  std::vector<std::unordered_map<int64_t, std::vector<int>>> swapin_req_block_ids;
 
   // running, for master node.
   std::vector<std::shared_ptr<InferRequest>> running_reqs;
@@ -223,7 +223,7 @@ class ScheduleOutputParser {
     int vec_size = *reinterpret_cast<int*>(data + offset);
     offset += sizeof(int);
 
-    for (size_t i = 0; i < vec_size; ++i) {
+    for (int i = 0; i < vec_size; ++i) {
       T e = *reinterpret_cast<T*>(data + offset);
       vec.push_back(e);
       offset += sizeof(T);
@@ -264,7 +264,7 @@ class ScheduleOutputParser {
     int dict_size = *reinterpret_cast<int*>(data + offset);
     offset += sizeof(int);
 
-    for (size_t i = 0; i < dict_size; ++i) {
+    for (int i = 0; i < dict_size; ++i) {
       K key = *reinterpret_cast<K*>(data + offset);
       offset += sizeof(K);
 

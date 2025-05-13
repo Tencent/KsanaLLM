@@ -20,10 +20,11 @@ struct ExtensionTypeTraits {
 template <int T>
 class ContextT {
  public:
-  explicit ContextT(const size_t tensor_parallel_size);
+  explicit ContextT(const size_t tensor_parallel_size, const size_t attn_data_parallel_size);
   ~ContextT();
 
-  int GetTensorParallelSize() { return tensor_parallel_size_; }
+  size_t GetTensorParallelSize() { return tensor_parallel_size_; }
+  size_t GetAttnDataParallelSize() { return attn_data_parallel_size_; }
 
   inline bool IsRunContextDecodeAndDecodeSerially() { return is_contextdecode_and_decode_run_serially_; }
 
@@ -60,6 +61,7 @@ class ContextT {
  private:
   int device_num_{0};
   size_t tensor_parallel_size_{0};
+  size_t attn_data_parallel_size_{0};
   const int defalt_device_id_{0};
   int driver_version_;
   // if true, only one thread execute context_decode/decode and context_decode decode run in sync

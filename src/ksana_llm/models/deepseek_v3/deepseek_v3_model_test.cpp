@@ -31,7 +31,7 @@ class DeepSeekV3Test : public testing::Test {
     InitLoguru();
     setenv("ENABLE_FLASH_MLA", "1", 1);
     setenv("ENABLE_COMPRESSED_KV", "1", 1);
-    context = std::make_shared<Context>(1);
+    context = std::make_shared<Context>(1, 1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -162,6 +162,7 @@ class DeepSeekV3Test : public testing::Test {
         7747,  7919,  16734,  271,   23,     16,     223,   9090,  974,   10209,  1735,   10655,  271,   122641, 7524,
         2556,  17288, 621,    4385,  34666,  271,    2792,  2130,  768,   939,    23,     15,     3425,  15,     3130,
         271,   2056,  768,    12183, 9617,   128804};
+    forward.attn_dp_group_id = 0;
     forward.forwarding_tokens = &input_ids;
     forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;

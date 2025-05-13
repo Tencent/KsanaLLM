@@ -76,11 +76,11 @@ class CustomAllreduce {
   int rank_;
   int world_size_;
   bool full_nvlink_;
+  uint32_t root_rank_;
 
   RankSignals sg_;
   std::unordered_map<void *, RankData *> buffers_;
   Signal *self_sg_;
-
 
   // Stores rank data from all ranks. This is mainly for cuda graph purposes.
   // For cuda graph to work, all kernel arguments must be fixed during graph
@@ -101,29 +101,25 @@ class CustomAllreduce {
   RankData *d_rank_data_base_, *d_rank_data_end_;
   std::vector<void *> graph_unreg_buffers_;
 
-  /**
-   * Signals are an array of ipc-enabled buffers from all ranks.
-   * For each of the buffer, the layout is as follows:
-   * | -- sizeof(Signal) -- | ------ a few MB ----- |
-   * The first section is for allreduce synchronization, and the second section
-   * is for storing the intermediate results required by some allreduce algos.
-   *
-   * Note: this class does not own any device memory. Any required buffers
-   * are passed in from the constructor.
-   */
-   CustomAllreduce(Signal **signals, void *rank_data, size_t rank_data_sz, int rank, int world_size, bool full_nvlink = true);
+  // Signals are an array of ipc-enabled buffers from all ranks.
+  // For each of the buffer, the layout is as follows:
+  // | -- sizeof(Signal) -- | ------ a few MB ----- |
+  // The first section is for allreduce synchronization, and the second section
+  // is for storing the intermediate results required by some allreduce algos.
+  //
+  // Note: this class does not own any device memory. Any required buffersare passed in from the constructor.
+  CustomAllreduce(Signal **signals, void *rank_data, size_t rank_data_sz, int rank, int world_size,
+                  bool full_nvlink = true, uint32_t root_rank = 0);
 
   void CheckRankDataCapacity(size_t num = 1);
 
   void RegisterBuffer(void **ptrs, cudaStream_t &stream);
 
-  /**
-   * This is the result after careful grid search. Using 36 blocks give the best
-   * or close to the best runtime on the devices I tried: A100, A10, A30, T4,
-   * V100. You'll notice that NCCL kernels also only take a small amount of SMs.
-   * Not quite sure the underlying reason, but my guess is that too many SMs
-   * will cause contention on NVLink bus.
-   */
+  // This is the result after careful grid search. Using 36 blocks give the best
+  // or close to the best runtime on the devices I tried: A100, A10, A30, T4,
+  // V100. You'll notice that NCCL kernels also only take a small amount of SMs.
+  // Not quite sure the underlying reason, but my guess is that too many SMs
+  // will cause contention on NVLink bus.
   template <typename T>
   void AllReduce(cudaStream_t stream, T *input, T *output, int size, int threads = 512, int block_limit = 36);
 

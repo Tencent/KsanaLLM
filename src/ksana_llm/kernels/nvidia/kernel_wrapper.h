@@ -220,7 +220,7 @@ void InvokePagedAttention(void* out,                // [num_seqs, num_heads, hea
 
 template <typename T>
 void CustomAllReduceInit(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank,
-                         int total_ranks, bool is_full_nvlink);
+                         int total_ranks, bool is_full_nvlink, uint32_t root_rank);
 
 template <typename T>
 void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t& stream);

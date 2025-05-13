@@ -77,8 +77,9 @@ class DistributedCoordinatorTest : public testing::Test {
     master_env_->SetPipelineConfig(master_pipeline_config);
 
     int master_tp_para = master_env_->GetTensorParallelSize();
+    int master_attn_data_parallel_size = master_env_->GetAttnDataParallelSize();
     Singleton<Environment>::GetInstance()->SetPipelineConfig(master_pipeline_config);
-    master_context_ = std::make_shared<Context>(master_tp_para);
+    master_context_ = std::make_shared<Context>(master_tp_para, master_attn_data_parallel_size);
 
     // Set worker config.
     PipelineConfig worker_pipeline_config;
@@ -90,8 +91,9 @@ class DistributedCoordinatorTest : public testing::Test {
     worker_env_->SetPipelineConfig(worker_pipeline_config);
 
     int worker_tp_para = worker_env_->GetTensorParallelSize();
+    uint32_t worker_attn_data_parallel_size = worker_env_->GetAttnDataParallelSize();
     Singleton<Environment>::GetInstance()->SetPipelineConfig(worker_pipeline_config);
-    worker_context_ = std::make_shared<Context>(worker_tp_para);
+    worker_context_ = std::make_shared<Context>(worker_tp_para, worker_attn_data_parallel_size);
 
     // Restore pipeline config.
     Singleton<Environment>::GetInstance()->SetPipelineConfig(default_pipeline_config);

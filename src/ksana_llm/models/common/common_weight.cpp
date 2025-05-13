@@ -140,7 +140,11 @@ Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vecto
     transpose_first = true;
   }
   if (transpose_first) {
-    weight_shape[1] /= tensor_para_size_;
+    if (tensor_name.find("o_proj") != std::string::npos) {
+      weight_shape[1] /= Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+    } else {
+      weight_shape[1] /= tensor_para_size_;
+    }
   } else {
     weight_shape[0] = DivRoundUp(weight_shape[0], tensor_para_size_);
   }
@@ -530,10 +534,15 @@ template <typename T>
 Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_name, std::vector<size_t>& weight_shape,
                                           DataType& weight_data_type, bool transpose_first, size_t tensor_para_offset,
                                           size_t& weight_size) {
+  int tensor_para_size = tensor_para_size_;
+  if (tensor_name.find("o_proj") != std::string::npos) {
+    tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+  }
+
   tensor_manager_->AddWeightTensor(tensor_name, weight_shape, weight_data_type);
   weights_data_type_map_[tensor_name] = weight_data_type;
   if (transpose_first) {
-    size_t src_pitch = weights_map_[tensor_name].shape[1] * tensor_para_size_ * GetTypeSize(weight_data_type);
+    size_t src_pitch = weights_map_[tensor_name].shape[1] * tensor_para_size * GetTypeSize(weight_data_type);
     size_t dst_pitch = weights_map_[tensor_name].shape[1] * GetTypeSize(weight_data_type);
     tensor_para_offset *= dst_pitch;
     Memcpy2DAsync(weights_map_[tensor_name].GetPtr<void>(), dst_pitch, weight_ptr + tensor_para_offset, src_pitch,
@@ -543,12 +552,12 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
     tensor_para_offset *= weights_map_[tensor_name].GetTotalBytes();
     SetDevice(rank_);
     size_t sub_bytes = 0;
-    if (rank_ == (tensor_para_size_ - 1) && tensor_name == "lm_head.weight") {
-      sub_bytes = weights_map_[tensor_name].GetTotalBytes() * tensor_para_size_ - weight_size;
+    if (rank_ == (tensor_para_size - 1) && tensor_name == "lm_head.weight") {
+      sub_bytes = weights_map_[tensor_name].GetTotalBytes() * tensor_para_size - weight_size;
     }
     if (model_config_.type == "chatglm" && tensor_name.find("mlp.gate_proj.weight") != std::string::npos) {
       size_t gate_para_offset = rank_;
-      size_t src_pitch = weight_shape[0] * weight_shape[1] / 2 * tensor_para_size_ * GetTypeSize(weight_data_type);
+      size_t src_pitch = weight_shape[0] * weight_shape[1] / 2 * tensor_para_size * GetTypeSize(weight_data_type);
       size_t dst_pitch = weight_shape[0] * weight_shape[1] / 2 * GetTypeSize(weight_data_type);
       gate_para_offset *= dst_pitch;
       Memcpy2DAsync(weights_map_[tensor_name].GetPtr<void>(), dst_pitch, weight_ptr + gate_para_offset, src_pitch,

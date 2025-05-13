@@ -41,7 +41,7 @@ void CommunicationPerformanceRunner::InitEnvs(const std::string& config_path) {
   Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
 
   // init context
-  context_.reset(new Context(env->GetTensorParallelSize()));
+  context_.reset(new Context(env->GetTensorParallelSize(), env->GetAttnDataParallelSize()));
   KLLM_CHECK_WITH_INFO(!context_->IsStandalone(), "Failed to get batch scheduler config error");
 
   // init model_config

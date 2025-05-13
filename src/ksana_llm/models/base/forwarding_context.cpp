@@ -4,6 +4,8 @@
 
 #include "ksana_llm/models/base/forwarding_context.h"
 
+#include "ksana_llm/utils/singleton.h"
+
 namespace ksana_llm {
 
 void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
@@ -15,8 +17,9 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   size_t size_per_head = model_config.size_per_head;
   size_t hidden_units = size_per_head * head_num;
   size_t tensor_para_size = model_config.tensor_para_size;
-  size_t head_num_per_tp = head_num / tensor_para_size;
-  size_t num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
+  size_t head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+  size_t num_kv_heads_per_tp =
+      model_config.num_key_value_heads / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t max_batch_size = model_config.max_batch_size;
@@ -64,6 +67,9 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", {hidden_buffer_size}, weight_type);
   hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", {hidden_buffer_size}, weight_type);
   shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer", {shared_buffer_size}, weight_type);
+
+  size_t dp_input_buffer_size = model_config.attn_data_para_size > 1 ? hidden_buffer_size : 1;
+  dp_input_buffer = buffer_mgr->CreateBufferTensor("dp_input_buffer", {dp_input_buffer_size}, weight_type);
 
   const int max_seq_len = model_config.max_token_num;  // max seq len for one request
 
@@ -143,6 +149,7 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   context_ = context;
   rank_ = rank;
   perf_profiler_ = perf_profiler;
+  attn_data_parallel_size_ = model_config.attn_data_para_size;
   buffers_ = buffers;
 
   vocab_size_ = model_config.vocab_size;
@@ -190,19 +197,28 @@ void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forw
   model_input_->ParseFromRequests(forward_reqs, run_mode);
 
   // create forward shape tensor
-  attn_ctx_.forward_shape.shape = {model_input_->multi_token_request_num,
-                                   model_input_->multi_token_request_max_tokens,
-                                   model_input_->multi_token_request_total_block_num,
-                                   model_input_->single_token_request_num,
-                                   model_input_->single_token_request_max_tokens,
-                                   model_input_->single_token_request_total_block_num,
-                                   model_input_->max_forwarding_tokens,  // used for blocked_prefill
-                                   model_input_->total_prefix_len};
+  attn_ctx_.forward_shape.shape = {
+      model_input_->multi_token_request_num,
+      model_input_->multi_token_request_max_tokens,
+      model_input_->dp_multi_token_request_total_block_num,
+      model_input_->single_token_request_num,
+      model_input_->single_token_request_max_tokens,
+      model_input_->dp_single_token_request_total_block_num,
+      model_input_->dp_max_forwarding_tokens,
+      model_input_->total_prefix_len,
+      model_input_->dp_multi_token_request_num,
+      model_input_->dp_multi_token_request_max_tokens,
+      model_input_->dp_single_token_request_num,
+      model_input_->dp_single_token_request_max_tokens,
+      model_input_->dp_single_token_request_total_block_num,
+      model_input_->dp_max_forwarding_tokens,
+      model_input_->dp_total_prefix_len
+  };
 #ifdef ENABLE_ACL
   attn_ctx_.forward_shape.shape = {
       std::max(model_input_->multi_token_request_num, model_input_->single_token_request_num),
       std::max(model_input_->multi_token_request_max_tokens, model_input_->single_token_request_max_tokens),
-      static_cast<size_t>(model_input_->kv_cache_offset_list.back())};
+      static_cast<size_t>(model_input_->dp_kv_cache_offset_list.back())};
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
   ((Tensor)attn_ctx_.flag_tensor).GetPtr<bool>()[0] = model_input_->use_cache;

@@ -25,7 +25,7 @@ class ModelInputTest : public testing::Test {
  protected:
   void SetUp() override {
     int rank = 0;
-    auto context = std::make_shared<Context>(1);
+    auto context = std::make_shared<Context>(1, 1);
 
     // Parse the yaml config file.
     const auto& env = Singleton<Environment>::GetInstance();
@@ -256,7 +256,7 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
 
   // 创建输入长度张量
   std::vector<int> input_lengths = {0, 20, 30, 40, 50};
-  MemcpyAsync(model_input->input_length_int32_tensor.GetPtr<void>(), input_lengths.data(),
+  MemcpyAsync(model_input->dp_input_length_int32_tensor.GetPtr<void>(), input_lengths.data(),
               input_lengths.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
               model_input->context_->GetH2DStreams()[model_input->rank_]);
 
@@ -344,8 +344,8 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
   auto VerifyPrepareMRopePos = [&](const std::vector<ForwardRequest>& forward_reqs,
                                    const std::vector<int64_t>& expected_mrotary_embedding_pos,
                                    const std::vector<int64_t>& expected_offsets) {
-    EXPECT_EQ(model_input->mrotary_embedding_pos.shape.size(), 2);
-    EXPECT_GE(model_input->mrotary_embedding_pos.shape[1], expected_mrotary_embedding_pos.size());
+    EXPECT_EQ(model_input->dp_mrotary_embedding_pos.shape.size(), 2);
+    EXPECT_GE(model_input->dp_mrotary_embedding_pos.shape[1], expected_mrotary_embedding_pos.size());
 
     // Verify the offsets.
     EXPECT_EQ(expected_offsets.size(), forward_reqs.size());
@@ -356,7 +356,7 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
     // Verify the mrotary_embedding_pos tensor.
     const size_t total_pos_count = expected_mrotary_embedding_pos.size();
     std::vector<int64_t> actual_mrotary_embedding_pos(total_pos_count);
-    Memcpy(actual_mrotary_embedding_pos.data(), model_input->mrotary_embedding_pos.GetPtr<void>(),
+    Memcpy(actual_mrotary_embedding_pos.data(), model_input->dp_mrotary_embedding_pos.GetPtr<void>(),
            total_pos_count * sizeof(int64_t), MEMCPY_DEVICE_TO_HOST);
     for (size_t i = 0; i < total_pos_count; i++) {
       EXPECT_EQ(actual_mrotary_embedding_pos[i], expected_mrotary_embedding_pos[i]);

@@ -41,12 +41,13 @@ class BlockAllocatorGroupInterface {
  public:
   virtual ~BlockAllocatorGroupInterface() {}
 
-  virtual std::shared_ptr<BlockAllocatorInterface> GetHostBlockAllocator() const = 0;
-  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator() const = 0;
-  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int device_id) const = 0;
+  virtual std::vector<int> GetBlockAllocatorDevices() const = 0;
 
-  virtual Status SwapIn(int device_id, int device_block_id, int host_block_id) = 0;
-  virtual Status SwapOut(int device_id, int host_block_id, int device_block_id) = 0;
+  virtual std::shared_ptr<BlockAllocatorInterface> GetHostBlockAllocator() const = 0;
+  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int index = 0) const = 0;
+
+  virtual Status SwapIn(int index, int device_block_id, int host_block_id) = 0;
+  virtual Status SwapOut(int index, int host_block_id, int device_block_id) = 0;
 };
 
 // Function used to create block allocator group, for testing.
@@ -64,12 +65,13 @@ class BlockAllocatorGroup : public BlockAllocatorGroupInterface {
                       std::shared_ptr<MemoryAllocatorInterface> memory_allocator, std::shared_ptr<Context> context,
                       BlockAllocatorCreationFunc block_allocator_creation_fn);
 
-  virtual std::shared_ptr<BlockAllocatorInterface> GetHostBlockAllocator() const override;
-  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator() const override;
-  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int device_id) const override;
+  virtual std::vector<int> GetBlockAllocatorDevices() const override;
 
-  virtual Status SwapIn(int device_id, int device_block_id, int host_block_id) override;
-  virtual Status SwapOut(int device_id, int host_block_id, int device_block_id) override;
+  virtual std::shared_ptr<BlockAllocatorInterface> GetHostBlockAllocator() const override;
+  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int index = 0) const override;
+
+  virtual Status SwapIn(int index, int device_block_id, int host_block_id) override;
+  virtual Status SwapOut(int index, int host_block_id, int device_block_id) override;
 
  private:
   void Initialize();

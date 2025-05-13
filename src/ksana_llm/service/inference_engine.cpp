@@ -43,8 +43,9 @@ Status InferenceEngine::Initialize() {
   }
 
   // Environment is must be initialized befroe context.
-  KLLM_LOG_DEBUG << "Get tensor parallel: " << env->GetTensorParallelSize();
-  context_.reset(new Context(env->GetTensorParallelSize()));
+  KLLM_LOG_DEBUG << "Get tensor parallel: " << env->GetTensorParallelSize()
+                 << " attn data parallel: " << env->GetAttnDataParallelSize();
+  context_.reset(new Context(env->GetTensorParallelSize(), env->GetAttnDataParallelSize()));
 
   // Load model configs.
   std::unordered_map<std::string, ModelConfig> model_configs;
@@ -212,12 +213,13 @@ Status InferenceEngine::Initialize() {
     dp_group_config.block_size = env->GetBlockSize();
 
     block_allocator_manager_config[dp_id] = dp_group_config;
+  }
 
-    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+  BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+  for (int dp_id = 0; dp_id < attn_dp_worker_num; ++dp_id) {
     std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
         block_allocator_manager.GetBlockAllocatorGroup(dp_id);
-
     cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group));
   }
 
@@ -230,13 +232,13 @@ Status InferenceEngine::Initialize() {
   // Create batch scheduler.
   batch_scheduler_ =
       std::make_shared<BatchScheduler>(batch_scheduler_config, attn_dp_worker_num, context_->GetTensorParallelSize());
-  for (int i = 0; i < attn_dp_worker_num; ++i) {
-    batch_scheduler_->SetCacheManager(cache_managers_[i], i);
+  for (int dp_id = 0; dp_id < attn_dp_worker_num; ++dp_id) {
+    batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
   }
 
   // Create llm runtime
   llm_runtime_ = std::make_shared<LlmRuntime>(batch_scheduler_config, context_);
-  llm_runtime_->SetCacheManager(cache_managers_[0]);
+  llm_runtime_->SetCacheManagers(cache_managers_);
   llm_runtime_->SetMtpForward(env->IsMTPEnabled() && model_configs.begin()->second.num_nextn_predict_layers > 0);
 #ifdef ENABLE_CUDA
   // create draft generator for speculative decoding

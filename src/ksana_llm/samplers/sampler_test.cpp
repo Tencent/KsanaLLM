@@ -22,7 +22,7 @@ class SamplerTest : public testing::Test {
 
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1);
+    context_ = std::make_shared<Context>(1, 1);
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -98,7 +98,7 @@ class SamplerTest : public testing::Test {
     SetLogitsBuf(ngram_logits_buf_cpu_);
   }
 
-  void VerifyNoRepeatNgrams(const std::vector<float>& expected_ngrams) {
+  void VerifyNoRepeatNgrams(const std::vector<float> &expected_ngrams) {
     std::vector<float> norepeat_ngrams = sampler_->GetNorepeatNgrams();
     EXPECT_EQ(norepeat_ngrams[5], expected_ngrams[0]);
     EXPECT_EQ(norepeat_ngrams[6], expected_ngrams[1]);
@@ -136,13 +136,13 @@ TEST_F(SamplerTest, DecoderNoRepeatNgramProcessorTest) {
   int input_token_size = output_tokens_.size();
 
   // Test decoder_no_repeat_ngram_size = 1
-  sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+  sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
                                           context_->GetComputeStreams()[device_id_]);
   VerifyNoRepeatNgrams({0, 0});
 
   output_tokens_.push_back(6);
-  sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+  sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
                                           context_->GetComputeStreams()[device_id_]);
   VerifyNoRepeatNgrams({0, -std::numeric_limits<float>::infinity()});
@@ -156,22 +156,21 @@ TEST_F(SamplerTest, NoRepeatNgramProcessorTest) {
   int input_token_size = output_tokens_.size();
 
   // Test encoder_no_repeat_ngram_size = 1
-  sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+  sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
                                           context_->GetComputeStreams()[device_id_]);
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
 
-
   output_tokens_.push_back(6);
-  sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
+  sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
                                           context_->GetComputeStreams()[device_id_]);
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
 
   // Test no_repeat_ngram_size = 1
-  sampler_->NoRepeatNgramProcessor(reinterpret_cast<float*>(logits_buf_), ngram_size_, input_token_size,
-                                          &output_tokens_, &ngram_dict_, vocab_size_,
-                                          context_->GetComputeStreams()[device_id_]);
+  sampler_->NoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
+                                   &output_tokens_, &ngram_dict_, vocab_size_,
+                                   context_->GetComputeStreams()[device_id_]);
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
 }
 

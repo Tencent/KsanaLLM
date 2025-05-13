@@ -24,7 +24,7 @@ class BatchManagerTest : public testing::Test {
   void SetUp() override {
     std::string config_file = GetTestConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
-    context_ = std::make_shared<Context>(1);
+    context_ = std::make_shared<Context>(1, 1);
     batch_manager_ = std::make_unique<BatchManager>(context_, PP_BATCH_NUM);
     memory_allocator_ = std::make_shared<MemoryAllocator>();
   }
