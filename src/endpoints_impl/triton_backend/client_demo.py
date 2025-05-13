@@ -11,6 +11,7 @@ import google.protobuf.json_format
 import tritonclient.grpc as grpcclient
 import tritonclient.http as httpclient
 from tritonclient.grpc.service_pb2 import ModelInferResponse
+import orjson
 
 from LLMTextHandler.tritonft.utils import prepare_tensor
 from transformers import (
@@ -104,6 +105,7 @@ def prepare_inputs(
     frequency_penalty=None,
     return_context_logits=False,
     return_generation_logits=False,
+    input_refit_embedding=None,
 ):
     model_config = ModelConfigurator(client, model_name)
 
@@ -182,6 +184,15 @@ def prepare_inputs(
             for k, v in logit_bias.items():
                 embedding_bias[bs][k] = v
             inputs.append(prepare_tensor(client_type, "embedding_bias", embedding_bias))
+
+    if model_config.has_input("input_refit_embedding") and input_refit_embedding is not None:
+        # Convert Python dict to JSON string before creating tensor
+        input_refit_embedding_json = orjson.dumps(input_refit_embedding).decode('utf-8')
+        # wrap the JSON string in a numpy array to create a string tensor
+        runtime_input_refit_embedding = np.array([[input_refit_embedding_json]], dtype=object)
+        inputs.append(
+            prepare_tensor(client_type, "input_refit_embedding", runtime_input_refit_embedding)
+        )
     return inputs
 
 
@@ -213,6 +224,7 @@ def grpc_infer(
     frequency_penalty=None,
     return_context_logits=False,
     return_generation_logits=False,
+    input_refit_embedding=None,
 ):
     # Early stop
     if is_stop:
@@ -367,6 +379,7 @@ def grpc_infer(
             frequency_penalty=frequency_penalty,
             return_context_logits=return_context_logits,
             return_generation_logits=return_generation_logits,
+            input_refit_embedding=input_refit_embedding,
         )
 
         cl.start_stream(
@@ -431,6 +444,7 @@ def parse_argument():
     parser.add_argument("--len_penalty", type=float, default=0.0, required=False)
     parser.add_argument("--repetition_penalty", type=float, default=1.0, required=False)
     parser.add_argument("--end_id", type=int, default=1, required=False)
+    parser.add_argument("--input_refit_embedding", type=str, default=None, required=False)
     return parser.parse_args()
 
 
@@ -459,4 +473,5 @@ if __name__ == "__main__":
         len_penalty=args.len_penalty,
         repetition_penalty=args.repetition_penalty,
         stream_mode=args.stream,
+        input_refit_embedding=args.input_refit_embedding,
     )

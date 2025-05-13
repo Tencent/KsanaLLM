@@ -172,6 +172,12 @@ input [
     optional: true
   },
   {
+    name: "input_refit_embedding"
+    data_type: TYPE_STRING
+    dims: [ 1 ]
+    optional: true
+  },
+  {
     name: "return_log_probs"
     data_type: TYPE_BOOL
     dims: [ 1 ]

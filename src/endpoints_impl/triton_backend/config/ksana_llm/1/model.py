@@ -36,6 +36,7 @@ TRITON_TO_KSANA = {
     "text_input": "prompt",
     "sampling_parameters": "sampling_config",
     "messages": "messages",
+    "input_refit_embedding": "input_refit_embedding"
 }
 
 GENERATION_CONFIG_KEYS = {
@@ -70,7 +71,7 @@ def parse_input(log, request, input_dtypes):
         dtype, dims = input_dtypes.get(input_name)
         if not dtype:
             continue
-        if input_name == "sampling_parameters" or input_name == "messages":
+        if input_name == "sampling_parameters" or input_name == "messages" or input_name == "input_refit_embedding":
             # Extract the data from the input tensor
             params_array = input_tensor.as_numpy()
             # Assuming the array has at least one element
