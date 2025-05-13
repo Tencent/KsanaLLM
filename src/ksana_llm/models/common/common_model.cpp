@@ -305,7 +305,6 @@ template <typename T>
 std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context, bool do_recv) {
   if (do_recv) {
     // Wait recv if first layer and not chief, SetCurrentHiddenUnitBuffer will be called.
-    KLLM_LOG_DEBUG << "Enter recv, schedule_id=" << forwarding_context.schedule_id;
     Status status = RecvHiddenUnits(forwarding_context.rank_ == 0, forwarding_context.schedule_id);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();

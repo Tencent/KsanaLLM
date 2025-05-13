@@ -20,8 +20,6 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
 
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t max_batch_size = model_config.max_batch_size;
-  KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
-                                model_config.max_batch_size, model_config.max_token_num, max_token_num);
 
   size_t inter_size_per_tp = model_config.inter_size / tensor_para_size;
   if (model_config.has_shared_experts) {
@@ -52,7 +50,9 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
     mla_page_attn_size = std::max(mla_page_attn_size, head_num_per_tp * mla_flash_attn_size);
     vocab_size_pad_ = std::max(vocab_size_pad_, mla_page_attn_size);
   }
-
+  KLLM_LOG_DEBUG << "max_batch_size=" << max_batch_size << ", vocab_size_pad_=" << vocab_size_pad_
+                 << ", max_token_num=" << max_token_num << ", max_dim=" << max_dim << ", hidden_units=" << hidden_units
+                 << ", inter_size_per_tp=" << inter_size_per_tp;
   const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
 
   const size_t residual_buffer_size = max_token_num * hidden_units;

@@ -248,10 +248,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
         dst_flexible_token_idx_cpu.push_back(task.dst_token_idx_);
         src_flexible_token_idx_cpu.push_back(task.src_token_idx_);
       }
-      if (rank_ == 0) {
-        KLLM_LOG_DEBUG << forward_req.forwarding_tokens->size() << " " << forward_req.prefix_cache_len << " "
-                       << forward_req.flexible_cache_len;
-      }
       flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + forward_req.prefix_cache_len -
                                               forward_req.flexible_cache_len);
 

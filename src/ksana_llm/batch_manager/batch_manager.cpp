@@ -126,23 +126,28 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
   while (!terminated_) {
     std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule(pp_batch_idx);
     ScheduleOutput schedule_output = MergeScheduleOutputGroup(schedule_output_group);
-    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", RunningSize=" << schedule_output.running_reqs.size();
     if (schedule_output_group->RunningSize() == 0) {
       if (batch_scheduler_->IsIdle() && !terminated_) {
         queue_waiter_->Wait();
         queue_waiter_->Reset(1);
       } else {
-        KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << " not idle, sleep 1s";
+        KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << " not idle, sleep 100ms";
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
       continue;
     }
+    size_t forwarding_token_num = 0, total_seq_len = 0;
+    for (auto &req : schedule_output.running_reqs) {
+      forwarding_token_num += req->forwarding_tokens.size() - req->kv_cached_token_num;
+      total_seq_len += req->forwarding_tokens.size();
+    }
+
     schedule_output.schedule_id = pp_batch_idx;
     time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
 
     // Send schedule result to all workers if in distributed mode and init hidden unit buffer.
     if (!context_->IsStandalone()) {
-      KLLM_LOG_DEBUG << "Broadcast schedule output " << schedule_output.schedule_id << " to all workers.";
+      KLLM_LOG_DEBUG << "Broadcast schedule output schedule_id=" << schedule_output.schedule_id << " to all workers.";
       BroadcastScheduleOutput(&schedule_output);
       InitHiddenUnits(schedule_output.schedule_id);
     }
@@ -153,8 +158,6 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
     }
 
     time_t middle_time_ms = ProfileTimer::GetCurrentTimeInMs();
-    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", RunningSize=" << schedule_output.running_reqs.size()
-                   << ", first step cost " << (middle_time_ms - start_time_ms) << "ms";
 
     // Wait until last worker done.
     if (!context_->IsStandalone()) {
@@ -171,14 +174,15 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
     }
 
     time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
-    int global_req_throughput = (end_time_ms - last_end_time_ms) > 0
-                                    ? schedule_output.running_reqs.size() * 1000 / (end_time_ms - last_end_time_ms)
-                                    : -1;
-    int local_req_throughput = schedule_output.running_reqs.size() * 1000 / (end_time_ms - start_time_ms);
-    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", RunningSize=" << schedule_output.running_reqs.size()
-                   << ", second step cost " << (end_time_ms - middle_time_ms) << "ms, total cost "
-                   << (end_time_ms - start_time_ms) << "ms, local req throughput(req/s): " << local_req_throughput
-                   << ", global req throughput(req/s): " << global_req_throughput;
+    int global_token_throughput =
+        (end_time_ms - last_end_time_ms) > 0 ? forwarding_token_num * 1000 / (end_time_ms - last_end_time_ms) : -1;
+    int local_token_throuphput = forwarding_token_num * 1000 / (end_time_ms - start_time_ms);
+    KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << ", running_reqs.size=" << schedule_output.running_reqs.size()
+                   << ", forwarding_token_num=" << forwarding_token_num << ", total_seq_len=" << total_seq_len
+                   << ", 1st step " << (middle_time_ms - start_time_ms) << "ms, 2nd step "
+                   << (end_time_ms - middle_time_ms) << "ms, total " << (end_time_ms - start_time_ms)
+                   << "ms, local token throughput(tokens/s): " << local_token_throuphput
+                   << ", global token throughput(tokens/s): " << global_token_throughput;
     last_end_time_ms = end_time_ms;
   }
 

@@ -42,7 +42,7 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
   }
   return Status();
 }
-#  define VLLM_FUSED_MOE_CHUNK_SIZE (32 * 1024)
+#  define VLLM_FUSED_MOE_CHUNK_SIZE ((size_t)(32 * 1024))
 
 inline size_t AlignAddress(size_t size) { return (size + 255) & (~255); }
 
@@ -51,7 +51,7 @@ size_t MoeLayer<T>::GetWorkSpaceSize() {
   GetMoeGemmWorkspaceSize<T, T, T>(max_token_num_, expert_num_, expert_hidden_size_, expert_inter_size_, expert_topk_,
                                    tp_size_, rank_, use_lora_, max_ws_bytes_);
   if (use_vllm_moe_) {
-    size_t m = VLLM_FUSED_MOE_CHUNK_SIZE;
+    size_t m = std::min(VLLM_FUSED_MOE_CHUNK_SIZE, max_token_num_);
     topk_weights_ptr_size = AlignAddress(max_token_num_ * expert_topk_ * sizeof(float));
     topk_ids_ptr_size = AlignAddress(max_token_num_ * expert_topk_ * sizeof(int64_t));
     max_fused_id_buffer_size = 2 * m * expert_topk_ * sizeof(int32_t);
