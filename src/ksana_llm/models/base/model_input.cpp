@@ -589,16 +589,18 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
         layer_kv_cache_ptr[layer_idx * 2 + 1] = v_cache_base_ptr + layer_idx * block_size_ / layer_num_on_node_;
       }
 
+      size_t db_block_table_size = 0;
       size_t max_num_blocks_per_query = 0;
       for (size_t f_req_idx = begin_idx; f_req_idx < end_idx; ++f_req_idx) {
         if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
           max_num_blocks_per_query = std::max(
               max_num_blocks_per_query, forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
+          ++db_block_table_size;
         }
       }
 
       block_table_host.clear();
-      block_table_host.resize((end_idx - begin_idx) * max_num_blocks_per_query, -1);
+      block_table_host.resize(db_block_table_size * max_num_blocks_per_query, -1);
 
       // The pointer has already been offset by layer_idx, so all layers can use the same block_table.
       size_t dp_idx = 0;
@@ -622,7 +624,7 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
       }
       MemcpyAsync(block_table.GetPtr<void>(), block_table_host.data(), block_table_host.size() * sizeof(int32_t),
                   MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
-      block_table.shape = {end_idx - begin_idx, max_num_blocks_per_query};
+      block_table.shape = {db_block_table_size, max_num_blocks_per_query};
       dp_layer_kv_cache_ptr_tensor.shape = {1 + layer_num_on_node_ * 2};
     }
   }
@@ -1007,11 +1009,17 @@ void ModelInput::PrepareSingleTokenRequestPositionIds(const std::vector<ForwardR
 
 void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardRequest>& forward_reqs) {
   size_t input_offset = 0;
+  size_t dp_input_offset = 0;
+
   use_logits_custom_length = false;
   input_offset_list.assign(multi_token_request_num + 1, 0);
   input_prefix_list.assign(multi_token_request_num + 1, 0);
+
+  dp_input_offset_list.assign(dp_multi_token_request_num + 1, 0);
+  dp_input_prefix_list.assign(dp_multi_token_request_num + 1, 0);
+
   std::vector<size_t> logits_idx_list_uint64(total_sampling_token_num_);
-  std::vector<size_t> prefill_q_offset_uint64(1, 0);
+  std::vector<size_t> dp_prefill_q_offset_uint64(1, 0);
   size_t logits_idx_list_uint64_idx = 0;
 
   size_t dp_idx = 0;
@@ -1037,7 +1045,11 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
     // Skip prefix token(include flexible cache token)
     const size_t skip_token_num = std::max(req.kv_cached_token_num, req.prefix_cache_len);
     input_ids_cpu.insert(input_ids_cpu.end(), req_input.begin() + skip_token_num, req_input.end());
-    prefill_q_offset_uint64.emplace_back(prefill_q_offset_uint64.back() + input_length - skip_token_num);
+
+    if (req.attn_dp_group_id == attn_dp_group_id_) {
+      dp_prefill_q_offset_uint64.emplace_back(dp_prefill_q_offset_uint64.back() + input_length - skip_token_num);
+    }
+
     // Record which tokens' corresponding logits need to be calculated during sampling
     if (req.draft_token_num != 0) {
       // In the case of speculative decoding, logits are required for both the last token and the predicted token
@@ -1058,15 +1070,24 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
     }
 
     input_offset += input_length;
+    if (req.attn_dp_group_id == attn_dp_group_id_) {
+      dp_input_offset += input_length;
+    }
+
     input_offset_list[idx + 1] = static_cast<int>(input_offset);
+    if (req.attn_dp_group_id == attn_dp_group_id_) {
+      dp_input_offset_list[dp_idx + 1] = static_cast<int>(dp_input_offset);
+    }
 
     input_offset_list_uint64.emplace_back(input_offset_list_uint64.back() + input_length);
-
     if (req.attn_dp_group_id == attn_dp_group_id_) {
       dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + input_length);
     }
 
     input_prefix_list[idx + 1] = input_prefix_list[idx] + skip_token_num;
+    if (req.attn_dp_group_id == attn_dp_group_id_) {
+      dp_input_prefix_list[dp_idx + 1] = dp_input_prefix_list[dp_idx] + skip_token_num;
+    }
 
     if (req.attn_dp_group_id == attn_dp_group_id_) {
       dp_input_prefix_list_uint64[dp_idx + 1] = dp_input_prefix_list_uint64[dp_idx] + skip_token_num;
@@ -1099,15 +1120,15 @@ void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardReque
   dp_input_offset_uint64_tensor.shape = {dp_batch_size + 1};
   dp_input_offset_uint64_tensor.dtype = TYPE_UINT64;
 
-  dp_prefill_q_offset_uint64_tensor.shape = {prefill_q_offset_uint64.size()};
+  dp_prefill_q_offset_uint64_tensor.shape = {dp_prefill_q_offset_uint64.size()};
   dp_prefill_q_offset_uint64_tensor.dtype = TYPE_UINT64;
   logits_idx_uint64_tensor.shape = {logits_idx_list_uint64.size()};
   logits_idx_uint64_tensor.dtype = TYPE_UINT64;
   MemcpyAsync(logits_idx_uint64_tensor.GetPtr<void>(), logits_idx_list_uint64.data(),
               logits_idx_list_uint64.size() * sizeof(decltype(logits_idx_list_uint64)::value_type),
               MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
-  MemcpyAsync(dp_prefill_q_offset_uint64_tensor.GetPtr<void>(), prefill_q_offset_uint64.data(),
-              prefill_q_offset_uint64.size() * sizeof(decltype(prefill_q_offset_uint64)::value_type),
+  MemcpyAsync(dp_prefill_q_offset_uint64_tensor.GetPtr<void>(), dp_prefill_q_offset_uint64.data(),
+              dp_prefill_q_offset_uint64.size() * sizeof(decltype(dp_prefill_q_offset_uint64)::value_type),
               MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
   EventRecord(input_ids_event, context_->GetH2DStreams()[rank_]);
 
@@ -1155,6 +1176,11 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
     input_offset_list.push_back(input_offset_list.back() + 1);
     input_prefix_list.push_back(input_prefix_list.back());
 
+    if (req.attn_dp_group_id == attn_dp_group_id_) {
+      dp_input_offset_list.push_back(dp_input_offset_list.back() + 1);
+      dp_input_prefix_list.push_back(dp_input_prefix_list.back());
+    }
+
     input_prefix_list_uint64.push_back(input_prefix_list_uint64.back());
     if (req.attn_dp_group_id == attn_dp_group_id_) {
       dp_input_prefix_list_uint64.push_back(dp_input_prefix_list_uint64.back());
@@ -1164,6 +1190,7 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
   if (last_dp_group_id >= 0) {
     attn_dp_group_offsets_[last_dp_group_id * 4 + 3] = input_ids_cpu.size();
   }
+
 
   input_ids.shape = {input_ids_cpu.size()};
   MemcpyAsync(input_ids.GetPtr<void>(), input_ids_cpu.data(), input_ids_cpu.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,

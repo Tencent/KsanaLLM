@@ -132,21 +132,21 @@ Status FlashAttention<T>::AddAttentionPrefixCache(std::vector<Tensor>& hidden_bu
   size_t total_token_num = 0;                                  // 包含prefix、speculate的实际token总数
   const size_t dtype_size = GetTypeSize(mmha_origin_input.dtype);
   const size_t size_per_token = mmha_origin_input.shape[1] * dtype_size;
-  for (size_t idx = 0; idx < model_input->batch_size; ++idx) {
+  for (size_t idx = 0; idx < model_input->dp_batch_size; ++idx) {
     const size_t src_offset =
-        (model_input->input_offset_list[idx] - model_input->input_prefix_list[idx]) * size_per_token;
-    const size_t input_length = model_input->input_offset_list[idx + 1] - model_input->input_offset_list[idx];
-    const size_t prefix_length = model_input->input_prefix_list[idx + 1] - model_input->input_prefix_list[idx];
+        (model_input->dp_input_offset_list[idx] - model_input->dp_input_prefix_list[idx]) * size_per_token;
+    const size_t input_length = model_input->dp_input_offset_list[idx + 1] - model_input->dp_input_offset_list[idx];
+    const size_t prefix_length = model_input->dp_input_prefix_list[idx + 1] - model_input->dp_input_prefix_list[idx];
     const size_t copy_size = (input_length - prefix_length) * size_per_token;
-    const size_t dst_offset = (model_input->input_offset_list[idx] + prefix_length) * size_per_token;
+    const size_t dst_offset = (model_input->dp_input_offset_list[idx] + prefix_length) * size_per_token;
     // The single token is located in the latter half; copy it all at once and then exit
-    if (idx >= model_input->multi_token_request_num && model_input->single_token_request_num > 0) {
+    if (idx >= model_input->dp_multi_token_request_num && model_input->dp_single_token_request_num > 0) {
       MemcpyAsync(shared_buffer_tensors[0].template GetPtr<void>(),
                   mmha_origin_input.template GetPtr<void>() + src_offset,
-                  copy_size * model_input->single_token_request_num, MEMCPY_DEVICE_TO_DEVICE,
+                  copy_size * model_input->dp_single_token_request_num, MEMCPY_DEVICE_TO_DEVICE,
                   context_->GetComputeStreams()[rank_]);
-      shared_buffer_tensors[0].shape = {copy_size / dtype_size, model_input->single_token_request_num};
-      total_token_num += model_input->single_token_request_num;
+      shared_buffer_tensors[0].shape = {copy_size / dtype_size, model_input->dp_single_token_request_num};
+      total_token_num += model_input->dp_single_token_request_num;
       break;
     }
     // Copy multi tokens
@@ -178,9 +178,9 @@ Status FlashAttention<T>::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden
   size_t src_offset = 0;
   size_t dtype_size = GetTypeSize(mmha_prefix_output.dtype);
   size_t size_per_token = mmha_prefix_output.shape[1] * dtype_size;
-  for (size_t idx = 0; idx < model_input->multi_token_request_num; ++idx) {
-    size_t prefix_length = model_input->input_prefix_list[idx + 1] - model_input->input_prefix_list[idx];
-    size_t input_length = model_input->input_offset_list[idx + 1] - model_input->input_offset_list[idx];
+  for (size_t idx = 0; idx < model_input->dp_multi_token_request_num; ++idx) {
+    size_t prefix_length = model_input->dp_input_prefix_list[idx + 1] - model_input->dp_input_prefix_list[idx];
+    size_t input_length = model_input->dp_input_offset_list[idx + 1] - model_input->dp_input_offset_list[idx];
     src_offset += prefix_length * size_per_token;
     size_t copy_size = size_per_token * (input_length - prefix_length);
 
@@ -193,13 +193,13 @@ Status FlashAttention<T>::RemoveAttentionPrefixCache(std::vector<Tensor>& hidden
   }
   mmha_output.shape = {total_token_num_without_prefix, mmha_prefix_output.shape[1]};
   mmha_output.dtype = mmha_prefix_output.dtype;
-  if (model_input->single_token_request_num > 0) {
+  if (model_input->dp_single_token_request_num > 0) {
     MemcpyAsync(hidden_buffer_tensors_0[0].template GetPtr<void>() + shared_buffer_tensors[0].GetTotalBytes() /
-                                                                         model_input->single_token_request_num *
+                                                                         model_input->dp_single_token_request_num *
                                                                          total_token_num_without_prefix,
                 shared_buffer_tensors[0].template GetPtr<void>(), shared_buffer_tensors[0].GetTotalBytes(),
                 MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
-    hidden_buffer_tensors_0[0].shape = {total_token_num_without_prefix + model_input->single_token_request_num,
+    hidden_buffer_tensors_0[0].shape = {total_token_num_without_prefix + model_input->dp_single_token_request_num,
                                         attention_input_shape[1]};
   }
   StreamSynchronize(context_->GetComputeStreams()[rank_]);

@@ -180,6 +180,9 @@ class ModelInput {
   std::vector<int> input_offset_list;
   std::vector<int> input_prefix_list;
 
+  std::vector<int> dp_input_offset_list;
+  std::vector<int> dp_input_prefix_list;
+
   Tensor dp_kv_cache_offset_tensor;
   Tensor dp_kv_list;
   std::vector<void*> dp_cpu_kv_list;
@@ -258,7 +261,8 @@ class ModelInput {
   size_t attn_dp_group_size_;
 
   // The beg and end token offset of every dp group,
-  // in format [dp0_prefill_beg, dp0_prefill_end, dp1_prefill_beg, dp1_prefill_end, ...]
+  // in format [dp0_prefill_beg, dp0_prefill_end, dp0_decode_beg, dp0_decode_end,
+  //            dp1_prefill_beg, dp1_prefill_end, dp1_decode_beg, dp1_decode_end ...]
   std::vector<int> attn_dp_group_offsets_;
 
  private:

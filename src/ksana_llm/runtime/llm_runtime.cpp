@@ -251,8 +251,8 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<T>>& reqs) {
     const int a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
     const int b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
 
-    // Both prefill or decode
-    if ((a_token_num > 1 && b_token_num > 1) || (a_token_num == 1 && b_token_num == 1)) {
+    // Both prefill or decode, the a_token_num or b_token_num may be zero.
+    if ((a_token_num > 1 && b_token_num > 1) || (a_token_num <= 1 && b_token_num <= 1)) {
       if (a->attn_dp_group_id != b->attn_dp_group_id) {
         return a->attn_dp_group_id < b->attn_dp_group_id;
       } else {
