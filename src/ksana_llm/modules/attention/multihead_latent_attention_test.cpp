@@ -9,7 +9,9 @@
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/models/common_mla/common_mla_weight.h"
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
+#include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/samplers/sampler.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
 #include "ksana_llm/utils/memory_allocator.h"
@@ -130,11 +132,8 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     if (is_multi_token_forward) {
       output = {-1977, 2088, -3386, 772.5, 125.68, -575.5};
     } else {
-      const int weight_absorb_version = GetEnvAsPositiveInt("ENABLE_COMPRESSED_KV", 0);
-      if (weight_absorb_version == 2) {
-        // NOTE(winminkong): After the attn post-processing code is merged, the values of the output will likely need to
-        // be modified.
-        output = {1159, 35.9, -225.13, 734.5, -919.5, 1424};
+      if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM) {
+        output = {1029, 483.5, -513.5, -1341, 388.25, -719};
       } else {
         output = {-133.75, 824, -1569, 678.5, -360.25, 518.5};
       }
@@ -173,6 +172,7 @@ class MultiHeadLatentAttentionTestWeight : public CommonMlaWeight<T> {
       add_tensor_map[fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", i)] = {2048, 1024};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", i)] = {2048, 1024};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.w_uk_t.weight", i)] = {16, 128, 512};
+      add_tensor_map[fmt::format("model.layers.{}.self_attn.w_uv.weight", i)] = {16, 512, 128};
     }
     DataType weight_type = GetKsanaDataType<T>();
     for (auto& [tensor_name, shape] : add_tensor_map) {
@@ -198,6 +198,14 @@ class MlaTest : public testing::Test {
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../../examples/ksana_llm_deepseekv2.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
+
+    const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const std::string test_name = test_info->name();
+    if (test_name.find("ForwardNewAbsorbWithFlashMlaTest") != std::string::npos) {
+      SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
+      setenv("ENABLE_FLASH_MLA", "1", 1);
+      KLLM_LOG_INFO << "Exec Test ForwardNewAbsorbWithFlashMlaTest";
+    }
 
     const auto& env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path, std::filesystem::absolute(parent_path / "../../../../examples/deepseekv2/").string());
@@ -284,14 +292,8 @@ class MlaTest : public testing::Test {
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);
-    // prepare base block ids in rank_0
-    int32_t origin_block_id = (uintptr_t(forward.kv_cache_ptrs[0][0]) -
-                               uintptr_t(block_allocator_group->GetDeviceBlockAllocator(0)->GetBlocksBasePtr())) /
-                              (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
-                               model_config.size_per_head) /
-                              GetTypeSize(Singleton<Environment>::GetInstance()->GetKVCacheType());
-    forward.atb_kv_cache_base_blk_ids[0].push_back(
-        {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
+    LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer, {block_ids}, forward.atb_kv_cache_base_blk_ids,
+                                      cache_manager);
 #endif
     test_mla_model->CommonAttention(0, bs1, true, {forward});
     forward.forwarding_tokens->push_back(321);
@@ -299,6 +301,26 @@ class MlaTest : public testing::Test {
     test_mla_model->CommonAttention(0, bs1, false, {forward});
   }
 };
+
+TEST_F(MlaTest, ForwardNewAbsorbWithFlashMlaTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+// TODO(zakwang): 支持更多类型
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  setenv("ENABLE_FLASH_MLA", "1", 1);
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
+  // fp16 forward
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.quant_config.method = QUANT_NONE;
+  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
+  TestMlaForward<float16>();
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
+  unsetenv("ENABLE_FLASH_MLA");
+#endif
+  return;
+}
 
 TEST_F(MlaTest, ForwardTest) {
 #ifdef ENABLE_TOPS
@@ -312,24 +334,6 @@ TEST_F(MlaTest, ForwardTest) {
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestMlaForward<float16>();
-#endif
-  return;
-}
-
-TEST_F(MlaTest, ForwardNewAbsorbTest) {
-#ifdef ENABLE_TOPS
-  GTEST_SKIP_("ZiXiao not support this test temporary.");
-#endif
-// TODO(zakwang): 支持更多类型
-#ifdef ENABLE_VLLM_FLASH_ATTN_2
-  setenv("ENABLE_COMPRESSED_KV", "2", 1);
-  // fp16 forward
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.quant_config.method = QUANT_NONE;
-  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
-  TestMlaForward<float16>();
-  setenv("ENABLE_COMPRESSED_KV", "0", 1);
 #endif
   return;
 }

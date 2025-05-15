@@ -30,7 +30,7 @@ class DeepSeekV3Test : public testing::Test {
   void SetUp() override {
     InitLoguru();
     setenv("ENABLE_FLASH_MLA", "1", 1);
-    setenv("ENABLE_COMPRESSED_KV", "1", 1);
+    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeUKV);
     context = std::make_shared<Context>(1, 1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
@@ -89,7 +89,7 @@ class DeepSeekV3Test : public testing::Test {
 
   void TearDown() override {
     setenv("ENABLE_FLASH_MLA", "0", 1);
-    setenv("ENABLE_COMPRESSED_KV", "0", 1);
+    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
     std::cout << "TearDown" << std::endl;
   }
 

@@ -5,6 +5,7 @@
 
 #include <memory>
 #include "ksana_llm/layers/base_layer.h"
+#include "ksana_llm/layers/batched_matmul_layer.h"
 #include "ksana_llm/layers/blockwise_matmul_layer.h"
 #include "ksana_llm/layers/cutlass_matmul_layer.h"
 #include "ksana_llm/layers/fp8_matmul_layer.h"
@@ -35,6 +36,14 @@ class MatMulLayerFactory {
         &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
     builder_map_[{TYPE_BF16, TYPE_BF16, TYPE_BF16, QUANT_NONE, NONE_QUANT}] =
         &MatMulLayerFactory<T>::BuildLayer<MatMulLayer<T>>;
+
+    builder_map_[{TYPE_VOID, TYPE_FP32, TYPE_FP32, QUANT_NONE, NONE_QUANT}] =
+        &MatMulLayerFactory<T>::BuildLayer<BatchedMatMulLayer<T>>;
+    builder_map_[{TYPE_VOID, TYPE_FP16, TYPE_FP16, QUANT_NONE, NONE_QUANT}] =
+        &MatMulLayerFactory<T>::BuildLayer<BatchedMatMulLayer<T>>;
+    builder_map_[{TYPE_VOID, TYPE_BF16, TYPE_BF16, QUANT_NONE, NONE_QUANT}] =
+        &MatMulLayerFactory<T>::BuildLayer<BatchedMatMulLayer<T>>;
+
 #ifdef ENABLE_CUDA
     builder_map_[{TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16, QUANT_GPTQ, CUTLASS_BACKEND}] =
         &MatMulLayerFactory<T>::BuildLayer<CutlassMatMulLayer<T, TYPE_I4_GROUP>>;
@@ -190,6 +199,10 @@ class MatMulLayerFactory {
         fp8_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));
         return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_matmul_params, QUANT_FP8_E4M3, NONE_QUANT);
       }
+    }
+    // batched matmul has no weight
+    if (weight_name == "" && weight_type == TYPE_VOID) {
+      return CreateLayer(weight_type, input_type, output_type, init_params, QUANT_NONE, NONE_QUANT);
     }
     // default layer
     return CreateLayer(base_weight, weight_name, input_type, output_type, init_params, QUANT_NONE, NONE_QUANT);

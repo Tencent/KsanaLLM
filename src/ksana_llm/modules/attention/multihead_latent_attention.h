@@ -6,6 +6,7 @@
 #include "ksana_llm/models/common/common_model.h"
 #include "ksana_llm/models/common/common_weight.h"
 #include "ksana_llm/runtime/forward_request.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/utils.h"
@@ -89,7 +90,7 @@ class MultiHeadLatentAttention {
   std::shared_ptr<Layernorm<T>> kv_a_layernorms_;
   std::shared_ptr<Layernorm<T>> q_a_layernorms_;
 
-  int enable_compressed_kv_ = 0;
+  AbsorbWeightsType absorb_type_ = AbsorbWeightsType::kAbsorbDisabled;
 };
 
 }  // namespace ksana_llm

@@ -9,7 +9,7 @@
 namespace ksana_llm {
 
 template <typename T>
-PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, bool enable_compressed_kv,
+PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, AbsorbWeightsType absorb_type,
                                         const LayerCreationContext<T>& creation_context,
                                         const AttentionCreationConfig& attn_config) {
   attn_dp_group_id_ = creation_context.rank / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
@@ -66,11 +66,14 @@ PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, bo
   attn_o_proj_weight_ =
       creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.o_proj.weight", layer_idx));
 
-  if (enable_compressed_kv) {
+  if (absorb_type == AbsorbWeightsType::kAbsorbTypeUKV) {
     attn_w_q_uk_weight_ = creation_context.base_weight->GetModelWeights(
         fmt::format("model.layers.{}.self_attn.w_q_uk.weight", layer_idx));
     attn_w_uv_o_weight_ = creation_context.base_weight->GetModelWeights(
         fmt::format("model.layers.{}.self_attn.w_uv_o.weight", layer_idx));
+  } else if (absorb_type ==  AbsorbWeightsType::kAbsorbTypeBMM) {
+    attn_w_uv_weight_ =
+        creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_uv.weight", layer_idx));
   }
 }
 
@@ -109,7 +112,8 @@ Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                                            attn_w_q_uk_weight_,
                                                            attn_w_uv_o_weight_,
                                                            model_input->tile_scheduler_metadata_tensor,
-                                                           model_input->num_splits_tensor},
+                                                           model_input->num_splits_tensor,
+                                                           attn_w_uv_weight_},
                                                           hidden_buffer_tensors_1));
   return Status();
 }

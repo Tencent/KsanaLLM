@@ -186,6 +186,8 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
     cudaDataType_t ctype;
     cudaDataType_t compute_type;
     PrepareComputeType<INPUT_DTYPE, OUTPUT_DTYPE>(atype, btype, ctype, compute_type);
+    int batch_size = 1;
+    size_t default_ws_size = 0;
 
     // test correctness
     float miss_match_rate = 0.01f;
@@ -221,8 +223,8 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
 
       CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m, k,
                                                b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                               c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                               nullptr, nullptr));
+                                               c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+                                               stream, nullptr, default_ws_size, nullptr));
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
       CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
       EXPECT_TRUE(CheckResult<OUTPUT_DTYPE>(test_name + "_invokeCublasGemm_2", expected_buffer, c_buffer, 1e-4f, 1e-5f,
@@ -233,8 +235,8 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
           lda, atype, c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, GetCublasWorkspaceSize());
       CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m, k,
                                                b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                               c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                               cublas_workspace_buffer_ptr, &cublaslt_algo));
+                                               c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+                                               stream, cublas_workspace_buffer_ptr, default_ws_size, &cublaslt_algo));
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
       CHECK_NVIDIA_CUDA_ERROR(cudaDeviceSynchronize());
       EXPECT_TRUE(CheckResult<OUTPUT_DTYPE>(test_name + "_invokeCublasGemm_3", expected_buffer, c_buffer, 1e-4f, 1e-5f,
@@ -303,16 +305,16 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
       for (int i = 0; i < warmup_rounds; ++i) {
         CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m,
                                                  k, b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                                 c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                                 nullptr, nullptr));
+                                                 c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+                                                 stream, nullptr, default_ws_size, nullptr));
       }
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
       CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
       for (int i = 0; i < tested_rounds; ++i) {
         CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m,
                                                  k, b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                                 c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                                 nullptr, nullptr));
+                                                 c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+                                                 stream, nullptr, default_ws_size, nullptr));
       }
       CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -327,16 +329,16 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
       for (int i = 0; i < warmup_rounds; ++i) {
         CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m,
                                                  k, b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                                 c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                                 cublas_workspace_buffer_ptr, &cublaslt_algo));
+                                                 c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+                                                 stream, cublas_workspace_buffer_ptr, default_ws_size, &cublaslt_algo));
       }
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
       CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
       for (int i = 0; i < tested_rounds; ++i) {
         CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m,
                                                  k, b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                                 c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                                 cublas_workspace_buffer_ptr, &cublaslt_algo));
+                                                 c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+                                                 stream, cublas_workspace_buffer_ptr, default_ws_size, &cublaslt_algo));
       }
       CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
@@ -431,6 +433,8 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
       int32_t ldc = n;
       float alpha = 1.0f;
       float beta = 0.0f;
+      int batch_size = 1;
+      size_t default_ws_size = 0;
 
       // original cublas
       float cublas_time_elapsed_ms = 0.f;
@@ -461,18 +465,18 @@ class LlamaNvidiaGemmWrapperTestSuit : public NvidiaTestSuitBase {
 
       for (size_t algo_idx = 0; algo_idx < cublas_algos.size(); ++algo_idx) {
         for (int i = 0; i < warmup_rounds; ++i) {
-          CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m,
-                                                   k, b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                                   c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                                   cublas_workspace_buffer_ptr, &(cublas_algos[algo_idx].algo)));
+          CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(
+              cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m, k, b_buffer.data_ptr, ldb, btype,
+              a_buffer.data_ptr, lda, atype, c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+              stream, cublas_workspace_buffer_ptr, default_ws_size, &(cublas_algos[algo_idx].algo)));
         }
         CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
         CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(start));
         for (int i = 0; i < tested_rounds; ++i) {
-          CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m,
-                                                   k, b_buffer.data_ptr, ldb, btype, a_buffer.data_ptr, lda, atype,
-                                                   c_buffer.data_ptr, ldc, ctype, alpha, beta, compute_type, stream,
-                                                   cublas_workspace_buffer_ptr, &(cublas_algos[algo_idx].algo)));
+          CHECK_NVIDIA_CUDA_ERROR(InvokeCublasGemm(
+              cublas_handle, cublaslt_handle, op_pair.transb, op_pair.transa, n, m, k, b_buffer.data_ptr, ldb, btype,
+              a_buffer.data_ptr, lda, atype, c_buffer.data_ptr, ldc, ctype, batch_size, alpha, beta, compute_type,
+              stream, cublas_workspace_buffer_ptr, default_ws_size, &(cublas_algos[algo_idx].algo)));
         }
         CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(stop));
         CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));

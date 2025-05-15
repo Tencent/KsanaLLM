@@ -136,8 +136,9 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   void* fp8_work_buffer = work_buffer == nullptr ? nullptr : work_buffer->GetPtr<void>();
 
   void* w_q_uk_weight = input_tensors[20].GetPtr<void>();
+  void* w_uv_weight = input_tensors[24].GetPtr<void>();
   // Absorb
-  if (w_q_uk_weight) {
+  if (w_q_uk_weight || w_uv_weight) {
     void* w_q_uk_weight_scale =
         input_tensors[20].weight_scales == nullptr ? nullptr : input_tensors[20].weight_scales->GetPtr<void>();
     void* w_uv_o_weight = input_tensors[21].GetPtr<void>();
@@ -148,14 +149,15 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
     const Tensor& num_splits_tensor = input_tensors[23];
     InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
         skipped_context_out_ptr, skipped_context_query_ptr, skipped_q_nope_ptr, skipped_q_pe_ptr,
-        skipped_compressed_kv_ptr, skipped_k_pe_ptr, w_q_uk_weight, nullptr, w_uv_o_weight, w_q_uk_weight_scale,
-        nullptr, w_uv_o_weight_scale, o_proj_dim, fp8_work_buffer, this->context_->ext->GetCublasHandles()[this->rank_],
-        this->context_->ext->GetCublasLtHandles()[this->rank_], k_list, v_list, context_lens.GetPtr<void>(), max_tokens,
-        this->context_->GetComputeStreams()[this->rank_].Get(), skipped_context_cache_offset_ptr, batch_size,
-        this->num_heads_, this->qk_rope_head_dim_, this->qk_nope_head_dim_, this->kv_lora_rank_, this->v_head_dim_,
-        this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_, this->k_scale_,
-        this->v_scale_, batch_size, skipped_context_rotary_embedding_pos_ptr, skipped_context_rotary_embedding_mask_ptr,
-        total_tokens, this->attn_scale_, this->rotary_embedding_cuda_, tile_scheduler_metadata_tensor.GetPtr<void>(),
+        skipped_compressed_kv_ptr, skipped_k_pe_ptr, w_q_uk_weight, nullptr, w_uv_weight, o_proj_weight, o_weight_scale,
+        w_uv_o_weight, w_q_uk_weight_scale, nullptr, w_uv_o_weight_scale, o_proj_dim, fp8_work_buffer,
+        this->context_->ext->GetCublasHandles()[this->rank_], this->context_->ext->GetCublasLtHandles()[this->rank_],
+        k_list, v_list, context_lens.GetPtr<void>(), max_tokens, this->context_->GetComputeStreams()[this->rank_].Get(),
+        skipped_context_cache_offset_ptr, batch_size, this->num_heads_, this->qk_rope_head_dim_,
+        this->qk_nope_head_dim_, this->kv_lora_rank_, this->v_head_dim_, this->head_size_, this->num_kv_heads_,
+        this->stride_size_, this->block_token_num_, this->k_scale_, this->v_scale_, batch_size,
+        skipped_context_rotary_embedding_pos_ptr, skipped_context_rotary_embedding_mask_ptr, total_tokens,
+        this->attn_scale_, this->rotary_embedding_cuda_, tile_scheduler_metadata_tensor.GetPtr<void>(),
         num_splits_tensor.GetPtr<void>(), workspace.GetPtr<void>(), this->layernorm_eps_, this->use_qk_norm_,
         input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(), workspace.GetTotalBytes(), this->rank_,
         this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr, v_cache_ptr, block_table_ptr,

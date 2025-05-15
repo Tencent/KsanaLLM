@@ -157,13 +157,13 @@ class BenchmarkStreamMetrics:
              f"Median TTFT: {self.median_first_token_latency:.3f} s"] +
             [f"P{percentile} TTFT: {percentile_ttft:.3f} s"
              for [percentile, percentile_ttft] in self.percentiles_first_token_latency] +
-            [f"Average ITL: {self.avg_inter_token_latency:.3f} s",
-             f"Median ITL: {self.median_inter_token_latency:.3f} s"] +
-            [f"P{percentile} ITL: {percentile_itl:.3f} s"
+            [f"Average ITL: {self.avg_inter_token_latency:.5f} s",
+             f"Median ITL: {self.median_inter_token_latency:.5f} s"] +
+            [f"P{percentile} ITL: {percentile_itl:.5f} s"
              for [percentile, percentile_itl] in self.percentiles_inter_token_latency] +
-            [f"Average TPOT: {self.avg_latency_per_out_token:.3f} s",
-             f"Median TPOT: {self.median_latency_per_out_token:.3f} s"] +
-            [f"P{percentile} TPOT: {percentile_tpot:.3f} s"
+            [f"Average TPOT: {self.avg_latency_per_out_token:.5f} s",
+             f"Median TPOT: {self.median_latency_per_out_token:.5f} s"] +
+            [f"P{percentile} TPOT: {percentile_tpot:.5f} s"
              for [percentile, percentile_tpot] in self.percentiles_latency_per_out_token]
         )
 
@@ -834,10 +834,16 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
 
     output_token_num = len(output.get("output_token_ids", [""])[0])
     input_token_num = len(output.get("input_token_ids", ""))
+    out_tokens = None
+    in_tokens = None
+    show_tokens = False
 
     server_map_idx = "delta" if args.stream else "message"
     if args.backend == "ksana":
         output_text = output.get("texts", [""])[0].strip()
+        if show_tokens:
+            out_tokens = output.get("output_token_ids", [""])[0]
+            in_tokens = output.get("input_token_ids", "")
     elif args.backend == "trt-llm":
         prompt_len = len(prompt)
         output_text = output.get("text_output", "").strip()
@@ -854,8 +860,10 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
             input_token_num = 0
             output_token_num = 0
         else:
-            input_token_num = len(tokenizer.encode(prompt))
-            output_token_num = len(tokenizer.encode(output_text))
+            out_tokens = tokenizer.encode(output_text)
+            in_tokens = tokenizer.encode(prompt)
+            input_token_num = len(in_tokens)
+            output_token_num = len(out_tokens)
     elif args.backend == "sglang":
         prompt_len = len(prompt)
         output_text = output["text"].strip()
@@ -887,6 +895,9 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
         "req_id : {} input_token_num={}, output_token_num={}, output_text_len={}, output_text=\n{}"
         .format(req_id, input_token_num, output_token_num, output_len,
                 output_text))
+    if show_tokens:
+        print(f"input_tokens: {in_tokens}, output_tokens: {out_tokens}")
+
     REQUEST_LATENCY.append(
         (len(prompt), output_len if output_len > 0 else 1, input_token_num,
          output_token_num, request_latency,
@@ -1199,9 +1210,9 @@ def main(args: argparse.Namespace):
                 def process_metrics(metrics_values, row):
                     for value in metrics_values:
                         if isinstance(value, list):
-                            row.extend([f"{percentile_value[1]:.3f}" for percentile_value in value])
+                            row.extend([f"{percentile_value[1]:.5f}" for percentile_value in value])
                         else:
-                            row.append(f"{value:.3f}")
+                            row.append(f"{value:.5f}")
 
                 row = []
                 process_metrics(metrics.__dict__.values(), row)

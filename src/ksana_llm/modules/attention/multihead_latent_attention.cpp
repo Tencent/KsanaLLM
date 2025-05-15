@@ -24,12 +24,7 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
                                                       MlaBuffers& mla_buffers)
     : layer_idx_(layer_idx), mla_buffers_(mla_buffers) {
   auto& attn_config = model_creation_config.attn_config;
-  const char* env_enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-  if (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "1") == 0) {
-    enable_compressed_kv_ = 1;
-  } else if (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "2") == 0) {
-    enable_compressed_kv_ = 2;
-  }
+  absorb_type_ = GetAbsorbWeightsType();
 
   use_q_lora_ = (attn_config.model_config.mla_config.q_lora_rank != 0);
 
@@ -46,7 +41,7 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
   flash_mla_attention_layers_ =
       std::make_shared<FlashMlaAttention<T>>(layer_idx, is_neox, creation_context, attn_config);
   paged_mla_attention_layers_ =
-      std::make_shared<PagedMlaAttention<T>>(layer_idx, is_neox, enable_compressed_kv_, creation_context, attn_config);
+      std::make_shared<PagedMlaAttention<T>>(layer_idx, is_neox, absorb_type_, creation_context, attn_config);
 
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   kv_a_layernorms_ =
@@ -71,8 +66,10 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
                                                    linear_group_quant_backend);
   attn_w_q_uks_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.w_q_uk.weight", creation_context,
                                               linear_group_quant_backend);
-  attn_w_uk_t_bmm_ =
-      std::make_shared<Bmm<T>>(layer_prefix + ".self_attn.w_uk_t.weight", creation_context, linear_group_quant_backend);
+  if (absorb_type_ == AbsorbWeightsType::kAbsorbTypeBMM) {
+    attn_w_uk_t_bmm_ = std::make_shared<Bmm<T>>(layer_prefix + ".self_attn.w_uk_t.weight", creation_context,
+                                                linear_group_quant_backend);
+  }
 
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layers_ = std::make_shared<SetTorchStreamLayer<T>>();
@@ -269,30 +266,28 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
 
   // For decode
   if (decode_tokens) {
-    if (enable_compressed_kv_ == 1) {
-      forwarding_context.perf_profiler_->PushProfileEvent(" decode_tokens w_q_uk");
+    if (absorb_type_ == AbsorbWeightsType::kAbsorbTypeUKV) {
+      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens w_q_uk");
       STATUS_CHECK_RETURN(attn_w_q_uks_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
       forwarding_context.perf_profiler_->PopProfileEvent();
-    } else if (enable_compressed_kv_ == 2) {
+    } else if (absorb_type_ == AbsorbWeightsType::kAbsorbTypeBMM) {
       forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens q_b_nope_proj");
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
       forwarding_context.perf_profiler_->PopProfileEvent();
+
       // transpose and w_uk_t bmm
-      Tensor decode_q_permuted_buffer_tmp = decode_q_buffer_tensors_tmp[0];
-      decode_q_permuted_buffer_tmp.shape = {decode_q_buffer_tensors_tmp[0].shape[0], head_num_per_tp_,
-                                            qk_nope_head_dim_};
-      hidden_buffer_tensors_1[0].shape = {head_num_per_tp_, decode_q_buffer_tensors_tmp[0].shape[0], qk_nope_head_dim_};
-      decode_q_buffer_tensors_tmp[0].shape = {decode_q_buffer_tensors_tmp[0].shape[0], head_num_per_tp_, kv_lora_rank_};
       forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens attn_w_uk_t_bmm");
+      int decode_tokens_num = decode_q_buffer_tensors_tmp[0].shape[0];
+      decode_q_buffer_tensors_tmp[0].shape = {decode_tokens_num, head_num_per_tp_, qk_nope_head_dim_};
       STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(
-          {decode_q_permuted_buffer_tmp, hidden_buffer_tensors_1[0], hidden_buffer_tensors_0[0]},
+          {decode_q_buffer_tensors_tmp[0], hidden_buffer_tensors_1[0], hidden_buffer_tensors_0[0]},
           decode_q_buffer_tensors_tmp));
       forwarding_context.perf_profiler_->PopProfileEvent();
 
       hidden_buffer_tensors_0[0].shape[0] = seq_len;
       hidden_buffer_tensors_1[0].shape[0] = seq_len;
     } else {
-      forwarding_context.perf_profiler_->PushProfileEvent(" decode_tokens q_b_nope_proj");
+      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens q_b_nope_proj");
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
       forwarding_context.perf_profiler_->PopProfileEvent();
     }

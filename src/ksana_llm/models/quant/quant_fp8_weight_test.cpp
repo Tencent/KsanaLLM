@@ -7,6 +7,7 @@
 #include <filesystem>
 
 #include "ksana_llm/models/quant/quant_weight.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/singleton.h"
 #include "test.h"
 
@@ -232,7 +233,7 @@ TEST_F(QuantWeightTest, ProcessMlaFp8E4m3BlockWiseScaleOfWeightTest) {
   QuantWeight<half> quant_weight =
       QuantWeight<half>(model_config, device_rank, context_, weights_map, weights_data_type_map);
   // new compressed_kv process
-  setenv("ENABLE_COMPRESSED_KV", "2", 1);
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
   quant_weight.ProcessMlaFp8E4m3BlockWiseScaleOfWeight();
   std::string prefix = "model.layers.0.self_attn.";
   EXPECT_TRUE(weights_map.find(prefix + "kv_b_nope_proj.weight") != weights_map.end());
@@ -255,7 +256,7 @@ TEST_F(QuantWeightTest, ProcessMlaFp8E4m3BlockWiseScaleOfWeightTest) {
       EXPECT_EQ(static_cast<int>(w_uv_data[i]), 0);
     }
   }
-  setenv("ENABLE_COMPRESSED_KV", "0", 1);
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
 }
 #    endif
 #  endif

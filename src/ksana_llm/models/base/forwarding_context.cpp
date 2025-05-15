@@ -4,6 +4,7 @@
 
 #include "ksana_llm/models/base/forwarding_context.h"
 
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
@@ -75,10 +76,8 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
 
   // TODO(robertyuan): This buffer is too large
   // TODO(jinxcwu): Move all env to environment
-  const char* env_enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-  bool enable_compressed_kv = (env_enable_compressed_kv != nullptr && strcmp(env_enable_compressed_kv, "1") == 0);
   // 双重判断，避免非mla模型但设置了环境变量的情况
-  if (enable_compressed_kv && model_config.use_mla) {
+  if (IsAbsorbWeightsEnabled() && model_config.use_mla) {
     kv_cache_buffer = buffer_mgr->CreateBufferTensor("kv_cache_buffer", {0}, TYPE_FP32);
   } else {
     kv_cache_buffer = buffer_mgr->CreateBufferTensor(

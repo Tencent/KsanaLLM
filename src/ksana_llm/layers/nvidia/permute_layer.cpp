@@ -39,8 +39,7 @@ Status PermuteLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::v
   std::vector<size_t> permutation = FindPermutation(static_cast<std::vector<size_t>>(input_tensors[0].shape),
                                                     static_cast<std::vector<size_t>>(output_tensors[0].shape));
   KLLM_LOG_DEBUG << "Permute layer permutation: " << Vector2Str(permutation);
-  Permute(const_cast<Tensor&>(input_tensors[0]), output_tensors[0], permutation,
-          context_->GetMemoryManageStreams()[rank_]);
+  Permute(const_cast<Tensor&>(input_tensors[0]), output_tensors[0], permutation, context_->GetComputeStreams()[rank_]);
   return Status();
 }
 

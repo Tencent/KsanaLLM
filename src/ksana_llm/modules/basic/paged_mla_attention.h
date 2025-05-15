@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/models/base/layer_creation_context.h"
 
 namespace ksana_llm {
@@ -13,7 +14,7 @@ template <typename T>
 class PagedMlaAttention {
  public:
   // Disable a default constructor
-  PagedMlaAttention(const size_t layer_idx, bool is_neox, bool enable_compress_kv,
+  PagedMlaAttention(const size_t layer_idx, bool is_neox, AbsorbWeightsType absorb_type,
                     const LayerCreationContext<T>& creation_context, const AttentionCreationConfig& attn_config);
 
   ~PagedMlaAttention() = default;
@@ -30,6 +31,8 @@ class PagedMlaAttention {
   Tensor kv_b_nope_proj_weight_;
   Tensor v_head_proj_weight_;
   Tensor attn_o_proj_weight_;
+
+  Tensor attn_w_uv_weight_;
 
   Tensor attn_w_q_uk_weight_;
   Tensor attn_w_uv_o_weight_;

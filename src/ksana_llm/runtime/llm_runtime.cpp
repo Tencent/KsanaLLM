@@ -419,7 +419,6 @@ Status LlmRuntime::MTPForward(size_t schedule_id, std::vector<std::shared_ptr<In
 
   // select mtp req
   constexpr size_t kCompressKvMaxMtpLen = 1024;
-  static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
 
   std::vector<std::shared_ptr<InferRequest>> mtp_reqs;
   mtp_reqs.reserve(reqs.size());

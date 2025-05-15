@@ -20,6 +20,7 @@
 #include "ksana_llm/models/common_moe/moe_config.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_config.h"
 #include "ksana_llm/models/gpt/gpt_config.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/device_utils.h"
 #include "ksana_llm/utils/gguf_file_tensor_loader.h"
 #include "ksana_llm/utils/logger.h"
@@ -371,8 +372,7 @@ size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, cons
 size_t Environment::GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                       const BlockManagerConfig &block_manager_config) {
   if (model_config.type == "deepseek_v2" || model_config.type == "deepseek_v3") {
-    static const char *enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+    if (IsAbsorbWeightsEnabled()) {
       return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
     }
     return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);

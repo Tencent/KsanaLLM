@@ -40,6 +40,7 @@
 
 #include "ksana_llm/kernels/cast.h"
 #include "ksana_llm/kernels/permute.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/optional_file.h"
@@ -1459,8 +1460,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
       weights_map_.erase(dequant_weight_name);
 
       // For the latest weight absorption version process
-      static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-      if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "2") == 0) {
+      if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM) {
         // Copy dequant kv_b_nope_proj to w_uk_t
         Tensor w_uk_t_tensor = weights_map_[dequant_nope_weight_name];
         w_uk_t_tensor.shape = {head_num_tp, qk_nope_head_dim, weights_map_[dequant_nope_weight_name].shape[1]};

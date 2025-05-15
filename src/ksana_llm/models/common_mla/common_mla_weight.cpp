@@ -5,6 +5,8 @@
 
 #include <numeric>
 
+#include "ksana_llm/kernels/permute.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/singleton.h"
 
 namespace ksana_llm {
@@ -176,6 +178,28 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
         Memcpy2DAsync(v_head_tensor.GetPtr<void>(), v_head_dst_pitch, weight_ptr + nope_dst_pitch + tensor_para_offset,
                       nope_src_pitch, v_head_dst_pitch, DivRoundUp(head_num, dp_tensor_para_size),
                       MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+        if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM) {
+          size_t head_num_tp = DivRoundUp(head_num, dp_tensor_para_size);
+          // Copy kv_b_nope_proj to w_uk_t
+          std::string w_uk_t_name = tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.w_uk_t.weight";
+          tensor_manager_->AddWeightTensor(
+              w_uk_t_name, {head_num_tp, qk_nope_head_dim, kv_b_nope_tensor.shape[1]}, weight_data_type);
+          Tensor& w_uk_t_tensor = weights_map_[w_uk_t_name];
+
+          MemcpyAsync(w_uk_t_tensor.template GetPtr<void>(), kv_b_nope_tensor.template GetPtr<void>(),
+                      kv_b_nope_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                      context_->GetMemoryManageStreams()[rank_]);
+          weights_data_type_map_[w_uk_t_name] = weight_data_type;
+          // Permute vhead_weight_name to w_uv
+          std::string w_uv_name = tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.w_uv.weight";
+          tensor_manager_->AddWeightTensor(w_uv_name, {head_num_tp, weights_map_[v_head_name].shape[1], v_head_dim},
+                                           weight_data_type);
+          weights_map_[v_head_name].shape = {head_num_tp, v_head_dim, weights_map_[v_head_name].shape[1]};
+          Permute(weights_map_[v_head_name], weights_map_[w_uv_name], {0, 2, 1},
+                  context_->GetMemoryManageStreams()[rank_]);
+          weights_data_type_map_[w_uv_name] = weight_data_type;
+          weights_map_[v_head_name].shape = {head_num_tp * v_head_dim, weights_map_[v_head_name].shape[2]};
+        }
       } else {
         tensor_manager_->AddWeightTensor(
             tensor_name, {DivRoundUp(weight_shape[0], dp_tensor_para_size), weight_shape[1]}, weight_data_type);

@@ -11,6 +11,7 @@
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/singleton.h"
@@ -490,8 +491,7 @@ int ModelInput::GetKoffsetInBlockLayer() {
     return 0;
   } else {
     // For MLA compress-kv.
-    static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+    if (IsAbsorbWeightsEnabled()) {
       // Merge k&v, k will take all block space.
       return 0;
     } else {
@@ -506,8 +506,7 @@ int ModelInput::GetVoffsetInBlockLayer() {
     return block_size_ / layer_num_on_node_ / 2;
   } else {
     // For MLA compress-kv.
-    static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-    if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+    if (IsAbsorbWeightsEnabled()) {
       // Merge k&v, k will take all block space, v is useless.
       return 0;
     } else {
@@ -615,8 +614,7 @@ void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& for
         }
       }
 
-      static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-      if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+      if (IsAbsorbWeightsEnabled()) {
         *kv_cache_block_num = *kv_cache_block_num / 2;
         for (auto& i : block_table_host) {
           i = i / 2;

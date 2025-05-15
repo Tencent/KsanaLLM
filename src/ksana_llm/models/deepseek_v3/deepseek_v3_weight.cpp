@@ -4,6 +4,7 @@
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
 #include <numeric>
 
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/singleton.h"
 
 #ifdef ENABLE_CUDA
@@ -60,8 +61,7 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
   KLLM_LOG_DEBUG << "******************-------------******************";
   // Absorb
 
-  static const char* enable_compressed_kv = std::getenv("ENABLE_COMPRESSED_KV");
-  if (enable_compressed_kv != nullptr && strcmp(enable_compressed_kv, "1") == 0) {
+  if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeUKV) {
     size_t max_token_num = model_config_.max_scheduler_token_num;
     size_t max_batch_size = model_config_.max_batch_size;
     int head_num = model_config_.head_num;

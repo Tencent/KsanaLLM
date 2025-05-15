@@ -5,47 +5,54 @@
 #include "ksana_llm/modules/basic/bmm.h"
 #include "ksana_llm/layers/batched_matmul_layer.h"
 #include "ksana_llm/layers/permute_layer.h"
+#include "ksana_llm/kernels/permute.h"
 
 namespace ksana_llm {
 
 template <typename T>
 Bmm<T>::Bmm(const std::string& weight_name, const LayerCreationContext<T>& creation_context,
             const GroupQuantBackend& group_quant_backend) {
-  bmm_layer_ = std::make_shared<BatchedMatMulLayer<T>>();
-  bmm_layer_->Init({}, creation_context.context, creation_context.rank);
-  permute_layer_ = std::make_shared<PermuteLayer<T>>();
-  permute_layer_->Init({}, creation_context.context, creation_context.rank);
+  bmm_layer_ = creation_context.matmul_layer_factory->AutoCreateLayer(
+    creation_context.base_weight, "", TYPE_VOID, creation_context.input_type,
+    creation_context.output_type, group_quant_backend, {});
+
   context_ = creation_context.context;
   rank_ = creation_context.rank;
-
-#ifdef ENABLE_ACL
-  bmm_layer_->Init({}, creation_context.context, creation_context.rank);
-#endif
 
   weight_ = creation_context.base_weight->GetModelWeights(weight_name);
 }
 
 template <typename T>
-Bmm<T>::~Bmm() {}
-
-template <typename T>
 Status Bmm<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  // input_tensors[0]: hidden_states, input_tensors[1]: inter_buffer, input_tensors[2]: inter_buffer
-  if (input_tensors[0].shape[0] != weight_.shape[0] && input_tensors[0].shape[1] == weight_.shape[0]) {
-    std::vector<Tensor> permute_output_tmp_tensors = {input_tensors[1]};
-    STATUS_CHECK_RETURN(permute_layer_->Forward({input_tensors[0]}, permute_output_tmp_tensors));
+  // weight shape = [heads_num_per_tp, qk_nope_head_dim, kv_lora_rank]
+  auto heads_num_per_tp = weight_.shape[0];
+  auto qk_nope_head_dim = weight_.shape[1];
+  KLLM_CHECK_WITH_INFO(input_tensors.size() >= 1, "should have one input tensor.");
 
-    std::vector<Tensor> bmm_output_tmp_tensors = {input_tensors[2]};
-    STATUS_CHECK_RETURN(bmm_layer_->Forward({permute_output_tmp_tensors[0], weight_}, bmm_output_tmp_tensors));
-
-    STATUS_CHECK_RETURN(permute_layer_->Forward(bmm_output_tmp_tensors, output_tensors));
-
-  } else if (input_tensors[0].shape[0] == weight_.shape[0]) {
+  if (input_tensors[0].shape[0] == heads_num_per_tp) {
     STATUS_CHECK_RETURN(bmm_layer_->Forward({input_tensors[0], weight_}, output_tensors));
-  } else {
-    KLLM_THROW("The input shapes: " + Vector2Str(std::vector<size_t>(input_tensors[0].shape)) + " and weight shapes: " +
-               Vector2Str(std::vector<size_t>(weight_.shape)) + " of bmm that have not been implemented yet.");
+    return Status();
   }
+
+  if (input_tensors.size() >= 3 && input_tensors[0].shape[1] == heads_num_per_tp &&
+      input_tensors[0].shape[2] == qk_nope_head_dim) {
+    // last two inputs are temp tensors
+    Tensor& permute1_in = const_cast<Tensor&>(input_tensors[0]);
+    Tensor permute1_out = const_cast<Tensor&>(input_tensors[1]);
+    Permute(permute1_in, permute1_out, {1, 0, 2}, context_->GetComputeStreams()[rank_]);
+    permute1_out.shape = {permute1_in.shape[1], permute1_in.shape[0], permute1_in.shape[2]};
+
+    std::vector<Tensor> bmm_out = {input_tensors[2]};
+    STATUS_CHECK_RETURN(bmm_layer_->Forward({permute1_out, weight_}, bmm_out));
+
+    Tensor& permute2_in = bmm_out[0];
+    Tensor& permute2_out = output_tensors[0];
+    Permute(permute2_in, permute2_out, {1, 0, 2}, context_->GetComputeStreams()[rank_]);
+    permute2_out.shape = {permute2_in.shape[1], permute2_in.shape[0], permute2_in.shape[2]};
+    return Status();
+  }
+  KLLM_THROW("The input shapes: " + Vector2Str(std::vector<size_t>(input_tensors[0].shape)) + " and weight shapes: " +
+             Vector2Str(std::vector<size_t>(weight_.shape)) + " of bmm that have not been implemented yet.");
   return Status();
 }
 
