@@ -335,6 +335,7 @@ Status ControlChannel::ProcessBlockNumRequest(NodeInfo* node_info, Packet* req_p
   rank_cach_block_num_[node_rank] = std::make_pair(device_block_num, host_block_num);
 
   if (rank_cach_block_num_.size() == world_size_) {
+    std::unique_lock<std::mutex> lock(mutex_);
     block_num_cv_.notify_all();
   }
 
@@ -710,6 +711,7 @@ Status ControlChannel::SynchronizeCacheBlockNum() {
     CacheBlockNumRequest* block_req = reinterpret_cast<CacheBlockNumRequest*>(req_packet->body);
     block_req->device_block_num = device_block_num;
     block_req->host_block_num = host_block_num;
+    block_req->node_rank = node_rank_;
 
     Status status = raw_socket_->Send({master_host_, master_port_}, req_packet);
     free(req_packet);
