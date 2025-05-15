@@ -22,6 +22,7 @@ class QuantWeightLoadTest : public testing::Test {
     model_config_.moe_config.moe_inter_size = 128;
     model_config_.tensor_para_size = 1;
     model_config_.expert_para_size = 1;
+    model_config_.expert_world_size = 1;
     model_config_.moe_config.num_experts = 4;
     model_config_.hidden_units = 128;
     model_config_.quant_config.bits = 4;  // fake bits

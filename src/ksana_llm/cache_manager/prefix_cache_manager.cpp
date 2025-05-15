@@ -490,25 +490,31 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   }
 
   // I donot want to check req block size here, because caller should guard this.
-  if (req_block_ids[0].empty()) {
+  const size_t req_block_num = req_block_ids[0].size();
+  if (req_block_num == 0) {
     cached_request->req_state = RequestState::REQUEST_STATE_RUNNING;
+  }
 
-    for (size_t i = 0; i < cached_request->cached_blocks.size(); ++i) {
-      PrefixCachedBlock* cb = cached_request->cached_blocks[i];
+  // The prefix cache may be invalid. Refer to cached_request for the authoritative data and clean up the invalid parts.
+  for (auto& req_block_ids_tp : req_block_ids) {
+    req_block_ids_tp.resize(std::min(req_block_ids_tp.size(), cached_request->cached_blocks.size()));
+  }
 
-      // Fill prefix memory blocks.
-      for (size_t j = 0; j < block_device_num_; ++j) {
-        req_block_ids[j].push_back(cb->memory_block_ids[j]);
-      }
+  for (size_t i = req_block_num; i < cached_request->cached_blocks.size(); ++i) {
+    PrefixCachedBlock* cb = cached_request->cached_blocks[i];
 
-      // Not reusable if no request associated with it.
-      if (cb->active_requests.empty() && cb->inactive_requests.empty()) {
-        reusable_cached_blocks_.erase(cb);
-      }
-
-      // Associate request to prefill cached block.
-      cb->active_requests[req_id] = std::make_pair(i, cached_request);
+    // Fill prefix memory blocks.
+    for (size_t j = 0; j < block_device_num_; ++j) {
+      req_block_ids[j].push_back(cb->memory_block_ids[j]);
     }
+
+    // Not reusable if no request associated with it.
+    if (cb->active_requests.empty() && cb->inactive_requests.empty()) {
+      reusable_cached_blocks_.erase(cb);
+    }
+
+    // Associate request to prefill cached block.
+    cb->active_requests[req_id] = std::make_pair(i, cached_request);
   }
 
   // Try to allocate from free list.

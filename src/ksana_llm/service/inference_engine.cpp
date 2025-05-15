@@ -226,6 +226,10 @@ Status InferenceEngine::Initialize() {
   // Register to data hub.
   SetCacheManagers(cache_managers_);
 
+  if (!context_->IsStandalone()) {
+    distributed_coordinator_->Barrier();
+  }
+
   // Initialize tokenzier
   Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_instances_[0]->GetModelConfig().path);
 

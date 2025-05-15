@@ -537,6 +537,25 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   cache_manager->DestroyFinishedRequest(req_id_2);
   cache_manager->DestroyFinishedRequest(req_id_4);
+
+  // test: 1 block in req, 5 block in cache_manager, expcet fill 4 block and append 2 new block
+  constexpr int64_t req_id_6 = 6;
+  std::vector<std::vector<int>> req_block_ids_6(tensor_para_size);
+  for (auto& req_block_tp : req_block_ids_6) {
+    req_block_tp.resize(1);
+  }
+
+  cache_manager->cached_requests_[req_id_6] = std::make_unique<PrefixCachedRequest>();
+  for (size_t i = 0; i < 5; ++i) {
+    PrefixCachedBlock* block = new PrefixCachedBlock();
+    block->memory_block_ids.resize(tensor_para_size);
+    cache_manager->cached_requests_[req_id_6]->cached_blocks.emplace_back(block);
+  }
+
+  status = cache_manager->AllocateRequestBlocks(req_id_6, 2, req_block_ids_6);
+  for (auto& req_block_tp : req_block_ids_6) {
+    EXPECT_EQ(req_block_tp.size(), 7);
+  }
 }
 
 TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
