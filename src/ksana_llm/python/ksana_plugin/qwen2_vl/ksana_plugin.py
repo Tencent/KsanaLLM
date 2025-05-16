@@ -271,4 +271,11 @@ class KsanaPlugin:
                         if param in additional_params:
                             messages[i]["content"][j][param] = additional_params[param]
                     messages[i]["content"][j].pop("video_url")
+        
+        for message in messages:
+            if message['role'] == 'user' and 'content' in message:
+                multi_modal_elements = [elem for elem in message['content'] if elem['type'] != 'text']
+                text_elements = [elem for elem in message['content'] if elem['type'] == 'text']
+                # 重组列表：非text元素在前，text元素在后, 保证顺序与LLMPT服务一致
+                message['content'] = multi_modal_elements + text_elements
         return messages
