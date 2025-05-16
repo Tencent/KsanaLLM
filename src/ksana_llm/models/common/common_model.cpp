@@ -127,6 +127,9 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
   KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
 
   ModelCreationConfig model_creation_config;
+  model_creation_config.layernorm_config.layernorm_eps = model_config_.layernorm_eps;
+  model_creation_config.layernorm_config.activation_function = model_config_.activation_function;
+
   // Flash Attention requires the input shape to match the actual token length.
   // When dealing with prefix_cache or speculative decoding, it is necessary to
   // first fill in the missing parts
@@ -183,12 +186,23 @@ template <typename T>
 Status CommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext<T>& forwarding_context) {
   // Wait the computation of input_ids.
   StreamWaitEvent(context_->GetComputeStreams()[rank_], forwarding_context.model_input_->input_ids_event);
+  if (model_run_config_.emb_lookup_use_rotary_embedding_pos) {
+    StreamWaitEvent(context_->GetComputeStreams()[rank_], forwarding_context.model_input_->rotary_embedding_event);
+  }
 
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef(forwarding_context);
-  STATUS_CHECK_RETURN(emb_lookup_layer_->Forward(
-      {forwarding_context.model_input_->input_ids, forwarding_context.model_input_->input_offset_uint64_tensor,
-       forwarding_context.model_input_->input_prefix_uint64_tensor, embedding_weight},
-      residual_buffer));
+  if (model_run_config_.emb_lookup_use_rotary_embedding_pos) {
+    STATUS_CHECK_RETURN(emb_lookup_layer_->Forward(
+        {forwarding_context.model_input_->input_ids, forwarding_context.model_input_->input_offset_uint64_tensor,
+         forwarding_context.model_input_->input_prefix_uint64_tensor, embedding_weight,
+         forwarding_context.model_input_->dp_rotary_embedding_pos},
+        residual_buffer));
+  } else {
+    STATUS_CHECK_RETURN(emb_lookup_layer_->Forward(
+        {forwarding_context.model_input_->input_ids, forwarding_context.model_input_->input_offset_uint64_tensor,
+         forwarding_context.model_input_->input_prefix_uint64_tensor, embedding_weight},
+        residual_buffer));
+  }
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
@@ -461,7 +475,6 @@ Status CommonModel<T>::LookupEmbedding(ForwardingContext<T>& forwarding_context,
                                  forwarding_context.model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
                                 residual_buffer);
   }
-
   return Status();
 }
 

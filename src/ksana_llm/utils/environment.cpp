@@ -224,14 +224,15 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
 
     // InternLM2 use InternLM2RotaryEmbedding
     // It modifies the initialization method of "base" based on the "dynamic" approach.
-    if (model_config.type == "internlm2" || model_config.type == "internlmxcomposer2") {
-      model_config.rope_scaling_factor_config.type = "internlm2_dynamic";
+    if (model_config.type == "internlm2" ||
+          model_config.type == "internlmxcomposer2" ||
+          model_config.type == "internvl_chat") {
       KLLM_LOG_DEBUG << "InternLM2 Model use InternLM2RotaryEmbedding";
+      model_config.rope_scaling_factor_config.type = "internlm2_dynamic";
     }
   }
 
   model_config.max_token_num = static_cast<int>(derived_max_model_len);
-  KLLM_LOG_DEBUG << "Model Max Token Num = " << model_config.max_token_num;
 }
 
 void UpdateEndIdFromGeneration(const std::string &model_dir, ModelConfig &model_config) {
@@ -790,12 +791,27 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
 
     model_config.weight_data_type = GetModelDataType(config_json, model_config);
     model_config.type = config_json.at("model_type");
+    auto architectures = config_json.at("architectures");
+
     if (model_config.type == "internlm2") {
-      auto architectures = config_json.at("architectures");
       if (std::find(architectures.begin(), architectures.end(), "InternLMXComposer2ForCausalLM") !=
           architectures.end()) {
         model_config.type = "internlmxcomposer2";
         KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
+      }
+    }
+
+    if (model_config.type == "internvl_chat") {
+      if (std::find(architectures.begin(), architectures.end(), "InternVLChatModel") !=
+          architectures.end()) {
+          auto llm_architectures = config_json.at("llm_config").at("architectures");
+          if (std::find(llm_architectures.begin(), llm_architectures.end(), "Qwen2ForCausalLM") !=
+              llm_architectures.end()) {
+            // internvl_qwen2 shares the same model architecture as qwen2
+            // but different weight name from model.safetensors
+            model_config.type = "internvl_qwen2";
+            KLLM_LOG_INFO << "model type changed from internlm2 to internvl_qwen2";
+          }
       }
     }
 
@@ -821,8 +837,12 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     } else if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
       PrepareDeepSeekV3Attributes(config_json, model_config);
     } else {
+      if (config_json.at("model_type") == "internvl_chat") {
+        config_json = config_json.at("llm_config");
+      }
       PrepareCommonModelAttributes(config_json, model_config);
     }
+
     ParseModelMaxLength(config_json, model_config);
     ParseModelQuantConfig(config_json, model_config, yaml_weight_quant_method_, yaml_gptq_backend_);
 

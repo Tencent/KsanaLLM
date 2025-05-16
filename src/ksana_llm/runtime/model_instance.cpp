@@ -24,6 +24,10 @@
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
+#include "ksana_llm/models/internlm2/internlm_model.h"
+#include "ksana_llm/models/internlmxcomposer2/internlmxcomposer2_model.h"
+#include "ksana_llm/models/gpt/gpt_model.h"
+
 namespace ksana_llm {
 
 // Create the object and return a shared pointer.
@@ -81,13 +85,23 @@ void ModelInstance::Load() {
   } else if (unified_model_type.find("chatglm") != std::string::npos) {
     type = "chatglm";
     CreateModelInstance<ChatglmModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
-  } else if (unified_model_type.find("mixtral") != std::string::npos) {
-    type = "mixtral";
-    CreateModelInstance<MixtralModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("gpt") != std::string::npos ||
+             unified_model_type.find("fairseq-transformer") != std::string::npos) {
+    CreateModelInstance<GptModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("internlm2") != std::string::npos ||
+             unified_model_type.find("internvl_chat") != std::string::npos) {
+    type = "internlm2";
+    CreateModelInstance<Internlm2Model>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("internlmxcomposer2") != std::string::npos) {
+    type = "internlm2";
+    CreateModelInstance<InternlmxComposer2Model>(unified_model_type, model_config_,
+                                                 context_, models_, weight_instance_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     type = "hunyuan";
     CreateModelInstance<HunyuanLargeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
-
+  } else if (unified_model_type.find("mixtral") != std::string::npos) {
+    type = "mixtral";
+    CreateModelInstance<MixtralModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("deepseek_v3") != std::string::npos ||
              unified_model_type.find("deepseek_v2") != std::string::npos) {
     type = "deepseek_v3";

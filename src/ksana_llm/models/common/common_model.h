@@ -61,6 +61,9 @@ struct ModelRunConfig {
 
   // If prepare return hidden states
   bool return_hidden_states = false;
+
+  // If use rotary_embedding_pos for embedding lookup
+  bool emb_lookup_use_rotary_embedding_pos = false;
 };
 
 // A common implement of transformer based model.

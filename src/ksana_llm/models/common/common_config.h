@@ -27,7 +27,13 @@ inline void PrepareCommonModelAttributes(const nlohmann::json &config_json, Mode
   } else {
     model_config.end_ids = std::vector<uint32_t>{static_cast<unsigned int>(config_json.value("eos_token_id", 2))};
   }
-  model_config.pad_id = config_json.value("pad_token_id", 0);
+
+  if (config_json.contains("pad_token_id") && config_json.at("pad_token_id").is_null()) {
+    model_config.pad_id = 0;
+  } else {
+    model_config.pad_id = config_json.value("pad_token_id", 0);
+  }
+
   model_config.max_position_embeddings = config_json.value("max_position_embeddings", 2048);
   if (!config_json.contains("tie_word_embeddings")) {
     model_config.exist_tie_embeddings_param = false;

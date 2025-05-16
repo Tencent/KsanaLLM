@@ -341,6 +341,7 @@ TEST_F(EnvironmentTest, ConnectorConfigInitialization) {
       if (config_json.is_open()) {
         // 创建一个最小化的配置JSON
         config_json << "{\n";
+        config_json << "  \"architectures\": [\"LlamaForCausalLM\"],\n";
         config_json << "  \"model_type\": \"llama\",\n";
         config_json << "  \"torch_dtype\": \"float16\",\n";
         config_json << "  \"vocab_size\": 32000,\n";

@@ -9,9 +9,13 @@
 namespace ksana_llm {
 
 template <typename T>
-Add<T>::Add(const LayerCreationContext<T>& creation_context) {
+Add<T>::Add(const LayerCreationContext<T>& creation_context, const std::string& weight_name) {
   add_layer_ = std::make_shared<AddLayer<T>>();
   add_layer_->Init({}, creation_context.context, creation_context.rank);
+  if (weight_name != "") {
+    weight_ = creation_context.base_weight->GetModelWeights(weight_name);
+    with_weight_ = true;
+  }
 }
 
 template <typename T>
@@ -20,6 +24,12 @@ Add<T>::~Add() {}
 template <typename T>
 Status Add<T>::Forward(Tensor A, Tensor B, std::vector<Tensor>& output_tensors) {
   STATUS_CHECK_RETURN(add_layer_->Forward({A, B}, output_tensors));
+  return Status();
+}
+
+template <typename T>
+Status Add<T>::Forward(Tensor A, std::vector<Tensor>& output_tensors) {
+  STATUS_CHECK_RETURN(add_layer_->Forward({A, weight_}, output_tensors));
   return Status();
 }
 

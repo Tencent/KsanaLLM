@@ -249,7 +249,6 @@ class FakeMultiHeadAttentionWeight : public FakeWeight {
     if (add_qkv_bias_) {
       CreateWeight(layer_prefix + ".self_attn.query_key_value.bias", {1, head_dim * total_head_num}, dtype, location);
     }
-
     // attn_o_proj_
     CreateWeight(layer_prefix + ".self_attn.o_proj.weight", {head_dim * total_head_num, hidden_size}, dtype, location);
   }
@@ -325,6 +324,37 @@ class FakeMoeLayersWeight : public FakeWeight {
   bool use_shared_moe_;
 };
 
+class FakeGptBaseBiasLayersWeight : public FakeWeight {
+ public:
+  FakeGptBaseBiasLayersWeight(const ModelConfig& model_config, int rank,
+                       FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(rank, value_initializer) {
+    DataType dtype = model_config.weight_data_type;
+    MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
+    KLLM_CHECK_WITH_INFO(model_config.tensor_para_size == 1,
+                         fmt::format("only tensor_para_size == 1 supported, given {}", model_config.tensor_para_size));
+    CreateWeight("model.embed_positions.weight",
+      {model_config.max_token_num, model_config.hidden_units}, dtype, location);
+    for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+      std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+      // input_layernorm bias
+      CreateWeight(layer_prefix + ".input_layernorm.bias", {model_config.hidden_units}, dtype, location);
+      // post_attention_layernorm bias
+      CreateWeight(layer_prefix + ".post_attention_layernorm.bias", {model_config.hidden_units}, dtype, location);
+      // attn proj bias
+      CreateWeight(layer_prefix + ".self_attn.o_proj.bias", {model_config.hidden_units}, dtype, location);
+      // mlp gate bias add
+      CreateWeight(layer_prefix + ".mlp.gate_proj.bias", {4* model_config.hidden_units}, dtype, location);
+      // mlp down bias add
+      CreateWeight(layer_prefix + ".mlp.down_proj.bias", {model_config.hidden_units}, dtype, location);
+      // query_key_value bias add
+      size_t head_dim = (size_t)model_config.hidden_units / (size_t)model_config.head_num;
+      size_t total_head_num = (size_t)model_config.head_num;
+      CreateWeight(layer_prefix + ".self_attn.query_key_value.bias", {head_dim * total_head_num}, dtype, location);
+    }
+  }
+};
+
 class FakeSimpleWeight : public FakeWeight {
  public:
   FakeSimpleWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
@@ -338,6 +368,23 @@ class FakeSimpleWeight : public FakeWeight {
     MergeWeight(base_weight);
     MergeWeight(mha_weight);
     MergeWeight(mlp_weight);
+  }
+};
+
+class FakeGptSimpleWeight : public FakeWeight {
+ public:
+  FakeGptSimpleWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
+                   FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(rank, value_initializer) {
+    auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, rank, value_initializer);
+    auto bias_weight = std::make_shared<FakeGptBaseBiasLayersWeight>(model_config, rank, value_initializer);
+    auto mha_weight =
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, value_initializer);
+    auto mlp_weight = std::make_shared<FakeTwoLayeredFFNWeight>(model_config, rank, value_initializer);
+    MergeWeight(base_weight);
+    MergeWeight(mha_weight);
+    MergeWeight(mlp_weight);
+    MergeWeight(bias_weight);
   }
 };
 

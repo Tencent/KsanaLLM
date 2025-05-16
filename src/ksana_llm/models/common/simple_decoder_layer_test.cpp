@@ -11,6 +11,9 @@
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
+#include "ksana_llm/models/internlmxcomposer2/internlmxcomposer2_model.h"
+#include "ksana_llm/models/internlm2/internlm_model.h"
+#include "ksana_llm/models/gpt/gpt_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
@@ -33,6 +36,9 @@ const char QWEN_MODEL_NAME[] = "qwen";
 const char QWEN2VL_MODEL_NAME[] = "qwen2vl";
 const char QWEN2MOE_MODEL_NAME[] = "qwen2moe";
 const char MIXTRAL_MODEL_NAME[] = "mixtral";
+const char INTERNLM2_MODEL_NAME[] = "internlm2";
+const char INTERNLMXCOMPOSER_MODEL_NAME[] = "internlmxcomposer2";
+const char GPT_MODEL_NAME[] = "gpt";
 
 class TestThresholds {
  public:
@@ -232,7 +238,6 @@ class FakeTinyWeightTest : public testing::Test {
     auto multi_req_hidden_stat = GetLastHiddenState(prefill_output_data, hidden_state_len);
     dist = CalculateCosineDist(prefill_hidden_stat, multi_req_hidden_stat);
     EXPECT_LT(std::abs(dist), thresholds.GetReqsDistThresh());
-    KLLM_LOG_DEBUG << log_prefix << "multi prefill req dist=" << dist;
 
     // Only test result is in range [0, vocab_size)
     std::vector<int> sampling_result_tokens = {1};
@@ -297,6 +302,41 @@ class FakeTinyWeightTest : public testing::Test {
                                      model_test_config.use_shared_moe, &default_weight_initializer);
     TestModelInferfaceForward<ModelType, weight_data_type>(llama_weight, prefill_hidden_state_baseline,
                                                            decode_hidden_state_baseline, thresholds);
+  }
+
+  /**
+   * Tests for Gpt model specifically 
+   * Gpt model produces overflow in fp16/fp8 in prefill flash-attention output
+   * It causes result to be all Nan
+   * So we test Gpt model separately and only assert on the prefill output result as for now
+   */
+  template <template <class> class ModelType, typename WeightType>
+  void DoGptForwardTest(const ModelTestConfig &model_test_config) {
+#ifdef ENABLE_ACL
+    GTEST_SKIP_("ACL not support this test temporary.");
+#endif
+    model_config.is_quant = false;
+    model_config.weight_data_type = TYPE_FP16;
+    model_config.quant_config.method = QUANT_NONE;
+    KLLM_LOG_INFO << "Test TYPE_FP16 weight_data_type forward.";
+    DefaultWeightValueInitializer default_weight_initializer;
+    std::shared_ptr<BaseWeight> gpt_weight =
+        std::make_shared<WeightType>(model_config, rank_, model_test_config.add_qkv_bias,
+                                     model_test_config.use_shared_moe, &default_weight_initializer);
+    std::shared_ptr<ModelInterface<float16>> gpt = std::make_shared<Gpt<float16>>();
+    std::shared_ptr<FakeModel<float16>> fake_model = std::make_shared<FakeModel<float16>>(
+      gpt, context_, rank_, model_config, pipeline_config_, gpt_weight, false);
+    // ContextDecode
+    ForwardRequest forward;
+    std::vector<int> input_ids = {233, 1681};
+    ForwardRequestBuilderForTest request_builder(model_config, cache_manager_);
+    request_builder.CreateForwardRequest(1, forward, input_ids);
+    std::vector<ForwardRequest> forward_reqs = {forward};
+    EXPECT_TRUE(fake_model->Forward(forward_reqs).OK());
+    std::vector<float> prefill_output_data;
+    fake_model->GetOutputToCPU(prefill_output_data);
+    int hidden_state_len = model_config.head_num * model_config.size_per_head;
+    EXPECT_EQ(prefill_output_data.size(), input_ids.size() * hidden_state_len);
   }
 
   template <template <class> class ModelType, typename WeightType>
@@ -372,6 +412,16 @@ class FakeVLModelTest : public FakeTinyWeightTest {
   FakeVLModelTest() : FakeTinyWeightTest("vl_model_config.json") {}
 };
 
+class FakeInternLmXComposerSimpleModelTest : public FakeTinyWeightTest {
+ public:
+  FakeInternLmXComposerSimpleModelTest() : FakeTinyWeightTest("internlmxcomposer_model_config.json") {}
+};
+
+class FakeGptSimpleModelTest : public FakeTinyWeightTest {
+ public:
+  FakeGptSimpleModelTest() : FakeTinyWeightTest("gpt_model_config.json") {}
+};
+
 TEST_F(FakeSimpleModelTest, ForwardTest) {
   InitModelOutputBaseline();
   TestThresholds thresholds(1e-5, 0.004, 0.004, 0.9, 0.9);
@@ -398,6 +448,11 @@ TEST_F(FakeSimpleModelTest, ForwardTest) {
   simple_test_config.add_qkv_bias = true;
   DoForwardTest<Qwen, FakeSimpleWeight>(simple_test_config, model_hidden_stat_baselines[QWEN_MODEL_NAME][0],
                                         model_hidden_stat_baselines[QWEN_MODEL_NAME][1], thresholds);
+
+  // Test Internlm
+  simple_test_config.add_qkv_bias = false;
+  DoForwardTest<Internlm2, FakeSimpleWeight>(simple_test_config, model_hidden_stat_baselines[INTERNLM2_MODEL_NAME][0],
+                                        model_hidden_stat_baselines[INTERNLM2_MODEL_NAME][1], thresholds);
 }
 
 TEST_F(FakeVLModelTest, ForwardVLTest) {
@@ -432,6 +487,26 @@ TEST_F(FakeMoeModelTest, ForwardMoeTest) {
   moe_test_config.use_shared_moe = false;
   DoForwardTest<Mixtral, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[MIXTRAL_MODEL_NAME][0],
                                         model_hidden_stat_baselines[MIXTRAL_MODEL_NAME][1], thresholds);
+}
+
+TEST_F(FakeInternLmXComposerSimpleModelTest, ForwardTest) {
+  InitModelOutputBaseline();
+  TestThresholds thresholds(1.2e-4, 0.004, 0.004, 0.9, 0.9);
+
+  // Simple model test all data types
+  ModelTestConfig simple_test_config;
+  simple_test_config.test_fp8 = true;
+
+  // Test InternlmXComposer2
+  simple_test_config.add_qkv_bias = false;
+  DoForwardTest<InternlmxComposer2, FakeSimpleWeight>(simple_test_config,
+      model_hidden_stat_baselines[INTERNLMXCOMPOSER_MODEL_NAME][0],
+      model_hidden_stat_baselines[INTERNLMXCOMPOSER_MODEL_NAME][1], thresholds);
+}
+
+TEST_F(FakeGptSimpleModelTest, ForwardGptTest) {
+  ModelTestConfig model_test_config;
+  DoGptForwardTest<Gpt, FakeGptSimpleWeight>(model_test_config);
 }
 
 void InitModelOutputBaseline() {
@@ -618,4 +693,59 @@ void InitModelOutputBaseline() {
       0.353760f, 0.368408f,  0.360352f, 0.402100f, 0.388916f, 0.424805f,  0.410400f, 0.394287f, 0.422119f, 0.442871f,
       0.457764f, 0.482422f,  0.514648f, 0.477051f, 0.517090f, 0.543457f,  0.543945f, 0.547852f, 0.554199f, 0.554688f,
       0.543945f, 0.563965f,  0.584961f, 0.554199f, 0.579590f, 0.594238f,  0.604492f, 0.620605f};
+  model_hidden_stat_baselines[INTERNLM2_MODEL_NAME] = dummy_baseline;
+  model_hidden_stat_baselines[INTERNLM2_MODEL_NAME][0] = {1.67188f, 1.69531f, 1.70312f, 1.71875f, 1.73438f, 1.72656f,
+      1.76562f, 1.78906f, 1.75f, 1.82031f, 1.78125f, 1.80469f, 1.84375f, 1.8125f, 1.78125f, 1.86719f, 1.91406f,
+      1.84375f, 1.89062f, 1.86719f, 1.85156f, 1.86719f, 1.86719f, 1.91406f, 1.9375f, 1.92969f, 1.91406f, 1.94531f,
+      1.89844f, 1.92969f, 1.96094f, 2.01562f, 2.0f, 2.0f, 2.01562f, 2.03125f, 2.04688f, 2.07812f, 2.07812f, 2.10938f,
+      2.07812f, 2.0625f, 2.01562f, 2.07812f, 2.15625f, 2.125f, 2.14062f, 2.15625f, 2.15625f, 2.20312f, 2.23438f,
+      2.1875f, 2.20312f, 2.23438f, 2.21875f, 2.25f, 2.25f, 2.26562f, 2.28125f, 2.32812f, 2.25f, 2.29688f, 2.29688f,
+      2.32812f, 1.69531f, 1.75f, 1.71875f, 1.77344f, 1.73438f, 1.72656f, 1.76562f, 1.76562f, 1.75781f, 1.79688f,
+      1.82031f, 1.78125f, 1.82812f, 1.85938f, 1.80469f, 1.82812f, 1.85156f, 1.85938f, 1.82812f, 1.875f, 1.91406f,
+      1.90625f, 1.875f, 1.94531f, 1.92969f, 1.91406f, 1.88281f, 1.92188f, 1.92188f, 1.99219f, 1.97656f, 1.98438f,
+      1.97656f, 2.03125f, 1.96094f, 2.03125f, 2.0625f, 2.03125f, 2.09375f, 2.09375f, 2.09375f, 2.09375f, 2.09375f,
+      2.10938f, 2.10938f, 2.125f, 2.10938f, 2.10938f, 2.15625f, 2.10938f, 2.17188f, 2.15625f, 2.17188f, 2.26562f,
+      2.26562f, 2.21875f, 2.28125f, 2.23438f, 2.26562f, 2.25f, 2.29688f, 2.3125f, 2.28125f, 2.26562f};
+  model_hidden_stat_baselines[INTERNLM2_MODEL_NAME][1] = {0.0f, 0.00933838f, 0.0153809f, 0.0610352f, 0.0556641f,
+      0.0544434f, 0.0708008f, 0.0917969f, 0.0947266f, 0.145508f, 0.0888672f, 0.119629f, 0.164062f, 0.150391f,
+      0.113281f, 0.178711f, 0.204102f, 0.163086f, 0.189453f, 0.174805f, 0.147461f, 0.204102f, 0.203125f, 0.212891f,
+      0.271484f, 0.251953f, 0.253906f, 0.269531f, 0.279297f, 0.269531f, 0.291016f, 0.328125f, 0.330078f, 0.333984f,
+      0.357422f, 0.345703f, 0.384766f, 0.431641f, 0.375f, 0.408203f, 0.404297f, 0.373047f, 0.384766f, 0.412109f,
+      0.472656f, 0.488281f, 0.462891f, 0.460938f, 0.488281f, 0.523438f, 0.535156f, 0.535156f, 0.527344f, 0.542969f,
+      0.554688f, 0.585938f, 0.558594f, 0.582031f, 0.601562f, 0.664062f, 0.5625f, 0.601562f, 0.632812f, 0.644531f,
+      0.0212402f, 0.03125f, 0.0625f, 0.0830078f, 0.0539551f, 0.036377f, 0.0512695f, 0.0893555f, 0.113281f, 0.11084f,
+      0.120117f, 0.119629f, 0.141602f, 0.170898f, 0.133789f, 0.154297f, 0.157227f, 0.207031f, 0.169922f, 0.176758f,
+      0.21582f, 0.236328f, 0.207031f, 0.228516f, 0.232422f, 0.244141f, 0.21875f, 0.257812f, 0.235352f, 0.322266f,
+      0.285156f, 0.283203f, 0.302734f, 0.357422f, 0.291016f, 0.355469f, 0.384766f, 0.365234f, 0.404297f, 0.429688f,
+      0.380859f, 0.402344f, 0.398438f, 0.441406f, 0.453125f, 0.455078f, 0.433594f, 0.412109f, 0.496094f, 0.458984f,
+      0.488281f, 0.472656f, 0.511719f, 0.574219f, 0.578125f, 0.554688f, 0.617188f, 0.578125f, 0.570312f, 0.570312f,
+      0.628906f, 0.628906f, 0.609375f, 0.585938f};
+  model_hidden_stat_baselines[INTERNLMXCOMPOSER_MODEL_NAME] = dummy_baseline;
+  model_hidden_stat_baselines[INTERNLMXCOMPOSER_MODEL_NAME][0] = {1.67188f, 1.69531f, 1.70312f, 1.71875f,
+      1.73438f, 1.72656f, 1.76562f, 1.78906f, 1.75f, 1.82031f, 1.78125f, 1.80469f, 1.84375f, 1.8125f, 1.78125f,
+      1.86719f, 1.91406f, 1.84375f, 1.89062f, 1.86719f, 1.85156f, 1.86719f, 1.86719f, 1.91406f, 1.9375f,
+      1.92969f, 1.91406f, 1.94531f, 1.89844f, 1.92969f, 1.96094f, 2.01562f, 2.0f, 2.0f, 2.01562f, 2.03125f, 2.04688f,
+      2.07812f, 2.07812f, 2.10938f, 2.07812f, 2.0625f, 2.01562f, 2.07812f, 2.15625f, 2.125f, 2.14062f, 2.15625f,
+      2.15625f, 2.20312f, 2.23438f, 2.1875f, 2.20312f, 2.23438f, 2.21875f, 2.25f, 2.25f, 2.26562f, 2.28125f,
+      2.32812f, 2.25f, 2.29688f, 2.29688f, 2.32812f, 1.69531f, 1.75f, 1.71875f, 1.77344f, 1.73438f, 1.72656f,
+      1.76562f, 1.76562f, 1.75781f, 1.79688f, 1.82031f, 1.78125f, 1.82812f, 1.85938f, 1.80469f, 1.82812f,
+      1.85156f, 1.85938f, 1.82812f, 1.875f, 1.91406f, 1.90625f, 1.875f, 1.94531f, 1.92969f, 1.91406f, 1.88281f,
+      1.92188f, 1.92188f, 1.99219f, 1.97656f, 1.98438f, 1.97656f, 2.03125f, 1.96094f, 2.03125f, 2.0625f, 2.03125f,
+      2.09375f, 2.09375f, 2.09375f, 2.09375f, 2.09375f, 2.10938f, 2.10938f, 2.125f, 2.10938f, 2.10938f, 2.15625f,
+      2.10938f, 2.17188f, 2.15625f, 2.17188f, 2.26562f, 2.26562f, 2.21875f, 2.28125f, 2.23438f, 2.26562f, 2.25f,
+      2.29688f, 2.3125f, 2.28125f, 2.26562f};
+  model_hidden_stat_baselines[INTERNLMXCOMPOSER_MODEL_NAME][1] = {-0.00219727f, 0.00747681f, 0.0127563f, 0.0639648f,
+      0.0576172f, 0.052002f, 0.0693359f, 0.0922852f, 0.0957031f, 0.149414f, 0.0859375f, 0.121094f, 0.165039f,
+      0.150391f, 0.117188f, 0.175781f, 0.207031f, 0.165039f, 0.191406f, 0.173828f, 0.148438f, 0.206055f, 0.203125f,
+      0.211914f, 0.271484f, 0.25f, 0.257812f, 0.269531f, 0.28125f, 0.271484f, 0.287109f, 0.330078f, 0.330078f,
+      0.335938f, 0.355469f, 0.349609f, 0.382812f, 0.4375f, 0.373047f, 0.408203f, 0.398438f, 0.375f, 0.386719f,
+      0.410156f, 0.472656f, 0.486328f, 0.462891f, 0.460938f, 0.486328f, 0.519531f, 0.53125f, 0.53125f, 0.53125f,
+      0.546875f, 0.550781f, 0.582031f, 0.558594f, 0.582031f, 0.601562f, 0.664062f, 0.5625f, 0.601562f, 0.632812f,
+      0.644531f, 0.0216064f, 0.0334473f, 0.0620117f, 0.0805664f, 0.0551758f, 0.0371094f, 0.0505371f, 0.0874023f,
+      0.114258f, 0.11084f, 0.119629f, 0.121094f, 0.140625f, 0.171875f, 0.131836f, 0.15332f, 0.157227f, 0.208008f,
+      0.167969f, 0.173828f, 0.216797f, 0.239258f, 0.206055f, 0.226562f, 0.233398f, 0.242188f, 0.222656f, 0.257812f,
+      0.231445f, 0.322266f, 0.287109f, 0.28125f, 0.302734f, 0.359375f, 0.285156f, 0.353516f, 0.384766f, 0.363281f,
+      0.402344f, 0.425781f, 0.378906f, 0.402344f, 0.396484f, 0.443359f, 0.451172f, 0.458984f, 0.433594f, 0.414062f,
+      0.496094f, 0.455078f, 0.480469f, 0.472656f, 0.511719f, 0.570312f, 0.578125f, 0.550781f, 0.609375f, 0.574219f,
+      0.574219f, 0.570312f, 0.628906f, 0.628906f, 0.609375f, 0.585938f};
 }

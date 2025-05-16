@@ -25,6 +25,7 @@ class EngineArgs:
     ssl_certfile: Optional[str] = None
     root_path: Optional[str] = None
     tokenization: Optional[Dict[str, Dict[str, bool]]] = None
+    multi_modal_vit_model_type: Optional[str] = None
 
     @classmethod
     def from_config_file(cls, config_file: str) -> "EngineArgs":
@@ -71,10 +72,28 @@ class EngineArgs:
         if model_type == "qwen" and "visual" in model_config:
             model_type = "qwen_vl"
 
-        # Adjust the model type for internlmxcomposer2
-        if model_type == "internlm2" \
-            and "InternLMXComposer2ForCausalLM" in model_config["architectures"]:
-            model_type = "internlmxcomposer2"
+        # Adjust model type for internlmxcomposer2 and internvl_chat
+        def determine_model_and_vit_model_type(model_type: str, model_config: dict) -> tuple:
+            """根据模型配置确定模型类型和视觉模型类型"""
+            vit_model_type = None
+            if model_type == "internlm2" \
+                and "InternLMXComposer2ForCausalLM" in model_config["architectures"]:
+                model_type = "internlmxcomposer2"
+            elif model_type == "internvl_chat":
+                if model_config['template'] == "internvl2_5":
+                    print(f'current model type is: InternVL2_5')
+                    vit_model_type = "InternVL2_5"
+                elif model_config['template'] == "internlm2-chat":
+                    print(f'current model type is: InternVL2')
+                    vit_model_type = "InternVL2"
+                else:
+                    raise ValueError(f'current model type is not supported: {model_config["template"]}')
+            return model_type, vit_model_type
+
+        model_type, vit_model_type = determine_model_and_vit_model_type(model_type, model_config)
+        multi_modal_vit_model_type = (
+            vit_model_type
+        )
 
         # Initialize EngineArgs with default values from the config file
         return cls(
@@ -88,6 +107,7 @@ class EngineArgs:
             access_log=True,
             plugin_model_enable_trt=plugin_model_enable_trt,
             plugin_thread_pool_size=plugin_thread_pool_size,
+            multi_modal_vit_model_type=multi_modal_vit_model_type
         )
 
     @classmethod

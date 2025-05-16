@@ -148,13 +148,13 @@ class KsanaLLMEngine:
         """Create an instance from EngineArgs."""
         if args.config_file is None:
             raise ValueError("config_file is required.")
-
         plugin_config = PluginConfig(
             model_dir=args.model_dir,
             config_file=args.config_file,
             plugin_name=args.model_type,
             enable_trt=args.plugin_model_enable_trt,
             thread_pool_size=args.plugin_thread_pool_size,
+            vit_model_type=args.multi_modal_vit_model_type
         )
 
         endpoint_config = EndpointConfig(
