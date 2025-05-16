@@ -10,194 +10,22 @@ monitoring compute nodes in the router service.
 
 import logging
 from datetime import datetime
-from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Path
-from pydantic import BaseModel
 
 from config import settings
 from db import db
-from models import NodeInfo
+from models import NodeInfo, RegisterNodeRequest, HeartbeatRequest
+from models import (
+    RegisterCommIDRequest,
+    SimpleNodeResponse,
+    HeartbeatResponse,
+    NodeResponse,
+)
+
 
 # Configure logging
 logger = logging.getLogger("comm_coordinator")
-
-
-# Request and response models
-class DeviceInfoRequest(BaseModel):
-    """Device information request.
-
-    Attributes:
-        local_rank: Local rank of the device.
-        device_id: Device ID.
-        memory_mb: Memory size in MB (optional).
-        model: Device model name (optional).
-    """
-
-    local_rank: int
-    device_id: int
-    memory_mb: Optional[int] = None
-    model: Optional[str] = None
-
-
-class RegisterNodeRequest(BaseModel):
-    """Register node request model.
-
-    Attributes:
-        host_address: Host address of the node.
-        cluster_name: Name of the cluster (optional).
-        group_name: Name of the group.
-        group_role: Role of the group ("prefill" or "decode").
-        node_rank: Rank of the node within the group.
-        hostname: Hostname (optional).
-        device: Device information (optional).
-        device_count: Number of devices (optional).
-        job_id: Job ID (optional).
-        start_time: Start time (optional).
-        comm_id: Communication ID (optional).
-    """
-
-    host_address: str
-    cluster_name: Optional[str] = None
-    group_name: str
-    group_role: str  # "prefill" or "decode"
-    node_rank: int
-    hostname: Optional[str] = None
-    device: Optional[str] = None  # Can be a string like "A10"
-    device_count: Optional[int] = None
-    job_id: Optional[str] = None
-    start_time: Optional[str] = None
-    comm_id: Optional[str] = None
-
-
-class NodeResponse(BaseModel):
-    """Node information response model.
-
-    Attributes:
-        node_id: ID of the node.
-        hostname: Hostname.
-        host_address: Host address.
-        cluster_name: Name of the cluster.
-        group_name: Name of the group.
-        group_role: Role of the group.
-        node_rank: Rank of the node within the group.
-        device_count: Number of devices.
-        is_online: Whether the node is online.
-        last_heartbeat: Time of the last heartbeat.
-    """
-
-    node_id: str
-    hostname: str
-    host_address: str
-    cluster_name: str
-    group_name: str
-    group_role: str
-    node_rank: int
-    device_count: int
-    is_online: bool
-    last_heartbeat: datetime
-
-
-class SimpleNodeResponse(BaseModel):
-    """Simplified node response model.
-
-    Attributes:
-        node_id: ID of the node.
-        is_online: Whether the node is online.
-        last_heartbeat: Time of the last heartbeat.
-    """
-
-    node_id: str
-    is_online: bool
-    last_heartbeat: datetime
-
-
-class RankAssignment(BaseModel):
-    """Rank assignment model.
-
-    Attributes:
-        local_rank: Local rank.
-        global_rank: Global rank.
-    """
-
-    local_rank: int
-    global_rank: int
-
-
-class RankAssignmentData(BaseModel):
-    """Complete rank assignment data model.
-
-    Attributes:
-        assignments: List of rank assignments.
-        world_size: Size of the world (optional).
-    """
-
-    assignments: List[RankAssignment]
-    world_size: Optional[int] = None
-
-
-class HeartbeatRequest(BaseModel):
-    """Heartbeat request model.
-
-    Attributes:
-        node_id: ID of the node.
-    """
-
-    node_id: str
-
-
-class HeartbeatResponse(BaseModel):
-    """Heartbeat response model.
-
-    Attributes:
-        node_id: ID of the node.
-        node_name: Name of the node.
-        is_online: Whether the node is online.
-        group_ready: Whether the group is ready.
-        node_role: Role of the node.
-        timestamp: Current timestamp.
-        prefill_groups: Information about prefill groups.
-        decode_groups: Information about decode groups.
-        comm_groups: Information about communication groups.
-    """
-
-    node_id: str
-    node_name: str
-    is_online: bool
-    group_ready: bool
-    node_role: str
-    timestamp: datetime = datetime.now()
-    prefill_groups: Dict[str, Dict[str, str]] = {}
-    decode_groups: Dict[str, Dict[str, str]] = {}
-    comm_groups: Dict[str, str] = {}
-
-
-class RankAssignmentResponse(BaseModel):
-    """Rank assignment response model.
-
-    Attributes:
-        node_id: ID of the node.
-        assignments: List of rank assignments.
-        world_size: Size of the world (optional).
-    """
-
-    node_id: str
-    assignments: List[RankAssignment]
-    world_size: Optional[int] = None
-
-
-class RegisterCommIDRequest(BaseModel):
-    """Register Communication ID request model.
-
-    Attributes:
-        node_id: ID of the node.
-        comm_key: Communication key.
-        comm_id: Communication ID.
-    """
-
-    node_id: str
-    comm_key: str
-    comm_id: str
 
 
 # Create router
@@ -224,23 +52,43 @@ async def register_node(request: RegisterNodeRequest):
                 status_code=400, detail="Group role must be 'prefill' or 'decode'"
             )
 
-        # Handle hostname - if not provided, use IP address
-        hostname = request.hostname or request.host_address.replace(".", "-")
+        # Handle hostname - if not provided, use IP address from inference_addr
+        hostname = request.hostname or request.inference_addr.split(":")[0].replace(
+            ".", "-"
+        )
 
-        # Create node - removed comm_id related content
+        # Create node
         cluster_name = (
             request.cluster_name if request.cluster_name else settings.cluster_name
         )
 
+        if request.world_size < len(request.devices):
+            raise HTTPException(
+                status_code=400,
+                detail="World size must match the number of devices",
+            )
+
+        for device in request.devices:
+            if device.trans_rank is None:
+                role = 0
+                if request.group_role == "decode":
+                    role = 1
+                device.trans_rank = (
+                    role * request.world_size
+                    + request.node_rank * len(request.devices)
+                    + device.device_id
+                )
+
         node = NodeInfo(
             hostname=hostname,
-            host_address=request.host_address,
+            inference_addr=request.inference_addr,
+            coordinator_port=request.coordinator_port,
             cluster_name=cluster_name,
             group_name=request.group_name,
             group_role=request.group_role,
             node_rank=request.node_rank,
-            device=request.device,
-            device_count=request.device_count,
+            devices=request.devices,
+            world_size=request.world_size,
             job_id=request.job_id,
             start_time=request.start_time,
             last_heartbeat=datetime.now(),
@@ -331,14 +179,17 @@ async def get_node(node_id: str = Path(..., description="Node ID")):
     return NodeResponse(
         node_id=node.node_id,
         hostname=node.hostname,
-        host_address=node.host_address,
+        inference_addr=node.inference_addr,
         cluster_name=node.cluster_name,
         group_name=node.group_name,
         group_role=node.group_role,
         node_rank=node.node_rank,
-        device_count=node.device_count,
+        devices=node.devices,
         is_online=node.is_online,
         last_heartbeat=node.last_heartbeat,
+        job_id=node.job_id,
+        start_time=node.start_time,
+        world_size=node.world_size,
     )
 
 
@@ -374,7 +225,8 @@ async def register_comm_id(request: RegisterCommIDRequest):
 
     if node_info.node_rank != 0:
         raise HTTPException(
-            status_code=403, detail="Only rank 0 of prefill nodes can register Communication ID"
+            status_code=403,
+            detail="Only rank 0 of prefill nodes can register Communication ID",
         )
 
     if not request.comm_id:

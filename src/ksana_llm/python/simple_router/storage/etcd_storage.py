@@ -169,13 +169,14 @@ class EtcdStorage(StorageBackend):
                 node = NodeInfo(
                     node_id=node_id,
                     hostname=node_data.get("hostname", ""),
-                    host_address=node_data.get("host_address", ""),
+                    inference_addr=node_data.get("inference_addr", ""),
                     cluster_name=node_data.get("cluster_name", ""),
                     group_name=node_data.get("group_name", ""),
                     group_role=node_data.get("group_role", ""),
                     node_rank=node_data.get("node_rank", 0),
-                    device=node_data.get("device", ""),
-                    device_count=node_data.get("device_count", 0),
+                    devices=node_data.get("devices", []),
+                    world_size=node_data.get("world_size", 0),
+                    coordinator_port=node_data.get("coordinator_port", 0),
                     last_heartbeat=datetime.fromisoformat(
                         node_data.get("last_heartbeat", datetime.now().isoformat())
                     ),
@@ -275,13 +276,12 @@ class EtcdStorage(StorageBackend):
             node_dict = {
                 "node_id": node.node_id,
                 "hostname": node.hostname,
-                "host_address": node.host_address,
+                "inference_addr": node.inference_addr,
                 "cluster_name": node.cluster_name,
                 "group_name": node.group_name,
                 "group_role": node.group_role,
                 "node_rank": node.node_rank,
-                "device": node.device,
-                "device_count": node.device_count,
+                "devices": node.devices,
                 "last_heartbeat": node.last_heartbeat.isoformat(),
                 "is_online": node.is_online,
                 "comm_id": node.comm_id,

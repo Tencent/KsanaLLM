@@ -45,7 +45,7 @@ def get_available_nodes() -> Dict[str, List[str]]:
 
             for _, node in group.nodes.items():
                 if node.is_online and node.node_rank == 0:
-                    nodes["prefill"].append((group_name, f"{node.host_address}"))
+                    nodes["prefill"].append((group_name, f"{node.inference_addr}"))
 
         # Find decode nodes with node_rank=0
         for group_name, group in cluster.decode_groups.items():
@@ -54,12 +54,13 @@ def get_available_nodes() -> Dict[str, List[str]]:
 
             for _, node in group.nodes.items():
                 if node.is_online and node.node_rank == 0:
-                    nodes["decode"].append((group_name, f"{node.host_address}"))
+                    nodes["decode"].append((group_name, f"{node.inference_addr}"))
 
-    except Exception as e:    # pylint: disable=broad-except
+    except Exception as e:  # pylint: disable=broad-except
         logger.error(f"Error getting available nodes: {str(e)}")
 
     return nodes
+
 
 # Constants for stream processing
 DELIM = b"\0"  # Delimiter for separating chunks in the stream
@@ -138,7 +139,7 @@ async def generate(req: Request):
         decode_url = f"http://{decode[1]}/generate"
 
     logger.info(f"Routing to prefill: {prefill_url}, decode: {decode_url}")
-    
+
     headers = {
         "communication-pair": f"{prefill_name}_{decode_name}",
         "communication-id": str(uuid.uuid4()),
@@ -158,8 +159,12 @@ async def generate(req: Request):
             )
 
             # ------- 并发读取 -------
-            prod_task = asyncio.create_task(_drain_stream(prod_resp, q, only_first=True))
-            cons_task = asyncio.create_task(_drain_stream(cons_resp, q, only_first=False))
+            prod_task = asyncio.create_task(
+                _drain_stream(prod_resp, q, only_first=True)
+            )
+            cons_task = asyncio.create_task(
+                _drain_stream(cons_resp, q, only_first=False)
+            )
 
             # ◎ 这一步骤可以让 Producer 在发完首 token 后就被关闭
             async def _close_when_done(ctx, task):
@@ -172,7 +177,7 @@ async def generate(req: Request):
             closer2 = asyncio.create_task(_close_when_done(cons_ctx, cons_task))
 
             # ------- 把队列里的数据写给客户端 -------
-            still_running = 2        # 两条后台流
+            still_running = 2  # 两条后台流
             while still_running:
                 try:
                     token = await asyncio.wait_for(q.get(), timeout=0.1)

@@ -215,7 +215,7 @@ class CoordinatorDB:
         if node.node_id not in group.nodes:
             group.add_node(node)
 
-            # If this is the first node and a prefill Master node (rank 0), 
+            # If this is the first node and a prefill Master node (rank 0),
             # update all related comm group Communication IDs
             if node.group_role == "prefill" and node.node_rank == 0 and node.comm_id:
                 # Use the provided comm_id
@@ -230,7 +230,9 @@ class CoordinatorDB:
                     if comm_key in cluster.comm_groups:
                         # Update existing comm group Communication ID
                         cluster.comm_groups[comm_key].comm_id = node.comm_id
-                        logger.info(f"Updated Communication ID for comm group {comm_key}")
+                        logger.info(
+                            f"Updated Communication ID for comm group {comm_key}"
+                        )
                     else:
                         # Create new comm group
                         cluster.comm_groups[comm_key] = CommGroupPair(
@@ -238,7 +240,9 @@ class CoordinatorDB:
                             decode_group=decode_group_name,
                             comm_id=node.comm_id,
                         )
-                        logger.info(f"Created comm group {comm_key} and set Communication ID")
+                        logger.info(
+                            f"Created comm group {comm_key} and set Communication ID"
+                        )
         else:
             # Update existing node
             group.nodes[node.node_id] = node
@@ -387,24 +391,33 @@ class CoordinatorDB:
         self.requests_served += 1
         logger.info(f"Getting node heartbeat info: {node_id}")
 
-        # Find node
+        # Helper function to get online node addresses
+        def get_online_node_addresses(group):
+            addresses = []
+            for node in group.nodes.values():
+                if node.is_online:
+                    addresses.extend(
+                        {d.trans_rank: f"{d.device_ip}:{node.coordinator_port}"}
+                        for d in node.devices
+                    )
+            return addresses
+
+        # Find node mapping
         node_mapping = self.storage.get_node_map(node_id)
         if not node_mapping:
             return {}
 
         cluster_name, group_name, group_role = node_mapping
 
-        # Get cluster
+        # Get cluster, group, and node
         cluster = self.storage.get_cluster(cluster_name)
         if not cluster:
             return {}
 
-        # Get group
         group = cluster.get_group(group_name, group_role)
         if not group:
             return {}
 
-        # Get node
         node = group.nodes.get(node_id)
         if not node:
             return {}
@@ -413,90 +426,57 @@ class CoordinatorDB:
         minimal_response = {
             "node_id": node_id,
             "node_name": f"{node.group_name}_node_rank_{node.node_rank}",
-            "group_name": group.group_name,
             "is_online": node.is_online,
             "group_ready": group.is_ready,
             "node_role": node.group_role,
             "node_rank": node.node_rank,
             "timestamp": node.last_heartbeat.isoformat(),
+            "coordinator_port": node.coordinator_port,
+            "inference_addr": node.inference_addr,
         }
 
-        # Create new empty dictionaries
-        prefill_groups = {}
-        decode_groups = {}
-        comm_groups = {}
+        comm_group_to_address = {}
+        comm_group_to_id = {}
 
-        # Get node address
-        node_address = f"{node.host_address}"
+        # Get current group addresses
+        current_group = cluster.get_group(group_name, group_role)
+        if not current_group:
+            logger.warning(
+                f"Group {group_name} does not exist in cluster {cluster_name}"
+            )
+            return minimal_response
 
-        # Process visible groups based on role
-        if node.group_role == "prefill":  # prefill node
-            # Add current node's prefill group
-            own_group = {f"node_rank_{node.node_rank}": node_address}
-            prefill_groups[group_name] = own_group
+        current_addrs = get_online_node_addresses(current_group)
 
-            # Only add real and ready decode groups, don't create placeholders
-            for c_name, c_group in cluster.decode_groups.items():
-                if c_group.is_ready:
-                    c_nodes = {}
-                    for _, n in c_group.nodes.items():
-                        if n.is_online:
-                            node_key = f"node_rank_{n.node_rank}"
-                            address = f"{n.host_address}"
-                            c_nodes[node_key] = address
-                    # Only add decode group if it has online nodes
-                    if c_nodes:
-                        decode_groups[c_name] = c_nodes
+        # Determine target groups based on node role
+        target_groups = (
+            cluster.decode_groups.items()
+            if node.group_role == "prefill"
+            else cluster.prefill_groups.items()
+        )
 
-                        # Add comm group for this decode group
-                        comm_key = f"{group_name}_{c_name}"
-                        if comm_key in cluster.comm_groups:
-                            comm_groups[comm_key] = cluster.comm_groups[
-                                comm_key
-                            ].comm_id
-                        else:
-                            # If comm group doesn't exist, try to create it
-                            comm_id = self.register_uuid_for_comm_group(
-                                group_name, c_name, cluster_name
-                            )
-                            if comm_id:
-                                comm_groups[comm_key] = comm_id
-        else:  # decode node
-            # Add current decode group
-            own_group = {f"node_rank_{node.node_rank}": node_address}
-            decode_groups[group_name] = own_group
+        for target_group_name, target_group in target_groups:
+            if not target_group.is_ready:
+                continue
 
-            # Only add real and ready prefill groups, don't create placeholders
-            for p_name, p_group in cluster.prefill_groups.items():
-                if p_group.is_ready:
-                    p_nodes = {}
-                    for _, n in p_group.nodes.items():
-                        if n.is_online:
-                            node_key = f"node_rank_{n.node_rank}"
-                            address = f"{n.host_address}"
-                            p_nodes[node_key] = address
-                    # Only add prefill group if it has online nodes
-                    if p_nodes:
-                        prefill_groups[p_name] = p_nodes
+            target_addrs = get_online_node_addresses(target_group)
+            if not target_addrs:
+                continue
 
-                        # Add comm group for this prefill group
-                        comm_key = f"{p_name}_{group_name}"
-                        if comm_key in cluster.comm_groups:
-                            comm_groups[comm_key] = cluster.comm_groups[
-                                comm_key
-                            ].comm_id
-                        else:
-                            # If comm group doesn't exist, try to create it
-                            comm_id = self.register_uuid_for_comm_group(
-                                p_name, group_name, cluster_name
-                            )
-                            if comm_id:
-                                comm_groups[comm_key] = comm_id
+            # Construct communication group key
+            comm_key = (
+                f"{group_name}__{target_group_name}"
+                if node.group_role == "prefill"
+                else f"{target_group_name}__{group_name}"
+            )
 
-        # Add dictionaries to response
-        minimal_response["prefill_groups"] = prefill_groups
-        minimal_response["decode_groups"] = decode_groups
-        minimal_response["comm_groups"] = comm_groups
+            # Get comm_group id if exists
+            comm_group = cluster.comm_groups.get(comm_key)
+            comm_group_to_id[comm_key] = comm_group.comm_id if comm_group else None
+            comm_group_to_address[comm_key] = target_addrs + current_addrs
+
+        minimal_response["comm_group_to_address"] = comm_group_to_address
+        minimal_response["comm_group_to_id"] = comm_group_to_id
 
         return minimal_response
 
@@ -514,7 +494,9 @@ class CoordinatorDB:
         # Get cluster
         cluster = self.storage.get_cluster(cluster_name)
         if not cluster:
-            logger.warning(f"Attempted to delete non-existent cluster: {cluster_name}")
+            logger.warning(
+                f"Attempted to delete non-existent cluster: {cluster_name}"
+            )
             return False
 
         # Delete cluster, storage layer will also clean up related node mappings
@@ -657,7 +639,7 @@ class CoordinatorDB:
             try:
                 self._check_all_nodes_timeout()
                 time.sleep(self.cleanup_interval)
-            except Exception as e:    # pylint: disable=broad-except
+            except Exception as e:  # pylint: disable=broad-except
                 logger.error(f"Node cleanup thread exception: {str(e)}")
 
     def _check_all_nodes_timeout(self):
@@ -709,84 +691,84 @@ class CoordinatorDB:
         if total_timeouts > 0:
             logger.info(f"Cleanup complete, total {total_timeouts} nodes timed out")
 
-    def get_comm_id(
-        self, cluster_name: str, prefill_group_name: str, decode_group_name: str
-    ) -> Optional[str]:
-        """Get Communication ID between prefill and decode groups.
+    # def get_comm_id(
+    #     self, cluster_name: str, prefill_group_name: str, decode_group_name: str
+    # ) -> Optional[str]:
+    #     """Get Communication ID between prefill and decode groups.
 
-        Args:
-            cluster_name: Cluster name.
-            prefill_group_name: Prefill group name.
-            decode_group_name: Decode group name.
+    #     Args:
+    #         cluster_name: Cluster name.
+    #         prefill_group_name: Prefill group name.
+    #         decode_group_name: Decode group name.
 
-        Returns:
-            Communication ID or None (if doesn't exist).
-        """
-        # Check if cluster exists
-        cluster = self.storage.get_cluster(cluster_name)
-        if not cluster:
-            return None
+    #     Returns:
+    #         Communication ID or None (if doesn't exist).
+    #     """
+    #     # Check if cluster exists
+    #     cluster = self.storage.get_cluster(cluster_name)
+    #     if not cluster:
+    #         return None
 
-        # Build comm group key
-        comm_key = f"{prefill_group_name}_{decode_group_name}"
+    #     # Build comm group key
+    #     comm_key = f"{prefill_group_name}__{decode_group_name}"
 
-        # Check if comm group exists
-        comm_group = cluster.comm_groups.get(comm_key)
-        if not comm_group:
-            # If it doesn't exist, try to register a new comm group
-            return self.register_uuid_for_comm_group(
-                prefill_group_name, decode_group_name, cluster_name
-            )
+    #     # Check if comm group exists
+    #     comm_group = cluster.comm_groups.get(comm_key)
+    #     if not comm_group:
+    #         # If it doesn't exist, try to register a new comm group
+    #         return self.register_uuid_for_comm_group(
+    #             prefill_group_name, decode_group_name, cluster_name
+    #         )
 
-        # Return existing Communication ID
-        return comm_group.comm_id
+    #     # Return existing Communication ID
+    #     return comm_group.comm_id
 
-    def register_uuid_for_comm_group(
-        self, prefill_group: str, decode_group: str, cluster_name: str
-    ) -> Optional[str]:
-        """Register a unique Communication ID for a prefill-decode group pair.
+    # def register_uuid_for_comm_group(
+    #     self, prefill_group: str, decode_group: str, cluster_name: str
+    # ) -> Optional[str]:
+    #     """Register a unique Communication ID for a prefill-decode group pair.
 
-        Args:
-            prefill_group: The name of the prefill group.
-            decode_group: The name of the decode group.
-            cluster_name: The name of the cluster.
+    #     Args:
+    #         prefill_group: The name of the prefill group.
+    #         decode_group: The name of the decode group.
+    #         cluster_name: The name of the cluster.
 
-        Returns:
-            The registered Communication ID, or None if registration failed.
-        """
-        cluster = self.storage.get_cluster(cluster_name)
-        if not cluster:
-            return None
+    #     Returns:
+    #         The registered Communication ID, or None if registration failed.
+    #     """
+    #     cluster = self.storage.get_cluster(cluster_name)
+    #     if not cluster:
+    #         return None
 
-        comm_key = f"{prefill_group}_{decode_group}"
+    #     comm_key = f"{prefill_group}_{decode_group}"
 
-        # Check if comm group already exists
-        if comm_key in cluster.comm_groups:
-            return cluster.comm_groups[comm_key].comm_id
+    #     # Check if comm group already exists
+    #     if comm_key in cluster.comm_groups:
+    #         return cluster.comm_groups[comm_key].comm_id
 
-        # Check if prefill and decode groups exist
-        prefill = cluster.prefill_groups.get(prefill_group)
-        decode = cluster.decode_groups.get(decode_group)
+    #     # Check if prefill and decode groups exist
+    #     prefill = cluster.prefill_groups.get(prefill_group)
+    #     decode = cluster.decode_groups.get(decode_group)
 
-        if not prefill or not decode:
-            return None
+    #     if not prefill or not decode:
+    #         return None
 
-        # Create new comm group pair
-        comm_pair = CommGroupPair(
-            prefill_group=prefill_group, decode_group=decode_group
-        )
+    #     # Create new comm group pair
+    #     comm_pair = CommGroupPair(
+    #         prefill_group=prefill_group, decode_group=decode_group
+    #     )
 
-        # Add to cluster
-        cluster.comm_groups[comm_key] = comm_pair
+    #     # Add to cluster
+    #     cluster.comm_groups[comm_key] = comm_pair
 
-        # Save cluster
-        self.storage.save_cluster(cluster)
+    #     # Save cluster
+    #     self.storage.save_cluster(cluster)
 
-        logger.info(
-            f"Communication ID for prefill group '{prefill_group}' decode group '{decode_group}'"
-        )
+    #     logger.info(
+    #         f"Communication ID for prefill group '{prefill_group}' decode group '{decode_group}'"
+    #     )
 
-        return comm_pair.comm_id
+    #     return comm_pair.comm_id
 
     def register_comm_id(self, comm_key: str, comm_id: str) -> bool:
         """Update Communication ID for a comm group.
@@ -802,7 +784,7 @@ class CoordinatorDB:
 
         # Parse comm group key to extract prefill and decode group
         try:
-            parts = comm_key.split("_")
+            parts = comm_key.split("__")
             if len(parts) < 2:
                 logger.error(f"Invalid comm group key format: {comm_key}")
                 return False
@@ -827,7 +809,7 @@ class CoordinatorDB:
             logger.warning(f"Comm group not found: {comm_key}")
             return False
 
-        except Exception as e:    # pylint: disable=broad-except
+        except Exception as e:  # pylint: disable=broad-except
             logger.error(f"Error updating comm group Communication ID: {str(e)}")
             return False
 
@@ -842,7 +824,7 @@ class CoordinatorDB:
         for callback in self.prefill_change_listeners:
             try:
                 callback(action, cluster_name, group_name)
-            except Exception as e:    # pylint: disable=broad-except
+            except Exception as e:  # pylint: disable=broad-except
                 logger.error(f"Error calling prefill group change callback: {str(e)}")
 
     def _notify_decode_change(self, action: str, cluster_name: str, group_name: str):
@@ -856,7 +838,7 @@ class CoordinatorDB:
         for callback in self.decode_change_listeners:
             try:
                 callback(action, cluster_name, group_name)
-            except Exception as e:    # pylint: disable=broad-except
+            except Exception as e:  # pylint: disable=broad-except
                 logger.error(f"Error calling decode group change callback: {str(e)}")
 
     def _get_or_create_cluster(self, cluster_name: str) -> Optional[ClusterInfo]:

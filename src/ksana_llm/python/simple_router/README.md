@@ -92,13 +92,12 @@ The system uses a hierarchical data model:
 ├─────────────────────────┤    ││
 │ node_id: str            │    ││
 │ hostname: str           │    ││
-│ host_address: str       │    ││
+│ inference_addr: str       │    ││
 │ cluster_name: str       │    ││
 │ group_name: str         │    ││
 │ group_role: str         │    ││
 │ node_rank: int          │◄───┘│
-│ device: str             │     │
-│ device_count: int       │     │
+│ devices: List[DeviceInfo] │     │
 │ last_heartbeat: datetime│     │
 │ is_online: bool         │     │
 │ comm_id: str            │     │
@@ -323,12 +322,15 @@ curl -X GET http://localhost:9080/api/v1/cluster-info/
 curl -X POST http://localhost:9080/api/v1/nodes/ \
   -H "Content-Type: application/json" \
   -d '{
-    "host_address": "192.168.0.1:8088",
+    "inference_addr": "192.168.0.1:8088"
+    "coordinator_port": 13579,
     "group_name": "prefill_group_0",
     "group_role": "prefill",
     "node_rank": 0,
-    "device_count": 8,
-    "device": "A100",
+    "devices": [
+        {"device_id":0,"device_type": "NVIDIA L20","device_ip":"8.8.8.8"},
+        {"device_id":1, "device_type": "NVIDIA L20", "device_ip":"8.8.8.9"}
+    ],
     "start_time": "2025-04-06 14:58:58",
     "job_id": "daddecc0-a028-41dd-b0a1-7302b28a9c3b",
   }'
@@ -340,72 +342,6 @@ curl -X POST http://localhost:9080/api/v1/nodes/ \
   "last_heartbeat": "2025-04-06T15:16:47.369453",
 }
 
-# node2 request
-curl -X POST http://localhost:9080/api/v1/nodes/ \
-  -H "Content-Type: application/json" \
-  -d '{
-    "host_address": "192.168.0.2:8089",
-    "group_name": "prefill_group_0",
-    "group_role": "prefill",
-    "node_rank": 1,
-    "device_count": 8,
-    "device": "A100",
-    "start_time": "2025-04-06 14:58:58",
-    "job_id": "daddecc0-a028-41dd-b0a1-7302b28a9c3b",
-  }'
-
-# Response
-{
-  "node_id": "e39920b3-46a1-43d5-8fef-f458823dc3de",
-  "is_online": true,
-  "last_heartbeat": "2025-04-06T15:16:47.369453",
-}
-```
-
-#### Decode Node Registration Example
-
-```bash
-# node1 request
-curl -X POST http://localhost:9080/api/v1/nodes/ \
-  -H "Content-Type: application/json" \
-  -d '{
-    "host_address": "192.168.0.3:8080",
-    "group_name": "decode_group_0",
-    "group_role": "decode",
-    "node_rank": 0,
-    "device_count": 8,
-    "device": "A10",
-    "start_time": "2025-04-06 14:58:58"
-    "job_id": "daddecc0-a028-41dd-b0a1-7302b28a9c3b",
-  }'
-
-# Response
-{
-  "node_id": "e39920b3-46a1-43d5-8fef-f458823dc3de",
-  "is_online": true,
-  "last_heartbeat": "2025-04-06T15:16:47.369453",
-}
-
-# node2 request
-curl -X POST http://localhost:9080/api/v1/nodes/ \
-  -H "Content-Type: application/json" \
-  -d '{
-    "host_address": "192.168.0.4:8081",
-    "group_name": "decode_group_0",
-    "group_role": "decode",
-    "node_rank": 1,
-    "device_count": 8,
-    "device": "A10",
-    "start_time": "2025-04-06 14:58:58"
-    "job_id": "daddecc0-a028-41dd-b0a1-7302b28a9c3b",
-  }'
-
-# Response
-{
-  "node_id": "e39920b3-46a1-43d5-8fef-f458823dc3de",
-  "is_online": true,
-  "last_heartbeat": "2025-04-06T15:16:47.369453",
-}
 ```
 
 ### Get Node Information
@@ -417,14 +353,17 @@ curl -X GET http://localhost:9080/api/v1/nodes/e39920b3-46a1-43d5-8fef-f458823dc
 # Response
 {
   "node_id": "e39920b3-46a1-43d5-8fef-f458823dc3de",
-  "host_address": "192.168.0.1:8907",
+  "inference_addr": "192.168.0.1:8907",
   "group_name": "prefill_group_0",
   "group_role": "prefill",
+  "coordinator_port": 13579,
   "node_rank": 0,
-  "device_count": 8,
+  "devices": [
+    {"device_id": 0, "device_type": "NVIDIA L20","device_ip":"8.8.8.8" },
+    {"device_id": 1, "device_type": "NVIDIA L20", "device_ip":"8.8.8.9" }
+    ],
   "is_online": false,
   "last_heartbeat": "2025-04-06T15:16:47.369453",
-  "device": "A10",
   "job_id": "daddecc0-a028-41dd-b0a1-7302b28a9c3b",
   "start_time": "2025-04-06 14:58:58"
 }
@@ -474,12 +413,18 @@ curl -X POST http://localhost:9080/api/v1/nodes/heartbeat \
   "node_role":"prefill",
   "node_rank":0,
   "timestamp":"2025-04-14T14:56:30.677325",
-  "prefill_groups":{"prefill_group_0":{"node_rank_0":"192.168.0.1:12345"}},
-  "decode_groups":{"decode_group_0":{"node_rank_0":"192.168.0.2:12346"}},
-    "comm_groups": {
-    "prefill_group_1_decode_group_1": "base64(comm_id_1)",
-    "prefill_group_2_decode_group_1": "base64(comm_id_3)"
+  "comm_group_to_address":{
+    "prefill_group_0__decode_group_0":[
+      {"2":"3.3.3.3:14579"},{"3":"4.4.4.4:14579"},{"0":"1.1.1.1:13579"},{"1":"2.2.2.2:13579"}
+      ],
+    "prefill_group_0__decode_group_1":[
+      {"2":"7.7.7.7:14579"},{"3":"8.8.8.8:14579"},{"0":"1.1.1.1:13579"},{"1":"2.2.2.2:13579"}
+      ]
+  },
+  "comm_group_to_id":{
+    "prefill_group_0__decode_group_0":"6666666-66666-666666-6666-6666666666","prefill_group_0__decode_group_1":""
   }
+}
 ```
 
 

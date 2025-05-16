@@ -6,9 +6,199 @@ from typing import Dict, List, Optional, Any, Literal
 from datetime import datetime
 import uuid
 import logging
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+
+# Request and response models
+class DeviceInfoRequest(BaseModel):
+    """Device information request.
+
+    Attributes:
+        local_rank: Local rank of the device.
+        device_id: Device ID.
+        trans_rank: transfer rank (optional).
+        device_type: Device type (e.g., "NVIDIA L20").
+        device_ip: Device IP address.
+    """
+
+    device_id: int
+    trans_rank: Optional[int] = None
+    device_type: Optional[str] = None
+    device_ip: str = None
+
+
+class RegisterNodeRequest(BaseModel):
+    """Register node request model.
+
+    Attributes:
+        inference_addr: Inference address in the format "host:port".
+        cluster_name: Name of the cluster (optional).
+        group_name: Name of the group.
+        group_role: Role of the group ("prefill" or "decode").
+        node_rank: Rank of the node within the group.
+        hostname: Hostname (optional).
+        coordinator_port: Coordinator port (optional).
+        devices: List of device information (optional).
+        job_id: Job ID (optional).
+        start_time: Start time (optional).
+        comm_id: Communication ID (optional).
+        world_size: Total number of processes across all nodes (optional).
+    """
+
+    inference_addr: str
+    cluster_name: Optional[str] = None
+    group_name: str
+    group_role: str  # "prefill" or "decode"
+    node_rank: int
+    hostname: Optional[str] = None
+    coordinator_port: Optional[int] = None
+    world_size: int = None
+    devices: List[DeviceInfoRequest] = None
+    job_id: Optional[str] = None
+    start_time: Optional[str] = None
+    comm_id: Optional[str] = None
+    world_size: Optional[int] = None
+
+
+class NodeResponse(BaseModel):
+    """Node information response model.
+
+    Attributes:
+        node_id: ID of the node.
+        hostname: Hostname.
+        inference_addr: Model Inference address.
+        cluster_name: Name of the cluster.
+        group_name: Name of the group.
+        group_role: Role of the group.
+        node_rank: Rank of the node within the group.
+        devices: List of device information.
+        is_online: Whether the node is online.
+        last_heartbeat: Time of the last heartbeat.
+        job_id: Job ID (optional).
+        start_time: Start time (optional).
+        world_size: Total number of processes across all nodes (optional).
+    """
+
+    node_id: str
+    hostname: str
+    inference_addr: str
+    cluster_name: str
+    group_name: str
+    group_role: str
+    node_rank: int
+    world_size: int = None
+    devices: List[DeviceInfoRequest] = None
+    is_online: bool
+    last_heartbeat: datetime
+    job_id: Optional[str] = None
+    start_time: Optional[str] = None
+    world_size: Optional[int] = None
+
+
+class SimpleNodeResponse(BaseModel):
+    """Simplified node response model.
+
+    Attributes:
+        node_id: ID of the node.
+        is_online: Whether the node is online.
+        last_heartbeat: Time of the last heartbeat.
+    """
+
+    node_id: str
+    is_online: bool
+    last_heartbeat: datetime
+
+
+class RankAssignment(BaseModel):
+    """Rank assignment model.
+
+    Attributes:
+        local_rank: Local rank.
+        global_rank: Global rank.
+    """
+
+    local_rank: int
+    global_rank: int
+
+
+class RankAssignmentData(BaseModel):
+    """Complete rank assignment data model.
+
+    Attributes:
+        assignments: List of rank assignments.
+        world_size: Size of the world (optional).
+    """
+
+    assignments: List[RankAssignment]
+    world_size: Optional[int] = None
+
+
+class HeartbeatRequest(BaseModel):
+    """Heartbeat request model.
+
+    Attributes:
+        node_id: ID of the node.
+    """
+
+    node_id: str
+
+
+class HeartbeatResponse(BaseModel):
+    """Heartbeat response model.
+
+    Attributes:
+        node_id: ID of the node.
+        node_name: Name of the node.
+        is_online: Whether the node is online.
+        group_ready: Whether the group is ready.
+        node_role: Role of the node.
+        timestamp: Current timestamp.
+        prefill_groups: Information about prefill groups.
+        decode_groups: Information about decode groups.
+        comm_groups: Information about communication groups.
+    """
+
+    node_id: str
+    node_name: str
+    is_online: bool
+    group_ready: bool
+    coordinator_port: int
+    node_role: str
+    timestamp: datetime = datetime.now()
+    # prefill_groups: Dict[str, Dict[str, str]] = {}
+    # decode_groups: Dict[str, Dict[str, str]] = {}
+    comm_group_to_address: Dict[str, List[Dict[int, str]]] = {}
+    comm_group_to_id: Dict[str, str] = {}
+
+
+class RankAssignmentResponse(BaseModel):
+    """Rank assignment response model.
+
+    Attributes:
+        node_id: ID of the node.
+        assignments: List of rank assignments.
+        world_size: Size of the world (optional).
+    """
+
+    node_id: str
+    assignments: List[RankAssignment]
+    world_size: Optional[int] = None
+
+
+class RegisterCommIDRequest(BaseModel):
+    """Register Communication ID request model.
+
+    Attributes:
+        node_id: ID of the node.
+        comm_key: Communication key.
+        comm_id: Communication ID.
+    """
+
+    node_id: str
+    comm_key: str
+    comm_id: str
 
 
 class NodeInfo(BaseModel):
@@ -16,13 +206,16 @@ class NodeInfo(BaseModel):
 
     node_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     hostname: str
-    host_address: str
+    inference_addr: str
+    coordinator_port: int
     cluster_name: str = Field(default="default_cluster")
     group_name: str
     group_role: str
     node_rank: int  # Changed from node_idx to node_rank
-    device: Optional[str]  # Changed from gpus to device, can be string or list
-    device_count: int  # Changed from gpu_count to device_count
+    world_size: int
+    devices: List[
+        DeviceInfoRequest
+    ]  # Changed from gpus to device, can be string or list
     last_heartbeat: datetime = Field(default_factory=datetime.now)
     is_online: bool = True
     comm_id: Optional[str] = None
@@ -34,33 +227,21 @@ class NodeInfo(BaseModel):
         arbitrary_types_allowed = True
         json_encoders = {datetime: lambda v: v.isoformat()}
 
-    @validator("device")
-    def validate_device(cls, v, values):
-        """Validate device information"""
-        # If it's a string, return directly
-        if isinstance(v, str):
-            return v
-
-        # If it's a device list, check if local_rank is unique
-        local_ranks = [g.local_rank for g in v]
-        if len(local_ranks) != len(set(local_ranks)):
-            raise ValueError("Device local_rank must be unique")
-        return v
-
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary"""
         return {
             "node_id": self.node_id,
             "hostname": self.hostname,
-            "host_address": self.host_address,
+            "inference_addr": self.inference_addr,
+            "coordinator_port": self.coordinator_port,
+            "world_size": self.world_size,
             "cluster_name": self.cluster_name,
             "group_name": self.group_name,
             "group_role": self.group_role,
             "node_rank": self.node_rank,
-            "device_count": self.device_count,
+            "devices": self.devices,
             "is_online": self.is_online,
             "last_heartbeat": self.last_heartbeat.isoformat(),
-            "device": self.device,
             "comm_id": self.comm_id,
             "job_id": self.job_id,
             "start_time": self.start_time,
@@ -110,8 +291,7 @@ class GroupInfo(BaseModel):
             return False
 
         # Calculate world_size
-        device_count = sum(len(node.device) for node in online_nodes)
-        self.world_size = device_count
+        self.world_size = online_nodes[0].world_size
 
         # Group is ready
         self.is_ready = True
@@ -176,7 +356,7 @@ class ClusterInfo(BaseModel):
 
             # Create communication pairs for each new prefill group and existing decode group
             for decode_group_name, _ in self.decode_groups.items():
-                comm_key = f"{group.group_name}_{decode_group_name}"
+                comm_key = f"{group.group_name}__{decode_group_name}"
                 if comm_key not in self.comm_groups:
                     self.comm_groups[comm_key] = CommGroupPair(
                         prefill_group=group.group_name,
@@ -189,7 +369,7 @@ class ClusterInfo(BaseModel):
 
             # Create communication pairs for each existing prefill group and new decode group
             for prefill_group_name, _ in self.prefill_groups.items():
-                comm_key = f"{prefill_group_name}_{group.group_name}"
+                comm_key = f"{prefill_group_name}__{group.group_name}"
                 if comm_key not in self.comm_groups:
                     self.comm_groups[comm_key] = CommGroupPair(
                         prefill_group=prefill_group_name,

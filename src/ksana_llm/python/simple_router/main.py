@@ -45,7 +45,7 @@ def create_default_cluster():
         except ValueError as e:
             # If cluster already exists, this is normal
             logger.info(f"Default cluster already exists: {str(e)}")
-        except Exception as e:    # pylint: disable=broad-except
+        except Exception as e:  # pylint: disable=broad-except
             logger.error(f"Error creating default cluster: {str(e)}")
     else:
         logger.info(
