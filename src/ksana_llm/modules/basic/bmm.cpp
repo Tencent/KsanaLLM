@@ -24,7 +24,7 @@ Bmm<T>::Bmm(const std::string& weight_name, const LayerCreationContext<T>& creat
 
 template <typename T>
 Status Bmm<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  // weight shape = [heads_num_per_tp, qk_nope_head_dim, kv_lora_rank]
+  // weight shape = [heads_num_per_tp:16, qk_nope_head_dim:128, kv_lora_rank:512]
   auto heads_num_per_tp = weight_.shape[0];
   auto qk_nope_head_dim = weight_.shape[1];
   KLLM_CHECK_WITH_INFO(input_tensors.size() >= 1, "should have one input tensor.");
@@ -40,13 +40,17 @@ Status Bmm<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Ten
     Tensor& permute1_in = const_cast<Tensor&>(input_tensors[0]);
     Tensor permute1_out = const_cast<Tensor&>(input_tensors[1]);
     Permute(permute1_in, permute1_out, {1, 0, 2}, context_->GetComputeStreams()[rank_]);
+    // tp8: [tokens, heads, qk_nope_dims]: [256, 16, 128] => [16, 256, 128]
     permute1_out.shape = {permute1_in.shape[1], permute1_in.shape[0], permute1_in.shape[2]};
 
     std::vector<Tensor> bmm_out = {input_tensors[2]};
+    // [heads, tokens, qk_nope_head_dim] * [heads, qk_nope_head_dim, kv_lora_rank]
+    // [16, 256, 128] * [16, 128, 512] => [16, 256, 512]
     STATUS_CHECK_RETURN(bmm_layer_->Forward({permute1_out, weight_}, bmm_out));
 
     Tensor& permute2_in = bmm_out[0];
     Tensor& permute2_out = output_tensors[0];
+    // [16, 256, 512] => [256, 16, 512]
     Permute(permute2_in, permute2_out, {1, 0, 2}, context_->GetComputeStreams()[rank_]);
     permute2_out.shape = {permute2_in.shape[1], permute2_in.shape[0], permute2_in.shape[2]};
     return Status();

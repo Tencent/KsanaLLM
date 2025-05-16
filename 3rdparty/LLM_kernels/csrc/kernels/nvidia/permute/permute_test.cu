@@ -138,6 +138,15 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermuteAccuracyFloatTest) {
   TestPermuteAccuracy<float, 3>({3, 4, 5},  // input shape
                                 {2, 0, 1}   // permutation order
   );
+  TestPermuteAccuracy<float, 3>({2, 2, 16},  // input shape
+                                {1, 0, 2}    // permutation order
+  );
+  TestPermuteAccuracy<float, 4>({2, 2, 16, 2},  // input shape
+                                {1, 0, 2, 3}    // permutation order
+  );
+  TestPermuteAccuracy<float, 4>({16, 16, 32, 1},  // input shape
+                                {1, 0, 2, 3}   // permutation order
+  );
   TestPermuteAccuracy<float, 2>({10, 20},  // input shape
                                 {1, 0}     // permutation order
   );
@@ -151,6 +160,10 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermutePerformanceFloatTest) {
 
   TestPermutePerformance<float, 4>({32, 32, 32, 32},  // input shape
                                    {0, 2, 1, 3}       // permutation order
+  );
+
+  TestPermutePerformance<float, 4>({32, 32, 32, 32},  // input shape
+                                   {1, 0, 2, 3}      // permutation order
   );
 
   TestPermutePerformance<float, 4>({32, 64, 128, 256},  // input shape
@@ -171,6 +184,12 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermuteAccuracyHalfTest) {
   TestPermuteAccuracy<half, 3>({3, 4, 5},  // input shape
                                {2, 0, 1}   // permutation order
   );
+  TestPermuteAccuracy<half, 4>({2, 3, 16, 1},  // input shape
+                               {1, 0, 2, 3}   // permutation order
+  );
+  TestPermuteAccuracy<half, 3>({3, 4, 16},  // input shape
+                               {1, 0, 2}   // permutation order
+  );
   TestPermuteAccuracy<half, 2>({10, 20},  // input shape
                                {1, 0}     // permutation order
   );
@@ -185,8 +204,20 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermutePerformanceHalfTest) {
                                   {0, 2, 1, 3}       // permutation order
   );
 
+  TestPermutePerformance<half, 4>({32, 32, 32, 32},  // input shape
+                                  {1, 0, 2, 3}       // permutation order
+  );
+
+  TestPermutePerformance<half, 4>({32, 32, 32, 1},  // input shape
+                                  {1, 0, 2, 3}      // permutation order
+  );
+
   TestPermutePerformance<half, 4>({32, 64, 128, 256},  // input shape
                                   {0, 2, 1, 3}         // permutation order
+  );
+
+  TestPermutePerformance<half, 3>({16, 256, 512},  // input shape
+                                  {1, 0, 2}        // permutation order
   );
 
   // Test typical attention mechanism transpose scenario
@@ -201,6 +232,9 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermuteAccuracyBFloat16Test) {
   TestPermuteAccuracy<__nv_bfloat16, 4>({2, 3, 4, 5},  // input shape
                                         {2, 0, 1, 3}   // permutation order
   );
+  TestPermuteAccuracy<__nv_bfloat16, 4>({2, 3, 16, 2},  // input shape
+                                        {1, 0, 2, 3}    // permutation order
+  );
   TestPermuteAccuracy<__nv_bfloat16, 3>({3, 4, 5},  // input shape
                                         {2, 0, 1}   // permutation order
   );
@@ -213,6 +247,9 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermutePerformanceBFloat16Test) {
   TestPermutePerformance<__nv_bfloat16, 4>({16, 16, 16, 16},  // input shape
                                            {0, 2, 1, 3}       // permutation order
   );
+  TestPermutePerformance<__nv_bfloat16, 4>({16, 16, 16, 16},  // input shape
+                                           {1, 0, 2, 3}       // permutation order
+  );
 
   TestPermutePerformance<__nv_bfloat16, 4>({32, 32, 32, 32},  // input shape
                                            {0, 2, 1, 3}       // permutation order
@@ -220,6 +257,10 @@ TEST_F(LlamaNvidiaPermuteTestSuit, PermutePerformanceBFloat16Test) {
 
   TestPermutePerformance<__nv_bfloat16, 4>({32, 64, 128, 256},  // input shape
                                            {0, 2, 1, 3}         // permutation order
+  );
+
+  TestPermutePerformance<__nv_bfloat16, 3>({128, 256, 512},  // input shape
+                                           {1, 0, 2}         // permutation order
   );
 
   // Test typical attention mechanism transpose scenario

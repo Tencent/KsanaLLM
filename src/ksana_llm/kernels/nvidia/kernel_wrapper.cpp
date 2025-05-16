@@ -2368,10 +2368,6 @@ void InvokeAbsorbMlaPagedAttention(
   AbsorbWeightsType absorb_type = GetAbsorbWeightsType();
   void* q_tensor_ptr = static_cast<char*>(hidden_buffer_0) + q_tensor_offset;
   void* k_tensor_ptr = static_cast<char*>(hidden_buffer_0) + k_tensor_offset;
-  if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
-    q_tensor_ptr = static_cast<char*>(output_ptr) + q_tensor_offset;
-    k_tensor_ptr = static_cast<char*>(output_ptr) + k_tensor_offset;
-  }
   const size_t outer_q_dim_size = total_tokens * num_heads;
   const size_t outer_k_dim_size = total_tokens;
   const size_t inner_dim_size = 1;
@@ -2402,18 +2398,24 @@ void InvokeAbsorbMlaPagedAttention(
     torch::Tensor seqlens_k_tensor = torch::from_blob(context_lens_ptr, {batch}, int32_options);
     torch::Tensor k_cache_tensor = torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, 1, 576}, options);
   }
+
   static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
   if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
     // Absorb has two versions
     if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
       llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
           static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, attn_scale,
-          block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, hidden_buffer_0 /*workspace*/,
-          output_ptr, total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
+          block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, output_ptr /*workspace*/,
+          qkv_workspace, total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
           kv_cache_block_num, stream);
-      InvokePermute<SCALAR_T>(output_ptr, hidden_buffer_0, {total_tokens, num_heads, kv_lora_rank}, {1, 0, 2}, stream);
+      // tp8: num_heads:16, total_tokens:256,kv_lora_rank:512,qk_rope_head_dim:64,w_uv_o_dim:7168,v_head_dim:128
+      // [256, 16, 512] => [16, 256, 512]
+      InvokePermute<SCALAR_T>(qkv_workspace, hidden_buffer_0, {total_tokens, num_heads, kv_lora_rank}, {1, 0, 2},
+                              stream);
+      // [16, 256, 512] * [16, 512, 128] => [16, 256, 128]
       InvokeBatchedMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, num_heads, total_tokens, v_head_dim, kv_lora_rank,
                                     hidden_buffer_0, w_uv_weight, output_ptr, stream, nullptr, 0, nullptr);
+      // [16, 256, 128] => [256, 16, 128];
       InvokePermute<SCALAR_T>(output_ptr, hidden_buffer_0, {num_heads, total_tokens, v_head_dim}, {1, 0, 2}, stream);
     } else {
       llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
@@ -2447,6 +2449,7 @@ void InvokeAbsorbMlaPagedAttention(
   if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
     KLLM_CHECK_WITH_INFO(w_o_weight != nullptr, "w_o_weight is nullptr");
     if (o_weight_scale != nullptr) {
+      // [256, 16*128] * [16*128, 7168] => [256, 7168]
       SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
       void* a_q = workspace;
       float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
