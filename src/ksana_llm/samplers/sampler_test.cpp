@@ -233,6 +233,48 @@ TEST_F(SamplerTest, TemperatureAutoVerifyTest) {
   EXPECT_NEAR(1.0f, temperature_cpu[0], 1e-6);
 }
 
+TEST_F(SamplerTest, LogitsTargetGatherAllTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+
+#ifdef ENABLE_CUDA
+  SamplingRequest sample_req = GetSamlingRequest();
+
+  // 设置 request_target 参数，使用 "logits" target 和 GATHER_ALL 模式
+  std::map<std::string, ksana_llm::TargetDescribe> request_target;
+  ksana_llm::TargetDescribe target_describe;
+  target_describe.slice_pos.push_back({0, 1});  // 获取前两个 token 的 logits
+  target_describe.token_reduce_mode = TokenReduceMode::GATHER_ALL;
+  request_target["logits"] = target_describe;
+  sample_req.request_target = &request_target;
+
+  // 设置 logits_custom_length
+  sample_req.logits_custom_length = 2;  // 对应 slice_pos 中的 token 数量
+
+  // 初始化 response 成员变量
+  std::map<std::string, PythonTensor> response_map;
+  sample_req.response = &response_map;
+
+  // 准备 logits 数据
+  std::vector<float> logits_buf_cpu(vocab_size_);
+  // 设置第一个 token 的 logits
+  logits_buf_cpu[6] = 1.0f;  // 第一个 token 的第 6 个 logit 设为 1.0
+
+  SetLogitsBuf(logits_buf_cpu);
+  std::vector<SamplingRequest> sample_reqs = {sample_req};
+
+  // 执行 Sampling
+  sampler_->Sampling(sample_reqs, context_->GetComputeStreams()[device_id_]);
+
+  // 注意：对于 GATHER_ALL 模式，CopyProbsOutputToRequests 方法会跳过将结果复制到 response 中
+  // 因此我们不期望在 response 中找到 "logits" 数据
+  // 这是 Sampler 类的预期行为
+  EXPECT_TRUE(sample_req.response->find("logits") == sample_req.response->end())
+      << "For GATHER_ALL mode, response should not contain logits data";
+#endif
+}
+
 TEST_F(SamplerTest, LogprobsSamplerTest) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");

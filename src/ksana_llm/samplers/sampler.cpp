@@ -211,7 +211,14 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
     req.sampling_result_tokens->insert(req.sampling_result_tokens->end(),
                                        host_output_tokens_.begin() + req.logits_offset,
                                        host_output_tokens_.begin() + req.logits_offset + req.sampling_token_num);
-
+    if (req.request_target != nullptr) {
+      auto it = req.request_target->find("logits");
+      if (it != req.request_target->end()) {
+        if (it->second.token_reduce_mode == TokenReduceMode::GATHER_ALL) {
+          continue;
+        }
+      }
+    }
     if (!probs_output[i].empty()) {
       PythonTensor& ret_tensor = (*req.response)["logits"];
       ret_tensor.shape = {probs_output[i].size()};
@@ -259,6 +266,14 @@ std::function<void()> Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sam
   std::vector<float*> dst_ptr_vector;
   for (size_t i = 0; i < sampling_reqs.size(); i++) {
     if (sampling_reqs[i].logits_custom_length > 0) {
+      if (sampling_reqs[i].request_target != nullptr) {
+        auto it = sampling_reqs[i].request_target->find("logits");
+        if (it != sampling_reqs[i].request_target->end()) {
+          if (it->second.token_reduce_mode == TokenReduceMode::GATHER_ALL) {
+            continue;
+          }
+        }
+      }
       probs_output[i].resize(sampling_reqs[i].logits_custom_length);
       auto& input_tokens = *sampling_reqs[i].input_tokens;
       auto& vocab_size = batch_schedule_config_.max_vocab_size;

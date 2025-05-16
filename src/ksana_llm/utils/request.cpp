@@ -159,10 +159,6 @@ Status KsanaPythonInput::VerifyRequestTarget() {
 
     // TODO(zakwang): Enhance support for additional request parameters
     if (target_name == "logits") {
-      // Verify that the GATHER_ALL token reduce mode is not used, as it's unsupported for logits output
-      if (target_desc.token_reduce_mode == TokenReduceMode::GATHER_ALL) {
-        KLLM_THROW(fmt::format("The output for {} does not support the 'GATHER_ALL' reduction mode.", target_name));
-      }
       // Verify that no token IDs are specified, as they are not supported for logits output.
       if (!target_desc.token_id.empty()) {
         KLLM_THROW(fmt::format("Specifying token_id for {} output is not supported.", target_name));

@@ -212,13 +212,16 @@ bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, T
   int req_offset = 0;
   for (ForwardRequest& req : forward_reqs) {
     int output_token_num = req.forwarding_tokens->size();
-    req_offset += output_token_num;
     if (!req.request_target) {
       ret = false;
       continue;
     }
     auto it = req.request_target->find(stage);
     if (it == req.request_target->end()) {
+      ret = false;
+      continue;
+    } else if (it->second.token_reduce_mode != TokenReduceMode::GATHER_ALL) {
+      // GATHER_TOKEN_ID for "logits"
       ret = false;
       continue;
     }
@@ -247,6 +250,12 @@ bool CommonModel<T>::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, T
     ret_tensor.shape = {static_cast<size_t>(output_len), output.shape[1]};
     ret_tensor.dtype = GetTypeString(output.dtype);
     ret_tensor.data.resize(output_len * chunk_size);
+    if (stage == "logits") {
+      // Update slice_pos as {[0, output_len - 1]} to skip cutting.
+      slice_pos = {{0, output_len - 1}};
+      output_token_num = output_len;
+    }
+    req_offset += output_token_num;
     output_len = 0;
     // Copy data from the output tensor to the output_data buffer based on slice positions.
     for (auto [l, r] : slice_pos) {
@@ -529,8 +538,17 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
   forwarding_context.UpdateAfterForward(forward_reqs);
 
   std::vector<Tensor> logits_buffer{forwarding_context.model_output_->logits_tensor};
+
+  if (is_multi_token_forward && run_mode == RunMode::kMain) {
+    if (UpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "logits")) {
+      StreamSynchronize(context_->GetComputeStreams()[rank_]);
+      return Status();
+    }
+  }
+
   STATUS_CHECK_RETURN(
       cast_layer_->Forward({hidden_buffer_tensors_0[0], forwarding_context.attn_ctx_.forward_shape}, logits_buffer));
+
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
 
   input_refit_layer_->Clear();
