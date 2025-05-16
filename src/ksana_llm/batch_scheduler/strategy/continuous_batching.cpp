@@ -236,12 +236,6 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
     if (step_token_num + current_token_num > dp_max_step_tokens_ ||
         total_sampling_token_num + req->sampling_token_num > dp_max_batch_size_) {
-      KLLM_LOG_DEBUG
-          << "The Running Queue has exceeded the max_step_token/max_batch_size limit. Remove the req from the queue."
-          << *req << ", step_token_num:" << step_token_num << ",current_token_num:" << current_token_num
-          << ", max_step_tokens:" << dp_max_step_tokens_ << ", total_sampling_token_num: " << total_sampling_token_num
-          << ", max_batch_size:" << dp_max_batch_size_ << ", not_kv_cached_token_num:" << not_kv_cached_token_num
-          << ", step_not_kv_cached_token_num:" << step_not_kv_cached_token_num;
       it = RecomputeRequest(it);
       continue;
     }
@@ -358,7 +352,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     // Check timeout
     if (CheckRequestTimeout(req)) {
       REPORT_COUNTER(forward_req_timeout_num, static_cast<size_t>(1), attributes);
-      KLLM_LOG_DEBUG << "req timeout in running:" << req;
+      KLLM_LOG_ERROR << "req timeout in running:" << req;
 
       StopRequest(req, Status(RET_REQUEST_TIMEOUT, "timeout in running."), false);
       it = batch_state_->schedule_output->running_reqs.erase(it);
@@ -375,7 +369,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
 
     // Check abort.
     if (req->aborted) {
-      KLLM_LOG_DEBUG << "req aborted in running: " << req;
+      KLLM_LOG_WARNING << "req aborted in running: " << req;
 
       StopRequest(req, Status(RET_REQUEST_TERMINATED, "req aborted in running."), false);
       it = batch_state_->schedule_output->running_reqs.erase(it);
@@ -418,7 +412,6 @@ Status ContinuousBatchingStrategy::AllocateRequestBlocksWithRetry(std::shared_pt
   Status status = cache_manager_->AllocateRequestBlocks(req->req_id, step_block_num, req->kv_cache_blocks);
   if (!status.OK()) {
     KLLM_LOG_ERROR << "Alllocate blocks error, info: " << status.GetMessage();
-    KLLM_LOG_DEBUG << "Waiting all pending swapout requests done, and retry.";
     MergePendingSwapoutRequests(true, false);
 
     // Try the allocation again after all swapout finished.
@@ -674,15 +667,6 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
         step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= dp_max_step_tokens_ &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
-      KLLM_LOG_DEBUG << "start launching to swapin: " << *req << *batch_state_
-                     << ", step_batch_size:" << step_batch_size << ", step_token_num:" << step_token_num
-                     << ", configed_max_batch_size:" << dp_max_batch_size_
-                     << ", configed_max_step_tokens:" << dp_max_step_tokens_
-                     << ", swapin_needed_block_num:" << swapin_needed_block_num
-                     << ", step_needed_block_num:" << step_needed_block_num
-                     << ", swapin_block_threshold:" << swapin_block_threshold
-                     << ". total_free_block_num:" << total_free_block_num;
-
       // Merge pending swapout requests before swap in.
       if (!batch_state_->swapout_pending_requests_.empty()) {
         KLLM_LOG_DEBUG << "Pending swapout requests exists, merge it first.";
@@ -857,14 +841,6 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         step_token_num + current_token_num <= dp_max_step_tokens_ &&
         unique_block_num + launch_block_threshold <= total_free_block_num) {
       Status status = cache_manager_->AllocateRequestBlocks(req->req_id, unique_block_num, req->kv_cache_blocks);
-      KLLM_LOG_DEBUG << "launching waiting req: " << *req << ", step_batch_size:" << step_batch_size
-                     << ", config_max_batch_size:" << dp_max_batch_size_ << ", step_token_num:" << step_token_num
-                     << ", current_token_num:" << current_token_num
-                     << ", config_max_step_tokens:" << dp_max_step_tokens_ << ", unique_block_num:" << unique_block_num
-                     << ", launch_block_threshold:" << launch_block_threshold
-                     << ", shared_token_num:" << shared_token_num << ", total_free_block_num:" << total_free_block_num
-                     << ", step_not_kv_cached_token_num:" << step_not_kv_cached_token_num
-                     << ", remain total_free_block_num:" << cache_manager_->GetUsableBlockNumber();
       if (status.OK()) {
         step_batch_size += req->sampling_token_num;
         step_token_num += current_token_num;
@@ -928,7 +904,7 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
     std::vector<int64_t> swapin_req_ids;
     Status status = cache_manager_->WaitSwapinRequests(swapin_req_ids, swapin_left_req_num, blocking);
     if (!status.OK()) {
-      KLLM_LOG_DEBUG << "Error MergePendingSwapinRequests WaitSwapinRequests failed. swapin_req_ids:" << swapin_req_ids
+      KLLM_LOG_ERROR << "Error MergePendingSwapinRequests WaitSwapinRequests failed. swapin_req_ids:" << swapin_req_ids
                      << ", info: " << status.GetMessage();
       return status;
     }

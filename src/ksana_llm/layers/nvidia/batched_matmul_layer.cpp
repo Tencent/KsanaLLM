@@ -34,7 +34,7 @@ Status BatchedMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors, 
   void* cublas_workspace = nullptr;
   size_t workspace_size = 0;
   if (workspace_buffer_ == nullptr || workspace_buffer_->GetTotalBytes() == 0) {
-    KLLM_LOG_ERROR <<" Can not reuse workspace for batched matmul layer.";
+    KLLM_LOG_ERROR << " Can not reuse workspace for batched matmul layer.";
   } else {
     cublas_workspace = workspace_buffer_->GetPtr<void>();
     workspace_size = workspace_buffer_->GetTotalBytes();
@@ -47,8 +47,8 @@ Status BatchedMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors, 
   InvokeBatchedMatMul<T>(context_->ext->GetCublasHandles()[rank_], context_->ext->GetCublasLtHandles()[rank_], bs, m, n,
                          k, reinterpret_cast<const void*>(input_tensors[0].GetPtr<void>()),
                          reinterpret_cast<const void*>(input_tensors[1].GetPtr<void>()),
-                         output_tensors[0].GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
-                         cublas_workspace, workspace_size, cublaslt_algo_ptr);
+                         output_tensors[0].GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(), cublas_workspace,
+                         workspace_size, cublaslt_algo_ptr);
 
   output_tensors[0].shape = {bs, m, n};
   output_tensors[0].dtype = input_tensors[0].dtype;

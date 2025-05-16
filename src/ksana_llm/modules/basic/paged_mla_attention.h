@@ -5,8 +5,8 @@
 
 #include <memory>
 
-#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/models/base/layer_creation_context.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 
 namespace ksana_llm {
 

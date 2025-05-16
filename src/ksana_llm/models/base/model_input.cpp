@@ -277,11 +277,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
           dst_flexible_token_idx_cpu.push_back(task.dst_token_idx_);
           src_flexible_token_idx_cpu.push_back(task.src_token_idx_);
         }
-        if (rank_ == 0) {
-          KLLM_LOG_DEBUG << "forwarding_tokens nums: " << forward_req.forwarding_tokens->size()
-                         << " prefix_cache_len: " << forward_req.prefix_cache_len
-                         << " flexible_cache_len: " << forward_req.flexible_cache_len;
-        }
         flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + forward_req.prefix_cache_len -
                                                 forward_req.flexible_cache_len);
       }
@@ -339,13 +334,8 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
                 context_->GetH2DStreams()[rank_]);
   }
 
-  KLLM_LOG_DEBUG << "Multi-Token Forwarding Reqs num: " << multi_token_request_num
-                 << ", Single-Token Forwarding Reqs num: " << single_token_request_num;
   dp_kv_cache_offset_list = {0};
   for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    KLLM_LOG_DEBUG << "multi Block Num " << forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size()
-                   << ", attn_dp_rank_id_ " << attn_dp_rank_id_;
-
     if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
       dp_kv_cache_offset_list.push_back(forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size() +
                                         dp_kv_cache_offset_list.back());
@@ -361,7 +351,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 #endif
   for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
     if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-      KLLM_LOG_DEBUG << "sing Block Num " << forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size();
       dp_kv_cache_offset_list.push_back(forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size() +
                                         dp_kv_cache_offset_list.back());
     }
@@ -370,11 +359,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   dp_kv_cache_offset_tensor.shape = {dp_kv_cache_offset_list.size()};
   MemcpyAsync(dp_kv_cache_offset_tensor.GetPtr<void>(), dp_kv_cache_offset_list.data(),
               dp_kv_cache_offset_list.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetD2HStreams()[rank_]);
-  KLLM_LOG_DEBUG << "Total Block Num "
-                 << dp_multi_token_request_total_block_num + dp_single_token_request_total_block_num;
-  KLLM_LOG_DEBUG << "dp_multi_token_request_total_block_num=" << dp_multi_token_request_total_block_num
-                 << ", dp_single_token_request_total_block_num=" << dp_single_token_request_total_block_num
-                 << ", dp_kv_cache_offset_list.size=" << dp_kv_cache_offset_list.size();
   input_offset_list_uint64.assign(1, 0);
   dp_input_offset_list_uint64.assign(1, 0);
   input_prefix_list_uint64.resize(multi_token_request_num + 1, 0ul);
@@ -1188,7 +1172,6 @@ void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequ
   if (last_dp_group_id >= 0) {
     attn_dp_group_offsets_[last_dp_group_id * 4 + 3] = input_ids_cpu.size();
   }
-
 
   input_ids.shape = {input_ids_cpu.size()};
   MemcpyAsync(input_ids.GetPtr<void>(), input_ids_cpu.data(), input_ids_cpu.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,

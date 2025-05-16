@@ -42,7 +42,7 @@ struct BatchState {
         in_processing_req_num++;
         processed_count++;
       } else {
-        KLLM_LOG_DEBUG << "waiting queue is full, req " << infer_request->req_id << " failed.";
+        KLLM_LOG_ERROR << "waiting queue is full, req " << infer_request->req_id << " failed.";
 
         // Reject this request.
         infer_request->finish_status = Status(RET_EXCEED_CAPACITY, "waiting queue is full.");

@@ -1114,7 +1114,6 @@ bool QuantWeight<T>::LoadFp8E4m3Scale(const std::string& tensor_name, std::vecto
     KLLM_THROW("Not support shape of scale:" + tensor_name);
   }
   weight_shape = {static_cast<size_t>(1)};
-  // KLLM_LOG_DEBUG << "Start loading scale:" << tensor_name;
   std::string weight_name;
   if (tensor_name.find("self_attn.W_pack") != std::string::npos) {
     // .weight_scale or .input_scale
@@ -1262,7 +1261,6 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
       if (weight_shape[0] != DivRoundUp(model_config_.moe_config.moe_inter_size, block_n)) {
         KLLM_THROW("Not support shape of scale:" + tensor_name);
       }
-      // KLLM_LOG_DEBUG << "Start loading moe up-gate scale: " << tensor_name;
       std::string up_gate_experts_scale_name =
           "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight_scale_inv";
       if (weights_map_.find(up_gate_experts_scale_name) == weights_map_.end()) {
@@ -1284,11 +1282,9 @@ bool QuantWeight<T>::LoadMoeFp8E4m3BlockWiseScale(const std::string& tensor_name
                     weight_ptr + src_upgate_offset, expert_scale_pitch, MEMCPY_HOST_TO_DEVICE,
                     context_->GetMemoryManageStreams()[rank_]);
       }
-      // KLLM_LOG_DEBUG << "Success loading moe up-gate scale: " << tensor_name;
     }
     // For down_proj scale
     if (tensor_name.find(".down_proj.weight_scale") != std::string::npos) {
-      // KLLM_LOG_DEBUG << "Start loading moe down scale: " << tensor_name;
       std::string down_experts_scale_name =
           "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight_scale_inv";
       if (weights_map_.find(down_experts_scale_name) == weights_map_.end()) {
@@ -1511,9 +1507,6 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                                                            model_config_.quant_config.weight_block_size[1]);
       tensor_manager_->AddWeightTensor(quant_vhead_weight_scale_name,
                                        {quant_vhead_weight_scale_shape_0, quant_vhead_weight_scale_shape_1}, TYPE_FP32);
-      // QuantFP8BlockWiseWeight(weights_map_[dequant_vhead_weight_name].GetPtr<void>(),
-      // weights_map_[quant_vhead_weight_name].GetPtr<void>(),
-      // weights_map_[quant_vhead_weight_scale_name].GetPtr<void>());
       ScaledQuantizeFp8E4m3(static_cast<T*>(weights_map_[dequant_vhead_weight_name].GetPtr<void>()),
                             weights_map_[quant_vhead_weight_name].GetPtr<void>(),
                             static_cast<float*>(weights_map_[quant_vhead_weight_scale_name].GetPtr<void>()),
@@ -1539,7 +1532,6 @@ Status QuantWeight<T>::BindFp8E4m3Scale(const int num_heads, const int num_kv_he
   std::string name = ".self_attn.query_key_value.";
   BindFp8E4m3ScaleOfQkvWeight(name, num_heads, num_kv_heads);
 
-  // KLLM_LOG_INFO << "Success binding scale";
   return Status();
 }
 
@@ -1555,11 +1547,9 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
     std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale";
     std::string input_scale_name = "model.layers." + std::to_string(layer_idx) + name + "input_scale";
     if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
-      // KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
       weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
     }
     if (weights_map_.find(input_scale_name) != weights_map_.end()) {
-      // KLLM_LOG_DEBUG << "Binding " << input_scale_name << " to " << weight_name;
       weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
     }
     if ((name == ".mlp.up_proj.") && (weights_map_.find(weight_scale_name) == weights_map_.end())) {
@@ -1567,11 +1557,9 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
       std::string gate_weight_scale_name = "model.layers." + std::to_string(layer_idx) + gate_name + "weight_scale";
       std::string gate_input_scale_name = "model.layers." + std::to_string(layer_idx) + gate_name + "input_scale";
       if (weights_map_.find(gate_weight_scale_name) != weights_map_.end()) {
-        // KLLM_LOG_DEBUG << "Binding " << gate_weight_scale_name << " to " << weight_name;
         weights_map_[weight_name].weight_scales = &(weights_map_[gate_weight_scale_name]);
       }
       if (weights_map_.find(gate_input_scale_name) != weights_map_.end()) {
-        // KLLM_LOG_DEBUG << "Binding " << gate_input_scale_name << " to " << weight_name;
         weights_map_[weight_name].input_scales = &(weights_map_[gate_input_scale_name]);
       }
     }
@@ -1582,7 +1570,6 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfProjWeight(const std::string& name) {
 template <typename T>
 Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
   SetDevice(rank_);
-  // KLLM_LOG_INFO << "Start binding mla scale";
   const std::vector<std::string> names = {".self_attn.q_a_proj.",
                                           ".self_attn.q_b_nope_proj.",
                                           ".self_attn.q_b_rope_proj.",
@@ -1603,7 +1590,6 @@ Status QuantWeight<T>::BindMlaFp8E4m3BlockWiseScaleOfWeight() {
       const std::string weight_name = "model.layers." + std::to_string(layer_idx) + name + "weight";
       const std::string weight_scale_name = "model.layers." + std::to_string(layer_idx) + name + "weight_scale_inv";
       if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
-        // KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
         weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
       } else if (optional_names.find(name) == optional_names.end()) {
         KLLM_THROW("Bind error: Not find scale: " + weight_scale_name);
@@ -1696,11 +1682,9 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfQkvWeight(const std::string& name, cons
     }
 
     if (weights_map_.find(weight_scale_name) != weights_map_.end()) {
-      // KLLM_LOG_DEBUG << "Binding " << weight_scale_name << " to " << weight_name;
       weights_map_[weight_name].weight_scales = &(weights_map_[weight_scale_name]);
     }
     if (weights_map_.find(input_scale_name) != weights_map_.end()) {
-      // KLLM_LOG_DEBUG << "Binding " << input_scale_name << " to " << weight_name;
       weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
     }
   }
@@ -1836,8 +1820,6 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
   for (auto name : names) {
     BindFp8E4m3ScaleOfProjWeight(name);
   }
-  KLLM_LOG_DEBUG << "BindFp8E4m3ScaleOfMoeWeight";
-  // down_proj.input_scale = max([down_proj.idx.input_scale for idx in range(0, num_experts)])
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
     std::string name = prefix + "down_proj.";
@@ -1866,8 +1848,6 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
       weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
     }
   }
-  // down_proj.weight_scale = [(down_proj.input_scale * down_proj.idx.weight_scale)
-  //                           for idx in range(0, num_experts)]
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
     std::string name = prefix + "down_proj.";
@@ -1901,8 +1881,6 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
       Reciprocal(down_input_scale, down_input_scale, 1, rank_);
     }
   }
-  // up_gate_proj.input_scale = max(max([up_proj.idx.input_scale for idx in range(0, num_experts)]),
-  //                                max([gate_proj.idx.input_scale for idx in range(0, num_experts)])
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
     std::string name = prefix + "up_gate_proj.";
@@ -1933,8 +1911,6 @@ Status QuantWeight<T>::BindFp8E4m3ScaleOfMoeWeight(const int num_experts) {
       weights_map_[weight_name].input_scales = &(weights_map_[input_scale_name]);
     }
   }
-  // up_gate_proj.weight_scale = [max(up_proj.idx.weight_scale, gate_proj.idx.weight_scale)
-  //                              for idx in range(0, num_experts)]
   for (const auto layer_idx : required_layer_idx_.all) {
     std::string prefix = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.";
     std::string name = prefix + "up_gate_proj.";

@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models/common/model_interface.h"
 #include "ksana_llm/models/common/common_weight.h"
+#include "ksana_llm/models/common/model_interface.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
@@ -31,20 +31,20 @@ class InternlmxComposer2DecoderLayer {
 
  private:
   Status FlashAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
-              std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-              ForwardingContext<T>& forwarding_context);
+                               std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
+                               ForwardingContext<T>& forwarding_context);
 
   Status PagedAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
-              std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-              ForwardingContext<T>& forwarding_context);
+                               std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
+                               ForwardingContext<T>& forwarding_context);
 
-  Status ForwardMlp(std::vector<Tensor>& hidden_buffer_tensors_0,
-                    std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
+  Status ForwardMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& hidden_buffer_tensors_1,
+                    std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                    ForwardingContext<T>& forwarding_context);
 
-  Status ForwardMha(std::vector<Tensor>& hidden_buffer_tensors_0,
-                    std::vector<Tensor>& reduce_buffer_tensors, std::vector<Tensor>& hidden_buffer_tensors_1,
-                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
+  Status ForwardMha(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                    std::vector<Tensor>& hidden_buffer_tensors_1, const bool is_multi_token_forward,
+                    ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;
@@ -105,9 +105,8 @@ template <typename T>
 class InternlmxComposer2Model : public CommonModel<T> {
  public:
   InternlmxComposer2Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                std::shared_ptr<BaseWeight> base_weight);
+                          std::shared_ptr<BaseWeight> base_weight);
   ~InternlmxComposer2Model() {}
-
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;

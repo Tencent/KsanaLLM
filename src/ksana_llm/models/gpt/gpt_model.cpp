@@ -33,27 +33,27 @@ GPTDecoderLayer<T>::GPTDecoderLayer(int layer_idx, LayerCreationContext<T>& crea
 
   std::string input_layernorm_name = layer_prefix + ".input_layernorm.weight";
   std::string input_layernorm_bias_name =
-        input_layernorm_name.substr(0, input_layernorm_name.size() - strlen("weight")) + "bias";
-  input_layernorms_ = std::make_shared<Layernorm<T>>(
-      input_layernorm_name, model_creation_config.layernorm_config.layernorm_eps,
-      creation_context, input_layernorm_bias_name);
+      input_layernorm_name.substr(0, input_layernorm_name.size() - strlen("weight")) + "bias";
+  input_layernorms_ =
+      std::make_shared<Layernorm<T>>(input_layernorm_name, model_creation_config.layernorm_config.layernorm_eps,
+                                     creation_context, input_layernorm_bias_name);
 
   std::string post_attention_layernorm_name = layer_prefix + ".post_attention_layernorm.weight";
   std::string post_attention_layernorm_bias_name =
-    post_attention_layernorm_name.substr(0, post_attention_layernorm_name.size() - strlen("weight")) + "bias";
-  post_attention_layernorms_ =
-      std::make_shared<Layernorm<T>>(post_attention_layernorm_name,
-      model_creation_config.layernorm_config.layernorm_eps, creation_context, post_attention_layernorm_bias_name);
+      post_attention_layernorm_name.substr(0, post_attention_layernorm_name.size() - strlen("weight")) + "bias";
+  post_attention_layernorms_ = std::make_shared<Layernorm<T>>(post_attention_layernorm_name,
+                                                              model_creation_config.layernorm_config.layernorm_eps,
+                                                              creation_context, post_attention_layernorm_bias_name);
 
   adds_ = std::make_shared<Add<T>>(creation_context);
   attn_proj_bias_add_ = std::make_shared<Add<T>>(creation_context, layer_prefix + ".self_attn.o_proj.bias");
   mlp_gate_bias_add_ = std::make_shared<Add<T>>(creation_context, layer_prefix + ".mlp.gate_proj.bias");
   mlp_down_proj_bias_add_ = std::make_shared<Add<T>>(creation_context, layer_prefix + ".mlp.down_proj.bias");
 
-  mlp_gate_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.weight",
-                        creation_context, model_creation_config.attn_config.model_config.quant_config.backend);
-  mlp_down_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.weight",
-                        creation_context, model_creation_config.attn_config.model_config.quant_config.backend);
+  mlp_gate_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.weight", creation_context,
+                                               model_creation_config.attn_config.model_config.quant_config.backend);
+  mlp_down_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.weight", creation_context,
+                                               model_creation_config.attn_config.model_config.quant_config.backend);
 
   attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context,
                                                 model_creation_config.attn_config.model_config.quant_config.backend);
@@ -67,16 +67,14 @@ GPTDecoderLayer<T>::GPTDecoderLayer(int layer_idx, LayerCreationContext<T>& crea
   tp_comm_ = std::make_shared<TpCommunicator<T>>();
 }
 
-
 template <typename T>
 Status GPTDecoderLayer<T>::ForwardMlp(std::vector<Tensor>& mlp_temp_buffer_tensors,
-          std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-          const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context) {
-  STATUS_CHECK_RETURN(mlp_gate_bias_add_->Forward(mlp_temp_buffer_tensors[0],
-                                                  mlp_temp_buffer_tensors));
+                                      std::vector<Tensor>& hidden_buffer_tensors_0,
+                                      std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                                      ForwardingContext<T>& forwarding_context) {
+  STATUS_CHECK_RETURN(mlp_gate_bias_add_->Forward(mlp_temp_buffer_tensors[0], mlp_temp_buffer_tensors));
   std::swap(mlp_temp_buffer_tensors, hidden_buffer_tensors_0);
-  STATUS_CHECK_RETURN(activation_layer_->Forward({hidden_buffer_tensors_0[0]},
-                                          hidden_buffer_tensors_0));
+  STATUS_CHECK_RETURN(activation_layer_->Forward({hidden_buffer_tensors_0[0]}, hidden_buffer_tensors_0));
   // Mlp down_proj MatMul
   if (forwarding_context.model_communicator_) {
     STATUS_CHECK_RETURN(mlp_down_proj_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors));
@@ -86,16 +84,15 @@ Status GPTDecoderLayer<T>::ForwardMlp(std::vector<Tensor>& mlp_temp_buffer_tenso
   }
   // Only add down_proj bias for rank 0 to avoid duplication.
   if (forwarding_context.rank_ == 0) {
-    STATUS_CHECK_RETURN(mlp_down_proj_bias_add_->Forward(hidden_buffer_tensors_0[0],
-                                                          hidden_buffer_tensors_0));
+    STATUS_CHECK_RETURN(mlp_down_proj_bias_add_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_0));
   }
   return Status();
 }
 
 template <typename T>
 Status GPTDecoderLayer<T>::ForwardMha(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& reduce_buffer_tensors,
-      const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context) {
+                                      std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                                      ForwardingContext<T>& forwarding_context) {
   {
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
     STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], qkv_bias_, hidden_buffer_tensors_1));
@@ -110,28 +107,26 @@ Status GPTDecoderLayer<T>::ForwardMha(std::vector<Tensor>& hidden_buffer_tensors
 
 template <typename T>
 Status GPTDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                                        ForwardingContext<T>& forwarding_context) {
+                                   ForwardingContext<T>& forwarding_context) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
   CREATE_BUFFER_SCOPE(mlp_temp_buffer_tensors, mlp_temp_buffer_);
 
   attn_qkv_projs_->Forward(residual_buffer, hidden_buffer_tensors_0);
 
-  STATUS_CHECK_RETURN(ForwardMha(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
-            forwarding_context));
+  STATUS_CHECK_RETURN(
+      ForwardMha(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
   // Only Add o_proj bias on rank 0 to avoid duplication.
   if (forwarding_context.rank_ == 0) {
-    STATUS_CHECK_RETURN(attn_proj_bias_add_->Forward(hidden_buffer_tensors_0[0],
-                        hidden_buffer_tensors_0));
+    STATUS_CHECK_RETURN(attn_proj_bias_add_->Forward(hidden_buffer_tensors_0[0], hidden_buffer_tensors_0));
   }
 
   // AllReduce Sum
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
 
   // Attn residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], hidden_buffer_tensors_0));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], hidden_buffer_tensors_0));
 
   // Post layernorm
   input_layernorms_->Forward(hidden_buffer_tensors_0, residual_buffer);
@@ -140,17 +135,14 @@ Status GPTDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const b
   STATUS_CHECK_RETURN(mlp_gate_proj_->Forward(residual_buffer, mlp_temp_buffer_tensors));
 
   // Common mlp
-  STATUS_CHECK_RETURN(
-      ForwardMlp(mlp_temp_buffer_tensors, hidden_buffer_tensors_0,
-              reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+  STATUS_CHECK_RETURN(ForwardMlp(mlp_temp_buffer_tensors, hidden_buffer_tensors_0, reduce_buffer_tensors,
+                                 is_multi_token_forward, forwarding_context));
 
   // AllReduce Sum
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0],
-                     hidden_buffer_tensors_0));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], hidden_buffer_tensors_0));
   // Post layernorm
   post_attention_layernorms_->Forward(hidden_buffer_tensors_0, residual_buffer);
   return Status();
@@ -178,8 +170,8 @@ Status Gpt<T>::CreateLayers(LayerCreationContext<T>& creation_context, ModelCrea
   int hidden_units = model_config.size_per_head * model_config.head_num;
   int inter_size_per_tp = model_config.inter_size / model_config.tensor_para_size;
   size_t shared_buffer_size = model_config.max_scheduler_token_num * std::max(inter_size_per_tp, hidden_units * 2);
-  mlp_temp_buffer_ = creation_context.buffer_mgr_->CreateBufferTensor("mlp_temp_buffer_",
-                      {shared_buffer_size}, model_config.weight_data_type);
+  mlp_temp_buffer_ = creation_context.buffer_mgr_->CreateBufferTensor("mlp_temp_buffer_", {shared_buffer_size},
+                                                                      model_config.weight_data_type);
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {
     decoder_layers_[layer_idx] =
@@ -210,7 +202,7 @@ template class Gpt<bfloat16>;
  ***********************************************************/
 template <typename T>
 GptModel<T>::GptModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                                std::shared_ptr<BaseWeight> base_weight)
+                      std::shared_ptr<BaseWeight> base_weight)
     : CommonModel<T>(model_config, rank, context) {
   ModelRunConfig model_run_config;
   gpt_.GetModelRunConfig(model_run_config, model_config);
@@ -219,7 +211,7 @@ GptModel<T>::GptModel(const ModelConfig& model_config, const int rank, std::shar
 
 template <typename T>
 Status GptModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-                                      ModelCreationConfig& model_creation_config) {
+                                 ModelCreationConfig& model_creation_config) {
   return gpt_.CreateLayers(creation_context, model_creation_config);
 }
 

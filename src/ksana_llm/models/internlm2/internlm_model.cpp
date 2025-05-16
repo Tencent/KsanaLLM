@@ -27,7 +27,7 @@ Status Internlm2<T>::GetModelRunConfig(ModelRunConfig& model_run_config, const M
 
 template <typename T>
 Status Internlm2<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-        ModelCreationConfig& model_creation_config) {
+                                  ModelCreationConfig& model_creation_config) {
   bool is_neox = true;
   bool add_qkv_bias = false;
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
@@ -56,8 +56,8 @@ template class Internlm2<bfloat16>;
 #endif
 
 template <typename T>
-Internlm2Model<T>::Internlm2Model(const ModelConfig& model_config, const int rank,
-                                        std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight)
+Internlm2Model<T>::Internlm2Model(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
+                                  std::shared_ptr<BaseWeight> base_weight)
     : CommonModel<T>(model_config, rank, context) {
   ModelRunConfig model_run_config;
   internlm2_.GetModelRunConfig(model_run_config, model_config);
@@ -66,7 +66,7 @@ Internlm2Model<T>::Internlm2Model(const ModelConfig& model_config, const int ran
 
 template <typename T>
 Status Internlm2Model<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-                                    ModelCreationConfig& model_creation_config) {
+                                       ModelCreationConfig& model_creation_config) {
   return internlm2_.CreateLayers(creation_context, model_creation_config);
 }
 

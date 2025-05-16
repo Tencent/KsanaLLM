@@ -44,7 +44,7 @@ Status InferenceEngine::Initialize() {
 
   // Environment is must be initialized befroe context.
   KLLM_LOG_DEBUG << "Get tensor parallel: " << env->GetTensorParallelSize()
-                 << " attn data parallel: " << env->GetAttnDataParallelSize();
+                 << " attention data parallel: " << env->GetAttnDataParallelSize();
   context_.reset(new Context(env->GetTensorParallelSize(), env->GetAttnDataParallelSize()));
 
   // Load model configs.
@@ -157,8 +157,8 @@ Status InferenceEngine::Initialize() {
   if (!context_->IsChief()) {
     batch_scheduler_config.max_pp_batch_num = 1;
   }
-  KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size = " << max_batch_size
-                 << " Max Vocab Size = " << max_vocab_size
+  KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size= " << max_batch_size
+                 << ", Max Vocab Size= " << max_vocab_size
                  << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;
   batch_manager_ = std::make_unique<BatchManager>(context_, batch_scheduler_config.max_pp_batch_num);
 

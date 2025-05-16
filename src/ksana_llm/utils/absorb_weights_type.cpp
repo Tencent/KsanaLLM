@@ -31,12 +31,8 @@ bool IsAbsorbWeightsEnabled() {
          GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM;
 }
 
-AbsorbWeightsType GetAbsorbWeightsType() {
-  return g_absorb_weights_type;
-}
+AbsorbWeightsType GetAbsorbWeightsType() { return g_absorb_weights_type; }
 
-void SetAbsorbWeightsType(AbsorbWeightsType type) {
-  g_absorb_weights_type = type;
-}
+void SetAbsorbWeightsType(AbsorbWeightsType type) { g_absorb_weights_type = type; }
 
 }  // namespace ksana_llm

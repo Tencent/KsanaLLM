@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/distributed/distributed_coordinator.h"
+#include "ksana_llm/runtime/llm_runtime.h"
 
 namespace ksana_llm {
 

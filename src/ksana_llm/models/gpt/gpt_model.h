@@ -3,16 +3,16 @@
 ==============================================================================*/
 #pragma once
 
-#include "ksana_llm/models/common/model_interface.h"
-#include "ksana_llm/models/common/common_weight.h"
 #include "ksana_llm/models/common/common_model.h"
+#include "ksana_llm/models/common/common_weight.h"
+#include "ksana_llm/models/common/model_interface.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/utils.h"
 
-#include "ksana_llm/modules/basic/add.h"
 #include "ksana_llm/modules/basic/activation.h"
+#include "ksana_llm/modules/basic/add.h"
 #include "ksana_llm/modules/basic/layernorm.h"
 #include "ksana_llm/modules/basic/linear.h"
 
@@ -25,28 +25,27 @@ namespace ksana_llm {
 template <typename T>
 class GPTDecoderLayer {
  public:
-  GPTDecoderLayer(int layer_idx, LayerCreationContext<T>& creation_context,
-                       ModelCreationConfig& model_creation_config, TensorBuffer* mlp_temp_buffer_);
+  GPTDecoderLayer(int layer_idx, LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
+                  TensorBuffer* mlp_temp_buffer_);
   ~GPTDecoderLayer() {}
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
                  ForwardingContext<T>& forwarding_context);
 
  private:
   Status ForwardMlp(std::vector<Tensor>& mlp_temp_buffer_tensors, std::vector<Tensor>& hidden_buffer_tensors_0,
-                 std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context);
+                    std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
+                    ForwardingContext<T>& forwarding_context);
 
-  Status ForwardMha(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
-      ForwardingContext<T>& forwarding_context);
+  Status ForwardMha(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
   Status FlashAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-      ForwardingContext<T>& forwarding_context);
+                               std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
+                               ForwardingContext<T>& forwarding_context);
 
   Status PagedAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-      ForwardingContext<T>& forwarding_context);
+                               std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
+                               ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;
@@ -91,7 +90,7 @@ template <typename T>
 class GptModel : public CommonModel<T> {
  public:
   GptModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                std::shared_ptr<BaseWeight> base_weight);
+           std::shared_ptr<BaseWeight> base_weight);
   ~GptModel() {}
 
  private:

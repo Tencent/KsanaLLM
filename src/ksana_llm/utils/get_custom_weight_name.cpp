@@ -14,7 +14,7 @@
 namespace ksana_llm {
 
 std::string GetWeightMapPath(const std::string& model_path, const std::string& model_type,
-                              ModelFileFormat model_file_format) {
+                             ModelFileFormat model_file_format) {
   auto optional_file = Singleton<OptionalFile>::GetInstance();
   std::string weight_map_suffix = "_weight_map.json";
   if (model_file_format == GGUF) {

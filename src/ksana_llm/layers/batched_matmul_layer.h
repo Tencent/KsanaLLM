@@ -5,7 +5,6 @@
 
 #include "ksana_llm/layers/base_layer.h"
 
-
 namespace ksana_llm {
 
 template <typename T>

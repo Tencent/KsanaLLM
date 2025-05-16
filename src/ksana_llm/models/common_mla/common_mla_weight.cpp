@@ -182,8 +182,8 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
           size_t head_num_tp = DivRoundUp(head_num, dp_tensor_para_size);
           // Copy kv_b_nope_proj to w_uk_t
           std::string w_uk_t_name = tensor_name.substr(0, tensor_name.find_first_of('_')) + "_attn.w_uk_t.weight";
-          tensor_manager_->AddWeightTensor(
-              w_uk_t_name, {head_num_tp, qk_nope_head_dim, kv_b_nope_tensor.shape[1]}, weight_data_type);
+          tensor_manager_->AddWeightTensor(w_uk_t_name, {head_num_tp, qk_nope_head_dim, kv_b_nope_tensor.shape[1]},
+                                           weight_data_type);
           Tensor& w_uk_t_tensor = weights_map_[w_uk_t_name];
 
           MemcpyAsync(w_uk_t_tensor.template GetPtr<void>(), kv_b_nope_tensor.template GetPtr<void>(),

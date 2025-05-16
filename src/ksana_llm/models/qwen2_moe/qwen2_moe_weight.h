@@ -22,8 +22,8 @@ class Qwen2MoeWeight : public CommonMoeWeight<T> {
  protected:
   using BaseWeight::rank_;
 
-  using BaseWeight::weights_map_;
   using BaseWeight::model_config_;
+  using BaseWeight::weights_map_;
 
   using CommonWeight<T>::tensor_manager_;
 

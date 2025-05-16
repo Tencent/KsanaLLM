@@ -13,8 +13,8 @@ template <typename T>
 class Layernorm {
  public:
   // Disable a default constructor
-  Layernorm(const std::string& weight_name, float layernorm_eps,
-    const LayerCreationContext<T>& creation_context, const std::string& weight_bias_name = "");
+  Layernorm(const std::string& weight_name, float layernorm_eps, const LayerCreationContext<T>& creation_context,
+            const std::string& weight_bias_name = "");
 
   ~Layernorm();
 

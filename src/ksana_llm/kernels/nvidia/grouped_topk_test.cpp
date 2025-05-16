@@ -182,9 +182,8 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     size_t warmup_times = 10;
     size_t test_times = 50;
     for (size_t run_it = 0; run_it < warmup_times; ++run_it) {
-      InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
-                               renormalize, num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor,
-                               rank, stream);
+      InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk, renormalize,
+                           num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, rank, stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -195,9 +194,8 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start));
     for (size_t run_it = 0; run_it < test_times; ++run_it) {
-      InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
-                               renormalize, num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor,
-                               rank, stream);
+      InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk, renormalize,
+                           num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, rank, stream);
     }
     CUDA_CHECK(cudaEventRecord(stop));
     CUDA_CHECK(cudaEventSynchronize(stop));

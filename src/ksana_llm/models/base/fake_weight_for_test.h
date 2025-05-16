@@ -327,14 +327,14 @@ class FakeMoeLayersWeight : public FakeWeight {
 class FakeGptBaseBiasLayersWeight : public FakeWeight {
  public:
   FakeGptBaseBiasLayersWeight(const ModelConfig& model_config, int rank,
-                       FakeWeightValueInitializer* value_initializer = nullptr)
+                              FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
     MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
     KLLM_CHECK_WITH_INFO(model_config.tensor_para_size == 1,
                          fmt::format("only tensor_para_size == 1 supported, given {}", model_config.tensor_para_size));
-    CreateWeight("model.embed_positions.weight",
-      {model_config.max_token_num, model_config.hidden_units}, dtype, location);
+    CreateWeight("model.embed_positions.weight", {model_config.max_token_num, model_config.hidden_units}, dtype,
+                 location);
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
       // input_layernorm bias
@@ -344,7 +344,7 @@ class FakeGptBaseBiasLayersWeight : public FakeWeight {
       // attn proj bias
       CreateWeight(layer_prefix + ".self_attn.o_proj.bias", {model_config.hidden_units}, dtype, location);
       // mlp gate bias add
-      CreateWeight(layer_prefix + ".mlp.gate_proj.bias", {4* model_config.hidden_units}, dtype, location);
+      CreateWeight(layer_prefix + ".mlp.gate_proj.bias", {4 * model_config.hidden_units}, dtype, location);
       // mlp down bias add
       CreateWeight(layer_prefix + ".mlp.down_proj.bias", {model_config.hidden_units}, dtype, location);
       // query_key_value bias add
@@ -374,7 +374,7 @@ class FakeSimpleWeight : public FakeWeight {
 class FakeGptSimpleWeight : public FakeWeight {
  public:
   FakeGptSimpleWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
-                   FakeWeightValueInitializer* value_initializer = nullptr)
+                      FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, rank, value_initializer);
     auto bias_weight = std::make_shared<FakeGptBaseBiasLayersWeight>(model_config, rank, value_initializer);

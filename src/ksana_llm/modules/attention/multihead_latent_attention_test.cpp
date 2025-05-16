@@ -222,7 +222,6 @@ class MlaTest : public testing::Test {
     block_manager_config.reserved_device_memory_ratio = 0.98;
     block_manager_config.host_allocator_config.blocks_num = 0;
     block_manager_config.device_allocator_config.blocks_num = 10;
-    KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
     BlockAllocatorGroupConfig group_1_config;
     group_1_config.devices = {0};

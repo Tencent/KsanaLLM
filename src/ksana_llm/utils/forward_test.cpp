@@ -35,10 +35,8 @@ bool ExpectNearRelative(float expected, float actual, float rel_error) {
   if (relative_diff <= rel_error) {
     return true;
   } else {
-    std::cerr << "Relative error too large: expected " << expected
-              << ", actual " << actual
-              << ", relative diff " << relative_diff
-              << " > " << rel_error << std::endl;
+    std::cerr << "Relative error too large: expected " << expected << ", actual " << actual << ", relative diff "
+              << relative_diff << " > " << rel_error << std::endl;
     return false;
   }
 }
@@ -54,7 +52,7 @@ class ForwardTest : public testing::Test {
     std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
-    const auto &env = Singleton<Environment>::GetInstance();
+    const auto& env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
     env->GetModelConfig("", model_config);
 
@@ -82,7 +80,7 @@ class ForwardTest : public testing::Test {
 
     memory_allocator_ = std::make_shared<MemoryAllocator>();
     BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_,
-                                                 block_allocator_creation_fn_);
+                                                  block_allocator_creation_fn_);
     block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
     cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
   }
@@ -107,7 +105,7 @@ class ForwardTest : public testing::Test {
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
     bool load_bias = true;
-    for (std::string &file_name : weights_file_list) {
+    for (std::string& file_name : weights_file_list) {
       std::shared_ptr<BaseFileTensorLoader> weights_loader = nullptr;
       if (model_file_format == SAFETENSORS) {
         weights_loader = std::make_shared<SafeTensorsLoader>(file_name, load_bias);
@@ -173,7 +171,6 @@ class ForwardTest : public testing::Test {
     Status status = llama->Forward(schedule_id, llama_weight, forward_reqs, false);
     EXPECT_TRUE(status.OK()) << "Forward failed: " << status.GetMessage();
 
-
     // 输出 ForwardRequest 的 response
     std::cout << "Checking ForwardRequest response after Forward..." << std::endl;
 
@@ -223,9 +220,9 @@ class ForwardTest : public testing::Test {
       // 预期的 logits 值（这些值应该是通过先运行一次测试获取的）
       // 在第一次运行时，可以注释掉下面的比较代码，然后使用上面打印的值来填充这个数组
       std::vector<float> expected_logits = {
-        // 这里填入预期的 logits 值，例如：
-        -11.3281, -18.7812, -1.0293, -6.80078, -3.45312,
-        -5.90625, -4.62109, -5.72656, -5.08594, -4.875  // 根据之前的运行结果填写
+          // 这里填入预期的 logits 值，例如：
+          -11.3281, -18.7812, -1.0293,  -6.80078, -3.45312,
+          -5.90625, -4.62109, -5.72656, -5.08594, -4.875  // 根据之前的运行结果填写
       };
 
       // 检查前几个 logits 值是否符合预期 - 使用相对误差比较
@@ -233,8 +230,8 @@ class ForwardTest : public testing::Test {
       if (!expected_logits.empty()) {
         for (size_t i = 0; i < std::min(expected_logits.size(), first_few_logits.size()); ++i) {
           EXPECT_TRUE(ExpectNearRelative(expected_logits[i], first_few_logits[i], relative_error_threshold))
-              << "Values differ at index " << i << ": expected " << expected_logits[i]
-              << ", actual " << first_few_logits[i];
+              << "Values differ at index " << i << ": expected " << expected_logits[i] << ", actual "
+              << first_few_logits[i];
         }
       }
 #endif
@@ -294,7 +291,6 @@ class ForwardTest : public testing::Test {
     Status status = llama->Forward(schedule_id, llama_weight, forward_reqs, false);
     EXPECT_TRUE(status.OK()) << "Forward failed: " << status.GetMessage();
 
-
     // 输出 ForwardRequest 的 response
     std::cout << "Checking ForwardRequest response after Forward..." << std::endl;
 
@@ -303,7 +299,7 @@ class ForwardTest : public testing::Test {
 
     // 检查是否包含 layernorm 数据
     EXPECT_TRUE(forward.response->find("layernorm") != forward.response->end())
-                                                    << "Response should contain layernorm data";
+        << "Response should contain layernorm data";
 
     const auto& layernorm_tensor = forward.response->at("layernorm");
 
@@ -360,7 +356,6 @@ class ForwardTest : public testing::Test {
     llama.reset();
     DeviceSynchronize();
   }
-
 
  protected:
   ModelConfig model_config;

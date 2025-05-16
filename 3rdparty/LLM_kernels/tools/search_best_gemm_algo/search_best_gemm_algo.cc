@@ -24,7 +24,8 @@ DEFINE_uint64(k, 0ull, "k to search, priority is higher than max_k");
 
 DEFINE_string(input_dtype, "fp16", "input data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
 DEFINE_string(output_dtype, "fp16", "output data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
-DEFINE_string(inner_compute_dtype, "fp32", "inner compute buffer data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
+DEFINE_string(inner_compute_dtype, "fp32",
+              "inner compute buffer data type, default is fp16, option: fp32, fp16, bf16, fp8_e4m3");
 
 DEFINE_string(output_file, "gemm_algo_map.yaml", "output the search result");
 

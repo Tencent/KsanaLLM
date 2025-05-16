@@ -39,7 +39,7 @@ void PytorchFileTensorLoader::LoadPytorchBin() {
       continue;
     }
     tensor_name_list_.push_back(tensor_name);
-    KLLM_LOG_DEBUG << "read " << tensor_name << std::endl;
+    KLLM_LOG_DEBUG << "PytorchFileTensorLoader read: " << tensor_name << " finished.";
     py::object value_obj = py::reinterpret_borrow<py::object>(item.second);
     pytorch_tensor_map_[tensor_name] = THPVariable_Unpack(value_obj.ptr());
   }

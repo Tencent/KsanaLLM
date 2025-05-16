@@ -19,14 +19,14 @@
 #include "ksana_llm/models/baichuan/baichuan_model.h"
 #include "ksana_llm/models/chatglm/chatglm_model.h"
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
+#include "ksana_llm/models/gpt/gpt_model.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_model.h"
+#include "ksana_llm/models/internlm2/internlm_model.h"
+#include "ksana_llm/models/internlmxcomposer2/internlmxcomposer2_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
-#include "ksana_llm/models/internlm2/internlm_model.h"
-#include "ksana_llm/models/internlmxcomposer2/internlmxcomposer2_model.h"
-#include "ksana_llm/models/gpt/gpt_model.h"
 
 namespace ksana_llm {
 
@@ -94,8 +94,8 @@ void ModelInstance::Load() {
     CreateModelInstance<Internlm2Model>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("internlmxcomposer2") != std::string::npos) {
     type = "internlm2";
-    CreateModelInstance<InternlmxComposer2Model>(unified_model_type, model_config_,
-                                                 context_, models_, weight_instance_);
+    CreateModelInstance<InternlmxComposer2Model>(unified_model_type, model_config_, context_, models_,
+                                                 weight_instance_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     type = "hunyuan";
     CreateModelInstance<HunyuanLargeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);

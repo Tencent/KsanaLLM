@@ -3,9 +3,9 @@
 ==============================================================================*/
 
 #include "ksana_llm/modules/basic/bmm.h"
+#include "ksana_llm/kernels/permute.h"
 #include "ksana_llm/layers/batched_matmul_layer.h"
 #include "ksana_llm/layers/permute_layer.h"
-#include "ksana_llm/kernels/permute.h"
 
 namespace ksana_llm {
 
@@ -13,8 +13,8 @@ template <typename T>
 Bmm<T>::Bmm(const std::string& weight_name, const LayerCreationContext<T>& creation_context,
             const GroupQuantBackend& group_quant_backend) {
   bmm_layer_ = creation_context.matmul_layer_factory->AutoCreateLayer(
-    creation_context.base_weight, "", TYPE_VOID, creation_context.input_type,
-    creation_context.output_type, group_quant_backend, {});
+      creation_context.base_weight, "", TYPE_VOID, creation_context.input_type, creation_context.output_type,
+      group_quant_backend, {});
 
   context_ = creation_context.context;
   rank_ = creation_context.rank;

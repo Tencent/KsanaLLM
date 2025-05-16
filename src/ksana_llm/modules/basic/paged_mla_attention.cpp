@@ -71,7 +71,7 @@ PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, Ab
         fmt::format("model.layers.{}.self_attn.w_q_uk.weight", layer_idx));
     attn_w_uv_o_weight_ = creation_context.base_weight->GetModelWeights(
         fmt::format("model.layers.{}.self_attn.w_uv_o.weight", layer_idx));
-  } else if (absorb_type ==  AbsorbWeightsType::kAbsorbTypeBMM) {
+  } else if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
     attn_w_uv_weight_ =
         creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_uv.weight", layer_idx));
   }

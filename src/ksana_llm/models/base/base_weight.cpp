@@ -60,7 +60,6 @@ bool BaseWeight::IsPipelineNodeWeight(const std::string& tensor_name) {
   return false;
 }
 
-
 bool BaseWeight::TryToLoadWeightsFromCache() {
   ModelFileFormat model_file_format;
   std::filesystem::path cache_path(GetCacheFolder());
@@ -116,7 +115,6 @@ bool BaseWeight::TryToLoadWeightsFromCache() {
   worker_loader_threadpool->Stop();
   return true;
 }
-
 
 bool BaseWeight::SaveWeightsToCacheFolder() {
   std::filesystem::path target_cache_path(GetCacheFolder());

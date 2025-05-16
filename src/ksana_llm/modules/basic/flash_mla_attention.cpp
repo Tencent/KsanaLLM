@@ -27,7 +27,7 @@ FlashMlaAttention<T>::FlashMlaAttention(const size_t layer_idx, bool is_neox,
   // we use push back to make it work.
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.model_config.quant_config.method);  // for quant method
-  attention_param.push_back(attn_config.model_config.layernorm_eps);  // for q k layernorm
+  attention_param.push_back(attn_config.model_config.layernorm_eps);        // for q k layernorm
   attention_param.push_back(attn_config.model_config.use_qk_norm);
   attention_param.push_back(attn_config.idx);
   attention_param.push_back(attn_config.layer_num_on_node);

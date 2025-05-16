@@ -20,8 +20,8 @@ class GPTWeight : public CommonWeight<T> {
   using BaseWeight::context_;
   using BaseWeight::rank_;
 
-  using BaseWeight::weights_map_;
   using BaseWeight::weights_data_type_map_;
+  using BaseWeight::weights_map_;
 
   using BaseWeight::model_config_;
 

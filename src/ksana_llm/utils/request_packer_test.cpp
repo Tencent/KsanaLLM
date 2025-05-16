@@ -297,7 +297,7 @@ TEST_F(RequestPackerTest, LogitsGatherAllTest) {
   // Step 1: Set up a request with logits target and GATHER_ALL mode
   request.prompt = "test prompt";
   target.target_name = "logits";
-  target.slice_pos.emplace_back(0, 0);  // [0, 0]
+  target.slice_pos.emplace_back(0, 0);      // [0, 0]
   target.token_reduce_mode = "GATHER_ALL";  // Using GATHER_ALL mode for logits
   request.request_target.push_back(target);
   batch_request.requests.push_back(request);
@@ -312,8 +312,7 @@ TEST_F(RequestPackerTest, LogitsGatherAllTest) {
   ASSERT_TRUE(ksana_python_inputs[0]->request_target.count(target.target_name));
 
   // Verify that the token_reduce_mode is correctly set to GATHER_ALL
-  ASSERT_EQ(ksana_python_inputs[0]->request_target[target.target_name].token_reduce_mode,
-            TokenReduceMode::GATHER_ALL);
+  ASSERT_EQ(ksana_python_inputs[0]->request_target[target.target_name].token_reduce_mode, TokenReduceMode::GATHER_ALL);
 
   // Step 2: Create a KsanaPythonOutput with logits data
   // For GATHER_ALL mode, we need to simulate a 2D tensor with shape [token_count, vocab_size]
@@ -348,13 +347,13 @@ TEST_F(RequestPackerTest, LogitsGatherAllTest) {
 
   // Verify the shape of the returned tensor - it should be 2D for GATHER_ALL mode
   ASSERT_EQ(batch_response.responses[0].response[0].tensor.shape.size(), 2ul);
-  ASSERT_EQ(batch_response.responses[0].response[0].tensor.shape[0], 1);  // token_count
+  ASSERT_EQ(batch_response.responses[0].response[0].tensor.shape[0], 1);           // token_count
   ASSERT_EQ(batch_response.responses[0].response[0].tensor.shape[1], vocab_size);  // vocab_size
 
   // Decode and verify the logits data
   auto logits_response_bytes =
       base64::decode_into<std::vector<uint8_t>>(batch_response.responses[0].response[0].tensor.data.begin(),
-                                               batch_response.responses[0].response[0].tensor.data.end());
+                                                batch_response.responses[0].response[0].tensor.data.end());
   std::vector<float> logits_response(logits_data.size());
   memcpy(logits_response.data(), logits_response_bytes.data(), logits_response_bytes.size());
 

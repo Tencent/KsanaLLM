@@ -2,8 +2,8 @@
 
 ==============================================================================*/
 
-#include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include <cstdlib>
+#include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_utils.h"
@@ -12,13 +12,13 @@ namespace ksana_llm {
 
 template <typename T>
 Status AssembleTokensHiddenLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context,
-                                       int rank) {
+                                          int rank) {
   return Status(RET_UNDEFINED_REFERENCE, "AssembleTokensHiddenLayer not supported.");
 }
 
 template <typename T>
 Status AssembleTokensHiddenLayer<T>::Forward(const std::vector<Tensor>& input_tensors,
-                                          std::vector<Tensor>& output_tensors) {
+                                             std::vector<Tensor>& output_tensors) {
   return Status(RET_UNDEFINED_REFERENCE, "AssembleTokensHiddenLayer not supported.");
 }
 template class AssembleTokensHiddenLayer<float>;

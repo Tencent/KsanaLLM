@@ -13,8 +13,7 @@ namespace ksana_llm {
 
 LocalEndpoint::LocalEndpoint(const EndpointConfig &endpoint_config,
                              Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue)
-    : endpoint_config_(endpoint_config), request_queue_(request_queue) {
-}
+    : endpoint_config_(endpoint_config), request_queue_(request_queue) {}
 
 Status LocalEndpoint::Handle(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                              const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,

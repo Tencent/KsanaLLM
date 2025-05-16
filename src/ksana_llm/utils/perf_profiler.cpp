@@ -4,7 +4,6 @@
 #include "ksana_llm/utils/perf_profiler.h"
 #include "ksana_llm/utils/logger.h"
 
-
 #ifdef ENABLE_CUDA
 #  include "nvToolsExt.h"
 #endif

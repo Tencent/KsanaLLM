@@ -196,23 +196,21 @@ void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forw
   model_input_->ParseFromRequests(forward_reqs, run_mode);
 
   // create forward shape tensor
-  attn_ctx_.forward_shape.shape = {
-      model_input_->multi_token_request_num,
-      model_input_->multi_token_request_max_tokens,
-      model_input_->dp_multi_token_request_total_block_num,
-      model_input_->single_token_request_num,
-      model_input_->single_token_request_max_tokens,
-      model_input_->dp_single_token_request_total_block_num,
-      model_input_->dp_max_forwarding_tokens,
-      model_input_->total_prefix_len,
-      model_input_->dp_multi_token_request_num,
-      model_input_->dp_multi_token_request_max_tokens,
-      model_input_->dp_single_token_request_num,
-      model_input_->dp_single_token_request_max_tokens,
-      model_input_->dp_single_token_request_total_block_num,
-      model_input_->dp_max_forwarding_tokens,
-      model_input_->dp_total_prefix_len
-  };
+  attn_ctx_.forward_shape.shape = {model_input_->multi_token_request_num,
+                                   model_input_->multi_token_request_max_tokens,
+                                   model_input_->dp_multi_token_request_total_block_num,
+                                   model_input_->single_token_request_num,
+                                   model_input_->single_token_request_max_tokens,
+                                   model_input_->dp_single_token_request_total_block_num,
+                                   model_input_->dp_max_forwarding_tokens,
+                                   model_input_->total_prefix_len,
+                                   model_input_->dp_multi_token_request_num,
+                                   model_input_->dp_multi_token_request_max_tokens,
+                                   model_input_->dp_single_token_request_num,
+                                   model_input_->dp_single_token_request_max_tokens,
+                                   model_input_->dp_single_token_request_total_block_num,
+                                   model_input_->dp_max_forwarding_tokens,
+                                   model_input_->dp_total_prefix_len};
 #ifdef ENABLE_ACL
   attn_ctx_.forward_shape.shape = {
       std::max(model_input_->multi_token_request_num, model_input_->single_token_request_num),

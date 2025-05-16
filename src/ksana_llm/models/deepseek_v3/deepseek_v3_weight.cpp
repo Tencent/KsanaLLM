@@ -58,9 +58,7 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
       weights_map_.erase("empty_score_bias");
     }
   }
-  KLLM_LOG_DEBUG << "******************-------------******************";
   // Absorb
-
   if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeUKV) {
     size_t max_token_num = model_config_.max_scheduler_token_num;
     size_t max_batch_size = model_config_.max_batch_size;
@@ -79,10 +77,6 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
     // "qk_rope_head_dim": 64,
     // "v_head_dim": 128,
     for (const auto layer_idx : required_layer_idx_.all) {
-      // // W_QR
-      // Tensor q_b_rope_proj_weight =
-      //     weights_map_[fmt::format("model.layers.{}.self_attn.q_b_rope_proj.weight", layer_idx)]; // (2048, 1024)
-      //     (shape : q_lora_rank, num_attn_heads, qk_rope_head_dim)
       // W_Q
       std::string q_b_lora_proj_name = fmt::format("model.layers.{}.self_attn.q_b_nope_proj.weight", layer_idx);
       Tensor q_b_lora_proj_weight =
@@ -144,14 +138,8 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
         is_dequant = "_dequant";
         std::swap(w_q_uk_weight.shape[0], w_q_uk_weight.shape[1]);
         std::swap(w_uv_o_weight.shape[0], w_uv_o_weight.shape[1]);
-        // w_q_uk_weight.SaveToFile("d.w_q_uk_d");
-        // w_uv_o_weight.SaveToFile("d.w_uv_o_d");
         Tensor quant_w_q_uk_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_q_uk_name);
         Tensor quant_w_uv_o_weight = quant_weight_solver_->QuantMlaFp8E4m3BlockWiseTensor(w_uv_o_name);
-        // quant_w_q_uk_weight.SaveToFile("d.w_q_uk_quant");
-        // quant_w_uv_o_weight.SaveToFile("d.w_uv_o_quant");
-        // quant_w_q_uk_weight.weight_scales->SaveToFile("d.w_q_uk_quant.weight_scales");
-        // quant_w_uv_o_weight.weight_scales->SaveToFile("d.w_uv_o_quant.weight_scales");
       } else if (model_config_.quant_config.method == QUANT_GPTQ) {
         is_dequant = "_dequant";
         weights_map_[w_q_uk_name] = weights_map_[w_q_uk_name + is_dequant];
@@ -168,7 +156,6 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
           ++it;
         }
       }
-      KLLM_LOG_DEBUG << "******************-------------******************";
     }
   }
 

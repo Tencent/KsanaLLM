@@ -573,8 +573,8 @@ class BatchSchedulerEnvironmentSimulator {
     if (req->finish_status.OK()) {
       EXPECT_EQ(expect_output_tokens.size(), req->output_tokens.size());
       if (expect_output_tokens.size() != req->output_tokens.size()) {
-        KLLM_LOG_DEBUG << "check size fail " << req;
-        std::cout << "check size fail " << *req << std::endl;
+        KLLM_LOG_ERROR << "check size fail " << req;
+        std::cerr << "check size fail " << *req << std::endl;
       }
       EXPECT_EQ(expect_output_tokens.size(), req->input_tokens.size() + expected_generate_output_token_num);
       for (size_t i = 0; i < req->output_tokens.size(); i++) {

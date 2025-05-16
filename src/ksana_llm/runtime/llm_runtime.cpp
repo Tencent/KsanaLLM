@@ -540,8 +540,6 @@ Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) 
     if (!schedule_output->swapout_req_block_ids[dp_swapout_req_block_ids_idx].empty()) {
       for (auto it = schedule_output->swapout_req_block_ids[dp_swapout_req_block_ids_idx].begin();
            it != schedule_output->swapout_req_block_ids[dp_swapout_req_block_ids_idx].end(); ++it) {
-        KLLM_LOG_DEBUG << "Swapout req dp idx " << dp_swapout_req_block_ids_idx << ": " << it->first
-                       << ", block num:" << it->second.size();
         Status status =
             cache_managers_[dp_swapout_req_block_ids_idx]->SwapoutRequestMemoryBlockAsync(it->first, it->second);
         if (!status.OK()) {
@@ -556,8 +554,6 @@ Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) 
     if (!schedule_output->swapin_req_block_ids[dp_swapin_req_block_ids_idx].empty()) {
       for (auto it = schedule_output->swapin_req_block_ids[dp_swapin_req_block_ids_idx].begin();
            it != schedule_output->swapin_req_block_ids[dp_swapin_req_block_ids_idx].end(); ++it) {
-        KLLM_LOG_DEBUG << "Swapin req dp idx " << dp_swapin_req_block_ids_idx << ": " << it->first
-                       << ", block num:" << it->second.size();
         Status status =
             cache_managers_[dp_swapin_req_block_ids_idx]->SwapinRequestMemoryBlockAsync(it->first, it->second);
         if (!status.OK()) {
@@ -573,16 +569,12 @@ Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) 
   for (size_t dp_merged_swapout_req_ids_idx = 0;
        dp_merged_swapout_req_ids_idx < schedule_output->merged_swapout_req_ids.size();
        ++dp_merged_swapout_req_ids_idx) {
-    KLLM_LOG_DEBUG << "Wait dp " << dp_merged_swapout_req_ids_idx << " swapout reqs finish, size:"
-                   << schedule_output->merged_swapout_req_ids[dp_merged_swapout_req_ids_idx].size();
     cache_managers_[dp_merged_swapout_req_ids_idx]->WaitSwapoutRequestMemoryBlock(
         schedule_output->merged_swapout_req_ids[dp_merged_swapout_req_ids_idx]);
   }
 
   for (size_t dp_merged_swapin_req_ids_idx = 0;
        dp_merged_swapin_req_ids_idx < schedule_output->merged_swapin_req_ids.size(); ++dp_merged_swapin_req_ids_idx) {
-    KLLM_LOG_DEBUG << "Wait dp " << dp_merged_swapin_req_ids_idx << " swapin reqs finish, size:"
-                   << schedule_output->merged_swapin_req_ids[dp_merged_swapin_req_ids_idx].size();
     cache_managers_[dp_merged_swapin_req_ids_idx]->WaitSwapinRequestMemoryBlock(
         schedule_output->merged_swapin_req_ids[dp_merged_swapin_req_ids_idx]);
   }

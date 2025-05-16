@@ -33,5 +33,4 @@ template class PagedMlaAttentionLayer<bfloat16, uint8_t, KVCacheType::kFp8E4M3>;
 template class PagedMlaAttentionLayer<bfloat16, uint8_t, KVCacheType::kFp8E5M2>;
 #endif
 
-
 }  // namespace ksana_llm

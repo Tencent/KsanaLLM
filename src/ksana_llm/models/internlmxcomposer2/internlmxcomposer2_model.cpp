@@ -8,10 +8,11 @@ namespace ksana_llm {
 
 template <typename T>
 InternlmxComposer2DecoderLayer<T>::InternlmxComposer2DecoderLayer(int layer_idx,
-    LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config,
-    TensorBuffer* plora_a_buffer_, TensorBuffer* plora_b_buffer_)
-    : layer_idx_(layer_idx), plora_a_buffer_(plora_a_buffer_),
-       plora_b_buffer_(plora_b_buffer_) {
+                                                                  LayerCreationContext<T>& creation_context,
+                                                                  ModelCreationConfig& model_creation_config,
+                                                                  TensorBuffer* plora_a_buffer_,
+                                                                  TensorBuffer* plora_b_buffer_)
+    : layer_idx_(layer_idx), plora_a_buffer_(plora_a_buffer_), plora_b_buffer_(plora_b_buffer_) {
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
   input_layernorms_ = std::make_shared<Layernorm<T>>(
@@ -22,47 +23,46 @@ InternlmxComposer2DecoderLayer<T>::InternlmxComposer2DecoderLayer(int layer_idx,
 
   // GEMM related
   adds_ = std::make_shared<Add<T>>(creation_context);
-  gate_proj_plora_a_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.Plora_A.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  gate_proj_plora_b_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.Plora_B.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  up_proj_plora_a_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.Plora_A.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  up_proj_plora_b_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.Plora_B.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  down_proj_plora_a_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.Plora_A.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  down_proj_plora_b_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.Plora_B.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  qkv_lora_a_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.qkv_proj.Plora_A.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  qkv_lora_b_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.qkv_rproj.Plora_B.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  o_lora_a_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.o_proj.Plora_A.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  o_lora_b_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.o_proj.Plora_B.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
+  gate_proj_plora_a_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.Plora_A.weight", creation_context,
+                                                   model_creation_config.attn_config.model_config.quant_config.backend);
+  gate_proj_plora_b_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.Plora_B.weight", creation_context,
+                                                   model_creation_config.attn_config.model_config.quant_config.backend);
+  up_proj_plora_a_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.Plora_A.weight", creation_context,
+                                                 model_creation_config.attn_config.model_config.quant_config.backend);
+  up_proj_plora_b_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.Plora_B.weight", creation_context,
+                                                 model_creation_config.attn_config.model_config.quant_config.backend);
+  down_proj_plora_a_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.Plora_A.weight", creation_context,
+                                                   model_creation_config.attn_config.model_config.quant_config.backend);
+  down_proj_plora_b_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.Plora_B.weight", creation_context,
+                                                   model_creation_config.attn_config.model_config.quant_config.backend);
+  qkv_lora_a_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.qkv_proj.Plora_A.weight", creation_context,
+                                                 model_creation_config.attn_config.model_config.quant_config.backend);
+  qkv_lora_b_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.qkv_rproj.Plora_B.weight", creation_context,
+                                                 model_creation_config.attn_config.model_config.quant_config.backend);
+  o_lora_a_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.o_proj.Plora_A.weight", creation_context,
+                                               model_creation_config.attn_config.model_config.quant_config.backend);
+  o_lora_b_proj_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.o_proj.Plora_B.weight", creation_context,
+                                               model_creation_config.attn_config.model_config.quant_config.backend);
 
   // attention related
   bool is_neox = true;
-  attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  attn_o_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.o_proj.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
+  attn_qkv_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.query_key_value.weight", creation_context,
+                                                model_creation_config.attn_config.model_config.quant_config.backend);
+  attn_o_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".self_attn.o_proj.weight", creation_context,
+                                              model_creation_config.attn_config.model_config.quant_config.backend);
   model_creation_config.attn_config.idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
   flash_attentions_ = std::make_shared<FlashAttention<T>>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention<T>>(is_neox, creation_context, model_creation_config.attn_config);
 
   // ffn related
-  mlp_gate_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
-  mlp_up_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.weight",
-      creation_context, model_creation_config.attn_config.model_config.quant_config.backend);
-  mlp_down_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.weight",
-      creation_context,  model_creation_config.attn_config.model_config.quant_config.backend);
+  mlp_gate_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.gate_proj.weight", creation_context,
+                                                model_creation_config.attn_config.model_config.quant_config.backend);
+  mlp_up_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.up_proj.weight", creation_context,
+                                              model_creation_config.attn_config.model_config.quant_config.backend);
+  mlp_down_projs_ = std::make_shared<Linear<T>>(layer_prefix + ".mlp.down_proj.weight", creation_context,
+                                                model_creation_config.attn_config.model_config.quant_config.backend);
   tp_comm_ = std::make_shared<TpCommunicator<T>>();
   silu_muls_ = std::make_shared<SiluMul<T>>(creation_context);
-
 
 #ifdef ENABLE_CUDA
   mask_muls_ = std::make_shared<Mul<T>>(creation_context);
@@ -71,40 +71,42 @@ InternlmxComposer2DecoderLayer<T>::InternlmxComposer2DecoderLayer(int layer_idx,
 
 template <typename T>
 Status InternlmxComposer2DecoderLayer<T>::FlashAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-      ForwardingContext<T>& forwarding_context) {
-  return flash_attentions_->Forward(hidden_buffer_tensors_0,
-    forwarding_context.model_input_, hidden_buffer_tensors_1, reduce_buffer_tensors, forwarding_context.attn_ctx_,
-    query_layernorm_weight_, key_layernorm_weight_);
+                                                                std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                                std::vector<Tensor>& reduce_buffer_tensors,
+                                                                ForwardingContext<T>& forwarding_context) {
+  return flash_attentions_->Forward(hidden_buffer_tensors_0, forwarding_context.model_input_, hidden_buffer_tensors_1,
+                                    reduce_buffer_tensors, forwarding_context.attn_ctx_, query_layernorm_weight_,
+                                    key_layernorm_weight_);
 }
 
 template <typename T>
 Status InternlmxComposer2DecoderLayer<T>::PagedAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-      ForwardingContext<T>& forwarding_context) {
+                                                                std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                                std::vector<Tensor>& reduce_buffer_tensors,
+                                                                ForwardingContext<T>& forwarding_context) {
   CREATE_BUFFER_SCOPE(kv_cache_buffer_tensors, forwarding_context.buffers_->kv_cache_buffer);
-  return paged_attentions_->Forward(hidden_buffer_tensors_0,
-    forwarding_context.model_input_, hidden_buffer_tensors_1, reduce_buffer_tensors,
-    kv_cache_buffer_tensors[0], forwarding_context.attn_ctx_, query_layernorm_weight_, key_layernorm_weight_);
+  return paged_attentions_->Forward(hidden_buffer_tensors_0, forwarding_context.model_input_, hidden_buffer_tensors_1,
+                                    reduce_buffer_tensors, kv_cache_buffer_tensors[0], forwarding_context.attn_ctx_,
+                                    query_layernorm_weight_, key_layernorm_weight_);
 }
 
 template <typename T>
 Status InternlmxComposer2DecoderLayer<T>::ForwardMha(std::vector<Tensor>& hidden_buffer_tensors_0,
-      std::vector<Tensor>& reduce_buffer_tensors, std::vector<Tensor>& hidden_buffer_tensors_1,
-      const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context) {
+                                                     std::vector<Tensor>& reduce_buffer_tensors,
+                                                     std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                     const bool is_multi_token_forward,
+                                                     ForwardingContext<T>& forwarding_context) {
   // Attn proj MatMul
-  STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(hidden_buffer_tensors_0,
-                                               hidden_buffer_tensors_1));
+  STATUS_CHECK_RETURN(attn_qkv_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
 #ifdef ENABLE_CUDA
   if (forwarding_context.model_input_->multi_token_request_num && forwarding_context.model_input_->is_mask) {
     CREATE_BUFFER_SCOPE(plora_b_buffer_tensor, plora_b_buffer_);
     CREATE_BUFFER_SCOPE(plora_a_buffer_tensor, plora_a_buffer_);
-    STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0],
-                        forwarding_context.model_input_->im_mask, plora_a_buffer_tensor));
+    STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0], forwarding_context.model_input_->im_mask,
+                                            plora_a_buffer_tensor));
     STATUS_CHECK_RETURN(qkv_lora_a_proj_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
     STATUS_CHECK_RETURN(qkv_lora_b_proj_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
-    STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0],
-                        plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
+    STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0], plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
   }
 #endif
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
@@ -124,8 +126,7 @@ Status InternlmxComposer2DecoderLayer<T>::ForwardMha(std::vector<Tensor>& hidden
   }
 
   if (forwarding_context.model_input_->single_token_request_num) {
-    PagedAttentionForward(hidden_buffer_tensors_0, hidden_buffer_tensors_1,
-                            reduce_buffer_tensors, forwarding_context);
+    PagedAttentionForward(hidden_buffer_tensors_0, hidden_buffer_tensors_1, reduce_buffer_tensors, forwarding_context);
   }
   if (forwarding_context.model_communicator_) {
     STATUS_CHECK_RETURN(attn_o_projs_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors));
@@ -136,14 +137,12 @@ Status InternlmxComposer2DecoderLayer<T>::ForwardMha(std::vector<Tensor>& hidden
     if (forwarding_context.model_input_->multi_token_request_num && forwarding_context.model_input_->is_mask) {
       CREATE_BUFFER_SCOPE(plora_b_buffer_tensor, plora_b_buffer_);
       CREATE_BUFFER_SCOPE(plora_a_buffer_tensor, plora_a_buffer_);
-      STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0],
-        forwarding_context.model_input_->im_mask, plora_b_buffer_tensor));
+      STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0], forwarding_context.model_input_->im_mask,
+                                              plora_b_buffer_tensor));
+      STATUS_CHECK_RETURN(o_lora_a_proj_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
+      STATUS_CHECK_RETURN(o_lora_b_proj_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
       STATUS_CHECK_RETURN(
-          o_lora_a_proj_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
-      STATUS_CHECK_RETURN(
-          o_lora_b_proj_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
-      STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0],
-          plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
+          adds_->Forward(hidden_buffer_tensors_1[0], plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
     }
 #endif
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
@@ -151,11 +150,12 @@ Status InternlmxComposer2DecoderLayer<T>::ForwardMha(std::vector<Tensor>& hidden
   return Status();
 }
 
-
 template <typename T>
 Status InternlmxComposer2DecoderLayer<T>::ForwardMlp(std::vector<Tensor>& hidden_buffer_tensors_0,
-    std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context) {
+                                                     std::vector<Tensor>& hidden_buffer_tensors_1,
+                                                     std::vector<Tensor>& reduce_buffer_tensors,
+                                                     const bool is_multi_token_forward,
+                                                     ForwardingContext<T>& forwarding_context) {
   // Mlp gate_proj MatMul
   STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
   // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
@@ -165,28 +165,21 @@ Status InternlmxComposer2DecoderLayer<T>::ForwardMlp(std::vector<Tensor>& hidden
   if (forwarding_context.model_input_->multi_token_request_num && forwarding_context.model_input_->is_mask) {
     CREATE_BUFFER_SCOPE(plora_b_buffer_tensor, plora_b_buffer_);
     CREATE_BUFFER_SCOPE(plora_a_buffer_tensor, plora_a_buffer_);
-    STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0],
-        forwarding_context.model_input_->im_mask, plora_b_buffer_tensor));
-    STATUS_CHECK_RETURN(
-        gate_proj_plora_a_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
-    STATUS_CHECK_RETURN(
-        gate_proj_plora_b_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
-    STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0],
-        plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
-    STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0],
-        forwarding_context.model_input_->im_mask, plora_b_buffer_tensor));
-    STATUS_CHECK_RETURN(
-        up_proj_plora_a_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
-    STATUS_CHECK_RETURN(
-        up_proj_plora_b_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
-    STATUS_CHECK_RETURN(adds_->Forward(reduce_buffer_tensors[0],
-        plora_b_buffer_tensor[0], reduce_buffer_tensors));
+    STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0], forwarding_context.model_input_->im_mask,
+                                            plora_b_buffer_tensor));
+    STATUS_CHECK_RETURN(gate_proj_plora_a_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
+    STATUS_CHECK_RETURN(gate_proj_plora_b_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
+    STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0], plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
+    STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0], forwarding_context.model_input_->im_mask,
+                                            plora_b_buffer_tensor));
+    STATUS_CHECK_RETURN(up_proj_plora_a_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
+    STATUS_CHECK_RETURN(up_proj_plora_b_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
+    STATUS_CHECK_RETURN(adds_->Forward(reduce_buffer_tensors[0], plora_b_buffer_tensor[0], reduce_buffer_tensors));
   }
 #endif
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
-  STATUS_CHECK_RETURN(silu_muls_->Forward(hidden_buffer_tensors_0[0],
-                                          reduce_buffer_tensors[0],
-                                          hidden_buffer_tensors_0));
+  STATUS_CHECK_RETURN(
+      silu_muls_->Forward(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], hidden_buffer_tensors_0));
   // Mlp down_proj MatMul
   if (forwarding_context.model_communicator_) {
     STATUS_CHECK_RETURN(mlp_down_projs_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors));
@@ -197,14 +190,12 @@ Status InternlmxComposer2DecoderLayer<T>::ForwardMlp(std::vector<Tensor>& hidden
     if (forwarding_context.model_input_->multi_token_request_num && forwarding_context.model_input_->is_mask) {
       CREATE_BUFFER_SCOPE(plora_b_buffer_tensor, plora_b_buffer_);
       CREATE_BUFFER_SCOPE(plora_a_buffer_tensor, plora_a_buffer_);
-      STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0],
-        forwarding_context.model_input_->im_mask, plora_b_buffer_tensor));
+      STATUS_CHECK_RETURN(mask_muls_->Forward(hidden_buffer_tensors_0[0], forwarding_context.model_input_->im_mask,
+                                              plora_b_buffer_tensor));
+      STATUS_CHECK_RETURN(down_proj_plora_a_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
+      STATUS_CHECK_RETURN(down_proj_plora_b_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
       STATUS_CHECK_RETURN(
-          down_proj_plora_a_->Forward(plora_b_buffer_tensor[0], plora_a_buffer_tensor));
-      STATUS_CHECK_RETURN(
-          down_proj_plora_b_->Forward(plora_a_buffer_tensor[0], plora_b_buffer_tensor));
-      STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0],
-        plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
+          adds_->Forward(hidden_buffer_tensors_1[0], plora_b_buffer_tensor[0], hidden_buffer_tensors_1));
     }
 #endif
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
@@ -215,7 +206,8 @@ Status InternlmxComposer2DecoderLayer<T>::ForwardMlp(std::vector<Tensor>& hidden
 
 template <typename T>
 Status InternlmxComposer2DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer,
-      const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context) {
+                                                  const bool is_multi_token_forward,
+                                                  ForwardingContext<T>& forwarding_context) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.buffers_->hidden_buffer_1);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
@@ -223,25 +215,22 @@ Status InternlmxComposer2DecoderLayer<T>::Forward(std::vector<Tensor>& residual_
   // Pre layernorm uses layernorm input for residual connection.
   input_layernorms_->Forward(residual_buffer, hidden_buffer_tensors_0);
   // MultiHeadAttention
-  STATUS_CHECK_RETURN(ForwardMha(hidden_buffer_tensors_0, reduce_buffer_tensors,
-    hidden_buffer_tensors_1, is_multi_token_forward, forwarding_context));
+  STATUS_CHECK_RETURN(ForwardMha(hidden_buffer_tensors_0, reduce_buffer_tensors, hidden_buffer_tensors_1,
+                                 is_multi_token_forward, forwarding_context));
   // AllReduce Sum
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
   // Attn residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
   // Pre mlp layernorm
   // Pre layernorm uses layernorm input for residual connection.
   post_attention_layernorms_->Forward(residual_buffer, hidden_buffer_tensors_0);
   // Common mlp
-  STATUS_CHECK_RETURN(
-      ForwardMlp(hidden_buffer_tensors_0, hidden_buffer_tensors_1, reduce_buffer_tensors,
-        is_multi_token_forward, forwarding_context));
+  STATUS_CHECK_RETURN(ForwardMlp(hidden_buffer_tensors_0, hidden_buffer_tensors_1, reduce_buffer_tensors,
+                                 is_multi_token_forward, forwarding_context));
   // AllReduce Sum
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
   // Mlp residual add
-  STATUS_CHECK_RETURN(
-      adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+  STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
   return Status();
 }
 
@@ -254,7 +243,7 @@ Status InternlmxComposer2<T>::GetModelRunConfig(ModelRunConfig& model_run_config
 
 template <typename T>
 Status InternlmxComposer2<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-    ModelCreationConfig& model_creation_config) {
+                                           ModelCreationConfig& model_creation_config) {
   auto& model_config = model_creation_config.attn_config.model_config;
   DataType weight_type = model_config.weight_data_type;
   size_t vocab_size_pad =
@@ -268,18 +257,17 @@ Status InternlmxComposer2<T>::CreateLayers(LayerCreationContext<T>& creation_con
   size_t max_token_num = model_config.max_scheduler_token_num;
   size_t max_batch_size = model_config.max_batch_size;
   int inter_size_per_tp = model_config.inter_size / tensor_para_size;
-  int max_dim = std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units),
-                          inter_size_per_tp);
+  int max_dim =
+      std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units), inter_size_per_tp);
   size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad, max_token_num * max_dim);
   plora_a_buffer_ =
-    creation_context.buffer_mgr_->CreateBufferTensor("plora_a_buffer", {hidden_buffer_size}, weight_type);
+      creation_context.buffer_mgr_->CreateBufferTensor("plora_a_buffer", {hidden_buffer_size}, weight_type);
   plora_b_buffer_ =
-    creation_context.buffer_mgr_->CreateBufferTensor("plora_b_buffer", {hidden_buffer_size}, weight_type);
+      creation_context.buffer_mgr_->CreateBufferTensor("plora_b_buffer", {hidden_buffer_size}, weight_type);
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {
-    decoder_layers_[layer_idx] =
-        std::make_shared<InternlmxComposer2DecoderLayer<T>>(layer_idx,
-          creation_context, model_creation_config, plora_a_buffer_, plora_b_buffer_);
+    decoder_layers_[layer_idx] = std::make_shared<InternlmxComposer2DecoderLayer<T>>(
+        layer_idx, creation_context, model_creation_config, plora_a_buffer_, plora_b_buffer_);
   }
   return Status();
 }
@@ -302,8 +290,9 @@ template class InternlmxComposer2<bfloat16>;
 #endif
 
 template <typename T>
-InternlmxComposer2Model<T>::InternlmxComposer2Model(const ModelConfig& model_config,
-    const int rank, std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight)
+InternlmxComposer2Model<T>::InternlmxComposer2Model(const ModelConfig& model_config, const int rank,
+                                                    std::shared_ptr<Context> context,
+                                                    std::shared_ptr<BaseWeight> base_weight)
     : CommonModel<T>(model_config, rank, context) {
   ModelRunConfig model_run_config;
   internlmx_composer2_.GetModelRunConfig(model_run_config, model_config);
@@ -312,7 +301,7 @@ InternlmxComposer2Model<T>::InternlmxComposer2Model(const ModelConfig& model_con
 
 template <typename T>
 Status InternlmxComposer2Model<T>::CreateLayers(LayerCreationContext<T>& creation_context,
-                                      ModelCreationConfig& model_creation_config) {
+                                                ModelCreationConfig& model_creation_config) {
   return internlmx_composer2_.CreateLayers(creation_context, model_creation_config);
 }
 

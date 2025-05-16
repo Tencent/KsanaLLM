@@ -76,7 +76,8 @@ Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>
                  << infer_request->sampling_config.max_new_tokens;
 
   if (CheckRequestExceedLength(infer_request)) {
-    KLLM_LOG_DEBUG << "input len or logits_custom_length is too long, req " << infer_request->req_id << " failed.";
+    KLLM_LOG_ERROR << "req_id: " << infer_request->req_id
+                   << "input len or logits_custom_length is too long inference failed.";
 
     auto finish_status = Status(RET_INPUT_LENGTH_EXCEEDED, "input length or logits_custom_length exceeds the limit.");
     infer_request->finish_status = finish_status;

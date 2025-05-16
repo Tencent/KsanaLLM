@@ -27,8 +27,8 @@ class DeepSeekV3Weight : public CommonMlaWeight<T>, public CommonMoeWeight<T> {
   using CommonWeight<T>::tensor_para_size_;
 
   using CommonWeight<T>::moe_weight_data_type_;
-  using BaseWeight::weights_map_;
   using BaseWeight::weights_data_type_map_;
+  using BaseWeight::weights_map_;
   using CommonWeight<T>::quant_weight_solver_;
 
   using CommonWeight<T>::model_config_;

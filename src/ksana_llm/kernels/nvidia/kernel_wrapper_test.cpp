@@ -284,7 +284,7 @@ TEST_F(KernelWrapperTest, MaxTest) {
 
 TEST_F(KernelWrapperTest, InvokeFusedMoeTest) {
   // 测试不同的num_tokens和num_experts组合
-  std::vector<size_t> test_num_tokens = {32/*, 512, 1024, 2048, 4096, 8192, 32000*/};
+  std::vector<size_t> test_num_tokens = {32 /*, 512, 1024, 2048, 4096, 8192, 32000*/};
   std::vector<size_t> test_num_experts = {256};
   for (size_t num_tokens : test_num_tokens) {
     for (size_t num_experts : test_num_experts) {
@@ -358,26 +358,18 @@ TEST_F(KernelWrapperTest, InvokeFusedMoeTest) {
       CUDA_CHECK(cudaMalloc(&intermediate_cache2, num_tokens * topk * inter_size * sizeof(half)));
       CUDA_CHECK(cudaMalloc(&intermediate_cache3, num_tokens * topk * hidden_size * sizeof(half)));
 
-      size_t sum = num_tokens * hidden_size * sizeof(half)
-                 + num_experts * inter_size * 2 * hidden_size * sizeof(half)
-                 + num_experts * hidden_size * inter_size * sizeof(half)
-                 + num_tokens * num_experts * sizeof(float)
-                 + num_experts * sizeof(int)
-                 + num_experts * sizeof(float)
-                 + num_experts * inter_size * 2 * hidden_size / 128 * sizeof(float)
-                 + num_experts * hidden_size * inter_size / 128 * sizeof(float)
-                 + num_tokens * hidden_size * sizeof(char)
-                 + num_tokens * topk * inter_size * sizeof(int)
-                 + num_tokens * hidden_size / 128 * sizeof(float)
-                 + num_tokens * topk * inter_size / 128 * sizeof(float)
-                 + num_tokens * topk * sizeof(half)
-                 + num_tokens * topk * sizeof(int)
-                 + num_tokens * topk * sizeof(int)
-                 + num_tokens * hidden_size * sizeof(half)
-                 + num_tokens * topk * inter_size * 2 * sizeof(half)
-                 + num_tokens * topk * inter_size * sizeof(half)
-                 + num_tokens * topk * hidden_size * sizeof(half);
-      KLLM_LOG_INFO << fmt::format("Sum = {} GB", sum / 1024 / 1024/ 1024);
+      size_t sum = num_tokens * hidden_size * sizeof(half) + num_experts * inter_size * 2 * hidden_size * sizeof(half) +
+                   num_experts * hidden_size * inter_size * sizeof(half) + num_tokens * num_experts * sizeof(float) +
+                   num_experts * sizeof(int) + num_experts * sizeof(float) +
+                   num_experts * inter_size * 2 * hidden_size / 128 * sizeof(float) +
+                   num_experts * hidden_size * inter_size / 128 * sizeof(float) +
+                   num_tokens * hidden_size * sizeof(char) + num_tokens * topk * inter_size * sizeof(int) +
+                   num_tokens * hidden_size / 128 * sizeof(float) +
+                   num_tokens * topk * inter_size / 128 * sizeof(float) + num_tokens * topk * sizeof(half) +
+                   num_tokens * topk * sizeof(int) + num_tokens * topk * sizeof(int) +
+                   num_tokens * hidden_size * sizeof(half) + num_tokens * topk * inter_size * 2 * sizeof(half) +
+                   num_tokens * topk * inter_size * sizeof(half) + num_tokens * topk * hidden_size * sizeof(half);
+      KLLM_LOG_INFO << fmt::format("Sum = {} GB", sum / 1024 / 1024 / 1024);
 
       // 生成随机数据
       std::vector<float> h_hidden_states(num_tokens * hidden_size);

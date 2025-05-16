@@ -16,6 +16,6 @@ Status GetCustomNameList(const std::string& model_path, const std::string& model
                          ModelFileFormat model_file_format = ModelFileFormat::SAFETENSORS);
 
 std::string GetWeightMapPath(const std::string& model_path, const std::string& model_type,
-                              ModelFileFormat model_file_format);
+                             ModelFileFormat model_file_format);
 
 }  // namespace ksana_llm

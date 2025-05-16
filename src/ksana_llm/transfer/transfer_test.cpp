@@ -42,9 +42,7 @@ class MockEnvironment : public Environment {
 // 创建一个继承自TransferEngine的模拟类
 class MockTransferEngine : public TransferEngine {
  public:
-  static std::shared_ptr<MockTransferEngine> GetInstance() {
-    return Singleton<MockTransferEngine>::GetInstance();
-  }
+  static std::shared_ptr<MockTransferEngine> GetInstance() { return Singleton<MockTransferEngine>::GetInstance(); }
 
   // 覆盖Initialize方法
   void Initialize(GroupRole group_role) {

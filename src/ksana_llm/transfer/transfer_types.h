@@ -38,12 +38,12 @@ struct NetworkAddr {
  * 设备索引、源数据指针、形状和数据类型等。
  */
 struct TransferTensor {
-  int block_idx = 0;              // 块索引，标识批处理中的块位置
-  int layer_idx = 0;              // 层索引，标识模型中的层位置
-  int device_idx = 0;             // 设备索引，标识目标设备
-  void* src_ptr = nullptr;        // 源数据指针，指向需要传输的张量数据
-  std::vector<int64_t> shape;     // 张量形状，描述张量的维度
-  DataType dtype;                 // 数据类型
+  int block_idx = 0;           // 块索引，标识批处理中的块位置
+  int layer_idx = 0;           // 层索引，标识模型中的层位置
+  int device_idx = 0;          // 设备索引，标识目标设备
+  void* src_ptr = nullptr;     // 源数据指针，指向需要传输的张量数据
+  std::vector<int64_t> shape;  // 张量形状，描述张量的维度
+  DataType dtype;              // 数据类型
 };
 
 /**
@@ -53,12 +53,12 @@ struct TransferTensor {
  * token信息、目标指针、完成状态和目标地址等。
  */
 struct TransferTask {
-  int req_id = 0;                 // 请求ID，用于唯一标识传输请求
-  TransferTensor tensor;          // 传输的张量数据
-  int token = 0;                  // 和tensor二选一传输
-  void* dst_ptr = nullptr;        // 目标指针，指向接收数据的内存或显存地址
-  bool is_completed = false;      // 是否完成传输，标记任务完成状态
-  NetworkAddr addr;               // 目标地址
+  int req_id = 0;             // 请求ID，用于唯一标识传输请求
+  TransferTensor tensor;      // 传输的张量数据
+  int token = 0;              // 和tensor二选一传输
+  void* dst_ptr = nullptr;    // 目标指针，指向接收数据的内存或显存地址
+  bool is_completed = false;  // 是否完成传输，标记任务完成状态
+  NetworkAddr addr;           // 目标地址
 };
 
 }  // namespace ksana_llm

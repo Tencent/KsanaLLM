@@ -43,7 +43,8 @@ Status NcclAllReduceSumLayer<T>::Forward(const std::vector<Tensor>& input_tensor
                       input_tensors[0].GetElementNumber(), GetNcclDataType<T>(), ncclSum,
                       context_->ext->GetNCCLParam()[rank_].nccl_comm, *stream);
     if (ncclError != ncclSuccess) {
-      KLLM_LOG_DEBUG << fmt::format("NCCL error: {}\n", ncclGetErrorString(ncclError));
+      KLLM_LOG_ERROR << fmt::format("NCCL error: {}\n", ncclGetErrorString(ncclError));
+      return Status(RetCode::RET_INFER_FAILED, "NCCL error");
     }
   } else {
     void* src = input_tensors[0].GetPtr<void>();

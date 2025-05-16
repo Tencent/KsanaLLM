@@ -17,6 +17,7 @@ class ModelPerformanceRunnerTest : public testing::Test {
   }
 
   void TearDown() override {}
+
  protected:
   std::shared_ptr<ksana_llm::ModelPerformanceRunner> model_performance_runner_ = nullptr;
 };

@@ -26,8 +26,8 @@ class CommonMlaWeight : virtual public CommonWeight<T> {
   using CommonWeight<T>::tensor_para_size_;
 
   using CommonWeight<T>::moe_weight_data_type_;
-  using BaseWeight::weights_map_;
   using BaseWeight::weights_data_type_map_;
+  using BaseWeight::weights_map_;
 
   using BaseWeight::model_config_;
 
