@@ -10,7 +10,6 @@
 #  include "ksana_llm/layers/nccl_all_gather_layer.h"
 #  include "ksana_llm/layers/nccl_all_reduce_sum_layer.h"
 #  include "ksana_llm/layers/nccl_batch_all_gather_layer.h"
-#  include "ksana_llm/layers/nccl_group_all_gather_layer.h"
 #elif defined(ENABLE_ACL)
 #  include "ksana_llm/layers/hccl_all_gather_layer.h"
 #  include "ksana_llm/layers/hccl_all_reduce_sum_layer.h"
@@ -50,9 +49,8 @@ class ModelCommunicator {
   // The all gather layer
   std::shared_ptr<NcclAllGatherLayer<T>> nccl_all_gather_layer_;
 
-  // For dp.
+  // For attentoion dp.
   std::shared_ptr<NcclBatchAllGatherLayer<T>> nccl_batch_all_gather_layer_;
-  std::shared_ptr<NcclGroupAllGatherLayer<T>> nccl_group_all_gather_layer_;
 
   // The custom all reduce layer.
   std::shared_ptr<CustomAllReduceSumLayer<T>> tp_custom_all_reduce_sum_layer_;

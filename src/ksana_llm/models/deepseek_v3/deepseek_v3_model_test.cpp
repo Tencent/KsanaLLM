@@ -2,7 +2,6 @@
 
 ==============================================================================*/
 
-#include <Python.h>
 #include <stdlib.h>
 #include <filesystem>
 
@@ -12,7 +11,6 @@
 #include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/runtime/llm_runtime.h"
 #include "ksana_llm/samplers/sampler.h"
-#include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
 #include "ksana_llm/utils/memory_allocator.h"
 #include "ksana_llm/utils/search_path.h"
@@ -182,8 +180,8 @@ class DeepSeekV3Test : public testing::Test {
     forward.kv_cache_ptrs.resize(1);  // rank num = 1
     block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 
-    LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
-                                      forward.atb_kv_cache_base_blk_ids, cache_manager);
+    LlmRuntime::BuildFlatKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
+                                       forward.atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward.kv_cache_ptrs[0][block_idx], 0, Singleton<Environment>::GetInstance()->GetBlockSize());
       KLLM_LOG_DEBUG << fmt::format(

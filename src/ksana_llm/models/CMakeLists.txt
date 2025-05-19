@@ -39,30 +39,33 @@ if(WITH_STANDALONE_TEST)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
   if(WITH_VLLM_FLASH_ATTN)
-    set(MODELS_TEST_LIBS "${TORCH_LIBRARIES}"  ${TORCH_PYTHON_LIBRARY})
+    set(MODELS_TEST_LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
   else()
     set(MODELS_TEST_LIBS "")
   endif()
+
   # 调用 cpp_test
   cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(expert_para_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_moe/common_moe_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-  cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})  
+  cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
- if(WITH_CUDA)
-  cpp_test(hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  if(WITH_CUDA)
+    cpp_test(hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(attn_dp_communicator_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/communicator/attn_dp_communicator_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
-  if(DEFINED SM AND "${SM}" STREQUAL "90a")
-  cpp_test(deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
-  cpp_test(quant_int4_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/quant_int4_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    if(DEFINED SM AND "${SM}" STREQUAL "90a")
+      cpp_test(deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+      cpp_test(quant_int4_weight_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/quant_int4_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    endif()
   endif()
- endif()
 endif()
 
 if(WITH_CUDA)
   file(GLOB_RECURSE quant_test_SRCS
     ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/quant_fp8_weight_test.cpp)
   message(STATUS "quant_test_SRCS: ${quant_test_SRCS} ")
+
   if(WITH_STANDALONE_TEST)
     if(WITH_VLLM_FLASH_ATTN)
       cpp_test(quant_fp8_weight_test SRCS ${quant_test_SRCS} DEPS models runtime LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})

@@ -113,8 +113,8 @@ void LlmRuntime::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req
   forward_req.attn_dp_group_id = req_ptr->attn_dp_group_id;
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
   forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
-  BuildATBKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids,
-                        req_ptr->cache_manager);
+  BuildFlatKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids,
+                         req_ptr->cache_manager);
 #endif
 }
 
@@ -161,8 +161,8 @@ void LlmRuntime::BuildForwardRequests(
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     // forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
     uint32_t layer_num = req_ptr->model_instance->GetLayerNum();
-    BuildATBKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids,
-                          req_ptr->cache_manager);
+    BuildFlatKVCacheBlkIds(layer_num, req_ptr->kv_cache_blocks, forward_req.atb_kv_cache_base_blk_ids,
+                           req_ptr->cache_manager);
 
 #endif
     grouped_reqs[key][grouped_stage].push_back(forward_req);
@@ -201,9 +201,9 @@ void LlmRuntime::BuildForwardRequests(
 //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
 //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
 // More detail refer to docs/Technology/kvcache-relationship-between-ascend-atb-and-ksana.md
-void LlmRuntime::BuildATBKVCacheBlkIds(uint32_t layer_num, const std::vector<std::vector<int>>& device_block_ids,
-                                       std::vector<std::vector<int32_t>>& atb_block_ids,
-                                       std::shared_ptr<CacheManagerInterface> cache_manager) {
+void LlmRuntime::BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<std::vector<int>>& device_block_ids,
+                                        std::vector<std::vector<int32_t>>& atb_block_ids,
+                                        std::shared_ptr<CacheManagerInterface> cache_manager) {
   size_t rank_num = device_block_ids.size();
   atb_block_ids.resize(rank_num);
   for (size_t rank = 0; rank < rank_num; ++rank) {

@@ -241,7 +241,7 @@ void ModelPerformanceRunner::InitRequests() {
     }
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     uint32_t layer_num = model_instance_->GetLayerNum();
-    LlmRuntime::BuildATBKVCacheBlkIds(layer_num, block_ids, req.atb_kv_cache_base_blk_ids, req.cache_manager);
+    LlmRuntime::BuildFlatKVCacheBlkIds(layer_num, block_ids, req.atb_kv_cache_base_blk_ids, req.cache_manager);
 #endif
   }
 

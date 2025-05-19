@@ -11,6 +11,7 @@
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/utils.h"
 
+#include "ksana_llm/models/communicator/attn_dp_communicator.h"
 #include "ksana_llm/models/communicator/tp_communicator.h"
 #include "ksana_llm/modules/basic/bmm.h"
 #include "ksana_llm/modules/basic/flash_mla_attention.h"

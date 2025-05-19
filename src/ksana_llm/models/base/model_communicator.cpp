@@ -33,9 +33,6 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   nccl_batch_all_gather_layer_ = std::make_shared<NcclBatchAllGatherLayer<T>>();
   nccl_batch_all_gather_layer_->Init({}, context_, rank_);
 
-  nccl_group_all_gather_layer_ = std::make_shared<NcclGroupAllGatherLayer<T>>();
-  nccl_group_all_gather_layer_->Init({}, context_, rank_);
-
   use_cuda_graph_ = Singleton<Environment>::GetInstance()->IsCudagraphEnabled();
 
   is_full_nvlink_ = context_->ext->IsFullNvLink();
@@ -137,23 +134,6 @@ Status ModelCommunicator<T>::BatchAllGather(const std::vector<Tensor>& input_ten
                                             std::vector<Tensor>& output_tensors) {
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(nccl_batch_all_gather_layer_->Forward(input_tensors, output_tensors));
-  if (!context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->GetCommStreams()[rank_]);
-    StreamWaitEvent(context_->GetComputeStreams()[rank_], comm_finish_event_);
-  }
-#endif
-
-#ifdef ENABLE_ACL
-  KLLM_THROW("BatchAllGather not implemented on Ascend.");
-#endif
-  return Status();
-}
-
-template <typename T>
-Status ModelCommunicator<T>::GroupAllGather(const std::vector<Tensor>& input_tensors,
-                                            std::vector<Tensor>& output_tensors) {
-#ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(nccl_group_all_gather_layer_->Forward(input_tensors, output_tensors));
   if (!context_->IsRunContextDecodeAndDecodeSerially()) {
     EventRecord(comm_finish_event_, context_->GetCommStreams()[rank_]);
     StreamWaitEvent(context_->GetComputeStreams()[rank_], comm_finish_event_);

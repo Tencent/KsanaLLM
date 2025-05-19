@@ -510,7 +510,11 @@ class Environment {
 
   size_t GetTensorParallelSize() const { return tensor_parallel_size_; }
 
+  void SetTensorParallelSize(size_t tensor_parallel_size) { tensor_parallel_size_ = tensor_parallel_size; }
+
   size_t GetAttnDataParallelSize() const { return attn_data_parallel_size_; }
+
+  void SetAttnDataParallelSize(size_t attn_data_parallel_size) { attn_data_parallel_size_ = attn_data_parallel_size; }
 
   size_t GetPipeLineParallelSize() const { return pipeline_parallel_size_; }
 

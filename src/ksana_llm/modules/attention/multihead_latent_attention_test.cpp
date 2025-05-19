@@ -291,8 +291,8 @@ class MlaTest : public testing::Test {
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);
-    LlmRuntime::BuildATBKVCacheBlkIds(model_config.num_layer, {block_ids}, forward.atb_kv_cache_base_blk_ids,
-                                      cache_manager);
+    LlmRuntime::BuildFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward.atb_kv_cache_base_blk_ids,
+                                       cache_manager);
 #endif
     test_mla_model->CommonAttention(0, bs1, true, {forward});
     forward.forwarding_tokens->push_back(321);
