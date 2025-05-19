@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ksana_llm/connector/config.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/search_path.h"
@@ -400,29 +401,6 @@ struct PipelineConfig {
     KLLM_LOG_INFO << "Initialize pipeline config, master_host:" << master_host << ", master_port:" << master_port
                   << ", world_size:" << world_size << ", node_rank:" << node_rank;
   }
-};
-
-enum class CommunicationType { NCCL, TCP, MPI, SHM, RPC };
-enum class GroupRole { PREFILL, DECODE, BOTH, NONE };
-
-struct ConnectorConfig {
-  // Router endpoint (e.g., "http://localhost:8000")
-  std::string router_endpoint;
-
-  // When (pp) ≥ 2, all pp nodes form one group; when pp = 1, each node forms an individual group.
-  std::string group_name;
-
-  // Connector role (prefill, decode, or both)
-  GroupRole group_role = GroupRole::NONE;
-
-  // A single node corresponds to one container.
-  std::string node_name;
-
-  // Type of connector to use
-  CommunicationType communication_type = CommunicationType::NCCL;
-
-  // Heartbeat interval in milliseconds
-  int heartbeat_interval_ms = 5000;
 };
 
 struct ExpertParallelConfig {

@@ -634,6 +634,12 @@ void Environment::InitConnectorConfig(
           yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.node_name", "");
       connector_config_.heartbeat_interval_ms =
           yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.heartbeat_interval_ms", 5000);
+      connector_config_.coordinator_port =
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.coordinator_port", 0);
+      connector_config_.inference_addr =
+          yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.inference_addr", "");
+      connector_config_.inference_port =
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.inference_port", 0);
       std::string type_str =
           yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.communication_type", "");
 
