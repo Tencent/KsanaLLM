@@ -162,19 +162,15 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   int attn_dp_group_id = rank / attn_dp_atp_size;
   int attn_dp_rank_id = rank % attn_dp_atp_size;
 
+  // if no request in this dp group, skip.
   if (forwarding_context.model_input_->dp_multi_token_request_num +
           forwarding_context.model_input_->dp_single_token_request_num ==
       0) {
-    // no request in this dp group, skip.
-    if (attn_dp_rank_id == 0) {
-      Singleton<Environment>::GetInstance()->SetDataParaGroupStatus(attn_dp_group_id, false);
-    }
+    Singleton<Environment>::GetInstance()->SetDataParaGroupStatus(attn_dp_group_id, false);
     return Status();
   }
 
-  if (attn_dp_rank_id == 0) {
-    Singleton<Environment>::GetInstance()->SetDataParaGroupStatus(attn_dp_group_id, true);
-  }
+  Singleton<Environment>::GetInstance()->SetDataParaGroupStatus(attn_dp_group_id, true);
 
   const Tensor& input = hidden_buffer_tensors_0[0];
   const size_t seq_len = input.shape[0];

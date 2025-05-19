@@ -1122,9 +1122,15 @@ std::vector<int> Environment::GetDataParaGroupDevices(int dp_id) {
 
 size_t Environment::GetAttentionTensorParallel() { return tensor_parallel_size_ / attn_data_parallel_size_; }
 
-void Environment::SetDataParaGroupStatus(int dp_group_id, bool enabled) { dp_group_status_[dp_group_id] = enabled; }
+void Environment::SetDataParaGroupStatus(int dp_group_id, bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  dp_group_status_[dp_group_id] = enabled;
+}
 
-bool Environment::GetDataParaGroupStatus(int dp_group_id) { return dp_group_status_[dp_group_id]; }
+bool Environment::GetDataParaGroupStatus(int dp_group_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return dp_group_status_[dp_group_id];
+}
 
 Status Environment::GetEndpointConfig(EndpointConfig &endpoint_config) {
   endpoint_config = endpoint_config_;

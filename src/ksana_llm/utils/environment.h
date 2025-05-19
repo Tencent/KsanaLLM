@@ -641,6 +641,8 @@ class Environment {
 
   // Store parsed connector configurations
   ConnectorConfig connector_config_;
+
+  std::mutex mutex_;
 };
 
 }  // namespace ksana_llm

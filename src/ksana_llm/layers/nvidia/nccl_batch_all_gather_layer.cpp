@@ -101,6 +101,7 @@ Status NcclBatchAllGatherLayer<T>::Forward(const std::vector<Tensor>& input_tens
     }
     NCCL_CHECK(ncclGroupEnd());
   } else {
+    // Get total sql len of all groups.
     for (size_t src_dp_group_id = 0; src_dp_group_id < dp_size_; ++src_dp_group_id) {
       if (src_dp_group_id == attn_dp_group_id_) {
         continue;
@@ -118,10 +119,15 @@ Status NcclBatchAllGatherLayer<T>::Forward(const std::vector<Tensor>& input_tens
 
     // Send to rank 0 only if group is active and attn_dp_rank_id_ is 0.
     if (Singleton<Environment>::GetInstance()->GetDataParaGroupStatus(attn_dp_group_id_) && attn_dp_rank_id_ == 0) {
+      NCCL_CHECK(ncclGroupStart());
       NCCL_CHECK(ncclSend(input_tensors[0].GetPtr<void>(), h * w_per, GetNcclDataType<T>(), dst_dev_rank,
                           context_->ext->GetNCCLParam()[rank_].nccl_comm, *stream));
+      NCCL_CHECK(ncclGroupEnd());
     }
   }
+
+  // barrier before broadcast.
+  Barrier();
 
   // broadcase rank 0 to all other rank.
   NCCL_CHECK(ncclBroadcast(output_tensors[0].GetPtr<void>(), output_tensors[0].GetPtr<void>(), seq_len * w_per,

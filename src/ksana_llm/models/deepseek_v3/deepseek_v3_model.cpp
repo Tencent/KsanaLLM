@@ -106,6 +106,7 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
     tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
   }
   forwarding_context.perf_profiler_->PopProfileEvent();
+
   // Attn residual add
   STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
 
@@ -214,8 +215,13 @@ Status DeepSeekV3DecoderLayer<T>::ReorderAttnDataParallelOutput(std::vector<Tens
                                                                 std::vector<Tensor>& dp_input_buffer_tensors,
                                                                 ForwardingContext<T>& forwarding_context) {
   if (Singleton<Environment>::GetInstance()->GetAttentionTensorParallel() > 1) {
-    tp_comm_->GroupAllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, forwarding_context);
-    tp_comm_->GroupAllGather(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], forwarding_context);
+    // Skip if group is not active.
+    int rank = forwarding_context.rank_;
+    int attn_dp_atp_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+    int attn_dp_group_id = rank / attn_dp_atp_size;
+    if (Singleton<Environment>::GetInstance()->GetDataParaGroupStatus(attn_dp_group_id)) {
+      tp_comm_->GroupAllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, forwarding_context);
+    }
   }
 
   if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
