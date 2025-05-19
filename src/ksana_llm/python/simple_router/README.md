@@ -415,10 +415,16 @@ curl -X POST http://localhost:9080/api/v1/nodes/heartbeat \
   "timestamp":"2025-04-14T14:56:30.677325",
   "comm_group_to_address":{
     "prefill_group_0__decode_group_0":[
-      {"2":"3.3.3.3:14579"},{"3":"4.4.4.4:14579"},{"0":"1.1.1.1:13579"},{"1":"2.2.2.2:13579"}
+      ("node_rank", "devid","device_ip:coodinator_port"),
+      (0,1,"4.4.4.4:14579"),
+      (1,0,"1.1.1.1:13579"),
+      (1,1,"2.2.2.2:13579")
       ],
     "prefill_group_0__decode_group_1":[
-      {"2":"7.7.7.7:14579"},{"3":"8.8.8.8:14579"},{"0":"1.1.1.1:13579"},{"1":"2.2.2.2:13579"}
+      ("node_rank", "devid","device_ip:coodinator_port"),
+      (0,1,"4.4.4.4:14579"),
+      (1,0,"1.1.1.1:13579"),
+      (1,1,"2.2.2.2:13579")
       ]
   },
   "comm_group_to_id":{

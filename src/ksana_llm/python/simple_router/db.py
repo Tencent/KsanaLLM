@@ -397,7 +397,7 @@ class CoordinatorDB:
             for node in group.nodes.values():
                 if node.is_online:
                     addresses.extend(
-                        {d.trans_rank: f"{d.device_ip}:{node.coordinator_port}"}
+                        (node.node_rank, d.device_id, f"{d.device_ip}:{node.coordinator_port}")
                         for d in node.devices
                     )
             return addresses
@@ -473,7 +473,10 @@ class CoordinatorDB:
             # Get comm_group id if exists
             comm_group = cluster.comm_groups.get(comm_key)
             comm_group_to_id[comm_key] = comm_group.comm_id if comm_group else None
-            comm_group_to_address[comm_key] = target_addrs + current_addrs
+            if node.group_role == "prefill":
+                comm_group_to_address[comm_key] = current_addrs + target_addrs
+            else:
+                comm_group_to_address[comm_key] = target_addrs + current_addrs
 
         minimal_response["comm_group_to_address"] = comm_group_to_address
         minimal_response["comm_group_to_id"] = comm_group_to_id

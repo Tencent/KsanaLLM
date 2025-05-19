@@ -2,7 +2,7 @@
 #
 # ==============================================================================
 
-from typing import Dict, List, Optional, Any, Literal
+from typing import Dict, List, Optional, Any, Literal, Tuple
 from datetime import datetime
 import uuid
 import logging
@@ -18,13 +18,11 @@ class DeviceInfoRequest(BaseModel):
     Attributes:
         local_rank: Local rank of the device.
         device_id: Device ID.
-        trans_rank: transfer rank (optional).
         device_type: Device type (e.g., "NVIDIA L20").
         device_ip: Device IP address.
     """
 
     device_id: int
-    trans_rank: Optional[int] = None
     device_type: Optional[str] = None
     device_ip: str = None
 
@@ -167,9 +165,7 @@ class HeartbeatResponse(BaseModel):
     coordinator_port: int
     node_role: str
     timestamp: datetime = datetime.now()
-    # prefill_groups: Dict[str, Dict[str, str]] = {}
-    # decode_groups: Dict[str, Dict[str, str]] = {}
-    comm_group_to_address: Dict[str, List[Dict[int, str]]] = {}
+    comm_group_to_address: Dict[str, List[Tuple[int, int, str]]] = {}
     comm_group_to_id: Dict[str, str] = {}
 
 

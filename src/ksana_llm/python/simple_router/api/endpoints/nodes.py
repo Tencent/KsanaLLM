@@ -68,17 +68,6 @@ async def register_node(request: RegisterNodeRequest):
                 detail="World size must match the number of devices",
             )
 
-        for device in request.devices:
-            if device.trans_rank is None:
-                role = 0
-                if request.group_role == "decode":
-                    role = 1
-                device.trans_rank = (
-                    role * request.world_size
-                    + request.node_rank * len(request.devices)
-                    + device.device_id
-                )
-
         node = NodeInfo(
             hostname=hostname,
             inference_addr=request.inference_addr,
