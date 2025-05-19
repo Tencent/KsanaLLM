@@ -2797,12 +2797,23 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
       KLLM_LOG_ERROR << fmt::format("Config fp8_w8a8 need block_shape.shape = [2,]");
       return;
     }
-    config = {{"block_size_m", 64},
-              {"block_size_n", block_shape[0]},
-              {"block_size_k", block_shape[1]},
-              {"group_size_m", 1},
-              {"num_warps", 4},
-              {"num_stages", 3}};
+    // TODO(rockcao): 256是参考sglang的阈值，后续需要具备搜索最优config的能力
+    const int config_selection_threshold = 256;
+    if (num_tokens > config_selection_threshold) {
+      config = {{"block_size_m", 64},
+                {"block_size_n", block_shape[0]},
+                {"block_size_k", block_shape[1]},
+                {"group_size_m", 1},
+                {"num_warps", 4},
+                {"num_stages", 3}};
+    } else {
+      config = {{"block_size_m", 16},
+                {"block_size_n", block_shape[0]},
+                {"block_size_k", block_shape[1]},
+                {"group_size_m", 32},
+                {"num_warps", 4},
+                {"num_stages", 3}};
+    }
   } else if ((use_int8_w8a16 || use_int4_w4a16) && (!block_shape.empty())) {
     int bit = use_int4_w4a16 ? 4 : 8;
     bool use_moe_wna16_cuda = ShouldMoeWna16UseCuda(M * topk, block_shape[1], num_experts, bit);

@@ -180,7 +180,7 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" \
     --m 300 --tune
 
-#   FP8-BFP16
+#   FP8-BF16
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
     --group_n 128 \
@@ -189,11 +189,13 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "False" \
     --top_k 8 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -203,11 +205,30 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 1 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "False" \
     --top_k 8 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
+
+python $DIR/fused_moe.py \
+    --output_dir $OUTPUT_DIR \
+    --group_n 128 \
+    --group_k 128 \
+    --BLOCK_SIZE_M 16 \
+    --BLOCK_SIZE_N 128 \
+    --BLOCK_SIZE_K 128 \
+    --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
+    --MUL_ROUTED_WEIGHT "False" \
+    --top_k 8 \
+    --compute_type "BF16" \
+    --use_fp8_w8a8 "True" \
+    --use_int8_w8a16 "False"
+
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -245,11 +266,13 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "True" \
     --top_k 1 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -259,11 +282,30 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 1 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "True" \
     --top_k 1 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
+
+python $DIR/fused_moe.py \
+    --output_dir $OUTPUT_DIR \
+    --group_n 128 \
+    --group_k 128 \
+    --BLOCK_SIZE_M 16 \
+    --BLOCK_SIZE_N 128 \
+    --BLOCK_SIZE_K 128 \
+    --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
+    --MUL_ROUTED_WEIGHT "True" \
+    --top_k 1 \
+    --compute_type "BF16" \
+    --use_fp8_w8a8 "True" \
+    --use_int8_w8a16 "False"
+
 
 #   FP8-FP16
 python $DIR/fused_moe.py \
@@ -274,11 +316,13 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "False" \
     --top_k 8 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
 
 
 python $DIR/fused_moe.py \
@@ -289,11 +333,29 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 1 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "False" \
     --top_k 8 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
+
+python $DIR/fused_moe.py \
+    --output_dir $OUTPUT_DIR \
+    --group_n 128 \
+    --group_k 128 \
+    --BLOCK_SIZE_M 16 \
+    --BLOCK_SIZE_N 128 \
+    --BLOCK_SIZE_K 128 \
+    --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
+    --MUL_ROUTED_WEIGHT "False" \
+    --top_k 8 \
+    --compute_type "FP16" \
+    --use_fp8_w8a8 "True" \
+    --use_int8_w8a16 "False"
 
 
 python $DIR/fused_moe.py \
@@ -334,11 +396,13 @@ python $DIR/fused_moe.py \
     --BLOCK_SIZE_N 128 \
     --BLOCK_SIZE_K 128 \
     --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
     --MUL_ROUTED_WEIGHT "True" \
     --top_k 1 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -350,6 +414,24 @@ python $DIR/fused_moe.py \
     --GROUP_SIZE_M 1 \
     --MUL_ROUTED_WEIGHT "True" \
     --top_k 1 \
+    --num_warps 4 \
+    --num_stages 3 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False" --tune
+    --use_int8_w8a16 "False"
+
+python $DIR/fused_moe.py \
+    --output_dir $OUTPUT_DIR \
+    --group_n 128 \
+    --group_k 128 \
+    --BLOCK_SIZE_M 16 \
+    --BLOCK_SIZE_N 128 \
+    --BLOCK_SIZE_K 128 \
+    --GROUP_SIZE_M 32 \
+    --num_warps 4 \
+    --num_stages 3 \
+    --MUL_ROUTED_WEIGHT "True" \
+    --top_k 1 \
+    --compute_type "FP16" \
+    --use_fp8_w8a8 "True" \
+    --use_int8_w8a16 "False"

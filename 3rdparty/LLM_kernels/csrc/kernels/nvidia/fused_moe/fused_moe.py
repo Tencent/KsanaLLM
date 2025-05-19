@@ -16,7 +16,8 @@
 # ==============================================================================
 #
 # Adapted from
-# [vLLM Project] https://github.com/vllm-project/vllm/blob/72c2b68dc9d4fb20eb135c22ee8c86caca48d28b/vllm/model_executor/layers/fused_moe/fused_moe.py#L224
+# [vLLM Project] https://github.com/vllm-project/vllm/blob/72c2b68dc9d4fb20eb135c22ee8c86caca48d28b/vllm/model_executor/layers/fused_moe/fused_moe.py#L224 and
+# [Sglang Project] https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/python/sglang/srt/layers/moe/fused_moe_triton/fused_moe.py#L459
 #
 # ==============================================================================
 
@@ -65,7 +66,8 @@ def fused_moe_kernel(
         top_k: tl.constexpr,
         compute_type: tl.constexpr,
         use_fp8_w8a8: tl.constexpr,
-        use_int8_w8a16: tl.constexpr):
+        use_int8_w8a16: tl.constexpr,
+        even_Ks: tl.constexpr):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -149,13 +151,21 @@ def fused_moe_kernel(
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         # Load the next block of A and B, generate a mask by checking the
         # K dimension.
-        a = tl.load(a_ptrs,
+        if even_Ks:
+            a = tl.load(
+                a_ptrs,
+                mask=token_mask[:, None],
+                other=0.0,
+            )
+            b = tl.load(b_ptrs)
+        else:
+            a = tl.load(a_ptrs,
                     mask=token_mask[:, None] &
                     (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                     other=0.0)
-        b = tl.load(b_ptrs,
-                    mask=offs_k[:, None] < K - k * BLOCK_SIZE_K,
-                    other=0.0)
+            b = tl.load(b_ptrs,
+                        mask=offs_k[:, None] < K - k * BLOCK_SIZE_K,
+                        other=0.0)
         # We accumulate along the K dimension.
         if use_int8_w8a16:
             accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
@@ -222,6 +232,12 @@ def fused_moe(
     if A.shape[0] < config["BLOCK_SIZE_M"]:
         EM = min(sorted_token_ids.shape[0],
                  A.shape[0] * top_k * config['BLOCK_SIZE_M'])
+    
+    K = B.shape[2]
+    if K % config["BLOCK_SIZE_K"] == 0:
+        even_Ks = True
+    else:
+        even_Ks = False
 
     grid = lambda META: (triton.cdiv(EM, META['BLOCK_SIZE_M']) * triton.cdiv(
         B.shape[1], META['BLOCK_SIZE_N']), )
@@ -246,6 +262,7 @@ def fused_moe(
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        even_Ks=even_Ks,
         **config,
     )
     return C, kernel
@@ -269,6 +286,8 @@ def args_config():
     parser.add_argument('--BLOCK_SIZE_N', type=int, required=True)
     parser.add_argument('--BLOCK_SIZE_K', type=int, required=True)
     parser.add_argument('--GROUP_SIZE_M', type=int, required=True)
+    parser.add_argument('--num_warps', type=int, default=0)
+    parser.add_argument('--num_stages', type=int, default=0)
     parser.add_argument('--MUL_ROUTED_WEIGHT', type=str_to_bool, required=True)
     parser.add_argument('--top_k', type=int, required=True)
     parser.add_argument('--compute_type',
@@ -400,6 +419,10 @@ if __name__ == "__main__":
         "BLOCK_SIZE_K": args.BLOCK_SIZE_K,
         "GROUP_SIZE_M": args.GROUP_SIZE_M
     }
+    if args.num_warps > 0:
+        config["num_warps"] = args.num_warps
+    if args.num_stages > 0:
+        config["num_stages"] = args.num_stages
 
     em = numel + num_experts * (config["BLOCK_SIZE_M"] - 1)
     max_num_m_blocks = (em + config["BLOCK_SIZE_M"] -
@@ -456,22 +479,23 @@ if __name__ == "__main__":
     candidate_configs["default"]["kernel_time"] = kernel_time
     candidate_configs["default"]["kernel"] = default_kernel
 
-    # using the same search space as vllm in vllm/benchmarks/kernels/benchmark_moe.py
-    for num_warps in [4, 8]:
-        for num_stages in [2, 3, 4, 5]:
-            opt_config = {"num_warps": num_warps, "num_stages": num_stages}
-            opt_config.update(config)
+    if args.tune:
+        # using the same search space as vllm in vllm/benchmarks/kernels/benchmark_moe.py
+        for num_warps in [4, 8]:
+            for num_stages in [2, 3, 4, 5]:
+                opt_config = config.copy()
+                opt_config.update({"num_warps": num_warps, "num_stages": num_stages})
 
-            kernel, kernel_time, output_tensor = performance_fused_moe(
-                A, B, C, A_scale, B_scale, topk_weights, topk_ids,
-                sorted_token_ids, expert_ids, num_tokens_post_padded,
-                mul_routed_weight, topk, opt_config, compute_type,
-                use_fp8_w8a8, use_int8_w8a16, block_shape)
-            candidate_configs["configs"].append({
-                "config": opt_config,
-                "kernel_time": kernel_time,
-                "kernel": kernel
-            })
+                kernel, kernel_time, output_tensor = performance_fused_moe(
+                    A, B, C, A_scale, B_scale, topk_weights, topk_ids,
+                    sorted_token_ids, expert_ids, num_tokens_post_padded,
+                    mul_routed_weight, topk, opt_config, compute_type,
+                    use_fp8_w8a8, use_int8_w8a16, block_shape)
+                candidate_configs["configs"].append({
+                    "config": opt_config,
+                    "kernel_time": kernel_time,
+                    "kernel": kernel
+                })
 
     opt_best_kernel_time = sys.float_info.max
     opt_best_kerenl_config = None
