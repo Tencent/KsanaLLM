@@ -63,7 +63,7 @@ void CommunicationPerformanceRunner::InitEnvs(const std::string& config_path) {
 
 void CommunicationPerformanceRunner::Run() {
   size_t test_token_num = 1;
-  while (test_token_num <= model_config_.max_scheduler_token_num) {
+  while (test_token_num <= model_config_.max_step_token_num) {
     TestCommunicatePerformance({test_token_num, model_config_.hidden_units}, model_config_.weight_data_type);
     test_token_num *= 2;
   }

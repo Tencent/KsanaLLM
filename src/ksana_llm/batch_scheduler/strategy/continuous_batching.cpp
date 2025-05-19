@@ -29,8 +29,8 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
   env->GetConnectorConfigs(connector_config_);
   transfer_engine->Initialize(connector_config_.group_role);
 
-  dp_max_step_tokens_ =
-      batch_scheduler_config_.max_step_tokens / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
+  dp_max_step_token_num_ =
+      batch_scheduler_config_.max_step_token_num / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
   dp_max_batch_size_ =
       batch_scheduler_config_.max_batch_size / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
 }
@@ -221,7 +221,7 @@ void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req,
 }
 
 std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepTokens() {
-  // step_token_num: Controls the maximum total tokens in a batch (max_step_tokens), related to buffer allocation and
+  // step_token_num: Controls the maximum total tokens in a batch (max_step_token_num), related to buffer allocation and
   // GPU memory management
   // step_not_kv_cached_token_num: Total count of tokens without KV caching, directly affecting computational workload
   // requirements
@@ -234,7 +234,7 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     const bool is_multi_token_forward = not_kv_cached_token_num > kStepGenerateTokenNum;
     const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : kStepGenerateTokenNum;
     // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
-    if (step_token_num + current_token_num > dp_max_step_tokens_ ||
+    if (step_token_num + current_token_num > dp_max_step_token_num_ ||
         total_sampling_token_num + req->sampling_token_num > dp_max_batch_size_) {
       it = RecomputeRequest(it);
       continue;
@@ -461,7 +461,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
     }
   }
 
-  // Check Running Queue to determine whether it exceeds the max_step_tokens.
+  // Check Running Queue to determine whether it exceeds the max_step_token_num.
   CheckRunningQueueStepTokens();
 
   // Swapout necessary blocks.
@@ -471,7 +471,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
     auto it = batch_state_->schedule_output->running_reqs.begin() + running_batch_size - 1;
     auto req = *it;
 
-    // No need to check max_batch_size and max_step_tokens here.
+    // No need to check max_batch_size and max_step_token_num here.
     size_t swapout_block_threshold = std::ceil(running_batch_size * batch_scheduler_config_.swapout_block_threshold);
 
     // Whether the allocation operation is successful.
@@ -665,7 +665,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
         cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
     if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
-        step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= dp_max_step_tokens_ &&
+        step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= dp_max_step_token_num_ &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       // Merge pending swapout requests before swap in.
       if (!batch_state_->swapout_pending_requests_.empty()) {
@@ -838,7 +838,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     // Get usable block number every time, the blocks matched by req are not reusable here.
     const size_t total_free_block_num = cache_manager_->GetRequestUsableBlockNumber(req->req_id);
     if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
-        step_token_num + current_token_num <= dp_max_step_tokens_ &&
+        step_token_num + current_token_num <= dp_max_step_token_num_ &&
         unique_block_num + launch_block_threshold <= total_free_block_num) {
       Status status = cache_manager_->AllocateRequestBlocks(req->req_id, unique_block_num, req->kv_cache_blocks);
       if (status.OK()) {

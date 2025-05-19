@@ -213,7 +213,7 @@ class MlaTest : public testing::Test {
     env->GetModelConfig("", model_config);
     model_config.max_batch_size = 5;
     model_config.max_token_num = 20;
-    model_config.max_scheduler_token_num = 40;
+    model_config.max_step_token_num = 40;
 
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();

@@ -118,7 +118,7 @@ Status HunyuanLargeModel<T>::CreateLayers(LayerCreationContext<T>& creation_cont
   CrossLayerAttention<T>::CreateBuffers(CommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                         cla_buffers_);
 
-  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_token_num = model_config.max_step_token_num;
   size_t moe_buffer_size = max_token_num * model_config.hidden_units;
 
   moe_buffer_ = CommonModel<T>::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);

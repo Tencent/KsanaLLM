@@ -60,7 +60,7 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
   }
   // Absorb
   if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeUKV) {
-    size_t max_token_num = model_config_.max_scheduler_token_num;
+    size_t max_token_num = model_config_.max_step_token_num;
     size_t max_batch_size = model_config_.max_batch_size;
     int head_num = model_config_.head_num;
     size_t tensor_para_size = model_config_.tensor_para_size;

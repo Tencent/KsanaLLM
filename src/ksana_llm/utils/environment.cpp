@@ -458,7 +458,7 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_waiting_queue_len", 1200);
   batch_scheduler_config_.max_token_len =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_token_len", 0);
-  batch_scheduler_config_.max_step_tokens =
+  batch_scheduler_config_.max_step_token_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_step_tokens", 4096);
   batch_scheduler_config_.max_batch_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.max_batch_size", 128);
@@ -887,12 +887,15 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     model_config.max_token_num = batch_scheduler_config_.max_token_len;
   }
   batch_scheduler_config_.max_token_len = model_config.max_token_num;
-  batch_scheduler_config_.max_step_tokens =
-      std::max(batch_scheduler_config_.max_step_tokens, model_config.max_token_num + 1);
+  if ((batch_scheduler_config_.split_fuse_token_num == 0) &&
+      (batch_scheduler_config_.max_step_token_num < model_config.max_token_num)) {
+    // if no split fuse, request cannot be processed if max_step_num < input token num
+    batch_scheduler_config_.max_step_token_num = model_config.max_token_num;
+  }
   model_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
   model_config.max_batch_size = batch_scheduler_config_.max_batch_size;
   model_config.max_pp_batch_num = batch_scheduler_config_.max_pp_batch_num;
-  model_config.max_scheduler_token_num = batch_scheduler_config_.max_step_tokens;
+  model_config.max_step_token_num = batch_scheduler_config_.max_step_token_num;
   model_config.k_scales = std::vector<float>(model_config.num_layer + model_config.num_nextn_predict_layers,
                                              1.0f);  // default k scale value
   model_config.v_scales = std::vector<float>(model_config.num_layer + model_config.num_nextn_predict_layers,

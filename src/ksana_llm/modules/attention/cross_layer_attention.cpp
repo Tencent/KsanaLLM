@@ -113,7 +113,7 @@ Status CrossLayerAttention<T>::CreateBuffers(BufferManager* buffer_mgr, const At
   auto& model_config = attn_config.model_config;
   DataType weight_type = model_config.weight_data_type;
 
-  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_token_num = model_config.max_step_token_num;
   int size_per_head = model_config.size_per_head;
   size_t tensor_para_size = model_config.tensor_para_size;
   int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;

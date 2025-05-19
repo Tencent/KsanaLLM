@@ -22,7 +22,7 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   size_t num_kv_heads_per_tp =
       model_config.num_key_value_heads / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
 
-  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_token_num = model_config.max_step_token_num;
   size_t max_batch_size = model_config.max_batch_size;
 
   size_t inter_size_per_tp = model_config.inter_size / tensor_para_size;
@@ -103,7 +103,7 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
   int head_num = model_config.head_num;
   int size_per_head = model_config.size_per_head;
   int hidden_units = size_per_head * head_num;
-  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_token_num = model_config.max_step_token_num;
   const size_t residual_buffer_size = max_token_num * hidden_units;
   const DataType weight_type = model_config.weight_data_type;
   // For distributed mode, the device buffer is used directly.
@@ -160,7 +160,7 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
   int hidden_units = size_per_head * head_num;
   int tensor_para_size = model_config.tensor_para_size;
 
-  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_token_num = model_config.max_step_token_num;
   size_t max_batch_size = model_config.max_batch_size;
   KLLM_LOG_DEBUG << fmt::format("Max Batch Size = {}, Max Seq Len = {}, Max Token Num = {}",
                                 model_config.max_batch_size, model_config.max_token_num, max_token_num);

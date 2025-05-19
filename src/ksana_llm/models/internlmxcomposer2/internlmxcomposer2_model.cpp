@@ -254,7 +254,7 @@ Status InternlmxComposer2<T>::CreateLayers(LayerCreationContext<T>& creation_con
   int tensor_para_size = model_config.tensor_para_size;
   int head_num_per_tp = head_num / tensor_para_size;
   int num_kv_heads_per_tp = model_config.num_key_value_heads / tensor_para_size;
-  size_t max_token_num = model_config.max_scheduler_token_num;
+  size_t max_token_num = model_config.max_step_token_num;
   size_t max_batch_size = model_config.max_batch_size;
   int inter_size_per_tp = model_config.inter_size / tensor_para_size;
   int max_dim =

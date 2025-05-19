@@ -30,9 +30,9 @@ namespace ksana_llm {
 BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, int dp_num, int tp_num)
     : batch_scheduler_config_(batch_scheduler_config), dp_num_(dp_num) {
   // Config validation.
-  KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_step_tokens >= batch_scheduler_config_.max_token_len,
-                       FormatStr("The max_step_tokens must larger or equal than max_token_len, %d vs %d.",
-                                 batch_scheduler_config_.max_step_tokens, batch_scheduler_config_.max_token_len));
+  KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_step_token_num >= batch_scheduler_config_.max_token_len,
+                       FormatStr("The max_step_token_num must larger or equal than max_token_len, %d vs %d.",
+                                 batch_scheduler_config_.max_step_token_num, batch_scheduler_config_.max_token_len));
   pp_batch_num_ = batch_scheduler_config_.max_pp_batch_num > 0 ? batch_scheduler_config_.max_pp_batch_num : 1;
 
   // max_waiting_queue_len is for each strategy

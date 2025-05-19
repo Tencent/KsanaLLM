@@ -122,7 +122,7 @@ TEST_F(BatchSchedulerTest, FixPrefixCacheSwapTriggeredTest) {
 TEST_F(BatchSchedulerTest, FixPrefixCacheSwapTriggeredRecomputeTest) {
   CommonSetUp();
   batch_scheduler_config_.max_batch_size = 4;
-  batch_scheduler_config_.max_step_tokens = 5;
+  batch_scheduler_config_.max_step_token_num = 5;
   block_manager_config_.device_allocator_config.blocks_num = 50;
 
   int prefix_block_num = 30;

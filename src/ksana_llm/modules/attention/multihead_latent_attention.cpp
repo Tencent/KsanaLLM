@@ -82,7 +82,7 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
                                                   MlaBuffers& mla_buffers) {
   DataType weight_type = attn_config.model_config.weight_data_type;
 
-  size_t max_token_num = attn_config.model_config.max_scheduler_token_num;
+  size_t max_token_num = attn_config.model_config.max_step_token_num;
   size_t max_batch_size = attn_config.model_config.max_batch_size;
   int head_num = attn_config.model_config.head_num;
   size_t tensor_para_size = attn_config.model_config.tensor_para_size;

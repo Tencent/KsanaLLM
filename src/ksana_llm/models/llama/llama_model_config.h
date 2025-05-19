@@ -22,7 +22,7 @@ struct LlamaModelConfig : public BaseModelConfig {
   // The max number of (input + output tokens)
   size_t max_token_num;
 
-  size_t max_scheduler_token_num;
+  size_t max_step_token_num;
 
   size_t tensor_para_size;
 

@@ -163,7 +163,7 @@ class MatMulLayerFactory {
       for (const auto& kn : kn_pairs) {
         if (weight_name.find(kn.first) != std::string::npos) {
           std::vector<std::any> group_matmul_param;
-          group_matmul_param.push_back(model_config_.max_scheduler_token_num);                              // m
+          group_matmul_param.push_back(model_config_.max_step_token_num);                                   // m
           group_matmul_param.push_back(std::get<1>(kn.second));                                             // n
           group_matmul_param.push_back(std::get<0>(kn.second));                                             // k
           group_matmul_param.push_back(model_config_.quant_config.group_size);                              // groupsize
@@ -184,7 +184,7 @@ class MatMulLayerFactory {
         // fp8_blockwise layer
         std::vector<std::any> fp8_blockwise_matmul_params;
         // max_m_
-        fp8_blockwise_matmul_params.push_back(model_config_.max_scheduler_token_num);
+        fp8_blockwise_matmul_params.push_back(model_config_.max_step_token_num);
         // weight is [n， k], k is shape[1],
         fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));
         // block_k size
@@ -194,7 +194,7 @@ class MatMulLayerFactory {
       } else {
         std::vector<std::any> fp8_matmul_params;
         // max_m_
-        fp8_matmul_params.push_back(model_config_.max_scheduler_token_num);
+        fp8_matmul_params.push_back(model_config_.max_step_token_num);
         // weight is [n, k], k is shape[1]
         fp8_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));
         return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_matmul_params, QUANT_FP8_E4M3, NONE_QUANT);
@@ -214,7 +214,7 @@ class MatMulLayerFactory {
                                                 const std::vector<std::any>& init_params) {
     // moe layer   (weight_names[0]: up_gate_experts, weight_names[1]: down_experts)
     std::vector<std::any> moe_matmul_param = init_params;
-    moe_matmul_param.push_back(model_config_.max_scheduler_token_num);
+    moe_matmul_param.push_back(model_config_.max_step_token_num);
     size_t up_gate_experts_num = base_weight->GetModelWeights(weight_names[0]).shape[0];
     size_t down_experts_num = base_weight->GetModelWeights(weight_names[1]).shape[0];
     if (up_gate_experts_num != down_experts_num) {

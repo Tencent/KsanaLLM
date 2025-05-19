@@ -118,7 +118,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
   if (Singleton<Environment>::GetInstance()->EmbedTokensUseCpu()) {
     DataType input_data_type = TYPE_INT32;
-    size_t max_token_num = model_config_.max_scheduler_token_num;
+    size_t max_token_num = model_config_.max_step_token_num;
     cpu_input_tokens_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num}, rank_);
     cpu_tokens_emb_tensor_ =
         Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num * hidden_units}, rank_);

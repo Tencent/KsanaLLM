@@ -136,7 +136,7 @@ void HiddenUnitBufferPool::InitializeBufferSize() {
 
   weight_type_ = model_config.weight_data_type;
   tensor_para_size_ = model_config.tensor_para_size;
-  max_token_num_ = model_config.max_scheduler_token_num;
+  max_token_num_ = model_config.max_step_token_num;
   hidden_unit_size_ = model_config.size_per_head * model_config.head_num;
 
   KLLM_LOG_INFO << "HiddenUnitBufferPool::InitializeBufferSize weight_type:" << weight_type_

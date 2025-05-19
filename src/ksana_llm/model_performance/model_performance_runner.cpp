@@ -258,9 +258,9 @@ void ModelPerformanceRunner::CheckRequests() {
   size_t step_tokens =
       std::accumulate(forward_reqs_.begin(), forward_reqs_.end(), 0,
                       [](int acc, const ForwardRequest& req) { return acc + req.forwarding_tokens->size(); });
-  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_step_tokens >= step_tokens,
-                       fmt::format("max_step_tokens {} should not less than step_tokens {}",
-                                   batch_scheduler_config.max_step_tokens, step_tokens));
+  KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_step_token_num >= step_tokens,
+                       fmt::format("max_step_token_num {} should not less than step_tokens {}",
+                                   batch_scheduler_config.max_step_token_num, step_tokens));
 }
 
 Status ModelPerformanceRunner::ParsePerformanceRunnerConfig(const std::string& config_file) {

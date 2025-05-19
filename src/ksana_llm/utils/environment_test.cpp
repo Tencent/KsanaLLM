@@ -42,7 +42,7 @@ TEST_F(EnvironmentTest, GetBatchSchedulerConfig) {
   // 验证关键配置参数
   EXPECT_GT(config.max_token_len, 0);
   EXPECT_GT(config.max_batch_size, 0);
-  EXPECT_GT(config.max_step_tokens, 0);
+  EXPECT_GT(config.max_step_token_num, 0);
   EXPECT_GT(config.waiting_timeout_in_ms, 0);
   EXPECT_GT(config.max_waiting_queue_len, 0);
 }
@@ -257,7 +257,7 @@ TEST_F(EnvironmentTest, PerformanceConfig) {
   status = env_.GetBatchSchedulerConfig(batch_config);
   EXPECT_TRUE(status.OK());
   EXPECT_GT(batch_config.max_batch_size, 0);
-  EXPECT_GT(batch_config.max_step_tokens, 0);
+  EXPECT_GT(batch_config.max_step_token_num, 0);
 }
 
 // 测试内存策略配置

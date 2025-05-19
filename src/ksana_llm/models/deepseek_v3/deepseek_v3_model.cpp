@@ -329,7 +329,7 @@ Status DeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_contex
   MultiHeadLatentAttention<T>::CreateBuffers(CommonModel<T>::GetBufferManager(), model_creation_config.attn_config,
                                              mla_buffers_);
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
-  const size_t max_token_num = model_creation_config.attn_config.model_config.max_scheduler_token_num;
+  const size_t max_token_num = model_creation_config.attn_config.model_config.max_step_token_num;
   const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
   moe_buffer_ = CommonModel<T>::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 

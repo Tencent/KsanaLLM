@@ -26,7 +26,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
   max_batch_size_ = model_config_.max_batch_size;
-  max_token_num_ = model_config.max_scheduler_token_num;  // max step token num
+  max_token_num_ = model_config.max_step_token_num;  // max step token num
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
     layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
@@ -202,7 +202,7 @@ ModelInput::~ModelInput() {
 }
 
 void ModelInput::CreateVLTensors() {
-  max_token_num_ = model_config_.max_scheduler_token_num;
+  max_token_num_ = model_config_.max_step_token_num;
   if (model_config_.type == "qwen2_vl") {
     dp_mrotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, max_token_num_}, rank_);
   }

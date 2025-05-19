@@ -169,7 +169,7 @@ Status Gpt<T>::CreateLayers(LayerCreationContext<T>& creation_context, ModelCrea
   auto& model_config = model_creation_config.attn_config.model_config;
   int hidden_units = model_config.size_per_head * model_config.head_num;
   int inter_size_per_tp = model_config.inter_size / model_config.tensor_para_size;
-  size_t shared_buffer_size = model_config.max_scheduler_token_num * std::max(inter_size_per_tp, hidden_units * 2);
+  size_t shared_buffer_size = model_config.max_step_token_num * std::max(inter_size_per_tp, hidden_units * 2);
   mlp_temp_buffer_ = creation_context.buffer_mgr_->CreateBufferTensor("mlp_temp_buffer_", {shared_buffer_size},
                                                                       model_config.weight_data_type);
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;

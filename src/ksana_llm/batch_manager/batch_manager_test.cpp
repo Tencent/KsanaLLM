@@ -55,7 +55,7 @@ class BatchManagerTest : public testing::Test {
     batch_scheduler_config_.schedule_strategy = static_cast<ScheduleStrategy>(0);
     batch_scheduler_config_.waiting_timeout_in_ms = 600000;
     batch_scheduler_config_.max_waiting_queue_len = 256;
-    batch_scheduler_config_.max_step_tokens = 4096;
+    batch_scheduler_config_.max_step_token_num = 4096;
     batch_scheduler_config_.max_batch_size = 1;
     batch_scheduler_config_.max_pp_batch_num = PP_BATCH_NUM;
     batch_scheduler_config_.max_token_len = 1024;

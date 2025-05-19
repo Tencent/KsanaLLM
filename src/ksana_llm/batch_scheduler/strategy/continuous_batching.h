@@ -52,7 +52,7 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // Set the finish status of the request to finished, timeout or aborted.
   void StopRequest(std::shared_ptr<InferRequest> req, Status req_status, bool is_swap_req);
 
-  // Check the running queue to determine whether it exceeds the max_step_tokens.
+  // Check the running queue to determine whether it exceeds the max_step_token_num.
   // return [step_token_with_kv_cache, step_token_without_kv_cache]
   std::pair<size_t, size_t> CheckRunningQueueStepTokens();
 
@@ -118,7 +118,7 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   ConnectorConfig connector_config_;
 
   // For one schedule instance.
-  size_t dp_max_step_tokens_ = 0;
+  size_t dp_max_step_token_num_ = 0;
   size_t dp_max_batch_size_ = 0;
 };
 

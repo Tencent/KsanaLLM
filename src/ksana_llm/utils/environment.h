@@ -138,11 +138,11 @@ struct ModelConfig {
   // Type of weight
   DataType weight_data_type;
 
-  // The max token number of request(input + output tokens)
+  // The max input token number of request(input)
   size_t max_token_num;
 
   // The max token number of step
-  size_t max_scheduler_token_num;
+  size_t max_step_token_num;
 
   size_t tensor_para_size;
   size_t attn_data_para_size;
@@ -224,7 +224,7 @@ struct BatchSchedulerConfig {
   size_t max_waiting_queue_len = 256;
 
   // The max token number for one scheduler step.
-  size_t max_step_tokens = 4096;
+  size_t max_step_token_num = 4096;
 
   // The max batch size.
   size_t max_batch_size = 8;
