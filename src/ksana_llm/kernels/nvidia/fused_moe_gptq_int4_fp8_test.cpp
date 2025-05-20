@@ -32,6 +32,7 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaStreamCreate(&stream));
     CUDA_CHECK(cudaDeviceSynchronize());
+    torch::manual_seed(42);
   }
 
   void TearDown() override {
@@ -82,11 +83,32 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
     }
   }
 
+  void TestDequantKernel(const size_t num_experts, const size_t n, const size_t k) {
+    torch::Tensor qweight = torch::randint(0, 256, {num_experts, n, k / 2},
+                                           torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kUInt8));
+    torch::Tensor weight = torch::empty({num_experts, n, k},
+                                        torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat8_e4m3fn));
+
+    DequantInt4Fp8(stream, reinterpret_cast<void*>(weight.data_ptr()),
+                   reinterpret_cast<const void*>(qweight.data_ptr()), num_experts * n * k / 2);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    torch::Tensor B = qweight.clone();
+    torch::Tensor DB = B.unsqueeze(-1).repeat({1, 1, 1, 2});
+    DB.index_put_({torch::indexing::Ellipsis, 1},
+                  torch::bitwise_right_shift(DB.index({torch::indexing::Ellipsis, 1}), 4));
+    DB = torch::bitwise_and(DB, 0xF);
+    DB = DB.to(torch::kFloat32);
+    DB = DB - 8;
+    DB = DB.to(torch::kFloat8_e4m3fn);
+    DB = DB.reshape({DB.size(0), DB.size(1), -1});
+    DB = DB.contiguous();
+
+    EXPECT_TRUE(torch::allclose(DB.to(torch::kFloat32), weight.to(torch::kFloat32)));
+  }
+
   template <typename T>
-  void TestFusedMoeGptqInt4Fp8Kernel() {
-    int m = 16;
-    int k = 2048;
-    int n = 7168;
+  void TestFusedMoeGptqInt4Fp8Kernel(int m, int n, int k, double err_ration) {
     int num_experts = 256;
     int topk = 8;
     int numel = m * topk;
@@ -96,23 +118,20 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
     int group_size = 128;
     int pack_factor = 8 / weight_bits;
 
-    std::default_random_engine eng;
-    std::uniform_real_distribution<float> random_range(-1, 1);
-
     // 生成随机数据
     // void* d_a;         // [m, k]
     // void* d_qb;        // [num_experts, n, k / pack_factor]
     // void* d_qb_scale;  // [num_experts, n, k / group_size]
     torch::Tensor d_a =
-        torch::randn({(int64_t)m * k}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
-    torch::Tensor d_qb = torch::randint(0, 256, {(int64_t)num_experts * n * k / pack_factor},
+        torch::randn({m, k}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
+    torch::Tensor d_qb = torch::randint(0, 256, {num_experts, n, k / pack_factor},
                                         torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kUInt8));
     torch::Tensor d_qb_scale =
-        torch::randn({(int64_t)num_experts * n * k / group_size},
+        torch::randn({num_experts, n, k / group_size},
                      torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
 
     std::unordered_map<std::string, int> config = {
-        {"block_size_m", 16}, {"block_size_n", 32}, {"block_size_k", 64}, {"group_size_m", 1}};
+        {"block_size_m", 64}, {"block_size_n", 64}, {"block_size_k", 32}, {"group_size_m", 1}};
 
     int em = numel + num_experts * (config["block_size_m"] - 1);
     int max_num_m_blocks = (em + config["block_size_m"] - 1) / config["block_size_m"];
@@ -145,10 +164,10 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
       em = std::min(em, m * topk * config["block_size_m"]);
     }
 
-    torch::Tensor d_16o = torch::empty({(int64_t)m * topk * n},
-                                       torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
-    torch::Tensor d_8o = torch::empty({(int64_t)m * topk * n},
-                                      torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
+    torch::Tensor d_16o =
+        torch::empty({m, topk, n}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
+    torch::Tensor d_8o =
+        torch::empty({m, topk, n}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<T>()));
 
     auto quant16_kernel = [&]() {
       Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeGptqAwqKernel<T>(
@@ -161,17 +180,23 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
     float quant16_time = measureCudaExecutionTime(quant16_kernel, stream);
 
     // 激活量化
-    torch::Tensor d_qa =
-        torch::empty({(int64_t)m * k}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8));
+    torch::Tensor d_qa = torch::empty({m, k}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8));
     torch::Tensor d_qa_scale =
-        torch::empty({(int64_t)m * k / 128}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32));
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(d_a.data_ptr(), d_qa.data_ptr(),
-                                                                            d_qa_scale.data_ptr(), m, k, false, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+        torch::empty({m, k / 128}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32));
+    // 反量化权重
+    torch::Tensor d_b = torch::empty({num_experts, n, k},
+                                     torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat8_e4m3fn));
 
+    config["block_size_n"] = 128;
+    config["block_size_k"] = 128;
+    config["group_size_m"] = 1;
     auto quant8_kernel = [&]() {
+      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(
+          d_a.data_ptr(), d_qa.data_ptr(), d_qa_scale.data_ptr(), m, k, false, stream);
+      DequantInt4Fp8(stream, reinterpret_cast<void*>(d_b.data_ptr()), reinterpret_cast<const void*>(d_qb.data_ptr()),
+                     (size_t)num_experts * n * k / 2);
       Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeGptqInt4Fp8Kernel<T>(
-          d_qa.data_ptr(), d_qb.data_ptr(), d_8o.data_ptr(), d_qa_scale.data_ptr(), d_qb_scale.data_ptr(), nullptr,
+          d_qa.data_ptr(), d_b.data_ptr(), d_8o.data_ptr(), d_qa_scale.data_ptr(), d_qb_scale.data_ptr(), nullptr,
           d_sorted_token_ids.data_ptr(), d_expert_ids.data_ptr(), d_num_tokens_post_padded.data_ptr(), n, k, em, numel,
           mul_routed_weight, topk, group_size, config, stream);
     };
@@ -181,25 +206,26 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
            quant8_time);
 
     // 结果校验
-    torch::Tensor h_16o = d_16o.to(torch::kCPU).to(torch::kFloat32);
-    torch::Tensor h_8o = d_8o.to(torch::kCPU).to(torch::kFloat32);
-    float err = 0.1 * h_16o.max().item<float>();
-    double sum_16o = 0, sum_8o = 0;
-    float* p_16o = reinterpret_cast<float*>(h_16o.data_ptr());
-    float* p_8o = reinterpret_cast<float*>(h_8o.data_ptr());
-    for (size_t idx = 0; idx < (size_t)m * topk * n; idx++) {
-      EXPECT_NEAR(p_16o[idx], p_8o[idx], err);
-      sum_16o += static_cast<double>(p_16o[idx]);
-      sum_8o += static_cast<double>(p_8o[idx]);
-    }
-    printf("sum: %lf, %lf\n", sum_16o, sum_8o);
+    d_16o = d_16o.to(torch::kFloat32);
+    d_8o = d_8o.to(torch::kFloat32);
+
+    double sum_16o = d_16o.sum().item<double>();
+    double sum_8o = d_8o.sum().item<double>();
+    printf("sum of 16bit and 8bit: %lf, %lf\n", sum_16o, sum_8o);
+
+    torch::Tensor diff = torch::abs(d_16o - d_8o);
+    double err = err_ration * d_16o.max().item<double>();
+    diff = diff > err;
+    int64_t max_diff = diff.sum().item<int64_t>();
+    EXPECT_TRUE(diff.sum().item<int64_t>() == 0);
   }
 };
 
 TEST_F(FusedMoeGptqInt4Fp8KernelTestSuit, FuseMoeGptqInt4Fp8KernelTest) {
   if (ValidTestHardware()) {
-    TestFusedMoeGptqInt4Fp8Kernel<half>();
-    TestFusedMoeGptqInt4Fp8Kernel<__nv_bfloat16>();
+    TestDequantKernel(128, 3584, 1024);
+    TestFusedMoeGptqInt4Fp8Kernel<half>(1024, 7168, 2048, 0.03);
+    TestFusedMoeGptqInt4Fp8Kernel<__nv_bfloat16>(1024, 7168, 2048, 0.04);
   } else {
     KLLM_LOG_INFO << "Skipping test bacause SM version is less than 90";
   }

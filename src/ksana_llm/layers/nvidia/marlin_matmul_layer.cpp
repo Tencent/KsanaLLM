@@ -48,7 +48,7 @@ size_t MarlinMatMulLayer<T, WT>::GetWorkSpaceSize() {
 
     size_t max_ws_bytes = marlin_workspace_size_ + marlin_input_tmp_size_ + marlin_output_tmp_size_;
 
-    KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for MarlinMatMulLayer", rank_, max_ws_bytes);
+    KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for MarlinMatMulLayer", rank_, max_ws_bytes);
     return max_ws_bytes;
   } else {
     KLLM_THROW(fmt::format("Not supported weight data type: {}. MarlinMatMul only supports TYPE_I4_GROUP.", WT));

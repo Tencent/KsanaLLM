@@ -1032,8 +1032,8 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   bool norm_topk_prob = false;
   float routed_scaling_factor = 1.0f;
   bool use_e_score_correction_bias = false;
-  bool use_fp8_w8a8 = false;
-  bool use_int4_w4a16 = false;
+  DataType fp8_weight_dtype = DataType::TYPE_INVALID;
+  DataType int_weight_dtype = DataType::TYPE_INVALID;
 
   std::vector<std::any> params;
   params.push_back(moe_scale_norm_mode);
@@ -1051,8 +1051,8 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   params.push_back(norm_topk_prob);
   params.push_back(routed_scaling_factor);
   params.push_back(use_e_score_correction_bias);
-  params.push_back(use_fp8_w8a8);
-  params.push_back(use_int4_w4a16);
+  params.push_back(fp8_weight_dtype);
+  params.push_back(int_weight_dtype);
   params.push_back(group_size);
   params.push_back(num_bits);
 

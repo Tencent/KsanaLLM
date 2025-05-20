@@ -21,7 +21,7 @@ size_t Fp8MoeLayer<T, WT>::GetWorkSpaceSize() {
                                      this->use_lora_, this->max_ws_bytes_);
   quant_buffer_size_ = this->max_token_num_ * this->expert_hidden_size_ * GetTypeSize(TYPE_FP8_E4M3);
   this->max_ws_bytes_ += quant_buffer_size_;
-  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for Fp8MoeLayer", this->rank_, this->max_ws_bytes_);
+  KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for Fp8MoeLayer", this->rank_, this->max_ws_bytes_);
   return this->max_ws_bytes_;
 }
 

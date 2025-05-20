@@ -50,7 +50,7 @@ size_t CutlassMatMulLayer<T, WT>::GetWorkSpaceSize() {
 
     Singleton<CutlassSearchStatus>::GetInstance()->AddCutlassWorkspace(max_m_, max_n_, max_k_, max_ws_bytes);
 
-    KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for CutlassMatMulLayer", rank_, max_ws_bytes);
+    KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for CutlassMatMulLayer", rank_, max_ws_bytes);
     return max_ws_bytes;
   } else {
     KLLM_THROW(fmt::format("Not supported weight data type: {}. CutlassMatMul only supports TYPE_I4_GROUP.", WT));

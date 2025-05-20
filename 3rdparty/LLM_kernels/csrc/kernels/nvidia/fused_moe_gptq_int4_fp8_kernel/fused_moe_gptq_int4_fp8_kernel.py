@@ -94,11 +94,8 @@ def fused_moe_gptq_int4_fp8_kernel(
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * K +
                       offs_k[None, :])
 
-    pack_factor = 8 // 4
-    b_ptrs = b_ptr + off_experts * (N * K // pack_factor) + \
-        (offs_k[:, None] // 2) + offs_bn[None, :] * \
-            (K // pack_factor)
-    b_shifter = (offs_k[:, None] % 2) * 4
+    b_ptrs = b_ptr + off_experts * (N * K) + \
+        offs_k[:, None] + offs_bn[None, :] * K
 
     a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * K // 128
 
@@ -126,6 +123,7 @@ def fused_moe_gptq_int4_fp8_kernel(
                     mask=token_mask[:, None] &
                     (offs_k[None, :] < K - k * BLOCK_SIZE_K),
                     other=0.0)
+
         k_start = k * BLOCK_SIZE_K
         offs_ks = k_start // 128
         a_scale = tl.load(a_scale_ptrs + offs_ks,
@@ -133,20 +131,18 @@ def fused_moe_gptq_int4_fp8_kernel(
                     other=0.0)
 
         b = tl.load(b_ptrs)
-        b = (b >> b_shifter) & 0xF
-        b = (b.to(tl.float32) - 8).to(tl.float8e4nv)
 
         b_scale_ptrs = b_scale_ptr + off_experts * stride_bse + \
-            offs_bn[None, :] * stride_bsn + \
+            offs_bn * stride_bsn + \
             ((BLOCK_SIZE_K * k) // group_size)
         b_scale = tl.load(b_scale_ptrs, mask=k_mask, other=k_other)
-        # b_scale = b_scale.to(tl.float32)
+        # TODO(jinxcwu) 注意这里b_scale的类型
 
-        accumulator += tl.dot(a.to(tl.float8e4nv), b.to(tl.float8e4nv)) * b_scale * a_scale[:,None]
+        accumulator += tl.dot(a, b) * b_scale[None,:] * a_scale[:,None]
 
         # Advance the ptrs to the next K block.
         a_ptrs += BLOCK_SIZE_K
-        b_ptrs += (BLOCK_SIZE_K // 2)
+        b_ptrs += BLOCK_SIZE_K
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token,
@@ -350,8 +346,6 @@ if __name__ == "__main__":
     input_dtype = args.torch_dtype
     numel = m * topk
     num_iters = 20
-    weight_bits = 4
-    pack_factor = 8 // weight_bits
 
     config = {
         "BLOCK_SIZE_M": args.BLOCK_SIZE_M,
@@ -363,11 +357,11 @@ if __name__ == "__main__":
     em = numel + num_experts * (config["BLOCK_SIZE_M"] - 1)
     max_num_m_blocks = (em + config["BLOCK_SIZE_M"] - 1) // config["BLOCK_SIZE_M"]
 
-    A = torch.rand([m, k], device='cuda', dtype=torch.float32).to(torch.float8_e4m3fn)
-    B = torch.empty([num_experts, n, k // pack_factor], device='cuda', dtype=torch.uint8)
+    A = torch.randn([m, k], device='cuda', dtype=torch.float32).to(torch.float8_e4m3fn)
+    B = torch.randn([num_experts, n, k], device='cuda', dtype=torch.float32).to(torch.float8_e4m3fn)
     C = torch.empty([m, topk, n], device='cuda', dtype=input_dtype)
-    A_scale = torch.rand([m, k // 128], device='cuda', dtype=torch.float32)
-    B_scale = torch.empty([num_experts, n, k // group_size], device='cuda', dtype=input_dtype)
+    A_scale = torch.randn([m, k // 128], device='cuda', dtype=torch.float32)
+    B_scale = torch.randn([num_experts, n, k // group_size], device='cuda', dtype=input_dtype)
 
     topk_weights = torch.rand([m, topk], device='cuda', dtype=torch.float32)
     sorted_token_ids = torch.randint(size=[em], low=0, high=num_experts, device='cuda', dtype=torch.int32)

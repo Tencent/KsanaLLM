@@ -5,7 +5,6 @@ cmake_minimum_required(VERSION 3.13)
 
 set(nvidia_kernels_LIBS "")
 set(nvidia_kernels_SRCS "")
-set(nvidia_kernels_test_SRCS "")
 
 if(WITH_CUDA)
   add_subdirectory(nvidia)
@@ -28,9 +27,7 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_blockwise_gemm llm_kernels_nvidia_utils
     llm_kernels_nvidia_kernel_flash_mla llm_kernels_nvidia_kernel_expand
     llm_kernels_nvidia_kernel_grouped_topk llm_kernels_nvidia_kernel_machete
-    llm_kernels_nvidia_kernel_moe_wna16)
-
-  file(GLOB_RECURSE nvidia_kernels_test_SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/kernels/nvidia/*test.cpp)
+    llm_kernels_nvidia_kernel_moe_wna16 llm_kernels_nvidia_kernel_dequant)
 endif()
 
 message(STATUS "nvidia_kernels_SRCS: ${nvidia_kernels_SRCS}")
@@ -76,9 +73,6 @@ if(WITH_CUDA)
   if(NOT _CP_SUCCESS EQUAL 0)
     message(FATAL_ERROR "run cp ${PROJECT_SOURCE_DIR}/tests/triton_wrapper_test.py to /tmp/ failed.")
   endif()
-
-  message(STATUS "nvidia_kernels_test_SRCS: ${nvidia_kernels_test_SRCS}")
-  cpp_test(kernels_test SRCS ${nvidia_kernels_test_SRCS} DEPS kernels)
 endif()
 
 if(WITH_ACL AND WITH_STANDALONE_TEST)

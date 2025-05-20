@@ -30,7 +30,7 @@ size_t Fp8MatMulLayer<T>::GetWorkSpaceSize(const int m, const int k) {
 template <typename T>
 size_t Fp8MatMulLayer<T>::GetWorkSpaceSize() {
   size_t workspace_size = GetWorkSpaceSize(max_m_, max_k_);
-  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for Fp8MatMulLayer", rank_, workspace_size);
+  KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for Fp8MatMulLayer", rank_, workspace_size);
   return workspace_size;
 }
 

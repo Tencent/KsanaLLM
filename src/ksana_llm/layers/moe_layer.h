@@ -76,10 +76,8 @@ class MoeLayer : public BaseLayer {
   // shared space size
   size_t intermediate_cache1_and_cache3_size;
 
-  // for FP8_w8a8
-  bool use_fp8_w8a8_ = false;
-  // for Int4_w4a16
-  bool use_int4_w4a16_ = false;
+  DataType weight_dtype_;
+  DataType compute_dtype_;
   std::vector<int> block_shape_;
   void* a1_q_;
   void* a2_q_;
@@ -91,6 +89,9 @@ class MoeLayer : public BaseLayer {
   size_t a2_scale_size;
   size_t a1_and_a2_q_size;
   size_t a1_and_a2_scale_size;
+
+  size_t dequant_workspace_size;
+  void* dequant_workspace_;
 
   // The vector of the best config index for every tokens number
   std::vector<size_t> config_map_;

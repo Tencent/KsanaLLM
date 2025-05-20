@@ -271,7 +271,7 @@ class FusedMoeGptqAwqKernelTestSuit : public testing::Test {
 
     bool use_moe_wna16_cuda = ShouldMoeWna16UseCuda(m * topk, group_size, num_experts, weight_bits);
     std::unordered_map<std::string, int> cuda_config = {{"block_size_m", std::min(16, m)}};
-    UpdateMoeWna16BlockConfig(cuda_config, use_moe_wna16_cuda, m * topk, k, n, num_experts, group_size, topk,
+    UpdateMoeWna16BlockConfig(cuda_config, use_moe_wna16_cuda, false, m * topk, k, n, num_experts, group_size, topk,
                               cuda_config["block_size_m"]);
 
     int64_t EM = sorted_token_ids.size();

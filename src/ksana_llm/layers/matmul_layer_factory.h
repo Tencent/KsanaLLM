@@ -250,9 +250,13 @@ class MatMulLayerFactory {
     moe_matmul_param.push_back(model_config_.moe_config.norm_topk_prob);               // norm_topk_prob
     moe_matmul_param.push_back(model_config_.moe_config.routed_scaling_factor);        // routed_scaling_factor
     moe_matmul_param.push_back(model_config_.moe_config.use_e_score_correction_bias);  // use_e_score_correction_bias
-    moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise);           // use_fp8_w8a8
-    moe_matmul_param.push_back(
-        (model_config_.quant_config.method == QUANT_GPTQ && model_config_.quant_config.bits == 4));  // use_int4_w4a16
+    moe_matmul_param.push_back(model_config_.quant_config.is_fp8_blockwise ? DataType::TYPE_BLOCK_FP8_E4M3
+                                                                           : DataType::TYPE_INVALID);
+    if (model_config_.quant_config.method == QUANT_GPTQ && model_config_.quant_config.bits == 4) {
+      moe_matmul_param.push_back(DataType::TYPE_I4_GROUP);
+    } else {
+      moe_matmul_param.push_back(DataType::TYPE_INVALID);
+    }
 
     weight_type = base_weight->GetModelWeights(weight_names[0]).dtype;
     DataType down_weight_type = base_weight->GetModelWeights(weight_names[1]).dtype;
@@ -297,22 +301,22 @@ class MatMulLayerFactory {
       size_t workspace_size = layer->GetWorkSpaceSize();
       if (workspace_buffer_ == nullptr) {
         if (workspace_size > 0) {
-          KLLM_LOG_INFO << fmt::format("Rank[{}] Create WorkSpace Buffer: {}", rank_, workspace_size);
+          KLLM_LOG_DEBUG << fmt::format("Rank[{}] Create WorkSpace Buffer: {}", rank_, workspace_size);
           workspace_buffer_ = std::shared_ptr<Tensor>(
               new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
         } else {
-          KLLM_LOG_INFO << fmt::format("Rank[{}] No need any WorkSpace Buffer", rank_);
+          KLLM_LOG_DEBUG << fmt::format("Rank[{}] No need any WorkSpace Buffer", rank_);
         }
       } else {
         if (workspace_buffer_->GetTotalBytes() < workspace_size) {
-          KLLM_LOG_INFO << fmt::format("Rank[{}] Increase WorkSpace Buffer from: {} to: {}", rank_,
-                                       workspace_buffer_->GetTotalBytes(), workspace_size);
+          KLLM_LOG_DEBUG << fmt::format("Rank[{}] Increase WorkSpace Buffer from: {} to: {}", rank_,
+                                        workspace_buffer_->GetTotalBytes(), workspace_size);
           workspace_buffer_.reset();
           workspace_buffer_ = std::shared_ptr<Tensor>(
               new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
         } else {
-          KLLM_LOG_INFO << fmt::format("Rank[{}] WorkSpace Buffer {} is big enough", rank_,
-                                       workspace_buffer_->GetTotalBytes());
+          KLLM_LOG_DEBUG << fmt::format("Rank[{}] WorkSpace Buffer {} is big enough", rank_,
+                                        workspace_buffer_->GetTotalBytes());
         }
       }
       layer->SetWorkSpaceBuffer(workspace_buffer_);

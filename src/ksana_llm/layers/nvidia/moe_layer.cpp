@@ -15,6 +15,9 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
   context_ = context;
   rank_ = rank;
 
+  static const char* env_int4_fp8_moe_compute = std::getenv("EXPERIMENTAL_INT4_FP8_MOE");
+  bool use_int4_fp8_moe_compute = env_int4_fp8_moe_compute != nullptr && strcmp(env_int4_fp8_moe_compute, "1") == 0;
+
   int parameter_index = 0;
   moe_scale_norm_mode_ = std::any_cast<const MoeScaleNormMode>(parameters[parameter_index++]);
   max_token_num_ = std::any_cast<const size_t>(parameters[parameter_index++]);
@@ -31,15 +34,27 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
   norm_topk_prob_ = std::any_cast<bool>(parameters[parameter_index++]);
   routed_scaling_factor_ = std::any_cast<float>(parameters[parameter_index++]);
   use_e_score_correction_bias_ = std::any_cast<bool>(parameters[parameter_index++]);
-  use_fp8_w8a8_ = std::any_cast<bool>(parameters[parameter_index++]);
-  use_int4_w4a16_ = std::any_cast<bool>(parameters[parameter_index++]);
+  DataType fp8_weight_dtype = std::any_cast<DataType>(parameters[parameter_index++]);
+  DataType int_weight_dtype = std::any_cast<DataType>(parameters[parameter_index++]);
+
+  // 权重&计算类型处理
+  weight_dtype_ = GetDataType<T>();
+  compute_dtype_ = GetDataType<T>();
+  if (fp8_weight_dtype == DataType::TYPE_BLOCK_FP8_E4M3) {
+    weight_dtype_ = DataType::TYPE_BLOCK_FP8_E4M3;
+    compute_dtype_ = DataType::TYPE_BLOCK_FP8_E4M3;
+  } else if (int_weight_dtype == DataType::TYPE_I4_GROUP) {
+    weight_dtype_ = DataType::TYPE_I4_GROUP;
+    compute_dtype_ = use_int4_fp8_moe_compute ? DataType::TYPE_BLOCK_FP8_E4M3 : compute_dtype_;
+  }
 
   block_shape_.resize(2);
-  if (use_fp8_w8a8_) {
+  if (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
     block_shape_ = {128, 128};
-  } else if (use_int4_w4a16_) {
-    block_shape_ = {0, 128};
+  } else if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+    block_shape_ = {0, 128};  // TODO(jinxcwu) 当前只支持groupsize=128
   }
+
   return Status();
 }
 #  define VLLM_FUSED_MOE_CHUNK_SIZE ((size_t)(32 * 1024))
@@ -59,19 +74,24 @@ size_t MoeLayer<T>::GetWorkSpaceSize() {
     intermediate_cache2_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * sizeof(T));
     intermediate_cache3_size = AlignAddress(m * expert_topk_ * expert_hidden_size_ * sizeof(T));
     intermediate_cache1_and_cache3_size = std::max(intermediate_cache1_size, intermediate_cache3_size);  // 共享
-    if (use_fp8_w8a8_) {
+    if (compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       a1_q_size = AlignAddress(m * expert_hidden_size_ * sizeof(char));
       a2_q_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * sizeof(char));
       a1_scale_size = AlignAddress(m * expert_hidden_size_ / 128 * sizeof(float));
       a2_scale_size = AlignAddress(m * expert_topk_ * expert_inter_size_ / 128 * sizeof(float));
       a1_and_a2_q_size = std::max(a1_q_size, a2_q_size);              // 共享
       a1_and_a2_scale_size = std::max(a1_scale_size, a2_scale_size);  // 共享
+      if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+        // TODO(jinxcwu) too large
+        dequant_workspace_size =
+            AlignAddress(expert_num_ * expert_hidden_size_ * expert_inter_size_ * 2 * sizeof(char));
+      }
     }
     max_ws_bytes_ = topk_weights_ptr_size + topk_ids_ptr_size + max_fused_id_buffer_size +
                     intermediate_cache1_and_cache3_size + intermediate_cache2_size + a1_and_a2_q_size +
-                    a1_and_a2_scale_size;
+                    a1_and_a2_scale_size + dequant_workspace_size;
   }
-  KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for MoeLayer", rank_, max_ws_bytes_);
+  KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for MoeLayer", rank_, max_ws_bytes_);
   return max_ws_bytes_;
 }
 
@@ -129,11 +149,14 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
       intermediate_cache1_ = fused_id_buffer_ + max_fused_id_buffer_size;
       intermediate_cache2_ = intermediate_cache1_ + intermediate_cache1_and_cache3_size;
       intermediate_cache3_ = intermediate_cache1_;  // 共享
-      if (use_fp8_w8a8_) {
+      if (compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
         a1_q_ = intermediate_cache2_ + intermediate_cache2_size;
         a2_q_ = a1_q_;  // 共享
         a1_scale_ = a1_q_ + a1_and_a2_q_size;
         a2_scale_ = a1_scale_;  // 共享
+        if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+          dequant_workspace_ = a1_scale_ + a1_and_a2_scale_size;
+        }
       }
     }
   }
@@ -142,10 +165,10 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
     // input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     void* w1_scale = nullptr;
     void* w2_scale = nullptr;
-    if (use_fp8_w8a8_) {
+    if (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       w1_scale = input_tensors[2].weight_scales->GetPtr<void>();
       w2_scale = input_tensors[3].weight_scales->GetPtr<void>();
-    } else if (use_int4_w4a16_) {
+    } else if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
       w1_scale = input_tensors[2].scales->GetPtr<void>();
       w2_scale = input_tensors[3].scales->GetPtr<void>();
     }
@@ -165,9 +188,8 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                                num_expert_group_ != 1,                       // use_grouped_topk
                                num_expert_group_,                            // num_expert_group
                                expert_groups_topk_,                          // topk_group
-                               use_fp8_w8a8_,                                // use_fp8_w8a8
-                               false,                                        // use_int8_w8a16
-                               use_int4_w4a16_,                              // use_int4_w4a16
+                               weight_dtype_,                                // weight_dtype
+                               compute_dtype_,                               // compute_dtype
                                false,                                        // is_marlin
                                false,                                        // use_triton
                                w1_scale,                                     // w1_scale
@@ -191,6 +213,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                                expert_num_,                                  // num_experts
                                expert_hidden_size_,                          // hidden_size
                                expert_inter_size_,                           // inter_size
+                               dequant_workspace_,                           // dequant_workspace
                                rank_,                                        // rank
                                context_->GetComputeStreams()[rank_].Get());  // stream
     } else {
@@ -207,9 +230,8 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                               num_expert_group_ != 1,                       // use_grouped_topk
                               num_expert_group_,                            // num_expert_group
                               expert_groups_topk_,                          // topk_group
-                              use_fp8_w8a8_,                                // use_fp8_w8a8
-                              false,                                        // use_int8_w8a16
-                              use_int4_w4a16_,                              // use_int4_w4a16
+                              weight_dtype_,                                // weight_dtype
+                              compute_dtype_,                               // compute_dtype
                               false,                                        // is_marlin
                               false,                                        // use_triton
                               w1_scale,                                     // w1_scale
@@ -233,6 +255,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                               expert_num_,                                  // num_experts
                               expert_hidden_size_,                          // hidden_size
                               expert_inter_size_,                           // inter_size
+                              dequant_workspace_,                           // dequant_workspace
                               rank_,                                        // rank
                               context_->GetComputeStreams()[rank_].Get());  // stream
     }

@@ -133,7 +133,7 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
     Singleton<MacheteSearchStatus>::GetInstance()->AddMacheteWorkspace(max_posible_m, posible_n, posible_k,
                                                                        max_ws_bytes);
 
-    KLLM_LOG_INFO << fmt::format("Rank[{}] Malloc {} for MacheteMatMulLayer", rank_, max_ws_bytes);
+    KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for MacheteMatMulLayer", rank_, max_ws_bytes);
     return max_ws_bytes;
   } else {
     KLLM_THROW(fmt::format("Not supported weight data type: {}. MacheteMatMul only supports TYPE_I4_GROUP.", WT));
