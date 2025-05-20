@@ -180,6 +180,16 @@ python $DIR/fused_moe.py \
     --use_int8_w8a16 "False" \
     --m 300 --tune
 
+# Temporary environment variable to turn off even_ks.
+if [ -n "$DISABLE_EVEN_KS" ] && [ "$DISABLE_EVEN_KS" -eq 1 ]
+then
+  echo "even_Ks is disabled"
+  even_Ks="False"  
+else
+  echo "even_Ks is enabled"
+  even_Ks="True"
+fi
+
 #   FP8-BF16
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -195,7 +205,8 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -211,7 +222,8 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -227,7 +239,8 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 
 python $DIR/fused_moe.py \
@@ -272,7 +285,8 @@ python $DIR/fused_moe.py \
     --top_k 1 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -288,7 +302,8 @@ python $DIR/fused_moe.py \
     --top_k 1 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -304,7 +319,8 @@ python $DIR/fused_moe.py \
     --top_k 1 \
     --compute_type "BF16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 
 #   FP8-FP16
@@ -322,7 +338,8 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 
 python $DIR/fused_moe.py \
@@ -339,7 +356,8 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -355,7 +373,8 @@ python $DIR/fused_moe.py \
     --top_k 8 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 
 python $DIR/fused_moe.py \
@@ -402,7 +421,8 @@ python $DIR/fused_moe.py \
     --top_k 1 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -418,7 +438,8 @@ python $DIR/fused_moe.py \
     --num_stages 3 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}"
 
 python $DIR/fused_moe.py \
     --output_dir $OUTPUT_DIR \
@@ -434,4 +455,5 @@ python $DIR/fused_moe.py \
     --top_k 1 \
     --compute_type "FP16" \
     --use_fp8_w8a8 "True" \
-    --use_int8_w8a16 "False"
+    --use_int8_w8a16 "False" \
+    --even_Ks "${even_Ks}" \

@@ -42,6 +42,5 @@ if(FUSED_MOE_NEED_REGENERATE)
 
   calculate_files_md5("${FUSED_MOE_ALL_FILES}" NEW_MD5)
   file(WRITE ${FUSED_MOE_MD5_FILE} ${NEW_MD5})
-  
   message(STATUS "Success generate fused_moe triton kernel")
 endif()

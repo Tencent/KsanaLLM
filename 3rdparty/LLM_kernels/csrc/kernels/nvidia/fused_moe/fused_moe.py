@@ -234,10 +234,8 @@ def fused_moe(
                  A.shape[0] * top_k * config['BLOCK_SIZE_M'])
     
     K = B.shape[2]
-    if K % config["BLOCK_SIZE_K"] == 0:
-        even_Ks = True
-    else:
-        even_Ks = False
+    if K % config["BLOCK_SIZE_K"] != 0 and args.even_Ks:
+        assert False, "K must be divisible by BLOCK_SIZE_K when even_Ks is True"
 
     grid = lambda META: (triton.cdiv(EM, META['BLOCK_SIZE_M']) * triton.cdiv(
         B.shape[1], META['BLOCK_SIZE_N']), )
@@ -262,7 +260,7 @@ def fused_moe(
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
-        even_Ks=even_Ks,
+        even_Ks=args.even_Ks,
         **config,
     )
     return C, kernel
@@ -302,6 +300,7 @@ def args_config():
     parser.add_argument('--num_experts', type=int, default=256)
     parser.add_argument('--output_dir', type=str, default="./")
     parser.add_argument("--tune", action="store_true")
+    parser.add_argument("--even_Ks", type=str_to_bool, default="False")
     args = parser.parse_args()
     if args.compute_type == "FP16":
         args.torch_dtype = torch.float16
