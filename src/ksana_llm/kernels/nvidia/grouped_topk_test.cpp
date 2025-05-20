@@ -69,13 +69,23 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
   }
 
   template <typename T>
-  void TestInvokeGroupedTopk(const std::string& scoring_func, const bool renormalize, const bool has_bias) {
-    // same config with DS-V3
-    const int tokens_num = 2048;
-    const int num_experts = 256;
-    const int topk = 8;
-    const int num_expert_group = 8;
-    const int topk_group = 4;
+  void TestGroupedTopk(const std::string& scoring_func, const bool renormalize, const bool has_bias) {
+    std::vector<std::vector<int>> configs;
+    configs.push_back({2048, 256, 8, 8, 4});  // same moe_config with DS-V3
+    configs.push_back({2048, 128, 4, 4, 2});
+    for (const auto& config : configs) {
+      TestInvokeGroupedTopk<T>(scoring_func, renormalize, has_bias, config);
+    }
+  }
+
+  template <typename T>
+  void TestInvokeGroupedTopk(const std::string& scoring_func, const bool renormalize, const bool has_bias,
+                             const std::vector<int>& config) {
+    const int tokens_num = config[0];
+    const int num_experts = config[1];
+    const int topk = config[2];
+    const int num_expert_group = config[3];
+    const int topk_group = config[4];
     const float routed_scaling_factor = 2.5f;
     const int rank = 0;
 
@@ -213,17 +223,17 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
 
 // Test with expert bias using sigmoid activation function
 TEST_F(InvokeGroupedTopkTestSuit, TestFloatWithExpertBiasSigmoid) {
-  TestInvokeGroupedTopk<float>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
+  TestGroupedTopk<float>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
 }
 
 // Test with half precision, expert bias, and sigmoid activation function
 TEST_F(InvokeGroupedTopkTestSuit, TestHalfWithExpertBiasSigmoid) {
-  TestInvokeGroupedTopk<half>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
+  TestGroupedTopk<half>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
 }
 
 #ifdef ENABLE_BFLOAT16
 // Test with bfloat16 precision, expert bias, and sigmoid activation function
 TEST_F(InvokeGroupedTopkTestSuit, TestBF16WithExpertBiasSigmoid) {
-  TestInvokeGroupedTopk<__nv_bfloat16>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
+  TestGroupedTopk<__nv_bfloat16>("sigmoid", /*renormalize*/ true, /*has_bias*/ true);
 }
 #endif

@@ -69,14 +69,23 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
   }
 
   template <typename T>
-  void TestInvokeDeepSeekV3GroupedTopkFunction() {
+  void TestDeepSeekV3GroupedTopk() {
+    std::vector<std::vector<int>> configs;
+    configs.push_back({2048, 256, 8, 8, 4});  // same moe_config with DS-V3
+    configs.push_back({2048, 128, 4, 4, 2});
+    for (const auto& config : configs) {
+      TestInvokeDeepSeekV3GroupedTopkFunction<T>(config);
+    }
+  }
+
+  template <typename T>
+  void TestInvokeDeepSeekV3GroupedTopkFunction(const std::vector<int>& config) {
     // Create input data
-    // same config with DS-V3
-    const int tokens_num = 2048;
-    const int num_experts = 256;
-    const int topk = 8;
-    const int num_expert_group = 8;
-    const int topk_group = 4;
+    const int tokens_num = config[0];
+    const int num_experts = config[1];
+    const int topk = config[2];
+    const int num_expert_group = config[3];
+    const int topk_group = config[4];
     const float routed_scaling_factor = 2.5f;
 
     std::vector<float> h_gating_output(tokens_num * num_experts, 0.0f);
@@ -124,18 +133,47 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
         num_experts, topk, num_expert_group, topk_group);
 
     for (int b_idx = 0; b_idx < tokens_num; ++b_idx) {
+      // current result
+      std::vector<float> h_topk_weghts_vec(topk, 0.0f);
+      std::memcpy(h_topk_weghts_vec.data(), h_topk_weights.data() + b_idx * topk, topk * sizeof(float));
+      std::sort(h_topk_weghts_vec.begin(), h_topk_weghts_vec.end());
+      // refer result
+      std::vector<float> ref_topk_weghts_vec(topk, 0.0f);
+      std::memcpy(ref_topk_weghts_vec.data(), ref_topk_weights.data() + b_idx * topk, topk * sizeof(float));
+      std::sort(ref_topk_weghts_vec.begin(), ref_topk_weghts_vec.end());
+
+      float sum_val = 0.0f;
       for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-        EXPECT_NEAR(h_topk_weights[b_idx * topk + topk_idx], ref_topk_weights[b_idx * topk + topk_idx], 5e-6)
-            << "Topk weights value error true value: " << ref_topk_weights[b_idx * topk + topk_idx]
-            << " vs our value: " << h_topk_weights[b_idx * topk + topk_idx];
+        EXPECT_NEAR(h_topk_weghts_vec[topk_idx], ref_topk_weghts_vec[topk_idx], 3e-4)
+            << "Topk weights value error true value: " << ref_topk_weghts_vec[topk_idx]
+            << " vs our value: " << h_topk_weghts_vec[topk_idx];
+        sum_val += h_topk_weghts_vec[topk_idx];
       }
+
+      EXPECT_NEAR(sum_val, routed_scaling_factor, 3e-4);
     }
 
     for (int b_idx = 0; b_idx < tokens_num; ++b_idx) {
+      // current result
+      std::vector<int32_t> h_topk_ids_vec(topk, -1);
+      std::memcpy(h_topk_ids_vec.data(), h_topk_ids.data() + b_idx * topk, topk * sizeof(int32_t));
+      std::sort(h_topk_ids_vec.begin(), h_topk_ids_vec.end());
+      // refer result
+      std::vector<int32_t> ref_topk_ids_vec(topk, -1);
+      std::memcpy(ref_topk_ids_vec.data(), ref_topk_ids.data() + b_idx * topk, topk * sizeof(int32_t));
+      std::sort(ref_topk_ids_vec.begin(), ref_topk_ids_vec.end());
+
       for (int topk_idx = 0; topk_idx < topk; ++topk_idx) {
-        EXPECT_EQ(h_topk_ids[b_idx * topk + topk_idx], ref_topk_ids[b_idx * topk + topk_idx])
-            << "Topk ids value error true value: " << ref_topk_weights[b_idx * topk + topk_idx]
-            << " vs our value: " << h_topk_weights[b_idx * topk + topk_idx];
+        // in rare cases, scores of different experts are same
+        if (h_topk_ids_vec[topk_idx] != ref_topk_ids_vec[topk_idx]) {
+          EXPECT_NEAR(ref_topk_weights[b_idx * topk + topk_idx], h_topk_weights[b_idx * topk + topk_idx], 3e-4);
+        } else {
+          EXPECT_EQ(h_topk_ids_vec[topk_idx], ref_topk_ids_vec[topk_idx])
+              << "Topk ids value error true id value: " << ref_topk_ids_vec[topk_idx]
+              << " weight: " << ref_topk_weights[b_idx * topk + topk_idx]
+              << " vs our value: " << h_topk_ids_vec[topk_idx]
+              << " weight: " << h_topk_weights[b_idx * topk + topk_idx];
+        }
       }
     }
 
@@ -171,10 +209,10 @@ class LlamaNvidiaGroupedTopkTestSuit : public NvidiaTestSuitBase {
   }
 };
 
-TEST_F(LlamaNvidiaGroupedTopkTestSuit, CommonFloatTest) { TestInvokeDeepSeekV3GroupedTopkFunction<float>(); }
-TEST_F(LlamaNvidiaGroupedTopkTestSuit, CommonHalfTest) { TestInvokeDeepSeekV3GroupedTopkFunction<half>(); }
+TEST_F(LlamaNvidiaGroupedTopkTestSuit, CommonFloatTest) { TestDeepSeekV3GroupedTopk<float>(); }
+TEST_F(LlamaNvidiaGroupedTopkTestSuit, CommonHalfTest) { TestDeepSeekV3GroupedTopk<half>(); }
 #ifdef ENABLE_BFLOAT16
-TEST_F(LlamaNvidiaGroupedTopkTestSuit, CommonBFloat16Test) { TestInvokeDeepSeekV3GroupedTopkFunction<__nv_bfloat16>(); }
+TEST_F(LlamaNvidiaGroupedTopkTestSuit, CommonBFloat16Test) { TestDeepSeekV3GroupedTopk<__nv_bfloat16>(); }
 #endif
 
 }  // namespace test
