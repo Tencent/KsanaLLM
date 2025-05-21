@@ -99,8 +99,6 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
         forwarding_context_->model_input_->dp_multi_token_request_max_tokens,
         forwarding_context_->model_input_->dp_single_token_request_num,
         forwarding_context_->model_input_->dp_single_token_request_max_tokens,
-        forwarding_context_->model_input_->dp_single_token_request_total_block_num,
-        forwarding_context_->model_input_->dp_max_forwarding_tokens,
         forwarding_context_->model_input_->dp_total_prefix_len};
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);

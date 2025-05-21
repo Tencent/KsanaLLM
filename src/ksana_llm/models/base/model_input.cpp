@@ -134,21 +134,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   dp_src_flexible_token_idx_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_batch_size_}, rank_);
 
-#ifdef ENABLE_CUDA
-  // 为MLA元数据分配内存
-  if (model_config_.mla_config.kv_lora_rank > 0) {
-    llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
-    GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, 0);
-    size_t tile_scheduler_metadata_tensor_num =
-        flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
-    KLLM_LOG_INFO << "num_sm_parts: " << flash_mla_workspace_map.num_sm_parts;
-    tile_scheduler_metadata_tensor =
-        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tile_scheduler_metadata_tensor_num}, rank_);
-    // 目前仅仅用在decode阶段，所以只需要分配一个batch的内存即可
-    num_splits_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
-  }
-#endif
-
   CreateVLTensors();
 
   EventCreateWithFlags(&kvcache_offset_event, EVENT_DISABLE_TIMING);
@@ -209,20 +194,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 #endif
 
   // Create buffer for enable_blocked_multi_token_forwarding_kv.
-  dp_multi_token_request_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                              {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
-  dp_single_token_request_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                               {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
-  dp_layer_kv_cache_ptr_tensor =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<uint64_t>(layer_num_on_node_ * 2)}, rank);
   dp_input_without_prefix_uint64_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-
-  // For contiguous memory.
-  dp_multi_token_cpu_rotary_pos_.resize(max_token_num_);
-  dp_multi_token_cpu_rotary_mask_.resize(max_token_num_);
-  dp_single_token_cpu_rotary_pos_.resize(max_token_num_);
-  dp_single_token_cpu_rotary_mask_.resize(max_token_num_);
 }
 
 ModelInput::~ModelInput() {
@@ -252,7 +225,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   }
   multi_token_request_total_seq_len = 0;
   dp_multi_token_request_total_seq_len = 0;
-  dp_batch_size = 0;
 
   total_sampling_token_num_ = 0;
   total_prefix_len = 0;
@@ -270,11 +242,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   SetDevice(rank_);
 
   for (const auto& forward_req : forward_reqs) {
-    if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
-      cache_manager_ = forward_req.cache_manager;
-      ++dp_batch_size;
-    }
-
     // select input_info type
     const size_t input_ids_len = forward_req.forwarding_tokens->size() - forward_req.kv_cached_token_num;
     input_info* target_input = nullptr;
@@ -305,6 +272,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   dp_multi_token_request_num = flash_input.dp_reqs.size();
   single_token_request_num = page_single_input.reqs.size() + page_dual_input.reqs.size();
   dp_single_token_request_num = page_single_input.dp_reqs.size() + page_dual_input.dp_reqs.size();
+  dp_batch_size = dp_single_token_request_num + dp_multi_token_request_num;
 
   KLLM_LOG_DEBUG << "run mode: " << (run_mode == RunMode::kMain ? ", main" : "next")
                  << ", flash_input: " << flash_input.reqs.size()
@@ -423,7 +391,6 @@ void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forwa
       (single_token_request_num == 1 || single_token_request_num == 2 || single_token_request_num == 3)) {
     is_cudagraph_batchsize_matched = true;
   }
-  cudagraph_batch_size = 0;
 }
 #endif
 
@@ -1055,7 +1022,6 @@ void ModelInput::PreparePrefill() {
   }
 
   PrepareFlashRotary(flash_input);
-  // TODO(lijiajieli): remove dp_prefill_q_offset here
 }
 
 void ModelInput::PrepareFlexibleCache(input_info& input) {
@@ -1164,7 +1130,7 @@ void ModelInput::PrepareInputIds(const std::initializer_list<input_info*>& flash
       dp_single_token_request_max_tokens = std::max(dp_single_token_request_max_tokens, in_dp_group ? input_length : 0);
       group_decode_count[req.attn_dp_group_id] += input_ids_len;
       if (in_dp_group) {
-        dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + input_length);
+        dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + 1);
         dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back());
       }
     }

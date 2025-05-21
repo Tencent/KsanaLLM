@@ -97,7 +97,7 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   int max_forwarding_tokens = input_tensors[15].shape[6];
 
   // The total length of prefix part.
-  int total_prefix_len = input_tensors[15].shape[14];
+  int total_prefix_len = input_tensors[15].shape[12];
   std::shared_ptr<Tensor>& work_buffer = this->workspace_buffer_;
   void* fp8_work_buffer = work_buffer == nullptr ? nullptr : work_buffer->GetPtr<void>();
 

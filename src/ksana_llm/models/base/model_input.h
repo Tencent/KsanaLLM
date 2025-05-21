@@ -13,12 +13,6 @@
 
 namespace ksana_llm {
 
-struct InputRefitCPUTensor {
-  // Tensor to hold pairs(pos, data_length) of positions for input_refit on the CPU.
-  Tensor pos_pair_tensor;
-  Tensor emb_fp32_ptr_tensor;
-};
-
 // Convert input ids to expected format.
 class ModelInput {
  public:
@@ -29,16 +23,11 @@ class ModelInput {
   void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
  private:
-  // Prepare the kv cache blocks, in CSR format.
-  void PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,
-                            size_t total_block_num);
-
   // Get the offser of k & v in one layer of the cache block.
   int GetKoffsetInBlockLayer();
   int GetVoffsetInBlockLayer();
 
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
-
   void PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void CreateVLTensors();
   void DestroyVLTensors();
@@ -78,10 +67,6 @@ class ModelInput {
   size_t single_token_request_num = 0;
   size_t dp_single_token_request_num = 0;
 
-  // The total block number.
-  size_t dp_multi_token_request_total_block_num = 0;
-  size_t dp_single_token_request_total_block_num = 0;
-
   // The max tokens.
   size_t multi_token_request_max_tokens = 0;
   size_t single_token_request_max_tokens = 0;
@@ -92,8 +77,6 @@ class ModelInput {
   size_t total_prefix_len = 0;
   size_t dp_total_prefix_len = 0;
 
-  size_t cudagraph_batch_size = 0;
-
   // current request batchsize matches cudagraph catpure range
   bool is_cudagraph_batchsize_matched = false;
 
@@ -102,9 +85,6 @@ class ModelInput {
 
   // Whether to use kv cache.
   bool use_cache = true;
-
-  // The cache offset list.
-  std::vector<int> dp_kv_cache_offset_list;
 
   std::vector<size_t> dp_input_offset_list_uint64;
   std::vector<size_t> dp_input_prefix_list_uint64;
@@ -154,12 +134,10 @@ class ModelInput {
   Tensor dp_src_flexible_token_idx_tensor;
   Tensor dp_flexible_offset_uint64_tensor;
 
-  // MLA metadata tensors
-  Tensor tile_scheduler_metadata_tensor;
-  Tensor num_splits_tensor;
-
   // Tensors to hold pairs(pos, data_length) and embeddings ptr of positions for input_refit on the CPU.
-  InputRefitCPUTensor cpu_input_refit_tensor;
+  struct {
+    Tensor pos_pair_tensor, emb_fp32_ptr_tensor;
+  } cpu_input_refit_tensor;
 
   // IXC model use PLoRA
   bool is_mask = false;
@@ -200,17 +178,10 @@ class ModelInput {
   Tensor kv_cache_ptrs_tensor;
 #endif
 
-  // For blocked_prefill.
-  std::vector<int32_t> block_table_host;
-  Tensor dp_multi_token_request_block_table;
-  Tensor dp_single_token_request_block_table;
-  Tensor dp_layer_kv_cache_ptr_tensor;
   std::vector<size_t> dp_input_without_prefix_list_uint64;
   Tensor dp_input_without_prefix_uint64_tensor;
   size_t dp_max_forwarding_tokens = 0;
 
-  // data parallel ranks number
-  size_t dp_num_ = 1;
   // current rank related attention data para group id
   // NOTE(karlluo): for example: machine has 4 GPUs, Attention Data Parallelism is 2, Tensor Parallelism is 2.
   // |----Attn DP Group id 0----|----Attn DP Group id 1----|
@@ -240,12 +211,6 @@ class ModelInput {
   size_t max_token_num_;
   int layer_num_on_node_;
   size_t total_sampling_token_num_;
-
-  // Used for assisant.
-  std::vector<int64_t> dp_multi_token_cpu_rotary_pos_;
-  std::vector<int64_t> dp_multi_token_cpu_rotary_mask_;
-  std::vector<int64_t> dp_single_token_cpu_rotary_pos_;
-  std::vector<int64_t> dp_single_token_cpu_rotary_mask_;
 
   // for nextn layer(MTP), record each req's first token index in hidden output
   std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
@@ -297,9 +262,6 @@ class ModelInput {
   void PrepareFlashMla(input_info& input);
   void PrepareFlashRotary(input_info& input);
   void PrepareFlexibleCache(input_info& input);
-
-  // cache manager for this model_input。
-  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
 };
 
 }  // namespace ksana_llm

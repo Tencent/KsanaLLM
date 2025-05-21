@@ -205,10 +205,10 @@ void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forw
           model_input_->page_dual_input.kv_cache_block_num,  // total kv cache block num that use page_attention kernel
       model_input_->dp_max_forwarding_tokens,                // used for blocked_prefill
       model_input_->total_prefix_len,
-      // new for dp
-      model_input_->dp_multi_token_request_num, model_input_->dp_multi_token_request_max_tokens,
-      model_input_->dp_single_token_request_num, model_input_->dp_single_token_request_max_tokens,
-      model_input_->dp_single_token_request_total_block_num, model_input_->dp_max_forwarding_tokens,
+      model_input_->dp_multi_token_request_num,
+      model_input_->dp_multi_token_request_max_tokens,
+      model_input_->dp_single_token_request_num,
+      model_input_->dp_single_token_request_max_tokens,
       model_input_->dp_total_prefix_len};
 #ifdef ENABLE_ACL
   attn_ctx_.forward_shape.shape = {

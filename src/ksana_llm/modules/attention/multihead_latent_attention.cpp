@@ -153,8 +153,6 @@ template <typename T>
 Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                             std::vector<Tensor>& reduce_buffer_tensors,
                                             ForwardingContext<T>& forwarding_context) {
-  Tensor& layer_kv_cache_ptr_tensor = forwarding_context.model_input_->dp_layer_kv_cache_ptr_tensor;
-  int64_t kv_cache_block_num = *(layer_kv_cache_ptr_tensor.GetPtr<int64_t>());
   reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
 
   int rank = forwarding_context.rank_;
