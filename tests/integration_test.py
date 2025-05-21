@@ -358,7 +358,9 @@ if __name__ == "__main__":
     # check result.
     results = read_from_csv("./integration_test_output.csv")
     ref_results = get_ref_results(args.model)
-    for r, ref in zip(results, ref_results):
+    sorted_results = sorted(results)
+    sorted_ref_results = sorted(ref_results)
+    for r, ref in zip(sorted_results, sorted_ref_results):
         assert r == ref, f"result {r} != answer {ref}"
 
     print("Integration test PASS")

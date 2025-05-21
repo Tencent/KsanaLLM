@@ -37,7 +37,7 @@ setting:
     enable_lora_adapter: false
     pipeline_para_comm_type: default
     pipeline_para_size: 1
-    tensor_para_size: '4'
+    tensor_para_size: 2
     attn_data_para_size: 2
   profiler:
     attributes:
