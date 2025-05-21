@@ -33,13 +33,16 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
     KLLM_LOG_INFO << "ModelInput add next n, now layer: " << layer_num_on_node_;
   }
 
-  int head_num = model_config.head_num;
-  size_t tensor_para_size = model_config.tensor_para_size;
-  int head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+  const char* const enable_flash_mla_env = std::getenv("ENABLE_FLASH_MLA");
+  enable_flash_mla_ = (enable_flash_mla_env != nullptr && strcmp(enable_flash_mla_env, "1") == 0);
+
+  const int head_num = model_config.head_num;
+  const size_t tensor_para_size = model_config.tensor_para_size;
+  const int head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
 
   attn_dp_group_id_ = rank_ / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
   attn_dp_rank_id_ = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  attn_dp_group_offsets_.resize(Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() * 4, 0);
+  attn_dp_group_offsets_.assign(Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() * 4, 0);
   attn_dp_group_size_ = Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
 
   KLLM_LOG_INFO << "rank:" << rank_ << ", attn_dp_group_id_: " << attn_dp_group_id_
@@ -66,20 +69,12 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
     max_block_num = (max_token_num_ * max_batch_size_) / Singleton<Environment>::GetInstance()->GetBlockTokenNum();
   }
 
-  // The "2" is necessary because both the multi-token and single-token operations require starting from index 0.
-  dp_kv_cache_offset_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 2}, rank_);
   input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_}, rank_);
-
-  dp_kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
-                      {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2}, rank_);
 
   input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   dp_input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   dp_prefill_q_offset_uint64_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  dp_input_length_int32_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_}, rank_);
-  dp_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
-  dp_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
   dp_flexible_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
   dp_flexible_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
 
@@ -89,6 +84,41 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   dp_flexible_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   logits_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_}, rank_);
   nextn_hidden_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_token_num_}, rank_);
+
+  auto allocate_input_info = [&](input_info& info) {
+    info.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_}, rank_);
+    info.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
+                          {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2}, rank_);
+    info.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
+    info.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+    info.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+    info.kv_cache_buffer =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+               {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len + 511) / 512),
+                static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(model_config.size_per_head) + 2},
+               rank_);
+    info.layer_kv_cache_ptr =
+        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<uint64_t>(layer_num_on_node_ * 2)}, rank);
+    info.metadata = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {4}, rank);
+    info.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                              {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
+
+#ifdef ENABLE_CUDA
+    if (model_config_.mla_config.kv_lora_rank > 0) {
+      llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+      GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, 0);
+      const size_t tile_scheduler_metadata_tensor_num =
+          flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
+      info.tile_scheduler_metadata =
+          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tile_scheduler_metadata_tensor_num}, rank_);
+      info.num_splits = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
+    }
+#endif
+  };
+
+  allocate_input_info(flash_input);
+  allocate_input_info(page_dual_input);
+  allocate_input_info(page_single_input);
 
   cpu_input_refit_tensor.pos_pair_tensor =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {input_ids.shape[0], 2}, rank_);
@@ -178,7 +208,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
                                 {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank_);
 #endif
 
-  // Create buffer forenable_blocked_multi_token_forwarding_kv.
+  // Create buffer for enable_blocked_multi_token_forwarding_kv.
   dp_multi_token_request_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                                               {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
   dp_single_token_request_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -220,176 +250,86 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
     KLLM_THROW(
         fmt::format("ModelInput batch_size exceed max_batch_size. {} > {}", batch_size, model_config_.max_batch_size));
   }
-
-  dp_batch_size = 0;
-  dp_max_forwarding_tokens = 0;
-
-  multi_token_request_max_tokens = 0;
-  dp_multi_token_request_max_tokens = 0;
-
-  single_token_request_max_tokens = 0;
-  dp_single_token_request_max_tokens = 0;
-
   multi_token_request_total_seq_len = 0;
   dp_multi_token_request_total_seq_len = 0;
-
-  multi_token_request_num = 0;
-  dp_multi_token_request_num = 0;
-
-  single_token_request_num = 0;
-  dp_single_token_request_num = 0;
+  dp_batch_size = 0;
 
   total_sampling_token_num_ = 0;
+  total_prefix_len = 0;
+  dp_total_prefix_len = 0;
+  infer_stage = forward_reqs.front().infer_stage;  // for NPU
 
   if (run_mode == RunMode::kMain) {
     mtp_req_id_to_pos_.clear();
   }
 
-  std::vector<int> dst_flexible_kv_cache_id_cpu;
-  std::vector<int> src_flexible_kv_cache_id_cpu;
-  std::vector<void*> dst_flexible_kv_cache_cpu;
-  std::vector<void*> src_flexible_kv_cache_cpu;
-  std::vector<int> dst_flexible_token_idx_cpu;
-  std::vector<int> src_flexible_token_idx_cpu;
+  flash_input.Reset();
+  page_single_input.Reset();
+  page_dual_input.Reset();
 
-  std::vector<uint64_t> flexible_offset_uint64_cpu = {0};
+  SetDevice(rank_);
 
-  dp_total_prefix_len = 0;
-  cache_manager_ = nullptr;
   for (const auto& forward_req : forward_reqs) {
-    infer_stage = forward_req.infer_stage;
-    total_sampling_token_num_ += forward_req.sampling_token_num;
-
     if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
       cache_manager_ = forward_req.cache_manager;
       ++dp_batch_size;
     }
 
-    // Judging whether the current request needs to go through the multi-token forwarding or the single-token
-    // forwarding.
-    const bool multi_token_forward =
-        forward_req.kv_cached_token_num + 1 < static_cast<int>(forward_req.forwarding_tokens->size());
-    if (multi_token_forward) {
-      if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
-        for (const auto& task : *forward_req.flexible_cached_copy_tasks) {
-          dst_flexible_kv_cache_id_cpu.push_back(task.dst_block_id_[attn_dp_rank_id_]);
-          src_flexible_kv_cache_id_cpu.push_back(task.src_block_id_[attn_dp_rank_id_]);
-          dst_flexible_token_idx_cpu.push_back(task.dst_token_idx_);
-          src_flexible_token_idx_cpu.push_back(task.src_token_idx_);
-        }
-        flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + forward_req.prefix_cache_len -
-                                                forward_req.flexible_cache_len);
-      }
-
-      multi_token_request_num++;
-      if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
-        dp_multi_token_request_num++;
-      }
+    // select input_info type
+    const size_t input_ids_len = forward_req.forwarding_tokens->size() - forward_req.kv_cached_token_num;
+    input_info* target_input = nullptr;
+    if (input_ids_len == 1) {
+      target_input = &page_single_input;
+    } else if (input_ids_len == 2 && IsAbsorbWeightsEnabled() && forward_req.kv_cached_token_num != 0) {
+      target_input = &page_dual_input;
+    } else {
+      target_input = &flash_input;
 
       total_prefix_len += forward_req.prefix_cache_len;
-      if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
-        dp_total_prefix_len += forward_req.prefix_cache_len;
-      }
-
       multi_token_request_total_seq_len += forward_req.forwarding_tokens->size();
       if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
+        dp_total_prefix_len += forward_req.prefix_cache_len;
         dp_multi_token_request_total_seq_len += forward_req.forwarding_tokens->size();
       }
-    } else {
-      single_token_request_num++;
-      if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
-        dp_single_token_request_num++;
-      }
     }
-  }
 
-  SetDevice(rank_);
-  if (!flexible_offset_uint64_cpu.empty()) {
-    MemcpyAsync(dp_flexible_offset_uint64_tensor.GetPtr<void>(), flexible_offset_uint64_cpu.data(),
-                flexible_offset_uint64_cpu.size() * sizeof(uint64_t), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[rank_]);
-  }
-
-  dp_dst_flexible_kv_cache_tensor.shape = {0};
-  if (!dst_flexible_kv_cache_id_cpu.empty()) {
-    std::shared_ptr<BlockAllocatorInterface> device_allocator =
-        cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(attn_dp_rank_id_);
-
-    dst_flexible_kv_cache_cpu.resize(dst_flexible_kv_cache_id_cpu.size());
-    src_flexible_kv_cache_cpu.resize(src_flexible_kv_cache_id_cpu.size());
-    device_allocator->GetBlockPtrs(dst_flexible_kv_cache_id_cpu, dst_flexible_kv_cache_cpu);
-    device_allocator->GetBlockPtrs(src_flexible_kv_cache_id_cpu, src_flexible_kv_cache_cpu);
-    MemcpyAsync(dp_dst_flexible_kv_cache_tensor.GetPtr<void>(), dst_flexible_kv_cache_cpu.data(),
-                dst_flexible_kv_cache_cpu.size() * sizeof(void*), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[rank_]);
-    dp_dst_flexible_kv_cache_tensor.shape[0] = dst_flexible_kv_cache_cpu.size();
-    MemcpyAsync(dp_src_flexible_kv_cache_tensor.GetPtr<void>(), src_flexible_kv_cache_cpu.data(),
-                src_flexible_kv_cache_cpu.size() * sizeof(void*), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[rank_]);
-    MemcpyAsync(dp_dst_flexible_token_idx_tensor.GetPtr<void>(), dst_flexible_token_idx_cpu.data(),
-                dst_flexible_token_idx_cpu.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[rank_]);
-    MemcpyAsync(dp_src_flexible_token_idx_tensor.GetPtr<void>(), src_flexible_token_idx_cpu.data(),
-                src_flexible_token_idx_cpu.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[rank_]);
-  }
-
-  dp_kv_cache_offset_list = {0};
-  for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-      dp_kv_cache_offset_list.push_back(forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size() +
-                                        dp_kv_cache_offset_list.back());
+    target_input->reqs.emplace_back(const_cast<ForwardRequest*>(&forward_req));
+    if (forward_req.attn_dp_group_id == attn_dp_group_id_) {
+      target_input->dp_reqs.emplace_back(const_cast<ForwardRequest*>(&forward_req));
     }
-  }
-  dp_multi_token_request_total_block_num = dp_kv_cache_offset_list.back();
 
-#ifdef ENABLE_CUDA
-  // Insert a zero at the beginning of the single-token phase offsets when CUDA is enabled.
-  // This is necessary because, under CUDA, multi-token and single-token computations are performed concurrently.
-  // Therefore, a starting point of zero is required for the single-token phase to correctly offset its computations.
-  dp_kv_cache_offset_list.push_back(0);
-#endif
-  for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
-    if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-      dp_kv_cache_offset_list.push_back(forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size() +
-                                        dp_kv_cache_offset_list.back());
-    }
+    total_sampling_token_num_ += forward_req.sampling_token_num;
   }
-  dp_single_token_request_total_block_num = dp_kv_cache_offset_list.back();
-  dp_kv_cache_offset_tensor.shape = {dp_kv_cache_offset_list.size()};
-  MemcpyAsync(dp_kv_cache_offset_tensor.GetPtr<void>(), dp_kv_cache_offset_list.data(),
-              dp_kv_cache_offset_list.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetD2HStreams()[rank_]);
-  input_offset_list_uint64.assign(1, 0);
-  dp_input_offset_list_uint64.assign(1, 0);
-  input_prefix_list_uint64.resize(multi_token_request_num + 1, 0ul);
-  dp_input_prefix_list_uint64.resize(dp_multi_token_request_num + 1, 0ul);
-  attn_dp_group_offsets_.assign(attn_dp_group_offsets_.size(), 0);
-  input_ids_cpu.clear();
 
+  multi_token_request_num = flash_input.reqs.size();
+  dp_multi_token_request_num = flash_input.dp_reqs.size();
+  single_token_request_num = page_single_input.reqs.size() + page_dual_input.reqs.size();
+  dp_single_token_request_num = page_single_input.dp_reqs.size() + page_dual_input.dp_reqs.size();
+
+  KLLM_LOG_DEBUG << "run mode: " << (run_mode == RunMode::kMain ? ", main" : "next")
+                 << ", flash_input: " << flash_input.reqs.size()
+                 << ", page_single_input: " << page_single_input.reqs.size()
+                 << ", page_dual_input: " << page_dual_input.reqs.size()
+                 << ", flash_dp_input: " << flash_input.dp_reqs.size()
+                 << ", page_dp_single_input: " << page_single_input.dp_reqs.size()
+                 << ", page_dp_dual_input: " << page_dual_input.dp_reqs.size();
+
+  PrepareFlexibleCache(flash_input);
   CheckUseCache(forward_reqs);
-  if (use_cache) {
-    PrepareKVCacheBlocks(forward_reqs, 0, multi_token_request_num, dp_multi_token_request_total_block_num);
-  }
-  PrepareKVCacheBlocks(forward_reqs, multi_token_request_num, batch_size, dp_single_token_request_total_block_num);
 
-  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
-    if (use_cache) {
-      PrepareKVCacheBlockTable(forward_reqs, 0, multi_token_request_num, dp_multi_token_request_total_block_num,
-                               dp_multi_token_request_block_table);
-    }
-    PrepareKVCacheBlockTable(forward_reqs, multi_token_request_num, batch_size, dp_single_token_request_total_block_num,
-                             dp_single_token_request_block_table);
-  }
+  PrepareInputIds({&flash_input}, {&page_dual_input, &page_single_input});
 
-  PrepareMultiTokenRequestPositionIds(forward_reqs);
-  PrepareMultiTokenRequestInputIds(forward_reqs);
   PrepareVLInputRefit(forward_reqs);
   PrepareInputRefit(forward_reqs);
-  PrepareSingleTokenRequestPositionIds(forward_reqs);
-  PrepareSingleTokenRequestInputIds(forward_reqs);
 
   PrepareVLRequest(forward_reqs);
   PrepareNetxnGatherIdx(forward_reqs, run_mode);
+
+  PreparePrefill();
+  PrepareDualDecode();
+  PrepareSingleDecode();
+
+  PrepareMetadata();
 
 #ifdef ENABLE_CUDA
   PrepareCudagraphParams(forward_reqs);
@@ -399,6 +339,24 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   // NOTE(karlluo): please keep PrepareATBKVCache at the last of prepare process
   PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
 #endif
+}
+
+void ModelInput::PrepareMetadata() {
+  size_t meta_offset = 0;
+  // index 0: 在input_ids中的offset
+  page_single_input.metadata.GetPtr<size_t>()[meta_offset] =
+      flash_input.total_dp_input_ids_len + page_dual_input.total_dp_input_ids_len;
+  page_dual_input.metadata.GetPtr<size_t>()[meta_offset] = flash_input.total_dp_input_ids_len;
+
+  // index 1: 单请求的固定input_ids长度
+  ++meta_offset;
+  page_single_input.metadata.GetPtr<size_t>()[meta_offset] = 1;
+  page_dual_input.metadata.GetPtr<size_t>()[meta_offset] = 2;
+
+  // index 2: 前面已有的qlen，用于mla里计算query offset muliti - 2 - 1 input_ids_cpu todo
+  ++meta_offset;
+  page_single_input.metadata.GetPtr<size_t>()[meta_offset] = page_dual_input.total_dp_input_ids_len;
+  page_dual_input.metadata.GetPtr<size_t>()[meta_offset] = 0;
 }
 
 // TODO(ttsybyweng): VL_Model :Prepare moved into each Model Class
@@ -497,187 +455,6 @@ int ModelInput::GetVoffsetInBlockLayer() {
       return block_size_ / layer_num_on_node_ / 2;
     }
   }
-}
-
-void ModelInput::PrepareKVCacheBlocks(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,
-                                      size_t total_block_num) {
-  size_t copy_offset = 0;
-  if (begin_idx != 0) {
-    copy_offset = layer_num_on_node_ * dp_multi_token_request_total_block_num * 2 * sizeof(void*);
-  }
-
-  dp_kv_list.shape = {layer_num_on_node_, total_block_num * 2};
-  dp_cpu_kv_list.resize(layer_num_on_node_ * total_block_num * 2);
-
-  int k_offset_in_block_layer = GetKoffsetInBlockLayer();
-  int v_offset_in_block_layer = GetVoffsetInBlockLayer();
-
-  for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-    int kv_list_index = 0;
-    // Handle K
-    for (size_t idx = begin_idx; idx < end_idx; ++idx) {
-      if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-        size_t block_num = forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size();
-        for (size_t block_idx = 0; block_idx < block_num; block_idx++) {
-          void* kv_cache_ptr = forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_][block_idx];
-          kv_cache_ptr += layer_idx * block_size_ / layer_num_on_node_ + k_offset_in_block_layer;
-          dp_cpu_kv_list[layer_idx * total_block_num * 2 + kv_list_index] = kv_cache_ptr;
-          kv_list_index++;
-        }
-      }
-    }
-    // Handle V
-    for (size_t idx = begin_idx; idx < end_idx; ++idx) {
-      if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-        size_t block_num = forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_].size();
-        for (size_t block_idx = 0; block_idx < block_num; block_idx++) {
-          void* kv_cache_ptr = forward_reqs[idx].kv_cache_ptrs[attn_dp_rank_id_][block_idx];
-          kv_cache_ptr += layer_idx * block_size_ / layer_num_on_node_ + v_offset_in_block_layer;
-          dp_cpu_kv_list[layer_idx * total_block_num * 2 + kv_list_index] = kv_cache_ptr;
-          kv_list_index++;
-        }
-      }
-    }
-  }
-  MemcpyAsync(dp_kv_list.GetPtr<void>() + copy_offset, dp_cpu_kv_list.data(), dp_cpu_kv_list.size() * sizeof(void*),
-              MEMCPY_HOST_TO_DEVICE, context_->GetD2HStreams()[rank_]);
-
-#ifdef ENABLE_ACL
-  StreamSynchronize(context_->GetD2HStreams()[rank_]);
-#endif
-  EventRecord(kvcache_offset_event, context_->GetD2HStreams()[rank_]);
-}
-
-void ModelInput::PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx,
-                                          size_t end_idx, size_t total_block_num, Tensor& block_table) {
-  if (cache_manager_) {
-    if (end_idx - begin_idx > 0) {
-      int k_offset_in_block_layer = GetKoffsetInBlockLayer();
-      int v_offset_in_block_layer = GetVoffsetInBlockLayer();
-
-      std::shared_ptr<BlockAllocatorInterface> device_allocator =
-          cache_manager_->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(attn_dp_rank_id_);
-
-      // Get each layer's raw pointer of k_cache and v_cache tensor from
-      // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
-      // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
-      void* k_cache_base_ptr = device_allocator->GetBlocksBasePtr() + k_offset_in_block_layer;
-      void* v_cache_base_ptr = device_allocator->GetBlocksBasePtr() + v_offset_in_block_layer;
-
-      int64_t* kv_cache_block_num = dp_layer_kv_cache_ptr_tensor.GetPtr<int64_t>();
-      *kv_cache_block_num = Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * layer_num_on_node_ * 2;
-      void** layer_kv_cache_ptr = dp_layer_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
-      for (uint32_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-        layer_kv_cache_ptr[layer_idx * 2 + 0] = k_cache_base_ptr + layer_idx * block_size_ / layer_num_on_node_;
-        layer_kv_cache_ptr[layer_idx * 2 + 1] = v_cache_base_ptr + layer_idx * block_size_ / layer_num_on_node_;
-      }
-
-      size_t db_block_table_size = 0;
-      size_t max_num_blocks_per_query = 0;
-      for (size_t f_req_idx = begin_idx; f_req_idx < end_idx; ++f_req_idx) {
-        if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-          max_num_blocks_per_query = std::max(
-              max_num_blocks_per_query, forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
-          ++db_block_table_size;
-        }
-      }
-
-      block_table_host.clear();
-      block_table_host.resize(db_block_table_size * max_num_blocks_per_query, -1);
-
-      // The pointer has already been offset by layer_idx, so all layers can use the same block_table.
-      size_t dp_idx = 0;
-      for (size_t f_req_idx = begin_idx; f_req_idx < end_idx; ++f_req_idx) {
-        if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-          size_t cur_query_blocks_num = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size();
-          for (uint32_t base_block_idx = 0; base_block_idx < cur_query_blocks_num; ++base_block_idx) {
-            block_table_host[dp_idx * max_num_blocks_per_query + base_block_idx] =
-                forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_][base_block_idx];
-          }
-          ++dp_idx;
-        }
-      }
-
-      if (IsAbsorbWeightsEnabled()) {
-        *kv_cache_block_num = *kv_cache_block_num / 2;
-        for (auto& i : block_table_host) {
-          i = i / 2;
-        }
-      }
-      MemcpyAsync(block_table.GetPtr<void>(), block_table_host.data(), block_table_host.size() * sizeof(int32_t),
-                  MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
-      block_table.shape = {db_block_table_size, max_num_blocks_per_query};
-      dp_layer_kv_cache_ptr_tensor.shape = {1 + layer_num_on_node_ * 2};
-    }
-  }
-#ifdef ENABLE_ACL
-  StreamSynchronize(context_->GetD2HStreams()[rank_]);
-#endif
-  EventRecord(kvcache_offset_event, context_->GetD2HStreams()[rank_]);
-}
-
-void ModelInput::PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRequest>& forward_reqs) {
-  std::fill_n(dp_multi_token_cpu_rotary_mask_.begin(), dp_multi_token_request_total_seq_len, 1);
-
-  size_t dp_cpu_rotary_pos_idx = 0;
-  for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-      if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
-        for (size_t pos = forward_reqs[idx].prefix_cache_len; pos < forward_reqs[idx].forwarding_tokens->size();
-             ++pos) {
-          dp_multi_token_cpu_rotary_pos_[dp_cpu_rotary_pos_idx++] = pos;
-        }
-      } else {
-        const auto& req = forward_reqs[idx];
-        // mask real prefix(exclude flexible cache), now eques kv_cached_token_num
-        std::fill_n(dp_multi_token_cpu_rotary_mask_.begin() + dp_cpu_rotary_pos_idx, req.kv_cached_token_num, 0);
-
-        // Assign rotary positional values
-        std::iota(dp_multi_token_cpu_rotary_pos_.begin() + dp_cpu_rotary_pos_idx,
-                  dp_multi_token_cpu_rotary_pos_.begin() + dp_cpu_rotary_pos_idx + req.forwarding_tokens->size(), 0);
-
-        dp_cpu_rotary_pos_idx += req.forwarding_tokens->size();
-      }
-    }
-  }
-
-  MemcpyAsync(dp_rotary_embedding_pos.GetPtr<void>(), dp_multi_token_cpu_rotary_pos_.data(),
-              sizeof(int64_t) * dp_multi_token_request_total_seq_len, MEMCPY_HOST_TO_DEVICE,
-              context_->GetD2HStreams()[rank_]);
-  MemcpyAsync(dp_rotary_embedding_mask.GetPtr<void>(), dp_multi_token_cpu_rotary_mask_.data(),
-              sizeof(int64_t) * dp_multi_token_request_total_seq_len, MEMCPY_HOST_TO_DEVICE,
-              context_->GetD2HStreams()[rank_]);
-  if (dp_dst_flexible_kv_cache_tensor.shape[0]) {
-    int cpu_flexible_rotary_pos_idx = 0;
-    std::vector<int64_t> dp_cpu_flexible_rotary_pos(dp_multi_token_request_total_seq_len, 0);
-    std::vector<int64_t> dp_cpu_flexible_rotary_mask(dp_multi_token_request_total_seq_len, 0);
-    for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-      if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-        if (forward_reqs[idx].flexible_cache_len > 0) {
-          std::fill(
-              dp_cpu_flexible_rotary_mask.begin() + cpu_flexible_rotary_pos_idx + forward_reqs[idx].prefix_cache_len -
-                  forward_reqs[idx].flexible_cache_len,
-              dp_cpu_flexible_rotary_mask.begin() + cpu_flexible_rotary_pos_idx + forward_reqs[idx].prefix_cache_len,
-              1);
-          for (auto& task : *forward_reqs[idx].flexible_cached_copy_tasks) {
-            dp_cpu_flexible_rotary_pos[cpu_flexible_rotary_pos_idx + task.dst_token_idx_] = task.src_token_idx_;
-          }
-        }
-        cpu_flexible_rotary_pos_idx += forward_reqs[idx].forwarding_tokens->size();
-      }
-    }
-    MemcpyAsync(dp_flexible_rotary_embedding_pos.GetPtr<void>(), dp_cpu_flexible_rotary_pos.data(),
-                sizeof(int64_t) * dp_cpu_flexible_rotary_pos.size(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetD2HStreams()[rank_]);
-    MemcpyAsync(dp_flexible_rotary_embedding_mask.GetPtr<void>(), dp_cpu_flexible_rotary_mask.data(),
-                sizeof(int64_t) * dp_cpu_flexible_rotary_mask.size(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetD2HStreams()[rank_]);
-  }
-  EventRecord(rotary_embedding_event, context_->GetD2HStreams()[rank_]);
-
-#ifdef ENABLE_ACL
-  StreamSynchronize(context_->GetD2HStreams()[rank_]);
-#endif
 }
 
 /**
@@ -957,273 +734,6 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
 }
 #endif
 
-void ModelInput::PrepareSingleTokenRequestPositionIds(const std::vector<ForwardRequest>& forward_reqs) {
-  std::fill(dp_single_token_cpu_rotary_mask_.begin(),
-            dp_single_token_cpu_rotary_mask_.begin() + dp_single_token_request_num, 1);
-
-  size_t dp_idx = dp_multi_token_request_num;
-  for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
-    if (forward_reqs[idx].attn_dp_group_id == attn_dp_group_id_) {
-      dp_single_token_cpu_rotary_pos_[dp_idx - dp_multi_token_request_num] =
-          forward_reqs[idx].forwarding_tokens->size() - 1;
-      if (model_config_.type == "qwen2_vl") {
-        dp_single_token_cpu_rotary_pos_[dp_idx - dp_multi_token_request_num] +=
-            *forward_reqs[idx].mrotary_embedding_pos_offset;
-      }
-      ++dp_idx;
-    }
-  }
-
-  MemcpyAsync(dp_rotary_embedding_pos.GetPtr<void>() + sizeof(int64_t) * dp_multi_token_request_total_seq_len,
-              dp_single_token_cpu_rotary_pos_.data(), sizeof(int64_t) * dp_single_token_request_num,
-              MEMCPY_HOST_TO_DEVICE, context_->GetD2HStreams()[rank_]);
-  MemcpyAsync(dp_rotary_embedding_mask.GetPtr<void>() + sizeof(int64_t) * dp_multi_token_request_total_seq_len,
-              dp_single_token_cpu_rotary_mask_.data(), sizeof(int64_t) * dp_single_token_request_num,
-              MEMCPY_HOST_TO_DEVICE, context_->GetD2HStreams()[rank_]);
-  dp_rotary_embedding_pos.shape = {dp_multi_token_request_total_seq_len + dp_single_token_request_num};
-  dp_rotary_embedding_mask.shape = {dp_multi_token_request_total_seq_len + dp_single_token_request_num};
-  EventRecord(rotary_embedding_event, context_->GetD2HStreams()[rank_]);
-
-#ifdef ENABLE_ACL
-  StreamSynchronize(context_->GetD2HStreams()[rank_]);
-#endif
-}
-
-void ModelInput::PrepareMultiTokenRequestInputIds(const std::vector<ForwardRequest>& forward_reqs) {
-  size_t input_offset = 0;
-  size_t dp_input_offset = 0;
-
-  use_logits_custom_length = false;
-  input_offset_list.assign(multi_token_request_num + 1, 0);
-  input_prefix_list.assign(multi_token_request_num + 1, 0);
-
-  dp_input_offset_list.assign(dp_multi_token_request_num + 1, 0);
-  dp_input_prefix_list.assign(dp_multi_token_request_num + 1, 0);
-
-  std::vector<size_t> logits_idx_list_uint64(total_sampling_token_num_);
-  std::vector<size_t> dp_prefill_q_offset_uint64(1, 0);
-  size_t logits_idx_list_uint64_idx = 0;
-
-  size_t dp_idx = 0;
-  int last_dp_group_id = -1;
-  for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
-    const auto& req = forward_reqs[idx];
-    const auto& req_input = *(req.forwarding_tokens);
-    const size_t input_length = req_input.size();
-    if (input_length < static_cast<size_t>(req.prefix_cache_len)) {
-      KLLM_THROW(fmt::format("Forward Request input tokens {} < prefix cache len {}", req.forwarding_tokens->size(),
-                             req.prefix_cache_len));
-    }
-
-    int dp_group_id = req.attn_dp_group_id;
-    if (dp_group_id > last_dp_group_id) {
-      if (last_dp_group_id >= 0) {
-        attn_dp_group_offsets_[last_dp_group_id * 4 + 1] = input_ids_cpu.size();
-      }
-      attn_dp_group_offsets_[dp_group_id * 4] = input_ids_cpu.size();
-      last_dp_group_id = dp_group_id;
-    }
-
-    // Skip prefix token(include flexible cache token)
-    const size_t skip_token_num = std::max(req.kv_cached_token_num, req.prefix_cache_len);
-    input_ids_cpu.insert(input_ids_cpu.end(), req_input.begin() + skip_token_num, req_input.end());
-
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_prefill_q_offset_uint64.emplace_back(dp_prefill_q_offset_uint64.back() + input_length - skip_token_num);
-    }
-
-    // Record which tokens' corresponding logits need to be calculated during sampling
-    if (req.draft_token_num != 0) {
-      // In the case of speculative decoding, logits are required for both the last token and the predicted token
-      std::iota(logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx,
-                logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx + req.sampling_token_num,
-                input_ids_cpu.size() - req.sampling_token_num);
-      logits_idx_list_uint64_idx += req.sampling_token_num;
-    } else if (req.logits_custom_length > 0) {  // Specify the range of logits required
-      use_logits_custom_length = true;
-      for (auto [l, r] : req.request_target->at("logits").slice_pos) {
-        std::iota(logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx,
-                  logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx + r - l + 1,
-                  input_ids_cpu.size() - input_length + l);
-        logits_idx_list_uint64_idx += r - l + 1;
-      }
-    } else {  // In the standard case, only the logits of the last token are needed
-      logits_idx_list_uint64[logits_idx_list_uint64_idx++] = input_ids_cpu.size() - 1;
-    }
-
-    input_offset += input_length;
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_offset += input_length;
-    }
-
-    input_offset_list[idx + 1] = static_cast<int>(input_offset);
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_offset_list[dp_idx + 1] = static_cast<int>(dp_input_offset);
-    }
-
-    input_offset_list_uint64.emplace_back(input_offset_list_uint64.back() + input_length);
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + input_length);
-    }
-
-    input_prefix_list[idx + 1] = input_prefix_list[idx] + skip_token_num;
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_prefix_list[dp_idx + 1] = dp_input_prefix_list[dp_idx] + skip_token_num;
-    }
-
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_prefix_list_uint64[dp_idx + 1] = dp_input_prefix_list_uint64[dp_idx] + skip_token_num;
-    }
-
-    input_prefix_list_uint64[idx + 1] = input_prefix_list_uint64[idx] + skip_token_num;
-    multi_token_request_max_tokens = std::max(multi_token_request_max_tokens, input_length);
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_multi_token_request_max_tokens = std::max(dp_multi_token_request_max_tokens, input_length);
-    }
-
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      ++dp_idx;
-    }
-  }
-
-  if (last_dp_group_id >= 0) {
-    attn_dp_group_offsets_[last_dp_group_id * 4 + 1] = input_ids_cpu.size();
-  }
-
-  // For the remaining single token, all corresponding logits are required
-  std::iota(logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx,
-            logits_idx_list_uint64.begin() + logits_idx_list_uint64_idx + single_token_request_num,
-            input_ids_cpu.size());
-  logits_idx_list_uint64_idx += single_token_request_num;
-
-  input_offset_uint64_tensor.shape = {batch_size + 1};
-  input_offset_uint64_tensor.dtype = TYPE_UINT64;
-
-  dp_input_offset_uint64_tensor.shape = {dp_batch_size + 1};
-  dp_input_offset_uint64_tensor.dtype = TYPE_UINT64;
-
-  dp_prefill_q_offset_uint64_tensor.shape = {dp_prefill_q_offset_uint64.size()};
-  dp_prefill_q_offset_uint64_tensor.dtype = TYPE_UINT64;
-  logits_idx_uint64_tensor.shape = {logits_idx_list_uint64.size()};
-  logits_idx_uint64_tensor.dtype = TYPE_UINT64;
-  MemcpyAsync(logits_idx_uint64_tensor.GetPtr<void>(), logits_idx_list_uint64.data(),
-              logits_idx_list_uint64.size() * sizeof(decltype(logits_idx_list_uint64)::value_type),
-              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
-  MemcpyAsync(dp_prefill_q_offset_uint64_tensor.GetPtr<void>(), dp_prefill_q_offset_uint64.data(),
-              dp_prefill_q_offset_uint64.size() * sizeof(decltype(dp_prefill_q_offset_uint64)::value_type),
-              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
-  EventRecord(input_ids_event, context_->GetH2DStreams()[rank_]);
-
-#ifdef ENABLE_ACL
-  // Event wait between streams seems not work, force sync here.
-  StreamSynchronize(context_->GetH2DStreams()[rank_]);
-#endif
-}
-
-void ModelInput::PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequest>& forward_reqs) {
-  std::vector<int> input_length_list_int32(single_token_request_num, 0);
-  std::vector<int> dp_input_length_list_int32(dp_single_token_request_num, 0);
-
-  size_t dp_idx = 0;
-  int last_dp_group_id = -1;
-  for (size_t idx = multi_token_request_num; idx < batch_size; ++idx) {
-    const auto& req = forward_reqs[idx];
-    int dp_group_id = req.attn_dp_group_id;
-    if (dp_group_id > last_dp_group_id) {
-      if (last_dp_group_id >= 0) {
-        attn_dp_group_offsets_[last_dp_group_id * 4 + 3] = input_ids_cpu.size();
-      }
-      attn_dp_group_offsets_[dp_group_id * 4 + 2] = input_ids_cpu.size();
-      last_dp_group_id = dp_group_id;
-    }
-
-    const auto& req_input = *(forward_reqs[idx].forwarding_tokens);
-    const size_t length = req_input.size();
-    input_ids_cpu.emplace_back(req_input.back());
-
-    single_token_request_max_tokens = std::max(single_token_request_max_tokens, length);
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_single_token_request_max_tokens = std::max(dp_single_token_request_max_tokens, length);
-      dp_input_length_list_int32[dp_idx] = static_cast<int>(length);
-      ++dp_idx;
-    }
-
-    input_length_list_int32[idx - multi_token_request_num] = static_cast<int>(length);
-
-    input_offset_list_uint64.push_back(input_offset_list_uint64.back() + 1);
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_offset_list_uint64.push_back(dp_input_offset_list_uint64.back() + 1);
-    }
-
-    input_offset_list.push_back(input_offset_list.back() + 1);
-    input_prefix_list.push_back(input_prefix_list.back());
-
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_offset_list.push_back(dp_input_offset_list.back() + 1);
-      dp_input_prefix_list.push_back(dp_input_prefix_list.back());
-    }
-
-    input_prefix_list_uint64.push_back(input_prefix_list_uint64.back());
-    if (req.attn_dp_group_id == attn_dp_group_id_) {
-      dp_input_prefix_list_uint64.push_back(dp_input_prefix_list_uint64.back());
-    }
-  }
-
-  if (last_dp_group_id >= 0) {
-    attn_dp_group_offsets_[last_dp_group_id * 4 + 3] = input_ids_cpu.size();
-  }
-
-  input_ids.shape = {input_ids_cpu.size()};
-  MemcpyAsync(input_ids.GetPtr<void>(), input_ids_cpu.data(), input_ids_cpu.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-
-  // create input offset tensor int32 and uint64
-  dp_input_length_int32_tensor.shape = {static_cast<uint64_t>(dp_single_token_request_num)};
-
-  input_offset_uint64_tensor.shape = {static_cast<uint64_t>(batch_size) + 1};
-  dp_input_offset_uint64_tensor.shape = {static_cast<uint64_t>(dp_batch_size) + 1};
-
-  MemcpyAsync(dp_input_length_int32_tensor.GetPtr<void>(), dp_input_length_list_int32.data(),
-              dp_input_length_list_int32.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-
-#ifdef ENABLE_CUDA
-  PrepareFlashMla();
-#endif
-
-  MemcpyAsync(input_offset_uint64_tensor.GetPtr<void>(), input_offset_list_uint64.data(),
-              input_offset_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-  MemcpyAsync(dp_input_offset_uint64_tensor.GetPtr<void>(), dp_input_offset_list_uint64.data(),
-              dp_input_offset_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-
-  MemcpyAsync(input_prefix_uint64_tensor.GetPtr<void>(), input_prefix_list_uint64.data(),
-              input_prefix_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-  MemcpyAsync(dp_input_prefix_uint64_tensor.GetPtr<void>(), dp_input_prefix_list_uint64.data(),
-              dp_input_prefix_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[rank_]);
-
-  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
-    dp_input_without_prefix_list_uint64.clear();
-    dp_input_without_prefix_list_uint64.resize(dp_input_prefix_list_uint64.size());
-    for (size_t i = 0; i < dp_input_prefix_list_uint64.size(); ++i) {
-      dp_input_without_prefix_list_uint64[i] = dp_input_offset_list_uint64[i] - dp_input_prefix_list_uint64[i];
-      dp_max_forwarding_tokens = std::max(dp_max_forwarding_tokens, dp_input_without_prefix_list_uint64[i]);
-    }
-    MemcpyAsync(dp_input_without_prefix_uint64_tensor.GetPtr<void>(), dp_input_without_prefix_list_uint64.data(),
-                dp_input_without_prefix_list_uint64.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[rank_]);
-  }
-
-  EventRecord(input_ids_event, context_->GetH2DStreams()[rank_]);
-
-#ifdef ENABLE_ACL
-  StreamSynchronize(context_->GetH2DStreams()[rank_]);
-#endif
-}
-
 // If the batch of multi token requests all require the next token (`max_new_tokens = 1`),
 // and all the caching optimizations are disabled, then the kv cache is unnecessary.
 void ModelInput::CheckUseCache(const std::vector<ForwardRequest>& forward_reqs) {
@@ -1269,27 +779,503 @@ void ModelInput::PrepareImgMask(size_t pos_num) {
   MemcpyAsync(im_mask.GetPtr<void>(), mask.data(), input_ids.shape[0] * sizeof(T), MEMCPY_HOST_TO_DEVICE,
               context_->GetH2DStreams()[rank_]);
 }
+#endif
 
-void ModelInput::PrepareFlashMla() {
-  if (model_config_.mla_config.kv_lora_rank == 0 || dp_single_token_request_num == 0) {
-    return;
+void ModelInput::PreparePageInput(input_info& input) {
+  const auto reqs = input.dp_reqs;
+
+  std::vector<int> input_length_host(reqs.size());
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    input_length_host[i] = reqs[i]->forwarding_tokens->size();
   }
-  static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
-  if (enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0) {
-    Stream stream = context_->GetH2DStreams()[rank_];
-    int head_num = model_config_.head_num;
-    size_t tensor_para_size = model_config_.tensor_para_size;
-    int head_num_per_tp = head_num / tensor_para_size;
-    llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
-    GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, stream.Get());
-    size_t tile_scheduler_metadata_tensor_num =
-        flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
-    flash_mla_workspace_map.tile_scheduler_metadata_ptr = tile_scheduler_metadata_tensor.GetPtr<int>();
-    flash_mla_workspace_map.num_splits_ptr = num_splits_tensor.GetPtr<int>();
-    InvokeGetMlaMetadata(dp_input_length_int32_tensor.GetPtr<int>(), flash_mla_workspace_map,
-                         dp_single_token_request_num, stream.Get());
-  }
+
+  KLLM_LOG_DEBUG << "input_length_host " << input_length_host;
+  input.input_length.shape = {input_length_host.size()};
+  MemcpyAsync(input.input_length.GetPtr<void>(), input_length_host.data(),
+              input_length_host.size() * sizeof(decltype(input_length_host)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
 }
 
+void ModelInput::PrepareKVCacheBlocks(input_info& info) {
+  const auto& reqs = info.dp_reqs;
+
+  std::vector<int> kv_cache_offset_host(reqs.size() + 1);
+  kv_cache_offset_host[0] = 0;  // first is 0
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    kv_cache_offset_host[i + 1] = reqs[i]->kv_cache_ptrs[attn_dp_rank_id_].size() + kv_cache_offset_host[i];
+  }
+  info.kv_cache_block_num = kv_cache_offset_host.back();
+
+  KLLM_LOG_DEBUG << "kv_cache_offset_host " << kv_cache_offset_host;
+  info.kv_cache_offset.shape = {kv_cache_offset_host.size()};
+  MemcpyAsync(info.kv_cache_offset.GetPtr<void>(), kv_cache_offset_host.data(),
+              kv_cache_offset_host.size() * sizeof(decltype(kv_cache_offset_host)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetD2HStreams()[rank_]);
+
+  const int total_block_num = kv_cache_offset_host.back();
+  std::vector<void*> kv_list_host(layer_num_on_node_ * total_block_num * 2);
+  const int k_offset_in_block_layer = GetKoffsetInBlockLayer();
+  const int v_offset_in_block_layer = GetVoffsetInBlockLayer();
+  for (size_t layer_i = 0; layer_i < layer_num_on_node_; ++layer_i) {
+    const size_t cache_block_offset = layer_i * block_size_ / layer_num_on_node_;
+    void** k_ptr = kv_list_host.data() + layer_i * total_block_num * 2;
+    void** v_ptr = kv_list_host.data() + layer_i * total_block_num * 2 + total_block_num;
+    for (size_t req_i = 0; req_i < reqs.size(); ++req_i) {
+      for (const auto& cache_ptr : reqs[req_i]->kv_cache_ptrs[attn_dp_rank_id_]) {
+        *k_ptr++ = cache_ptr + cache_block_offset + k_offset_in_block_layer;
+        *v_ptr++ = cache_ptr + cache_block_offset + v_offset_in_block_layer;
+      }
+    }
+  }
+
+  KLLM_LOG_DEBUG << "kv_list_host " << kv_list_host;
+  info.kv_list.shape = {static_cast<size_t>(layer_num_on_node_), static_cast<size_t>(total_block_num * 2)};
+  MemcpyAsync(info.kv_list.GetPtr<void>(), kv_list_host.data(),
+              kv_list_host.size() * sizeof(decltype(kv_list_host)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetD2HStreams()[rank_]);
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->GetD2HStreams()[rank_]);
 #endif
+  EventRecord(kvcache_offset_event, context_->GetD2HStreams()[rank_]);
+}
+
+void ModelInput::PrepareDecodeRotary(input_info& input) {
+  size_t total_input_len = 0;
+  for (const auto& req : input.dp_reqs) {
+    total_input_len += req->forwarding_tokens->size() - req->kv_cached_token_num;
+  }
+  input.total_dp_input_ids_len = total_input_len;
+
+  // prepare mask
+  std::vector<int64_t> rotary_mask_host(total_input_len, 1);
+  input.rotary_embedding_mask.shape = {rotary_mask_host.size()};
+  MemcpyAsync(input.rotary_embedding_mask.GetPtr<void>(), rotary_mask_host.data(),
+              sizeof(decltype(rotary_mask_host)::value_type) * rotary_mask_host.size(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetD2HStreams()[rank_]);
+
+  // preapare pos
+  std::vector<int64_t> rotary_pos_host(total_input_len, 1);
+  size_t rotary_data_offset = 0;
+  for (size_t i = 0; i < input.dp_reqs.size(); ++i) {
+    const auto& req = *input.dp_reqs[i];
+    const size_t input_len = req.forwarding_tokens->size() - req.kv_cached_token_num;
+    const auto pos_offset = model_config_.type == "qwen2_vl" ? *req.mrotary_embedding_pos_offset : 0;
+    std::iota(rotary_pos_host.begin() + rotary_data_offset, rotary_pos_host.begin() + rotary_data_offset + input_len,
+              req.kv_cached_token_num + pos_offset);
+    rotary_data_offset += input_len;
+  }
+  KLLM_LOG_DEBUG << "rotary_pos_host " << rotary_pos_host;
+  input.rotary_embedding_pos.shape = {rotary_pos_host.size()};
+  MemcpyAsync(input.rotary_embedding_pos.GetPtr<void>(), rotary_pos_host.data(),
+              sizeof(decltype(rotary_pos_host)::value_type) * rotary_pos_host.size(), MEMCPY_HOST_TO_DEVICE,
+              context_->GetD2HStreams()[rank_]);
+
+  EventRecord(rotary_embedding_event, context_->GetD2HStreams()[rank_]);
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->GetD2HStreams()[rank_]);
+#endif
+}
+
+void ModelInput::PrepareFlashRotary(input_info& input) {
+  size_t total_input_len = 0;
+  for (const auto& req : input.dp_reqs) {
+    total_input_len += req->forwarding_tokens->size();
+  }
+  input.total_dp_input_ids_len = total_input_len - dp_total_prefix_len;
+
+  std::vector<int64_t> rotary_mask_host(total_input_len, 1);
+  std::vector<int64_t> rotary_pos_host(total_input_len);
+
+  size_t rotary_host_idx = 0;
+  for (const auto& req : input.dp_reqs) {
+    if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+      std::iota(rotary_pos_host.begin() + rotary_host_idx,
+                rotary_pos_host.begin() + rotary_host_idx + req->forwarding_tokens->size() - req->prefix_cache_len,
+                req->prefix_cache_len);
+      rotary_host_idx += req->forwarding_tokens->size() - req->prefix_cache_len;
+    } else {
+      // mask real prefix(exclude flexible cache), now eques kv_cached_token_num
+      std::fill_n(rotary_mask_host.begin() + rotary_host_idx, req->kv_cached_token_num, 0);
+      // Assign rotary positional values
+      std::iota(rotary_pos_host.begin() + rotary_host_idx,
+                rotary_pos_host.begin() + rotary_host_idx + req->forwarding_tokens->size(), 0);
+      rotary_host_idx += req->forwarding_tokens->size();
+    }
+  }
+
+  MemcpyAsync(input.rotary_embedding_pos.GetPtr<void>(), rotary_pos_host.data(),
+              sizeof(decltype(rotary_pos_host)::value_type) * rotary_host_idx, MEMCPY_HOST_TO_DEVICE,
+              context_->GetD2HStreams()[rank_]);
+  MemcpyAsync(input.rotary_embedding_mask.GetPtr<void>(), rotary_mask_host.data(),
+              sizeof(decltype(rotary_mask_host)::value_type) * rotary_host_idx, MEMCPY_HOST_TO_DEVICE,
+              context_->GetD2HStreams()[rank_]);
+
+  if (dp_dst_flexible_kv_cache_tensor.shape[0] != 0) {
+    rotary_mask_host.assign(total_input_len, 0);
+    rotary_pos_host.assign(total_input_len, 0);
+
+    size_t flexible_rotary_idx = 0;
+    for (const auto& req : input.dp_reqs) {
+      if (req->flexible_cache_len > 0) {
+        std::fill(rotary_mask_host.begin() + flexible_rotary_idx + req->prefix_cache_len - req->flexible_cache_len,
+                  rotary_mask_host.begin() + flexible_rotary_idx + req->prefix_cache_len, 1);
+        for (auto& task : *req->flexible_cached_copy_tasks) {
+          rotary_pos_host[flexible_rotary_idx + task.dst_token_idx_] = task.src_token_idx_;
+        }
+      }
+      flexible_rotary_idx += req->forwarding_tokens->size();
+    }
+    MemcpyAsync(dp_flexible_rotary_embedding_pos.GetPtr<void>(), rotary_pos_host.data(),
+                sizeof(decltype(rotary_pos_host)::value_type) * flexible_rotary_idx, MEMCPY_HOST_TO_DEVICE,
+                context_->GetD2HStreams()[rank_]);
+    MemcpyAsync(dp_flexible_rotary_embedding_mask.GetPtr<void>(), rotary_mask_host.data(),
+                sizeof(decltype(rotary_mask_host)::value_type) * flexible_rotary_idx, MEMCPY_HOST_TO_DEVICE,
+                context_->GetD2HStreams()[rank_]);
+  }
+  EventRecord(rotary_embedding_event, context_->GetD2HStreams()[rank_]);
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->GetD2HStreams()[rank_]);
+#endif
+}
+
+void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
+  if (!attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+    return;
+  }
+
+  const auto& reqs = info.dp_reqs;
+
+  const int k_offset_in_block_layer = GetKoffsetInBlockLayer();
+  const int v_offset_in_block_layer = GetVoffsetInBlockLayer();
+
+  // Get each layer's raw pointer of k_cache and v_cache tensor from
+  // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
+  // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
+  const auto cache_manager = reqs.front()->cache_manager;
+  const auto device_allocator = cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(attn_dp_rank_id_);
+  void* const k_cache_base_ptr = device_allocator->GetBlocksBasePtr() + k_offset_in_block_layer;
+  void* const v_cache_base_ptr = device_allocator->GetBlocksBasePtr() + v_offset_in_block_layer;
+
+  // first num is kv_cache_block_num, after store ptrs
+  int64_t* const kv_cache_block_num = info.layer_kv_cache_ptr.GetPtr<int64_t>();
+  *kv_cache_block_num = Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * layer_num_on_node_ * 2;
+
+  const int block_size_per_layer = block_size_ / layer_num_on_node_;
+  void** layer_kv_cache_ptr = reinterpret_cast<void**>(info.layer_kv_cache_ptr.GetPtr<int64_t>() + 1);
+  for (int layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
+    *layer_kv_cache_ptr++ = k_cache_base_ptr + layer_idx * block_size_per_layer;
+    *layer_kv_cache_ptr++ = v_cache_base_ptr + layer_idx * block_size_per_layer;
+  }
+  info.layer_kv_cache_ptr.shape = {1ul + layer_num_on_node_ * 2};
+
+  size_t max_num_blocks_per_query = 0;
+  for (const auto& req : reqs) {
+    max_num_blocks_per_query =
+        std::max(max_num_blocks_per_query, req->atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
+  }
+
+  std::vector<int32_t> block_table_host(reqs.size() * max_num_blocks_per_query, -1);
+  // The pointer has already been offset by layer_idx, so all layers can use the same block_table.
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
+    for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
+      block_table_host[i * max_num_blocks_per_query + base_block_idx] = block_ids[base_block_idx];
+    }
+  }
+
+  if (IsAbsorbWeightsEnabled()) {
+    *kv_cache_block_num = *kv_cache_block_num / 2;
+    for (auto& i : block_table_host) {
+      i = i / 2;
+    }
+  }
+  KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
+  info.block_table.shape = {reqs.size(), max_num_blocks_per_query};
+  MemcpyAsync(info.block_table.GetPtr<void>(), block_table_host.data(),
+              block_table_host.size() * sizeof(decltype(block_table_host)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
+
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->GetD2HStreams()[rank_]);
+#endif
+  EventRecord(kvcache_offset_event, context_->GetD2HStreams()[rank_]);
+}
+
+void ModelInput::PrepareFlashMla(input_info& input) {
+#ifdef ENABLE_CUDA
+  if (!enable_flash_mla_ || model_config_.mla_config.kv_lora_rank == 0 || input.dp_reqs.empty()) {
+    return;
+  }
+
+  Stream stream = context_->GetH2DStreams()[rank_];
+  const int head_num = model_config_.head_num;
+  const int tensor_para_size = model_config_.tensor_para_size;
+  const int head_num_per_tp = head_num / tensor_para_size;
+  llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+  GetNumSmParts(flash_mla_workspace_map, head_num_per_tp, 1, rank_, stream.Get());
+  flash_mla_workspace_map.tile_scheduler_metadata_ptr = input.tile_scheduler_metadata.GetPtr<int>();
+  flash_mla_workspace_map.num_splits_ptr = input.num_splits.GetPtr<int>();
+  InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), flash_mla_workspace_map, input.dp_reqs.size(), stream.Get());
+#endif
+}
+
+void ModelInput::PrepareSingleDecode() {
+  if (page_single_input.dp_reqs.empty()) {
+    KLLM_LOG_DEBUG << "page_single_input empty";
+    return;
+  }
+  PreparePageInput(page_single_input);
+  PrepareKVCacheBlocks(page_single_input);
+  PrepareKVCacheBlockTable(page_single_input);
+  PrepareDecodeRotary(page_single_input);
+  PrepareFlashMla(page_single_input);
+}
+
+void ModelInput::PrepareDualDecode() {
+  if (page_dual_input.dp_reqs.empty()) {
+    KLLM_LOG_DEBUG << "page_dual_input empty";
+    return;
+  }
+  PreparePageInput(page_dual_input);
+  PrepareKVCacheBlocks(page_dual_input);
+  PrepareKVCacheBlockTable(page_dual_input);
+  PrepareDecodeRotary(page_dual_input);
+  PrepareFlashMla(page_dual_input);
+}
+
+void ModelInput::PreparePrefill() {
+  if (flash_input.dp_reqs.empty()) {
+    KLLM_LOG_DEBUG << "flash_input empty";
+    return;
+  }
+
+  if (use_cache) {
+    PrepareKVCacheBlocks(flash_input);
+    PrepareKVCacheBlockTable(flash_input);
+  }
+
+  PrepareFlashRotary(flash_input);
+  // TODO(lijiajieli): remove dp_prefill_q_offset here
+}
+
+void ModelInput::PrepareFlexibleCache(input_info& input) {
+  std::vector<int> dst_flexible_kv_cache_id_cpu;
+  std::vector<int> src_flexible_kv_cache_id_cpu;
+  std::vector<int> dst_flexible_token_idx_cpu;
+  std::vector<int> src_flexible_token_idx_cpu;
+  std::vector<uint64_t> flexible_offset_uint64_cpu = {0};
+
+  for (const auto& req : input.dp_reqs) {
+    if (req->attn_dp_group_id != attn_dp_group_id_) {
+      continue;
+    }
+
+    flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + req->prefix_cache_len -
+                                            req->flexible_cache_len);
+    for (const auto& task : *req->flexible_cached_copy_tasks) {
+      dst_flexible_kv_cache_id_cpu.emplace_back(task.dst_block_id_[attn_dp_rank_id_]);
+      src_flexible_kv_cache_id_cpu.emplace_back(task.src_block_id_[attn_dp_rank_id_]);
+      dst_flexible_token_idx_cpu.emplace_back(task.dst_token_idx_);
+      src_flexible_token_idx_cpu.emplace_back(task.src_token_idx_);
+    }
+  }
+
+  dp_flexible_offset_uint64_tensor.shape = {flexible_offset_uint64_cpu.size()};
+  MemcpyAsync(dp_flexible_offset_uint64_tensor.GetPtr<void>(), flexible_offset_uint64_cpu.data(),
+              flexible_offset_uint64_cpu.size() * sizeof(decltype(flexible_offset_uint64_cpu)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+
+  if (dst_flexible_kv_cache_id_cpu.empty()) {
+    dp_dst_flexible_kv_cache_tensor.shape = {0};
+    return;
+  }
+
+  std::vector<void*> dst_flexible_kv_cache_cpu(dst_flexible_kv_cache_id_cpu.size());
+  std::vector<void*> src_flexible_kv_cache_cpu(src_flexible_kv_cache_id_cpu.size());
+  const auto cache_manager = input.dp_reqs.front()->cache_manager;
+  auto device_allocator = cache_manager->GetBlockAllocatorGroup()->GetDeviceBlockAllocator(attn_dp_rank_id_);
+  device_allocator->GetBlockPtrs(dst_flexible_kv_cache_id_cpu, dst_flexible_kv_cache_cpu);
+  device_allocator->GetBlockPtrs(src_flexible_kv_cache_id_cpu, src_flexible_kv_cache_cpu);
+
+  dp_dst_flexible_kv_cache_tensor.shape = {dst_flexible_kv_cache_cpu.size()};
+  MemcpyAsync(dp_dst_flexible_kv_cache_tensor.GetPtr<void>(), dst_flexible_kv_cache_cpu.data(),
+              dst_flexible_kv_cache_cpu.size() * sizeof(decltype(dst_flexible_kv_cache_cpu)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+  MemcpyAsync(dp_src_flexible_kv_cache_tensor.GetPtr<void>(), src_flexible_kv_cache_cpu.data(),
+              src_flexible_kv_cache_cpu.size() * sizeof(decltype(src_flexible_kv_cache_cpu)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+  MemcpyAsync(dp_dst_flexible_token_idx_tensor.GetPtr<void>(), dst_flexible_token_idx_cpu.data(),
+              dst_flexible_token_idx_cpu.size() * sizeof(decltype(dst_flexible_token_idx_cpu)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+  MemcpyAsync(dp_src_flexible_token_idx_tensor.GetPtr<void>(), src_flexible_token_idx_cpu.data(),
+              src_flexible_token_idx_cpu.size() * sizeof(decltype(src_flexible_token_idx_cpu)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+}
+
+void ModelInput::PrepareInputIds(const std::initializer_list<input_info*>& flash_inputs,
+                                 const std::initializer_list<input_info*>& page_inputs) {
+  input_ids_cpu.clear();
+  input_offset_list_uint64.assign(1, 0);
+  input_prefix_list_uint64.assign(1, 0);
+  dp_input_offset_list_uint64.assign(1, 0);
+  dp_input_prefix_list_uint64.assign(1, 0);
+  dp_input_without_prefix_list_uint64.assign(1, 0);
+  multi_token_request_max_tokens = 0;
+  single_token_request_max_tokens = 0;
+  dp_multi_token_request_max_tokens = 0;
+  dp_single_token_request_max_tokens = 0;
+  dp_max_forwarding_tokens = 0;  // used for blocked_prefill
+
+  std::vector<size_t> logits_idx_list(total_sampling_token_num_);
+  size_t logits_idx_list_idx = 0;
+  std::vector<size_t> dp_prefill_q_offset(1, 0);
+  std::vector<size_t> group_prefill_count(attn_dp_group_size_, 0);
+  std::vector<size_t> group_decode_count(attn_dp_group_size_, 0);
+
+  auto process_func = [&](const ForwardRequest& req, const bool is_page) {
+    const auto& forwarding_tokens = *(req.forwarding_tokens);
+    const size_t input_length = forwarding_tokens.size();
+    const bool in_dp_group = req.attn_dp_group_id == attn_dp_group_id_;
+
+    // Skip prefix token(include flexible cache token)
+    const size_t skip_token_num = std::max(req.kv_cached_token_num, req.prefix_cache_len);
+    const size_t input_ids_len = input_length - skip_token_num;
+    input_ids_cpu.insert(input_ids_cpu.end(), forwarding_tokens.begin() + skip_token_num, forwarding_tokens.end());
+    dp_max_forwarding_tokens = std::max(dp_max_forwarding_tokens, input_ids_len);
+    if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv && in_dp_group) {
+      dp_input_without_prefix_list_uint64.emplace_back(dp_input_without_prefix_list_uint64.back() + input_ids_len);
+    }
+
+    if (!is_page) {
+      multi_token_request_max_tokens = std::max(multi_token_request_max_tokens, input_length);
+      input_offset_list_uint64.emplace_back(input_offset_list_uint64.back() + input_length);
+      input_prefix_list_uint64.emplace_back(input_prefix_list_uint64.back() + skip_token_num);
+      dp_multi_token_request_max_tokens = std::max(dp_multi_token_request_max_tokens, in_dp_group ? input_length : 0);
+      group_prefill_count[req.attn_dp_group_id] += input_ids_len;
+      if (in_dp_group) {
+        dp_prefill_q_offset.emplace_back(dp_prefill_q_offset.back() + input_ids_len);
+        dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + input_length);
+        dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back() + skip_token_num);
+      }
+    } else {
+      single_token_request_max_tokens = std::max(single_token_request_max_tokens, input_length);
+      input_offset_list_uint64.emplace_back(input_offset_list_uint64.back() + input_ids_len);
+      input_prefix_list_uint64.emplace_back(input_prefix_list_uint64.back());
+      dp_single_token_request_max_tokens = std::max(dp_single_token_request_max_tokens, in_dp_group ? input_length : 0);
+      group_decode_count[req.attn_dp_group_id] += input_ids_len;
+      if (in_dp_group) {
+        dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + input_length);
+        dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back());
+      }
+    }
+
+    if (!is_page && req.logits_custom_length > 0) {  // Specify the range of logits required
+      for (auto [l, r] : req.request_target->at("logits").slice_pos) {
+        std::iota(logits_idx_list.begin() + logits_idx_list_idx,
+                  logits_idx_list.begin() + logits_idx_list_idx + r - l + 1, input_ids_cpu.size() - input_length + l);
+        logits_idx_list_idx += r - l + 1;
+      }
+    } else {
+      // In the standard case, only the logits of the last token are needed
+      // In the case of speculative decoding, logits are required for both the last token and the predicted token
+      std::iota(logits_idx_list.begin() + logits_idx_list_idx,
+                logits_idx_list.begin() + logits_idx_list_idx + req.sampling_token_num,
+                input_ids_cpu.size() - req.sampling_token_num);
+      logits_idx_list_idx += req.sampling_token_num;
+    }
+  };
+
+  // process flash attention input
+  for (const auto& flash_input : flash_inputs) {
+    for (const auto& req : flash_input->reqs) {
+      process_func(*req, false);
+    }
+  }
+
+  // process page attention input
+  for (const auto& page_input : page_inputs) {
+    for (const auto& req : page_input->reqs) {
+      process_func(*req, true);
+    }
+  }
+
+  KLLM_LOG_DEBUG << "input_ids_cpu " << input_ids_cpu;
+  KLLM_LOG_DEBUG << "logits_idx_list " << logits_idx_list;
+  KLLM_LOG_DEBUG << "input_offset_list_uint64 " << input_offset_list_uint64;
+  KLLM_LOG_DEBUG << "input_prefix_list_uint64 " << input_prefix_list_uint64;
+  KLLM_LOG_DEBUG << "dp_input_offset_list_uint64 " << dp_input_offset_list_uint64;
+  KLLM_LOG_DEBUG << "dp_input_prefix_list_uint64 " << dp_input_prefix_list_uint64;
+  KLLM_LOG_DEBUG << "dp_input_without_prefix_list_uint64 " << dp_input_without_prefix_list_uint64;
+  KLLM_LOG_DEBUG << "dp_prefill_q_offset " << dp_prefill_q_offset;
+
+  input_ids.shape = {input_ids_cpu.size()};
+  input_ids.dtype = TYPE_INT32;
+  MemcpyAsync(input_ids.GetPtr<void>(), input_ids_cpu.data(),
+              input_ids_cpu.size() * sizeof(decltype(input_ids_cpu)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
+
+  logits_idx_uint64_tensor.shape = {logits_idx_list.size()};
+  logits_idx_uint64_tensor.dtype = TYPE_UINT64;
+  MemcpyAsync(logits_idx_uint64_tensor.GetPtr<void>(), logits_idx_list.data(),
+              logits_idx_list.size() * sizeof(decltype(logits_idx_list)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
+
+  dp_prefill_q_offset_uint64_tensor.shape = {dp_prefill_q_offset.size()};
+  dp_prefill_q_offset_uint64_tensor.dtype = TYPE_UINT64;
+  MemcpyAsync(dp_prefill_q_offset_uint64_tensor.GetPtr<void>(), dp_prefill_q_offset.data(),
+              dp_prefill_q_offset.size() * sizeof(decltype(dp_prefill_q_offset)::value_type), MEMCPY_HOST_TO_DEVICE,
+              context_->GetH2DStreams()[rank_]);
+
+  input_offset_uint64_tensor.shape = {input_offset_list_uint64.size()};
+  input_offset_uint64_tensor.dtype = TYPE_UINT64;
+  MemcpyAsync(input_offset_uint64_tensor.GetPtr<void>(), input_offset_list_uint64.data(),
+              input_offset_list_uint64.size() * sizeof(decltype(input_offset_list_uint64)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+
+  dp_input_offset_uint64_tensor.shape = {dp_input_offset_list_uint64.size()};
+  dp_input_offset_uint64_tensor.dtype = TYPE_UINT64;
+  MemcpyAsync(dp_input_offset_uint64_tensor.GetPtr<void>(), dp_input_offset_list_uint64.data(),
+              dp_input_offset_list_uint64.size() * sizeof(decltype(dp_input_offset_list_uint64)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+
+  input_prefix_uint64_tensor.shape = {input_prefix_list_uint64.size()};
+  input_prefix_uint64_tensor.dtype = TYPE_UINT64;
+  MemcpyAsync(input_prefix_uint64_tensor.GetPtr<void>(), input_prefix_list_uint64.data(),
+              input_prefix_list_uint64.size() * sizeof(decltype(input_prefix_list_uint64)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+
+  dp_input_prefix_uint64_tensor.shape = {dp_input_prefix_list_uint64.size()};
+  dp_input_prefix_uint64_tensor.dtype = TYPE_UINT64;
+  MemcpyAsync(dp_input_prefix_uint64_tensor.GetPtr<void>(), dp_input_prefix_list_uint64.data(),
+              dp_input_prefix_list_uint64.size() * sizeof(decltype(dp_input_prefix_list_uint64)::value_type),
+              MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+
+  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+    dp_input_without_prefix_uint64_tensor.shape = {dp_input_without_prefix_list_uint64.size()};
+    dp_input_without_prefix_uint64_tensor.dtype = TYPE_UINT64;
+    MemcpyAsync(
+        dp_input_without_prefix_uint64_tensor.GetPtr<void>(), dp_input_without_prefix_list_uint64.data(),
+        dp_input_without_prefix_list_uint64.size() * sizeof(decltype(dp_input_without_prefix_list_uint64)::value_type),
+        MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
+  }
+
+  size_t prefill_offset = 0, decode_offset = std::accumulate(group_prefill_count.begin(), group_prefill_count.end(), 0);
+  auto* attn_dp_group_offsets_ptr = attn_dp_group_offsets_.data();
+  for (size_t i = 0; i < attn_dp_group_size_; ++i) {
+    *attn_dp_group_offsets_ptr++ = prefill_offset;
+    *attn_dp_group_offsets_ptr++ = prefill_offset + group_prefill_count[i];
+    *attn_dp_group_offsets_ptr++ = decode_offset;
+    *attn_dp_group_offsets_ptr++ = decode_offset + group_decode_count[i];
+    prefill_offset += group_prefill_count[i];
+    decode_offset += group_decode_count[i];
+  }
+  KLLM_LOG_DEBUG << "attn_dp_group_offsets_ " << attn_dp_group_offsets_;
+
+  EventRecord(input_ids_event, context_->GetH2DStreams()[rank_]);
+#ifdef ENABLE_ACL
+  // Event wait between streams seems not work, force sync here.
+  StreamSynchronize(context_->GetH2DStreams()[rank_]);
+#endif
+}
+
 }  // namespace ksana_llm

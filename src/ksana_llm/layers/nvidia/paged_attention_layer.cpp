@@ -66,9 +66,11 @@ Status PagedAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
   int batch_size = input_tensors[7].shape[3];
   int total_tokens = batch_size;
   size_t context_tokens = query.shape[0] - batch_size;
-  void** k_list_base = (kv_list.GetPtr<void*>() + this->layer_num_ * context_layer_block_num * 2);
-  void** k_list = k_list_base + static_cast<size_t>(this->layer_index_ * layer_block_num * 2);
-  void** v_list = k_list + layer_block_num;
+
+  void** const k_list_base = kv_list.GetPtr<void*>();
+  void** const k_list = k_list_base + static_cast<size_t>(this->layer_index_ * layer_block_num * 2);
+  void** const v_list = k_list + layer_block_num;
+
   Tensor& out = output_tensors[0];
   out.dtype = query.dtype;
   out.shape = {query.shape[0], this->num_heads_ * (size_t)this->head_size_};
@@ -94,24 +96,16 @@ Status PagedAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
 
   auto skipped_context_out_ptr = out.GetPtr<void>() + context_tokens * (out.GetTotalBytes() / out.shape[0]);
   auto skipped_context_query_ptr = query.GetPtr<void>() + context_tokens * (query.GetTotalBytes() / query.shape[0]);
-  auto skipped_context_cache_offset_ptr =
-      cache_offset.GetPtr<void>() + (multi_token_request_num + 1) * GetTypeSize(cache_offset.dtype);
-  auto skipped_context_rotary_embedding_pos_ptr =
-      rotary_embedding_pos.GetPtr<void>() +
-      (rotary_embedding_pos.shape[0] - batch_size) * GetTypeSize(rotary_embedding_pos.dtype);
-  auto skipped_context_rotary_embedding_mask_ptr =
-      rotary_embedding_mask.GetPtr<void>() +
-      (rotary_embedding_mask.shape[0] - batch_size) * GetTypeSize(rotary_embedding_mask.dtype);
 
   InvokePagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
       skipped_context_out_ptr, skipped_context_query_ptr, k_list, v_list, context_lens.GetPtr<void>(), max_tokens,
-      this->context_->GetComputeStreams()[this->rank_].Get(), skipped_context_cache_offset_ptr, batch_size,
-      this->num_heads_, this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_,
-      this->k_scale_, this->v_scale_, batch_size, skipped_context_rotary_embedding_pos_ptr,
-      skipped_context_rotary_embedding_mask_ptr, total_tokens, this->rotary_embedding_cuda_, workspace.GetPtr<void>(),
-      this->layernorm_eps_, this->use_qk_norm_, input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(),
-      workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr,
-      v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq);
+      this->context_->GetComputeStreams()[this->rank_].Get(), cache_offset.GetPtr<void>(), batch_size, this->num_heads_,
+      this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_, this->k_scale_, this->v_scale_,
+      batch_size, rotary_embedding_pos.GetPtr<void>(), rotary_embedding_mask.GetPtr<void>(), total_tokens,
+      this->rotary_embedding_cuda_, workspace.GetPtr<void>(), this->layernorm_eps_, this->use_qk_norm_,
+      input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(), workspace.GetTotalBytes(), this->rank_,
+      this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num,
+      max_blocks_per_seq);
 
   return Status();
 }

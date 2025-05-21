@@ -85,12 +85,12 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
   STATUS_CHECK_RETURN(flash_mla_attention_layer_->Forward({hidden_buffer_tensors_0[0],
                                                            model_input->dp_input_offset_uint64_tensor,
-                                                           model_input->dp_kv_list,
+                                                           model_input->flash_input.kv_list,
                                                            model_input->dp_input_prefix_uint64_tensor,
                                                            model_input->dp_prefill_q_offset_uint64_tensor,
-                                                           model_input->dp_kv_cache_offset_tensor,
-                                                           model_input->dp_rotary_embedding_pos,
-                                                           model_input->dp_rotary_embedding_mask,
+                                                           model_input->flash_input.kv_cache_offset,
+                                                           model_input->flash_input.rotary_embedding_pos,
+                                                           model_input->flash_input.rotary_embedding_mask,
                                                            model_input->dp_flexible_rotary_embedding_pos,
                                                            model_input->dp_flexible_rotary_embedding_mask,
                                                            model_input->dp_dst_flexible_kv_cache_tensor,
@@ -103,8 +103,8 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                                            key_layernorm_weight,   /* for use_qk_norm */
                                                            attn_ctx.flag_tensor,
 #ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                           model_input->dp_layer_kv_cache_ptr_tensor,
-                                                           model_input->dp_multi_token_request_block_table,
+                                                           model_input->flash_input.layer_kv_cache_ptr,
+                                                           model_input->flash_input.block_table,
                                                            model_input->dp_input_without_prefix_uint64_tensor,
 #endif
                                                            prefill_q_buffer_tensor,

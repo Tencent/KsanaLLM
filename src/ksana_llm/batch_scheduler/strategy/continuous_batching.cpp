@@ -12,6 +12,7 @@
 #include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
 #include "ksana_llm/transfer/transfer_engine.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/ret_code.h"
@@ -29,10 +30,12 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
   env->GetConnectorConfigs(connector_config_);
   transfer_engine->Initialize(connector_config_.group_role);
 
-  dp_max_step_token_num_ =
-      batch_scheduler_config_.max_step_token_num / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
-  dp_max_batch_size_ =
-      batch_scheduler_config_.max_batch_size / Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
+  if (env->IsFlashMlaEnable() && IsAbsorbWeightsEnabled()) {
+    decode_token_num_threshold_ = 2;  // input_ids <= 2 will regard as decode, using page attention
+  }
+
+  dp_max_step_token_num_ = batch_scheduler_config_.max_step_token_num / env->GetAttnDataParallelSize();
+  dp_max_batch_size_ = batch_scheduler_config_.max_batch_size / env->GetAttnDataParallelSize();
 }
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {
@@ -231,15 +234,15 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
        it != batch_state_->schedule_output->running_reqs.end();) {
     auto req = *it;
     const size_t not_kv_cached_token_num = req->forwarding_tokens.size() - req->kv_cached_token_num;
-    const bool is_multi_token_forward = not_kv_cached_token_num > kStepGenerateTokenNum;
-    const size_t current_token_num = is_multi_token_forward ? req->forwarding_tokens.size() : kStepGenerateTokenNum;
+    const size_t req_token_num = not_kv_cached_token_num <= decode_token_num_threshold_ ? not_kv_cached_token_num
+                                                                                        : req->forwarding_tokens.size();
     // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
-    if (step_token_num + current_token_num > dp_max_step_token_num_ ||
+    if (step_token_num + req_token_num > dp_max_step_token_num_ ||
         total_sampling_token_num + req->sampling_token_num > dp_max_batch_size_) {
       it = RecomputeRequest(it);
       continue;
     }
-    step_token_num += current_token_num;
+    step_token_num += req_token_num;
     step_not_kv_cached_token_num += not_kv_cached_token_num;
     total_sampling_token_num += req->sampling_token_num;
     ++it;

@@ -533,7 +533,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -1087,10 +1087,11 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
   }
 
   if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
+    constexpr size_t kReqQLen = 1;
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
         reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
         value_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr),
-        block_size, batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
+        block_size, batch, kReqQLen, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
   } else {
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
         reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
@@ -1770,7 +1771,6 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
           reinterpret_cast<SCALAR_T*>(k_pe_ptr), reinterpret_cast<SCALAR_T*>(compressed_kv_ptr), k_list, v_list,
           reinterpret_cast<size_t*>(prefix_offsets), without_prefix_offsets, reinterpret_cast<int*>(block_offsets),
           block_size, batch, total_tokens, k_stride_size, v_stride_size, k_scale, v_scale, stream));
-
     } else {
       CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CacheCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
           reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), k_list,
@@ -2060,7 +2060,8 @@ void InvokeMlaPagedAttention(
     std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr,
     float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,
     const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,
-    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode) {
+    int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode,
+    int q_seq_len) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -2201,7 +2202,7 @@ void InvokeMlaPagedAttention(
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
       reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
       value_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr), block_size,
-      batch, total_tokens, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
+      batch, q_seq_len, num_kv_heads, head_size, stride_size, k_scale, v_scale, stream));
 #else
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
       reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(v_tensor_ptr), key_cache_ptrs,
@@ -2313,7 +2314,8 @@ void InvokeMlaPagedAttention(
       std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr, \
       float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,   \
       const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
-      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode)
+      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, QuantMode mm_quant_mode,         \
+      int q_seq_len)
 RUN_MLA_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 RUN_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -2336,7 +2338,7 @@ void InvokeAbsorbMlaPagedAttention(
     void* w_q_uk_weight, void* w_q_r_weight, void* w_uv_weight, void* w_o_weight, void* o_weight_scale,
     void* w_uv_o_weight, void* w_q_uk_weight_scale, void* w_q_r_weight_scale, void* w_uv_o_weight_scale,
     size_t w_uv_o_dim, void* workspace, cublasHandle_t& cublas_handles, cublasLtHandle_t& cublaslt_handles,
-    void** key_cache_ptrs, void** value_cache_ptrs, void* context_lens_ptr, int max_context_len, cudaStream_t stream,
+    void** key_cache_ptrs, void** value_cache_ptrs, void* context_lens_ptr, cudaStream_t stream,
     void* cache_offsets_ptr, int seqs_num, int num_heads, int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank,
     int v_head_dim, int head_size, int num_kv_heads, int stride_size, int block_size, float k_scale, float v_scale,
     int batch, void* rotary_embedding_pos, void* rotary_embedding_mask, int total_tokens, float attn_scale,
@@ -2344,7 +2346,7 @@ void InvokeAbsorbMlaPagedAttention(
     void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps, bool use_qk_norm,
     void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
     void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,
-    int max_blocks_per_seq) {
+    int max_blocks_per_seq, int q_seq_len, int skiped_decode_q_token, int tail_offset_token) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -2371,17 +2373,20 @@ void InvokeAbsorbMlaPagedAttention(
   Memory Buffer Allocation(Take the maximum value):
     hidden_buffer_0 : [o_states][q_tensor][k_tensor]
   */
-  size_t q_tensor_size = total_tokens * num_heads * (kv_lora_rank + qk_rope_head_dim) * sizeof(SCALAR_T);
-  size_t q_tensor_offset = (q_tensor_size + 1023) & ~(1023);
-  size_t k_tensor_offset = (q_tensor_offset + q_tensor_size + 1023) & ~(1023);
+  const size_t origin_size =
+      (tail_offset_token + total_tokens) * num_heads * (kv_lora_rank + qk_rope_head_dim) * sizeof(SCALAR_T);
+  const size_t q_tensor_offset = (origin_size + 1023) & ~(1023);
+  const size_t q_tensor_size = (total_tokens)*num_heads * (kv_lora_rank + qk_rope_head_dim) * sizeof(SCALAR_T);
+  const size_t k_tensor_offset = (q_tensor_offset + q_tensor_size + 1023) & ~(1023);
 
-  AbsorbWeightsType absorb_type = GetAbsorbWeightsType();
-  void* q_tensor_ptr = static_cast<char*>(hidden_buffer_0) + q_tensor_offset;
-  void* k_tensor_ptr = static_cast<char*>(hidden_buffer_0) + k_tensor_offset;
+  void* const q_tensor_ptr = hidden_buffer_0 + q_tensor_offset;
+  void* const k_tensor_ptr = hidden_buffer_0 + k_tensor_offset;
+
   const size_t outer_q_dim_size = total_tokens * num_heads;
   const size_t outer_k_dim_size = total_tokens;
   const size_t inner_dim_size = 1;
 
+  const AbsorbWeightsType absorb_type = GetAbsorbWeightsType();
   // cat(q_nope, q_pe)
   Concat<SCALAR_T>(q_nope_ptr, q_pe_ptr, kv_lora_rank, qk_rope_head_dim, outer_q_dim_size, inner_dim_size, q_tensor_ptr,
                    stream);
@@ -2393,20 +2398,11 @@ void InvokeAbsorbMlaPagedAttention(
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CachePosCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
       reinterpret_cast<SCALAR_T*>(k_tensor_ptr), reinterpret_cast<SCALAR_T*>(k_tensor_ptr), key_cache_ptrs,
       key_cache_ptrs, reinterpret_cast<int*>(context_lens_ptr), reinterpret_cast<int*>(cache_offsets_ptr), block_size,
-      batch, total_tokens, 1, kv_lora_rank + qk_rope_head_dim, kv_lora_rank + qk_rope_head_dim, k_scale, v_scale,
-      stream));
-
+      batch, q_seq_len, 1, kv_lora_rank + qk_rope_head_dim, kv_lora_rank + qk_rope_head_dim, k_scale, v_scale, stream));
   auto cache_options = options;
   if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 || KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
     // cache_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8);
     KLLM_THROW("FlashAttention not support fp8 kv cache");
-  }
-
-  {
-    auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<int32_t>());
-    torch::Tensor block_table_tensor = torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
-    torch::Tensor seqlens_k_tensor = torch::from_blob(context_lens_ptr, {batch}, int32_options);
-    torch::Tensor k_cache_tensor = torch::from_blob(k_cache_ptr, {kv_cache_block_num, block_size, 1, 576}, options);
   }
 
   static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
@@ -2414,26 +2410,27 @@ void InvokeAbsorbMlaPagedAttention(
     // Absorb has two versions
     if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
       llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
-          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, attn_scale,
-          block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, output_ptr /*workspace*/,
-          qkv_workspace, total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
+          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, q_seq_len, attn_scale,
+          block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, qkv_workspace /*workspace*/,
+          hidden_buffer_0, batch, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
           kv_cache_block_num, stream);
       // tp8: num_heads:16, total_tokens:256,kv_lora_rank:512,qk_rope_head_dim:64,w_uv_o_dim:7168,v_head_dim:128
       // [256, 16, 512] => [16, 256, 512]
-      InvokePermute<SCALAR_T>(qkv_workspace, hidden_buffer_0, {total_tokens, num_heads, kv_lora_rank}, {1, 0, 2},
+      InvokePermute<SCALAR_T>(hidden_buffer_0, qkv_workspace, {total_tokens, num_heads, kv_lora_rank}, {1, 0, 2},
                               stream);
       // [16, 256, 512] * [16, 512, 128] => [16, 256, 128]
       InvokeBatchedMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, num_heads, total_tokens, v_head_dim, kv_lora_rank,
-                                    hidden_buffer_0, w_uv_weight, output_ptr, stream, nullptr, 0, nullptr);
+                                    qkv_workspace, w_uv_weight, output_ptr, stream, nullptr, 0, nullptr);
       // [16, 256, 128] => [256, 16, 128];
       InvokePermute<SCALAR_T>(output_ptr, hidden_buffer_0, {num_heads, total_tokens, v_head_dim}, {1, 0, 2}, stream);
     } else {
       llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
-          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, attn_scale,
-          block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, output_ptr /*workspace*/,
-          hidden_buffer_0, total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq,
-          rank, kv_cache_block_num, stream);
+          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, q_seq_len, attn_scale,
+          block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, qkv_workspace /*workspace*/,
+          hidden_buffer_0, batch, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
+          kv_cache_block_num, stream);
     }
+
   } else {
     float softmax_scale = attn_scale;
     if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
@@ -2492,22 +2489,23 @@ void InvokeAbsorbMlaPagedAttention(
   }
 }
 
-#define RUN_ABSORB_MLA_PAGED_ATTENTION(SCALAR_T, CACHE_T, KV_DTYPE)                                                  \
-  template void InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(                                          \
-      void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* compressed_kv_ptr,            \
-      void* k_pe_ptr, void* w_q_uk_weight, void* w_q_r_weight, void* w_uv_weight, void* w_o_weight,                  \
-      void* o_weight_scale, void* w_uv_o_weight, void* w_q_uk_weight_scale, void* w_q_r_weight_scale,                \
-      void* w_uv_o_weight_scale, size_t w_uv_o_dim, void* workspace, cublasHandle_t& cublas_handles,                 \
-      cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs, void** value_cache_ptrs, void* context_lens_ptr,    \
-      int max_context_len, cudaStream_t stream, void* cache_offsets_ptr, int seqs_num, int num_heads,                \
-      int qk_rope_head_dim, int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads, \
-      int stride_size, int block_size, float k_scale, float v_scale, int batch, void* rotary_embedding_pos,          \
-      void* rotary_embedding_mask, int total_tokens, float attn_scale,                                               \
-      std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,                      \
-      void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps,             \
-      bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,                        \
-      const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
-      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq)
+#define RUN_ABSORB_MLA_PAGED_ATTENTION(SCALAR_T, CACHE_T, KV_DTYPE)                                               \
+  template void InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(                                       \
+      void* output_ptr, void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, void* compressed_kv_ptr,         \
+      void* k_pe_ptr, void* w_q_uk_weight, void* w_q_r_weight, void* w_uv_weight, void* w_o_weight,               \
+      void* o_weight_scale, void* w_uv_o_weight, void* w_q_uk_weight_scale, void* w_q_r_weight_scale,             \
+      void* w_uv_o_weight_scale, size_t w_uv_o_dim, void* workspace, cublasHandle_t& cublas_handles,              \
+      cublasLtHandle_t& cublaslt_handles, void** key_cache_ptrs, void** value_cache_ptrs, void* context_lens_ptr, \
+      cudaStream_t stream, void* cache_offsets_ptr, int seqs_num, int num_heads, int qk_rope_head_dim,            \
+      int qk_nope_head_dim, int kv_lora_rank, int v_head_dim, int head_size, int num_kv_heads, int stride_size,   \
+      int block_size, float k_scale, float v_scale, int batch, void* rotary_embedding_pos,                        \
+      void* rotary_embedding_mask, int total_tokens, float attn_scale,                                            \
+      std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda,                   \
+      void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps,          \
+      bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,                     \
+      const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,        \
+      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, int q_seq_len,                \
+      int skiped_decode_q_token, int total_q_len)
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);

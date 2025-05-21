@@ -491,6 +491,9 @@ void Tensor::AssignFromVector(const std::vector<float>& f_vector) {
 }
 
 void Tensor::Print(const std::string& name) const {
+  if (device_id.Get() != 0) {
+    return;
+  }
   std::vector<float> cpu_fp32_data(GetElementNumber());
   DeviceSynchronize();
 

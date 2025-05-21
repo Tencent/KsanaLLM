@@ -506,6 +506,11 @@ class Environment {
 
   bool IsCudagraphEnabled() { return cuda_graph_; }
 
+  bool IsFlashMlaEnable() {
+    const char *const enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");
+    return enable_flash_mla != nullptr && strcmp(std::getenv("ENABLE_FLASH_MLA"), "1") == 0;
+  }
+
   // Modify reserved_device_memory_ratio
   void SetReservedDeviceRatio(float reserved_device_memory_ratio);
 

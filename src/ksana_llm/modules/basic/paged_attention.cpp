@@ -62,22 +62,24 @@ Status PagedAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                   std::vector<Tensor>& paged_buffer_tensors, Tensor& kv_cache_buffer_tensor,
                                   const AttentionForwardContext& forward_context, Tensor query_layernorm_weight,
                                   Tensor key_layernorm_weight) {
+  // normal page attention only has one input (page_single_input)
+  auto& input_info = model_input->page_single_input;
+
 #ifdef ENABLE_CUDA
   STATUS_CHECK_RETURN(paged_attention_layer_->Forward(
-      {hidden_buffer_tensors_0[0], model_input->dp_input_length_int32_tensor, model_input->dp_kv_list,
-       model_input->dp_kv_cache_offset_tensor, model_input->dp_rotary_embedding_pos,
-       model_input->dp_rotary_embedding_mask, kv_cache_buffer_tensor, forward_context.forward_shape,
-       paged_buffer_tensors[0], /* workspace */
-       query_layernorm_weight,  /* for use_qk_norm */
-       key_layernorm_weight,    /* for use_qk_norm */
+      {hidden_buffer_tensors_0[0], input_info.input_length, input_info.kv_list, input_info.kv_cache_offset,
+       input_info.rotary_embedding_pos, input_info.rotary_embedding_mask, input_info.kv_cache_buffer,
+       forward_context.forward_shape, paged_buffer_tensors[0], /* workspace */
+       query_layernorm_weight,                                 /* for use_qk_norm */
+       key_layernorm_weight,                                   /* for use_qk_norm */
        // blocked_multi_token_forwarding_kv
-       model_input->dp_layer_kv_cache_ptr_tensor, model_input->dp_single_token_request_block_table},
+       input_info.layer_kv_cache_ptr, input_info.block_table},
       hidden_buffer_tensors_1));
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 #elif defined(ENABLE_ACL)
   // inference on NPU with ATB
   STATUS_CHECK_RETURN(paged_attention_layer_->Forward(
-      {hidden_buffer_tensors_0[0], model_input->dp_rotary_embedding_pos, model_input->layers_slot_mapping,
+      {hidden_buffer_tensors_0[0], input_info.rotary_embedding_pos, model_input->layers_slot_mapping,
        model_input->layers_block_table, model_input->k_cache_blocks_base, model_input->v_cache_blocks_base,
        model_input->seq_len_host, forward_context.forward_shape, model_input->atb_attention_attr},
       hidden_buffer_tensors_1));

@@ -255,6 +255,8 @@ class DeepSeekV3Test : public testing::Test {
     sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
     EXPECT_EQ(5306, generated_tokens0[0]);
     EXPECT_EQ(5306, generated_tokens1[0]);
+
+    // Decode
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).push_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -263,7 +265,6 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
-    // Decode
     EXPECT_TRUE(deepseek_v3->Forward(schedule_id, deepseek_v3_weight, forward_reqs, false).OK());
     sampler->Sampling(sample_reqs, context->GetComputeStreams()[device_id]);
     EXPECT_EQ(13245, generated_tokens0[0]);

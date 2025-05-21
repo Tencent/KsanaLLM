@@ -37,18 +37,6 @@ class ModelInput {
   int GetKoffsetInBlockLayer();
   int GetVoffsetInBlockLayer();
 
-  // Prepare the kv cache block_table, for blocked_prefill.
-  void PrepareKVCacheBlockTable(const std::vector<ForwardRequest>& forward_reqs, size_t begin_idx, size_t end_idx,
-                                size_t total_block_num, Tensor& block_table);
-
-  void PrepareMultiTokenRequestPositionIds(const std::vector<ForwardRequest>& forward_reqs);
-
-  void PrepareSingleTokenRequestPositionIds(const std::vector<ForwardRequest>& forward_reqs);
-
-  void PrepareMultiTokenRequestInputIds(const std::vector<ForwardRequest>& forward_reqs);
-
-  void PrepareSingleTokenRequestInputIds(const std::vector<ForwardRequest>& forward_reqs);
-
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
 
   void PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs);
@@ -64,7 +52,6 @@ class ModelInput {
   void PrepareImgMask(size_t pos_num);
 
   void PrepareCudagraphParams(const std::vector<ForwardRequest>& forward_reqs);
-  void PrepareFlashMla();
 #endif
 
 #ifdef ENABLE_ACL
@@ -119,11 +106,10 @@ class ModelInput {
   // The cache offset list.
   std::vector<int> dp_kv_cache_offset_list;
 
-  std::vector<size_t> input_offset_list_uint64;
   std::vector<size_t> dp_input_offset_list_uint64;
-
-  std::vector<size_t> input_prefix_list_uint64;
   std::vector<size_t> dp_input_prefix_list_uint64;
+  std::vector<size_t> input_offset_list_uint64;
+  std::vector<size_t> input_prefix_list_uint64;
 
   std::vector<int> input_ids_cpu;
 
@@ -137,20 +123,12 @@ class ModelInput {
   Tensor input_offset_uint64_tensor;
   Tensor dp_input_offset_uint64_tensor;
 
+  // The input's prefix length
+  Tensor input_prefix_uint64_tensor;
+  Tensor dp_input_prefix_uint64_tensor;
+
   Tensor dp_prefill_q_offset_uint64_tensor;
 
-  // The input length tensor, int32
-  Tensor dp_input_length_int32_tensor;
-
-  // Flag to indicate if custom logits length is used.
-  bool use_logits_custom_length = false;
-
-  // Indicate the corresponding index position of the input during rotary_embedding kernel.
-  Tensor dp_rotary_embedding_pos;
-
-  // Due to the optimization of PrefixCaching for computation reuse, a mask is used during
-  // rotary_embedding computation to avoid multiple executions of rotary_embedding on the prefix block.
-  Tensor dp_rotary_embedding_mask;
   // Indicate the corresponding index position of the input during the flexible rotary_embedding kernel computation,
   // considering the impact of flexible cache optimization.
   Tensor dp_flexible_rotary_embedding_pos;
@@ -163,29 +141,12 @@ class ModelInput {
   // The 3-dimentional index position for multimodal rotarty embedding.
   Tensor dp_mrotary_embedding_pos;
 
-  // The input's prefix length
-  Tensor input_prefix_uint64_tensor;
-  Tensor dp_input_prefix_uint64_tensor;
-
   // Record which logits in the output of all tokens need to be extracted for subsequent sampling calculations
   // Due to the presence of logits_custom_length and speculative_decoding, a single request may require extracting more
   // than one logit. In the standard case, only the last logit of each request needs to be retrieved
   Tensor logits_idx_uint64_tensor;
 
   Tensor nextn_hidden_idx_uint64_tensor;
-
-  // Input offset sequence and input prefix sequence on the CPU
-  // TODO(lijiajieli): The input_offset_list_uint64 is redundant and can potentially be removed, keeping only one
-  // instance
-  std::vector<int> input_offset_list;
-  std::vector<int> input_prefix_list;
-
-  std::vector<int> dp_input_offset_list;
-  std::vector<int> dp_input_prefix_list;
-
-  Tensor dp_kv_cache_offset_tensor;
-  Tensor dp_kv_list;
-  std::vector<void*> dp_cpu_kv_list;
 
   Tensor dp_dst_flexible_kv_cache_tensor;
   Tensor dp_src_flexible_kv_cache_tensor;
@@ -272,12 +233,13 @@ class ModelInput {
 
   const int rank_;
   std::shared_ptr<Context> context_;
+  bool enable_flash_mla_;
 
   int block_size_;
   size_t max_batch_size_;
   size_t max_token_num_;
   int layer_num_on_node_;
-  size_t total_sampling_token_num_ = 0;
+  size_t total_sampling_token_num_;
 
   // Used for assisant.
   std::vector<int64_t> dp_multi_token_cpu_rotary_pos_;
@@ -287,6 +249,54 @@ class ModelInput {
 
   // for nextn layer(MTP), record each req's first token index in hidden output
   std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
+
+ public:
+  struct input_info {
+    std::vector<ForwardRequest*> reqs;
+    std::vector<ForwardRequest*> dp_reqs;
+
+    Tensor input_length;  // only for page, forwarding_tokens.size()
+    Tensor kv_list;
+    Tensor kv_cache_offset;
+    Tensor rotary_embedding_pos;
+    Tensor rotary_embedding_mask;
+    Tensor kv_cache_buffer;
+    Tensor layer_kv_cache_ptr;  // host
+    Tensor block_table;
+    Tensor tile_scheduler_metadata;
+    Tensor num_splits;
+    Tensor metadata;  // host, only for page, size_t
+
+    size_t total_dp_input_ids_len = 0;
+    size_t kv_cache_block_num = 0;
+
+    void Reset() {
+      reqs.clear();
+      dp_reqs.clear();
+      total_dp_input_ids_len = 0;
+      kv_cache_block_num = 0;
+    }
+  };
+
+  input_info flash_input;        // input_ids length is non-specialized, use flash attention
+  input_info page_single_input;  // input_ids length is 1, use page attention
+  input_info page_dual_input;    // input_ids length is 2, use page attention
+
+  void PreparePrefill();
+  void PrepareDualDecode();
+  void PrepareSingleDecode();
+  void PrepareMetadata();
+
+  void PrepareInputIds(const std::initializer_list<input_info*>& flash_inputs,
+                       const std::initializer_list<input_info*>& page_inputs);
+
+  void PreparePageInput(input_info& input);
+  void PrepareKVCacheBlocks(input_info& info);
+  void PrepareKVCacheBlockTable(input_info& info);
+  void PrepareDecodeRotary(input_info& input);
+  void PrepareFlashMla(input_info& input);
+  void PrepareFlashRotary(input_info& input);
+  void PrepareFlexibleCache(input_info& input);
 
   // cache manager for this model_input。
   std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;

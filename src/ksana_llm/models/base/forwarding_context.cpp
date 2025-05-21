@@ -58,7 +58,6 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
                  << ", max_token_num=" << max_token_num << ", max_dim=" << max_dim << ", hidden_units=" << hidden_units
                  << ", inter_size_per_tp=" << inter_size_per_tp;
   const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
-
   const size_t residual_buffer_size = max_token_num * hidden_units;
   // `shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
   const size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
@@ -90,7 +89,7 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   if (use_mtp) {
     // mtp_hidden_buffer_tensors will used across main forward and nextn forward
     TensorBuffer* mtp_hidden_buffer =
-        buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", {2 * residual_buffer_size}, weight_type);
+        buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", {residual_buffer_size}, weight_type);
     mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
   }
 }
@@ -196,26 +195,27 @@ void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forw
   model_input_->ParseFromRequests(forward_reqs, run_mode);
 
   // create forward shape tensor
-  attn_ctx_.forward_shape.shape = {model_input_->multi_token_request_num,
-                                   model_input_->multi_token_request_max_tokens,
-                                   model_input_->dp_multi_token_request_total_block_num,
-                                   model_input_->single_token_request_num,
-                                   model_input_->single_token_request_max_tokens,
-                                   model_input_->dp_single_token_request_total_block_num,
-                                   model_input_->dp_max_forwarding_tokens,
-                                   model_input_->total_prefix_len,
-                                   model_input_->dp_multi_token_request_num,
-                                   model_input_->dp_multi_token_request_max_tokens,
-                                   model_input_->dp_single_token_request_num,
-                                   model_input_->dp_single_token_request_max_tokens,
-                                   model_input_->dp_single_token_request_total_block_num,
-                                   model_input_->dp_max_forwarding_tokens,
-                                   model_input_->dp_total_prefix_len};
+  attn_ctx_.forward_shape.shape = {
+      model_input_->multi_token_request_num,          // request num use flash_attention kernel
+      model_input_->multi_token_request_max_tokens,   // max request tokens of request that use flash_attention kernel
+      model_input_->flash_input.kv_cache_block_num,   // total kv cache block num that use flash_attention kernel
+      model_input_->single_token_request_num,         // request num use page_attention kernel
+      model_input_->single_token_request_max_tokens,  // max request tokens of request that use page_attention kernel
+      model_input_->page_single_input.kv_cache_block_num +
+          model_input_->page_dual_input.kv_cache_block_num,  // total kv cache block num that use page_attention kernel
+      model_input_->dp_max_forwarding_tokens,                // used for blocked_prefill
+      model_input_->total_prefix_len,
+      // new for dp
+      model_input_->dp_multi_token_request_num, model_input_->dp_multi_token_request_max_tokens,
+      model_input_->dp_single_token_request_num, model_input_->dp_single_token_request_max_tokens,
+      model_input_->dp_single_token_request_total_block_num, model_input_->dp_max_forwarding_tokens,
+      model_input_->dp_total_prefix_len};
 #ifdef ENABLE_ACL
   attn_ctx_.forward_shape.shape = {
       std::max(model_input_->multi_token_request_num, model_input_->single_token_request_num),
       std::max(model_input_->multi_token_request_max_tokens, model_input_->single_token_request_max_tokens),
-      static_cast<size_t>(model_input_->dp_kv_cache_offset_list.back())};
+      model_input_->page_single_input.kv_cache_block_num + model_input_->page_dual_input.kv_cache_block_num +
+          model_input_->flash_input.kv_cache_block_num};
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
   ((Tensor)attn_ctx_.flag_tensor).GetPtr<bool>()[0] = model_input_->use_cache;

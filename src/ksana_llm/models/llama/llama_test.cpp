@@ -257,7 +257,6 @@ class LlamaTest : public testing::Test {
     std::vector<ForwardRequest> prompt_probs_forward_reqs = {forward, forward};
     ModelInput model_input(model_config, 0, context_);
     model_input.ParseFromRequests(prompt_probs_forward_reqs);
-    EXPECT_TRUE(model_input.use_logits_custom_length);
     std::vector<uint64_t> result(model_input.logits_idx_uint64_tensor.GetElementNumber());
     std::vector<uint64_t> dst = {0, 1, 2, 3, 4, 9, 10, 11, 12, 13};
     Memcpy(result.data(), model_input.logits_idx_uint64_tensor.GetPtr<void>(), result.size() * sizeof(uint64_t),
@@ -266,7 +265,6 @@ class LlamaTest : public testing::Test {
     for (size_t i = 0; i < result.size(); i++) {
       EXPECT_EQ(result[i], dst[i]);
     }
-    EXPECT_TRUE(model_input.use_logits_custom_length);
     EXPECT_TRUE(llama->Forward(schedule_id, llama_weight, prompt_probs_forward_reqs, false).OK());
 #else
     // NOTE(karlluo): ACL inference is slower than CUDA

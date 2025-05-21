@@ -48,7 +48,7 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   int max_tokens = input_tensors[15].shape[9];
   int batch_size = input_tensors[15].shape[8];
   int layer_block_num = input_tensors[15].shape[2];
-  int total_tokens = input_tensors[0].shape[0] - input_tensors[15].shape[10];
+  int total_tokens = input_tensors[22].shape[0];
   bool use_cache = input_tensors[18].GetPtr<bool>()[0];
 
   void** k_list = (input_tensors[2].GetPtr<void*>()) + this->layer_index_ * layer_block_num * 2;

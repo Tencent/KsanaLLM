@@ -40,20 +40,20 @@ TEST_F(LlamaNvidiaFlashMlaTestSuit, FlashMlaKernelTest) {
   // 判断GPU是否是90以及以上的显卡
   cudaDeviceProp prop;
   cudaGetDeviceProperties(&prop, 0);  // 获取设备0的属性
-  
+
   int major = prop.major;
   int minor = prop.minor;
-  
+
   std::cout << "当前GPU计算能力: " << major << "." << minor << std::endl;
   std::cout << "设备名称: " << prop.name << std::endl;
-  
+
   if (major >= 9) {
     std::cout << "当前GPU是90或以上的显卡，支持Flash MLA操作" << std::endl;
   } else {
     std::cout << "当前GPU不是90或以上的显卡，可能不支持Flash MLA操作" << std::endl;
     GTEST_SKIP() << "跳过测试，因为当前GPU计算能力低于9.0";
   }
-  
+
   int batch = 3;
   int num_heads = 16;
   int kv_lora_rank = 512;
@@ -73,9 +73,9 @@ TEST_F(LlamaNvidiaFlashMlaTestSuit, FlashMlaKernelTest) {
 
   // detail see ApplyWorkspaceBuffer
   void* workspace = CreateFlashMlaTensor<float>({4096});
-
-  InvokeFlashMla<half>(reinterpret_cast<half*>(q), reinterpret_cast<half*>(k_buffer), v_buffer, sm_scale, req_to_token,
-                       b_seqlen, nullptr, nullptr, workspace, attn_out, batch, num_heads, kv_lora_rank,
+  constexpr int q_seq_len = 1;
+  InvokeFlashMla<half>(reinterpret_cast<half*>(q), reinterpret_cast<half*>(k_buffer), v_buffer, q_seq_len, sm_scale,
+                       req_to_token, b_seqlen, nullptr, nullptr, workspace, attn_out, batch, num_heads, kv_lora_rank,
                        qk_rope_head_dim, page_size, max_blocks_per_seq, 0, block_num, stream);
 }
 

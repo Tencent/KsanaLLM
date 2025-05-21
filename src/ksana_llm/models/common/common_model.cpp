@@ -195,7 +195,7 @@ Status CommonModel<T>::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingCon
     STATUS_CHECK_RETURN(emb_lookup_layer_->Forward(
         {forwarding_context.model_input_->input_ids, forwarding_context.model_input_->input_offset_uint64_tensor,
          forwarding_context.model_input_->input_prefix_uint64_tensor, embedding_weight,
-         forwarding_context.model_input_->dp_rotary_embedding_pos},
+         forwarding_context.model_input_->flash_input.rotary_embedding_pos},
         residual_buffer));
   } else {
     STATUS_CHECK_RETURN(emb_lookup_layer_->Forward(

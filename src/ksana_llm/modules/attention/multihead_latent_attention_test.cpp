@@ -88,23 +88,20 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     forwarding_context_->attn_ctx_.forward_shape.shape = {
         forwarding_context_->model_input_->multi_token_request_num,
         forwarding_context_->model_input_->multi_token_request_max_tokens,
-        forwarding_context_->model_input_->dp_multi_token_request_total_block_num,
+        forwarding_context_->model_input_->flash_input.kv_cache_block_num,
         forwarding_context_->model_input_->single_token_request_num,
         forwarding_context_->model_input_->single_token_request_max_tokens,
-        forwarding_context_->model_input_->dp_single_token_request_total_block_num,
+        forwarding_context_->model_input_->page_single_input.kv_cache_block_num +
+            forwarding_context_->model_input_->page_dual_input.kv_cache_block_num,
         forwarding_context_->model_input_->dp_max_forwarding_tokens,
         forwarding_context_->model_input_->total_prefix_len,
         forwarding_context_->model_input_->dp_multi_token_request_num,
         forwarding_context_->model_input_->dp_multi_token_request_max_tokens,
         forwarding_context_->model_input_->dp_single_token_request_num,
         forwarding_context_->model_input_->dp_single_token_request_max_tokens,
-        forwarding_context_->model_input_->dp_single_token_request_total_block_num
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-        ,
+        forwarding_context_->model_input_->dp_single_token_request_total_block_num,
         forwarding_context_->model_input_->dp_max_forwarding_tokens,
-        forwarding_context_->model_input_->dp_total_prefix_len
-#endif
-    };
+        forwarding_context_->model_input_->dp_total_prefix_len};
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
     CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_->buffers_->shared_buffer);

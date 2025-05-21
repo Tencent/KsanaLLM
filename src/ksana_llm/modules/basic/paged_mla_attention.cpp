@@ -78,30 +78,25 @@ PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, Ab
 }
 
 template <typename T>
-Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
-                                     std::shared_ptr<ModelInput>& model_input,
+Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, ModelInput::input_info& page_input,
                                      std::vector<Tensor>& hidden_buffer_tensors_1, Tensor& kv_cache_buffer_tensor,
                                      const AttentionForwardContext& attn_ctx, Tensor& paged_buffer_tensors,
                                      Tensor& decode_q_buffer_tensor, Tensor& q_rope_buffer_tensor,
                                      Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
   STATUS_CHECK_RETURN(paged_mla_attention_layer_->Forward({hidden_buffer_tensors_0[0],
-                                                           model_input->dp_input_length_int32_tensor,
-                                                           model_input->dp_kv_list,
-                                                           model_input->dp_kv_cache_offset_tensor,
-                                                           model_input->dp_rotary_embedding_pos,
-                                                           model_input->dp_rotary_embedding_mask,
+                                                           page_input.input_length,
+                                                           page_input.kv_list,
+                                                           page_input.kv_cache_offset,
+                                                           page_input.rotary_embedding_pos,
+                                                           page_input.rotary_embedding_mask,
                                                            kv_cache_buffer_tensor,
                                                            attn_ctx.forward_shape,
                                                            paged_buffer_tensors,   /* workspace */
                                                            query_layernorm_weight, /* for use_qk_norm */
-                                                           key_layernorm_weight    /* for use_qk_norm */
-#ifdef ENABLE_FLASH_ATTN_WITH_CACHE
-                                                           ,
-                                                           model_input->dp_layer_kv_cache_ptr_tensor,
-                                                           model_input->dp_single_token_request_block_table
-#endif
-                                                           ,
+                                                           key_layernorm_weight,   /* for use_qk_norm */
+                                                           page_input.layer_kv_cache_ptr,
+                                                           page_input.block_table,
                                                            decode_q_buffer_tensor,
                                                            q_rope_buffer_tensor,
                                                            kv_buffer_tensor,
@@ -111,10 +106,12 @@ Status PagedMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                                            attn_o_proj_weight_,
                                                            attn_w_q_uk_weight_,
                                                            attn_w_uv_o_weight_,
-                                                           model_input->tile_scheduler_metadata_tensor,
-                                                           model_input->num_splits_tensor,
+                                                           page_input.tile_scheduler_metadata,
+                                                           page_input.num_splits,
+                                                           page_input.metadata,
                                                            attn_w_uv_weight_},
                                                           hidden_buffer_tensors_1));
+
   return Status();
 }
 
