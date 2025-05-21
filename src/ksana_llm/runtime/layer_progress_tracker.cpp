@@ -4,13 +4,24 @@
 
 #include "ksana_llm/runtime/layer_progress_tracker.h"
 
+#include <string.h>
+
 namespace ksana_llm {
+
+// The current LayerProgressTracker may cause deadlocks. It will be temporarily disabled via an environment variable
+// until the bug is resolved in a subsequent update.
+const char* const enable_tracker_env = std::getenv("ENABLE_LAYER_TRACKER");
+const bool kEnableTracker = (enable_tracker_env != nullptr && strcmp(enable_tracker_env, "1") == 0);
 
 LayerProgressTracker::LayerProgressTracker() : monitor_thread_running_(false) {}
 
 LayerProgressTracker::~LayerProgressTracker() { Cleanup(); }
 
 void LayerProgressTracker::Initialize(int max_devices, int max_layers) {
+  if (!kEnableTracker) {
+    return;
+  }
+
   Cleanup();
   std::lock_guard<std::mutex> lock(mutex_);
 
@@ -36,6 +47,10 @@ void LayerProgressTracker::Initialize(int max_devices, int max_layers) {
 }
 
 void LayerProgressTracker::Cleanup() {
+  if (!kEnableTracker) {
+    return;
+  }
+
   // 先停止监控线程，避免死锁
   if (monitor_thread_running_) {
     monitor_thread_running_ = false;  // 这是一个简单的布尔值赋值，是原子操作
@@ -60,11 +75,19 @@ void LayerProgressTracker::Cleanup() {
 }
 
 void LayerProgressTracker::RegisterCallback(LayerProgressCallback callback) {
+  if (!kEnableTracker) {
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
   callbacks_.push_back(callback);
 }
 
 void LayerProgressTracker::RecordLayerProgress(int device_id, int layer_index, Stream& stream) {
+  if (!kEnableTracker) {
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto key = std::make_pair(device_id, layer_index);
@@ -80,12 +103,20 @@ void LayerProgressTracker::RecordLayerProgress(int device_id, int layer_index, S
 }
 
 int LayerProgressTracker::GetLayerProgress(int device_id) {
+  if (!kEnableTracker) {
+    return 0;
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
   return GetLayerProgressNoLock(device_id);
 }
 
 // 内部辅助函数，不获取锁，用于在已持有锁的情况下获取层进度
 int LayerProgressTracker::GetLayerProgressNoLock(int device_id) const {
+  if (!kEnableTracker) {
+    return 0;
+  }
+
   auto it = device_layer_progress_.find(device_id);
   if (it != device_layer_progress_.end()) {
     return it->second;
@@ -94,6 +125,10 @@ int LayerProgressTracker::GetLayerProgressNoLock(int device_id) const {
 }
 
 void LayerProgressTracker::MonitorEvents() {
+  if (!kEnableTracker) {
+    return;
+  }
+
   while (monitor_thread_running_) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -153,6 +188,10 @@ void LayerProgressTracker::MonitorEvents() {
 }
 
 void LayerProgressTracker::ResetState() {
+  if (!kEnableTracker) {
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
 
   // 清除所有设备的层进度记录

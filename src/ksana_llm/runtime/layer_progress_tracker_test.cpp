@@ -57,6 +57,8 @@ TEST_F(LayerProgressTrackerTest, InitializeAndCleanup) {
 
 // 测试注册回调函数
 TEST_F(LayerProgressTrackerTest, RegisterCallback) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 10);
 
@@ -93,6 +95,8 @@ TEST_F(LayerProgressTrackerTest, RegisterCallback) {
 
 // 测试记录层进度和获取层进度
 TEST_F(LayerProgressTrackerTest, RecordAndGetLayerProgress) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 10);
 
@@ -127,6 +131,8 @@ TEST_F(LayerProgressTrackerTest, RecordAndGetLayerProgress) {
 
 // 测试重置状态
 TEST_F(LayerProgressTrackerTest, ResetState) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 10);
 
@@ -160,6 +166,8 @@ TEST_F(LayerProgressTrackerTest, ResetState) {
 
 // 测试多个设备和层的情况
 TEST_F(LayerProgressTrackerTest, MultipleDevicesAndLayers) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 20);
 
@@ -196,6 +204,8 @@ TEST_F(LayerProgressTrackerTest, MultipleDevicesAndLayers) {
 
 // 测试优化后的 MonitorEvents 函数（只查询下一层）
 TEST_F(LayerProgressTrackerTest, OptimizedMonitorEvents) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 10);
 
@@ -261,6 +271,8 @@ TEST_F(LayerProgressTrackerTest, OptimizedMonitorEvents) {
 
 // 测试 GetLayerProgressNoLock 函数
 TEST_F(LayerProgressTrackerTest, GetLayerProgressNoLock) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 10);
 
@@ -288,6 +300,8 @@ TEST_F(LayerProgressTrackerTest, GetLayerProgressNoLock) {
 
 // 测试并发情况下的行为
 TEST_F(LayerProgressTrackerTest, ConcurrentAccess) {
+  GTEST_SKIP();
+
   ksana::LayerProgressTracker tracker;
   tracker.Initialize(2, 20);
 
