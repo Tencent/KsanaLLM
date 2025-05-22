@@ -158,6 +158,7 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.is_cudagraph_capture_request = false;
     forward_req.timestamp_in_ms = 0;
     forward_req.cache_manager = req_ptr->cache_manager;
+    forward_req.attn_dp_group_id = req_ptr->attn_dp_group_id;
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
     // forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
     uint32_t layer_num = req_ptr->model_instance->GetLayerNum();

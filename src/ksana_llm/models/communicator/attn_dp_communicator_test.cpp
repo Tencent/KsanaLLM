@@ -104,6 +104,7 @@ class AttnDpCommunicatorTest : public testing::Test {
     // dp0: prefill range [0, 8), decode range [10, 12)
     // dp1: prefill range [8, 10), decode range [12, 16)
     std::vector<int> dp_token_offset = {0, 8, 10, 12, 8, 10, 12, 16};
+    std::vector<int> dp_token_gather_offset = {0, 8, 8, 10, 10, 12, 12, 16};
 
     for (size_t device_id = 0; device_id < tp_size; ++device_id) {
       CUDA_CHECK(cudaSetDevice(device_id));
@@ -138,6 +139,7 @@ class AttnDpCommunicatorTest : public testing::Test {
       forwarding_context.model_input_->attn_dp_group_id_ = device_id / each_attn_dp_group_size;
       forwarding_context.model_input_->attn_dp_group_size_ = attn_data_parallel_size;
       forwarding_context.model_input_->attn_dp_group_offsets_ = dp_token_offset;
+      forwarding_context.model_input_->attn_dp_group_gather_offsets_ = dp_token_gather_offset;
       forwarding_context.perf_profiler_ = &perf_profiler;
 
       std::shared_ptr<AttnDpCommunicator<T>> attn_dp_communicator = std::make_shared<AttnDpCommunicator<T>>();
@@ -206,7 +208,7 @@ class AttnDpCommunicatorTest : public testing::Test {
   void RunReorderOutputThread(const size_t device_id, const size_t tp_size, const size_t attn_dp_size,
                               const int group_size, Tensor* reduce_buffer_tensors, Tensor* hidden_buffer_tensors,
                               Tensor* dp_input_buffer_tensors, size_t* dp_token_num, int* dp_token_offset,
-                              bool is_perf_test) {
+                              int* dp_token_gather_offset, bool is_perf_test) {
     CUDA_CHECK(cudaSetDevice(device_id));
     for (size_t i = 0; i < tp_size; i++) {
       if (i != device_id) {
@@ -232,10 +234,15 @@ class AttnDpCommunicatorTest : public testing::Test {
 
     std::vector<int> dp_token_offset_vec(attn_dp_size * 4, 0);
     memcpy(dp_token_offset_vec.data(), dp_token_offset, dp_token_offset_vec.size() * sizeof(int));
+
+    std::vector<int> dp_token_gather_offset_vec(attn_dp_size * 4, 0);
+    memcpy(dp_token_gather_offset_vec.data(), dp_token_gather_offset, dp_token_gather_offset_vec.size() * sizeof(int));
+
     size_t each_attn_dp_group_size = tp_size / attn_dp_size;
     forwarding_context.model_input_->attn_dp_group_id_ = device_id / group_size;
     forwarding_context.model_input_->attn_dp_group_size_ = attn_dp_size;
     forwarding_context.model_input_->attn_dp_group_offsets_ = dp_token_offset_vec;
+    forwarding_context.model_input_->attn_dp_group_gather_offsets_ = dp_token_gather_offset_vec;
     forwarding_context.perf_profiler_ = &perf_profiler;
     forwarding_context.rank_ = device_id;
 
@@ -297,13 +304,12 @@ class AttnDpCommunicatorTest : public testing::Test {
     }
 
     std::vector<int> dp_token_offset = {0, 8, 10, 12, 8, 10, 12, 16};
+    std::vector<int> dp_token_gather_offset = {0, 8, 8, 10, 10, 12, 12, 16};
     std::vector<size_t> dp_token_num = {10, 6};
     std::vector<std::shared_ptr<std::thread>> run_threads;
     size_t each_attn_dp_group_size = tp_size / attn_data_parallel_size;
 
     for (size_t device_id = 0; device_id < tp_size; ++device_id) {
-      size_t attn_dp_group_id = device_id / each_attn_dp_group_size;
-
       CUDA_CHECK(cudaSetDevice(device_id));
       std::vector<Tensor> dp_input_buffer_tensors_device;
       std::vector<Tensor> hidden_buffer_tensors_device;
@@ -333,11 +339,11 @@ class AttnDpCommunicatorTest : public testing::Test {
     }
 
     for (size_t device_id = 0; device_id < tp_size; ++device_id) {
-      run_threads.emplace_back(std::shared_ptr<std::thread>(
-          new std::thread(&AttnDpCommunicatorTest::RunReorderOutputThread<T>, this, device_id, tp_size,
-                          attn_data_parallel_size, each_attn_dp_group_size, reduce_buffer_tensors[device_id].data(),
-                          hidden_buffer_tensors[device_id].data(), dp_input_buffer_tensors[device_id].data(),
-                          dp_token_num.data(), dp_token_offset.data(), /*is perf test*/ false)));
+      run_threads.emplace_back(std::shared_ptr<std::thread>(new std::thread(
+          &AttnDpCommunicatorTest::RunReorderOutputThread<T>, this, device_id, tp_size, attn_data_parallel_size,
+          each_attn_dp_group_size, reduce_buffer_tensors[device_id].data(), hidden_buffer_tensors[device_id].data(),
+          dp_input_buffer_tensors[device_id].data(), dp_token_num.data(), dp_token_offset.data(),
+          dp_token_gather_offset.data(), /*is perf test*/ false)));
     }
     for (size_t device_id = 0; device_id < tp_size; ++device_id) {
       run_threads[device_id]->join();

@@ -142,7 +142,7 @@ template <int ngpus, bool is_start, bool need_fence = false>
 DINLINE void multi_gpu_barrier(const RankSignals& sg, Signal* self_sg, int rank, uint32_t root_rank) {
   if constexpr (!is_start) __syncthreads();
   static_assert(!(is_start && need_fence));  // 开始屏障不应该需要内存屏障。
-  if ((threadIdx.x + root_rank) < ngpus) {
+  if ((threadIdx.x + root_rank) < (ngpus + root_rank)) {
     // Increment the counter. Technically we only need one counter, but we use
     // multiple per block to eliminate the need to share the counter via smem.
     auto val = self_sg->self_counter[blockIdx.x][threadIdx.x + root_rank] += 1;

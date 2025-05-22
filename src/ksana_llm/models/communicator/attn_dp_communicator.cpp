@@ -25,7 +25,7 @@ Status AttnDpCommunicator<T>::PrepareInput(std::vector<Tensor>& dp_input_buffer_
     int decode_end = dp_token_offset[dp_group_id * 4 + 3];
     if (prefill_beg != prefill_end) {
       MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>(),
-                  hidden_buffer_tensors_0[0].GetPtr<void>() + prefill_beg * token_hidden_stat_bytes,
+                  hidden_buffer_tensors_0[0].GetPtr<void>() + (prefill_beg * token_hidden_stat_bytes),
                   (prefill_end - prefill_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
                   forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
     }
@@ -65,23 +65,31 @@ Status AttnDpCommunicator<T>::ReorderOutput(std::vector<Tensor>& reduce_buffer_t
     // Restore memory layout.
     // Note: Here should restore data of all dp groups.
     for (int dp_group_id = 0; dp_group_id < forwarding_context.model_input_->attn_dp_group_size_; ++dp_group_id) {
-      std::vector<int> dp_token_offset = forwarding_context.model_input_->attn_dp_group_offsets_;
       int total_token_num = hidden_buffer_tensors_0[0].shape[0];
       size_t token_hidden_stat_bytes = hidden_buffer_tensors_0[0].GetTotalBytes() / total_token_num;
+
+      std::vector<int> dp_token_offset = forwarding_context.model_input_->attn_dp_group_offsets_;
       int prefill_beg = dp_token_offset[dp_group_id * 4];
       int prefill_end = dp_token_offset[dp_group_id * 4 + 1];
       int decode_beg = dp_token_offset[dp_group_id * 4 + 2];
       int decode_end = dp_token_offset[dp_group_id * 4 + 3];
+
+      std::vector<int> dp_token_gather_offset = forwarding_context.model_input_->attn_dp_group_gather_offsets_;
+      int gather_prefill_beg = dp_token_gather_offset[dp_group_id * 4];
+      int gather_prefill_end = dp_token_gather_offset[dp_group_id * 4 + 1];
+      int gather_decode_beg = dp_token_gather_offset[dp_group_id * 4 + 2];
+      int gather_decode_end = dp_token_gather_offset[dp_group_id * 4 + 3];
+
       if (prefill_beg != prefill_end) {
-        MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + prefill_beg * token_hidden_stat_bytes,
-                    hidden_buffer_tensors_0[0].GetPtr<void>(), (prefill_end - prefill_beg) * token_hidden_stat_bytes,
-                    MEMCPY_DEVICE_TO_DEVICE,
+        MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + (prefill_beg * token_hidden_stat_bytes),
+                    hidden_buffer_tensors_0[0].GetPtr<void>() + (gather_prefill_beg * token_hidden_stat_bytes),
+                    (gather_prefill_end - gather_prefill_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
                     forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
       }
       if (decode_beg != decode_end) {
-        MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + decode_beg * token_hidden_stat_bytes,
-                    hidden_buffer_tensors_0[0].GetPtr<void>() + (prefill_end - prefill_beg) * token_hidden_stat_bytes,
-                    (decode_end - decode_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
+        MemcpyAsync(dp_input_buffer_tensors[0].GetPtr<void>() + (decode_beg * token_hidden_stat_bytes),
+                    hidden_buffer_tensors_0[0].GetPtr<void>() + (gather_decode_beg * token_hidden_stat_bytes),
+                    (gather_decode_end - gather_decode_beg) * token_hidden_stat_bytes, MEMCPY_DEVICE_TO_DEVICE,
                     forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
       }
     }

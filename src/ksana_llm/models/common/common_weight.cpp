@@ -141,7 +141,9 @@ Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vecto
   }
   if (transpose_first) {
     if (tensor_name.find("o_proj") != std::string::npos) {
-      weight_shape[1] /= Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      int attn_group_tp_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      tensor_para_offset = rank_ % attn_group_tp_size;
+      weight_shape[1] /= attn_group_tp_size;
     } else {
       weight_shape[1] /= tensor_para_size_;
     }

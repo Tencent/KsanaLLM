@@ -313,7 +313,7 @@ Status ScheduleOutputParser::DeserializeWorkerInferRequest(
     req->model_instance = GetModelInstance(req->model_name);
 
     // Get cache manager from data hub.
-    req->cache_manager = GetCacheManager(0);
+    req->cache_manager = GetCacheManager(req->attn_dp_group_id);
 
     worker_infer_reqs.push_back(req);
   }

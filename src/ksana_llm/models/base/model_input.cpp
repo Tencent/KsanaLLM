@@ -290,6 +290,20 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareVLInputRefit(forward_reqs);
   PrepareInputRefit(forward_reqs);
 
+  size_t gather_offset = 0;
+  attn_dp_group_gather_offsets_.clear();
+  for (size_t group_id = 0; group_id < attn_dp_group_size_; ++group_id) {
+    size_t prefill_size = attn_dp_group_offsets_[group_id * 4 + 1] - attn_dp_group_offsets_[group_id * 4];
+    size_t decode_size = attn_dp_group_offsets_[group_id * 4 + 3] - attn_dp_group_offsets_[group_id * 4 + 2];
+
+    attn_dp_group_gather_offsets_.push_back(gather_offset);
+    gather_offset += prefill_size;
+    attn_dp_group_gather_offsets_.push_back(gather_offset);
+    attn_dp_group_gather_offsets_.push_back(gather_offset);
+    gather_offset += decode_size;
+    attn_dp_group_gather_offsets_.push_back(gather_offset);
+  }
+
   PrepareVLRequest(forward_reqs);
   PrepareNetxnGatherIdx(forward_reqs, run_mode);
 
