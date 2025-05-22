@@ -488,8 +488,7 @@ TEST_F(KernelWrapperTest, InvokeFusedMoeTest) {
           int n = inter_size * 2;
           {
             CudaEventTimer fused_moe_1("First PerTokenGroupQuantFP8", stream, cal_per_token_group_quant1);
-            Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<half>(hidden_states, a1_q, a1_scale, m,
-                                                                                       k, false, stream);
+            InvokePerTokenGroupQuantFp8E4m3<half>(hidden_states, a1_q, a1_scale, m, k, false, stream);
           }
           if (m < config.at("block_size_m")) {
             max_num_tokens_padded = std::min(max_num_tokens_padded, num_tokens * topk * config.at("block_size_m"));
@@ -524,8 +523,7 @@ TEST_F(KernelWrapperTest, InvokeFusedMoeTest) {
           int n = hidden_size;
           {
             CudaEventTimer fused_moe_2("Second PerTokenGroupQuantFP8", stream, cal_per_token_group_quant2);
-            Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<half>(intermediate_cache2, a2_q,
-                                                                                       a2_scale, m, k, false, stream);
+            InvokePerTokenGroupQuantFp8E4m3<half>(intermediate_cache2, a2_q, a2_scale, m, k, false, stream);
           }
           if (m < config.at("block_size_m")) {
             max_num_tokens_padded = std::min(max_num_tokens_padded, num_tokens * 1 * config.at("block_size_m"));

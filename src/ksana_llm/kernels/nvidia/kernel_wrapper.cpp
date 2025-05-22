@@ -40,6 +40,7 @@
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/paged_attention.h"
 #include "csrc/kernels/nvidia/permute/permute.h"
+#include "csrc/kernels/nvidia/per_token_group_quant/per_token_group_quant_8bit.h"
 #include "csrc/kernels/nvidia/samplers/greedy.h"
 #include "csrc/utils/nvidia/cuda_fp8_utils.h"
 
@@ -1626,9 +1627,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
       void* a_q = workspace;
       float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                     kv_lora_rank, true, stream);
-
+      InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, kv_lora_rank, true, stream);
       float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
       InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
                                 num_heads * qk_nope_head_dim, stream);
@@ -1834,8 +1833,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
           SCALAR_T* a = static_cast<SCALAR_T*>(prefix_kv_buffer);
           void* a_q = workspace;
           float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_prefix_len * kv_lora_rank);
-          Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_prefix_len,
-                                                                                         kv_lora_rank, true, stream);
+          InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_prefix_len, kv_lora_rank, true, stream);
 
           float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
           InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, prefix_k_up_buffer, total_prefix_len,
@@ -1985,8 +1983,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
       void* a_q = workspace;
       float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-          a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+      InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
       float* b_scale = static_cast<float*>(o_weight_scale);
       InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, out, total_tokens, num_heads * v_head_dim, o_proj_dim,
                                 stream);
@@ -2076,8 +2073,7 @@ void InvokeMlaPagedAttention(
       SCALAR_T* a = static_cast<SCALAR_T*>(compressed_kv_ptr);
       void* a_q = workspace;
       float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                     kv_lora_rank, true, stream);
+      InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, kv_lora_rank, true, stream);
 
       float* b_scale = static_cast<float*>(kv_b_nope_weight_scale);
       InvokeBlockGemm<SCALAR_T>(a_q, a_s, kv_b_nope_proj_weight, b_scale, hidden_buffer_0, total_tokens, kv_lora_rank,
@@ -2112,8 +2108,7 @@ void InvokeMlaPagedAttention(
       void* a_q = workspace;
       float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * kv_lora_rank);
       // TODO(winminkong): 两个矩阵乘的输入一致，应该可以只求一次input_scale, 后期验证后改成只求一次
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(a, a_q, a_s, total_tokens,
-                                                                                     kv_lora_rank, true, stream);
+      InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, kv_lora_rank, true, stream);
       float* b_scale = static_cast<float*>(v_head_weight_scale);
       InvokeBlockGemm<SCALAR_T>(a_q, a_s, v_head_proj_weight, b_scale, output_ptr, total_tokens, kv_lora_rank,
                                 num_heads * v_head_dim, stream);
@@ -2271,8 +2266,7 @@ void InvokeMlaPagedAttention(
       SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
       void* a_q = workspace;
       float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-          a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+      InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
       float* b_scale = static_cast<float*>(o_weight_scale);
       InvokeBlockGemm<SCALAR_T>(a_q, a_s, o_proj_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
                                 o_proj_dim, stream);
@@ -2468,8 +2462,7 @@ void InvokeAbsorbMlaPagedAttention(
         SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
         void* a_q = workspace;
         float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-        Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-            a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+        InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
         float* b_scale = static_cast<float*>(o_weight_scale);
         InvokeBlockGemm<SCALAR_T>(a_q, a_s, w_o_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
                                   w_uv_o_dim, stream);
@@ -2502,8 +2495,7 @@ void InvokeAbsorbMlaPagedAttention(
     SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
     void* a_q = workspace;
     float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * kv_lora_rank);
-    Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-        a, a_q, a_s, total_tokens, num_heads * kv_lora_rank, true, stream);
+    InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(a, a_q, a_s, total_tokens, num_heads * kv_lora_rank, true, stream);
     float* b_scale = static_cast<float*>(w_uv_o_weight_scale);
     InvokeBlockGemm<SCALAR_T>(a_q, a_s, w_uv_o_weight, b_scale, output_ptr, total_tokens, num_heads * kv_lora_rank,
                               w_uv_o_dim, stream);
@@ -2741,8 +2733,7 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
     } else if (compute_dtype == DataType::TYPE_BLOCK_FP8_E4M3 && !has_zp) {  // TODO(jinxcwu) 目前只支持无zp的gptq
       // https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L688
       // TODO(zakwang) :这里有个假定,即 block_shape 不为 None
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_scale, chunk_num_tokens, k,
-                                                                              false, stream);
+      InvokePerTokenGroupQuantFp8E4m3<T>(a, a_q, a_scale, chunk_num_tokens, k, false, stream);
       DequantInt4Fp8(stream, dequant_workspace, b, (size_t)num_experts * n * k / 2);
       Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeGptqInt4Fp8Kernel<T>(
           a_q, dequant_workspace, c, a_scale, b_scale, topk_weights, sorted_token_ids, expert_ids,
@@ -2760,8 +2751,7 @@ void InvokeFusedMoeKernelFunc(void* a, void* b, void* c, void* a_q, void* a_scal
     if (compute_dtype == DataType::TYPE_BLOCK_FP8_E4M3) {
       // https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L688
       // TODO(zakwang) :这里有个假定,即 block_shape 不为 None
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_scale, chunk_num_tokens, k,
-                                                                              false, stream);
+      InvokePerTokenGroupQuantFp8E4m3<T>(a, a_q, a_scale, chunk_num_tokens, k, false, stream);
       a = a_q;
     }
     // A [m, k]
@@ -3121,4 +3111,26 @@ DEQUANTIZE_FP8_E4M3_BLOCKWISE(float);
 DEQUANTIZE_FP8_E4M3_BLOCKWISE(__nv_bfloat16);
 #  endif
 #endif
+
+template <typename T>
+void InvokePerTokenGroupQuantFp8E4m3(void* input, void* output_q, void* output_s, int m, int n, bool is_column_major,
+                                     cudaStream_t stream, int64_t group_size, float eps, float min_fp8, float max_fp8) {
+#ifdef ENABLE_FP8
+  llm_kernels::nvidia::per_token_group_quant_fp8<T>(input, output_q, output_s, m, n, group_size, is_column_major,
+                                                    stream, eps, min_fp8, max_fp8);
+#else
+  KLLM_THROW("FP8 is not supported in this build. Please enable FP8 support.");
+#endif
+}
+#define INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(T)                                                                   \
+  template void InvokePerTokenGroupQuantFp8E4m3<T>(void* input, void* output_q, void* output_s, int m, int n,     \
+                                                   bool is_column_major, cudaStream_t stream, int64_t group_size, \
+                                                   float eps, float min_fp8, float max_fp8);
+INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(float);
+INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(__nv_bfloat16);
+#endif
+#undef INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3
+
 }  // namespace ksana_llm

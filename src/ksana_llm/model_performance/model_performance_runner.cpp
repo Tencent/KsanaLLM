@@ -192,7 +192,7 @@ void ModelPerformanceRunner::InitRequests() {
   // random token generater
   static constexpr size_t kVocabSize = 10000;
   std::random_device rd;
-  std::mt19937 gen(rd());
+  std::mt19937 gen(42);
   std::uniform_int_distribution<> dis(0, kVocabSize);
 
   size_t total_req_num = single_token_request_num_ + multi_token_request_num_;
@@ -257,8 +257,9 @@ void ModelPerformanceRunner::CheckRequests() {
                        fmt::format("max_batch_size {} should not less than number of requests {}",
                                    batch_scheduler_config.max_batch_size, forward_reqs_.size()));
   size_t step_tokens =
-      std::accumulate(forward_reqs_.begin(), forward_reqs_.end(), 0,
-                      [](int acc, const ForwardRequest& req) { return acc + req.forwarding_tokens->size(); });
+      std::accumulate(forward_reqs_.begin(), forward_reqs_.end(), size_t{0}, [](size_t acc, const ForwardRequest& req) {
+        return acc + (req.infer_stage == InferStage::STAGE_CONTEXT ? req.forwarding_tokens->size() : 1);
+      });
   KLLM_CHECK_WITH_INFO(batch_scheduler_config.max_step_token_num >= step_tokens,
                        fmt::format("max_step_token_num {} should not less than step_tokens {}",
                                    batch_scheduler_config.max_step_token_num, step_tokens));

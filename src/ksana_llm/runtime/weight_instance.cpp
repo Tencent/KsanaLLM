@@ -303,7 +303,7 @@ void WeightInstance::LoadWeights() {
 }
 
 void WeightInstance::ProcessWeights() {
-  auto start_time = std::chrono::high_resolution_clock::now();
+  const auto start_time = std::chrono::high_resolution_clock::now();
   std::vector<std::future<void>> process_weight_tasks;
   for (int worker_id = 0; worker_id < context_->GetTensorParallelSize(); ++worker_id) {
     process_weight_tasks.push_back(loader_weight_threadpool_->Submit([worker_id, this]() {

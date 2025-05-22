@@ -46,8 +46,7 @@ Status BlockwiseMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors
   void* cutlass_buffer = a_s + m * DivRoundUp(k, block_size_) * GetTypeSize(TYPE_FP32);
   size_t cutlass_buffer_size = m * k * GetTypeSize(TYPE_FP8_E4M3);
 
-  Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(a, a_q, a_s, m, k, true,
-                                                                          context_->GetComputeStreams()[rank_].Get());
+  InvokePerTokenGroupQuantFp8E4m3<T>(a, a_q, a_s, m, k, true, context_->GetComputeStreams()[rank_].Get(), block_size_);
 
   void* b = input_tensors[1].GetPtr<void>();
   float* b_scale = static_cast<float*>(input_tensors[1].weight_scales->GetPtr<void>());

@@ -273,7 +273,6 @@ void ScaledQuantizeFp8E4m3(T* x, void* output, float* scale, std::vector<size_t>
 template <typename T>
 void DequantFp8E4m3BlockWise(const void* d_data, const void* d_s, void* d_output, int m, int n, int block_size,
                              cudaStream_t& stream);
-
 #endif
 
 size_t InvokeGetCublasWorkspaceSize();
@@ -362,5 +361,10 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                     void* intermediate_cache2, void* intermediate_cache3, void* fused_id_buffer, int num_tokens,
                     int num_experts, int hidden_size, int inter_size, void* dequant_workspace, int rank,
                     cudaStream_t stream);
+
+template <typename T>
+void InvokePerTokenGroupQuantFp8E4m3(void* input, void* output_q, void* output_s, int m, int n, bool is_column_major,
+                                     cudaStream_t stream, int64_t group_size = 128, float eps = 1e-10,
+                                     float min_fp8 = -448.0, float max_fp8 = 448.0);
 
 }  // namespace ksana_llm

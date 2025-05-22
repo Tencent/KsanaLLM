@@ -160,13 +160,13 @@ CUresult TritonWrapper::LoadTritonKernelFromFile(const std::string& file_path,
 void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void* args[],
                                        const std::unordered_map<std::string, std::string>& map, size_t grid_x,
                                        size_t grid_y, size_t grid_z, cudaStream_t stream) {
-  auto kernel_name = ConstructKernelName(kernel_base_name, map);
+  const auto kernel_name = ConstructKernelName(kernel_base_name, map);
   if (!kernel_name) {
     KLLM_THROW(fmt::format("Failed to get kernel file name by kernel name {}.", kernel_base_name));
     return;
   }
 
-  std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, *reinterpret_cast<int64_t*>(stream));
+  const std::string kernel_stream_name = fmt::format("{}_Stream_{}", *kernel_name, *reinterpret_cast<int64_t*>(stream));
   std::shared_ptr<TritonKernel> kernel;
   if (kernel_map_.find(kernel_stream_name) == kernel_map_.end()) {
     std::string config_path = fmt::format("{}/{}.json", kernels_dir_, *kernel_name);
@@ -201,7 +201,7 @@ void TritonWrapper::InvokeTritonKernel(const std::string& kernel_base_name, void
 template <typename T>
 void TritonWrapper::InvokePerTokenGroupQuantFP8(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
                                                 cudaStream_t stream) {
-  std::unordered_map<std::string, std::string> map = {{"compute_type", GetComputeType<T>()},
+  const std::unordered_map<std::string, std::string> map = {{"compute_type", GetComputeType<T>()},
                                                       {"colmajor", ConvertToString(col_major_scale)}};
   size_t grid_x = CeilDiv(static_cast<size_t>(m) * n, 128);
   if (col_major_scale) {

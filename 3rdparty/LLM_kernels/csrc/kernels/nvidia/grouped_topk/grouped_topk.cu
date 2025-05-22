@@ -1,4 +1,5 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
+   Copyright 2025 Sglang Team
  * Adapted from: https://gist.github.com/whitelok/441146ab3d022bcfa74d07a3a58f2012
 
 ==============================================================================*/
@@ -24,8 +25,8 @@ namespace llm_kernels {
 namespace nvidia {
 
 static constexpr int32_t kMaxCandidateExpertNum = 256;
-// NOTE(rockcao): refer to the implementation in sglang: 
-// https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L40
+// Adapted from
+// [Sglang Project] https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L40
 static constexpr int WARP_SIZE = 32;
 static constexpr int WARPS_PER_CTA = 6;
 static constexpr int MAX_VPT = 32;
@@ -282,8 +283,8 @@ __device__ void GetTopKIndices(const float* data, int* indices, int n, int k, in
   indices[k - 1] = heap_indices[0];
 }
 
-
-// NOTE(rockcao): refer to the implementation in sglang: https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L51
+// Adapted from
+// [Sglang Project] https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L51
 // typename T: the type of the compute type in kernel
 // typename Input_T: the type of the input data
 // typename BT: the type of the bias data

@@ -191,8 +191,7 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
     config["block_size_k"] = 128;
     config["group_size_m"] = 1;
     auto quant8_kernel = [&]() {
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<T>(
-          d_a.data_ptr(), d_qa.data_ptr(), d_qa_scale.data_ptr(), m, k, false, stream);
+      InvokePerTokenGroupQuantFp8E4m3<T>(d_a.data_ptr(), d_qa.data_ptr(), d_qa_scale.data_ptr(), m, k, false, stream);
       DequantInt4Fp8(stream, reinterpret_cast<void*>(d_b.data_ptr()), reinterpret_cast<const void*>(d_qb.data_ptr()),
                      (size_t)num_experts * n * k / 2);
       Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeGptqInt4Fp8Kernel<T>(

@@ -38,7 +38,7 @@ Status GetCustomNameList(const std::string& model_path, const std::string& model
   custom_name_list.assign(weight_name_list.begin(), weight_name_list.end());
 
   // Search for the optional_weight_map.json file
-  std::string weight_path = GetWeightMapPath(model_path, model_type, model_file_format);
+  const std::string weight_path = GetWeightMapPath(model_path, model_type, model_file_format);
 
   if (weight_path == "") {
     return Status();

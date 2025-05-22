@@ -49,7 +49,7 @@ std::string InferRequest::PrintKVBlockIds(bool print_details) const {
   std::ostringstream ss;
   ss << ", kv_cache_blocks_size:" << kv_cache_blocks.size() << ", kv_cache_blocks: {";
   for (size_t i = 0; i < kv_cache_blocks.size(); i++) {
-    auto &blocks = kv_cache_blocks[i];
+    const auto &blocks = kv_cache_blocks[i];
     ss << "," << i << "=size(" << kv_cache_blocks[i].size() << ")";
     if (print_details) {
       ss << "{ ";
