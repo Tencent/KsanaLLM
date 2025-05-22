@@ -746,6 +746,10 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
   std::string gidx_name = fmt::format("model.layers.{}.{}.g_idx", layer_idx, needed_slove_weight_name);
   std::string perm_name = fmt::format("model.layers.{}.{}.perm", layer_idx, needed_slove_weight_name);
   std::string weight_name = fmt::format("model.layers.{}.{}.weight", layer_idx, needed_slove_weight_name);
+  if (weights_map_.find(qweight_name) == weights_map_.end() && weights_map_.find(weight_name) == weights_map_.end()) {
+    KLLM_LOG_WARNING << "Process quant weight: " << qweight_name << ", but not found";
+    return Status();
+  }
 #ifdef ENABLE_CUDA
   SetDevice(rank_);
   KLLM_LOG_DEBUG << "Starting bind quant weight " << qweight_name << " on rank: " << rank_;
@@ -1463,7 +1467,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
         std::string w_uk_t_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.w_uk_t.weight";
         weights_map_[w_uk_t_name] = w_uk_t_tensor;
 
-        // Permute dequant_nope_weight_name to w_uv
+        // Permute dequant_vhead_weight_name to w_uv
         std::string w_uv_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.w_uv.weight";
         tensor_manager_->AddWeightTensor(
             w_uv_name, {head_num_tp, weights_map_[dequant_vhead_weight_name].shape[1], v_head_dim}, weight_data_type_);
@@ -1515,7 +1519,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             size_t(weights_map_[dequant_vhead_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_vhead_weight_name);
     }  // end if
-  }    // end for loop
+  }  // end for loop
   return Status();
 }
 #  endif

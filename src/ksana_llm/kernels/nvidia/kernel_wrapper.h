@@ -336,7 +336,7 @@ void InvokeAbsorbMlaPagedAttention(
     void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps, bool use_qk_norm,
     void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
     void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,
-    int max_blocks_per_seq, int q_seq_len, int skiped_decode_q_token, int total_q_len);
+    int max_blocks_per_seq, int q_seq_len, int skiped_decode_q_token, int total_q_len, QuantMode mm_quant_mode);
 
 template <typename T>
 void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,

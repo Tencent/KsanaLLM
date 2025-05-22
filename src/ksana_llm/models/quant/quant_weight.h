@@ -12,6 +12,7 @@
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/asymmetric_gemm/cutlass_preprocessors.h"
 #endif
+#include "ksana_llm/kernels/permute.h"
 
 namespace ksana_llm {
 

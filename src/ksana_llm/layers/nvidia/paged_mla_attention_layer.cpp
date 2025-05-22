@@ -141,7 +141,7 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
         query_norm_weight.GetPtr<void>(), key_norm_weight.GetPtr<void>(), workspace.GetTotalBytes(), this->rank_,
         this->alibi_slopes_, qkv_workspace.GetPtr<void>(), k_cache_ptr, v_cache_ptr, block_table_ptr,
         kv_cache_block_num, max_blocks_per_seq, q_seq_len, skiped_decode_q_token,
-        query.shape[0] - skip_tokens_num - total_tokens);
+        query.shape[0] - skip_tokens_num - total_tokens, this->mm_quant_mode_);
     return Status();
   }
   InvokeMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(

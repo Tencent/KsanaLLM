@@ -19,59 +19,22 @@
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_allocator.h"
+#include "ksana_llm/utils/safetensors_file_tensor_loader_test_helper.h"
 #include "ksana_llm/utils/singleton.h"
 
 using namespace ksana_llm;
 using json = nlohmann::json;
 
-// Create a MockSafeTensorsLoader class to simulate the behavior of SafeTensorsLoader
-class MockSafeTensorsLoader : public BaseFileTensorLoader {
+// Create a MoeMockSafeTensorsLoader class to simulate the behavior of SafeTensorsLoader
+class MoeMockSafeTensorsLoader : public MockSafeTensorsLoader {
  public:
-  explicit MockSafeTensorsLoader(const std::string& file_name, const bool load_bias)
-      : BaseFileTensorLoader(file_name, load_bias) {
+  explicit MoeMockSafeTensorsLoader(const std::string& file_name, const bool load_bias)
+      : MockSafeTensorsLoader(file_name, load_bias) {
     InitMockData();
   }
 
-  ~MockSafeTensorsLoader() {
-    for (auto& [name, ptr] : tensor_ptr_map_) {
-      if (ptr) {
-        free(ptr);
-      }
-    }
-  }
-
-  const std::vector<std::string>& GetTensorNameList() override { return tensor_name_list_; }
-
-  std::tuple<void*, size_t> GetTensor(const std::string& tensor_name) override {
-    if (tensor_ptr_map_.find(tensor_name) == tensor_ptr_map_.end() ||
-        tensor_size_map_.find(tensor_name) == tensor_size_map_.end()) {
-      return std::make_tuple(nullptr, 0);
-    }
-    return std::make_tuple(tensor_ptr_map_[tensor_name], tensor_size_map_[tensor_name]);
-  }
-
-  void SetTensor(const std::string& tensor_name, torch::Tensor tensor) override {
-    KLLM_THROW(fmt::format("SetTensor not implement {}.", tensor_name));
-  }
-
-  DataType GetTensorDataType(const std::string& tensor_name) override {
-    if (tensor_data_type_map_.find(tensor_name) == tensor_data_type_map_.end()) {
-      return TYPE_INVALID;
-    }
-    return tensor_data_type_map_[tensor_name];
-  }
-
-  std::string GetTensorFileName() override { return file_name_; }
-
-  std::vector<size_t> GetTensorShape(const std::string& tensor_name) override {
-    if (tensor_shape_map_.find(tensor_name) == tensor_shape_map_.end()) {
-      return {};
-    }
-    return tensor_shape_map_[tensor_name];
-  }
-
  private:
-  void InitMockData() {
+  void InitMockData() override {
     const int num_layers = 2;
     const int hidden_size = 5;
     const int inter_size = 6;
@@ -96,7 +59,7 @@ class MockSafeTensorsLoader : public BaseFileTensorLoader {
   }
 
   void CreateMockTensor(const std::string& tensor_name, const std::vector<size_t>& shape, DataType data_type,
-                        size_t expert_idx) {
+                        size_t expert_idx) override {
     tensor_name_list_.push_back(tensor_name);
     tensor_shape_map_[tensor_name] = shape;
     tensor_data_type_map_[tensor_name] = data_type;
@@ -127,11 +90,6 @@ class MockSafeTensorsLoader : public BaseFileTensorLoader {
 
     tensor_ptr_map_[tensor_name] = tensor_data;
   }
-
-  std::unordered_map<std::string, void*> tensor_ptr_map_;
-  std::unordered_map<std::string, size_t> tensor_size_map_;
-  std::unordered_map<std::string, DataType> tensor_data_type_map_;
-  std::unordered_map<std::string, std::vector<size_t>> tensor_shape_map_;
 };
 
 class CommonMoeWeightTest : public testing::Test {
@@ -153,7 +111,7 @@ class CommonMoeWeightTest : public testing::Test {
     pipeline_config.upper_layer_idx = 2;
     Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
 
-    loader = std::make_shared<MockSafeTensorsLoader>("mock_safetensors", true);
+    loader = std::make_shared<MoeMockSafeTensorsLoader>("mock_safetensors", true);
 
     const std::vector<std::string>& tensor_names = loader->GetTensorNameList();
     weight_name_list = tensor_names;

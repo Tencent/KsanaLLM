@@ -2346,7 +2346,7 @@ void InvokeAbsorbMlaPagedAttention(
     void* tile_scheduler_metadata_ptr, void* num_splits_ptr, void* workspace_ptr, float layernorm_eps, bool use_qk_norm,
     void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
     void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,
-    int max_blocks_per_seq, int q_seq_len, int skiped_decode_q_token, int tail_offset_token) {
+    int max_blocks_per_seq, int q_seq_len, int skiped_decode_q_token, int tail_offset_token, QuantMode mm_quant_mode) {
   // 修改stride_size 和 head_size
   stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
   head_size = qk_nope_head_dim + qk_rope_head_dim;
@@ -2435,12 +2435,13 @@ void InvokeAbsorbMlaPagedAttention(
     float softmax_scale = attn_scale;
     if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
       Singleton<TritonWrapper>::GetInstance()->InvokeMlaAttenStage1<SCALAR_T>(
-          q_tensor_ptr, k_cache_ptr, k_cache_ptr, softmax_scale, block_table_ptr, context_lens_ptr, hidden_buffer_0,
+          q_tensor_ptr, k_cache_ptr, k_cache_ptr, softmax_scale, block_table_ptr, context_lens_ptr, output_ptr,
           total_tokens, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, stream);
       Singleton<TritonWrapper>::GetInstance()->InvokeMlaAttenStage2<SCALAR_T>(
-          hidden_buffer_0, context_lens_ptr, output_ptr, total_tokens, num_heads, kv_lora_rank, stream);
+          output_ptr, context_lens_ptr, qkv_workspace, total_tokens, num_heads, kv_lora_rank, stream);
 
-      InvokePermute<SCALAR_T>(output_ptr, hidden_buffer_0, {total_tokens, num_heads, kv_lora_rank}, {1, 0, 2}, stream);
+      InvokePermute<SCALAR_T>(qkv_workspace, hidden_buffer_0, {total_tokens, num_heads, kv_lora_rank}, {1, 0, 2},
+                              stream);
       InvokeBatchedMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, num_heads, total_tokens, v_head_dim, kv_lora_rank,
                                     hidden_buffer_0, w_uv_weight, output_ptr, stream, nullptr, 0, nullptr);
       InvokePermute<SCALAR_T>(output_ptr, hidden_buffer_0, {num_heads, total_tokens, v_head_dim}, {1, 0, 2}, stream);
@@ -2456,15 +2457,33 @@ void InvokeAbsorbMlaPagedAttention(
   if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
     KLLM_CHECK_WITH_INFO(w_o_weight != nullptr, "w_o_weight is nullptr");
     if (o_weight_scale != nullptr) {
-      // [256, 16*128] * [16*128, 7168] => [256, 7168]
-      SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
-      void* a_q = workspace;
-      float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
-      Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
-          a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
-      float* b_scale = static_cast<float*>(o_weight_scale);
-      InvokeBlockGemm<SCALAR_T>(a_q, a_s, w_o_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
-                                w_uv_o_dim, stream);
+      if (mm_quant_mode == QUANT_BLOCK_FP8_E4M3) {
+        // [256, 16*128] * [16*128, 7168] => [256, 7168]
+        SCALAR_T* a = static_cast<SCALAR_T*>(hidden_buffer_0);
+        void* a_q = workspace;
+        float* a_s = static_cast<float*>(a_q + sizeof(uint8_t) * total_tokens * num_heads * v_head_dim);
+        Singleton<TritonWrapper>::GetInstance()->InvokePerTokenGroupQuantFP8<SCALAR_T>(
+            a, a_q, a_s, total_tokens, num_heads * v_head_dim, true, stream);
+        float* b_scale = static_cast<float*>(o_weight_scale);
+        InvokeBlockGemm<SCALAR_T>(a_q, a_s, w_o_weight, b_scale, output_ptr, total_tokens, num_heads * v_head_dim,
+                                  w_uv_o_dim, stream);
+      } else if (mm_quant_mode == QUANT_GPTQ) {
+        int64_t workspace_size = 0;
+        std::vector<std::string> machete_schedule_map =
+            Singleton<MacheteSearchStatus>::GetInstance()->GetMacheteSchedule(w_uv_o_dim, num_heads * v_head_dim);
+        std::optional<std::string> best_schedule = std::nullopt;
+        if (static_cast<size_t>(total_tokens) < machete_schedule_map.size()) {
+          best_schedule = std::optional<std::string>(machete_schedule_map[total_tokens]);
+        }
+        InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, w_uv_o_dim, num_heads * v_head_dim,
+                          hidden_buffer_0, w_o_weight, output_ptr, GetMacheteDataType<SCALAR_T>(),
+                          llm_kernels::nvidia::machete::kU4B8, o_weight_scale,
+                          std::optional<std::vector<size_t>>(
+                              {static_cast<size_t>(num_heads * v_head_dim / 128), static_cast<size_t>(w_uv_o_dim)}),
+                          GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
+      } else {
+        KLLM_THROW(fmt::format("MLA not support quant mode: {}", mm_quant_mode));
+      }
     } else {
       InvokeMatMul<SCALAR_T>(cublas_handles, cublaslt_handles, total_tokens, w_uv_o_dim, num_heads * v_head_dim,
                              reinterpret_cast<const void*>(hidden_buffer_0), reinterpret_cast<const void*>(w_o_weight),
@@ -2505,7 +2524,7 @@ void InvokeAbsorbMlaPagedAttention(
       bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,                     \
       const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,        \
       int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq, int q_seq_len,                \
-      int skiped_decode_q_token, int total_q_len)
+      int skiped_decode_q_token, int total_q_len, QuantMode mm_quant_mode)
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 RUN_ABSORB_MLA_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);

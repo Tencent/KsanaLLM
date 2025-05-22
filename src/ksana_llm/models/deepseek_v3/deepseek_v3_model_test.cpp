@@ -28,7 +28,7 @@ class DeepSeekV3Test : public testing::Test {
   void SetUp() override {
     InitLoguru();
     setenv("ENABLE_FLASH_MLA", "1", 1);
-    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeUKV);
+    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
     context = std::make_shared<Context>(1, 1);
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;

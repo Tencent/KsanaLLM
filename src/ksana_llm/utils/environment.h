@@ -600,7 +600,7 @@ class Environment {
   // The config of profiler.
   ProfilerConfig profiler_config_;
 
-  size_t tensor_parallel_size_{0};
+  size_t tensor_parallel_size_{1};
   size_t attn_data_parallel_size_{1};
   size_t pipeline_parallel_size_{0};
   size_t expert_parallel_size_{0};

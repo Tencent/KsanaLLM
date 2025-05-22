@@ -23,9 +23,9 @@ template <typename T>
 Status DeepSeekV3Weight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
                                                 std::vector<std::string>& weight_name_list,
                                                 std::vector<std::string>& custom_name_list) {
+  SetDevice(rank_);
   CommonMoeWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
   CommonMlaWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-  SetDevice(rank_);
   return Status();
 }
 
@@ -151,6 +151,52 @@ void DeepSeekV3Weight<T>::ProcessWeights() {
       for (auto it = weights_map_.begin(); it != weights_map_.end();) {
         // free unused dequant weight
         if ((!is_dequant.empty()) && (it->first.find(is_dequant) != std::string::npos)) {
+          it = weights_map_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+  // Absorb V2 for GPTQ
+  if ((GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM) &&
+      (model_config_.quant_config.method == QUANT_GPTQ)) {
+    int head_num = model_config_.head_num;
+    size_t head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+    size_t kv_lora_rank = model_config_.mla_config.kv_lora_rank;
+    size_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
+    size_t v_head_dim = model_config_.mla_config.v_head_dim;
+    for (const auto layer_idx : required_layer_idx_.all) {
+      //  For W_UK_T
+      std::string kv_b_nope_proj_name = fmt::format("model.layers.{}.self_attn.kv_b_nope_proj.weight", layer_idx);
+      Tensor kv_b_nope_proj_weight =
+          weights_map_[kv_b_nope_proj_name];  // (512, 2048) （shape : kv_lora_rank, num_attn_heads, qk_nope_head_dim)
+      // Dequant
+      kv_b_nope_proj_weight = quant_weight_solver_->CommonDequantTensor(kv_b_nope_proj_name);
+
+      // Creat W_UK_T
+      std::string w_uk_t_name = fmt::format("model.layers.{}.self_attn.w_uk_t.weight", layer_idx);
+      tensor_manager_->AddWeightTensor(w_uk_t_name, {head_num_per_tp, qk_nope_head_dim, kv_lora_rank},
+                                       kv_b_nope_proj_weight.dtype);
+      kv_b_nope_proj_weight.shape = {kv_lora_rank, head_num_per_tp, qk_nope_head_dim};
+      Permute(kv_b_nope_proj_weight, weights_map_[w_uk_t_name], {1, 2, 0}, context_->GetMemoryManageStreams()[rank_]);
+
+      // For W_UV
+      std::string v_head_proj_name = fmt::format("model.layers.{}.self_attn.v_head_proj.weight", layer_idx);
+      Tensor v_head_proj_weight =
+          weights_map_[v_head_proj_name];  // (512, 2048) (shape : kv_lora_rank, num_attn_heads, v_head_dim)
+
+      // Dequant
+      v_head_proj_weight = quant_weight_solver_->CommonDequantTensor(v_head_proj_name);
+      std::string w_uv_name = fmt::format("model.layers.{}.self_attn.w_uv.weight", layer_idx);
+      v_head_proj_weight.shape = {kv_lora_rank, head_num_per_tp, v_head_dim};
+      tensor_manager_->AddWeightTensor(w_uv_name, {head_num_per_tp, kv_lora_rank, v_head_dim},
+                                       v_head_proj_weight.dtype);
+      Permute(v_head_proj_weight, weights_map_[w_uv_name], {1, 0, 2}, context_->GetMemoryManageStreams()[rank_]);
+
+      // Free unused dequant weight
+      for (auto it = weights_map_.begin(); it != weights_map_.end();) {
+        if (it->first.find("dequant") != std::string::npos) {
           it = weights_map_.erase(it);
         } else {
           ++it;
