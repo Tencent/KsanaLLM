@@ -69,10 +69,10 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   const size_t layer_block_num = kv_list.shape[1] * 0.5;  // shape: [layer_num_on_node, total_block_num * 2]
   void** const k_list = k_list_base + static_cast<size_t>(this->layer_index_ * layer_block_num * 2);
   void** const v_list = k_list + layer_block_num;
-  const int64_t kv_cache_block_num = *(layer_kv_cache.GetPtr<int64_t>());
+  int64_t kv_cache_block_num = *(layer_kv_cache.GetPtr<int64_t>());
   void** const layer_kv_cache_ptr = layer_kv_cache.GetPtr<void*>() + 1;
   void* const k_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2];  // block中每层layer的起始地址
-  void* const v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
+  void* v_cache_ptr = layer_kv_cache_ptr[this->layer_index_ * 2 + 1];
   int32_t* const block_table_ptr =
       block_table.GetPtr<int32_t>();                    // block id，加上layer_kv_cache_ptr后就是对应的cache block
   const int max_blocks_per_seq = block_table.shape[1];  // shape: [bs, max_num_blocks_per_query]
@@ -126,6 +126,16 @@ Status PagedMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
     void* w_uv_o_weight_ptr = w_uv_o_weight.GetPtr<void>();
     void* w_uv_o_weight_scale =
         w_uv_o_weight.weight_scales == nullptr ? nullptr : w_uv_o_weight.weight_scales->GetPtr<void>();
+    if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kAuto) {
+      // 量化时存储convert table的起始位置
+      v_cache_ptr = layer_kv_cache_ptr[0] +
+                    kv_cache_block_num * this->block_token_num_ * (this->kv_lora_rank_ + this->qk_rope_head_dim_);
+      KLLM_LOG_DEBUG << "v_cache_ptr " << v_cache_ptr << " offset = "
+                     << kv_cache_block_num * this->block_token_num_ * (this->kv_lora_rank_ + this->qk_rope_head_dim_)
+                     << " kv_size = " << (this->kv_lora_rank_ + this->qk_rope_head_dim_);
+      kv_cache_block_num = kv_cache_block_num / this->layer_num_;
+      KLLM_LOG_DEBUG << "kv_cache_block_num " << kv_cache_block_num;
+    }
     InvokeAbsorbMlaPagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
         skipped_context_out_ptr, skipped_context_query_ptr, skipped_q_nope_ptr, skipped_q_pe_ptr,
         skipped_compressed_kv_ptr, skipped_k_pe_ptr, w_q_uk_weight_ptr, nullptr, w_uv_weight_ptr, o_proj_weight_ptr,

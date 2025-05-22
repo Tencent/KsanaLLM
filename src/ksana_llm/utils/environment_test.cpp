@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <string>
 #include "gflags/gflags.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -762,6 +763,54 @@ TEST_F(EnvironmentTest, InitExpertParaConfig) {
   unsetenv("EXPERT_MASTER_PORT");
   unsetenv("EXPERT_WORLD_SIZE");
   unsetenv("EXPERT_NODE_RANK");
+}
+
+// 测试Environment的GetCacheBlockSize方法
+TEST_F(EnvironmentTest, GetCacheBlockSize) {
+  auto absorb_type = GetAbsorbWeightsType();
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeUKV);
+  // 创建测试用的ModelConfig
+  ModelConfig model_config;
+  model_config.type = "deepseek_v3";
+  model_config.mla_config.kv_lora_rank = 32;
+  model_config.mla_config.qk_rope_head_dim = 64;
+  model_config.num_layer = 102;
+
+  // 创建测试用的PipelineConfig
+  PipelineConfig pipeline_config;
+  pipeline_config.lower_layer_idx = 0;
+  pipeline_config.upper_layer_idx = 100;
+  pipeline_config.lower_nextn_layer_idx = 101;
+  pipeline_config.upper_nextn_layer_idx = 102;
+
+  // 创建测试用的BlockManagerConfig
+  BlockManagerConfig block_manager_config;
+  block_manager_config.device_allocator_config.block_token_num = 16;
+  block_manager_config.device_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
+  block_manager_config.host_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
+  env_.block_manager_config_ = block_manager_config;
+  env_.model_configs_[""].weight_data_type =  DataType::TYPE_FP16;
+
+  // 设置环境变量
+  setenv("ENABLE_COMPRESSED_KV", "1", 1);
+  setenv("ENABLE_FLASH_MLA", "1", 1);
+
+  // 调用GetCacheBlockSize方法
+  auto [block_size, convert_size] = env_.GetCacheBlockSize(model_config, pipeline_config, block_manager_config);
+
+  // 验证block_size和convert_size是否大于0
+  EXPECT_EQ(block_size, 155136);
+  EXPECT_EQ(convert_size, 3072);
+  env_.block_manager_config_.device_allocator_config.block_size = block_size;
+  env_.block_manager_config_.device_allocator_config.convert_size = convert_size;
+  env_.block_manager_config_.host_allocator_config.block_size = block_size;
+  env_.block_manager_config_.host_allocator_config.convert_size = convert_size;
+  env_.CalculateBlockNumber();
+  EXPECT_GT(env_.block_manager_config_.device_allocator_config.blocks_num, 0);
+  // 清理环境变量
+  unsetenv("ENABLE_COMPRESSED_KV");
+  unsetenv("ENABLE_FLASH_MLA");
+  SetAbsorbWeightsType(absorb_type);
 }
 
 }  // namespace ksana_llm

@@ -269,6 +269,9 @@ struct AllocatorConfig {
   // The block size, in bytes.
   size_t block_size = 0;
 
+  // The buffer size required for dequantization operations, in bytes.
+  size_t convert_size = 0;
+
   // kv_cache storage type
   DataType kv_cache_dtype;
 
@@ -469,6 +472,7 @@ class Environment {
   Status CalculateBlockNumber();
   Status ResetPipelineBlockNumber();
   size_t GetBlockTokenNum();
+  size_t GetConvertSize();
   size_t GetBlockSize();
   size_t GetTotalDeviceBlockNum();
   size_t GetTotalHostBlockNum();
@@ -565,15 +569,16 @@ class Environment {
   // Parse model config from GGUF file.
   Status ParseModelConfigFromGGUF(const std::string &meta_file_path, ModelConfig &model_config);
 
-  // Get block size in bytes.
-  size_t GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
-                           const BlockManagerConfig &block_manager_config);
+  // Get {block size, convert_size} in bytes.
+  std::tuple<size_t, size_t> GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+                                               const BlockManagerConfig &block_manager_config);
 
   size_t GetCommonBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                             const BlockManagerConfig &block_manager_config);
 
-  size_t GetDeepSeekV3BlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
-                                const BlockManagerConfig &block_manager_config);
+  std::tuple<size_t, size_t> GetDeepSeekV3BlockSize(const ModelConfig &model_config,
+                                                    const PipelineConfig &pipeline_config,
+                                                    const BlockManagerConfig &block_manager_config);
 
  private:
   // The model list that should be loaded.

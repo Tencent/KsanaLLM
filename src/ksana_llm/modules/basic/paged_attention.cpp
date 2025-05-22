@@ -12,7 +12,8 @@ template <typename T>
 PagedAttention<T>::PagedAttention(bool is_neox, const LayerCreationContext<T>& creation_context,
                                   const AttentionCreationConfig& attn_config) {
   attn_dp_group_id_ = creation_context.rank / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  paged_attention_layer_ = CreateAttentionLayer<T, PagedAttentionLayer>(attn_config.data_type);
+  paged_attention_layer_ =
+      CreateAttentionLayer<T, PagedAttentionLayer>(Singleton<Environment>::GetInstance()->GetKVCacheType());
   uint32_t zero = 0;
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.model_config.quant_config.method);

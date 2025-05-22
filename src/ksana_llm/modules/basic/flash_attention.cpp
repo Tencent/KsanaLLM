@@ -17,7 +17,8 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
   attn_dp_group_id_ = rank_ / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
 
   uint32_t zero = 0;
-  flash_attention_layer_ = CreateAttentionLayer<T, FlashAttentionLayer>(attn_config.data_type);
+  flash_attention_layer_ =
+      CreateAttentionLayer<T, FlashAttentionLayer>(Singleton<Environment>::GetInstance()->GetKVCacheType());
   std::vector<std::any> attention_param;
   attention_param.push_back(attn_config.model_config.quant_config.method);  // for quant method
   attention_param.push_back(attn_config.model_config.layernorm_eps);        // for q k layernorm

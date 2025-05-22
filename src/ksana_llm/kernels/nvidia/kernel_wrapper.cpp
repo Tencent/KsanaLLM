@@ -2401,8 +2401,14 @@ void InvokeAbsorbMlaPagedAttention(
       batch, q_seq_len, 1, kv_lora_rank + qk_rope_head_dim, kv_lora_rank + qk_rope_head_dim, k_scale, v_scale, stream));
   auto cache_options = options;
   if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 || KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
-    // cache_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8);
-    KLLM_THROW("FlashAttention not support fp8 kv cache");
+    int32_t* dst_block_table_ptr = block_table_ptr + batch * max_blocks_per_seq;
+    llm_kernels::nvidia::ConvertToScalar<SCALAR_T, CACHE_T, KV_DTYPE>(
+        reinterpret_cast<CACHE_T*>(k_cache_ptr), reinterpret_cast<SCALAR_T*>(v_cache_ptr),
+        block_table_ptr, dst_block_table_ptr,
+        batch * max_blocks_per_seq, block_size * (kv_lora_rank + qk_rope_head_dim), k_scale, v_scale, stream);
+    k_cache_ptr = v_cache_ptr;
+    block_table_ptr = dst_block_table_ptr;
+    KLLM_LOG_DEBUG << "ConvertToScalar num:" << batch * max_blocks_per_seq;
   }
 
   static const char* enable_flash_mla = std::getenv("ENABLE_FLASH_MLA");

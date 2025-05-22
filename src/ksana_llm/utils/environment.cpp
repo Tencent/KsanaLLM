@@ -344,8 +344,9 @@ size_t Environment::GetCommonBlockSize(const ModelConfig &model_config, const Pi
   return cache_block_size;
 }
 
-size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
-                                           const BlockManagerConfig &block_manager_config) {
+std::tuple<size_t, size_t> Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config,
+                                                               const PipelineConfig &pipeline_config,
+                                                               const BlockManagerConfig &block_manager_config) {
   const bool predict_nextn =
       static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
   const size_t node_nextn_layer_num =
@@ -360,25 +361,36 @@ size_t Environment::GetDeepSeekV3BlockSize(const ModelConfig &model_config, cons
   const size_t block_dtype_size = GetTypeSize(block_manager_config.device_allocator_config.kv_cache_dtype);
 
   const size_t cache_block_size = token_size * block_token_num * block_dtype_size;
+  // The buffer size required for dequantization operations, in bytes.
+  size_t convert_size = 0;
+  if (block_manager_config.host_allocator_config.kv_cache_dtype == TYPE_FP8_E5M2 ||
+      block_manager_config.host_allocator_config.kv_cache_dtype == TYPE_FP8_E4M3) {
+    size_t kv_type_size = GetTypeSize(block_manager_config.host_allocator_config.kv_cache_dtype);
+    size_t convert_type_size = GetTypeSize(model_configs_[""].weight_data_type);
+    convert_size = cache_block_size / node_layer_num / kv_type_size * convert_type_size;
+    KLLM_LOG_INFO << fmt::format("Init convert size for fp8_e5m2 or fp8_e4m3: {} / {} / {} * {} = {}", cache_block_size,
+                                 node_layer_num, kv_type_size, convert_type_size, convert_size);
+  }
   KLLM_LOG_INFO << fmt::format(
       "Init cache block size, node_layer_num:{}, kv_lora_rank:{}, qk_rope_head_dim:{}, block_token_num:{}, "
-      "cache_block_size:{}.",
+      "cache_block_size:{}, convert_size:{}.",
       node_layer_num, model_config.mla_config.kv_lora_rank, model_config.mla_config.qk_rope_head_dim, block_token_num,
-      cache_block_size);
+      cache_block_size, convert_size);
 
-  return cache_block_size;
+  return {cache_block_size, convert_size};
 }
 
-size_t Environment::GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
-                                      const BlockManagerConfig &block_manager_config) {
+std::tuple<size_t, size_t> Environment::GetCacheBlockSize(const ModelConfig &model_config,
+                                                          const PipelineConfig &pipeline_config,
+                                                          const BlockManagerConfig &block_manager_config) {
   if (model_config.type == "deepseek_v2" || model_config.type == "deepseek_v3") {
     if (IsAbsorbWeightsEnabled()) {
       return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
     }
-    return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
+    return {GetCommonBlockSize(model_config, pipeline_config, block_manager_config), 0};
   }
 
-  return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
+  return {GetCommonBlockSize(model_config, pipeline_config, block_manager_config), 0};
 }
 
 Status Environment::ParseConfig(const std::string &config_file, const std::string &model_dir_override) {
@@ -582,7 +594,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
                                                                "setting.quantization_config.kv_cache.dtype", "auto");
   DataType kv_cache_dtype = model_configs_[""].weight_data_type;
 
-  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv) {
+  if (attn_backend_config_.enable_blocked_multi_token_forwarding_kv &&
+      !(enable_flash_mla != nullptr && strcmp(enable_flash_mla, "1") == 0 && !IsPrefixCachingEnabled())) {
     if (kv_cache_dtype_str == "fp8_e5m2" || kv_cache_dtype_str == "fp8_e4m3") {
       KLLM_THROW("FlashAttention not support fp8 kv cache");
     }
@@ -950,9 +963,12 @@ Status Environment::InitializeBlockManagerConfig() {
   }
 
   // Determine block size.
-  size_t cache_block_size = GetCacheBlockSize(model_config, pipeline_config_, block_manager_config_);
+  auto [cache_block_size, convert_size] = GetCacheBlockSize(model_config, pipeline_config_, block_manager_config_);
+
   block_manager_config_.host_allocator_config.block_size = cache_block_size;
   block_manager_config_.device_allocator_config.block_size = cache_block_size;
+  block_manager_config_.host_allocator_config.convert_size = 0;
+  block_manager_config_.device_allocator_config.convert_size = convert_size;
 
   block_manager_config_.host_allocator_config.device = MemoryDevice::MEMORY_HOST;
   block_manager_config_.device_allocator_config.device = MemoryDevice::MEMORY_DEVICE;
@@ -1065,9 +1081,11 @@ Status Environment::CalculateBlockNumber() {
                 << ", device_free:" << device_block_memory_size
                 << ", block_size:" << block_manager_config_.host_allocator_config.block_size;
 
-  size_t device_blocks_num = device_block_memory_size / block_manager_config_.device_allocator_config.block_size;
+  size_t device_blocks_num = device_block_memory_size / (block_manager_config_.device_allocator_config.block_size +
+                                                         block_manager_config_.device_allocator_config.convert_size);
   size_t host_blocks_num = host_block_memory_size / block_manager_config_.host_allocator_config.block_size;
-
+  KLLM_LOG_INFO << "Device blocks limit = " << device_blocks_num << "."
+                << "Host blocks limit = " << host_blocks_num << ".";
   // Control max device_blocks_num through KLLM_MAX_DEVICE_BLOCKS
   const char *max_blocks_str = std::getenv("KLLM_MAX_DEVICE_BLOCKS");
   if (max_blocks_str != nullptr) {
@@ -1105,6 +1123,8 @@ Status Environment::ResetPipelineBlockNumber() {
 }
 
 size_t Environment::GetBlockTokenNum() { return block_manager_config_.device_allocator_config.block_token_num; }
+
+size_t Environment::GetConvertSize() { return block_manager_config_.device_allocator_config.convert_size; }
 
 size_t Environment::GetBlockSize() { return block_manager_config_.device_allocator_config.block_size; }
 

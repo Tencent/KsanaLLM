@@ -21,7 +21,8 @@ FlashMlaAttention<T>::FlashMlaAttention(const size_t layer_idx, bool is_neox,
   uint32_t kv_lora_rank = attn_config.model_config.mla_config.kv_lora_rank;
   uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
 
-  flash_mla_attention_layer_ = CreateAttentionLayer<T, FlashMlaAttentionLayer>(attn_config.data_type);
+  flash_mla_attention_layer_ =
+      CreateAttentionLayer<T, FlashMlaAttentionLayer>(Singleton<Environment>::GetInstance()->GetKVCacheType());
   // NOTE(karlluo): acsends's image g++ is 9.4.0, it do not support convert
   // from ‘<brace-enclosed initializer list>’ to ‘std::vector<std::any>’ so
   // we use push back to make it work.

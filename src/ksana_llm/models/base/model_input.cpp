@@ -101,7 +101,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
         Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<uint64_t>(layer_num_on_node_ * 2)}, rank);
     info.metadata = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {4}, rank);
     info.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                              {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
+                              {static_cast<uint64_t>(max_batch_size_ * max_block_num * 2)}, rank);
 
 #ifdef ENABLE_CUDA
     if (model_config_.mla_config.kv_lora_rank > 0) {
@@ -957,6 +957,15 @@ void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
     }
   }
   KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
+  if (Singleton<Environment>::GetInstance()->GetKVCacheType() == DataType::TYPE_FP8_E5M2 ||
+      Singleton<Environment>::GetInstance()->GetKVCacheType() == DataType::TYPE_FP8_E4M3) {
+    size_t block_table_host_size = block_table_host.size();
+    block_table_host.resize(block_table_host.size() * 2);
+    for (size_t i = 0; i < block_table_host_size; i++) {
+      block_table_host[block_table_host_size + i] = block_table_host[i] / layer_num_on_node_;
+    }
+    KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
+  }
   info.block_table.shape = {reqs.size(), max_num_blocks_per_query};
   MemcpyAsync(info.block_table.GetPtr<void>(), block_table_host.data(),
               block_table_host.size() * sizeof(decltype(block_table_host)::value_type), MEMCPY_HOST_TO_DEVICE,

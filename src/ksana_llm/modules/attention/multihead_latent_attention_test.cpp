@@ -196,10 +196,10 @@ class MlaTest : public testing::Test {
 
     const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
-    if (test_name.find("ForwardNewAbsorbWithFlashMlaTest") != std::string::npos) {
+    if (test_name.find("ForwardNewAbsorbWithFlashMla") != std::string::npos) {
       SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
       setenv("ENABLE_FLASH_MLA", "1", 1);
-      KLLM_LOG_INFO << "Exec Test ForwardNewAbsorbWithFlashMlaTest";
+      KLLM_LOG_INFO << "Exec Test ForwardNewAbsorbWithFlashMla*";
     }
 
     const auto& env = Singleton<Environment>::GetInstance();
@@ -211,18 +211,28 @@ class MlaTest : public testing::Test {
     model_config.max_step_token_num = 40;
 
     BlockManagerConfig block_manager_config;
+    if (test_name.find("ForwardNewAbsorbWithFlashMlaKvFP8Test") != std::string::npos) {
+      env->GetBlockManagerConfig(block_manager_config);
+      block_manager_config.host_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
+      block_manager_config.device_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
+      env->SetBlockManagerConfig(block_manager_config);
+      KLLM_LOG_INFO << "Exec Test ForwardNewAbsorbWithFlashMlaKvFP8Test";
+    }
     env->InitializeBlockManagerConfig();
     env->GetBlockManagerConfig(block_manager_config);
     block_manager_config.block_host_memory_factor = 0;
     block_manager_config.reserved_device_memory_ratio = 0.98;
     block_manager_config.host_allocator_config.blocks_num = 0;
     block_manager_config.device_allocator_config.blocks_num = 10;
+    env->SetBlockManagerConfig(block_manager_config);
+    KLLM_LOG_DEBUG << fmt::format("block_size {}", block_manager_config.device_allocator_config.block_size);
 
     BlockAllocatorGroupConfig group_1_config;
     group_1_config.devices = {0};
     group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
     group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
     group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+    group_1_config.convert_size = block_manager_config.device_allocator_config.convert_size;
 
     BlockAllocatorManagerConfig block_allocator_manager_config;
     block_allocator_manager_config[1] = group_1_config;
@@ -328,6 +338,25 @@ TEST_F(MlaTest, ForwardTest) {
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestMlaForward<float16>();
+#endif
+  return;
+}
+
+TEST_F(MlaTest, ForwardNewAbsorbWithFlashMlaKvFP8Test) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+#ifdef ENABLE_VLLM_FLASH_ATTN_2
+  setenv("ENABLE_FLASH_MLA", "1", 1);
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
+  // fp16 forward
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.quant_config.method = QUANT_NONE;
+  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
+  TestMlaForward<float16>();
+  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
+  unsetenv("ENABLE_FLASH_MLA");
 #endif
   return;
 }
