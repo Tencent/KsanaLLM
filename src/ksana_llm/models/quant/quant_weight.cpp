@@ -48,6 +48,8 @@
 
 namespace ksana_llm {
 
+#define NameReplace(ss, src, dst) std::regex_replace((ss), std::regex((src)), (dst))
+
 template <typename T>
 QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context,
                             std::unordered_map<std::string, Tensor>& weights_map,
@@ -63,6 +65,9 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   expert_world_size_ = model_config.expert_world_size;
   expert_para_size_ = model_config.expert_para_size;
   weight_data_type_ = model_config.weight_data_type;
+
+  // TODO(jinxcwu) add marlin and machete helper
+  cutlass_helper_ = std::make_shared<CutlassUtils>(rank, model_config_.quant_config.bits, context_);
 
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
@@ -179,9 +184,7 @@ void QuantWeight<T>::LoadMoeIntQuantWeight(const std::string& tensor_name, std::
       KLLM_LOG_ERROR << fmt::format("The {}'s weight_ptr is null", tensor_name);
     }
     // Preprocess, transpose and cast qweight tensor type from int32 to uint8
-    auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-    torch::Tensor tensor =
-        torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
+    torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, false);
 
     tensor = tensor.t().contiguous();
     if (tensor_name.find(".qweight") != std::string::npos) {
@@ -276,24 +279,17 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
     slice_pos = 0;
   }
   if (tensor_name.find(".g_idx") != std::string::npos) {
-    auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-    torch::Tensor tensor =
-        torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
+    torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
     if (tensor_name.find("W_pack") != std::string::npos) {
-      std::string q_proj_name = std::regex_replace(tensor_name, std::regex("W_pack"), "q_proj");
-      std::string k_proj_name = std::regex_replace(tensor_name, std::regex("W_pack"), "k_proj");
-      std::string v_proj_name = std::regex_replace(tensor_name, std::regex("W_pack"), "v_proj");
-      AddWeightFromTorchTensor(q_proj_name, tensor);
-      AddWeightFromTorchTensor(k_proj_name, tensor);
-      AddWeightFromTorchTensor(v_proj_name, tensor);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "q_proj"), tensor);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "k_proj"), tensor);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "v_proj"), tensor);
     } else if (model_config_.type == "chatglm" && tensor_name.find("gate_proj") != std::string::npos) {
-      const std::string gate_name = tensor_name;
-      const std::string up_name = std::regex_replace(gate_name, std::regex("gate"), "up");
-      AddWeightFromTorchTensor(gate_name, tensor);
-      AddWeightFromTorchTensor(up_name, tensor);
+      AddWeightFromTorchTensor(tensor_name, tensor);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "gate", "up"), tensor);
     } else if (tensor_name.find("o_proj") != std::string::npos || tensor_name.find("down_proj") != std::string::npos) {
       size_t single_size = tensor.size(0) / tensor_para_size_;
-      tensor = tensor.slice(0, rank_ * single_size, (rank_ + 1) * single_size).contiguous();
+      tensor = TpSplitTensor(tensor, 0, rank_, single_size);
       AddWeightFromTorchTensor(tensor_name, tensor);
     } else {
       AddWeightFromTorchTensor(tensor_name, tensor);
@@ -311,15 +307,9 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
                         "tensor_parallel_size_.",
                         tensor_para_size_, q_proj_size, kv_proj_size));
       }
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      torch::Tensor tensor =
-          torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
-      std::string q_proj_name = std::regex_replace(tensor_name, std::regex("W_pack"), "q_proj");
-      std::string k_proj_name = std::regex_replace(tensor_name, std::regex("W_pack"), "k_proj");
-      std::string v_proj_name = std::regex_replace(tensor_name, std::regex("W_pack"), "v_proj");
-
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
       size_t s = (q_proj_size + kv_proj_size + kv_proj_size) / tensor.size(1);
       q_proj_size /= s;
       kv_proj_size /= s;
@@ -330,16 +320,12 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
 
       q_proj_size /= tensor_para_size_;
       kv_proj_size /= tensor_para_size_;
-      tensors[0] = tensors[0].slice(1, rank_ * q_proj_size, (rank_ + 1) * q_proj_size).contiguous();
-      tensors[1] = tensors[1].slice(1, rank_ * kv_proj_size, (rank_ + 1) * kv_proj_size).contiguous();
-      tensors[2] = tensors[2].slice(1, rank_ * kv_proj_size, (rank_ + 1) * kv_proj_size).contiguous();
-
-      AddWeightFromTorchTensor(q_proj_name, tensors[0]);
-      weights_data_type_map_[q_proj_name] = weight_data_type;
-      AddWeightFromTorchTensor(k_proj_name, tensors[1]);
-      weights_data_type_map_[k_proj_name] = weight_data_type;
-      AddWeightFromTorchTensor(v_proj_name, tensors[2]);
-      weights_data_type_map_[v_proj_name] = weight_data_type;
+      tensors[0] = TpSplitTensor(tensors[0], 1, rank_, q_proj_size);
+      tensors[1] = TpSplitTensor(tensors[1], 1, rank_, kv_proj_size);
+      tensors[2] = TpSplitTensor(tensors[2], 1, rank_, kv_proj_size);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "q_proj"), tensors[0], weight_data_type);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "k_proj"), tensors[1], weight_data_type);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "v_proj"), tensors[2], weight_data_type);
     } else if (tensor_name.find(".experts.") != std::string::npos) {
       LoadMoeIntQuantWeight(tensor_name, weight_shape, weight_data_type, weight_ptr);
     } else if (tensor_name.find("o_proj") != std::string::npos || tensor_name.find("down_proj") != std::string::npos) {
@@ -349,22 +335,16 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
                         "The size of weight_shape[0] {} cannot be evenly divided by the size of tensor_para_size_",
                         tp, weight_shape[0]));
       }
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      torch::Tensor tensor =
-          torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
-
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
       size_t single_size = tensor.size(0) / tp;
-      tensor = tensor.slice(0, slice_pos * single_size, (slice_pos + 1) * single_size).contiguous();
-      AddWeightFromTorchTensor(tensor_name, tensor);
-      weights_data_type_map_[tensor_name] = weight_data_type;
+      tensor = TpSplitTensor(tensor, 0, slice_pos, single_size);
+      AddWeightFromTorchTensor(tensor_name, tensor, weight_data_type);
     } else if (tensor_name.find("kv_a_proj_with_mqa") != std::string::npos) {
       // For DeepSeek, Replicate to TP, and split to kv_a_lora_proj and kv_a_rope_proj
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      torch::Tensor tensor =
-          torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
       size_t kv_lora_rank = model_config_.mla_config.kv_lora_rank;
       size_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
@@ -377,25 +357,15 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
           torch::split(tensor, {static_cast<int64_t>(kv_lora_rank), static_cast<int64_t>(qk_rope_head_dim)}, -1);
       torch::Tensor kv_a_lora_tensor = tensors[0].contiguous();
       torch::Tensor kv_a_rope_tensor = tensors[1].contiguous();
-
-      const std::string kv_a_lora_name =
-          std::regex_replace(tensor_name, std::regex("kv_a_proj_with_mqa"), "kv_a_lora_proj");
-      const std::string kv_a_rope_name =
-          std::regex_replace(tensor_name, std::regex("kv_a_proj_with_mqa"), "kv_a_rope_proj");
-
-      AddWeightFromTorchTensor(kv_a_lora_name, kv_a_lora_tensor);
-      weights_data_type_map_[kv_a_lora_name] = weight_data_type;
-      AddWeightFromTorchTensor(kv_a_rope_name, kv_a_rope_tensor);
-      weights_data_type_map_[kv_a_rope_name] = weight_data_type;
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "kv_a_proj_with_mqa", "kv_a_lora_proj"), kv_a_lora_tensor,
+                               weight_data_type);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "kv_a_proj_with_mqa", "kv_a_rope_proj"), kv_a_rope_tensor,
+                               weight_data_type);
     } else if (tensor_name.find("q_a_proj") != std::string::npos) {
       // For DeepSeek, Replicate to TP
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      torch::Tensor tensor =
-          torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
-
-      AddWeightFromTorchTensor(tensor_name, tensor);
-      weights_data_type_map_[tensor_name] = weight_data_type;
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
+      AddWeightFromTorchTensor(tensor_name, tensor, weight_data_type);
     } else if (tensor_name.find("kv_b_proj") != std::string::npos) {
       // For DeepSeek, Column slice to TP, and split to kv_b_nope_proj and v_head_proj
       size_t head_num = model_config_.head_num;
@@ -412,11 +382,9 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
                         "(qk_nope_head_dim {} + v_head_dim {})).",
                         tensor_name, head_num, qk_nope_head_dim, v_head_dim));
       }
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      std::vector<int64_t> tensor_shape = {static_cast<int64_t>(weight_shape[0]), static_cast<int64_t>(head_num),
-                                           static_cast<int64_t>(qk_nope_head_dim + v_head_dim)};
-      torch::Tensor tensor = torch::from_blob(weight_ptr, tensor_shape, options);
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr({weight_shape[0], head_num, qk_nope_head_dim + v_head_dim},
+                                                         weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
       auto tensors =
           torch::split(tensor, {static_cast<int64_t>(qk_nope_head_dim), static_cast<int64_t>(v_head_dim)}, -1);
@@ -424,15 +392,11 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       torch::Tensor v_head_tensor = tensors[1].contiguous();
 
       size_t single_size = head_num / tensor_para_size_;
-      kv_b_nope_tensor =
-          kv_b_nope_tensor.slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous().flatten(1);
-      v_head_tensor = v_head_tensor.slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous().flatten(1);
-      const std::string kv_b_nope_name = std::regex_replace(tensor_name, std::regex("kv_b_proj"), "kv_b_nope_proj");
-      const std::string v_head_name = std::regex_replace(tensor_name, std::regex("kv_b_proj"), "v_head_proj");
-      AddWeightFromTorchTensor(kv_b_nope_name, kv_b_nope_tensor);
-      weights_data_type_map_[kv_b_nope_name] = weight_data_type;
-      AddWeightFromTorchTensor(v_head_name, v_head_tensor);
-      weights_data_type_map_[v_head_name] = weight_data_type;
+      kv_b_nope_tensor = TpSplitTensor(kv_b_nope_tensor, 1, rank_, single_size).flatten(1);
+      v_head_tensor = TpSplitTensor(v_head_tensor, 1, rank_, single_size).flatten(1);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "kv_b_proj", "kv_b_nope_proj"), kv_b_nope_tensor,
+                               weight_data_type);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "kv_b_proj", "v_head_proj"), v_head_tensor, weight_data_type);
     } else if (tensor_name.find("q_b_proj") != std::string::npos) {
       // For DeepSeek, Column slice to TP, and split to q_b_nope_proj and q_b_rope_proj
       size_t head_num = model_config_.head_num;
@@ -450,11 +414,9 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
             "and qk_rope_head_dim {}.",
             tensor_name, weight_shape[1], qk_nope_head_dim, qk_rope_head_dim));
       }
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      std::vector<int64_t> tensor_shape = {static_cast<int64_t>(weight_shape[0]), static_cast<int64_t>(head_num),
-                                           static_cast<int64_t>(qk_nope_head_dim + qk_rope_head_dim)};
-      torch::Tensor tensor = torch::from_blob(weight_ptr, tensor_shape, options);
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(
+          {weight_shape[0], head_num, qk_nope_head_dim + qk_rope_head_dim}, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
       auto tensors =
           torch::split(tensor, {static_cast<int64_t>(qk_nope_head_dim), static_cast<int64_t>(qk_rope_head_dim)}, -1);
@@ -462,16 +424,12 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       torch::Tensor q_b_rope_tensor = tensors[1].contiguous();
 
       size_t single_size = head_num / tensor_para_size_;
-      q_b_nope_tensor =
-          q_b_nope_tensor.slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous().flatten(1);
-      q_b_rope_tensor =
-          q_b_rope_tensor.slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous().flatten(1);
-      const std::string q_b_nope_name = std::regex_replace(tensor_name, std::regex("q_b_proj"), "q_b_nope_proj");
-      const std::string q_b_rope_name = std::regex_replace(tensor_name, std::regex("q_b_proj"), "q_b_rope_proj");
-      AddWeightFromTorchTensor(q_b_nope_name, q_b_nope_tensor);
-      weights_data_type_map_[q_b_nope_name] = weight_data_type;
-      AddWeightFromTorchTensor(q_b_rope_name, q_b_rope_tensor);
-      weights_data_type_map_[q_b_rope_name] = weight_data_type;
+      q_b_nope_tensor = TpSplitTensor(q_b_nope_tensor, 1, rank_, single_size).flatten(1);
+      q_b_rope_tensor = TpSplitTensor(q_b_rope_tensor, 1, rank_, single_size).flatten(1);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "q_b_proj", "q_b_nope_proj"), q_b_nope_tensor,
+                               weight_data_type);
+      AddWeightFromTorchTensor(NameReplace(tensor_name, "q_b_proj", "q_b_rope_proj"), q_b_rope_tensor,
+                               weight_data_type);
     } else {
       if (weight_shape[1] % tensor_para_size_ != 0) {
         KLLM_THROW(
@@ -479,33 +437,22 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
                         "The size of weight_shape[1] {} cannot be evenly divided by the size of tensor_para_size_",
                         tensor_para_size_, weight_shape[1]));
       }
-      auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
-      torch::Tensor tensor =
-          torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
-
-      tensor = CutlassAutoUnpack(tensor_name, tensor);
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
 
       if (model_config_.type == "chatglm" && tensor_name.find("gate_proj") != std::string::npos) {
-        const std::string gate_name = tensor_name;
-        const std::string up_name = std::regex_replace(gate_name, std::regex("gate"), "up");
-
         auto tensors = torch::chunk(tensor, 2, -1);
-
         const size_t single_size = tensors[0].size(1) / tensor_para_size_;
-        torch::Tensor gate_tensor = tensors[0].slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous();
-        torch::Tensor up_tensor = tensors[1].slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous();
-
-        AddWeightFromTorchTensor(gate_name, gate_tensor);
-        weights_data_type_map_[gate_name] = weight_data_type;
-        AddWeightFromTorchTensor(up_name, up_tensor);
-        weights_data_type_map_[up_name] = weight_data_type;
+        torch::Tensor gate_tensor = TpSplitTensor(tensors[0], 1, rank_, single_size);
+        torch::Tensor up_tensor = TpSplitTensor(tensors[1], 1, rank_, single_size);
+        AddWeightFromTorchTensor(tensor_name, gate_tensor, weight_data_type);
+        AddWeightFromTorchTensor(NameReplace(tensor_name, "gate", "up"), up_tensor, weight_data_type);
       } else {
         size_t single_size = tensor.size(1) / tensor_para_size_;
-        tensor = tensor.slice(1, rank_ * single_size, (rank_ + 1) * single_size).contiguous();
-        AddWeightFromTorchTensor(tensor_name, tensor);
-        weights_data_type_map_[tensor_name] = weight_data_type;
+        tensor = TpSplitTensor(tensor, 1, rank_, single_size);
+        AddWeightFromTorchTensor(tensor_name, tensor, weight_data_type);
       }
-      KLLM_LOG_INFO << "success load mlp weight : " << tensor_name;
+      KLLM_LOG_DEBUG << "success load mlp weight : " << tensor_name;
     }
     return true;
   }
@@ -515,113 +462,25 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
 
 #ifdef ENABLE_CUDA
 template <typename T>
-torch::Tensor QuantWeight<T>::CutlassAutoUnpack(const std::string& tensor_name, torch::Tensor& tensor) {
+torch::Tensor QuantWeight<T>::TrySmartAutoUnpack(const std::string& tensor_name, torch::Tensor& tensor) {
   if (model_config_.quant_config.backend != CUTLASS_BACKEND) {
     return tensor;
   }
   if (tensor_name.find(".qweight") != std::string::npos) {
     if (model_config_.quant_config.method == QUANT_GPTQ) {
-      tensor = CutlassUnpackGPTQ(tensor);
+      tensor = cutlass_helper_->CutlassUnpackGPTQ(tensor);
     } else if (model_config_.quant_config.method == QUANT_AWQ) {
-      tensor = CutlassUnpackAWQ(tensor, model_config_.quant_config.bits, model_config_.quant_config.group_size);
+      tensor = cutlass_helper_->CutlassUnpackAWQ(tensor);
     }
     int8_t zero = std::pow(2, model_config_.quant_config.bits - 1);
     tensor = (tensor - zero).contiguous();
-    tensor = CutlassPackInt8ToPackedInt4(tensor);
+    tensor = cutlass_helper_->CutlassPackInt8ToPackedInt4(tensor);
   }
   if (tensor_name.find(".qzeros") != std::string::npos && model_config_.quant_config.method == QUANT_AWQ) {
-    tensor = CutlassUnpackAWQ(tensor, model_config_.quant_config.bits, model_config_.quant_config.group_size);
+    tensor = cutlass_helper_->CutlassUnpackAWQ(tensor);
     tensor = tensor.to(torch::kHalf);
   }
   return tensor;
-}
-
-// Follow the logic from https://github.com/casper-hansen/AutoAWQ/blob/v0.2.6/awq/utils/packing_utils.py
-template <typename T>
-torch::Tensor QuantWeight<T>::CutlassUnpackAWQ(const torch::Tensor& qweight, int bits, int group_size) {
-  torch::Tensor iweight = CutlassUnpackQWeight(qweight, bits);
-  torch::Tensor reverse_order_tensor = CutlassGetReverseOrder(iweight, bits);
-  iweight = iweight.index_select(1, reverse_order_tensor).contiguous();
-  auto mask = (1 << bits) - 1;
-  iweight = torch::bitwise_and(iweight, mask);
-  return iweight.contiguous();
-}
-
-template <typename T>
-torch::Tensor QuantWeight<T>::CutlassGetReverseOrder(const torch::Tensor& iweights, int bits) {
-  torch::Tensor reverse_order_tensor = torch::arange(iweights.size(-1), torch::kInt64);
-  reverse_order_tensor = reverse_order_tensor.view({-1, 32 / bits});
-  reverse_order_tensor =
-      reverse_order_tensor.index_select(1, torch::tensor({0, 4, 1, 5, 2, 6, 3, 7}, torch::kInt64)).contiguous();
-  reverse_order_tensor = reverse_order_tensor.view({-1});
-  return reverse_order_tensor;
-}
-
-template <typename T>
-torch::Tensor QuantWeight<T>::CutlassUnpackQWeight(const torch::Tensor& qtensor, int bits) {
-  torch::Tensor shifts = torch::arange(0, 32, bits).unsqueeze(0).unsqueeze(0);
-  torch::Tensor itensor = torch::bitwise_right_shift(qtensor.unsqueeze(-1), shifts).to(torch::kInt8);
-  itensor = itensor.view({itensor.size(0), -1});
-  return itensor;
-}
-
-// Unpack [k/groupsize,n]int32 to [k,n]int4
-template <typename T>
-torch::Tensor QuantWeight<T>::CutlassUnpackGPTQ(const torch::Tensor& w_packed) {
-  auto w_packed_contiguous = w_packed.t().contiguous();
-  auto w_packed_int4x2 = w_packed_contiguous.view(torch::kUInt8);
-  auto w_unpacked = torch::zeros({w_packed_int4x2.size(0), w_packed_int4x2.size(1) * 2}, torch::kInt8);
-  w_unpacked.index_put_({torch::indexing::Slice(), torch::indexing::Slice(0, torch::indexing::None, 2)},
-                        w_packed_int4x2 % 16);
-  w_unpacked.index_put_({torch::indexing::Slice(), torch::indexing::Slice(1, torch::indexing::None, 2)},
-                        w_packed_int4x2 / 16);
-  return w_unpacked.t().contiguous();
-}
-
-// Pack [k,n]int4 to [k,n/2]int8, each byte save 2 int4 weight
-template <typename T>
-torch::Tensor QuantWeight<T>::CutlassPackInt8ToPackedInt4(torch::Tensor weight) {
-  std::vector<int64_t> packed_tensor_size(weight.dim());
-  for (int i = 0; i < weight.dim(); ++i) {
-    packed_tensor_size[i] = weight.size(i);
-  }
-  packed_tensor_size[weight.dim() - 1] = (packed_tensor_size[weight.dim() - 1] + 1) / 2;
-
-  torch::Tensor packed_weight =
-      torch::zeros(packed_tensor_size, torch::dtype(torch::kInt8).device(torch::kCPU).requires_grad(false));
-
-  int8_t* unpacked_ptr = reinterpret_cast<int8_t*>(weight.data_ptr());
-  int8_t* packed_ptr = reinterpret_cast<int8_t*>(packed_weight.data_ptr());
-
-  for (int64_t packed_idx = 0; packed_idx < packed_weight.numel(); ++packed_idx) {
-    int8_t packed_int4s = 0;
-    int8_t elt_0 = unpacked_ptr[2 * packed_idx + 0];
-    int8_t elt_1 = unpacked_ptr[2 * packed_idx + 1];
-
-    packed_int4s |= ((elt_0 & 0x0F));
-    packed_int4s |= int8_t(elt_1 << 4);
-
-    packed_ptr[packed_idx] = packed_int4s;
-  }
-  return packed_weight;
-}
-
-template <typename T>
-torch::Tensor QuantWeight<T>::CutlassPreprocessWeightsForMixedGemmWarpper(torch::Tensor row_major_quantized_weight,
-                                                                          llm_kernels::nvidia::QuantType quant_type) {
-  const size_t bits_in_quant_type = get_weight_quant_bits(quant_type);
-
-  const size_t num_experts = row_major_quantized_weight.dim() == 2 ? 1 : row_major_quantized_weight.size(0);
-  const size_t num_rows = row_major_quantized_weight.size(-2);
-  const size_t num_cols = (8 / bits_in_quant_type) * row_major_quantized_weight.size(-1);
-
-  torch::Tensor processed_tensor = torch::zeros_like(row_major_quantized_weight);
-  int8_t* input_byte_ptr = reinterpret_cast<int8_t*>(row_major_quantized_weight.data_ptr());
-  int8_t* output_byte_ptr = reinterpret_cast<int8_t*>(processed_tensor.data_ptr());
-
-  preprocess_weights_for_mixed_gemm(output_byte_ptr, input_byte_ptr, {num_experts, num_rows, num_cols}, quant_type);
-
-  return processed_tensor;
 }
 
 // https://github.com/vllm-project/vllm/blob/v0.5.3/vllm/model_executor/layers/quantization/utils/marlin_utils.py#L162
@@ -633,7 +492,7 @@ torch::Tensor QuantWeight<T>::MarlinPermuteScales(torch::Tensor s, int size_k, i
       scale_perm_vec.push_back(i + 8 * j);
     }
   }
-  torch::Tensor scale_perm = torch::tensor(scale_perm_vec, torch::kInt64).to(torch::kCUDA);
+  torch::Tensor scale_perm = torch::tensor(scale_perm_vec, torch::kInt64).to(torch::Device(torch::kCUDA, rank_));
 
   std::vector<int64_t> scale_perm_single_vec;
   for (int i = 0; i < 4; i++) {
@@ -641,7 +500,8 @@ torch::Tensor QuantWeight<T>::MarlinPermuteScales(torch::Tensor s, int size_k, i
       scale_perm_single_vec.push_back(2 * i + j);
     }
   }
-  torch::Tensor scale_perm_single = torch::tensor(scale_perm_single_vec, torch::kInt64).to(torch::kCUDA);
+  torch::Tensor scale_perm_single =
+      torch::tensor(scale_perm_single_vec, torch::kInt64).to(torch::Device(torch::kCUDA, rank_));
 
   if (group_size < size_k && group_size != -1) {
     s = s.reshape({-1, static_cast<int64_t>(scale_perm_vec.size())});
@@ -763,20 +623,19 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
     }
 
     torch::Tensor qweight_gpu = GetTorchTensorFromWeight(qweight_name);
-    torch::Tensor processed_tensor_cpu;
     if (model_config_.quant_config.backend == CUTLASS_BACKEND) {
-      torch::Tensor qweight_cpu = qweight_gpu.to(torch::kCPU);
-      processed_tensor_cpu =
-          CutlassPreprocessWeightsForMixedGemmWarpper(qweight_cpu, llm_kernels::nvidia::QuantType::W4_A16);
-      AddWeightFromTorchTensor(weight_name, processed_tensor_cpu);
+      torch::Tensor processed_tensor_gpu = cutlass_helper_->CutlassPreprocessWeightsForMixedGemmWarpper(
+          qweight_gpu, llm_kernels::nvidia::QuantType::W4_A16);
+      AddWeightFromTorchTensor(weight_name, processed_tensor_gpu);
     } else if (model_config_.quant_config.backend == MARLIN_BACKEND ||
                needed_slove_weight_name.find("kv_a_rope_proj") != std::string::npos) {
       int pack_factor = 32 / model_config_.quant_config.bits;
       int tile_size = llm_kernels::nvidia::marlin::tile_size;
+      torch::Tensor processed_tensor_cpu;
       if (model_config_.quant_config.method == QUANT_GPTQ) {
         int k = qweight_gpu.size(0) * pack_factor;
         int n = qweight_gpu.size(1);
-        auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank_);
         torch::Tensor processed_tensor_gpu = torch::empty({k / tile_size, n * tile_size / pack_factor}, options);
         void* perm_ptr = nullptr;
         if (model_config_.quant_config.desc_act == true) {
@@ -792,7 +651,7 @@ Status QuantWeight<T>::PackAndBindGroupTensor(int layer_idx, const std::string& 
       } else if (model_config_.quant_config.method == QUANT_AWQ) {
         int k = qweight_gpu.size(0);
         int n = qweight_gpu.size(1) * pack_factor;
-        auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank_);
         torch::Tensor processed_tensor_gpu = torch::empty({k / tile_size, n * tile_size / pack_factor}, options);
         InvokeMarlinAwqRepack(reinterpret_cast<const uint32_t*>(qweight_gpu.data_ptr()),
                               reinterpret_cast<uint32_t*>(processed_tensor_gpu.data_ptr()), k, n,
@@ -880,26 +739,15 @@ Status QuantWeight<T>::ConvertGroupTensor() {
         std::string qkv_name =
             fmt::format("model.layers.{}.self_attn.query_key_value.{}", layer_idx, needed_slove_weight_name);
 
-        std::vector<size_t> q_shape = std::vector<size_t>(weights_map_[q_name].shape);
-        std::vector<size_t> k_shape = std::vector<size_t>(weights_map_[k_name].shape);
-        std::vector<size_t> v_shape = std::vector<size_t>(weights_map_[v_name].shape);
-
-        auto options =
-            torch::TensorOptions().device(torch::kCUDA).dtype(GetTorchTypeFromDataType(weights_map_[q_name].dtype));
-        torch::Tensor q_tensor_gpu = torch::from_blob(weights_map_[q_name].GetPtr<void>(),
-                                                      std::vector<int64_t>(q_shape.begin(), q_shape.end()), options);
-        torch::Tensor k_tensor_gpu = torch::from_blob(weights_map_[k_name].GetPtr<void>(),
-                                                      std::vector<int64_t>(k_shape.begin(), k_shape.end()), options);
-        torch::Tensor v_tensor_gpu = torch::from_blob(weights_map_[v_name].GetPtr<void>(),
-                                                      std::vector<int64_t>(v_shape.begin(), v_shape.end()), options);
+        torch::Tensor q_tensor_gpu = GetTorchTensorFromWeight(q_name);
+        torch::Tensor k_tensor_gpu = GetTorchTensorFromWeight(k_name);
+        torch::Tensor v_tensor_gpu = GetTorchTensorFromWeight(v_name);
         torch::Tensor qkv_tensor_gpu = torch::cat({q_tensor_gpu, k_tensor_gpu, v_tensor_gpu}, -1);
         if (model_config_.quant_config.desc_act == true && needed_slove_weight_name == "g_idx") {
           qkv_tensor_gpu = q_tensor_gpu;
         }
-        torch::Tensor qkv_tensor = qkv_tensor_gpu.to(torch::kCPU);
 
-        AddWeightFromTorchTensor(qkv_name, qkv_tensor);
-
+        AddWeightFromTorchTensor(qkv_name, qkv_tensor_gpu);
         weights_map_.erase(q_name);
         weights_map_.erase(k_name);
         weights_map_.erase(v_name);
@@ -1993,19 +1841,51 @@ template <typename T>
 Status QuantWeight<T>::AddWeightFromTorchTensor(const std::string& name, torch::Tensor& tensor) {
   tensor_manager_->AddWeightTensor(name, std::vector<size_t>(tensor.sizes().begin(), tensor.sizes().end()),
                                    GetDataTypeFromTorchType(tensor.scalar_type()));
-  MemcpyAsync(weights_map_[name].GetPtr<void>(), tensor.data_ptr(), weights_map_[name].GetTotalBytes(),
-              MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+  if (tensor.device().type() == torch::kCPU) {
+    MemcpyAsync(weights_map_[name].GetPtr<void>(), tensor.data_ptr(), weights_map_[name].GetTotalBytes(),
+                MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+  } else {
+    MemcpyAsync(weights_map_[name].GetPtr<void>(), tensor.data_ptr(), weights_map_[name].GetTotalBytes(),
+                MEMCPY_DEVICE_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+  }
+
   StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
   return Status();
 }
 
 template <typename T>
+Status QuantWeight<T>::AddWeightFromTorchTensor(const std::string& name, torch::Tensor& tensor,
+                                                DataType& weight_data_type) {
+  AddWeightFromTorchTensor(name, tensor);
+  weights_data_type_map_[name] = weight_data_type;
+  return Status();
+}
+
+template <typename T>
+torch::Tensor QuantWeight<T>::GetTorchTensorFromWeightPtr(std::vector<size_t> weight_shape, DataType weight_data_type,
+                                                          void* weight_ptr, bool to_gpu) {
+  auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
+  torch::Tensor tensor =
+      torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
+  if (to_gpu) {
+    tensor.to(torch::Device(torch::kCUDA, rank_));
+  }
+  return tensor;
+}
+
+template <typename T>
 torch::Tensor QuantWeight<T>::GetTorchTensorFromWeight(const std::string& name) {
-  auto options = torch::TensorOptions().device(torch::kCUDA).dtype(GetTorchTypeFromDataType(weights_map_[name].dtype));
+  auto options =
+      torch::TensorOptions().device(torch::kCUDA, rank_).dtype(GetTorchTypeFromDataType(weights_map_[name].dtype));
   std::vector<size_t> tensor_shape = weights_map_[name].shape;
   torch::Tensor tensor_gpu = torch::from_blob(weights_map_[name].GetPtr<void>(),
                                               std::vector<int64_t>(tensor_shape.begin(), tensor_shape.end()), options);
   return tensor_gpu;
+}
+
+template <typename T>
+torch::Tensor QuantWeight<T>::TpSplitTensor(torch::Tensor& tensor, int split_dim, int split_pos, int single_size) {
+  return tensor.slice(split_dim, split_pos * single_size, (split_pos + 1) * single_size).contiguous();
 }
 
 #endif

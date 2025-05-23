@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "ksana_llm/utils/logger.h"
 
@@ -34,26 +35,26 @@ namespace ksana_llm {
 inline int GetEnvAsPositiveInt(const std::string& env_name, int default_value) {
   const char* env_value = std::getenv(env_name.c_str());
   if (env_value == nullptr) {
-    KLLM_LOG_INFO << fmt::format("ENV ${} is empty, set to default:{}", env_name, default_value);
+    KLLM_LOG_DEBUG << fmt::format("ENV ${} is empty, set to default:{}", env_name, default_value);
     return default_value;
   }
 
   try {
     int var = std::stoi(env_value);
     if (var < 0) {
-      KLLM_LOG_INFO << fmt::format("ENV ${}:{} < 0, set to 0", env_name, var);
+      KLLM_LOG_WARNING << fmt::format("ENV ${}:{} < 0, set to 0", env_name, var);
       return 0;
     } else {
-      KLLM_LOG_INFO << fmt::format("ENV ${}:{}, if too big, it will cost a lot of time", env_name, var);
+      KLLM_LOG_WARNING << fmt::format("ENV ${}:{}, if too big, it will cost a lot of time", env_name, var);
       return var;
     }
   } catch (const std::invalid_argument& e) {
-    KLLM_LOG_INFO << fmt::format("ENV ${} is invalid argument, set to default:{}, error: {}", env_name, default_value,
-                                 e.what());
+    KLLM_LOG_WARNING << fmt::format("ENV ${} is invalid argument, set to default:{}, error: {}", env_name,
+                                    default_value, e.what());
     return default_value;
   } catch (const std::out_of_range& e) {
-    KLLM_LOG_INFO << fmt::format("ENV ${} is out of range, set to default:{}, error: {}", env_name, default_value,
-                                 e.what());
+    KLLM_LOG_WARNING << fmt::format("ENV ${} is out of range, set to default:{}, error: {}", env_name, default_value,
+                                    e.what());
     return default_value;
   }
 }

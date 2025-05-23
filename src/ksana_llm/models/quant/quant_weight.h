@@ -4,14 +4,12 @@
 #pragma once
 
 #include "ksana_llm/models/base/base_weight.h"
+#include "ksana_llm/models/quant/cutlass_utils.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/tensor_manager.h"
 #include "ksana_llm/utils/utils.h"
 
-#ifdef ENABLE_CUDA
-#  include "csrc/kernels/nvidia/asymmetric_gemm/cutlass_preprocessors.h"
-#endif
 #include "ksana_llm/kernels/permute.h"
 
 namespace ksana_llm {
@@ -80,20 +78,7 @@ class QuantWeight {
  private:
 #ifdef ENABLE_CUDA
   // Cutlass kernel
-  torch::Tensor CutlassAutoUnpack(const std::string& tensor_name, torch::Tensor& tensor);
-
-  torch::Tensor CutlassUnpackAWQ(const torch::Tensor& qweight, int bits, int group_size);
-
-  torch::Tensor CutlassGetReverseOrder(const torch::Tensor& iweights, int bits);
-
-  torch::Tensor CutlassUnpackQWeight(const torch::Tensor& qtensor, int bits);
-
-  torch::Tensor CutlassUnpackGPTQ(const torch::Tensor& qweight);
-
-  torch::Tensor CutlassPackInt8ToPackedInt4(torch::Tensor weight);
-
-  torch::Tensor CutlassPreprocessWeightsForMixedGemmWarpper(torch::Tensor row_major_quantized_weight,
-                                                            llm_kernels::nvidia::QuantType quant_type);
+  torch::Tensor TrySmartAutoUnpack(const std::string& tensor_name, torch::Tensor& tensor);
 
   // Marlin kernel
   torch::Tensor MarlinPermuteScales(torch::Tensor s, int size_k, int size_n, int group_size);
@@ -109,7 +94,14 @@ class QuantWeight {
   torch::Tensor MarlinSortGIdx(torch::Tensor& g_idx);
 
   // tools
+  torch::Tensor TpSplitTensor(torch::Tensor& tensor, int split_dim, int split_pos, int single_size);
+
   Status AddWeightFromTorchTensor(const std::string& name, torch::Tensor& tensor);
+
+  Status AddWeightFromTorchTensor(const std::string& name, torch::Tensor& tensor, DataType& weight_data_type);
+
+  torch::Tensor GetTorchTensorFromWeightPtr(std::vector<size_t> weight_shape, DataType weight_data_type,
+                                            void* weight_ptr, bool to_gpu);
 
   torch::Tensor GetTorchTensorFromWeight(const std::string& name);
 #endif
@@ -118,6 +110,8 @@ class QuantWeight {
   bool CheckQuantModel();
 
   void GetExpertsScaleIdx(const std::string& expert_scale_name, int& layer_idx, int& expert_idx);
+
+  std::shared_ptr<CutlassUtils> cutlass_helper_{nullptr};
 
   // Weigth list for storing model weights, it needs to come from CommonWeight
   std::unordered_map<std::string, Tensor>& weights_map_;

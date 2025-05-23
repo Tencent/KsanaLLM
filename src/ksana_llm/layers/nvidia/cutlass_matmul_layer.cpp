@@ -39,8 +39,8 @@ size_t CutlassMatMulLayer<T, WT>::GetWorkSpaceSize() {
     std::lock_guard<std::mutex> guard(g_mtx);
     // 检查是否可以跳过
     if (Singleton<CutlassSearchStatus>::GetInstance()->IsCutlassWorkspaceContain(max_m_, max_n_, max_k_)) {
-      KLLM_LOG_INFO << fmt::format("Reusing CutlassMatMul Layer Workspace in rank:{}, mnk=({},{},{})", rank_, max_m_,
-                                   max_n_, max_k_);
+      KLLM_LOG_DEBUG << fmt::format("Reusing CutlassMatMul Layer Workspace in rank:{}, mnk=({},{},{})", rank_, max_m_,
+                                    max_n_, max_k_);
       return Singleton<CutlassSearchStatus>::GetInstance()->GetCutlassWorkspace(max_m_, max_n_, max_k_);
     }
     size_t max_ws_bytes = 0;
@@ -50,7 +50,7 @@ size_t CutlassMatMulLayer<T, WT>::GetWorkSpaceSize() {
 
     Singleton<CutlassSearchStatus>::GetInstance()->AddCutlassWorkspace(max_m_, max_n_, max_k_, max_ws_bytes);
 
-    KLLM_LOG_DEBUG << fmt::format("Rank[{}] Request {} for CutlassMatMulLayer", rank_, max_ws_bytes);
+    KLLM_LOG_INFO << fmt::format("Rank[{}] Request {} for CutlassMatMulLayer", rank_, max_ws_bytes);
     return max_ws_bytes;
   } else {
     KLLM_THROW(fmt::format("Not supported weight data type: {}. CutlassMatMul only supports TYPE_I4_GROUP.", WT));
@@ -61,7 +61,7 @@ template <typename T, DataType WT>
 Status CutlassMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
   const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 5);
   if (record_iters == 0) {
-    KLLM_LOG_INFO << "$QUANT_PROFILE==0, Skipping CutlassMatMulLayer Preprocess";
+    KLLM_LOG_DEBUG << "$QUANT_PROFILE==0, Skipping CutlassMatMulLayer Preprocess";
     return Status();
   }
   const size_t warmup_iters = std::max(1UL, record_iters / 2);  // warmup不能为0
@@ -76,8 +76,8 @@ Status CutlassMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
     // 检查是否可以跳过
     if (Singleton<CutlassSearchStatus>::GetInstance()->IsCutlassScheduleContain(posible_n, posible_k)) {
       cutlass_config_map_ = Singleton<CutlassSearchStatus>::GetInstance()->GetCutlassSchedule(posible_n, posible_k);
-      KLLM_LOG_INFO << fmt::format("Reusing Profile CutlassMatMul Layer in rank:{}, mnk=({}~{},{},{})", rank_, 1,
-                                   max_posible_m, posible_n, posible_k);
+      KLLM_LOG_DEBUG << fmt::format("Reusing Profile CutlassMatMul Layer in rank:{}, mnk=({}~{},{},{})", rank_, 1,
+                                    max_posible_m, posible_n, posible_k);
       return Status();
     }
     cutlass_config_map_.resize(max_posible_m + 1);  // start from 1 but not 0
