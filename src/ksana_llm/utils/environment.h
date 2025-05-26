@@ -478,7 +478,6 @@ class Environment {
   size_t GetTotalHostBlockNum();
   DataType GetKVCacheType();
   std::vector<int> GetDataParaGroupDevices(int dp_id);
-  size_t GetAttentionTensorParallel();
 
   // Whether specific dp group is enabled in current step.
   void SetDataParaGroupStatus(int dp_group_id, bool enabled);
@@ -495,6 +494,12 @@ class Environment {
   void SetTensorParallelSize(size_t tensor_parallel_size) { tensor_parallel_size_ = tensor_parallel_size; }
 
   size_t GetAttnDataParallelSize() const { return attn_data_parallel_size_; }
+
+  // Get each atten data parallel group size.
+  // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the number of
+  // attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and attn_dp = 2, then each
+  // attn dp group size is 2.
+  size_t GetAttentionTensorParallel();
 
   void SetAttnDataParallelSize(size_t attn_data_parallel_size) { attn_data_parallel_size_ = attn_data_parallel_size; }
 

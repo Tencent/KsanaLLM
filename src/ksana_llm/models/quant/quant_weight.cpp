@@ -289,7 +289,15 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       AddWeightFromTorchTensor(NameReplace(tensor_name, "gate", "up"), tensor);
     } else if (tensor_name.find("o_proj") != std::string::npos || tensor_name.find("down_proj") != std::string::npos) {
       size_t single_size = tensor.size(0) / tensor_para_size_;
-      tensor = TpSplitTensor(tensor, 0, rank_, single_size);
+      int inner_group_rank = rank_;
+      if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+        // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the
+        // number of attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and attn_dp
+        // = 2, then each attn dp group size is 2.
+        single_size = tensor.size(0) / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+        inner_group_rank = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      }
+      tensor = TpSplitTensor(tensor, 0, inner_group_rank, single_size);
       AddWeightFromTorchTensor(tensor_name, tensor);
     } else {
       AddWeightFromTorchTensor(tensor_name, tensor);
@@ -300,12 +308,21 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
     if (tensor_name.find("W_pack") != std::string::npos) {
       size_t q_proj_size = model_config_.size_per_head * model_config_.head_num;
       size_t kv_proj_size = model_config_.size_per_head * model_config_.num_key_value_heads;
-      if (q_proj_size % tensor_para_size_ != 0 || kv_proj_size % tensor_para_size_ != 0) {
+
+      size_t inner_tensor_para_size = tensor_para_size_;
+      if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+        // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the
+        // number of attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and attn_dp
+        // = 2, then each attn dp group size is 2.
+        inner_tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      }
+
+      if (q_proj_size % inner_tensor_para_size != 0 || kv_proj_size % inner_tensor_para_size != 0) {
         KLLM_THROW(
             fmt::format("Model can't run with tensor_para_size == {}. "
                         "The size of q_proj_size {} or kv_proj_size {} cannot be evenly divided by the size of "
                         "tensor_parallel_size_.",
-                        tensor_para_size_, q_proj_size, kv_proj_size));
+                        inner_tensor_para_size, q_proj_size, kv_proj_size));
       }
       torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
       tensor = TrySmartAutoUnpack(tensor_name, tensor);
@@ -317,18 +334,55 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
           tensor,
           {static_cast<int64_t>(q_proj_size), static_cast<int64_t>(kv_proj_size), static_cast<int64_t>(kv_proj_size)},
           1);
-
-      q_proj_size /= tensor_para_size_;
-      kv_proj_size /= tensor_para_size_;
-      tensors[0] = TpSplitTensor(tensors[0], 1, rank_, q_proj_size);
-      tensors[1] = TpSplitTensor(tensors[1], 1, rank_, kv_proj_size);
-      tensors[2] = TpSplitTensor(tensors[2], 1, rank_, kv_proj_size);
+      int inner_group_rank = rank_;
+      if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+        // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the
+        // number of attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and attn_dp
+        // = 2, then each attn dp group size is 2.
+        q_proj_size /= Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+        q_proj_size /= Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+        inner_group_rank = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      } else {
+        q_proj_size /= tensor_para_size_;
+        kv_proj_size /= tensor_para_size_;
+      }
+      tensors[0] = TpSplitTensor(tensors[0], 1, inner_group_rank, q_proj_size);
+      tensors[1] = TpSplitTensor(tensors[1], 1, inner_group_rank, kv_proj_size);
+      tensors[2] = TpSplitTensor(tensors[2], 1, inner_group_rank, kv_proj_size);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "q_proj"), tensors[0], weight_data_type);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "k_proj"), tensors[1], weight_data_type);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "v_proj"), tensors[2], weight_data_type);
     } else if (tensor_name.find(".experts.") != std::string::npos) {
       LoadMoeIntQuantWeight(tensor_name, weight_shape, weight_data_type, weight_ptr);
-    } else if (tensor_name.find("o_proj") != std::string::npos || tensor_name.find("down_proj") != std::string::npos) {
+    } else if (tensor_name.find("o_proj") != std::string::npos) {
+      size_t inner_tensor_para_size = tensor_para_size_;
+      int inner_group_rank = rank_;
+      if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+        if (model_config_.quant_config.desc_act == true && tensor_name.find(".scales") != std::string::npos) {
+          inner_tensor_para_size = 1;
+          inner_group_rank = 0;
+        } else {
+          // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the
+          // number of attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and
+          // attn_dp = 2, then each attn dp group size is 2.
+          inner_tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+          inner_group_rank = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+        }
+      }
+
+      if (weight_shape[0] % inner_tensor_para_size != 0) {
+        KLLM_THROW(
+            fmt::format("Model can't run with tensor_para_size == {}."
+                        "The size of weight_shape[0] {} cannot be evenly divided by the size of tensor_para_size_",
+                        inner_tensor_para_size, weight_shape[0]));
+      }
+      torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
+      tensor = TrySmartAutoUnpack(tensor_name, tensor);
+
+      size_t single_size = tensor.size(0) / inner_tensor_para_size;
+      tensor = TpSplitTensor(tensor, 0, inner_group_rank, single_size);
+      AddWeightFromTorchTensor(tensor_name, tensor, weight_data_type);
+    } else if (tensor_name.find("down_proj") != std::string::npos) {
       if (weight_shape[0] % tp != 0) {
         KLLM_THROW(
             fmt::format("Model can't run with tensor_para_size == {}."
@@ -392,8 +446,16 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       torch::Tensor v_head_tensor = tensors[1].contiguous();
 
       size_t single_size = head_num / tensor_para_size_;
-      kv_b_nope_tensor = TpSplitTensor(kv_b_nope_tensor, 1, rank_, single_size).flatten(1);
-      v_head_tensor = TpSplitTensor(v_head_tensor, 1, rank_, single_size).flatten(1);
+      int inner_group_rank = rank_;
+      if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+        // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the
+        // number of attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and attn_dp
+        // = 2, then each attn dp group size is 2.
+        single_size = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+        inner_group_rank = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      }
+      kv_b_nope_tensor = TpSplitTensor(kv_b_nope_tensor, 1, inner_group_rank, single_size).flatten(1);
+      v_head_tensor = TpSplitTensor(v_head_tensor, 1, inner_group_rank, single_size).flatten(1);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "kv_b_proj", "kv_b_nope_proj"), kv_b_nope_tensor,
                                weight_data_type);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "kv_b_proj", "v_head_proj"), v_head_tensor, weight_data_type);
@@ -424,8 +486,16 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
       torch::Tensor q_b_rope_tensor = tensors[1].contiguous();
 
       size_t single_size = head_num / tensor_para_size_;
-      q_b_nope_tensor = TpSplitTensor(q_b_nope_tensor, 1, rank_, single_size).flatten(1);
-      q_b_rope_tensor = TpSplitTensor(q_b_rope_tensor, 1, rank_, single_size).flatten(1);
+      int inner_group_rank = rank_;
+      if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+        // NOTE(karlluo): for tp + attn_dp, all gpus consist tensor parallel group, attn_data_parallel_size is the
+        // number of attn dp groups and conduct tp in each dp groups. For example, if tp = 4, then gpus = 4 and attn_dp
+        // = 2, then each attn dp group size is 2.
+        single_size = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+        inner_group_rank = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      }
+      q_b_nope_tensor = TpSplitTensor(q_b_nope_tensor, 1, inner_group_rank, single_size).flatten(1);
+      q_b_rope_tensor = TpSplitTensor(q_b_rope_tensor, 1, inner_group_rank, single_size).flatten(1);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "q_b_proj", "q_b_nope_proj"), q_b_nope_tensor,
                                weight_data_type);
       AddWeightFromTorchTensor(NameReplace(tensor_name, "q_b_proj", "q_b_rope_proj"), q_b_rope_tensor,
@@ -1002,12 +1072,17 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
   // For q_b_proj scale
   if (tensor_name.find(".q_b_proj.weight_scale") != std::string::npos) {
     size_t tensor_para_offset = rank_;
+    size_t inner_tensor_para_size = tensor_para_size_;
+    if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+      tensor_para_offset = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      inner_tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+    }
     size_t para_pitch =
-        DivRoundUp(weight_shape[0], tensor_para_size_) * weight_shape[1] * GetTypeSize(weight_data_type);
+        DivRoundUp(weight_shape[0], inner_tensor_para_size) * weight_shape[1] * GetTypeSize(weight_data_type);
     tensor_para_offset *= para_pitch;
 
-    tensor_manager_->AddWeightTensor(tensor_name, {DivRoundUp(weight_shape[0], tensor_para_size_), weight_shape[1]},
-                                     weight_data_type);
+    tensor_manager_->AddWeightTensor(
+        tensor_name, {DivRoundUp(weight_shape[0], inner_tensor_para_size), weight_shape[1]}, weight_data_type);
     MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + tensor_para_offset,
                 weights_map_[tensor_name].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                 context_->GetMemoryManageStreams()[rank_]);
@@ -1045,12 +1120,17 @@ bool QuantWeight<T>::LoadMlaFp8E4m3BlockWiseScale(const std::string& tensor_name
   // For kv_b_proj scale
   if (tensor_name.find(".kv_b_proj.weight_scale") != std::string::npos) {
     size_t tensor_para_offset = rank_;
+    size_t inner_tensor_para_size = tensor_para_size_;
+    if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
+      tensor_para_offset = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+      inner_tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
+    }
     size_t para_pitch =
-        DivRoundUp(weight_shape[0], tensor_para_size_) * weight_shape[1] * GetTypeSize(weight_data_type);
+        DivRoundUp(weight_shape[0], inner_tensor_para_size) * weight_shape[1] * GetTypeSize(weight_data_type);
     tensor_para_offset *= para_pitch;
 
-    tensor_manager_->AddWeightTensor(tensor_name, {DivRoundUp(weight_shape[0], tensor_para_size_), weight_shape[1]},
-                                     weight_data_type);
+    tensor_manager_->AddWeightTensor(
+        tensor_name, {DivRoundUp(weight_shape[0], inner_tensor_para_size), weight_shape[1]}, weight_data_type);
     MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + tensor_para_offset,
                 weights_map_[tensor_name].GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                 context_->GetMemoryManageStreams()[rank_]);
@@ -1184,6 +1264,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
           weights_map_[dequant_weight_name].GetPtr<void>(), size_t(weights_map_[weight_name].shape[0]),
           size_t(weights_map_[weight_name].shape[1]), model_config_.quant_config.weight_block_size[1],
           context_->GetMemoryManageStreams()[rank_].Get());
+
       weights_map_.erase(weight_name);
       weights_map_.erase(weight_scale_name);
 
@@ -1367,7 +1448,7 @@ Status QuantWeight<T>::ProcessMlaFp8E4m3BlockWiseScaleOfWeight() {
                             size_t(weights_map_[dequant_vhead_weight_name].shape[1]), rank_);
       weights_map_.erase(dequant_vhead_weight_name);
     }  // end if
-  }  // end for loop
+  }    // end for loop
   return Status();
 }
 #  endif

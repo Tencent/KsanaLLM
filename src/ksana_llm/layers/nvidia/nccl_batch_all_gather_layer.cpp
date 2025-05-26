@@ -66,7 +66,7 @@ Status NcclBatchAllGatherLayer<T>::Forward(const std::vector<Tensor>& input_tens
 
   size_t seq_len = h;
 
-  // For every group, send data on id 0 to rank 0.
+  // For every dp group, send data on id 0 to rank 0.
   int dst_dev_rank = 0;
   if (rank_ == 0) {
     size_t offset = 0;

@@ -39,8 +39,8 @@
 #include "csrc/kernels/nvidia/paged_attention/cache_copy_flash_attn_layout.h"
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/paged_attention.h"
-#include "csrc/kernels/nvidia/permute/permute.h"
 #include "csrc/kernels/nvidia/per_token_group_quant/per_token_group_quant_8bit.h"
+#include "csrc/kernels/nvidia/permute/permute.h"
 #include "csrc/kernels/nvidia/samplers/greedy.h"
 #include "csrc/utils/nvidia/cuda_fp8_utils.h"
 
@@ -534,7 +534,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -1434,10 +1434,10 @@ Status Permute(Tensor& input_tensor, Tensor& output_tensor, const std::vector<si
     InvokePermute<__nv_fp8_e4m3>(input_tensor.GetPtr<void>(), output_tensor.GetPtr<void>(), input_tensor.shape,
                                  permutation, stream.Get());
 #else
-    KLLM_THROW(fmt::format("Permute of type {} is not yet implement", input_tensor.dtype));
+    KLLM_THROW(fmt::format("Permute of type {} is not yet implement", GetTypeString(input_tensor.dtype)));
 #endif
   } else {
-    KLLM_THROW(fmt::format("Permute of type {} is not yet implement", input_tensor.dtype));
+    KLLM_THROW(fmt::format("Permute of type {} is not yet implement", GetTypeString(input_tensor.dtype)));
   }
   return Status();
 }
@@ -2397,9 +2397,9 @@ void InvokeAbsorbMlaPagedAttention(
   if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 || KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
     int32_t* dst_block_table_ptr = block_table_ptr + batch * max_blocks_per_seq;
     llm_kernels::nvidia::ConvertToScalar<SCALAR_T, CACHE_T, KV_DTYPE>(
-        reinterpret_cast<CACHE_T*>(k_cache_ptr), reinterpret_cast<SCALAR_T*>(v_cache_ptr),
-        block_table_ptr, dst_block_table_ptr,
-        batch * max_blocks_per_seq, block_size * (kv_lora_rank + qk_rope_head_dim), k_scale, v_scale, stream);
+        reinterpret_cast<CACHE_T*>(k_cache_ptr), reinterpret_cast<SCALAR_T*>(v_cache_ptr), block_table_ptr,
+        dst_block_table_ptr, batch * max_blocks_per_seq, block_size * (kv_lora_rank + qk_rope_head_dim), k_scale,
+        v_scale, stream);
     k_cache_ptr = v_cache_ptr;
     block_table_ptr = dst_block_table_ptr;
     KLLM_LOG_DEBUG << "ConvertToScalar num:" << batch * max_blocks_per_seq;

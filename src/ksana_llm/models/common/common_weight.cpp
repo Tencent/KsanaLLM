@@ -237,13 +237,13 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
         weight_ptr = weight_cpu_tensor.data_ptr();
         weight_data_type = weight_data_type_;
       } else {
-        KLLM_LOG_WARNING << "Weight " << tensor_name << " data type " << weight_data_type << " can't cast to type "
-                         << weight_data_type_;
+        KLLM_LOG_WARNING << "Weight " << tensor_name << " data type " << GetTypeString(weight_data_type)
+                         << " can't cast to type " << GetTypeString(weight_data_type_);
       }
     } else if (weight_data_type != TYPE_FP16 && weight_data_type != TYPE_BF16 &&
                (model_config_.quant_config.method != QUANT_GPTQ || weight_data_type != TYPE_INT32) &&
                weight_data_type != TYPE_FP8_E4M3) {
-      KLLM_LOG_WARNING << "Weight " << tensor_name << " data type is " << weight_data_type;
+      KLLM_LOG_WARNING << "Weight " << tensor_name << " data type is " << GetTypeString(weight_data_type);
     }
 
     // GPT-1 and GPT-2 use Conv1D instead of Linear, we need to do an extra transpose.

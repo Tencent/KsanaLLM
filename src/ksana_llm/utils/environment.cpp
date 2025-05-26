@@ -435,7 +435,7 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
                     tensor_parallel_size_, attn_data_parallel_size_));
   }
 
-#ifdef ENABLE_ACL
+#if (defined(ENABLE_ACL) || defined(ENABLE_TOPS))
   if (attn_data_parallel_size_ > 1) {
     KLLM_THROW(
         fmt::format("Huawei Ascend does not support data parallelism, please set attn_data_parallel_size to 1."));

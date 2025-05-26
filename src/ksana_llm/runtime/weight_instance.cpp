@@ -219,6 +219,7 @@ void WeightInstance::LoadWeightsAndModelsMap(bool& loaded_from_cache) {
   if (std::getenv("ENABLE_MODEL_CACHE") != nullptr && !loaded_from_cache) {
     SaveWeightsToCache();
   }
+
   ProcessWeights();
 }
 

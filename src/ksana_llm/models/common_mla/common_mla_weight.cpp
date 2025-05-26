@@ -29,6 +29,10 @@ Status CommonMlaWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
   int dp_tensor_para_size = Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
   int dp_rank = rank_ % dp_tensor_para_size;
 
+  KLLM_LOG_DEBUG << fmt::format("Loading weights from file: {}\nweight_name_list:{}\ncustom_name_list{}",
+                                weights_loader->GetTensorFileName(), Vector2Str(weight_name_list),
+                                Vector2Str(custom_name_list));
+
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
     std::string& tensor_name = custom_name_list[idx];
     std::string& weight_name = weight_name_list[idx];

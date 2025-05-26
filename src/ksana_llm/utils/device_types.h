@@ -180,11 +180,28 @@ enum DataType {
 };
 
 __attribute__((unused)) static std::string GetTypeString(DataType dtype) {
-  static const std::unordered_map<DataType, std::string> type_map{
-      {TYPE_INVALID, "invalid"}, {TYPE_BOOL, "bool"},     {TYPE_BYTES, "bytes"},   {TYPE_UINT8, "uint8"},
-      {TYPE_UINT16, "uint16"},   {TYPE_UINT32, "uint32"}, {TYPE_UINT64, "uint64"}, {TYPE_INT8, "int8"},
-      {TYPE_INT16, "int16"},     {TYPE_INT32, "int32"},   {TYPE_INT64, "int64"},   {TYPE_FP16, "float16"},
-      {TYPE_BF16, "bfloat16"},   {TYPE_FP32, "float32"},  {TYPE_FP64, "float64"}};
+  static const std::unordered_map<DataType, std::string> type_map{{TYPE_INVALID, "invalid"},
+                                                                  {TYPE_BOOL, "bool"},
+                                                                  {TYPE_BYTES, "bytes"},
+                                                                  {TYPE_UINT8, "uint8"},
+                                                                  {TYPE_UINT16, "uint16"},
+                                                                  {TYPE_UINT32, "uint32"},
+                                                                  {TYPE_UINT64, "uint64"},
+                                                                  {TYPE_INT8, "int8"},
+                                                                  {TYPE_INT16, "int16"},
+                                                                  {TYPE_INT32, "int32"},
+                                                                  {TYPE_INT64, "int64"},
+                                                                  {TYPE_FP16, "float16"},
+                                                                  {TYPE_BF16, "bfloat16"},
+                                                                  {TYPE_FP32, "float32"},
+                                                                  {TYPE_FP64, "float64"},
+                                                                  {TYPE_BYTES, "bytes"},
+                                                                  {TYPE_FP8_E4M3, "fp8_e4m3"},
+                                                                  {TYPE_I4_GROUP, "int4_group"},
+                                                                  {TYPE_BLOCK_FP8_E4M3, "block_fp8_e4m3"},
+                                                                  {TYPE_FP8_E5M2, "fp8_e5m2"},
+                                                                  {TYPE_VOID, "void"},
+                                                                  {TYPE_POINTER, "pointer"}};
   return type_map.count(dtype) ? type_map.at(dtype) : "invalid";
 }
 
