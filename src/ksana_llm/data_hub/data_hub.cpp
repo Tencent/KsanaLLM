@@ -13,6 +13,7 @@
 #include "ksana_llm/distributed/control_message.h"
 #include "ksana_llm/distributed/packet_type.h"
 #include "ksana_llm/distributed/raw_packet.h"
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/utils/critical_zone.h"
 #include "ksana_llm/utils/status.h"
 
@@ -157,11 +158,13 @@ Status SendHiddenUnits(size_t schedule_id) {
 }
 
 Status ResetReceiveWaiter() {
+  ProfileEvent::PushEvent("ResetReceiveWaiter");
   std::lock_guard<std::mutex> lock(g_waiters_mutex);
   // Reset all waiters
   for (auto& pair : g_waiters) {
     pair.second->Reset(1);
   }
+  ProfileEvent::PopEvent();
   return Status();
 }
 
@@ -184,15 +187,22 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
   }
 
   if (do_recv) {
+    ProfileEvent::PushEvent("RecvHiddenUnits_dorecv");
     LeaveDeviceComputingCriticalZone();
     KLLM_LOG_DEBUG << "LeaveDeviceComputingCriticalZone. schedule_id=" << schedule_id;
     // Free old hidden units.
     FreeHiddenUnits(schedule_id);
+    ProfileEvent::PushEvent("GetFromDeviceRecvQueue");
     HiddenUnitDeviceBuffer* hidden_unit_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue(schedule_id);
+    ProfileEvent::PopEvent();
+
     // TODO(robertyuan): There is a risk that others schedule id enter first. Replace with condition_variable later.
     KLLM_LOG_DEBUG << "try EnterDeviceComputingCriticalZone schedule_id=" << schedule_id
                    << ", hidden_unit_buffer=" << hidden_unit_buffer;
+    ProfileEvent::PushEvent("WaitToEnterCompute");
     EnterDeviceComputingCriticalZone();
+    ProfileEvent::PopEvent();
+
     KLLM_LOG_DEBUG << "EnterDeviceComputingCriticalZone schedule_id=" << schedule_id;
     if (!hidden_unit_buffer) {
       KLLM_LOG_ERROR << "GetFromDeviceRecvQueue error, empty result. schedule_id=" << schedule_id;
@@ -203,6 +213,7 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
     assert(hidden_unit_buffer->schedule_id == schedule_id);
     SetCurrentHiddenUnitBuffer(hidden_unit_buffer);
     waiter->Notify();
+    ProfileEvent::PopEvent();
     return Status();
   }
 
@@ -211,6 +222,7 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
 }
 
 Status FreeHiddenUnits(size_t schedule_id) {
+  ProfileEvent::PushEvent("FreeHiddenUnits");
   HiddenUnitDeviceBuffer* hidden_unit_buffer;
   {
     std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
@@ -230,6 +242,7 @@ Status FreeHiddenUnits(size_t schedule_id) {
     std::lock_guard<std::mutex> lock(g_hidden_unit_buffer_map_mutex);
     g_hidden_unit_buffer_map.erase(schedule_id);
   }
+  ProfileEvent::PopEvent();
   return Status();
 }
 

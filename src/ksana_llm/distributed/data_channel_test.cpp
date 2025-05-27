@@ -80,10 +80,15 @@ class DataChannelTest : public testing::Test {
       return GetPacketObject(packet_type, body_size);
     };
 
-    master_data_channel_ =
-        std::make_shared<DataChannel>(master_packet_creation_fn, master_hidden_unit_buffer_pool_, master_env_);
-    worker_data_channel_ =
-        std::make_shared<DataChannel>(worker_packet_creation_fn, worker_hidden_unit_buffer_pool_, worker_env_);
+    std::shared_ptr<Context> master_context_ =
+        std::make_shared<Context>(master_env_->GetTensorParallelSize(), master_env_->GetAttnDataParallelSize());
+    std::shared_ptr<Context> worker_context_ =
+        std::make_shared<Context>(worker_env_->GetTensorParallelSize(), worker_env_->GetAttnDataParallelSize());
+
+    master_data_channel_ = std::make_shared<DataChannel>(master_packet_creation_fn, master_hidden_unit_buffer_pool_,
+                                                         master_env_, master_context_);
+    worker_data_channel_ = std::make_shared<DataChannel>(worker_packet_creation_fn, worker_hidden_unit_buffer_pool_,
+                                                         worker_env_, worker_context_);
   }
 
   void TearDown() override {

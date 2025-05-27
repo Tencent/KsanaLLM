@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "ksana_llm/distributed/raw_packet.h"
+#include "ksana_llm/runtime/threadpool.h"
 #include "ksana_llm/utils/blocking_queue.h"
+#include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
@@ -89,8 +91,10 @@ class HiddenUnitBufferPool {
   Status PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit);
   HiddenUnitDeviceBuffer* GetFromSendQueue();
 
-  Status ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev, HiddenUnitHostBuffer* hidden_unit_host);
-  Status ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host, HiddenUnitDeviceBuffer* hidden_unit_dev);
+  Status ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev, HiddenUnitHostBuffer* hidden_unit_host,
+                                   std::shared_ptr<Context> context);
+  Status ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host, HiddenUnitDeviceBuffer* hidden_unit_dev,
+                                   std::shared_ptr<Context> context);
 
   // Get bytes of host buffer.
   size_t GetHostPacketSize(Packet* packet);

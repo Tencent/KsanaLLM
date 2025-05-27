@@ -4,6 +4,8 @@
 
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
 
+#include "ksana_llm/profiler/profile_event.h"
+
 #include "ksana_llm/utils/tensor.h"
 
 namespace ksana_llm {
@@ -173,8 +175,7 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   const Tensor& input = hidden_buffer_tensors_0[0];
   const size_t seq_len = input.shape[0];
   const size_t hidden_units = input.shape[1];
-  forwarding_context.perf_profiler_->PushProfileEvent(
-      fmt::format("CommonAttention_seq_len_{}_hidden_units_{}", seq_len, hidden_units));
+  ProfileEvent::PushEvent(fmt::format("CommonAttention_seq_len_{}_hidden_units_{}", seq_len, hidden_units), rank);
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   std::vector<Tensor> empty_tensors;
   set_torch_stream_layers_->Forward(empty_tensors, empty_tensors);
@@ -187,18 +188,18 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   CREATE_BUFFER_SCOPE(q_rope_buffer_tensors, mla_buffers_.q_rope_buffer);
 
   // kv_a_lora proj MatMul
-  forwarding_context.perf_profiler_->PushProfileEvent("attn_kv_a_lora_proj");
+  ProfileEvent::PushEvent("attn_kv_a_lora_proj", rank);
   STATUS_CHECK_RETURN(attn_kv_a_lora_projs_->Forward(input, hidden_buffer_tensors_1));
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
 
-  forwarding_context.perf_profiler_->PushProfileEvent("kv_a_layernorm");
+  ProfileEvent::PushEvent("kv_a_layernorm", rank);
   kv_a_layernorms_->Forward(hidden_buffer_tensors_1, kv_buffer_tensors);
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
 
   // kv_a_rope_lora proj MatMul
-  forwarding_context.perf_profiler_->PushProfileEvent("kv_a_rope_proj");
+  ProfileEvent::PushEvent("kv_a_rope_proj", rank);
   STATUS_CHECK_RETURN(attn_kv_a_ropes_->Forward(input, k_rope_buffer_tensors));
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
   Tensor prefill_hidden_buffer_1 = input;
   Tensor decode_hidden_buffer_1 = input;
   Tensor q_b_rope_input = input;
@@ -206,21 +207,21 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   // 降维度，q_lora_rank存在
   if (use_q_lora_) {
     // q_a proj MatMul
-    forwarding_context.perf_profiler_->PushProfileEvent("q_a_proj");
+    ProfileEvent::PushEvent("q_a_proj", rank);
     STATUS_CHECK_RETURN(attn_q_a_projs_->Forward(input, q_buffer_tensors));
-    forwarding_context.perf_profiler_->PopProfileEvent();
-    forwarding_context.perf_profiler_->PushProfileEvent("q_a_layernorm");
+    ProfileEvent::PopEvent();
+    ProfileEvent::PushEvent("q_a_layernorm", rank);
     q_a_layernorms_->Forward(q_buffer_tensors, hidden_buffer_tensors_1);
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
     prefill_hidden_buffer_1 = hidden_buffer_tensors_1[0];
     decode_hidden_buffer_1 = hidden_buffer_tensors_1[0];
     q_b_rope_input = hidden_buffer_tensors_1[0];
   }
 
   // q_b_rope proj MatMul
-  forwarding_context.perf_profiler_->PushProfileEvent("q_b_rope_proj_weight");
+  ProfileEvent::PushEvent("q_b_rope_proj_weight", rank);
   STATUS_CHECK_RETURN(attn_q_b_rope_projs_->Forward(q_b_rope_input, q_rope_buffer_tensors));
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
 
   const size_t decode_tokens = forwarding_context.model_input_->page_single_input.total_dp_input_ids_len +
                                forwarding_context.model_input_->page_dual_input.total_dp_input_ids_len;
@@ -253,64 +254,64 @@ Status MultiHeadLatentAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_t
   // For prefill
   if (context_tokens) {
     // q_b_lora proj MatMul
-    forwarding_context.perf_profiler_->PushProfileEvent("context_tokens q_b_nope_proj");
+    ProfileEvent::PushEvent("context_tokens q_b_nope_proj", rank);
     STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(prefill_hidden_buffer_1, prefill_q_buffer_tensors));
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
   }
 
   // For decode
   if (decode_tokens) {
     if (absorb_type_ == AbsorbWeightsType::kAbsorbTypeUKV) {
-      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens w_q_uk");
+      ProfileEvent::PushEvent("decode_tokens w_q_uk", rank);
       STATUS_CHECK_RETURN(attn_w_q_uks_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
-      forwarding_context.perf_profiler_->PopProfileEvent();
+      ProfileEvent::PopEvent();
     } else if (absorb_type_ == AbsorbWeightsType::kAbsorbTypeBMM) {
-      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens q_b_nope_proj");
+      ProfileEvent::PushEvent("decode_tokens q_b_nope_proj", rank);
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
-      forwarding_context.perf_profiler_->PopProfileEvent();
+      ProfileEvent::PopEvent();
 
       // transpose and w_uk_t bmm
-      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens attn_w_uk_t_bmm");
+      ProfileEvent::PushEvent("decode_tokens attn_w_uk_t_bmm", rank);
       int decode_tokens_num = decode_q_buffer_tensors_tmp[0].shape[0];
       decode_q_buffer_tensors_tmp[0].shape = {decode_tokens_num, head_num_per_tp_, qk_nope_head_dim_};
       STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(
           {decode_q_buffer_tensors_tmp[0], hidden_buffer_tensors_1[0], hidden_buffer_tensors_0[0]},
           decode_q_buffer_tensors_tmp));
-      forwarding_context.perf_profiler_->PopProfileEvent();
+      ProfileEvent::PopEvent();
 
       hidden_buffer_tensors_0[0].shape[0] = seq_len;
       hidden_buffer_tensors_1[0].shape[0] = seq_len;
     } else {
-      forwarding_context.perf_profiler_->PushProfileEvent("decode_tokens q_b_nope_proj");
+      ProfileEvent::PushEvent("decode_tokens q_b_nope_proj", rank);
       STATUS_CHECK_RETURN(attn_q_b_lora_projs_->Forward(decode_hidden_buffer_1_tmp, decode_q_buffer_tensors_tmp));
-      forwarding_context.perf_profiler_->PopProfileEvent();
+      ProfileEvent::PopEvent();
     }
   }
 
   if (context_tokens) {
-    forwarding_context.perf_profiler_->PushProfileEvent("FlashAttentionForward");
+    ProfileEvent::PushEvent("FlashAttentionForward", rank);
     FlashAttentionForward(hidden_buffer_tensors_0, hidden_buffer_tensors_1, reduce_buffer_tensors,
                           prefill_q_buffer_tensors[0], q_rope_buffer_tensors[0], kv_buffer_tensors[0],
                           k_rope_buffer_tensors[0], forwarding_context);
     if (decode_tokens != 0) {
       std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
     }
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
   }
 
   if (decode_tokens != 0) {
-    forwarding_context.perf_profiler_->PushProfileEvent("PagedAttentionForward");
+    ProfileEvent::PushEvent("PagedAttentionForward", rank);
     PagedAttentionForward(hidden_buffer_tensors_0, hidden_buffer_tensors_1, reduce_buffer_tensors,
                           decode_q_buffer_tensors_tmp[0], q_rope_buffer_tensors[0], kv_buffer_tensors[0],
                           k_rope_buffer_tensors[0], forwarding_context);
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
   }
 
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
   set_torch_stream_layers_->Clear();
 #endif
 
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
   return Status();
 }
 

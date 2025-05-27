@@ -8,6 +8,7 @@
 #include "ksana_llm/distributed/data_channel_interface.h"
 #include "ksana_llm/distributed/raw_socket.h"
 
+#include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/status.h"
 
@@ -17,7 +18,9 @@ namespace ksana_llm {
 class DataChannel : public DataChannelInterface {
  public:
   DataChannel(PacketCreationFunc packet_creation_fn = GetPacketObject,
-              HiddenUnitBufferPool* hidden_unit_buffer_pool = nullptr, std::shared_ptr<Environment> env = nullptr);
+              HiddenUnitBufferPool* hidden_unit_buffer_pool = nullptr, std::shared_ptr<Environment> env = nullptr,
+              std::shared_ptr<Context> context = nullptr);
+
   virtual ~DataChannel();
 
   // For master node only.
@@ -62,6 +65,8 @@ class DataChannel : public DataChannelInterface {
 
   // Send data buffers to remote.
   std::shared_ptr<std::thread> send_packet_thread_ = nullptr;
+
+  std::shared_ptr<Context> context_ = nullptr;
 
   // data ip and port.
   std::string data_host_;

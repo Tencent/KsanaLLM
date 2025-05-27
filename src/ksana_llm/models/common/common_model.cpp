@@ -8,6 +8,7 @@
 
 #include "fmt/core.h"
 #include "ksana_llm/data_hub/data_hub.h"
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_types.h"
@@ -25,7 +26,6 @@ CommonModel<T>::CommonModel(const ModelConfig& model_config, const int rank, std
   context_ = context;
   rank_ = rank;
   GetBufferManager()->SetRank(rank_);
-  GetPerfProfiler()->SetRank(rank_);
 
   KLLM_LOG_DEBUG << "Working mode info, is_standalone:" << context_->IsStandalone()
                  << ", is_chief:" << context_->IsChief();
@@ -67,7 +67,7 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
     for (size_t i = 0; i < forwarding_context_buffer_size; ++i) {
       auto forwarding_context = std::make_unique<ForwardingContext<T>>();
       forwarding_context->Init(context_, rank_, model_config_, pipeline_config_, model_buffers_.buffers_.get(),
-                               GetBufferManager(), GetPerfProfiler());
+                               GetBufferManager());
       forwarding_context_buffer_.push_back(std::move(forwarding_context));
     }
 
@@ -422,6 +422,7 @@ Status CommonModel<T>::Forward(size_t schedule_id, std::shared_ptr<ksana_llm::Ba
                                std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
   // Get the forwarding context for this schedule_id
   ForwardingContext<T>* forwarding_context = GetForwardingContext(schedule_id);
+  ProfileEvent::PushEvent("CommonModel_Forward", forwarding_context->rank_);
 
   forwarding_context->UpdateBeforeForward(forward_reqs, run_mode);
 
@@ -440,6 +441,7 @@ Status CommonModel<T>::Forward(size_t schedule_id, std::shared_ptr<ksana_llm::Ba
   if (context_->IsStandalone() || epilogue) {
     LmHead(*forwarding_context, base_weight, forward_reqs, run_mode);
   }
+  ProfileEvent::PopEvent();
   return Status();
 }
 
@@ -447,6 +449,7 @@ template <typename T>
 Status CommonModel<T>::LookupEmbedding(ForwardingContext<T>& forwarding_context,
                                        std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                        std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
+  ProfileEvent::PushEvent("CommonModel_LookupEmbedding", forwarding_context.rank_);
   // CPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
   // decoder.
@@ -475,6 +478,7 @@ Status CommonModel<T>::LookupEmbedding(ForwardingContext<T>& forwarding_context,
                                  forwarding_context.model_input_->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
                                 residual_buffer);
   }
+  ProfileEvent::PopEvent();
   return Status();
 }
 
@@ -533,6 +537,7 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
 #endif
 
   // lm_head
+  ProfileEvent::PushEvent("CommonModel_LmHead", forwarding_context.rank_);
   STATUS_CHECK_RETURN(lm_head_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
@@ -547,7 +552,7 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
     forwarding_context.model_communicator_->AllGather({hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]},
                                                       hidden_buffer_tensors_0);
   }
-
+  ProfileEvent::PopEvent();
 
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "logits")) {

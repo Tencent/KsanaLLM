@@ -9,6 +9,7 @@
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/concat_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_utils.h"
 
@@ -79,7 +80,7 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   // Common attention
   mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
 
-  forwarding_context.perf_profiler_->PushProfileEvent("PostAttentionAllReduce");
+  ProfileEvent::PushEvent("DS_PostAttentionAllReduce", forwarding_context.rank_);
   if (forwarding_context.attn_data_parallel_size_ > 1) {
     // NOTE(karlluo): for attention data parallel, we need to do allreduce inner attention dp and then allgather the
     // alreduce result. for example, if we have 4 GPUs(tensor_para_size = 4), and each 2 GPUs relate to 1 attention
@@ -106,7 +107,7 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   } else {
     tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
   }
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
 
   // Attn residual add
   STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
@@ -118,9 +119,9 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   STATUS_CHECK_RETURN(
       CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
-  forwarding_context.perf_profiler_->PushProfileEvent("CommonAllReduce");
+  ProfileEvent::PushEvent("DS_CommonAllReduce", forwarding_context.rank_);
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
 
   // Mlp residual add
   STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
@@ -137,40 +138,40 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
   size_t hidden_units = hidden_buffer_tensors_0[0].shape[1];
   auto& gated_buffer_ = reduce_buffer_tensors;
 
-  forwarding_context.perf_profiler_->PushProfileEvent(
-      fmt::format("CommonMlp_seq_len_{}_hidden_units_{}", seq_len, hidden_units));
+  ProfileEvent::PushEvent(fmt::format("DS_CommonMlp_seq_len_{}_hidden_units_{}", seq_len, hidden_units),
+                          forwarding_context.rank_);
 
   if (!is_moe_) {
-    forwarding_context.perf_profiler_->PushProfileEvent("CommonMlp");
+    ProfileEvent::PushEvent("CommonMlp", forwarding_context.rank_);
     mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context);
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
   } else {
     CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
     // Expert gating MatMul
-    forwarding_context.perf_profiler_->PushProfileEvent("gate");
+    ProfileEvent::PushEvent("gate", forwarding_context.rank_);
     STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0, gated_buffer_));
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
 
-    forwarding_context.perf_profiler_->PushProfileEvent("MOE");
+    ProfileEvent::PushEvent("MOE", forwarding_context.rank_);
     STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], moe_buffer_tensors));
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
 
-    forwarding_context.perf_profiler_->PushProfileEvent("CommonShareMlp");
+    ProfileEvent::PushEvent("CommonShareMlp", forwarding_context.rank_);
     STATUS_CHECK_RETURN(shared_mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
                                              forwarding_context));
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
 
     // Add moe output and share_expert output
     if (forwarding_context.model_communicator_) {
       STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
     } else {
-      forwarding_context.perf_profiler_->PushProfileEvent("add_layer_");
+      ProfileEvent::PushEvent("add_layer", forwarding_context.rank_);
       STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
-      forwarding_context.perf_profiler_->PopProfileEvent();
+      ProfileEvent::PopEvent();
     }
   }
 
-  forwarding_context.perf_profiler_->PopProfileEvent();
+  ProfileEvent::PopEvent();
   return Status();
 }
 
@@ -282,6 +283,7 @@ Status DeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_contex
 
 template <typename T>
 Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context, const RunMode run_mode) {
+  ProfileEvent::PushEvent("DS_LayerForward", forwarding_context.rank_);
   const bool is_multi_token_forward = forwarding_context.model_input_->multi_token_request_num > 0;
   const bool need_recv = !forwarding_context.context_->IsChief() && run_mode == RunMode::kMain;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
@@ -296,6 +298,7 @@ Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context
     size_t batch_size = forwarding_context.model_input_->batch_size;
     size_t forwarding_token_num = forwarding_context.model_input_->input_ids.shape[0];
     time_t time_cost_ms = end_time_ms - start_time_ms;
+    time_cost_ms = time_cost_ms != 0 ? time_cost_ms : 1;
     KLLM_LOG_DEBUG << "Forward layer[" << forwarding_context.pipeline_config_.lower_layer_idx << ", "
                    << forwarding_context.pipeline_config_.upper_layer_idx << "] cost " << time_cost_ms
                    << "ms, reqs throughput(req/s): " << batch_size * 1000 / time_cost_ms
@@ -309,6 +312,7 @@ Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context
     }
   }
 
+  ProfileEvent::PopEvent();
   return Status();
 }
 

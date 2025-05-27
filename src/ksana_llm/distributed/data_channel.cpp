@@ -19,7 +19,8 @@
 namespace ksana_llm {
 
 DataChannel::DataChannel(PacketCreationFunc packet_creation_fn, HiddenUnitBufferPool* hidden_unit_buffer_pool,
-                         std::shared_ptr<Environment> env) {
+                         std::shared_ptr<Environment> env, std::shared_ptr<Context> context) {
+  context_ = context;
   server_raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
   client_raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
 
@@ -166,7 +167,7 @@ Status DataChannel::ProcessHostToDeviceLoop() {
 
     HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
 
-    hidden_unit_buffer_pool_->ConvertHostBufferToDevice(hidden_unit_dev, hidden_unit_host);
+    hidden_unit_buffer_pool_->ConvertHostBufferToDevice(hidden_unit_dev, hidden_unit_host, context_);
     KLLM_LOG_DEBUG << "DataChannel::ProcessHostToDeviceLoop. schedule_id=" << hidden_unit_dev->schedule_id
                    << ", hidden_unit_dev=" << hidden_unit_dev;
     hidden_unit_buffer_pool_->PutToDeviceRecvQueue(hidden_unit_dev);
@@ -192,7 +193,7 @@ Status DataChannel::ProcessSendPacketLoop() {
 
     // Convert device buffer to host.
     HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
-    hidden_unit_buffer_pool_->ConvertDeviceBufferToHost(hidden_unit_host, hidden_unit);
+    hidden_unit_buffer_pool_->ConvertDeviceBufferToHost(hidden_unit_host, hidden_unit, context_);
 
     // Reset packet size.
     packet->size = hidden_unit_buffer_pool_->GetHostPacketSize(packet);
@@ -204,9 +205,15 @@ Status DataChannel::ProcessSendPacketLoop() {
     std::string downstream_host = pipeline_config.downstream_host;
     uint16_t downstream_port = pipeline_config.downstream_port;
 
-    KLLM_LOG_DEBUG << "DataChannel::ProcessSendPacketLoop send hidden_unit to downstream worker. schedule_id="
-                   << hidden_unit->schedule_id;
+    time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    ProfileEvent::PushEvent(fmt::format("Send_buffer_id_{}_shape_{}_{}", hidden_unit->schedule_id,
+                                        hidden_unit_host->shape_dims[0], hidden_unit_host->shape_dims[1]));
     Status status = client_raw_socket_->Send({downstream_host, downstream_port}, packet);
+    ProfileEvent::PopEvent();
+    time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    KLLM_LOG_DEBUG << "DataChannel::ProcessSendPacketLoop send packet schedule_id:" << hidden_unit->schedule_id
+                   << " cost time: " << end_time_ms - start_time_ms << " ms, shape:" << hidden_unit_host->shape_dims[0]
+                   << ", " << hidden_unit_host->shape_dims[1];
 
     if (!status.OK()) {
       KLLM_LOG_ERROR << "DataChannel process send packet loop error, send packet failed. schedule_id="

@@ -11,6 +11,9 @@
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
+
+#include "ksana_llm/profiler/profile_event.h"
+
 #include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/environment.h"
@@ -277,6 +280,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
                  << ", page_dp_single_input: " << page_single_input.dp_reqs.size()
                  << ", page_dp_dual_input: " << page_dual_input.dp_reqs.size();
 
+  ProfileEvent::PushEvent("StartPrepareReqs", rank_);
   PrepareFlexibleCache(flash_input);
   CheckUseCache(forward_reqs);
 
@@ -316,6 +320,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   // NOTE(karlluo): please keep PrepareATBKVCache at the last of prepare process
   PrepareATBKVCache(forward_reqs, multi_token_request_num > 0);
 #endif
+  ProfileEvent::PopEvent();
 }
 
 void ModelInput::PrepareMetadata() {
@@ -1009,11 +1014,13 @@ void ModelInput::PrepareSingleDecode() {
     KLLM_LOG_DEBUG << "page_single_input empty";
     return;
   }
+  ProfileEvent::PushEvent("PrepareSingleDecode", rank_);
   PreparePageInput(page_single_input);
   PrepareKVCacheBlocks(page_single_input);
   PrepareKVCacheBlockTable(page_single_input);
   PrepareDecodeRotary(page_single_input);
   PrepareFlashMla(page_single_input);
+  ProfileEvent::PopEvent();
 }
 
 void ModelInput::PrepareDualDecode() {
@@ -1021,11 +1028,13 @@ void ModelInput::PrepareDualDecode() {
     KLLM_LOG_DEBUG << "page_dual_input empty";
     return;
   }
+  ProfileEvent::PushEvent("PrepareDualDecode", rank_);
   PreparePageInput(page_dual_input);
   PrepareKVCacheBlocks(page_dual_input);
   PrepareKVCacheBlockTable(page_dual_input);
   PrepareDecodeRotary(page_dual_input);
   PrepareFlashMla(page_dual_input);
+  ProfileEvent::PopEvent();
 }
 
 void ModelInput::PreparePrefill() {
@@ -1034,12 +1043,14 @@ void ModelInput::PreparePrefill() {
     return;
   }
 
+  ProfileEvent::PushEvent("PreparePrefill", rank_);
   if (use_cache) {
     PrepareKVCacheBlocks(flash_input);
     PrepareKVCacheBlockTable(flash_input);
   }
 
   PrepareFlashRotary(flash_input);
+  ProfileEvent::PopEvent();
 }
 
 void ModelInput::PrepareFlexibleCache(input_info& input) {

@@ -30,6 +30,10 @@ class HiddenUnitBufferTest : public testing::Test {
   void SetUp() override {
     std::string config_file = GetTestConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
+
+    int tp_para = Singleton<Environment>::GetInstance()->GetTensorParallelSize();
+    uint32_t attn_data_parallel_size = Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
+    context_ = std::make_shared<Context>(tp_para, attn_data_parallel_size);
   }
 
   void TearDown() override {}
@@ -118,6 +122,7 @@ class HiddenUnitBufferTest : public testing::Test {
   }
 
  protected:
+  std::shared_ptr<Context> context_ = nullptr;
   DataType weight_type_;
   size_t max_token_num_;
   size_t tensor_para_size_;
@@ -150,7 +155,7 @@ TEST_F(HiddenUnitBufferTest, TestConvert) {
   EXPECT_EQ(host_hidden_unit->shape_dims[1], 3);
 
   // Covert to device.
-  GetHiddenUnitBufferPool()->ConvertHostBufferToDevice(dev_hidden_unit, host_hidden_unit);
+  GetHiddenUnitBufferPool()->ConvertHostBufferToDevice(dev_hidden_unit, host_hidden_unit, context_);
   EXPECT_EQ(host_hidden_unit->shape_dims[0], dev_hidden_unit->tensors[0].shape[0]);
   EXPECT_EQ(host_hidden_unit->shape_dims[1], dev_hidden_unit->tensors[0].shape[1]);
 
@@ -158,7 +163,7 @@ TEST_F(HiddenUnitBufferTest, TestConvert) {
   Packet* new_packet = GetHiddenUnitBufferPool()->GetHostBuffer();
   EXPECT_TRUE(new_packet != nullptr);
   HiddenUnitHostBuffer* new_host_hidden_unit = reinterpret_cast<HiddenUnitHostBuffer*>(new_packet->body);
-  GetHiddenUnitBufferPool()->ConvertDeviceBufferToHost(new_host_hidden_unit, dev_hidden_unit);
+  GetHiddenUnitBufferPool()->ConvertDeviceBufferToHost(new_host_hidden_unit, dev_hidden_unit, context_);
   EXPECT_EQ(host_hidden_unit->shape_dims[0], new_host_hidden_unit->shape_dims[0]);
   EXPECT_EQ(host_hidden_unit->shape_dims[1], new_host_hidden_unit->shape_dims[1]);
 
@@ -214,7 +219,7 @@ TEST_F(HiddenUnitBufferTest, TestHiddenUnitBufferPool) {
 
   // Get a device buffer and converted from a host buffer.
   HiddenUnitDeviceBuffer* dev_hidden_unit = GetHiddenUnitBufferPool()->GetDeviceBuffer();
-  GetHiddenUnitBufferPool()->ConvertHostBufferToDevice(dev_hidden_unit, recv_host_hidden_unit);
+  GetHiddenUnitBufferPool()->ConvertHostBufferToDevice(dev_hidden_unit, recv_host_hidden_unit, context_);
   EXPECT_EQ(host_hidden_unit->schedule_id, dev_hidden_unit->schedule_id);
 
   HiddenUnitDeviceBuffer* send_dev_hidden_unit;

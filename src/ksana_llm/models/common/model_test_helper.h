@@ -7,7 +7,7 @@
 #include "ksana_llm/models/base/buffer_manager.h"
 #include "ksana_llm/models/base/forwarding_context.h"
 #include "ksana_llm/models/base/layer_creation_context.h"
-#include "ksana_llm/utils/perf_profiler.h"
+#include "ksana_llm/profiler/profile_event.h"
 
 #include "ksana_llm/layers/cast_layer.h"
 #include "ksana_llm/models/base/fake_weight_for_test.h"
@@ -28,12 +28,10 @@ class FakeModel {
         size_per_head_(model_config.size_per_head) {
     SetDevice(rank_);
     buffer_mgr_.SetRank(rank_);
-    perf_profiler_.SetRank(rank_);
 
     bool return_hidden_states = pipeline_config.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer);
     buffers_.Init(context_, rank_, model_config, return_hidden_states, &buffer_mgr_);
-    forwarding_context_.Init(context, rank, model_config, pipeline_config, buffers_.buffers_.get(), &buffer_mgr_,
-                             &perf_profiler_);
+    forwarding_context_.Init(context, rank, model_config, pipeline_config, buffers_.buffers_.get(), &buffer_mgr_);
     // Initialize instances for each layer.
     layer_creation_context_.Init(base_weight, shared_matmul_workspace_buffer_, context, rank, pipeline_config,
                                  model_config, &buffer_mgr_);
@@ -146,7 +144,6 @@ class FakeModel {
   uint32_t size_per_head_;
 
   BufferManager buffer_mgr_;
-  PerfProfiler perf_profiler_;
 
   Tensor host_residual_buffer_tensor_;
   std::vector<Tensor> residual_fp32_buffer_{1};

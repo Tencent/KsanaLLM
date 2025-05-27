@@ -9,6 +9,7 @@
 #  include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
 #endif
 
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_utils.h"
@@ -306,6 +307,7 @@ std::function<void()> Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sam
 // Transfer sampling parameters to the device
 void Sampler::SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use_temperature,
                                         SamplingDeviceParameter& sampling_device_parameter, Stream& stream) {
+  ProfileEvent::PushEvent("SamplingParameterToDevice", rank_);
   if (use_top_k) {
     MemcpyAsync(device_topKs_, host_topKs_.data(), sizeof(int) * sampling_device_parameter.bs, MEMCPY_HOST_TO_DEVICE,
                 stream);
@@ -323,11 +325,13 @@ void Sampler::SamplingParameterToDevice(bool use_top_k, bool use_top_p, bool use
                 MEMCPY_HOST_TO_DEVICE, stream);
     sampling_device_parameter.device_temperatures = device_temperatures_;
   }
+  ProfileEvent::PopEvent();
 }
 
 Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sampling_reqs,
                                                 SamplingDeviceParameter& sampling_device_parameter,
                                                 float*& device_logits, Stream& stream) {
+  ProfileEvent::PushEvent("PrepareDeviceLogitsAndParameter", rank_);
   bool use_top_k = false;
   bool use_top_p = false;
   bool use_temperature = false;
@@ -390,6 +394,7 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   // top_p and temperature are applyed on the logits after softmax.
   sampling_device_parameter.logits_softmax |= use_top_p | use_temperature;
   SamplingParameterToDevice(use_top_k, use_top_p, use_temperature, sampling_device_parameter, stream);
+  ProfileEvent::PopEvent();
   return Status();
 }
 
@@ -397,6 +402,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
   if (rank_ != 0) {
     return Status();
   }
+  ProfileEvent::PushEvent("Sampling", rank_);
 
   float* device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;
@@ -423,6 +429,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
   }
   std::vector<std::vector<float>> probs_output(sampling_reqs.size());
   CopyProbsOutputToRequests(sampling_reqs, probs_output, stream);
+  ProfileEvent::PopEvent();
   return Status();
 }
 

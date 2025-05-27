@@ -34,7 +34,7 @@ Status BatchedMatMulLayer<T>::Forward(const std::vector<Tensor>& input_tensors, 
   void* cublas_workspace = nullptr;
   size_t workspace_size = 0;
   if (workspace_buffer_ == nullptr || workspace_buffer_->GetTotalBytes() == 0) {
-    KLLM_LOG_ERROR << " Can not reuse workspace for batched matmul layer.";
+    KLLM_LOG_WARNING << "No workspace can be reused for batched matmul layer.";
   } else {
     cublas_workspace = workspace_buffer_->GetPtr<void>();
     workspace_size = workspace_buffer_->GetTotalBytes();

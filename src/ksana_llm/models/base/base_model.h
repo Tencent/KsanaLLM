@@ -8,7 +8,7 @@
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/device_types.h"
-#include "ksana_llm/utils/perf_profiler.h"
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/tensor.h"
 #ifdef ENABLE_CUDA
@@ -44,12 +44,7 @@ class BaseModel {
   // Implement this method if cuda graph is used.
   virtual Status WarmUpCudaGraph() { return Status(); }
 
-  // TODO(robertyuan): remove after CommonModel is deleted
-  void PushProfileEvent(const std::string& profile_event_name) { perf_profiler_.PushProfileEvent(profile_event_name); }
-  void PopProfileEvent() { perf_profiler_.PopProfileEvent(); }
-
   BufferManager* GetBufferManager() { return &buffer_mgr_; }
-  PerfProfiler* GetPerfProfiler() { return &perf_profiler_; }
 
  protected:
   std::shared_ptr<Context> context_{nullptr};
@@ -60,8 +55,6 @@ class BaseModel {
 
   // Whether cuda graph is enabled.
   bool enable_cuda_graph_ = true;
-
-  PerfProfiler perf_profiler_;
 
 #ifdef ENABLE_CUDA
   // The cuda graph runner.

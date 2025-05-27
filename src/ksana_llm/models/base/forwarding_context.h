@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "ksana_llm/models/base/layer_creation_context.h"
-#include "ksana_llm/utils/perf_profiler.h"
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/utils/tensor.h"
 
 #include "ksana_llm/models/base/model_communicator.h"
@@ -60,8 +60,7 @@ class ForwardingContext {
  public:
   ~ForwardingContext() {}
   void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-            const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr,
-            PerfProfiler* perf_profiler);
+            const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr);
 
   void UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 
@@ -89,8 +88,6 @@ class ForwardingContext {
 
   // The model communicator.
   std::shared_ptr<ModelCommunicator<T>> model_communicator_;
-
-  PerfProfiler* perf_profiler_;
 
   size_t attn_data_parallel_size_ = 1;
 

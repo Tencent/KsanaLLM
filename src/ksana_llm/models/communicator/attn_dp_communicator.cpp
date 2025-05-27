@@ -14,7 +14,7 @@ Status AttnDpCommunicator<T>::PrepareInput(std::vector<Tensor>& dp_input_buffer_
                                            ForwardingContext<T>& forwarding_context) {
   // Extract tokens of current dp group.
   if (Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() > 1) {
-    forwarding_context.perf_profiler_->PushProfileEvent("PostAttentionDataParallelDataPrepare");
+    ProfileEvent::PushEvent("PostAttentionDataParallelDataPrepare", forwarding_context.rank_);
     int dp_group_id = forwarding_context.model_input_->attn_dp_group_id_;
     std::vector<int> dp_token_offset = forwarding_context.model_input_->attn_dp_group_offsets_;
     int total_token_num = hidden_buffer_tensors_0[0].shape[0];
@@ -38,7 +38,7 @@ Status AttnDpCommunicator<T>::PrepareInput(std::vector<Tensor>& dp_input_buffer_
     dp_input_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
     dp_input_buffer_tensors[0].shape[0] = (prefill_end - prefill_beg) + (decode_end - decode_beg);
     std::swap(hidden_buffer_tensors_0, dp_input_buffer_tensors);
-    forwarding_context.perf_profiler_->PopProfileEvent();
+    ProfileEvent::PopEvent();
   }
 
   return Status();

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ksana_llm/profiler/reporter.h"
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/runtime/model_instance.h"
@@ -57,6 +58,7 @@ static std::unordered_map<InferStage, InferStage> kGroupStageMap = {
 void LlmRuntime::BuildForwardRequests(
     size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs) {
+  ProfileEvent::PushEvent("BuildForwardRequests_A");
   int logits_offset = 0;
   for (auto& req_ptr : reqs) {
     req_ptr->step += 1;
@@ -79,6 +81,7 @@ void LlmRuntime::BuildForwardRequests(
                                         key->GetLogitsPtr(schedule_id));
     grouped_reqs[key][grouped_stage].push_back(forward_req);
   }
+  ProfileEvent::PopEvent();
 }
 
 void LlmRuntime::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req,
@@ -122,6 +125,7 @@ void LlmRuntime::BuildForwardRequests(
     std::vector<std::shared_ptr<WorkerInferRequest>>& reqs,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs) {
   int logits_offset = 0;
+  ProfileEvent::PushEvent("BuildForwardRequests_B");
   for (size_t i = 0; i < reqs.size(); ++i) {
     std::shared_ptr<WorkerInferRequest>& req_ptr = reqs[i];
     req_ptr->step += 1;
@@ -168,6 +172,7 @@ void LlmRuntime::BuildForwardRequests(
 #endif
     grouped_reqs[key][grouped_stage].push_back(forward_req);
   }
+  ProfileEvent::PopEvent();
 }
 
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
@@ -226,6 +231,7 @@ Status LlmRuntime::RunSerially(
     size_t schedule_id,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs,
     bool epilogue, RunMode run_mode) {
+  ProfileEvent::PushEvent("RunSerially");
   Status result_status = Status();
   for (auto& [model_inst, stage_vec_reqs] : grouped_reqs) {
     for (auto& [stage, vec_req] : stage_vec_reqs) {
@@ -239,11 +245,13 @@ Status LlmRuntime::RunSerially(
       }
     }
   }
+  ProfileEvent::PopEvent();
   return result_status;
 }
 
 template <typename T>
 void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<T>>& reqs) {
+  ProfileEvent::PushEvent("ReorderInferRequests");
   // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
   // the requests are first sorted to utilize contiguous space for accelerated inference.
   // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
@@ -270,6 +278,7 @@ void LlmRuntime::ReorderInferRequests(std::vector<std::shared_ptr<T>>& reqs) {
       return a_token_num > b_token_num;
     }
   });
+  ProfileEvent::PopEvent();
 }
 
 Status LlmRuntime::Forward(size_t schedule_id, std::vector<std::shared_ptr<InferRequest>>& reqs, bool epilogue,
@@ -289,6 +298,7 @@ Status LlmRuntime::AuxForward(
     size_t schedule_id,
     std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>& grouped_reqs,
     bool epilogue, RunMode run_mode) {
+  ProfileEvent::PushEvent("AuxForward");
   // context decode and decode run serially in single thread
   if (context_->IsRunContextDecodeAndDecodeSerially()) {
     // Wait all instances done and check status.
@@ -312,7 +322,7 @@ Status LlmRuntime::AuxForward(
       }
     }
   }
-
+  ProfileEvent::PopEvent();
   return result_status;
 }
 
@@ -496,6 +506,7 @@ Status LlmRuntime::Step(ScheduleOutput* schedule_output, bool epilogue) {
 Status LlmRuntime::StepOnChief(ScheduleOutput* schedule_output, bool epilogue) {
   KLLM_LOG_DEBUG << "Enter llm runtime StepOnChief. schedule_id=" << schedule_output->schedule_id
                  << ", epilogue=" << epilogue;
+  ProfileEvent::PushEvent(fmt::format("StepOnChief_{}_{}", schedule_output->schedule_id, epilogue));
 
   std::shared_ptr<ModelInstance> model_instance = schedule_output->running_reqs[0]->model_instance;
   ReorderInferRequests(schedule_output->running_reqs);
@@ -513,6 +524,7 @@ Status LlmRuntime::StepOnChief(ScheduleOutput* schedule_output, bool epilogue) {
 
   // Sampling only in standalone mode or epilogue=true in distributed mode
   if (context_->IsStandalone() || epilogue) {
+    ProfileEvent::PushEvent("SamplingAndMTP");
     Sampling(schedule_output->schedule_id, schedule_output->running_reqs);
     DraftTokenFilter(schedule_output->running_reqs);
     MTPForward(schedule_output->schedule_id, schedule_output->running_reqs, epilogue);
@@ -522,14 +534,17 @@ Status LlmRuntime::StepOnChief(ScheduleOutput* schedule_output, bool epilogue) {
     model_instance->FreeResources(schedule_output->schedule_id);
     LeaveDeviceComputingCriticalZone();
     KLLM_LOG_DEBUG << "LeaveDeviceComputingCriticalZone. schedule_id=" << schedule_output->schedule_id;
+    ProfileEvent::PopEvent();
   }
   KLLM_LOG_DEBUG << "Leave llm runtime StepOnChief. schedule_id=" << schedule_output->schedule_id
                  << ", epilogue=" << epilogue;
+  ProfileEvent::PopEvent();
   return Status();
 }
 
 Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) {
   KLLM_LOG_DEBUG << "llm runtime StepOnWorker invoked.";
+  ProfileEvent::PushEvent(fmt::format("StepOnWorker", epilogue));
   EnterDeviceComputingCriticalZone();
   // Worker always pass result to next step
   KLLM_CHECK(epilogue == false);
@@ -587,7 +602,7 @@ Status LlmRuntime::StepOnWorker(ScheduleOutput* schedule_output, bool epilogue) 
   Forward(schedule_output->schedule_id, schedule_output->worker_running_reqs, epilogue);
   model_instance->FreeResources(schedule_output->schedule_id);
   LeaveDeviceComputingCriticalZone();
-
+  ProfileEvent::PopEvent();
   return Status();
 }
 

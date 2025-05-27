@@ -126,21 +126,19 @@ class AttnDpCommunicatorTest : public testing::Test {
           Tensor(MemoryLocation::LOCATION_DEVICE, data_type, {total_token_num, hidden_size}, device_id);
       dp_input_buffer_tensors_device.push_back(dp_input_tensor);
 
-      PerfProfiler perf_profiler;
       BufferManager buffer_mgr;
       buffer_mgr.SetRank(device_id);
       ModelBuffers model_buffer;
       model_buffer.Init(context, device_id, model_config, false, &buffer_mgr);
       ForwardingContext<T> forwarding_context;
       forwarding_context.Init(context, device_id, model_config, context->pipeline_config_, model_buffer.buffers_.get(),
-                              &buffer_mgr, nullptr);
+                              &buffer_mgr);
 
       size_t each_attn_dp_group_size = tp_size / attn_data_parallel_size;
       forwarding_context.model_input_->attn_dp_group_id_ = device_id / each_attn_dp_group_size;
       forwarding_context.model_input_->attn_dp_group_size_ = attn_data_parallel_size;
       forwarding_context.model_input_->attn_dp_group_offsets_ = dp_token_offset;
       forwarding_context.model_input_->attn_dp_group_gather_offsets_ = dp_token_gather_offset;
-      forwarding_context.perf_profiler_ = &perf_profiler;
 
       std::shared_ptr<AttnDpCommunicator<T>> attn_dp_communicator = std::make_shared<AttnDpCommunicator<T>>();
       attn_dp_communicator->PrepareInput(dp_input_buffer_tensors_device, hidden_buffer_tensors_device,
@@ -223,14 +221,13 @@ class AttnDpCommunicatorTest : public testing::Test {
     while (mutext != tp_size) {
     }
 
-    PerfProfiler perf_profiler;
     BufferManager buffer_mgr;
     buffer_mgr.SetRank(device_id);
     ModelBuffers model_buffer;
     model_buffer.Init(context, device_id, model_config, false, &buffer_mgr);
     ForwardingContext<T> forwarding_context;
     forwarding_context.Init(context, device_id, model_config, context->pipeline_config_, model_buffer.buffers_.get(),
-                            &buffer_mgr, nullptr);
+                            &buffer_mgr);
 
     std::vector<int> dp_token_offset_vec(attn_dp_size * 4, 0);
     memcpy(dp_token_offset_vec.data(), dp_token_offset, dp_token_offset_vec.size() * sizeof(int));
@@ -243,7 +240,6 @@ class AttnDpCommunicatorTest : public testing::Test {
     forwarding_context.model_input_->attn_dp_group_size_ = attn_dp_size;
     forwarding_context.model_input_->attn_dp_group_offsets_ = dp_token_offset_vec;
     forwarding_context.model_input_->attn_dp_group_gather_offsets_ = dp_token_gather_offset_vec;
-    forwarding_context.perf_profiler_ = &perf_profiler;
     forwarding_context.rank_ = device_id;
 
     std::shared_ptr<AttnDpCommunicator<T>> attn_dp_communicator = std::make_shared<AttnDpCommunicator<T>>();

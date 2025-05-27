@@ -147,9 +147,11 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
 
     // Send schedule result to all workers if in distributed mode and init hidden unit buffer.
     if (!context_->IsStandalone()) {
+      ProfileEvent::PushEvent("BroadcastScheduleOutput");
       KLLM_LOG_DEBUG << "Broadcast schedule output schedule_id=" << schedule_output.schedule_id << " to all workers.";
       BroadcastScheduleOutput(&schedule_output);
       InitHiddenUnits(schedule_output.schedule_id);
+      ProfileEvent::PopEvent();
     }
 
     Status status = llm_runtime_->Step(&schedule_output, false);
@@ -161,6 +163,7 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
 
     // Wait until last worker done.
     if (!context_->IsStandalone()) {
+      ProfileEvent::PushEvent("WaitUntilLastWorkerDone");
       SendHiddenUnits(schedule_output.schedule_id);
 
       // lm head & sampling
@@ -171,6 +174,7 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
       }
       // free again.
       FreeHiddenUnits(schedule_output.schedule_id);
+      ProfileEvent::PopEvent();
     }
 
     time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();

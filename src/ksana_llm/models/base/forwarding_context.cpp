@@ -141,11 +141,10 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
 template <typename T>
 void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
                                 const PipelineConfig& pipeline_config, ForwardingBuffers* buffers,
-                                BufferManager* buffer_mgr, PerfProfiler* perf_profiler) {
+                                BufferManager* buffer_mgr) {
   pipeline_config_ = pipeline_config;
   context_ = context;
   rank_ = rank;
-  perf_profiler_ = perf_profiler;
   attn_data_parallel_size_ = model_config.attn_data_para_size;
   buffers_ = buffers;
 
@@ -194,6 +193,7 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
 
 template <typename T>
 void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
+  ProfileEvent::PushEvent("UpdateBeforeForward", rank_);
   model_input_->ParseFromRequests(forward_reqs, run_mode);
 
   // create forward shape tensor
@@ -221,6 +221,7 @@ void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forw
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
   ((Tensor)attn_ctx_.flag_tensor).GetPtr<bool>()[0] = model_input_->use_cache;
+  ProfileEvent::PopEvent();
 }
 
 template <typename T>
