@@ -166,7 +166,7 @@ template <typename T>
 float* CommonModel<T>::GetLogitsPtr(size_t schedule_id) {
   SetDevice(rank_);
   ForwardingContext<T>* forwarding_context = GetForwardingContext(schedule_id);
-  return ((Tensor)forwarding_context->model_output_->logits_tensor).GetPtr<float>();
+  return forwarding_context->model_output_->logits_tensor.template GetPtr<float>();
 }
 
 template <typename T>
@@ -548,9 +548,6 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
                                                       hidden_buffer_tensors_0);
   }
 
-  forwarding_context.UpdateAfterForward(forward_reqs);
-
-  std::vector<Tensor> logits_buffer{forwarding_context.model_output_->logits_tensor};
 
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     if (UpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "logits")) {
@@ -559,6 +556,8 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
     }
   }
 
+  forwarding_context.UpdateAfterForward(forward_reqs);
+  std::vector<Tensor> logits_buffer{forwarding_context.model_output_->logits_tensor};
   STATUS_CHECK_RETURN(
       cast_layer_->Forward({hidden_buffer_tensors_0[0], forwarding_context.attn_ctx_.forward_shape}, logits_buffer));
 

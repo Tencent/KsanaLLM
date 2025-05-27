@@ -11,28 +11,30 @@ namespace ksana_llm {
 
 void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config, bool use_mtp,
                              BufferManager* buffer_mgr) {
-  size_t vocab_size_pad_ =
-      DivRoundUp(model_config.vocab_size, model_config.tensor_para_size) * model_config.tensor_para_size;
+  auto env = Singleton<Environment>::GetInstance();
+  const size_t tensor_para_size = model_config.tensor_para_size;
+  const size_t head_num = model_config.head_num;
+  const size_t size_per_head = model_config.size_per_head;
+  const size_t hidden_units = size_per_head * head_num;
+  const size_t head_num_per_tp = head_num / env->GetAttentionTensorParallel();
+  const size_t num_kv_heads_per_tp = model_config.num_key_value_heads / env->GetAttentionTensorParallel();
+  const size_t max_token_num = model_config.max_step_token_num;  // max seq len for a step (batch)
+  const size_t max_batch_size = model_config.max_batch_size;
+  size_t vocab_size_pad = DivRoundUp(model_config.vocab_size, tensor_para_size) * tensor_para_size;
 
-  size_t head_num = model_config.head_num;
-  size_t size_per_head = model_config.size_per_head;
-  size_t hidden_units = size_per_head * head_num;
-  size_t tensor_para_size = model_config.tensor_para_size;
-  size_t head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  size_t num_kv_heads_per_tp =
-      model_config.num_key_value_heads / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-
-  size_t max_token_num = model_config.max_step_token_num;
-  size_t max_batch_size = model_config.max_batch_size;
+  BatchSchedulerConfig batch_scheduler_config;
+  env->GetBatchSchedulerConfig(batch_scheduler_config);
+  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.logits_num_per_req;
 
   size_t inter_size_per_tp = model_config.inter_size / tensor_para_size;
   if (model_config.has_shared_experts) {
-    size_t shared = model_config.moe_config.shared_expert_inter_size / tensor_para_size;
+    const size_t shared = model_config.moe_config.shared_expert_inter_size / tensor_para_size;
     inter_size_per_tp = std::max(inter_size_per_tp, shared);
   }
   // inter_size_per_tp * 2 is used for the output of the fused gate_proj and up_proj in mlp
   size_t max_dim = std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units),
                             inter_size_per_tp * 2);
+
   if (model_config.use_mla) {
     size_t qk_nope_head_dim = model_config.mla_config.qk_nope_head_dim;
     size_t qk_rope_head_dim = model_config.mla_config.qk_rope_head_dim;
@@ -52,12 +54,13 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
     // For buffer reuse of MlaPageAtten, see MlaPagedAttention for details.
     size_t mla_page_attn_size = kv_lora_rank * (head_num_per_tp * 2 + 1) + qk_rope_head_dim * (head_num_per_tp + 1);
     mla_page_attn_size = std::max(mla_page_attn_size, head_num_per_tp * mla_flash_attn_size);
-    vocab_size_pad_ = std::max(vocab_size_pad_, mla_page_attn_size);
+    vocab_size_pad = std::max(vocab_size_pad, mla_page_attn_size);
   }
-  KLLM_LOG_DEBUG << "max_batch_size=" << max_batch_size << ", vocab_size_pad_=" << vocab_size_pad_
+
+  KLLM_LOG_DEBUG << "max_batch_size=" << max_batch_size << ", vocab_size_pad=" << vocab_size_pad
                  << ", max_token_num=" << max_token_num << ", max_dim=" << max_dim << ", hidden_units=" << hidden_units
                  << ", inter_size_per_tp=" << inter_size_per_tp;
-  const size_t hidden_buffer_size = std::max(max_batch_size * vocab_size_pad_, max_token_num * max_dim);
+  const size_t hidden_buffer_size = std::max(max_logits_tokens * vocab_size_pad, max_token_num * max_dim);
   const size_t residual_buffer_size = max_token_num * hidden_units;
   // `shared_buffer_` is shared by `gated_buffer_`, `reduce_buffer_` and `paged_buffer_`.
   const size_t shared_buffer_size = max_token_num * std::max(inter_size_per_tp, hidden_units * 2);
@@ -68,11 +71,10 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", {hidden_buffer_size}, weight_type);
   shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer", {shared_buffer_size}, weight_type);
 
-  size_t dp_input_buffer_size = model_config.attn_data_para_size > 1 ? hidden_buffer_size : 1;
+  const size_t dp_input_buffer_size = model_config.attn_data_para_size > 1 ? hidden_buffer_size : 1;
   dp_input_buffer = buffer_mgr->CreateBufferTensor("dp_input_buffer", {dp_input_buffer_size}, weight_type);
 
-  const int max_seq_len = model_config.max_token_num;  // max seq len for one request
-
+  const size_t max_seq_len = model_config.max_token_num;  // max seq len for one request
   // TODO(robertyuan): This buffer is too large
   // TODO(jinxcwu): Move all env to environment
   // 双重判断，避免非mla模型但设置了环境变量的情况
@@ -80,10 +82,7 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
     kv_cache_buffer = buffer_mgr->CreateBufferTensor("kv_cache_buffer", {0}, TYPE_FP32);
   } else {
     kv_cache_buffer = buffer_mgr->CreateBufferTensor(
-        "kv_cache_buffer",
-        {static_cast<uint64_t>(max_batch_size), static_cast<uint64_t>((max_seq_len + 511) / 512),
-         static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(size_per_head) + 2},
-        TYPE_FP32);
+        "kv_cache_buffer", {max_batch_size, (max_seq_len + 511) / 512, head_num_per_tp, size_per_head + 2}, TYPE_FP32);
   }
 
   if (use_mtp) {
@@ -172,7 +171,10 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
 
   attn_ctx_.flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1}, rank_);
 
-  model_output_ = std::make_shared<ModelOutput>(max_batch_size, vocab_size_pad_, rank_, context_,
+  BatchSchedulerConfig batch_scheduler_config;
+  Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
+  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.logits_num_per_req;
+  model_output_ = std::make_shared<ModelOutput>(max_logits_tokens, vocab_size_pad_, rank_, context_,
                                                 max_token_num * hidden_units, weight_type);
 
   // Model communicator is only required when tp size is greater than 1.

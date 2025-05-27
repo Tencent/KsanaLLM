@@ -121,8 +121,9 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   ConnectorConfig connector_config_;
 
   // For one schedule instance.
-  size_t dp_max_step_token_num_ = 0;
-  size_t dp_max_batch_size_ = 0;
+  size_t dp_max_step_token_num_;
+  size_t dp_max_batch_size_;
+  size_t dp_max_logits_num_;
 };
 
 }  // namespace ksana_llm

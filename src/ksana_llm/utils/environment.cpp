@@ -491,6 +491,9 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   batch_scheduler_config_.enable_mtp_module =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_mtp_module", false);
 
+  // When MTP is enabled, each request requires calculating logits for 2 tokens.
+  batch_scheduler_config_.logits_num_per_req = batch_scheduler_config_.enable_mtp_module ? 2 : 1;
+
   // Read block manager config.
   block_manager_config_.host_allocator_config.block_token_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.block_manager.block_token_num", 16);

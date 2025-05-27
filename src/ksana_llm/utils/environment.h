@@ -258,6 +258,10 @@ struct BatchSchedulerConfig {
   // consumption, especially when dealing with long texts.
   size_t split_fuse_token_num = 0;
 
+  // The number of tokens per request requiring logits computation defaults to 1. When MTP or speculative decoding is
+  // enabled, a single request will compute logits for multiple trailing tokens.
+  size_t logits_num_per_req = 1;
+
   bool enable_speculative_decoding = false;
   bool enable_mtp_module = false;
 };

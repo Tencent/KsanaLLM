@@ -25,10 +25,10 @@ namespace ksana_llm {
 
 ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config, int tp_num)
     : BaseScheduleStrategy(batch_scheduler_config, tp_num) {
-  auto transfer_engine = TransferEngine::GetInstance();
   auto env = Singleton<Environment>::GetInstance();
+
   env->GetConnectorConfigs(connector_config_);
-  transfer_engine->Initialize(connector_config_.group_role);
+  TransferEngine::GetInstance()->Initialize(connector_config_.group_role);
 
   if (env->IsFlashMlaEnable() && IsAbsorbWeightsEnabled()) {
     decode_token_num_threshold_ = 2;  // input_ids <= 2 will regard as decode, using page attention
@@ -36,6 +36,7 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
 
   dp_max_step_token_num_ = batch_scheduler_config_.max_step_token_num / env->GetAttnDataParallelSize();
   dp_max_batch_size_ = batch_scheduler_config_.max_batch_size / env->GetAttnDataParallelSize();
+  dp_max_logits_num_ = dp_max_batch_size_ * batch_scheduler_config.logits_num_per_req;
 }
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {
@@ -229,22 +230,22 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
   // step_not_kv_cached_token_num: Total count of tokens without KV caching, directly affecting computational workload
   // requirements
   size_t step_token_num = 0, step_not_kv_cached_token_num = 0;
-  size_t total_sampling_token_num = 0;
+  size_t total_sampling_token_num = 0, req_num = 0;
   for (auto it = batch_state_->schedule_output->running_reqs.begin();
        it != batch_state_->schedule_output->running_reqs.end();) {
-    auto req = *it;
+    const auto &req = *it;
     const size_t not_kv_cached_token_num = req->forwarding_tokens.size() - req->kv_cached_token_num;
     const size_t req_token_num = not_kv_cached_token_num <= decode_token_num_threshold_ ? not_kv_cached_token_num
                                                                                         : req->forwarding_tokens.size();
-    // total_sampling_token_num must <= max_batch_size, due to hidden buffer size
     if (step_token_num + req_token_num > dp_max_step_token_num_ ||
-        total_sampling_token_num + req->sampling_token_num > dp_max_batch_size_) {
+        total_sampling_token_num + req->sampling_token_num > dp_max_logits_num_ || req_num >= dp_max_batch_size_) {
       it = RecomputeRequest(it);
       continue;
     }
     step_token_num += req_token_num;
     step_not_kv_cached_token_num += not_kv_cached_token_num;
     total_sampling_token_num += req->sampling_token_num;
+    ++req_num;
     ++it;
   }
   return {step_token_num, step_not_kv_cached_token_num};
@@ -616,9 +617,10 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     return;
   }
 
-  size_t step_batch_size = 0;
+  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size();
+  size_t step_logits_num = 0;
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
-    step_batch_size += req->sampling_token_num;
+    step_logits_num += req->sampling_token_num;
   }
   auto [step_token_num, step_not_kv_cached_token_num] = CheckRunningQueueStepTokens();
   for (auto it = batch_state_->swapped_queue.begin(); it != batch_state_->swapped_queue.end();) {
@@ -667,7 +669,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
     const size_t step_needed_block_num =
         cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
-    if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
+    if (step_logits_num + req->sampling_token_num <= dp_max_logits_num_ && step_batch_size < dp_max_batch_size_ &&
         step_token_num + req->draft_tokens.size() + kStepGenerateTokenNum <= dp_max_step_token_num_ &&
         swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       // Merge pending swapout requests before swap in.
@@ -680,7 +682,8 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
       status = cache_manager_->SwapinRequestAsync(req->req_id, swapin_needed_block_num, req->kv_cache_blocks,
                                                   swapin_memory_blocks);
       if (status.OK()) {
-        step_batch_size += req->sampling_token_num;
+        ++step_batch_size;
+        step_logits_num += req->sampling_token_num;
         step_token_num += req->draft_tokens.size() + kStepGenerateTokenNum;
 
         batch_state_->swapin_pending_requests_[req->req_id] = req;
@@ -768,9 +771,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
   const size_t decode_request_num = batch_state_->schedule_output->running_reqs.size();
   auto [step_token_num, step_not_kv_cached_token_num] = CheckRunningQueueStepTokens();
-  size_t step_batch_size = 0;
+
+  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size();
+  size_t step_logits_num = 0;
   for (const auto &req : batch_state_->schedule_output->running_reqs) {
-    step_batch_size += req->sampling_token_num;
+    step_logits_num += req->sampling_token_num;
   }
 
   for (auto it = batch_state_->waiting_queue.begin(); it != batch_state_->waiting_queue.end();) {
@@ -840,12 +845,13 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
     // Get usable block number every time, the blocks matched by req are not reusable here.
     const size_t total_free_block_num = cache_manager_->GetRequestUsableBlockNumber(req->req_id);
-    if (step_batch_size + req->sampling_token_num <= dp_max_batch_size_ &&
+    if (step_logits_num + req->sampling_token_num <= dp_max_logits_num_ && step_batch_size < dp_max_batch_size_ &&
         step_token_num + current_token_num <= dp_max_step_token_num_ &&
         unique_block_num + launch_block_threshold <= total_free_block_num) {
       Status status = cache_manager_->AllocateRequestBlocks(req->req_id, unique_block_num, req->kv_cache_blocks);
       if (status.OK()) {
-        step_batch_size += req->sampling_token_num;
+        ++step_batch_size;
+        step_logits_num += req->sampling_token_num;
         step_token_num += current_token_num;
         step_not_kv_cached_token_num += current_token_num - shared_token_num;
 

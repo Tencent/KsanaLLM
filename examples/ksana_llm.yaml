@@ -7,7 +7,7 @@ setting:
     # PP并行
     pipeline_para_size: 1
     # 节点内MHA数据并行（DP）的并行数
-    data_para_size: 1
+    attn_data_para_size: 1
     # 专家并行的节点数，也是MHA数据并行的节点数目
     expert_world_size: 1
     # 节点内的专家并行数，整体的专家并行度= expert_world_size * expert_para_size

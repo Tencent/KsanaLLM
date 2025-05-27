@@ -19,50 +19,45 @@ namespace ksana_llm {
 
 static size_t kCudaMemAlignmentSize = alignof(std::max_align_t);
 
-Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, std::shared_ptr<Context> context) {
-  batch_schedule_config_ = batch_scheduler_config;
-  context_ = context;
-  rank_ = rank;
-  auto max_batch_size = batch_scheduler_config.max_batch_size;
+Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int rank, std::shared_ptr<Context> context)
+    : batch_schedule_config_(batch_scheduler_config), rank_(rank), context_(context) {
+  KLLM_CHECK_WITH_INFO(sizeof(uint32_t) == sizeof(int),
+                       fmt::format("sizeof(uint32_t)({}) != sizeof(int)({})", sizeof(uint32_t), sizeof(int)));
+
   // need to allocate device buffer for sampling
   SetDevice(rank_);
-  auto allocator = [this](size_t size) -> void* {
+  const size_t max_logits_num = batch_scheduler_config.max_batch_size * batch_schedule_config_.logits_num_per_req;
+  AlignedMemoryQueue aligned_memory_queue(kCudaMemAlignmentSize, [this](const size_t size) {
     SetDevice(rank_);
     Malloc(&device_buffer_, size);
     return device_buffer_;
-  };
-  AlignedMemoryQueue aligned_memory_queue(kCudaMemAlignmentSize, allocator);
-  aligned_memory_queue.Add(device_output_tokens_, max_batch_size);
-  aligned_memory_queue.Add(device_topKs_, max_batch_size);
-  aligned_memory_queue.Add(device_topPs_, max_batch_size);
-  aligned_memory_queue.Add(device_temperatures_, max_batch_size);
-  aligned_memory_queue.Add(device_curandstates_, max_batch_size);
-  aligned_memory_queue.Add(device_output_tokens_ptrs_, max_batch_size);
+  });
+  aligned_memory_queue.Add(device_output_tokens_, max_logits_num);
+  aligned_memory_queue.Add(device_topKs_, max_logits_num);
+  aligned_memory_queue.Add(device_topPs_, max_logits_num);
+  aligned_memory_queue.Add(device_temperatures_, max_logits_num);
+  aligned_memory_queue.Add(device_curandstates_, max_logits_num);
+  aligned_memory_queue.Add(device_output_tokens_ptrs_, max_logits_num);
   aligned_memory_queue.Add(device_repetition_processor_, batch_schedule_config_.max_vocab_size);
-  aligned_memory_queue.Add(device_prob_, max_batch_size);
-  aligned_memory_queue.Add(device_prob_ptrs_, max_batch_size);
+  aligned_memory_queue.Add(device_prob_, max_logits_num);
+  aligned_memory_queue.Add(device_prob_ptrs_, max_logits_num);
   aligned_memory_queue.AllocateAndAlign();
 
   inv_repetition_penalties_.resize(batch_schedule_config_.max_vocab_size);
   norepeat_ngrams_.resize(batch_schedule_config_.max_vocab_size);
 
-  KLLM_CHECK_WITH_INFO(sizeof(uint32_t) == sizeof(int),
-                       fmt::format("sizeof(uint32_t)({}) != sizeof(int)({})", sizeof(uint32_t), sizeof(int)));
-
-  std::vector<uint32_t*> host_device_output_tokens_ptrs(max_batch_size);
-  for (size_t i = 0; i < max_batch_size; i++) {
-    host_device_output_tokens_ptrs[i] = device_output_tokens_ + i;
-  }
-
-  MemcpyAsync(device_output_tokens_ptrs_, host_device_output_tokens_ptrs.data(), sizeof(uint32_t*) * max_batch_size,
+  std::vector<uint32_t*> output_tokens_ptrs_host(max_logits_num);
+  iota(output_tokens_ptrs_host.begin(), output_tokens_ptrs_host.end(), device_output_tokens_);
+  MemcpyAsync(device_output_tokens_ptrs_, output_tokens_ptrs_host.data(),
+              sizeof(decltype(output_tokens_ptrs_host)::value_type) * output_tokens_ptrs_host.size(),
               MEMCPY_HOST_TO_DEVICE, context_->GetH2DStreams()[rank_]);
 
-  host_topKs_.resize(max_batch_size);
-  host_topPs_.resize(max_batch_size);
-  host_temperatures_.resize(max_batch_size);
-  host_output_tokens_.resize(max_batch_size);
+  host_topKs_.resize(max_logits_num);
+  host_topPs_.resize(max_logits_num);
+  host_temperatures_.resize(max_logits_num);
+  host_output_tokens_.resize(max_logits_num);
 
-  topk_sampling_ = new TopkSampling(max_batch_size, batch_scheduler_config.max_vocab_size, device_curandstates_);
+  topk_sampling_ = new TopkSampling(max_logits_num, batch_scheduler_config.max_vocab_size, device_curandstates_);
 }
 
 Sampler::~Sampler() {
@@ -338,6 +333,7 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   bool use_temperature = false;
   sampling_device_parameter.logits_softmax = false;
   sampling_device_parameter.do_sampling = false;
+  const size_t max_logits_num = batch_schedule_config_.max_batch_size * batch_schedule_config_.logits_num_per_req;
 
   for (size_t req_index = 0; req_index < sampling_reqs.size(); ++req_index) {
     const auto& sampling_req = sampling_reqs[req_index];
@@ -354,10 +350,10 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     device_logits = logits;
     sampling_device_parameter.vocab_size_padded = batch_schedule_config_.max_vocab_size;
     const size_t offset = sampling_req.logits_offset;
-    if (offset >= batch_schedule_config_.max_batch_size) {
-      return Status(RET_SEGMENT_FAULT, "sampling check sampling_req.logits_offset >= max_batch_size");
+    if (offset >= max_logits_num) {
+      return Status(RET_SEGMENT_FAULT, "sampling check sampling_req.logits_offset >= max_logits_num");
     }
-    for (int sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
+    for (size_t sampling_index = 0; sampling_index < sampling_req.sampling_token_num; sampling_index++) {
       host_topKs_[offset + sampling_index] = sampling_config->topk;
       host_topPs_[offset + sampling_index] = sampling_config->topp;
       host_temperatures_[offset + sampling_index] = sampling_config->temperature;

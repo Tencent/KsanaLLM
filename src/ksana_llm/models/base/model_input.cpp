@@ -20,11 +20,11 @@ namespace ksana_llm {
 
 ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
     : model_config_(model_config), rank_(rank), context_(context) {
-  // Get pipeline config.
-  Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
-  Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config_);
+  auto env = Singleton<Environment>::GetInstance();
+  env->GetPipelineConfig(pipeline_config_);
+  env->GetAttnBackendConfig(attn_backend_config_);
 
-  block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
+  block_size_ = env->GetBlockSize();
   max_batch_size_ = model_config_.max_batch_size;
   max_token_num_ = model_config.max_step_token_num;  // max step token num
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
@@ -36,72 +36,67 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   const char* const enable_flash_mla_env = std::getenv("ENABLE_FLASH_MLA");
   enable_flash_mla_ = (enable_flash_mla_env != nullptr && strcmp(enable_flash_mla_env, "1") == 0);
 
-  const int head_num = model_config.head_num;
-  const size_t tensor_para_size = model_config.tensor_para_size;
-  const int head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-
-  attn_dp_group_id_ = rank_ / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  attn_dp_rank_id_ = rank_ % Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  attn_dp_group_offsets_.assign(Singleton<Environment>::GetInstance()->GetAttnDataParallelSize() * 4, 0);
-  attn_dp_group_size_ = Singleton<Environment>::GetInstance()->GetAttnDataParallelSize();
-
+  attn_dp_group_id_ = rank_ / env->GetAttentionTensorParallel();
+  attn_dp_rank_id_ = rank_ % env->GetAttentionTensorParallel();
+  attn_dp_group_size_ = env->GetAttnDataParallelSize();
+  attn_dp_group_offsets_.assign(attn_dp_group_size_ * 4, 0);
   KLLM_LOG_INFO << "rank:" << rank_ << ", attn_dp_group_id_: " << attn_dp_group_id_
-                << ", attn_dp_rank_id_:" << attn_dp_rank_id_;
+                << ", attn_dp_rank_id_: " << attn_dp_rank_id_ << ", attn_dp_group_size_: " << attn_dp_group_size_;
 
-  const int max_seq_len = model_config.max_token_num;  // max seq len for one request
+  const size_t max_seq_len = model_config.max_token_num;  // max seq len for one request
   size_t max_block_num =
       (max_seq_len * max_batch_size_ + model_config.block_token_num - 1) / model_config.block_token_num;
 
   BlockManagerConfig block_manager_config;
-  STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
+  STATUS_CHECK_FAILURE(env->GetBlockManagerConfig(block_manager_config));
 
   size_t device_total, device_free;
   Status status = GetDeviceMemoryInfo(MemoryDevice::MEMORY_DEVICE, &device_free, &device_total);
   if (status.OK()) {
     size_t reserved_memory_size = device_total * block_manager_config.reserved_device_memory_ratio;
-    max_block_num = std::min(
-        max_block_num, (device_free - reserved_memory_size) / Singleton<Environment>::GetInstance()->GetBlockSize());
+    max_block_num = std::min(max_block_num, (device_free - reserved_memory_size) / env->GetBlockSize());
   }
   KLLM_LOG_INFO << "max_block_num " << max_block_num;
 
   // For prefix caching, the token will be used multiple times, reset it to max possible value.
-  if (Singleton<Environment>::GetInstance()->IsPrefixCachingEnabled()) {
-    max_block_num = (max_token_num_ * max_batch_size_) / Singleton<Environment>::GetInstance()->GetBlockTokenNum();
+  if (env->IsPrefixCachingEnabled()) {
+    max_block_num = (max_token_num_ * max_batch_size_) / env->GetBlockTokenNum();
   }
 
   input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_}, rank_);
-
   input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   dp_input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   dp_prefill_q_offset_uint64_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   dp_flexible_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
   dp_flexible_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
-
   input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
   dp_input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-
   dp_flexible_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  logits_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_}, rank_);
+
+  BatchSchedulerConfig batch_scheduler_config;
+  env->GetBatchSchedulerConfig(batch_scheduler_config);
+  const size_t max_logits_tokens = max_batch_size_ * batch_scheduler_config.logits_num_per_req;
+  logits_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_logits_tokens}, rank_);
+
   nextn_hidden_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_token_num_}, rank_);
 
   auto allocate_input_info = [&](input_info& info) {
+    const size_t head_num_per_tp = model_config.head_num / env->GetAttentionTensorParallel();
+
     info.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_}, rank_);
     info.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
-                          {static_cast<uint64_t>(layer_num_on_node_), max_block_num, 2}, rank_);
+                          {static_cast<size_t>(layer_num_on_node_), max_block_num, 2}, rank_);
     info.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
     info.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
     info.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
     info.kv_cache_buffer =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-               {static_cast<uint64_t>(max_batch_size_), static_cast<uint64_t>((max_seq_len + 511) / 512),
-                static_cast<uint64_t>(head_num_per_tp), static_cast<uint64_t>(model_config.size_per_head) + 2},
-               rank_);
+               {max_batch_size_, (max_seq_len + 511) / 512, head_num_per_tp, model_config.size_per_head + 2}, rank_);
     info.layer_kv_cache_ptr =
-        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<uint64_t>(layer_num_on_node_ * 2)}, rank);
+        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node_ * 2)}, rank);
     info.metadata = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {4}, rank);
-    info.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                              {static_cast<uint64_t>(max_batch_size_ * max_block_num * 2)}, rank);
+    info.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * max_block_num * 2}, rank);
 
 #ifdef ENABLE_CUDA
     if (model_config_.mla_config.kv_lora_rank > 0) {

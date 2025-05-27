@@ -14,7 +14,7 @@ namespace ksana_llm {
 
 class Sampler {
  public:
-  Sampler(const BatchSchedulerConfig& batch_scheduler_config, int rank, std::shared_ptr<Context> context);
+  Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int rank, std::shared_ptr<Context> context);
   ~Sampler();
   Status Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream);
   Status SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
@@ -57,8 +57,8 @@ class Sampler {
                                      Stream& stream);
 
  private:
-  BatchSchedulerConfig batch_schedule_config_;
-  int rank_;
+  const BatchSchedulerConfig batch_schedule_config_;
+  const int rank_;
   TopkSampling* topk_sampling_{nullptr};
   void* device_buffer_ = nullptr;
   uint32_t* device_output_tokens_;
