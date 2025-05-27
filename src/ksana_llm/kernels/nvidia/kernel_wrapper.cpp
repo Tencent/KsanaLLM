@@ -2913,15 +2913,10 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
       llm_kernels::nvidia::InvokeFillIntToBuffer(reinterpret_cast<int32_t*>(curr_fused_id_buffer),
                                                  fill_info_buffer_on_device, reinterpret_cast<int*>(fill_info.data()),
                                                  fill_info.size(), stream);
-      if (use_triton) {
-        torch::Tensor token_cnts = torch::empty({num_experts + 1, num_experts}, int32_options);
-        int tokens_per_thread = (numel + num_experts - 1) / num_experts;
-      } else {
-        llm_kernels::nvidia::InvokeSglMoeAlignBlockSize<int32_t>(
-            reinterpret_cast<int32_t*>(curr_topk_ids), reinterpret_cast<int32_t*>(sorted_ids_ptr),
-            reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr),
-            num_experts, block_size, numel, reinterpret_cast<int32_t*>(cumsum_ptr), stream);
-      }
+      llm_kernels::nvidia::InvokeSglMoeAlignBlockSize<int32_t>(
+          reinterpret_cast<int32_t*>(curr_topk_ids), reinterpret_cast<int32_t*>(sorted_ids_ptr),
+          reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr),
+          num_experts, block_size, numel, reinterpret_cast<int32_t*>(cumsum_ptr), stream);
     } else {
       // https://github.com/vllm-project/vllm/blob/185cc19f922a29868bf62e4f2674c763df36c8b5/csrc/moe/moe_align_sum_kernels.cu#L296
       llm_kernels::nvidia::InvokeFillIntToBuffer(reinterpret_cast<int32_t*>(curr_fused_id_buffer),

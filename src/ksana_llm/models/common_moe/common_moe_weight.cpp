@@ -18,23 +18,21 @@ CommonMoeWeight<T>::CommonMoeWeight(const ModelConfig& model_config, int rank, s
   Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config);
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
   size_t num_experts = model_config_.moe_config.num_experts;
-  size_t expert_rank_count = expert_para_size_ * expert_world_size_;
-  size_t num_experts_per_rank = (num_experts + expert_rank_count - 1) / expert_rank_count;
-  expert_map_ = std::vector<int>(num_experts, num_experts_per_rank + 1);
-  size_t node_expert_offset = expert_node_rank * expert_para_size_ * num_experts_per_rank;
-  size_t expert_offset = (expert_rank_count > 1) ? ((rank % expert_para_size_) * num_experts_per_rank) : 0;
-  size_t expert_start_id = node_expert_offset + expert_offset;
-  size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
+  num_experts_per_rank_ = (num_experts + global_expert_para_size_ - 1) / global_expert_para_size_;
+  expert_map_ = std::vector<int>(num_experts, num_experts_per_rank_ + 1);
+  size_t rank_expert_offset = expert_node_rank * expert_para_size_ * num_experts_per_rank_;
+  size_t expert_offset = (global_expert_para_size_ > 1) ? ((rank_ % expert_para_size_) * num_experts_per_rank_) : 0;
+  size_t expert_start_id = rank_expert_offset + expert_offset;
+  size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank_);
   KLLM_LOG_INFO << fmt::format(
-      "num_experts = {}, machine number = {}, Expert-Parallel in each machine {}, num_experts in each rank {}, rank "
-      "node in current machine {}",
-      num_experts, expert_world_size_, expert_para_size_, num_experts_per_rank, expert_node_rank);
+      "node number = {}, node rank = {}, expert_para_size on each node = {}. experts number on each gpu rank = {}",
+      expert_world_size_, expert_node_rank, expert_para_size_, num_experts_per_rank_);
 
   for (size_t i = expert_start_id; i < expert_end_id; ++i) {
     expert_map_[i] = i - expert_start_id;
   }
-  KLLM_LOG_DEBUG << fmt::format("In Rank {}, valid expert range is from {} to {}", rank, expert_start_id,
-                                expert_end_id - 1);
+  KLLM_LOG_INFO << fmt::format("In Rank {}, valid expert range is from {} to {}", rank_, expert_start_id,
+                               expert_end_id - 1);
   std::string expert_map_name = "expert_map";
   tensor_manager_->AddWeightTensor(expert_map_name, {num_experts}, TYPE_INT32);
   weights_data_type_map_[expert_map_name] = TYPE_INT32;
@@ -102,9 +100,7 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     if (tensor_name.find(".experts.") != std::string::npos) {
       int layer_idx, expert_idx;
       STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name, layer_idx, expert_idx));
-      size_t num_experts = static_cast<size_t>(model_config_.moe_config.num_experts /
-                                               (model_config_.expert_para_size * model_config_.expert_world_size));
-      if (expert_map_[expert_idx] >= num_experts) {
+      if (expert_map_[expert_idx] >= num_experts_per_rank_) {
         // Skip load weight when the expert_id will be not used in current rank.
         continue;
       }
@@ -141,8 +137,8 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
       size_t moe_inter_size_per_rank =
           DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.moe_tensor_para_size);
       std::vector<size_t> up_gate_experts_shape, down_experts_shape;
-      up_gate_experts_shape = {num_experts, moe_inter_size_per_rank * 2, hidden_units};
-      down_experts_shape = {num_experts, hidden_units, moe_inter_size_per_rank};
+      up_gate_experts_shape = {num_experts_per_rank_, moe_inter_size_per_rank * 2, hidden_units};
+      down_experts_shape = {num_experts_per_rank_, hidden_units, moe_inter_size_per_rank};
       if (tensor_name.find(".up_proj.") != std::string::npos || tensor_name.find(".gate_proj.") != std::string::npos) {
         std::string up_gate_experts_name =
             "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
@@ -234,10 +230,8 @@ void CommonMoeWeight<T>::ProcessWeights() {
 #endif
     } else if (model_config_.quant_config.method == QUANT_FP8_E4M3 &&
                model_config_.quant_config.is_checkpoint_fp8_serialized) {
-      int num_layer = model_config_.num_layer;
-      int num_experts = model_config_.moe_config.num_experts;
 #ifdef ENABLE_FP8
-      quant_weight_solver_->BindFp8E4m3ScaleOfMoeWeight(num_experts);
+      quant_weight_solver_->BindFp8E4m3ScaleOfMoeWeight();
 #else
       KLLM_THROW("Device not support Fp8");
 #endif

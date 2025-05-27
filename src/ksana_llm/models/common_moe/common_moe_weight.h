@@ -26,6 +26,7 @@ class CommonMoeWeight : virtual public CommonWeight<T> {
   using CommonWeight<T>::tensor_para_size_;
   using CommonWeight<T>::expert_world_size_;
   using CommonWeight<T>::expert_para_size_;
+  using CommonWeight<T>::global_expert_para_size_;
 
   using CommonWeight<T>::weight_data_type_;
   using CommonWeight<T>::moe_weight_data_type_;
@@ -53,6 +54,7 @@ class CommonMoeWeight : virtual public CommonWeight<T> {
   // Here, 3 is num_experts_per_rank + 1, indicating that the expert corresponding to this index is unavailable on this
   // rank.
   std::vector<int> expert_map_;
+  size_t num_experts_per_rank_ = 1;
 };
 
 }  // namespace ksana_llm

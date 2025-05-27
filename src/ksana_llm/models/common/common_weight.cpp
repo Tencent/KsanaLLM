@@ -773,6 +773,7 @@ Status CommonWeight<T>::GetModelInfo(const ModelConfig& model_config) {
   tensor_para_size_ = model_config.tensor_para_size;
   expert_world_size_ = model_config.expert_world_size;
   expert_para_size_ = model_config.expert_para_size;
+  global_expert_para_size_ = expert_world_size_ * expert_para_size_;
   return Status();
 }
 

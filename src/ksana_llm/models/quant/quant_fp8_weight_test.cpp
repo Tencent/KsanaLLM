@@ -175,7 +175,7 @@ TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
 
   QuantWeight<half> quant_weight =
       QuantWeight<half>(model_config, device_rank, context_, weights_map, weights_data_type_map);
-  EXPECT_TRUE(quant_weight.BindFp8E4m3ScaleOfMoeWeight(num_experts).OK());
+  EXPECT_TRUE(quant_weight.BindFp8E4m3ScaleOfMoeWeight().OK());
 
   // check scales
   for (int layer_idx = 0; layer_idx < num_layers; ++layer_idx) {

@@ -64,7 +64,7 @@ class QuantWeight {
   Status BindMlaFp8E4m3BlockWiseScaleOfWeight();
   Status BindMoeFp8E4m3BlockWiseScaleOfWeight();
 
-  Status BindFp8E4m3ScaleOfMoeWeight(const int num_experts);
+  Status BindFp8E4m3ScaleOfMoeWeight();
 
   Status GetMaxScaleOfQkv(float* q_scale, float* k_scale, float* v_scale, float* qkv_scale);
 
@@ -123,6 +123,8 @@ class QuantWeight {
   size_t tensor_para_size_ = 1;
   size_t expert_world_size_ = 1;
   size_t expert_para_size_ = 1;
+  size_t global_expert_para_size_ = 1;
+  size_t num_experts_per_rank_ = 1;
 
   struct {
     std::unordered_set<int16_t> all, moe, dense;
