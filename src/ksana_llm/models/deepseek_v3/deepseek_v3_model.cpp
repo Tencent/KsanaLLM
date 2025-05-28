@@ -31,14 +31,18 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
   }
 
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+
+  pre_attention_add_norm_ = std::make_shared<AddNorm<T>>(
+      layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps, creation_context);
+
   input_layernorm_ = std::make_shared<Layernorm<T>>(
       layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps, creation_context);
 
-  post_attention_layernorm_ =
-      std::make_shared<Layernorm<T>>(layer_prefix + ".post_attention_layernorm.weight",
-                                     model_creation_config.layernorm_config.layernorm_eps, creation_context);
-
   add_ = std::make_shared<Add<T>>(creation_context);
+
+  post_attention_add_norm_ =
+      std::make_shared<AddNorm<T>>(layer_prefix + ".post_attention_layernorm.weight",
+                                   model_creation_config.layernorm_config.layernorm_eps, creation_context);
 
   if (is_moe) {
     shared_mlp_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config,
@@ -69,12 +73,17 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
 
 template <typename T>
 Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                                          ForwardingContext<T>& forwarding_context) {
+                                          ForwardingContext<T>& forwarding_context, bool need_add_residual_before_attn,
+                                          bool need_add_residual_after_mlp) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
   CREATE_BUFFER_SCOPE(dp_input_buffer_tensors, forwarding_context.buffers_->dp_input_buffer);
-  // Pre attn layernorm
-  input_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
+  if (need_add_residual_before_attn) {  // Adding the residual should have been done after mlp in the previous layer for
+                                        // better performance.
+    pre_attention_add_norm_->Forward({hidden_buffer_tensors_0[0], residual_buffer[0]}, hidden_buffer_tensors_0);
+  } else {
+    input_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
+  }
 
   attn_dp_comm_->PrepareInput(dp_input_buffer_tensors, hidden_buffer_tensors_0, forwarding_context);
 
@@ -110,11 +119,7 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   }
   ProfileEvent::PopEvent();
 
-  // Attn residual add
-  STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
-
-  // Pre mlp layernorm
-  post_attention_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
+  post_attention_add_norm_->Forward({hidden_buffer_tensors_0[0], residual_buffer[0]}, hidden_buffer_tensors_0);
 
   // Common mlp
   STATUS_CHECK_RETURN(
@@ -125,7 +130,11 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   ProfileEvent::PopEvent();
 
   // Mlp residual add
-  STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+  // need_add_residual_after_mlp==false: residual is expected to be added before attn in the next layer for better
+  // performance.
+  if (need_add_residual_after_mlp) {
+    STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
+  }
 
   return Status();
 }
@@ -231,7 +240,9 @@ Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, Forw
     tp_comm_->AllGather(residual_buffer[0], mtp_hidden_buffer[0], forwarding_context);
   }
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
-  STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
+  STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context,
+                                              /* need_add_residual_before_attn */ false,
+                                              /* need_add_residual_after_mlp */ true));
 
   StreamSynchronize(forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
   RecordRequestSchedEvents(forwarding_context.batch_event_info, forwarding_context.rank_,
@@ -297,7 +308,10 @@ Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
     for (int layer_idx = forwarding_context.pipeline_config_.lower_layer_idx;
          layer_idx <= forwarding_context.pipeline_config_.upper_layer_idx; ++layer_idx) {
-      STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
+      STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(
+          residual_buffer, is_multi_token_forward, forwarding_context,
+          /* need_add_residual_before_attn */ layer_idx != forwarding_context.pipeline_config_.lower_layer_idx,
+          /* need_add_residual_after_mlp */ layer_idx == forwarding_context.pipeline_config_.upper_layer_idx));
     }
     SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   } else if (run_mode == RunMode::kNextN && !nextn_layers_.empty()) {

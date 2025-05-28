@@ -10,6 +10,8 @@
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
 
 #include "ksana_llm/modules/basic/layernorm.h"
+#include "ksana_llm/modules/basic/add_norm.h"
+
 #include "ksana_llm/modules/basic/linear.h"
 #include "ksana_llm/modules/basic/moe.h"
 #include "ksana_llm/modules/ffn/two_layered_ffn.h"
@@ -23,25 +25,24 @@ class DeepSeekV3DecoderLayer {
 
   ~DeepSeekV3DecoderLayer() = default;
   Status Forward(std::vector<Tensor>& residual_buffer, const bool is_multi_token_forward,
-                 ForwardingContext<T>& forwarding_context);
+                 ForwardingContext<T>& forwarding_context, bool need_add_residual_before_attn,
+                 bool need_add_residual_after_mlp);
 
  private:
   Status CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
                    const bool is_multi_token_forward, ForwardingContext<T>& forwarding_context);
 
  private:
+  bool is_moe_;
+
   std::shared_ptr<Layernorm<T>> input_layernorm_;
-  std::shared_ptr<Layernorm<T>> post_attention_layernorm_;
+  std::shared_ptr<AddNorm<T>> pre_attention_add_norm_;
+  std::shared_ptr<AddNorm<T>> post_attention_add_norm_;
   std::shared_ptr<Add<T>> add_;
   std::shared_ptr<TpCommunicator<T>> tp_comm_;
   std::unique_ptr<AttnDpCommunicator<T>> attn_dp_comm_;
-
   std::shared_ptr<MultiHeadLatentAttention<T>> mla_;
-
-  bool is_moe_;
-
   std::shared_ptr<TwoLayeredFFN<T>> mlp_;
-
   std::shared_ptr<TwoLayeredFFN<T>> shared_mlp_;
   std::shared_ptr<Linear<T>> expert_gate_;
   std::shared_ptr<MoE<T>> moe_;

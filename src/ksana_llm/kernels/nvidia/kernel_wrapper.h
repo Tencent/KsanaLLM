@@ -367,4 +367,8 @@ void InvokePerTokenGroupQuantFp8E4m3(void* input, void* output_q, void* output_s
                                      cudaStream_t stream, int64_t group_size = 128, float eps = 1e-10,
                                      float min_fp8 = -448.0, float max_fp8 = 448.0);
 
+template <typename T>
+void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n,
+                           cudaStream_t stream);
+
 }  // namespace ksana_llm

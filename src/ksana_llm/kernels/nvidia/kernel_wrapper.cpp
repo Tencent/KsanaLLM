@@ -40,6 +40,7 @@
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/paged_attention.h"
 #include "csrc/kernels/nvidia/per_token_group_quant/per_token_group_quant_8bit.h"
+#include "csrc/kernels/nvidia/fused_add_norm/fused_add_norm.h"
 #include "csrc/kernels/nvidia/permute/permute.h"
 #include "csrc/kernels/nvidia/samplers/greedy.h"
 #include "csrc/utils/nvidia/cuda_fp8_utils.h"
@@ -3127,5 +3128,20 @@ INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(half);
 INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(__nv_bfloat16);
 #endif
 #undef INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3
+
+template <typename T>
+void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m,
+                                     int n, cudaStream_t stream) {
+  llm_kernels::nvidia::InvokeFusedAddRMSNorm<T>(input, residual, weight, eps, /*enable_pdl*/ false, m, n, stream);
+}
+#define INVOKE_FUSED_ADD_RMS_NORM(T)                                                                             \
+  template void InvokeFusedAddRmsNorm<T>(void* input, void* residual, void* weight, double eps, \
+                                         int m, int n, cudaStream_t stream);
+INVOKE_FUSED_ADD_RMS_NORM(float);
+INVOKE_FUSED_ADD_RMS_NORM(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_FUSED_ADD_RMS_NORM(__nv_bfloat16);
+#endif
+#undef INVOKE_FUSED_ADD_RMS_NORM
 
 }  // namespace ksana_llm

@@ -28,8 +28,9 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_flash_mla llm_kernels_nvidia_kernel_expand
     llm_kernels_nvidia_kernel_grouped_topk llm_kernels_nvidia_kernel_machete
     llm_kernels_nvidia_kernel_moe_wna16 llm_kernels_nvidia_kernel_dequant
-    llm_kernels_nvidia_kernel_per_token_group_quant)
+    llm_kernels_nvidia_kernel_per_token_group_quant llm_kernels_nvidia_kernel_fused_add_norm)
 endif()
+
 
 message(STATUS "nvidia_kernels_SRCS: ${nvidia_kernels_SRCS}")
 

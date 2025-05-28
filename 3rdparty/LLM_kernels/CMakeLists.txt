@@ -95,6 +95,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 include(base)
 include(nvidia)
 include(ascend)
+include(flashinfer)
 
 if(WITH_CUDA)
   include(yaml-cpp)
