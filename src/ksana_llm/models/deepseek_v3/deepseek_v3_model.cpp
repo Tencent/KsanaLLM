@@ -9,6 +9,7 @@
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/concat_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
+#include "ksana_llm/profiler/sched_event_tracer.h"
 #include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_utils.h"
@@ -205,6 +206,8 @@ DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationCont
 
 template <typename T>
 Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext<T>& forwarding_context) {
+  RecordRequestSchedEvents(forwarding_context.batch_event_info, forwarding_context.rank_,
+                           forwarding_context.model_input_->attn_dp_group_id_, "MTP", RequestEventPhase::Begin);
   auto& mtp_hidden_buffer = forwarding_context.buffers_->mtp_hidden_buffer_tensors;
   const auto& model_input = forwarding_context.model_input_;
   {
@@ -230,6 +233,9 @@ Status DeepSeekV3MtpLayer<T>::Forward(std::vector<Tensor>& residual_buffer, Forw
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
 
+  StreamSynchronize(forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+  RecordRequestSchedEvents(forwarding_context.batch_event_info, forwarding_context.rank_,
+                           forwarding_context.model_input_->attn_dp_group_id_, "MTP", RequestEventPhase::End);
   return Status();
 }
 
@@ -286,26 +292,17 @@ Status DeepSeekV3Model<T>::LayerForward(ForwardingContext<T>& forwarding_context
   ProfileEvent::PushEvent("DS_LayerForward", forwarding_context.rank_);
   const bool is_multi_token_forward = forwarding_context.model_input_->multi_token_request_num > 0;
   const bool need_recv = !forwarding_context.context_->IsChief() && run_mode == RunMode::kMain;
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
 
   if (run_mode == RunMode::kMain) {
-    time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
     for (int layer_idx = forwarding_context.pipeline_config_.lower_layer_idx;
          layer_idx <= forwarding_context.pipeline_config_.upper_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
     }
-    time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
-    size_t batch_size = forwarding_context.model_input_->batch_size;
-    size_t forwarding_token_num = forwarding_context.model_input_->input_ids.shape[0];
-    time_t time_cost_ms = end_time_ms - start_time_ms;
-    time_cost_ms = time_cost_ms != 0 ? time_cost_ms : 1;
-    KLLM_LOG_DEBUG << "Forward layer[" << forwarding_context.pipeline_config_.lower_layer_idx << ", "
-                   << forwarding_context.pipeline_config_.upper_layer_idx << "] cost " << time_cost_ms
-                   << "ms, reqs throughput(req/s): " << batch_size * 1000 / time_cost_ms
-                   << ", forwarding_token throughput(token/s): " << forwarding_token_num * 1000 / time_cost_ms;
-
     SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   } else if (run_mode == RunMode::kNextN && !nextn_layers_.empty()) {
+    forwarding_context.is_forwarding_layers = false;  // Don't record ForwardingLayers event
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
     for (int layer_idx = forwarding_context.pipeline_config_.lower_nextn_layer_idx;
          layer_idx <= forwarding_context.pipeline_config_.upper_nextn_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(nextn_layers_[layer_idx]->Forward(residual_buffer, forwarding_context));

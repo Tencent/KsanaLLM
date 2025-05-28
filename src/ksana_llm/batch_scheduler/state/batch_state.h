@@ -11,7 +11,6 @@
 
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/data_hub/schedule_output.h"
-#include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
 
 namespace ksana_llm {
@@ -48,8 +47,6 @@ struct BatchState {
         infer_request->finish_status = Status(RET_EXCEED_CAPACITY, "waiting queue is full.");
         infer_request->finished = true;
 
-        RECORD_TRACE_EVENT_TAG("WaitingQFull", TraceEventType::DropReq, std::to_string(infer_request->req_id),
-                               TRACE_THREAD_NAME_PREFILL_DECODE);
         infer_request->Notify();
         processed_count++;
       }

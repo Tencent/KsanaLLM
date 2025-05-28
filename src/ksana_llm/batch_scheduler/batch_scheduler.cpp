@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "ksana_llm/profiler/reporter.h"
-#include "ksana_llm/profiler/trace_event_recorder.h"
+#include "ksana_llm/profiler/sched_event_tracer.h"
 #include "ksana_llm/runtime/infer_request.h"
 #include "ksana_llm/runtime/layer_progress_tracker.h"
 #include "ksana_llm/utils/channel.h"
@@ -83,9 +83,6 @@ Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>
     infer_request->finish_status = finish_status;
     for (auto& infer_request : infer_request_group) {
       infer_request->finished = true;
-
-      RECORD_TRACE_EVENT_TAG("Input2Long", TraceEventType::DropReq, std::to_string(infer_request->req_id),
-                             TRACE_THREAD_NAME_PREFILL_DECODE);
     }
     infer_request->Notify();
     return finish_status;
@@ -127,8 +124,6 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
     infer_request->finish_status = finish_status;
     for (auto& req : infer_request_group) {
       req->finished = true;
-      RECORD_TRACE_EVENT_TAG("WaitingQFull", TraceEventType::DropReq, req->ToString(),
-                             TRACE_THREAD_NAME_PREFILL_DECODE);
     }
     infer_request->Notify();
     return finish_status;

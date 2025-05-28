@@ -12,6 +12,8 @@
 #include "ksana_llm/models/base/model_communicator.h"
 #include "ksana_llm/models/base/model_input.h"
 #include "ksana_llm/models/base/model_output.h"
+#include "ksana_llm/profiler/sched_event_tracer.h"
+
 
 #ifdef ENABLE_CUDA
 #  include "ksana_llm/runtime/cuda_graph_runner.h"
@@ -90,6 +92,11 @@ class ForwardingContext {
   std::shared_ptr<ModelCommunicator<T>> model_communicator_;
 
   size_t attn_data_parallel_size_ = 1;
+
+  // mark state for sched event recording
+  bool is_forwarding_layers = false;
+
+  BatchRequestSchedInfo batch_event_info;  // Used for tracing sched events.
 
  private:
   // The original vocab size of the model

@@ -10,7 +10,6 @@
 #include "ksana_llm/batch_manager/batch_manager.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/profiler/reporter.h"
-#include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/memory_utils.h"
@@ -18,6 +17,8 @@
 #include "ksana_llm/utils/string_utils.h"
 #include "ksana_llm/utils/tensor.h"
 #include "ksana_llm/utils/waiter.h"
+#include "ksana_llm/profiler/sched_event_tracer.h"
+
 
 namespace ksana_llm {
 
@@ -85,9 +86,6 @@ Status BatchManager::Enqueue(std::shared_ptr<Request> &req) {
 
   for (auto &infer_req : infer_request_group) {
     infer_req->SetReqGroup(infer_request_group);
-
-    RECORD_TRACE_EVENT_TAG("SchedBegin", TraceEventType::SchedBegin, std::to_string(infer_req->req_id),
-                           TRACE_THREAD_NAME_PREFILL_DECODE);
   }
 
   enqueue_status = batch_scheduler_->AddInferRequest(infer_request_group);
@@ -124,6 +122,7 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
   SetDevice(0);
   static time_t last_end_time_ms = ProfileTimer::GetCurrentTimeInMs();
   while (!terminated_) {
+    time_t sched_start_time_ns = ProfileTimer::GetCurrentTimeInNs();
     std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule(pp_batch_idx);
     ScheduleOutput schedule_output = MergeScheduleOutputGroup(schedule_output_group);
     if (schedule_output_group->RunningSize() == 0) {
@@ -136,6 +135,9 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
       }
       continue;
     }
+
+    RecordRequestSchedEventsWithStartTime(schedule_output.running_reqs, 0, pp_batch_idx, 0, "Schedule",
+                                          sched_start_time_ns);
     size_t forwarding_token_num = 0, total_seq_len = 0;
     for (auto &req : schedule_output.running_reqs) {
       forwarding_token_num += req->forwarding_tokens.size() - req->kv_cached_token_num;
@@ -153,7 +155,8 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
       InitHiddenUnits(schedule_output.schedule_id);
       ProfileEvent::PopEvent();
     }
-
+    RecordRequestSchedEvents(schedule_output.running_reqs, 0, schedule_output.schedule_id, 0, "PrepareForwarding",
+                             RequestEventPhase::Begin);
     Status status = llm_runtime_->Step(&schedule_output, false);
     if (!status.OK()) {
       KLLM_LOG_ERROR << status.ToString();
@@ -168,6 +171,8 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
 
       // lm head & sampling
       ResetReceiveWaiter();
+      RecordRequestSchedEvents(schedule_output.running_reqs, 0, schedule_output.schedule_id, 0, "PrepareForwarding",
+                               RequestEventPhase::Begin);
       status = llm_runtime_->Step(&schedule_output, true);
       if (!status.OK()) {
         KLLM_LOG_ERROR << status.ToString();

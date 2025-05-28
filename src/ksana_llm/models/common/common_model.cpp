@@ -9,6 +9,7 @@
 #include "fmt/core.h"
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/profiler/profile_event.h"
+#include "ksana_llm/profiler/sched_event_tracer.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_types.h"
@@ -19,6 +20,13 @@
 #include "ksana_llm/utils/string_utils.h"
 
 namespace ksana_llm {
+
+template <typename T>
+void RecordRequestSchedEventWithFContext(ForwardingContext<T>& forwarding_context, const char* type,
+                                         RequestEventPhase phase) {
+  RecordRequestSchedEvents(forwarding_context.batch_event_info, forwarding_context.rank_,
+                           forwarding_context.model_input_->attn_dp_group_id_, type, phase);
+}
 
 template <typename T>
 CommonModel<T>::CommonModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context) {
@@ -327,6 +335,7 @@ std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBufferRef(ForwardingContext<T>
 template <typename T>
 std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& forwarding_context, bool do_recv) {
   if (do_recv) {
+    RecordRequestSchedEventWithFContext(forwarding_context, "RecvHiddenUnitBuffer", RequestEventPhase::Begin);
     // Wait recv if first layer and not chief, SetCurrentHiddenUnitBuffer will be called.
     Status status = RecvHiddenUnits(forwarding_context.rank_ == 0, forwarding_context.schedule_id);
     if (!status.OK()) {
@@ -336,8 +345,17 @@ std::vector<Tensor>& CommonModel<T>::GetHiddenUnitBuffer(ForwardingContext<T>& f
     bool is_prefill = forwarding_context.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
     CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer(forwarding_context.schedule_id),
                              forwarding_context.rank_, is_prefill);
+    RecordRequestSchedEventWithFContext(forwarding_context, "RecvHiddenUnitBuffer", RequestEventPhase::End);
+
+    if (forwarding_context.is_forwarding_layers) {
+      RecordRequestSchedEventWithFContext(forwarding_context, "ForwardingLayers", RequestEventPhase::Begin);
+    }
+
     return residual_buffer;
   } else {
+    if (forwarding_context.is_forwarding_layers) {
+      RecordRequestSchedEventWithFContext(forwarding_context, "ForwardingLayers", RequestEventPhase::Begin);
+    }
     return GetHiddenUnitBufferRef(forwarding_context);
   }
 }
@@ -395,10 +413,16 @@ Status CommonModel<T>::FreeResources(size_t schedule_id) {
 template <typename T>
 void CommonModel<T>::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer,
                                          ForwardingContext<T>& forwarding_context) {
+  if (forwarding_context.is_forwarding_layers) {
+    RecordRequestSchedEventWithFContext(forwarding_context, "ForwardingLayers", RequestEventPhase::End);
+  }
   // Copy to hidden_unit_buffer if not standalone.
   if (!forwarding_context.context_->IsStandalone()) {
+    RecordRequestSchedEventWithFContext(forwarding_context, "StreamSynchronize", RequestEventPhase::Begin);
     bool is_prefill = forwarding_context.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
     StreamSynchronize(forwarding_context.context_->GetComputeStreams()[forwarding_context.rank_]);
+    RecordRequestSchedEventWithFContext(forwarding_context, "StreamSynchronize", RequestEventPhase::End);
+
     CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(forwarding_context.schedule_id), residual_buffer[0],
                            forwarding_context.rank_, is_prefill);
   }
@@ -422,6 +446,7 @@ Status CommonModel<T>::Forward(size_t schedule_id, std::shared_ptr<ksana_llm::Ba
                                std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
   // Get the forwarding context for this schedule_id
   ForwardingContext<T>* forwarding_context = GetForwardingContext(schedule_id);
+  forwarding_context->batch_event_info = BuildBatchRequestSchedInfoFromForwardingReqs(forward_reqs, schedule_id);
   ProfileEvent::PushEvent("CommonModel_Forward", forwarding_context->rank_);
 
   forwarding_context->UpdateBeforeForward(forward_reqs, run_mode);
@@ -429,12 +454,18 @@ Status CommonModel<T>::Forward(size_t schedule_id, std::shared_ptr<ksana_llm::Ba
   // Set shape and type of hidden unit.
   SetHiddenUnitMeta({forwarding_context->model_input_->input_ids.shape[0], model_config_.hidden_units},
                     model_config_.weight_data_type);
-
+  if (context_->IsChief()) {
+    RecordRequestSchedEventWithFContext(*forwarding_context, "PrepareForwarding", RequestEventPhase::End);
+  }
   if (!epilogue || run_mode == RunMode::kNextN) {
     if (context_->IsChief()) {
+      RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::Begin);
       LookupEmbedding(*forwarding_context, base_weight, forward_reqs);
+      RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::End);
     }
+    forwarding_context->is_forwarding_layers = true;
     LayerForward(*forwarding_context, run_mode);
+    forwarding_context->is_forwarding_layers = false;
   }
 
   // Invode lm head only in standalone mode.
@@ -489,7 +520,7 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
   const bool is_multi_token_forward = forwarding_context.model_input_->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(
       forwarding_context, !context_->IsStandalone() && context_->IsChief() && run_mode == RunMode::kMain);
-
+  RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::Begin);
   // save hidden result if enable MTP model
   if (model_run_config_.return_hidden_states && context_->IsChief() && run_mode == RunMode::kMain) {
     auto& mtp_hidden_tensor = forwarding_context.buffers_->mtp_hidden_buffer_tensors[0];
@@ -567,7 +598,7 @@ Status CommonModel<T>::LmHead(ForwardingContext<T>& forwarding_context,
       cast_layer_->Forward({hidden_buffer_tensors_0[0], forwarding_context.attn_ctx_.forward_shape}, logits_buffer));
 
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
-
+  RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::End);
   input_refit_layer_->Clear();
   return Status();
 }

@@ -9,7 +9,6 @@
 #include "base_strategy.h"
 #include "ksana_llm/cache_manager/prefix_cache_manager.h"
 #include "ksana_llm/profiler/reporter.h"
-#include "ksana_llm/profiler/trace_event_recorder.h"
 #include "ksana_llm/runtime/infer_request.h"
 #include "ksana_llm/transfer/transfer_engine.h"
 #include "ksana_llm/utils/absorb_weights_type.h"
@@ -208,16 +207,6 @@ void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req,
   } else {
     cache_manager_->DestroyFinishedRequest(req->req_id);
   }
-
-#ifdef ENABLE_RECORD_EVENT
-  if (req_status.GetCode() == RET_SUCCESS) {
-    RECORD_TRACE_EVENT_TAG("FinishReq", TraceEventType::FinishReq, std::to_string(req->req_id),
-                           TRACE_THREAD_NAME_PREFILL_DECODE);
-  } else {
-    RECORD_TRACE_EVENT_TAG(req_status.GetMessage(), TraceEventType::DropReq, std::to_string(req->req_id),
-                           TRACE_THREAD_NAME_PREFILL_DECODE);
-  }
-#endif
 
   if (terminate) {
     req->Notify();
@@ -550,7 +539,6 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
           KLLM_LOG_DEBUG << "Pending swapin requests exists, merge it first.";
           MergePendingSwapinRequests(true, false);
         }
-        RECORD_TRACE_EVENT_BEGIN("SO", TraceEventType::SwapOut, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
         size_t free_block_num = 0;
         size_t swapped_block_num = 0;
         std::vector<int> swapout_memory_blocks;
@@ -677,7 +665,6 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
         KLLM_LOG_DEBUG << "Pending swapout requests exists, merge it first.";
         MergePendingSwapoutRequests(true, false);
       }
-      RECORD_TRACE_EVENT_BEGIN("SI", TraceEventType::SwapIn, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
       std::vector<int> swapin_memory_blocks;
       status = cache_manager_->SwapinRequestAsync(req->req_id, swapin_needed_block_num, req->kv_cache_blocks,
                                                   swapin_memory_blocks);
@@ -940,7 +927,6 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
         batch_state_->schedule_output->merged_swapin_req_ids[req->attn_dp_group_id].push_back(req->req_id);
       }
 
-      RECORD_TRACE_EVENT_END("SI", TraceEventType::SwapIn, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
       KLLM_LOG_DEBUG << "MergePendingSwapinRequests swap in " << req
                      << ", current_block_num:" << req->kv_cache_blocks[0].size()
                      << ", current_forwarding_token_num:" << req->forwarding_tokens.size();
@@ -992,7 +978,6 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
       KLLM_LOG_DEBUG << "after finish swapout " << *req << ", current_block_num:" << req->kv_cache_blocks[0].size()
                      << batch_state_;
 
-      RECORD_TRACE_EVENT_END("SO", TraceEventType::SwapOut, std::to_string(req->req_id), TRACE_THREAD_NAME_SWAP);
       batch_state_->swapped_queue[req->req_id] = req;
       batch_state_->swapout_pending_requests_.erase(it);
       KLLM_LOG_DEBUG << "after finish swapout " << *req << *batch_state_;
