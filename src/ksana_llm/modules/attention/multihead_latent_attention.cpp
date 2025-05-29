@@ -102,7 +102,7 @@ Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, con
   mla_buffers.q_rope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.q_rope_buffer", {q_rope_buffer_size}, weight_type);
 
-  size_t kv_buffer_size = max_token_num * head_num_per_tp_ * qk_nope_head_dim_;
+  size_t kv_buffer_size = max_token_num * kv_lora_rank_;
   mla_buffers.kv_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.kv_buffer", {kv_buffer_size}, weight_type);
 
   size_t k_rope_buffer_size = max_token_num * qk_rope_head_dim;
