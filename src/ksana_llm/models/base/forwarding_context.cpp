@@ -28,9 +28,15 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
 
   size_t inter_size_per_tp = model_config.inter_size / tensor_para_size;
   if (model_config.has_shared_experts) {
-    const size_t shared = model_config.moe_config.shared_expert_inter_size / tensor_para_size;
+    size_t shared = model_config.moe_config.shared_expert_inter_size;
+    if (!model_config.enable_full_shared_expert) {
+      // When enable_full_shared_expert is enabled, each GPU stores the complete shared experts without tensor
+      // parallelism sharding across devices.
+      shared /= tensor_para_size;
+    }
     inter_size_per_tp = std::max(inter_size_per_tp, shared);
   }
+  KLLM_LOG_DEBUG << fmt::format("inter_size_per_tp = {}", inter_size_per_tp);
   // inter_size_per_tp * 2 is used for the output of the fused gate_proj and up_proj in mlp
   size_t max_dim = std::max(std::max((head_num_per_tp + 2 * num_kv_heads_per_tp) * size_per_head, hidden_units),
                             inter_size_per_tp * 2);

@@ -192,6 +192,7 @@ struct ModelConfig {
   // Determines if the model is a moe model.
   bool is_moe = false;
   bool has_shared_experts = false;
+  bool enable_full_shared_expert = false;
   MoeConfig moe_config;
 
   // others attributes
@@ -627,6 +628,7 @@ class Environment {
   bool embed_tokens_use_cpu_ = false;
   bool is_version_report_ = true;
   bool cuda_graph_ = false;
+  bool enable_full_shared_expert_ = false;
 
   // For attention backend.
   AttnBackendConfig attn_backend_config_;

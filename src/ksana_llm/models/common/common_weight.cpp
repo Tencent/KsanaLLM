@@ -134,6 +134,12 @@ Status CommonWeight<T>::PrepareLoadOpMeta(size_t& tensor_para_offset, std::vecto
     return Status();
   }
 
+  // Moe Shared Expert do not slicing when enable_whole_shared_expert
+  if (enable_full_shared_expert_ && tensor_name.find(".shared_expert") != std::string::npos) {
+    KLLM_LOG_DEBUG << fmt::format("Using enable_full_shared_expert, tensor {} no need to slicing.", tensor_name);
+    return Status();
+  }
+
   tensor_para_offset = rank_;
   if (tensor_name.find(".bias") != std::string::npos || tensor_name.find("o_proj") != std::string::npos ||
       tensor_name.find("down_proj") != std::string::npos || tensor_name.find("embed_") != std::string::npos) {
@@ -774,6 +780,7 @@ Status CommonWeight<T>::GetModelInfo(const ModelConfig& model_config) {
   expert_world_size_ = model_config.expert_world_size;
   expert_para_size_ = model_config.expert_para_size;
   global_expert_para_size_ = expert_world_size_ * expert_para_size_;
+  enable_full_shared_expert_ = model_config.enable_full_shared_expert;
   return Status();
 }
 

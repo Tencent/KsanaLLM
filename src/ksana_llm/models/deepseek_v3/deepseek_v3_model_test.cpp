@@ -27,13 +27,22 @@ class DeepSeekV3Test : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
+    const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const std::string test_name = test_info->name();
+    std::string model_path = "/model/DeepSeek-R1-17832-fix-mtp";
+    std::string yaml_path = "../../../../examples/llama7b/ksana_llm.yaml";
     setenv("ENABLE_FLASH_MLA", "1", 1);
     SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
     context = std::make_shared<Context>(1, 1);
+
+    if (test_name.find("ForwardGPTQInt4Test") != std::string::npos) {
+      model_path = "/model/DeepSeek-R1-17832-fix-mtp-bf16-w4g128-auto-gptq";
+    }
+
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
-    std::filesystem::path config_path_relate = parent_path / "../../../../examples/llama7b/ksana_llm.yaml";
+    std::filesystem::path config_path_relate = parent_path / yaml_path;
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
     const auto &env = Singleton<Environment>::GetInstance();
@@ -41,16 +50,7 @@ class DeepSeekV3Test : public testing::Test {
     env->batch_scheduler_config_.max_token_len = 256;
     env->batch_scheduler_config_.enable_mtp_module = true;
 
-    const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string test_name = test_info->name();
-    if (test_name.find("ForwardFP8BlockWiseTest") != std::string::npos) {
-      KLLM_LOG_INFO << "Exec Test DeepSeekV3ForwardFP8BlockWiseTest";
-      env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp", "/model/DeepSeek-R1-17832-fix-mtp");
-    } else if (test_name.find("ForwardGPTQInt4Test") != std::string::npos) {
-      KLLM_LOG_INFO << "Exec Test DeepSeekV3ForwardGPTQInt4Test";
-      env->ParseModelConfig("/model/DeepSeek-R1-17832-fix-mtp-bf16-w4g128-auto-gptq",
-                            "/model/DeepSeek-R1-17832-fix-mtp-bf16-w4g128-auto-gptq");
-    }
+    env->ParseModelConfig(model_path, model_path);
     env->GetModelConfig("", model_config);
     KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config.quant_config.method;
     AttnBackendConfig attn_backend_config;
@@ -118,7 +118,7 @@ class DeepSeekV3Test : public testing::Test {
     EventCreate(&stop);
 
     std::shared_ptr<BaseWeight> deepseek_v3_weight =
-        std::make_shared<DeepSeekV3Weight<weight_data_type>>(model_config, 0, context);
+        std::make_shared<DeepSeekV3Weight<weight_data_type>>(model_config, device_id, context);
     // Start Loader Weight
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
@@ -140,7 +140,7 @@ class DeepSeekV3Test : public testing::Test {
     }
     deepseek_v3_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<DeepSeekV3Model<weight_data_type>> deepseek_v3 =
-        std::make_shared<DeepSeekV3Model<weight_data_type>>(model_config, 0, context, deepseek_v3_weight);
+        std::make_shared<DeepSeekV3Model<weight_data_type>>(model_config, device_id, context, deepseek_v3_weight);
     deepseek_v3->AllocResources(schedule_id);
 
     // ContextDecode
@@ -174,6 +174,7 @@ class DeepSeekV3Test : public testing::Test {
     embedding_slice.pos = input_refit_pos;
     embedding_slice.embeddings = input_refit_embedding;
     forward.input_refit_embedding = &embedding_slice;
+
     std::vector<int> block_ids;
     int use_block_num = (input_ids.size() + model_config.block_token_num - 1) / model_config.block_token_num;
     block_allocator_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
@@ -345,6 +346,18 @@ TEST_F(DeepSeekV3Test, ForwardGPTQInt4Test) {
   model_config.weight_data_type = TYPE_BF16;
   model_config.quant_config.method = QUANT_GPTQ;
   std::cout << "Test GPTQ-Quant TYPE_BF16 weight_data_type forward." << std::endl;
+  TestDeepSeekV3Forward<bfloat16>();
+#  endif
+#endif
+}
+
+TEST_F(DeepSeekV3Test, EnableFullShardExpertTest) {
+#ifdef ENABLE_CUDA
+#  ifdef ENABLE_BFLOAT16
+  model_config.is_quant = true;
+  model_config.weight_data_type = TYPE_BF16;
+  model_config.quant_config.method = QUANT_BLOCK_FP8_E4M3;
+  model_config.enable_full_shared_expert = true;
   TestDeepSeekV3Forward<bfloat16>();
 #  endif
 #endif

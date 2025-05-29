@@ -86,6 +86,7 @@ class CommonWeight : public BaseWeight {
   size_t expert_world_size_ = 1;
   size_t expert_para_size_ = 1;
   size_t global_expert_para_size_ = 1;
+  bool enable_full_shared_expert_ = false;
 
   std::string model_name_ = "";
   DataType weight_data_type_ = TYPE_FP16;

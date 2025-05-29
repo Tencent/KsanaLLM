@@ -42,6 +42,11 @@ class DeepSeekV3DecoderLayer {
   std::shared_ptr<TpCommunicator<T>> tp_comm_;
   std::unique_ptr<AttnDpCommunicator<T>> attn_dp_comm_;
   std::shared_ptr<MultiHeadLatentAttention<T>> mla_;
+
+  bool enable_full_shared_expert_;
+  int layer_idx_;
+  int rank_;
+
   std::shared_ptr<TwoLayeredFFN<T>> mlp_;
   std::shared_ptr<TwoLayeredFFN<T>> shared_mlp_;
   std::shared_ptr<Linear<T>> expert_gate_;

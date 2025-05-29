@@ -125,6 +125,7 @@ class QuantWeight {
   size_t expert_para_size_ = 1;
   size_t global_expert_para_size_ = 1;
   size_t num_experts_per_rank_ = 1;
+  bool enable_full_shared_expert_ = false;
 
   struct {
     std::unordered_set<int16_t> all, moe, dense;

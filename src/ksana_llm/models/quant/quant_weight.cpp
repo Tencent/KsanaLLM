@@ -66,6 +66,7 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, int rank, std::shar
   expert_para_size_ = model_config.expert_para_size;
   global_expert_para_size_ = expert_world_size_ * expert_para_size_;
   weight_data_type_ = model_config.weight_data_type;
+  enable_full_shared_expert_ = model_config.enable_full_shared_expert;
 
   // TODO(jinxcwu) add marlin and machete helper
   cutlass_helper_ = std::make_shared<CutlassUtils>(rank, model_config_.quant_config.bits, context_);
@@ -284,7 +285,12 @@ bool QuantWeight<T>::LoadQuantWeight(const std::string& tensor_name, std::vector
     tp = 1;
     slice_pos = 0;
   }
-  if (tensor_name.find(".g_idx") != std::string::npos) {
+  if (tensor_name.find(".shared_expert.") != std::string::npos && enable_full_shared_expert_) {
+    auto options = torch::TensorOptions().device(torch::kCPU).dtype(GetTorchTypeFromDataType(weight_data_type));
+    torch::Tensor tensor =
+        torch::from_blob(weight_ptr, std::vector<int64_t>(weight_shape.begin(), weight_shape.end()), options);
+    AddWeightFromTorchTensor(tensor_name, tensor);
+  } else if (tensor_name.find(".g_idx") != std::string::npos) {
     torch::Tensor tensor = GetTorchTensorFromWeightPtr(weight_shape, weight_data_type, weight_ptr, true);
     if (tensor_name.find("W_pack") != std::string::npos) {
       AddWeightFromTorchTensor(NameReplace(tensor_name, "W_pack", "q_proj"), tensor);

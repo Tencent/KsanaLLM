@@ -22,6 +22,9 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
                                                   TensorBuffer* moe_buffer)
     : is_moe_(is_moe), mla_buffers_(mla_buffers), moe_buffer_(moe_buffer) {
   bool is_neox = false;
+  layer_idx_ = layer_idx;
+  rank_ = creation_context.rank;
+  enable_full_shared_expert_ = model_creation_config.attn_config.model_config.enable_full_shared_expert;
 
   MoeScaleNormMode moe_scale_norm_mode;
   if (model_creation_config.attn_config.model_config.mla_config.q_lora_rank != 0) {
@@ -125,9 +128,12 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   STATUS_CHECK_RETURN(
       CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
-  ProfileEvent::PushEvent("DS_CommonAllReduce", forwarding_context.rank_);
-  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-  ProfileEvent::PopEvent();
+  // Mlp all reduce
+  if (!enable_full_shared_expert_ || !is_moe_) {
+    ProfileEvent::PushEvent("DS_CommonAllReduce", forwarding_context.rank_);
+    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    ProfileEvent::PopEvent();
+  }
 
   // Mlp residual add
   // need_add_residual_after_mlp==false: residual is expected to be added before attn in the next layer for better
@@ -135,7 +141,6 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
   if (need_add_residual_after_mlp) {
     STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
   }
-
   return Status();
 }
 
@@ -146,7 +151,6 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
                                             ForwardingContext<T>& forwarding_context) {
   size_t seq_len = hidden_buffer_tensors_0[0].shape[0];
   size_t hidden_units = hidden_buffer_tensors_0[0].shape[1];
-  auto& gated_buffer_ = reduce_buffer_tensors;
 
   ProfileEvent::PushEvent(fmt::format("DS_CommonMlp_seq_len_{}_hidden_units_{}", seq_len, hidden_units),
                           forwarding_context.rank_);
@@ -156,29 +160,59 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
     mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context);
     ProfileEvent::PopEvent();
   } else {
-    CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
+    CREATE_BUFFER_SCOPE(common_mlp_buffer_tensors, moe_buffer_);
+    auto& gated_buffer_ = common_mlp_buffer_tensors;
     // Expert gating MatMul
     ProfileEvent::PushEvent("gate", forwarding_context.rank_);
     STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0, gated_buffer_));
     ProfileEvent::PopEvent();
 
     ProfileEvent::PushEvent("MOE", forwarding_context.rank_);
-    STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], moe_buffer_tensors));
+    STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors));
     ProfileEvent::PopEvent();
 
     ProfileEvent::PushEvent("CommonShareMlp", forwarding_context.rank_);
-    STATUS_CHECK_RETURN(shared_mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward,
+    STATUS_CHECK_RETURN(shared_mlp_->Forward(hidden_buffer_tensors_0, common_mlp_buffer_tensors, is_multi_token_forward,
                                              forwarding_context));
     ProfileEvent::PopEvent();
 
-    // Add moe output and share_expert output
-    if (forwarding_context.model_communicator_) {
-      STATUS_CHECK_RETURN(add_->Forward(reduce_buffer_tensors[0], moe_buffer_tensors[0], reduce_buffer_tensors));
-    } else {
-      ProfileEvent::PushEvent("add_layer", forwarding_context.rank_);
-      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], moe_buffer_tensors[0], hidden_buffer_tensors_0));
+    if (enable_full_shared_expert_) {
+      ProfileEvent::PushEvent("DS_CommonAllReduce", forwarding_context.rank_);
+      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
       ProfileEvent::PopEvent();
     }
+
+    /*
+     * Add moe output and share_expert output:
+     *
+     * When model_communicator_ is False, which means device_num = 1:
+     *     MoeOutput          saved in reduce_buffer_tensors
+     *     SharedExpertOutput saved in hidden_buffer_tensors_0
+     *     CommonMlp Output = reduce_buffer_tensors + hidden_buffer_tensors_0
+     *
+     * When model_communicator_ is True, and enable_full_shared_expert_ is False:
+     *     MoeOutput          saved in reduce_buffer_tensors
+     *     SharedExpertOutput saved in common_mlp_buffer_tensors
+     *     CommonMlp Output = reduce_buffer_tensors + common_mlp_buffer_tensors
+     *
+     * When model_communicator_ is True, and enable_full_shared_expert_ is True:
+     *     MoeOutput          saved in hidden_buffer_tensors_0
+     *     SharedExpertOutput saved in common_mlp_buffer_tensors
+     *     CommonMlp Output = hidden_buffer_tensors_0 + common_mlp_buffer_tensors
+     */
+    ProfileEvent::PushEvent("add_layer", forwarding_context.rank_);
+    if (forwarding_context.model_communicator_) {
+      if (enable_full_shared_expert_) {
+        STATUS_CHECK_RETURN(
+            add_->Forward(hidden_buffer_tensors_0[0], common_mlp_buffer_tensors[0], hidden_buffer_tensors_0));
+      } else {
+        STATUS_CHECK_RETURN(
+            add_->Forward(reduce_buffer_tensors[0], common_mlp_buffer_tensors[0], reduce_buffer_tensors));
+      }
+    } else {
+      STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], reduce_buffer_tensors[0], hidden_buffer_tensors_0));
+    }
+    ProfileEvent::PopEvent();
   }
 
   ProfileEvent::PopEvent();
@@ -272,7 +306,16 @@ Status DeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_contex
                                              mla_buffers_);
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
   const size_t max_token_num = model_creation_config.attn_config.model_config.max_step_token_num;
-  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
+  size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
+  if (model_creation_config.attn_config.model_config.enable_full_shared_expert) {
+    moe_buffer_size = std::max(
+        moe_buffer_size, max_token_num * model_creation_config.attn_config.model_config.moe_config.moe_inter_size *
+                             model_creation_config.attn_config.model_config.moe_config.num_shared_experts);
+    KLLM_LOG_DEBUG << fmt::format("when using enable_full_shared_expert, moe_buffer_size = {} * max({}, {} * {})",
+                                  max_token_num, model_creation_config.attn_config.model_config.hidden_units,
+                                  model_creation_config.attn_config.model_config.moe_config.moe_inter_size,
+                                  model_creation_config.attn_config.model_config.moe_config.num_shared_experts);
+  }
   moe_buffer_ = CommonModel<T>::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;

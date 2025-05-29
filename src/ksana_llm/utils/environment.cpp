@@ -416,6 +416,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   embed_tokens_use_cpu_ =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.embed_tokens_use_cpu", false);
   cuda_graph_ = yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_cuda_graph", false);
+  enable_full_shared_expert_ =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_full_shared_expert", false);
   is_version_report_ = yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.is_version_report", true);
   if (tensor_parallel_size_ == 0) {
     int device_size = -1;
@@ -784,6 +786,7 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
   model_config.expert_world_size = expert_world_size_;
   model_config.expert_para_size = expert_parallel_size_;
   model_config.moe_tensor_para_size = tensor_parallel_size_ / expert_parallel_size_;
+  model_config.enable_full_shared_expert = enable_full_shared_expert_;
 
   KLLM_LOG_INFO << fmt::format(
       "ParseModelConfig: tensor_para_size {}, attn_data_para_size {}, expert_world_size {}, expert_para_size {}, "
