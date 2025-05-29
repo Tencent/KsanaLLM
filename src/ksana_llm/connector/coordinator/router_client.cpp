@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "ksana_llm/connector/coordinator/router_client.h"
+
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <ifaddrs.h>
@@ -17,6 +18,8 @@
 #include <sstream>
 #include <string>
 
+#include "ksana_llm/utils/socket_util.h"
+
 namespace ksana_llm {
 
 static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* s) {
@@ -30,32 +33,6 @@ static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::stri
 }
 
 RouterClient::RouterClient(const std::string& endpoint) : endpoint_(endpoint) { curl_global_init(CURL_GLOBAL_ALL); }
-
-std::string RouterClient::GetIPAddress() {
-  struct ifaddrs* ifaddr = nullptr;
-  struct ifaddrs* ifa = nullptr;
-  std::string ip = "127.0.0.1";  // 默认回环
-
-  if (getifaddrs(&ifaddr) == -1) {
-    return ip;
-  }
-
-  for (ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-    if (ifa->ifa_addr == nullptr) continue;
-    if (ifa->ifa_addr->sa_family == AF_INET) {  // 只取IPv4
-      // 排除回环接口
-      if (std::string(ifa->ifa_name) == "lo0" || std::string(ifa->ifa_name) == "lo") continue;
-      char host[NI_MAXHOST];
-      int s = getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in), host, NI_MAXHOST, nullptr, 0, NI_NUMERICHOST);
-      if (s == 0) {
-        ip = host;
-        break;
-      }
-    }
-  }
-  freeifaddrs(ifaddr);
-  return ip;
-}
 
 std::string GenerateTaskID() {
   // 获取当前时间戳（微秒级）
@@ -159,7 +136,16 @@ Status RouterClient::RegisterNode(const NodeInfo& node_info) {
     nlohmann::json device_json;
     device_json["device_id"] = device.device_id;
     device_json["device_type"] = device.device_type;
-    device_json["device_ip"] = !device.device_ip.empty() ? device.device_ip : GetIPAddress();
+    if (device.device_ip.empty()) {
+      std::string interface, ip;
+      GetAvailableInterfaceAndIP(interface, ip);
+      if (ip.empty()) {
+        ip = "127.0.0.1";
+      }
+      device_json["device_ip"] = ip;
+    } else {
+      device_json["device_ip"] = device.device_ip;
+    }
     devices_array.push_back(device_json);
   }
   data["devices"] = devices_array;

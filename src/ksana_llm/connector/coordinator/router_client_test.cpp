@@ -3,12 +3,16 @@
 ==============================================================================*/
 #include "ksana_llm/connector/coordinator/router_client.h"
 #include <gtest/gtest.h>
+
 #include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
+
 #include <nlohmann/json.hpp>
+
 #include "ksana_llm/connector/coordinator/node_info.h"
+#include "ksana_llm/utils/socket_util.h"
 #include "ksana_llm/utils/status.h"
 #include "test.h"
 
@@ -133,7 +137,7 @@ TEST_F(RouterClientTest, TestRegisterNode) {
   node_info.node_rank = 0;
   node_info.world_size = 2;
   node_info.devices.emplace_back(0, "NVIDIA L20", "1.1.1.1");
-  node_info.devices.emplace_back(1, "NVIDIA L20", "2.2.2.2");
+  node_info.devices.emplace_back(1, "NVIDIA L20", "");
   node_info.start_time = "2025-04-06 14:58:58";
   node_info.job_id = "daddecc0-a028-41dd-b0a1-7302b28a9c3b";
 
@@ -154,7 +158,13 @@ TEST_F(RouterClientTest, TestRegisterNode) {
   EXPECT_EQ(json_data["devices"][0]["device_ip"], "1.1.1.1");
   EXPECT_EQ(json_data["devices"][1]["device_id"], 1);
   EXPECT_EQ(json_data["devices"][1]["device_type"], "NVIDIA L20");
-  EXPECT_EQ(json_data["devices"][1]["device_ip"], "2.2.2.2");
+  std::string interface, ip;
+  GetAvailableInterfaceAndIP(interface, ip);
+  if (ip.empty()) {
+    EXPECT_EQ(json_data["devices"][1]["device_ip"], "127.0.0.1");
+  } else {
+    EXPECT_EQ(json_data["devices"][1]["device_ip"], ip);
+  }
   EXPECT_EQ(json_data["start_time"], "2025-04-06 14:58:58");
   EXPECT_EQ(json_data["job_id"], "daddecc0-a028-41dd-b0a1-7302b28a9c3b");
   EXPECT_EQ(router_client.GetNodeInfo().node_id, "e39920b3-46a1-43d5-8fef-f458823dc3de");

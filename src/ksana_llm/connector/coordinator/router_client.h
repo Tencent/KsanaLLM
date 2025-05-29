@@ -8,7 +8,9 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
 #include <nlohmann/json.hpp>
+
 #include "ksana_llm/connector/coordinator/node_info.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/status.h"
@@ -121,8 +123,6 @@ class RouterClient {
    * @return const NodeInfo& The registered node information
    */
   virtual const NodeInfo& GetNodeInfo() const { return node_info_; }
-
-  virtual std::string GetIPAddress();
 
   // Add accessor method for the endpoint
   virtual const std::string& GetEndpoint() const { return endpoint_; }
