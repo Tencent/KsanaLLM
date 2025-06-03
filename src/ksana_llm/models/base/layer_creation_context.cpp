@@ -32,42 +32,35 @@ template class LayerCreationContext<float16>;
 template class LayerCreationContext<bfloat16>;
 #endif
 
-void ModelCreationConfig::Init(ModelConfig& model_config_, Tensor cos_sin_cache_tensor_,
+void ModelCreationConfig::Init(const ModelConfig& model_config_, Tensor cos_sin_cache_tensor_,
                                PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node_,
                                const int* mrope_section_ptr) {
-  int head_num = model_config_.head_num;
-  int size_per_head = model_config_.size_per_head;
-  size_t tensor_para_size = model_config_.tensor_para_size;
-  size_t data_para_size = model_config_.attn_data_para_size;
-  int rotary_embedding = model_config_.rotary_embedding;
-  int head_num_per_tp = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  int num_kv_heads_per_tp =
-      model_config_.num_key_value_heads / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  int stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
-  int max_position_embeddings = model_config_.max_position_embeddings;
-  float rope_theta = model_config_.rope_theta;
+  auto env = Singleton<Environment>::GetInstance();
+  const int size_per_head = model_config_.size_per_head;
+  const int head_num_per_tp = model_config_.head_num / env->GetAttentionTensorParallel();
+  const int num_kv_heads_per_tp = model_config_.num_key_value_heads / env->GetAttentionTensorParallel();
+  BatchSchedulerConfig batch_scheduler_config;
+  env->GetBatchSchedulerConfig(batch_scheduler_config);
 
   layernorm_config.layernorm_eps = model_config_.layernorm_eps;
 
-  void* cos_sin_cache_ptr = cos_sin_cache_tensor_.GetPtr<void>();
   attn_config.layer_num_on_node = layer_num_on_node_;
   attn_config.model_config = model_config_;
-  attn_config.max_position_embeddings = max_position_embeddings;
+  attn_config.max_position_embeddings = model_config_.max_position_embeddings;
   attn_config.head_num_per_tp = head_num_per_tp;
   attn_config.num_kv_heads_per_tp = num_kv_heads_per_tp;
   attn_config.size_per_head = size_per_head;
-  attn_config.stride_size = stride_size;
-  attn_config.tensor_para_size = tensor_para_size;
-  attn_config.data_para_size = data_para_size;
+  attn_config.stride_size = (head_num_per_tp + num_kv_heads_per_tp * 2) * size_per_head;
+  attn_config.tensor_para_size = model_config_.tensor_para_size;
+  attn_config.data_para_size = model_config_.attn_data_para_size;
   attn_config.data_type = model_config_.weight_data_type;
-  attn_config.rotary_embedding = rotary_embedding;
-  attn_config.rope_theta = rope_theta;
+  attn_config.rotary_embedding = model_config_.rotary_embedding;
+  attn_config.rope_theta = model_config_.rope_theta;
   attn_config.position_encoding = position_encoding;
-  attn_config.cos_sin_cache_ptr = std::any(cos_sin_cache_ptr);
+  attn_config.cos_sin_cache_ptr = std::any(cos_sin_cache_tensor_.GetPtr<void>());
   attn_config.max_batch_size = model_config_.max_batch_size;
-
+  attn_config.max_decode_tokens_per_req = batch_scheduler_config.max_decode_tokens_per_req;
   attn_config.mrope_section_ptr = mrope_section_ptr;
-
   attn_config.reuse_prefix_caching = reuse_prefix_caching;
 }
 

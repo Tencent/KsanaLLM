@@ -35,7 +35,7 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
 
   dp_max_step_token_num_ = batch_scheduler_config_.max_step_token_num / env->GetAttnDataParallelSize();
   dp_max_batch_size_ = batch_scheduler_config_.max_batch_size / env->GetAttnDataParallelSize();
-  dp_max_logits_num_ = dp_max_batch_size_ * batch_scheduler_config.logits_num_per_req;
+  dp_max_logits_num_ = dp_max_batch_size_ * batch_scheduler_config.max_decode_tokens_per_req;
 }
 
 bool ContinuousBatchingStrategy::CheckRequestTimeout(const std::shared_ptr<InferRequest> req) {

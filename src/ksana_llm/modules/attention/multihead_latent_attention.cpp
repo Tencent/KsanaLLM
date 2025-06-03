@@ -82,30 +82,30 @@ MultiHeadLatentAttention<T>::MultiHeadLatentAttention(int layer_idx, bool is_neo
 template <typename T>
 Status MultiHeadLatentAttention<T>::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                                                   MlaBuffers& mla_buffers) {
-  DataType weight_type = attn_config.model_config.weight_data_type;
+  const DataType weight_type = attn_config.model_config.weight_data_type;
+  const size_t max_token_num = attn_config.model_config.max_step_token_num;
+  const size_t head_num = attn_config.model_config.head_num;
+  const size_t max_decode_tokens = attn_config.model_config.max_batch_size * attn_config.max_decode_tokens_per_req;
+  const size_t tensor_para_size = attn_config.model_config.tensor_para_size;
+  const uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
+  const uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
 
-  size_t max_token_num = attn_config.model_config.max_step_token_num;
-  size_t max_batch_size = attn_config.model_config.max_batch_size;
-  int head_num = attn_config.model_config.head_num;
-  size_t tensor_para_size = attn_config.model_config.tensor_para_size;
   head_num_per_tp_ = head_num / Singleton<Environment>::GetInstance()->GetAttentionTensorParallel();
-  uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   qk_nope_head_dim_ = attn_config.model_config.mla_config.qk_nope_head_dim;
   kv_lora_rank_ = attn_config.model_config.mla_config.kv_lora_rank;
-  uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
   // 权重吸收后要考虑decode的q维度有变化需要对比。
-  size_t q_buffer_size =
-      max_token_num * head_num_per_tp_ * qk_nope_head_dim_ + max_batch_size * head_num_per_tp_ * kv_lora_rank_;
+  const size_t q_buffer_size =
+      max_token_num * head_num_per_tp_ * qk_nope_head_dim_ + max_decode_tokens * head_num_per_tp_ * kv_lora_rank_;
   mla_buffers.q_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.q_buffer", {q_buffer_size}, weight_type);
 
-  size_t q_rope_buffer_size = max_token_num * head_num_per_tp_ * qk_rope_head_dim;
+  const size_t q_rope_buffer_size = max_token_num * head_num_per_tp_ * qk_rope_head_dim;
   mla_buffers.q_rope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.q_rope_buffer", {q_rope_buffer_size}, weight_type);
 
-  size_t kv_buffer_size = max_token_num * kv_lora_rank_;
+  const size_t kv_buffer_size = max_token_num * kv_lora_rank_;
   mla_buffers.kv_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.kv_buffer", {kv_buffer_size}, weight_type);
 
-  size_t k_rope_buffer_size = max_token_num * qk_rope_head_dim;
+  const size_t k_rope_buffer_size = max_token_num * qk_rope_head_dim;
   mla_buffers.k_rope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.k_rope_buffer", {k_rope_buffer_size}, weight_type);
 

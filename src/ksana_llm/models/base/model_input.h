@@ -208,8 +208,6 @@ class ModelInput {
   bool enable_flash_mla_;
 
   int block_size_;
-  size_t max_batch_size_;
-  size_t max_token_num_;
   int layer_num_on_node_;
   size_t total_sampling_token_num_;
 

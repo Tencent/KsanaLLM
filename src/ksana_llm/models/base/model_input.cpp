@@ -28,8 +28,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   env->GetAttnBackendConfig(attn_backend_config_);
 
   block_size_ = env->GetBlockSize();
-  max_batch_size_ = model_config_.max_batch_size;
-  max_token_num_ = model_config.max_step_token_num;  // max step token num
+  const size_t max_batch_size = model_config_.max_batch_size;
+  const size_t max_token_num = model_config.max_step_token_num;  // max step token num
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
     layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
@@ -48,7 +48,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   const size_t max_seq_len = model_config.max_token_num;  // max seq len for one request
   size_t max_block_num =
-      (max_seq_len * max_batch_size_ + model_config.block_token_num - 1) / model_config.block_token_num;
+      (max_seq_len * max_batch_size + model_config.block_token_num - 1) / model_config.block_token_num;
 
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(env->GetBlockManagerConfig(block_manager_config));
@@ -63,43 +63,42 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
 
   // For prefix caching, the token will be used multiple times, reset it to max possible value.
   if (env->IsPrefixCachingEnabled()) {
-    max_block_num = (max_token_num_ * max_batch_size_) / env->GetBlockTokenNum();
+    max_block_num = (max_token_num * max_batch_size) / env->GetBlockTokenNum();
   }
 
-  input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_}, rank_);
-  input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  dp_input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  dp_prefill_q_offset_uint64_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  dp_flexible_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
-  dp_flexible_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
-  input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  dp_input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
-  dp_flexible_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
+  input_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num}, rank_);
+  input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
+  dp_input_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
+  dp_prefill_q_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
+  dp_flexible_rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
+  dp_flexible_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
+  input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
+  dp_input_prefix_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
+  dp_flexible_offset_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
 
   BatchSchedulerConfig batch_scheduler_config;
   env->GetBatchSchedulerConfig(batch_scheduler_config);
-  const size_t max_logits_tokens = max_batch_size_ * batch_scheduler_config.logits_num_per_req;
+  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.max_decode_tokens_per_req;
   logits_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_logits_tokens}, rank_);
 
-  nextn_hidden_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_token_num_}, rank_);
+  nextn_hidden_idx_uint64_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_token_num}, rank_);
 
   auto allocate_input_info = [&](input_info& info) {
     const size_t head_num_per_tp = model_config.head_num / env->GetAttentionTensorParallel();
 
-    info.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_}, rank_);
+    info.input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, rank_);
     info.kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
                           {static_cast<size_t>(layer_num_on_node_), max_block_num, 2}, rank_);
-    info.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
-    info.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
-    info.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num_}, rank_);
+    info.kv_cache_offset = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1}, rank_);
+    info.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
+    info.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
     info.kv_cache_buffer =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-               {max_batch_size_, (max_seq_len + 511) / 512, head_num_per_tp, model_config.size_per_head + 2}, rank_);
+               {max_batch_size, (max_seq_len + 511) / 512, head_num_per_tp, model_config.size_per_head + 2}, rank_);
     info.layer_kv_cache_ptr =
         Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node_ * 2)}, rank);
     info.metadata = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {4}, rank);
-    info.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ * max_block_num * 2}, rank);
+    info.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_block_num * 2}, rank);
 
 #ifdef ENABLE_CUDA
     if (model_config_.mla_config.kv_lora_rank > 0) {
@@ -109,7 +108,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
           flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
       info.tile_scheduler_metadata =
           Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {tile_scheduler_metadata_tensor_num}, rank_);
-      info.num_splits = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size_ + 1}, rank_);
+      info.num_splits = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1}, rank_);
     }
 #endif
   };
@@ -124,13 +123,13 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER, input_ids.shape, rank_);
 
   dp_dst_flexible_kv_cache_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num_ * max_batch_size_}, rank_);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num * max_batch_size}, rank_);
   dp_src_flexible_kv_cache_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num_ * max_batch_size_}, rank_);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER, {max_token_num * max_batch_size}, rank_);
   dp_dst_flexible_token_idx_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_batch_size_}, rank_);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num * max_batch_size}, rank_);
   dp_src_flexible_token_idx_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num_ * max_batch_size_}, rank_);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num * max_batch_size}, rank_);
 
   CreateVLTensors();
 
@@ -169,13 +168,12 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
   SetDevice(rank);
-  seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size_)}, rank);
-  layers_slot_mapping =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-             {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_token_num_)}, rank);
+  seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)}, rank);
+  layers_slot_mapping = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                               {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_token_num)}, rank);
   layers_block_table =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-             {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank);
+             {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_batch_size * max_block_num)}, rank);
   // https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/developmentguide/acce/ascendtb/ascendtb_01_0070.html
   // k/v_cache_blocks_base only support float16
   k_cache_blocks_base =
@@ -186,14 +184,14 @@ ModelInput::ModelInput(const ModelConfig& model_config, int rank, std::shared_pt
              {1, model_config.block_token_num, model_config.head_num, model_config.size_per_head}, rank);
   // 0: layers_slot_mapping_dim_1, 1: max_num_blocks_per_query
   atb_attention_attr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2}, rank);
-  last_token_index_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_batch_size_}, rank_);
+  last_token_index_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_batch_size}, rank_);
   kv_cache_ptrs_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER,
-                                {static_cast<uint64_t>(max_batch_size_ * max_block_num)}, rank_);
+                                {static_cast<uint64_t>(max_batch_size * max_block_num)}, rank_);
 #endif
 
   // Create buffer for enable_blocked_multi_token_forwarding_kv.
   dp_input_without_prefix_uint64_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size_ + 1}, rank_);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {max_batch_size + 1}, rank_);
 }
 
 ModelInput::~ModelInput() {
@@ -203,12 +201,12 @@ ModelInput::~ModelInput() {
 }
 
 void ModelInput::CreateVLTensors() {
-  max_token_num_ = model_config_.max_step_token_num;
   if (model_config_.type == "qwen2_vl") {
-    dp_mrotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, max_token_num_}, rank_);
+    dp_mrotary_embedding_pos =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, model_config_.max_step_token_num}, rank_);
   }
   if (model_config_.type == "internlmxcomposer2") {
-    im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_token_num_}, rank_);
+    im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {model_config_.max_step_token_num}, rank_);
   }
 }
 

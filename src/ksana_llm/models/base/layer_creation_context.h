@@ -46,6 +46,7 @@ struct AttentionCreationConfig {
   PositionEncoding position_encoding;
   std::any cos_sin_cache_ptr;
   size_t max_batch_size;
+  size_t max_decode_tokens_per_req;
 
   // Caution: idx is an offset of total layer num in current node, not same as layer_id in distributed mode.
   int idx;  // TODO(robertyuan): this param is strange, try to remove later
@@ -65,7 +66,7 @@ struct ModelCreationConfig {
   AttentionCreationConfig attn_config;
   LayernormCreationConfig layernorm_config;
 
-  void Init(ModelConfig& model_config_, Tensor cos_sin_cache_tensor_, PositionEncoding position_encoding,
+  void Init(const ModelConfig& model_config_, Tensor cos_sin_cache_tensor_, PositionEncoding position_encoding,
             bool reuse_prefix_caching, int layer_num_on_node_, const int* mrope_section_ptr);
 };
 

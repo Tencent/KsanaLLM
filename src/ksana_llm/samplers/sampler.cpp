@@ -27,7 +27,8 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
 
   // need to allocate device buffer for sampling
   SetDevice(rank_);
-  const size_t max_logits_num = batch_scheduler_config.max_batch_size * batch_schedule_config_.logits_num_per_req;
+  const size_t max_logits_num =
+      batch_scheduler_config.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
   AlignedMemoryQueue aligned_memory_queue(kCudaMemAlignmentSize, [this](const size_t size) {
     SetDevice(rank_);
     Malloc(&device_buffer_, size);
@@ -337,7 +338,8 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   bool use_temperature = false;
   sampling_device_parameter.logits_softmax = false;
   sampling_device_parameter.do_sampling = false;
-  const size_t max_logits_num = batch_schedule_config_.max_batch_size * batch_schedule_config_.logits_num_per_req;
+  const size_t max_logits_num =
+      batch_schedule_config_.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
 
   for (size_t req_index = 0; req_index < sampling_reqs.size(); ++req_index) {
     const auto& sampling_req = sampling_reqs[req_index];

@@ -24,7 +24,7 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
 
   BatchSchedulerConfig batch_scheduler_config;
   env->GetBatchSchedulerConfig(batch_scheduler_config);
-  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.logits_num_per_req;
+  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.max_decode_tokens_per_req;
 
   size_t inter_size_per_tp = model_config.inter_size / tensor_para_size;
   if (model_config.has_shared_experts) {
@@ -178,7 +178,7 @@ void ForwardingContext<T>::Init(std::shared_ptr<Context> context, int rank, cons
 
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
-  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.logits_num_per_req;
+  const size_t max_logits_tokens = max_batch_size * batch_scheduler_config.max_decode_tokens_per_req;
   model_output_ = std::make_shared<ModelOutput>(max_logits_tokens, vocab_size_pad_, rank_, context_,
                                                 max_token_num * hidden_units, weight_type);
 

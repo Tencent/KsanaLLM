@@ -126,9 +126,7 @@ Status FlashMlaAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::v
   Singleton<LayerProgressTracker>::GetInstance()->RecordLayerProgress(this->rank_, this->layer_index_,
                                                                       this->context_->GetComputeStreams()[this->rank_]);
 
-  output_tensors[0].shape.resize(2, 0);
-  output_tensors[0].shape[0] = total_tokens;
-  output_tensors[0].shape[1] = o_proj_dim;
+  output_tensors[0].shape = {total_tokens, o_proj_dim};
   output_tensors[0].dtype = input_tensors[0].dtype;
   return Status();
 }
