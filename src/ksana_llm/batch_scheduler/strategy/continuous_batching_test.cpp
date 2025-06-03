@@ -208,7 +208,7 @@ TEST_F(ContinuousBatchingTest, AddTransferMetaTest) {
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
   auto req = std::make_shared<InferRequest>(request, 0);
-  req->req_id = 123;
+  req->kv_comm_request_id = 123;  // 设置请求ID
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
   // 设置KV缓存块
@@ -236,7 +236,7 @@ TEST_F(ContinuousBatchingTest, AddTransferMetaTest) {
 
   // 验证传输元数据是否已添加
   auto transfer_engine = TransferEngine::GetInstance();
-  auto meta = transfer_engine->GetTransferMeta(req->req_id);
+  auto meta = transfer_engine->GetTransferMeta(req->kv_comm_request_id);
   ASSERT_NE(meta, nullptr);
 }
 
@@ -250,7 +250,7 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
   auto req = std::make_shared<InferRequest>(request, 0);
-  req->req_id = 123;
+  req->kv_comm_request_id = 123;
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
   // 设置转发token
@@ -281,7 +281,7 @@ TEST_F(ContinuousBatchingTest, ProcessPrefillTransferQueueTest) {
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
   auto req = std::make_shared<InferRequest>(request, 0);
-  req->req_id = 123;
+  req->kv_comm_request_id = 123;
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
   // 将请求添加到传输队列
@@ -308,7 +308,7 @@ TEST_F(ContinuousBatchingTest, ProcessTransferQueueDecodeTest) {
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
   auto req = std::make_shared<InferRequest>(request, 0);
-  req->req_id = 123;
+  req->kv_comm_request_id = 123;
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
   // 设置转发token
@@ -339,7 +339,7 @@ TEST_F(ContinuousBatchingTest, ProcessTransferQueuePrefillTest) {
   auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
   auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
   auto req = std::make_shared<InferRequest>(request, 0);
-  req->req_id = 123;
+  req->kv_comm_request_id = 123;
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
   // 将请求添加到传输队列

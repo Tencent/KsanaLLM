@@ -1,4 +1,4 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 #pragma once
@@ -15,8 +15,7 @@
 #include <map>
 #include <string>
 #include <vector>
-
-#include "ksana_llm/connector/coordinator/node_info.h"
+#include "ksana_llm/connector/node_info.h"
 #include "ksana_llm/utils/socket_util.h"
 #ifdef ENABLE_CUDA
 #  include "ksana_llm/utils/nvidia/cuda_utils.h"
@@ -36,7 +35,7 @@ class DeviceCollector {
     GetAvailableInterfaceAndIP(interface, devicd_ip);
     for (int i = 0; i < device_count; ++i) {
       cudaDeviceProp prop;
-      CUDA_CHECK(cudaGetDeviceProperties(&prop, i));
+      cudaGetDeviceProperties(&prop, i);
       std::string type = std::string(prop.name);
       devices.emplace_back(i, type, devicd_ip);
     }

@@ -9,6 +9,7 @@ list(FILTER transfer_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "transfer_SRCS: ${transfer_SRCS}")
 
 add_library(transfer STATIC ${transfer_SRCS})
+target_link_libraries(transfer PUBLIC utils connector)
 
 set(MODELS_TEST_DEPS transfer runtime data_hub)
 

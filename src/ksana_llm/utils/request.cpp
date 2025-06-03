@@ -72,6 +72,17 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
         Singleton<FiniteStateMachineController>::GetInstance();
     req_fsm = fsm_controller->CreateOrGetFSM(output_structure);
   }
+
+  kv_comm_request_id = 0;
+  kv_comm_group_key = "";
+  if (req_ctx) {
+    if (req_ctx->count("kv-comm-request-id")) {
+      kv_comm_request_id = std::stoll((*req_ctx)["kv-comm-request-id"]);
+    }
+    if (req_ctx->count("kv-comm-group-key")) {
+      kv_comm_group_key = (*req_ctx)["kv-comm-group-key"];
+    }
+  }
 }
 
 KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {

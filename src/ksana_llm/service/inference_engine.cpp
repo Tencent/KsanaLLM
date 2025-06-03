@@ -313,7 +313,7 @@ Status InferenceEngine::DoWarmupRun() {
   KLLM_LOG_INFO << "Start to do warmup run";
   auto warmup_run_input = std::make_shared<KsanaPythonInput>();
   // Prepare the warm up input.
-  warmup_run_input->input_tokens = std::vector<int>{1};
+  warmup_run_input->input_tokens = std::vector<int>{2, 0};
   // Warm up with one context and one decoding.
   warmup_run_input->sampling_config.max_new_tokens = 2;
   warmup_run_input->sampling_config.ignore_eos = true;

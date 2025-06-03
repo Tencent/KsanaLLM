@@ -1,0 +1,100 @@
+/* Copyright 2025 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#include "ksana_llm/connector/connector.h"
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "ksana_llm/connector/config.h"
+#include "ksana_llm/connector/router_client/http_router_client.h"
+#include "ksana_llm/transfer/transfer_types.h"
+#include "ksana_llm/utils/singleton.h"
+
+namespace ksana_llm {
+Connector::Connector(const ConnectorConfig& config, int attn_tensor_para_size, int node_rank,
+                     std::shared_ptr<Environment> env)
+    : config_(config) {
+  if (config_.world_size < 0) {
+    PipelineConfig pipe_config;
+    env->GetPipelineConfig(pipe_config);
+    // TODO(shawnding): Currently, the `world_size` in pipeline parallelism refers to the number of nodes,
+    // but NCCL communication actually requires the number of devices. Therefore, it should be multiplied
+    // by the attention tensor parallelism size. This needs to be optimized and improved in the future.
+    config_.world_size = pipe_config.world_size * attn_tensor_para_size;
+  }
+
+  config_.node_rank = node_rank;
+  config_.device_count = attn_tensor_para_size;
+
+  KLLM_LOG_INFO << "Initialize connector, config: " << config_.toString();
+  // 1. 创建 RouterClient
+  auto router_client = std::make_shared<HTTPRouterClient>(config_.router_endpoint);
+
+  // 2. 创建 Coordinator
+  coordinator_ = std::make_shared<DefaultCoordinator>(config_, router_client);
+
+  // 3. 创建 CommunicatorManager
+  comm_manager_ = std::make_shared<CommunicatorManager>(config_, coordinator_);
+
+  task_manager_ = std::make_shared<TaskManager>();
+
+  // 4. 注册/创建所有需要的 task_dispatcher_
+  task_dispatcher_ = std::make_shared<TaskDispatcher>(config_, task_manager_, comm_manager_);
+
+  is_prefill_ = (config_.group_role == GroupRole::PREFILL);
+}
+// 启动传输任务处理线程，为兼容性添加
+void Connector::Start() {}
+
+Status Connector::Initialize(GroupRole group_role) {
+  Status status = coordinator_->Initialize();
+  if (!status.OK()) {
+    return status;
+  }
+  status = comm_manager_->Initialize();
+  if (!status.OK()) {
+    return status;
+  }
+
+  status = task_dispatcher_->Initialize();
+  if (!status.OK()) {
+    return status;
+  }
+  return Status();
+}
+
+void Connector::PushTask(const std::shared_ptr<TransferTask>& task) {
+  if (task->addr.empty()) {
+    KLLM_LOG_ERROR << "Task address is empty, cannot push task";
+    task->is_completed = true;
+    return;
+  }
+
+  TaskKey task_key = task_manager_->CreateTaskKey(task);
+  task_manager_->AddTask(task_key, task);
+
+  if (!is_prefill_) {
+    task_manager_->processing_buffer_.Put(task_key);
+    task_manager_->send_waiter_->Notify();
+  }
+}
+
+Connector::~Connector() {
+  if (task_dispatcher_) {
+    task_dispatcher_->Shutdown();
+  }
+  if (comm_manager_) {
+    comm_manager_->Shutdown();
+  }
+  if (coordinator_) {
+    coordinator_->Shutdown();
+  }
+  if (task_manager_) {
+    task_manager_->Shutdown();
+  }
+}
+}  // namespace ksana_llm

@@ -388,7 +388,7 @@ Status LlmRuntime::Sampling(size_t schedule_id, std::vector<std::shared_ptr<Infe
 }
 
 void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& reqs) {
-  std::vector<std::pair<int, int>> reqs_tokens;
+  std::vector<std::tuple<std::string, int, int>> reqs_tokens;
   for (auto& req : reqs) {
     if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
       KLLM_LOG_ERROR << fmt::format(
@@ -418,7 +418,7 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
     req->accepted_tokens.swap(draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);
     req->generated_token = req->sampling_result_tokens[draft_hit_num];  // only kStepGenerateTokenNum(1) token now
-    reqs_tokens.push_back({req->req_id, req->generated_token});
+    reqs_tokens.emplace_back(req->kv_comm_group_key, req->req_id, req->generated_token);
     req->sampling_result_tokens.clear();
     req->draft_tokens.clear();
   }

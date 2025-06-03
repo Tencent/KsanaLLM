@@ -7,9 +7,11 @@
 #include <nccl.h>
 
 #include "fmt/core.h"
-
+#include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/logger.h"
 #include "ksana_llm/utils/ret_code.h"
+#include "ksana_llm/utils/status.h"
+#include "ksana_llm/utils/string_utils.h"
 
 namespace ksana_llm {
 
@@ -68,5 +70,8 @@ ncclDataType_t CastToNCCLDataType() {
 ncclResult_t DestroyNCCLParam(NCCLParam& param);
 
 ncclUniqueId GenerateNCCLUniqueID();
+
+// Convert data type to nccl data type.
+Status GetNcclDataType(DataType dtype, ncclDataType_t& nccl_dtype);
 
 }  // namespace ksana_llm

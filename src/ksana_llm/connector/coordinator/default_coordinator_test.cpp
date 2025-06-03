@@ -1,8 +1,7 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "ksana_llm/connector/coordinator/coordinator.h"
-
+#include "ksana_llm/connector/coordinator/default_coordinator.h"
 #include <chrono>
 #include <memory>
 #include <string>
@@ -37,17 +36,16 @@ class MockRouterClient : public RouterClient {
   }
 
   // Mock methods
-  MOCK_METHOD(Status, RegisterNode, (const NodeInfo& node_info), (override));
+  MOCK_METHOD(Status, RegisterNode, (const KVNodeInfo& node_info), (override));
   MOCK_METHOD(Status, SendHeartbeat, (std::string & node_id, KVHeartbeatResponse& response), (override));
   MOCK_METHOD(Status, SendCommId, (const std::string& node_id, const std::string& comm_key, const std::string& comm_id),
               (override));
   MOCK_METHOD(std::string, MakeHttpRequest,
               (const std::string& path, const std::string& method, const nlohmann::json& json_data), (override));
-  MOCK_METHOD(const NodeInfo&, GetNodeInfo, (), (const, override));
-  MOCK_METHOD(const std::string&, GetEndpoint, (), (const, override));
+  MOCK_METHOD(const KVNodeInfo&, GetNodeInfo, (), (const, override));
 
   // Default implementation for RegisterNode
-  Status DefaultRegisterNode(const NodeInfo& node_info) {
+  Status DefaultRegisterNode(const KVNodeInfo& node_info) {
     node_info_ = node_info;
     // Assign a test node_id if not already set
     if (node_info_.node_id.empty()) {
@@ -81,7 +79,7 @@ class MockRouterClient : public RouterClient {
   }
 
  private:
-  NodeInfo node_info_;
+  KVNodeInfo node_info_;
 };
 
 // Mock configuration data provider for testing
@@ -107,14 +105,13 @@ class MockConfigProvider {
   int device_count_;
 };
 
-// 测试专用 Coordinator，提供 node_info_ 只读访问接口
-class TestCoordinator : public Coordinator {
+// 测试专用 DefaultCoordinator，提供 node_info_ 只读访问接口
+class TestCoordinator : public DefaultCoordinator {
  public:
-  TestCoordinator(std::unique_ptr<RouterClient> router_client, ConnectorConfig& config, int node_rank, int world_size,
-                  int device_count)
-      : Coordinator(std::move(router_client), config, node_rank, world_size, device_count) {}
+  TestCoordinator(const ConnectorConfig& config, std::shared_ptr<RouterClient> router_client)
+      : DefaultCoordinator(config, std::move(router_client)) {}
   // 提供 node_info_ 的 const 只读 getter
-  const NodeInfo& node_info() const { return node_info_; }
+  const KVNodeInfo& node_info() const { return node_info_; }
 };
 
 class CoordinatorTest : public ::testing::Test {
@@ -134,43 +131,39 @@ class CoordinatorTest : public ::testing::Test {
     }
   }
 
-  std::unique_ptr<TestCoordinator> CreateTestCoordinator(
-      std::unique_ptr<MockRouterClient> mock_router_client = nullptr,
-      std::shared_ptr<MockConfigProvider> config_provider = nullptr) {
-    auto router_client = mock_router_client ? std::move(mock_router_client)
-                                            : std::make_unique<MockRouterClient>("http://localhost:8080");
-
-    int node_rank = 0;
-    int world_size = 1;
-    int device_count = 2;
+  std::shared_ptr<TestCoordinator> CreateTestCoordinator(
+      std::shared_ptr<MockConfigProvider> config_provider = nullptr,
+      std::shared_ptr<MockRouterClient> mock_router_client = nullptr) {
+    auto router_client =
+        mock_router_client ? mock_router_client : std::make_shared<MockRouterClient>("http://localhost:8080");
 
     if (config_provider) {
-      node_rank = config_provider->GetNodeRank();
-      world_size = config_provider->GetWorldSize();
-      device_count = config_provider->GetDeviceCount();
+      config_.node_rank = config_provider->GetNodeRank();
+      config_.world_size = config_provider->GetWorldSize();
+      config_.device_count = config_provider->GetDeviceCount();
     }
 
-    return std::make_unique<TestCoordinator>(std::move(router_client), config_, node_rank, world_size, device_count);
+    return std::make_shared<TestCoordinator>(config_, router_client);
   }
 
   ConnectorConfig config_;
   std::shared_ptr<MockConfigProvider> default_config_provider_ = std::make_shared<MockConfigProvider>();
-  std::unique_ptr<TestCoordinator> coordinator_;  // Store the coordinator here to ensure proper cleanup
+  std::shared_ptr<TestCoordinator> coordinator_;  // Store the coordinator here to ensure proper cleanup
 };
 
 // Tests the constructor initialization
 TEST_F(CoordinatorTest, ConstructorInitialization) {
-  auto mock_router_client = std::make_unique<MockRouterClient>("http://localhost:8080");
+  auto mock_router_client = std::make_shared<MockRouterClient>("http://localhost:8080");
   ::testing::Mock::AllowLeak(mock_router_client.get());
   auto config_provider = std::make_shared<MockConfigProvider>();
-  coordinator_ = CreateTestCoordinator(std::move(mock_router_client), config_provider);
+  coordinator_ = CreateTestCoordinator(config_provider, mock_router_client);
   EXPECT_NE(coordinator_.get(), nullptr);
 }
 
 TEST_F(CoordinatorTest, ConstructorThrowsForNullRouterClient) {
-  std::unique_ptr<MockRouterClient> null_router_client = nullptr;
+  std::shared_ptr<MockRouterClient> null_router_client = nullptr;
   EXPECT_THROW(
-      { auto coordinator = std::make_unique<TestCoordinator>(std::move(null_router_client), config_, 0, 1, 2); },
+      { auto coordinator = std::make_unique<TestCoordinator>(config_, std::move(null_router_client)); },
       std::invalid_argument);
 }
 
@@ -180,8 +173,16 @@ TEST_F(CoordinatorTest, RegisterNode) {
   config_provider->SetNodeRank(0);
   config_provider->SetWorldSize(1);
   config_provider->SetDeviceCount(2);
-  coordinator_ = CreateTestCoordinator(nullptr, config_provider);
-  // RegisterNode 由构造函数自动调用，这里只需检查 node_info_ 是否被正确赋值
+  // Explicitly create the mock and allow leak to suppress the warning
+  auto mock_router_client = std::make_shared<MockRouterClient>("http://localhost:8080");
+  ::testing::Mock::AllowLeak(mock_router_client.get());
+  coordinator_ = CreateTestCoordinator(config_provider, mock_router_client);
+
+  // 现在需要显式调用Initialize方法，其中包含RegisterNode的调用
+  Status status = coordinator_->Initialize();
+  ASSERT_TRUE(status.OK()) << "Initialize失败: " << status.GetMessage();
+
+  // 检查 node_info_ 是否被正确赋值
   EXPECT_EQ(coordinator_->node_info().group_name, config_.group_name);
   EXPECT_EQ(coordinator_->node_info().group_role, GroupRoleToString(config_.group_role));
   EXPECT_EQ(coordinator_->node_info().node_rank, 0);
@@ -192,19 +193,20 @@ TEST_F(CoordinatorTest, RegisterNode) {
 // Tests the HeartbeatThread method with successful heartbeat
 TEST_F(CoordinatorTest, HeartbeatThread) {
   // Create the coordinator and store it in the test fixture for cleanup
-  auto mock_router_client = std::make_unique<MockRouterClient>("http://localhost:8080");
-  MockRouterClient* mock_ptr = mock_router_client.get();
-  ::testing::Mock::AllowLeak(mock_ptr);
+  auto mock_router_client = std::make_shared<MockRouterClient>("http://localhost:8080");
+  ::testing::Mock::AllowLeak(mock_router_client.get());
 
   // Use default behavior for the mock methods
-  EXPECT_CALL(*mock_ptr, RegisterNode(::testing::_))
-      .WillOnce(::testing::Invoke(mock_ptr, &MockRouterClient::DefaultRegisterNode));
+  EXPECT_CALL(*mock_router_client, RegisterNode(::testing::_))
+      .WillOnce(::testing::Invoke(mock_router_client.get(), &MockRouterClient::DefaultRegisterNode));
 
-  // Allow any number of heartbeat calls with default implementation
-  EXPECT_CALL(*mock_ptr, SendHeartbeat(::testing::_, ::testing::_))
-      .WillRepeatedly(::testing::Invoke(mock_ptr, &MockRouterClient::DefaultSendHeartbeat));
+  EXPECT_CALL(*mock_router_client, SendHeartbeat(::testing::_, ::testing::_))
+      .WillRepeatedly(::testing::Invoke(mock_router_client.get(), &MockRouterClient::DefaultSendHeartbeat));
+  auto config_provider = std::make_shared<MockConfigProvider>();
+  coordinator_ = CreateTestCoordinator(config_provider, mock_router_client);
 
-  coordinator_ = CreateTestCoordinator(std::move(mock_router_client));
+  // 关键：先初始化，RegisterNode 才会被调用
+  coordinator_->Initialize();
 
   // Start the heartbeat in the main thread
   auto status = coordinator_->StartHeartbeat();
@@ -220,24 +222,20 @@ TEST_F(CoordinatorTest, HeartbeatThread) {
 // Tests the HeartbeatThread method with failed heartbeat
 TEST_F(CoordinatorTest, HeartbeatThreadWithFailedHeartbeat) {
   // Create a mock router client that we can configure
-  auto mock_router_client = std::make_unique<MockRouterClient>("http://localhost:8080");
-
-  // Keep a raw pointer for setting expectations
-  MockRouterClient* mock_ptr = mock_router_client.get();
-
-  // Make sure the mock is allowed to leak in case of test failure
-  ::testing::Mock::AllowLeak(mock_ptr);
+  auto mock_router_client = std::make_shared<MockRouterClient>("http://localhost:8080");
+  ::testing::Mock::AllowLeak(mock_router_client.get());
 
   // Configure mock router client to succeed on registration but fail on heartbeat
-  EXPECT_CALL(*mock_ptr, RegisterNode(::testing::_))
-      .WillOnce(::testing::Invoke(mock_ptr, &MockRouterClient::DefaultRegisterNode));
+  EXPECT_CALL(*mock_router_client, RegisterNode(::testing::_))
+      .WillOnce(::testing::Invoke(mock_router_client.get(), &MockRouterClient::DefaultRegisterNode));
 
-  EXPECT_CALL(*mock_ptr, SendHeartbeat(::testing::_, ::testing::_))
+  EXPECT_CALL(*mock_router_client, SendHeartbeat(::testing::_, ::testing::_))
       .WillRepeatedly(::testing::Return(Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Heartbeat failed")));
 
   // Create the coordinator with the mock router client and store it in the test fixture
-  coordinator_ = CreateTestCoordinator(std::move(mock_router_client));
-
+  auto config_provider = std::make_shared<MockConfigProvider>();
+  coordinator_ = CreateTestCoordinator(config_provider, mock_router_client);
+  coordinator_->Initialize();
   // Start the heartbeat in the main thread
   auto status = coordinator_->StartHeartbeat();
   EXPECT_TRUE(status.OK());

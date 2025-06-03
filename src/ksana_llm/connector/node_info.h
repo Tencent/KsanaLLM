@@ -1,4 +1,4 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 #pragma once
@@ -34,13 +34,13 @@ struct DeviceInfo {
 };
 
 /**
- * @struct NodeInfo
+ * @struct KVNodeInfo
  * @brief Unified structure for storing node information
  *
  * This structure contains all necessary information about a compute node,
  * including its identification, addressing, and available devices.
  */
-struct NodeInfo {
+struct KVNodeInfo {
   /** @brief Unique identifier for this node */
   std::string node_id;
 

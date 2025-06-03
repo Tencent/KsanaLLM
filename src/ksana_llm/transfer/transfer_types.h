@@ -44,6 +44,16 @@ struct TransferTensor {
   void* src_ptr = nullptr;     // 源数据指针，指向需要传输的张量数据
   std::vector<int64_t> shape;  // 张量形状，描述张量的维度
   DataType dtype;              // 数据类型
+
+  size_t GetElementNumber() const {
+    if (shape.empty()) return 0;
+
+    size_t num_elements = 1;
+    for (const auto& dim : shape) {
+      num_elements *= static_cast<size_t>(dim);
+    }
+    return num_elements;
+  }
 };
 
 /**
@@ -58,7 +68,7 @@ struct TransferTask {
   int token = 0;              // 和tensor二选一传输
   void* dst_ptr = nullptr;    // 目标指针，指向接收数据的内存或显存地址
   bool is_completed = false;  // 是否完成传输，标记任务完成状态
-  NetworkAddr addr;           // 目标地址
+  std::string addr;           // 目标地址
 };
 
 }  // namespace ksana_llm

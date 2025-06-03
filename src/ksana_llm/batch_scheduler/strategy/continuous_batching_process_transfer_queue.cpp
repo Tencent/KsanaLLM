@@ -20,7 +20,7 @@ namespace ksana_llm {
 void ContinuousBatchingStrategy::AddTransferMeta(std::vector<std::shared_ptr<InferRequest>>& queue) {
   auto transfer_engine = TransferEngine::GetInstance();
   for (auto& req : queue) {
-    KLLM_LOG_DEBUG << "try GetTransferMeta req id:" << req->req_id;
+    KLLM_LOG_DEBUG << "try GetTransferMeta req id:" << req->kv_comm_request_id;
 
     // 如果是prefill节点，将推理token数设为1。
     if (connector_config_.group_role == GroupRole::PREFILL) {
@@ -28,9 +28,10 @@ void ContinuousBatchingStrategy::AddTransferMeta(std::vector<std::shared_ptr<Inf
     }
 
     // 如果该请求尚未添加传输元数据，则添加
-    if (!transfer_engine->GetTransferMeta(req->req_id)) {
+    if (!transfer_engine->GetTransferMeta(req->kv_comm_request_id)) {
       std::vector<std::vector<void*>> block_ptrs = req->GetBlockPtrs();
-      transfer_engine->AddTransferMeta(req->req_id, req->kv_cached_token_num, block_ptrs);
+      transfer_engine->AddTransferMeta(req->kv_comm_group_key, req->kv_comm_request_id, req->kv_cached_token_num,
+                                       block_ptrs);
     }
   }
 }

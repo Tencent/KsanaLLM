@@ -653,11 +653,17 @@ void Environment::InitConnectorConfig(
       connector_config_.heartbeat_interval_ms =
           yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.heartbeat_interval_ms", 5000);
       connector_config_.coordinator_port =
-          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.coordinator_port", 0);
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.coordinator_port", 1357);
+      connector_config_.transfer_batch =
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.transfer_batch", 1);
+      connector_config_.connector_waiting_sec =
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.connector_waiting_sec", 1800);
+      connector_config_.send_thread_num =
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.send_thread_num", 4);
       connector_config_.inference_addr =
           yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.inference_addr", "");
       connector_config_.inference_port =
-          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.inference_port", 0);
+          yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.connector.inference_port", 8080);
       std::string type_str =
           yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.communication_type", "");
 

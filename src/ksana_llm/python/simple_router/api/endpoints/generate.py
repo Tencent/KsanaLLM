@@ -1,7 +1,6 @@
 # Copyright 2024 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-import uuid
 from typing import List, Dict
 import asyncio
 import json
@@ -140,10 +139,15 @@ async def generate(req: Request):
 
     logger.info(f"Routing to prefill: {prefill_url}, decode: {decode_url}")
 
+    # 全局自增 communication id
+    if not hasattr(generate, "_comm_id"):
+        generate._comm_id = 0
+    comm_id = generate._comm_id
     headers = {
-        "communication-pair": f"{prefill_name}_{decode_name}",
-        "communication-id": str(uuid.uuid4()),
+        "kv-comm-group-key": f"{prefill_name}_{decode_name}",
+        "kv-comm-request-id": str(comm_id),
     }
+    generate._comm_id += 1
 
     async def merged_stream():
         q: asyncio.Queue[bytes] = asyncio.Queue()

@@ -41,7 +41,9 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, int index)
       span_context(request->span_context),
       timestamp_in_ms(request->timestamp_in_ms),
       req_ctx(request->req_ctx),
-      req_fsm(request->req_fsm) {}
+      req_fsm(request->req_fsm),
+      kv_comm_request_id(request->kv_comm_request_id),
+      kv_comm_group_key(request->kv_comm_group_key) {}
 
 InferRequest::~InferRequest() { KLLM_LOG_DEBUG << "req " << req_id << " destroyed."; }
 

@@ -16,7 +16,7 @@ namespace ksana_llm {
  * @brief 初始化传输引擎
  *
  * @tparam EnvType 环境类型，默认为 Environment
- * @tparam ConnectorType 连接器类型，默认为 TransferConnector
+ * @tparam ConnectorType 连接器类型，默认为 Connector
  * @param group_role 节点角色
  */
 template <typename EnvType, typename ConnectorType>
@@ -24,16 +24,22 @@ void TransferEngine::Initialize(GroupRole group_role) {
   group_role_ = group_role;
 
   auto env = Singleton<EnvType>::GetInstance();
-  connector_ = ConnectorType::GetInstance();
-
-  // 初始化并启动传输连接器
-  connector_->Initialize(group_role);
-  connector_->Start();
 
   // 从环境中获取配置
   env->GetPipelineConfig(pipeline_config_);
   env->GetBlockManagerConfig(block_manager_config_);
   tensor_parallel_size_ = env->GetTensorParallelSize();
+
+  // 获取连接器配置
+  ConnectorConfig connector_config;
+  env->GetConnectorConfigs(connector_config);
+
+  // 创建连接器实例
+  connector_ =
+      std::make_shared<ConnectorType>(connector_config, tensor_parallel_size_, pipeline_config_.node_rank, env);
+
+  // 初始化并启动传输连接器
+  connector_->Initialize(group_role);
 
   // 计算派生值
   layer_num_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
@@ -44,6 +50,8 @@ void TransferEngine::Initialize(GroupRole group_role) {
 }
 
 // 显式实例化默认模板参数的版本
+template void TransferEngine::Initialize<Environment, Connector>(GroupRole group_role);
+// 显式实例化 TransferConnector 版本，兼容测试代码
 template void TransferEngine::Initialize<Environment, TransferConnector>(GroupRole group_role);
 
 /**
@@ -53,7 +61,7 @@ template void TransferEngine::Initialize<Environment, TransferConnector>(GroupRo
  * @param shared_token_num 共享token数量
  * @param gpu_blocks 每个设备的GPU内存块
  */
-void TransferEngine::AddTransferMeta(int request_id, size_t shared_token_num,
+void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int request_id, size_t shared_token_num,
                                      std::vector<std::vector<void*>>& gpu_blocks) {
   if (request_id < 0) {
     KLLM_LOG_ERROR << "Invalid request_id: " << request_id;
@@ -63,6 +71,7 @@ void TransferEngine::AddTransferMeta(int request_id, size_t shared_token_num,
   auto transfer_meta = std::make_shared<TransferMeta>();
   transfer_meta->shared_token_num = shared_token_num;
   transfer_meta->gpu_blocks = std::move(gpu_blocks);
+  transfer_meta->kv_comm_group_key = kv_comm_group_key;
 
   // 初始化sent_tasks_跟踪矩阵
   const size_t device_num = transfer_meta->gpu_blocks.size();
@@ -224,6 +233,7 @@ void TransferEngine::Send(int device_idx, int layer_idx) {
       // 创建传输任务
       auto task = std::make_shared<TransferTask>();
       task->req_id = request_id;
+      task->addr = meta->kv_comm_group_key;  // 设置通信组键
       task->tensor.block_idx = block_idx;
       task->tensor.layer_idx = layer_idx;
       task->tensor.device_idx = device_idx;
@@ -261,7 +271,7 @@ void TransferEngine::Send(int device_idx, int layer_idx) {
  *
  * @param reqs_tokens 请求ID和token对的向量
  */
-void TransferEngine::Send(std::vector<std::pair<int, int>>& reqs_tokens) {
+void TransferEngine::Send(std::vector<std::tuple<std::string, int, int>>& reqs_tokens) {
   if (group_role_ != GroupRole::PREFILL) {
     return;
   }
@@ -272,10 +282,7 @@ void TransferEngine::Send(std::vector<std::pair<int, int>>& reqs_tokens) {
   }
 
   // 处理所有请求-token对
-  for (const auto& req_token : reqs_tokens) {
-    const int request_id = req_token.first;
-    const int token = req_token.second;
-
+  for (const auto& [kv_comm_group_key, request_id, token] : reqs_tokens) {
     if (request_id < 0) {
       KLLM_LOG_WARNING << "Invalid request_id: " << request_id;
       continue;
@@ -284,6 +291,7 @@ void TransferEngine::Send(std::vector<std::pair<int, int>>& reqs_tokens) {
     // 创建传输任务
     auto task = std::make_shared<TransferTask>();
     task->req_id = request_id;
+    task->addr = kv_comm_group_key;
     task->token = token;
 
     // 将任务推送到连接器队列
@@ -311,6 +319,7 @@ void TransferEngine::CreateTransferTasksForDecodeNode(int request_id, std::share
            ++layer_idx) {
         auto task = std::make_shared<TransferTask>();
         task->req_id = request_id;
+        task->addr = transfer_meta->kv_comm_group_key;
         task->tensor.block_idx = block_idx;
         task->tensor.layer_idx = layer_idx;
         task->tensor.device_idx = device_idx;

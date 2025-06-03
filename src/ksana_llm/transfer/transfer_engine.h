@@ -14,6 +14,7 @@
 #include <vector>
 #include "ksana_llm/transfer/transfer_types.h"
 
+#include "ksana_llm/connector/connector.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
@@ -43,22 +44,25 @@ struct TransferMeta {
   // 标记是否已发起传输 [device_idx][block_idx][layer_idx]
   std::vector<std::vector<std::vector<bool>>> sent_tasks_;
 
+  std::string kv_comm_group_key;  // KV通信组键
+
   // 保护元数据访问的互斥锁
   std::mutex mutex_;
 };
 
 // 下游连接器接口
-class TransferConnector {
+class TransferConnector : public Connector {
  public:
-  static std::shared_ptr<TransferConnector> GetInstance() { return Singleton<TransferConnector>::GetInstance(); }
+  TransferConnector(const ConnectorConfig& config, size_t tp_size, size_t node_rank, std::shared_ptr<Environment> env)
+      : Connector(config, tp_size, node_rank, env) {}
 
-  void Initialize(GroupRole group_role) {}
+  Status Initialize(GroupRole group_role) override { return Status(); }
 
   // 启动传输任务处理线程
-  void Start() {}
+  void Start() override {}
 
   // 推送任务到任务队列
-  void PushTask(const std::shared_ptr<TransferTask>& task) { task->is_completed = true; }
+  void PushTask(const std::shared_ptr<TransferTask>& task) override { task->is_completed = true; }
 };
 
 /**
@@ -78,10 +82,10 @@ class TransferEngine {
   /**
    * @brief 初始化传输引擎
    * @tparam EnvType 环境类型，默认为 Environment
-   * @tparam ConnectorType 连接器类型，默认为 TransferConnector
+   * @tparam ConnectorType 连接器类型，默认为 Connector
    * @param group_role 节点角色
    */
-  template <typename EnvType = Environment, typename ConnectorType = TransferConnector>
+  template <typename EnvType = Environment, typename ConnectorType = Connector>
   void Initialize(GroupRole group_role);
 
   /**
@@ -90,7 +94,8 @@ class TransferEngine {
    * @param shared_token_num 共享token数量
    * @param gpu_blocks GPU内存块信息
    */
-  void AddTransferMeta(int request_id, size_t shared_token_num, std::vector<std::vector<void*>>& gpu_blocks);
+  void AddTransferMeta(const std::string& kv_comm_group_key, int request_id, size_t shared_token_num,
+                       std::vector<std::vector<void*>>& gpu_blocks);
 
   /**
    * @brief 检查指定请求的发送操作是否完成
@@ -117,7 +122,7 @@ class TransferEngine {
    * @brief 发送多个请求的token传输任务
    * @param reqs_tokens 请求ID和token对的向量
    */
-  void Send(std::vector<std::pair<int, int>>& reqs_tokens);
+  void Send(std::vector<std::tuple<std::string, int, int>>& reqs_tokens);
 
   /**
    * @brief 获取指定请求的传输元数据
@@ -178,7 +183,7 @@ class TransferEngine {
   DataType kv_cache_dtype_;
 
   // 传输连接器
-  std::shared_ptr<TransferConnector> connector_;
+  std::shared_ptr<Connector> connector_;
 
   /**
    * @brief 验证层索引是否有效

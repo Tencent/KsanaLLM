@@ -49,7 +49,9 @@ class MockTransferEngine : public TransferEngine {
     group_role_ = group_role;
 
     auto env = Singleton<MockEnvironment>::GetInstance();
-    connector_ = TransferConnector::GetInstance();
+
+    // 直接使用TransferConnector单例而不是创建新实例
+    connector_ = std::make_shared<TransferConnector>(ConnectorConfig{}, 2, 0, env);
 
     // 初始化并启动传输连接器
     connector_->Initialize(group_role);
@@ -86,12 +88,12 @@ class TransferEngineTest : public testing::Test {
 
 // 测试初始化功能
 TEST(TransferEngineTestInitialize, Initialize) {
-  // 测试 DECODE 角色初始化
-  TransferEngine::GetInstance()->Initialize(GroupRole::DECODE);
+  // 测试 DECODE 角色初始化，使用TransferConnector模板参数避免真实Connector造成的崩溃
+  TransferEngine::GetInstance()->Initialize<Environment, TransferConnector>(GroupRole::DECODE);
   ASSERT_EQ(TransferEngine::GetInstance()->GetTransferMeta(0), nullptr);
 
-  // 测试 PREFILL 角色初始化
-  TransferEngine::GetInstance()->Initialize(GroupRole::PREFILL);
+  // 测试 PREFILL 角色初始化，使用TransferConnector模板参数避免真实Connector造成的崩溃
+  TransferEngine::GetInstance()->Initialize<Environment, TransferConnector>(GroupRole::PREFILL);
   ASSERT_EQ(TransferEngine::GetInstance()->GetTransferMeta(0), nullptr);
 }
 
@@ -115,7 +117,7 @@ TEST_F(TransferEngineTest, AddTransferMeta) {
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 验证元数据是否正确添加
   auto meta = transfer_engine_->GetTransferMeta(request_id);
@@ -152,7 +154,7 @@ TEST_F(TransferEngineTest, AddTransferMetaInvalidRequestId) {
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 验证元数据是否未添加（因为请求ID无效）
   auto meta = transfer_engine_->GetTransferMeta(request_id);
@@ -180,7 +182,7 @@ TEST_F(TransferEngineTest, AddTransferMetaEmptyBlocks) {
   gpu_blocks[0][0] = malloc(4096);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 验证元数据是否正确添加
   auto meta = transfer_engine_->GetTransferMeta(request_id);
@@ -218,7 +220,7 @@ TEST_F(TransferEngineTest, SendWithPrefillRole) {
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 发送特定设备和层的数据
   int device_idx = 0;
@@ -280,7 +282,7 @@ TEST_F(TransferEngineTest, SendTokens) {
   transfer_engine_->Initialize(GroupRole::PREFILL);
 
   // 创建测试数据
-  std::vector<std::pair<int, int>> reqs_tokens = {{123, 456}, {789, 101}};
+  std::vector<std::tuple<std::string, int, int>> reqs_tokens = {{"", 123, 456}, {"", 789, 101}};
 
   // 发送token
   transfer_engine_->Send(reqs_tokens);
@@ -299,7 +301,7 @@ TEST_F(TransferEngineTest, SendTokens) {
   gpu_blocks[1][0] = malloc(4096);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
   gpu_blocks = meta->gpu_blocks;
@@ -329,7 +331,7 @@ TEST_F(TransferEngineTest, SendTokensWithDecodeRole) {
   transfer_engine_->Initialize(GroupRole::DECODE);
 
   // 创建测试数据
-  std::vector<std::pair<int, int>> reqs_tokens = {{123, 456}, {789, 101}};
+  std::vector<std::tuple<std::string, int, int>> reqs_tokens = {{"", 123, 456}, {"", 789, 101}};
 
   // 发送token
   transfer_engine_->Send(reqs_tokens);
@@ -346,7 +348,7 @@ TEST_F(TransferEngineTest, SendTokensWithDecodeRole) {
   gpu_blocks[0][0] = malloc(4096);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 检查发送是否完成 - 对于DECODE角色，这应该返回false
   bool is_done = transfer_engine_->IsSendDone(request_id);
@@ -368,13 +370,13 @@ TEST_F(TransferEngineTest, SendEmptyTokens) {
   transfer_engine_->Initialize(GroupRole::PREFILL);
 
   // 创建空的测试数据
-  std::vector<std::pair<int, int>> reqs_tokens;
+  std::vector<std::tuple<std::string, int, int>> reqs_tokens;
 
   // 发送token
   transfer_engine_->Send(reqs_tokens);
 
   // 验证空请求不会导致程序崩溃
-  std::vector<std::pair<int, int>> non_empty_reqs_tokens = {{123, 456}};
+  std::vector<std::tuple<std::string, int, int>> non_empty_reqs_tokens = {{"", 123, 456}};
   transfer_engine_->Send(non_empty_reqs_tokens);
   ASSERT_FALSE(transfer_engine_->IsSendDone(123));
 }
@@ -399,7 +401,7 @@ TEST_F(TransferEngineTest, IsRecvDone) {
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 检查接收是否完成
   int first_token = transfer_engine_->IsRecvDone(request_id);
@@ -448,7 +450,7 @@ TEST_F(TransferEngineTest, IsSendDone) {
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 检查发送是否完成
   bool is_done = transfer_engine_->IsSendDone(request_id);
@@ -486,7 +488,7 @@ TEST_F(TransferEngineTest, CleanupTransferMeta) {
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta(request_id, shared_token_num, gpu_blocks);
+  transfer_engine_->AddTransferMeta("", request_id, shared_token_num, gpu_blocks);
 
   // 验证元数据是否存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);

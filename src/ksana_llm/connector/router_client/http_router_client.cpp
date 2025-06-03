@@ -1,8 +1,7 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "ksana_llm/connector/coordinator/router_client.h"
-
+#include "ksana_llm/connector/router_client/http_router_client.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <ifaddrs.h>
@@ -17,7 +16,6 @@
 #include <random>
 #include <sstream>
 #include <string>
-
 #include "ksana_llm/utils/socket_util.h"
 
 namespace ksana_llm {
@@ -32,9 +30,7 @@ static size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::stri
   }
 }
 
-RouterClient::RouterClient(const std::string& endpoint) : endpoint_(endpoint) { curl_global_init(CURL_GLOBAL_ALL); }
-
-std::string GenerateTaskID() {
+std::string HTTPRouterClient::GenerateTaskID() {
   // 获取当前时间戳（微秒级）
   auto now = std::chrono::system_clock::now();
   auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
@@ -50,21 +46,26 @@ std::string GenerateTaskID() {
   return oss.str();
 }
 
-std::string RouterClient::MakeHttpRequest(const std::string& path, const std::string& method,
-                                          const nlohmann::json& json_data) {
+std::string HTTPRouterClient::MakeHttpRequest(const std::string& path, const std::string& method,
+                                              const nlohmann::json& json_data) {
   CURL* curl = curl_easy_init();
   std::string response;
   if (curl) {
     std::string url = endpoint_ + path;
+    KLLM_LOG_INFO << "Making " << method << " request to: " << url;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     // Set up headers
     struct curl_slist* headers = NULL;
-    headers = curl_slist_append(headers, "Accept: */*");
+    headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "Content-Type: application/json");
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+
+    // Set timeout to prevent hanging forever
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
 
     // Set custom request method if not GET
     if (method != "GET") {
@@ -73,6 +74,7 @@ std::string RouterClient::MakeHttpRequest(const std::string& path, const std::st
 
       // Convert JSON to string and send as POST data
       std::string post_data = json_data.dump();
+      KLLM_LOG_INFO << "Request payload: " << post_data;
 
       // Set the POST data
       curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, post_data.length());
@@ -90,12 +92,13 @@ std::string RouterClient::MakeHttpRequest(const std::string& path, const std::st
           first = false;
         }
         std::string full_url = url + query;
+        KLLM_LOG_INFO << "Full URL with query: " << full_url;
         curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
       }
     }
 
-    // Disable verbose mode to prevent headers from being printed to stdout
-    curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L);
+    // Verbose mode for debugging (enabled during troubleshooting)
+    // curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
 
     // Perform the request
     CURLcode res = curl_easy_perform(curl);
@@ -104,6 +107,13 @@ std::string RouterClient::MakeHttpRequest(const std::string& path, const std::st
     } else {
       int64_t http_code = 0;
       curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+      KLLM_LOG_INFO << "HTTP response code: " << http_code;
+      KLLM_LOG_INFO << "Response body: " << response;
+
+      // Check for common error status codes
+      if (http_code >= 400) {
+        KLLM_LOG_ERROR << "HTTP error " << http_code << " received from server";
+      }
     }
 
     // Clean up
@@ -114,7 +124,27 @@ std::string RouterClient::MakeHttpRequest(const std::string& path, const std::st
   return response;
 }
 
-Status RouterClient::RegisterNode(const NodeInfo& node_info) {
+Status HTTPRouterClient::CheckConnectivity() {
+  try {
+    // Make a simple GET request to check if the service is responding
+    nlohmann::json empty_data;
+    std::string response = MakeHttpRequest("/health", "GET", empty_data);
+
+    // If we got any response (even empty), consider it connected
+    // The actual HTTP status code is checked inside MakeHttpRequest
+    if (!response.empty()) {
+      return Status();  // Success
+    } else {
+      return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Failed to check connectivity: empty response");
+    }
+  } catch (const std::exception& e) {
+    std::string error_msg = "Failed to check connectivity: " + std::string(e.what());
+    KLLM_LOG_ERROR << error_msg;
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, error_msg);
+  }
+}
+
+Status HTTPRouterClient::RegisterNode(const KVNodeInfo& node_info) {
   // Add debug output
   KLLM_LOG_INFO << "RegisterNode for node with inference addr: " << node_info.inference_addr;
   // Save a local copy of the node info
@@ -136,16 +166,7 @@ Status RouterClient::RegisterNode(const NodeInfo& node_info) {
     nlohmann::json device_json;
     device_json["device_id"] = device.device_id;
     device_json["device_type"] = device.device_type;
-    if (device.device_ip.empty()) {
-      std::string interface, ip;
-      GetAvailableInterfaceAndIP(interface, ip);
-      if (ip.empty()) {
-        ip = "127.0.0.1";
-      }
-      device_json["device_ip"] = ip;
-    } else {
-      device_json["device_ip"] = device.device_ip;
-    }
+    device_json["device_ip"] = device.device_ip;
     devices_array.push_back(device_json);
   }
   data["devices"] = devices_array;
@@ -163,10 +184,27 @@ Status RouterClient::RegisterNode(const NodeInfo& node_info) {
 
   data["job_id"] = !node_info.job_id.empty() ? node_info.job_id : GenerateTaskID();
 
-  // Try to parse the response
+  // Try to send the request and parse the response
   try {
     // Send the registration request
     std::string response_str = MakeHttpRequest("/api/v1/nodes/", "POST", data);
+
+    // Check if the response is empty or has unexpected format (like HTML)
+    if (response_str.empty()) {
+      KLLM_LOG_ERROR << "Empty response received from server";
+      return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Empty response received from server");
+    }
+
+    // Check if response starts with anything other than { (likely HTML or error page)
+    if (response_str[0] != '{') {
+      KLLM_LOG_ERROR << "Invalid response format - not valid JSON. Response starts with: "
+                     << response_str.substr(0, std::min(size_t(50), response_str.size()));
+      return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR,
+                    "Invalid response format. Expected JSON, received: " +
+                        response_str.substr(0, std::min(size_t(100), response_str.size())));
+    }
+
+    // Try to parse the JSON response
     nlohmann::json response_json = nlohmann::json::parse(response_str);
 
     // Check if the response contains a node ID
@@ -190,14 +228,16 @@ Status RouterClient::RegisterNode(const NodeInfo& node_info) {
     }
 
     return Status();
+  } catch (const nlohmann::json::parse_error& e) {
+    KLLM_LOG_ERROR << "Failed to parse JSON response: " << e.what();
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Failed to parse JSON response: " + std::string(e.what()));
   } catch (const std::exception& e) {
-    KLLM_LOG_ERROR << "Failed to parse register node response: " << e.what();
-    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR,
-                  "Failed to parse register node response: " + std::string(e.what()));
+    KLLM_LOG_ERROR << "Exception during node registration: " << e.what();
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Exception during node registration: " + std::string(e.what()));
   }
 }
 
-Status RouterClient::SendHeartbeat(std::string& node_id, KVHeartbeatResponse& response) {
+Status HTTPRouterClient::SendHeartbeat(std::string& node_id, KVHeartbeatResponse& response) {
   // Add debug output
   KLLM_LOG_INFO << "Sending heartbeat for node ID: " << node_id;
 
@@ -294,7 +334,8 @@ Status RouterClient::SendHeartbeat(std::string& node_id, KVHeartbeatResponse& re
   }
 }
 
-Status RouterClient::SendCommId(const std::string& node_id, const std::string& comm_key, const std::string& comm_id) {
+Status HTTPRouterClient::SendCommId(const std::string& node_id, const std::string& comm_key,
+                                    const std::string& comm_id) {
   // Log debug information
   KLLM_LOG_INFO << "Registering Communication ID for node ID: " << node_id << ", comm_key: " << comm_key
                 << ", Communication_id: " << comm_id;

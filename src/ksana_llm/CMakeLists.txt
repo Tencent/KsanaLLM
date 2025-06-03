@@ -24,11 +24,11 @@ add_subdirectory(data_hub)
 add_subdirectory(runtime)
 add_subdirectory(samplers)
 add_subdirectory(service)
+add_subdirectory(connector)
 add_subdirectory(transfer)
 add_subdirectory(profiler)
 add_subdirectory(utils)
 add_subdirectory(periphery)
-add_subdirectory(connector)
 add_subdirectory(cpp)
 
 add_library(ksana_llm_libs INTERFACE)
@@ -42,6 +42,7 @@ target_link_libraries(ksana_llm_libs INTERFACE
   plugins
   service
   utils
+  connector
   data_hub
   batch_manager
   batch_scheduler
@@ -51,7 +52,6 @@ target_link_libraries(ksana_llm_libs INTERFACE
   endpoints
   samplers
   kernels
-  connector
   profiler
   loguru
   gflags

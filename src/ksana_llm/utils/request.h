@@ -244,6 +244,12 @@ class Request {
   // The FiniteStateMachine when using structured output optimization.
   std::shared_ptr<FiniteStateMachine> req_fsm;
 
+  // This is a unique ID for the KV transformer group.
+  int64_t kv_comm_request_id;
+
+  // This key for kv transformer group.
+  std::string kv_comm_group_key;
+
  private:
   // The id generator
   inline static IdGenerator id_generator_;

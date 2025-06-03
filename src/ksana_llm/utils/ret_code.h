@@ -127,6 +127,8 @@ enum RetCode {
   // Failed to access ServingManage.
   RET_MANAGER_FAILED = 5001,
 
+  RET_NOT_IMPLEMENTED = 5002,
+
   // ====== An unknow error status code 60XX======
   RET_INTERNAL_UNKNOWN_ERROR = 6000,
 };

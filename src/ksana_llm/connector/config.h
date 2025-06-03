@@ -1,4 +1,4 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 #pragma once
@@ -15,7 +15,7 @@ enum class CommunicationType {
   TCP,  /**< Transmission Control Protocol for general network communication */
   MPI,  /**< Message Passing Interface for distributed computing */
   SHM,  /**< Shared Memory for inter-process communication on the same machine */
-  RPC   /**< Remote Procedure Call for service-oriented communication */
+  ZMQ   /**< Remote Procedure Call for service-oriented communication */
 };
 
 /**
@@ -29,6 +29,23 @@ enum class GroupRole {
   NONE     /**< No specific role assigned */
 };
 
+/**
+ * @brief Convert GroupRole enum to string representation
+ * @param role The GroupRole enum value to convert
+ * @return String representation of the role
+ */
+inline std::string GroupRoleToString(GroupRole role) {
+  switch (role) {
+    case GroupRole::NONE:
+      return "none";
+    case GroupRole::PREFILL:
+      return "prefill";
+    case GroupRole::DECODE:
+      return "decode";
+    default:
+      return "none";
+  }
+}
 /**
  * @struct ConnectorConfig
  * @brief Configuration parameters for connector initialization
@@ -65,23 +82,54 @@ struct ConnectorConfig {
   int inference_port = 8080; /**< @brief Port for inference service */
 
   std::string inference_addr = ""; /**< @brief Inference address (IP:port format) */
+
+  int node_rank = -1;
+  int device_count = -1;         /**< @brief Number of devices in the group, used for attention. */
+  int world_size = -1;           /**< @brief Total number of devices for group prefill and decode. */
+  int transfer_batch = 16;       /**< @brief Batch size for transfer */
+  int send_thread_num = 4;       /**< @brief Number of threads for sending tasks */
+  int connector_waiting_sec = 3; /**< @brief Timeout for connector operations in milliseconds */
+
+  /**
+   * @brief Convert CommunicationType enum to string representation
+   * @param type The CommunicationType enum value to convert
+   * @return String representation of the communication type
+   */
+  static std::string CommunicationTypeToString(CommunicationType type) {
+    switch (type) {
+      case CommunicationType::NCCL:
+        return "NCCL";
+      case CommunicationType::ZMQ:
+        return "ZMQ";
+      default:
+        return "unknown";
+    }
+  }
+
+  /**
+   * @brief Convert the configuration to a string representation for debugging
+   * @return String representation of the configuration
+   */
+  std::string toString() const {
+    std::string result = "ConnectorConfig {\n";
+    result += "  router_endpoint: " + router_endpoint + "\n";
+    result += "  group_name: " + group_name + "\n";
+    result += "  node_name: " + node_name + "\n";
+    result += "  communication_type: " + CommunicationTypeToString(communication_type) + "\n";
+    result += "  heartbeat_interval_ms: " + std::to_string(heartbeat_interval_ms) + "\n";
+    result += "  coordinator_port: " + std::to_string(coordinator_port) + "\n";
+    result += "  inference_port: " + std::to_string(inference_port) + "\n";
+    result += "  inference_addr: " + inference_addr + "\n";
+    result += "  node_rank: " + std::to_string(node_rank) + "\n";
+    result += "  device_count: " + std::to_string(device_count) + "\n";
+    result += "  group_role: " + GroupRoleToString(group_role) + "\n";
+    result += "  connector_waiting_sec: " + std::to_string(connector_waiting_sec) + "\n";
+    result += "  send_thread_num: " + std::to_string(send_thread_num) + "\n";
+    result += "  world_size: " + std::to_string(world_size) + "\n";
+    result += "  transfer_batch: " + std::to_string(transfer_batch) + "\n";
+    result += "}";
+    return result;
+  }
 };
 
-/**
- * @brief Convert GroupRole enum to string representation
- * @param role The GroupRole enum value to convert
- * @return String representation of the role
- */
-inline std::string GroupRoleToString(GroupRole role) {
-  switch (role) {
-    case GroupRole::NONE:
-      return "none";
-    case GroupRole::PREFILL:
-      return "prefill";
-    case GroupRole::DECODE:
-      return "decode";
-    default:
-      return "unknown";
-  }
-}
 }  // namespace ksana_llm
