@@ -191,6 +191,7 @@ foreach(target_name
     # https://github.com/NVIDIA/cutlass/blob/v3.7.0/include/cutlass/pipeline/sm90_pipeline.hpp#L84
     target_compile_definitions(${target_name} PRIVATE NDEBUG)
   endif()
+  
 
   # Suppress GCC note: the ABI for passing parameters with 64-byte alignment has
   # changed in GCC 4.6 This note appears for kernels using TMA and clutters the

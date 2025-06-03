@@ -47,8 +47,8 @@ class LlmRuntime {
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
   // Build ATB KV cache block ids
   static void BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<std::vector<int>> &device_block_ids,
-                                    std::vector<std::vector<int32_t>> &atb_block_ids,
-                                    std::shared_ptr<CacheManagerInterface> cache_manager);
+                                     std::vector<std::vector<int32_t>> &atb_block_ids,
+                                     std::shared_ptr<CacheManagerInterface> cache_manager);
 #endif
 
  private:

@@ -3,14 +3,17 @@
 ==============================================================================*/
 #pragma once
 
+#include "ksana_llm/data_hub/expert_parallel_data_transfer.h"
+#include "ksana_llm/data_hub/expert_parallel_hidden_unit_buffer.h"
+#include "ksana_llm/data_hub/hidden_unit_buffer.h"
 #include "ksana_llm/layers/activation_layer.h"
 #include "ksana_llm/layers/mul_layer.h"
 
 #include "ksana_llm/models/common/common_model.h"
 #include "ksana_llm/modules/attention/multihead_latent_attention.h"
 
-#include "ksana_llm/modules/basic/layernorm.h"
 #include "ksana_llm/modules/basic/add_norm.h"
+#include "ksana_llm/modules/basic/layernorm.h"
 
 #include "ksana_llm/modules/basic/linear.h"
 #include "ksana_llm/modules/basic/moe.h"
@@ -54,6 +57,16 @@ class DeepSeekV3DecoderLayer {
 
   MlaBuffers& mla_buffers_;
   TensorBuffer* moe_buffer_;
+
+  // Be a replacement of residual_buffer_, for distributed mode only.
+  std::vector<Tensor> local_residual_buffer_{1};
+  std::vector<Tensor> distributed_device_buffer_;
+  std::vector<Tensor> distributed_device_buffer_prefill_;
+
+  // Used to send and recive moe input/output among expert parallel nodes.
+  std::shared_ptr<ExpertParallelDataTransfer<T>> ep_data_transfer_;
+  // Store the moe-computing-tasks from remote expert parallel nodes.
+  std::vector<std::vector<Tensor>> moe_queue_in_;
 };
 
 template <typename T>

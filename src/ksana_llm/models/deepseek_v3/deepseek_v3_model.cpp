@@ -4,13 +4,16 @@
 
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 
+#include <thread>
 #include <vector>
+#include "ksana_llm/data_hub/data_hub.h"
+#include "ksana_llm/data_hub/expert_data_hub.h"
 
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/concat_layer.h"
 #include "ksana_llm/layers/emb_lookup_layer.h"
-#include "ksana_llm/profiler/sched_event_tracer.h"
 #include "ksana_llm/profiler/profile_event.h"
+#include "ksana_llm/profiler/sched_event_tracer.h"
 #include "ksana_llm/utils/common_device.h"
 #include "ksana_llm/utils/device_utils.h"
 
@@ -61,6 +64,13 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
                                       layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                       moe_scale_norm_mode);
     }
+    // Expert parallel.
+    ep_data_transfer_ = std::make_shared<ExpertParallelDataTransfer<T>>();
+    if (ep_data_transfer_ == nullptr)
+      KLLM_LOG_ERROR << "Create ExpertParallelDataTransfer object( ep_data_transfer_ ) failed ";
+    else
+      KLLM_LOG_INFO << "Create ExpertParallelDataTransfer object( ep_data_transfer_ ) succeed ";
+
   } else {
     mlp_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config);
   }
@@ -135,6 +145,9 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
     ProfileEvent::PopEvent();
   }
 
+  size_t world_size = forwarding_context.context_->GetExpertParallelWorldSize();
+  if (is_moe_ && world_size > 1) ep_data_transfer_->FreeHiddenUnitDeviceBuffer(forwarding_context);
+
   // Mlp residual add
   // need_add_residual_after_mlp==false: residual is expected to be added before attn in the next layer for better
   // performance.
@@ -160,8 +173,12 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
     mlp_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context);
     ProfileEvent::PopEvent();
   } else {
+    // CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
+
+    // Stage 1. Compute moe for mlp input from local nodes.
     CREATE_BUFFER_SCOPE(common_mlp_buffer_tensors, moe_buffer_);
     auto& gated_buffer_ = common_mlp_buffer_tensors;
+
     // Expert gating MatMul
     ProfileEvent::PushEvent("gate", forwarding_context.rank_);
     STATUS_CHECK_RETURN(expert_gate_->Forward(hidden_buffer_tensors_0, gated_buffer_));
@@ -170,6 +187,91 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
     ProfileEvent::PushEvent("MOE", forwarding_context.rank_);
     STATUS_CHECK_RETURN(moe_->Forward(hidden_buffer_tensors_0[0], gated_buffer_[0], reduce_buffer_tensors));
     ProfileEvent::PopEvent();
+
+    size_t expert_node_rank = forwarding_context.context_->GetExpertParallelExpertNodeRank();
+    size_t world_size = forwarding_context.context_->GetExpertParallelWorldSize();
+
+    KLLM_LOG_DEBUG << fmt::format("Send moe_buffer_tensors rank_: {}, shape: {} {}, dtype: {}, refer_ptr: {}",
+                                  forwarding_context.rank_, reduce_buffer_tensors[0].shape[0],
+                                  reduce_buffer_tensors[0].shape[1], reduce_buffer_tensors[0].ToString(),
+                                  reduce_buffer_tensors[0].GetPtr<void>());
+
+    // Expert parallel.
+    if (world_size > 1) {
+      // Stage 2. Send mlp input to other expert-parallel nodes or
+      // Receive mlp input from other expert-parallel nodes for computing moe.
+
+      std::vector<Tensor> remote_mlp_input_compute;
+      for (size_t node_rank = 0; node_rank < world_size; node_rank++) {
+        if (node_rank == expert_node_rank) {
+          // Stage 2.1 Send mlp input to other expert-parallel nodes.
+
+          ep_data_transfer_->SendHiddenUnitBufferForEP(hidden_buffer_tensors_0, forwarding_context, true);
+          KLLM_LOG_DEBUG << "Stage 2. Send mlp input for moe computing finished";
+
+        } else {
+          // Stage 2.2 Receive mlp input from other expert-parallel nodes.
+          std::vector<Tensor>& remote_mlp_input_compute =
+              ep_data_transfer_->RecvHiddenUnitBufferForEP(forwarding_context);
+
+          if (!remote_mlp_input_compute.empty()) {
+            moe_queue_in_.push_back(remote_mlp_input_compute);
+
+          } else {
+            KLLM_LOG_DEBUG << "Stage 2.2. not recv mlp input of remote expert parallel nodes";
+          }
+
+          KLLM_LOG_DEBUG << "Stage 2. Receive mlp input for moe computing finished";
+        }
+      }
+      KLLM_LOG_DEBUG << "Stage 2. Send and receive mlp input for moe computing finished";
+
+      // Stage 3. Compute moe for mlp input of other nodes and send results back. Only support two ep nodes now.
+      for (std::vector<Tensor>& remote_mlp_input : moe_queue_in_) {
+        // remote_mlp_input_temp.push_back(remote_mlp_input[0]);
+        KLLM_LOG_DEBUG << "Recv remote_mlp_input shape: " << remote_mlp_input[0].shape[0]
+                       << remote_mlp_input[0].shape[1] << ", dtype: " << remote_mlp_input[0].ToString()
+                       << ", refer_ptr " << remote_mlp_input[0].GetPtr<void>()
+                       << ", rank: " << forwarding_context.rank_;
+        // Expert gating MatMul
+        ProfileEvent::PushEvent("gate", forwarding_context.rank_);
+        STATUS_CHECK_RETURN(expert_gate_->Forward(remote_mlp_input, gated_buffer_));
+        ProfileEvent::PopEvent();
+
+        ProfileEvent::PushEvent("MOE", forwarding_context.rank_);
+        STATUS_CHECK_RETURN(moe_->Forward(remote_mlp_input[0], gated_buffer_[0], common_mlp_buffer_tensors));
+        ProfileEvent::PopEvent();
+      }
+
+      // Clear finished tasks.
+      moe_queue_in_.clear();
+
+      // Stage 4 Send and Receive moe results.
+      std::vector<Tensor> remote_residual_buffer_result;
+      for (size_t node_rank = 0; node_rank < world_size; node_rank++) {
+        if (node_rank == expert_node_rank) {
+          // Stage 4.1 Send moe results to other nodes.
+          ep_data_transfer_->SendHiddenUnitBufferForEP(common_mlp_buffer_tensors, forwarding_context, true);
+          KLLM_LOG_DEBUG << fmt::format("Send moe_buffer_tensors rank_: {},  shape: {} {}, dtype: {}, refer_ptr: {}",
+                                        forwarding_context.rank_, common_mlp_buffer_tensors[0].shape[0],
+                                        common_mlp_buffer_tensors[0].shape[1], common_mlp_buffer_tensors[0].ToString(),
+                                        common_mlp_buffer_tensors[0].GetPtr<void>());
+
+        } else {
+          // Stage 4.2 Revc moe results from other expert-parallel nodes.
+          remote_residual_buffer_result = ep_data_transfer_->RecvHiddenUnitBufferForEP(forwarding_context);
+
+          KLLM_LOG_DEBUG << fmt::format(
+              "Recv moe_buffer_tensors rank_: {}, shape: {} {}, dtype: {}, refer_ptr: {}", forwarding_context.rank_,
+              remote_residual_buffer_result[0].shape[0], remote_residual_buffer_result[0].shape[1],
+              remote_residual_buffer_result[0].ToString(), remote_residual_buffer_result[0].GetPtr<void>());
+        }
+      }
+
+      // Stage5. Combine local and remote moe results.
+      STATUS_CHECK_RETURN(
+          add_->Forward(reduce_buffer_tensors[0], remote_residual_buffer_result[0], reduce_buffer_tensors));
+    }
 
     ProfileEvent::PushEvent("CommonShareMlp", forwarding_context.rank_);
     STATUS_CHECK_RETURN(shared_mlp_->Forward(hidden_buffer_tensors_0, common_mlp_buffer_tensors, is_multi_token_forward,
@@ -218,6 +320,8 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
   ProfileEvent::PopEvent();
   return Status();
 }
+
+//
 
 template <typename T>
 DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext<T>& creation_context,

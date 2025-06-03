@@ -10,7 +10,7 @@ setting:
     attn_data_para_size: 1
     # 专家并行的节点数，也是MHA数据并行的节点数目
     expert_world_size: 1
-    # 节点内的专家并行数，整体的专家并行度= expert_world_size * expert_para_size
+    # 节点内的专家并行数，MoE模块的 moe_tensor_para_size = tensor_para_size / expert_para_size
     expert_para_size: 1
     # 是否启用lora适配，false表示不启用，true表示启用
     enable_lora_adapter: false
@@ -25,6 +25,7 @@ setting:
     # default是send-receive模式，当node0推理完前面任务时，node0上device0发送数据给node1上device0，node0上device1发送数据给node1上device1。
     # scatter是scatter模式，当node0推理完前面任务时，node0上device0发送数据给node1上device0，device1，device2等等。
     pipeline_para_comm_type: "default"
+
   # 调度相关配置
   batch_scheduler:
     # 调度策略，0表示continuous_batching，默认为0
@@ -105,9 +106,9 @@ setting:
     export_interval_millis: 30000
     export_timeout_millis: 1000
     attributes:
-        instance: "1.1.1.1"
-        container_name: "container_name_001"
-        version: "1.1"
+      instance: "1.1.1.1"
+      container_name: "container_name_001"
+      version: "1.1"
   # 服务端类型，支持python（默认）或自定义的rpc框架（如trpc/grpc）
   # 自定义的rpc框架需要在src/endpoints_impl目录下实现服务代码，编译
   # 为共享库f"lib{endpoint_type}_endpoint.so"，由ksana_llm查找和启动

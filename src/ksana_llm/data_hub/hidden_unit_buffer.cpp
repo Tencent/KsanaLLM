@@ -132,7 +132,7 @@ void HiddenUnitBufferPool::InitializeBufferSize() {
   Singleton<Environment>::GetInstance()->GetModelConfigs(model_configs);
   PipelineConfig pipeline_config;
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
-  pipeline_para_comm_type_ = pipeline_config.pipeline_para_comm_type;
+  comm_type_ = pipeline_config.pipeline_para_comm_type;
 
   // Skip if no model config.
   if (model_configs.empty()) {
@@ -172,19 +172,19 @@ Status HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBu
   hidden_unit_buffer->decode_enabled = false;
 #endif
 
-  hidden_unit_buffer->pipeline_para_comm_type = pipeline_para_comm_type_;
+  hidden_unit_buffer->comm_type = comm_type_;
 
   KLLM_LOG_DEBUG << "HiddenUnitBufferPool::InitializeHiddenUnitDeviceBuffe, shape:"
                  << Vector2Str(std::vector<size_t>(hidden_unit_buffer->tensors[0].shape))
                  << ", max_token_num:" << max_token_num_ << ", hidden_unit_size:" << hidden_unit_size_
-                 << ", Pipeline Parallel Communication Type: " << static_cast<int32_t>(pipeline_para_comm_type_);
+                 << ", Pipeline Parallel Communication Type: " << static_cast<int32_t>(comm_type_);
 
   return Status();
 }
 
 HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetDeviceBuffer() {
   if (free_device_buffers_.Empty()) {
-    KLLM_LOG_DEBUG << "HiddenUnitBufferPool Create device buffer, should called only once.";
+    KLLM_LOG_INFO << "HiddenUnitBufferPool Create device buffer, should called only once.";
     HiddenUnitDeviceBuffer* hidden_unit = new HiddenUnitDeviceBuffer();
     InitializeHiddenUnitDeviceBuffer(hidden_unit);
     return hidden_unit;

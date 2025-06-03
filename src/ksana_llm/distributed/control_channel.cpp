@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "ksana_llm/distributed/control_channel.h"
+
 #include <torch/csrc/utils/variadic.h>
 #include <cassert>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/distributed/control_message.h"
 #include "ksana_llm/distributed/node_info.h"
@@ -36,27 +38,32 @@ ControlChannel::ControlChannel(const std::string& master_host, uint16_t master_p
   world_size_ = world_size;
   node_rank_ = node_rank;
 
-  raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
+  if (world_size_ > 1) {
+    raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
 
-  env_ = env ? env : Singleton<Environment>::GetInstance();
-  schedule_output_pool_ = schedule_output_pool ? schedule_output_pool : GetScheduleOutputPool();
+    env_ = env ? env : Singleton<Environment>::GetInstance();
+    schedule_output_pool_ = schedule_output_pool ? schedule_output_pool : GetScheduleOutputPool();
 
-  // Start assisant threads.
-  heartbeat_thread_ = std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessHeartbeatLoop, this));
-  send_packet_thread_ =
-      std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendScheduleOutputLoop, this));
+    // Start assisant threads.
+
+    heartbeat_thread_ = std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessHeartbeatLoop, this));
+    send_packet_thread_ =
+        std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendScheduleOutputLoop, this));
+  }
 }
 
 ControlChannel::~ControlChannel() {
-  terminated_ = true;
-  schedule_output_pool_->Stop();
+  if (world_size_ > 1) {
+    terminated_ = true;
+    schedule_output_pool_->Stop();
 
-  if (heartbeat_thread_) {
-    heartbeat_thread_->join();
-  }
+    if (heartbeat_thread_) {
+      heartbeat_thread_->join();
+    }
 
-  if (send_packet_thread_) {
-    send_packet_thread_->join();
+    if (send_packet_thread_) {
+      send_packet_thread_->join();
+    }
   }
 }
 
@@ -158,6 +165,8 @@ Status ControlChannel::Connect() {
   Status status = raw_socket_->Connect(master_host_, master_port_, connect_fn);
   if (!status.OK()) {
     KLLM_LOG_ERROR << "Connect control channel error:" << status.GetMessage();
+  } else {
+    KLLM_LOG_INFO << "ControlChannel connect to " << master_host_ << ":" << master_port_ << " succeed. \n";
   }
 
   return status;
@@ -782,6 +791,9 @@ Status ControlChannel::HandleServerPacket(NodeInfo* node_info, Packet* packet) {
     case PacketType::CONTROL_RSP_SHUTDOWN: {
       return ProcessShutdownResponse(node_info, packet);
     }
+    case PacketType::CONTROL_RSP_EXPERT_PARALLEL: {
+      return ProcessExpertParallelResponse(node_info, packet);
+    }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
       return Status(RET_RUNTIME_FAILED, FormatStr("Not supported packet type %d", packet->type));
@@ -810,6 +822,9 @@ Status ControlChannel::HandleClientPacket(NodeInfo* node_info, Packet* packet) {
     }
     case PacketType::CONTROL_REQ_SHUTDOWN: {
       return ProcessShutdownRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_REQ_EXPERT_PARALLEL: {
+      return ProcessExpertParallelRequest(node_info, packet);
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;

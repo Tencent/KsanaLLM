@@ -4,13 +4,14 @@
 #pragma once
 
 #include <thread>
-
+#include "ksana_llm/data_hub/expert_parallel_hidden_unit_buffer.h"
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
+
 #include "ksana_llm/distributed/data_channel_interface.h"
 #include "ksana_llm/utils/context.h"
 
-#include "ksana_llm/utils/nvidia/cuda_utils.h"
-#include "ksana_llm/utils/nvidia/nccl_utils.h"
+#include "ksana_llm/utils/blocking_queue.h"
+#include "ksana_llm/utils/waiter.h"
 
 namespace ksana_llm {
 
@@ -34,24 +35,28 @@ class NcclDataChannel : public DataChannelInterface {
   // disconnect from master.
   virtual Status Disconnect() override;
 
+ protected:
+  // Convert data type to nccl data type.
+#ifdef ENABLE_CUDA
+  Status GetNcclDataType(DataType dtype, ncclDataType_t& nccl_dtype);
+#endif
+
  private:
   // Send or receive hidden unit through nccl.
-  Status ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit, bool is_send);
-
-  // Convert data type to nccl data type.
-  Status GetNcclDataType(DataType dtype, ncclDataType_t& nccl_dtype);
+  virtual Status ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit, bool is_send);
 
   // Thread loop.
-  Status ProcessRecvLoop();
-  Status ProcessSendLoop();
+  virtual Status ProcessRecvLoop();
+  virtual Status ProcessSendLoop();
 
  private:
+#ifdef ENABLE_CUDA
   ncclUniqueId nccl_unique_id_;
-
-  PipelineConfig pipeline_config_;
-
   // The communicators for every device.
   std::vector<ncclComm_t> communicators_;
+#endif
+
+  PipelineConfig pipeline_config_;
 
   // The rank ids of upstream and downstream device.
   std::vector<int> upstream_ranks_;

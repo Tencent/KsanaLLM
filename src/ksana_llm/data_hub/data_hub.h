@@ -32,6 +32,12 @@ HiddenUnitDeviceBuffer* GetCurrentHiddenUnitBuffer(size_t schedule_id);
 
 Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_buffer, int rank, bool is_prefill);
 Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& tensor, int rank, bool is_prefill);
+Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, void* device_ptr, std::vector<size_t> shape,
+                              DataType dtype, int rank, bool is_prefill);
+Status CopyHostMemToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, void* host_ptr, std::vector<size_t> shape,
+                                  DataType dtype, int rank, bool is_prefill);
+Status CopyHiddenUnitBufferToHostMem(void* host_ptr, HiddenUnitDeviceBuffer* device_buffer, std::vector<size_t> shape,
+                                     DataType dtype, int rank, bool is_prefill);
 
 // Broadcast to all workers.
 Status BroadcastScheduleOutput(ScheduleOutput* schedule_output);

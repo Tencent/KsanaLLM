@@ -5,6 +5,7 @@
 
 #include <iostream>
 #include <stdexcept>
+
 #include "fmt/core.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/device_utils.h"
@@ -36,6 +37,12 @@ ContextT<T>::ContextT(const size_t tensor_parallel_size, const size_t attn_data_
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
   is_chief_ = pipeline_config_.world_size == 1 || pipeline_config_.node_rank == 0;
   is_standalone_ = pipeline_config_.world_size == 1;
+
+  // Initialize expert parallel configure.  Make sure ep share is_chief_ with pp
+  // is ok later.
+  Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config_);
+  is_expert_chief_ = expert_parallel_config_.expert_world_size == 1 || expert_parallel_config_.expert_node_rank == 0;
+  is_expert_standalone_ = expert_parallel_config_.expert_world_size == 1;
 
   // Initialize the device extension.
   InitializeExtension();
@@ -80,6 +87,17 @@ bool ContextT<T>::IsStandalone() const {
 template <int T>
 bool ContextT<T>::IsChief() const {
   return is_chief_;
+}
+
+template <int T>
+bool ContextT<T>::IsExpertParallelStandalone() const {
+  return is_expert_standalone_;
+}
+
+// Master node of expert parallel clusters.
+template <int T>
+bool ContextT<T>::IsExpertParallelChief() const {
+  return is_expert_chief_;
 }
 
 template class ContextT<ACTIVE_DEVICE_TYPE>;

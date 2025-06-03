@@ -12,6 +12,7 @@
 
 #include "fmt/core.h"
 #include "gflags/gflags.h"
+
 #include "ksana_llm/utils/memory_utils.h"
 #include "nlohmann/json.hpp"
 
@@ -296,7 +297,8 @@ void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
   // TODO(zhongzhicao): 进行简单校验，后续移除
   if (model_config.num_layer != num_layers) {
     KLLM_LOG_WARNING << fmt::format(
-        "Loading KV cache scaling factors error, layer num not aligned. Using default value 1.0.");
+        "Loading KV cache scaling factors error, layer num not aligned. Using "
+        "default value 1.0.");
     return;
   }
 
@@ -454,7 +456,7 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   if (pp_comm_type_str == "scatter") {
     PipelineConfig pipeline_config;
     Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
-    pipeline_config.pipeline_para_comm_type = PipelineParallelCommunicationType::SCATTER;
+    pipeline_config.pipeline_para_comm_type = DistributedCommunicationType::SCATTER;
     Singleton<Environment>::GetInstance()->SetPipelineConfig(pipeline_config);
   }
 
@@ -553,7 +555,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     std::string value = it->second.as<std::string>();
     profiler_config_.resource_attributes[key] = value;
   }
-  // quantization_config in yaml takes effect when quantization_config in config.json is null.
+  // quantization_config in yaml takes effect when quantization_config in
+  // config.json is null.
   yaml_weight_quant_method_ = yaml_reader.GetScalar<std::string>(
       yaml_reader.GetRootNode(), "setting.quantization_config.weight.quant_method", "auto");
 
@@ -565,6 +568,12 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
       yaml_reader.GetRootNode(), "setting.attn_backend.enable_blocked_multi_token_forwarding_kv", false);
   KLLM_LOG_INFO << "enable_blocked_multi_token_forwarding_kv: "
                 << attn_backend_config_.enable_blocked_multi_token_forwarding_kv;
+
+  // Read parallel config.
+  expert_parallel_config_.expert_world_size =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_world_size", 1);
+  expert_parallel_config_.expert_para_size =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
 
   // Read base model.
   std::string base_model_dir =
@@ -847,8 +856,8 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     if (model_config.type == "chatglm") {
       PrepareChatglmAttributes(config_json, model_config);
     } else if (model_config.type == "openai-gpt") {  // GPT-1
-      // For fairseq transformer, we use the same config as huggingface openai-gpt,
-      // and distinguish them by the vocab size.
+      // For fairseq transformer, we use the same config as huggingface openai-gpt, and distinguish them by the vocab
+      // size.
       if (config_json.at("vocab_size") == 7000) {
         model_config.type = "fairseq-transformer";
         PrepareFairseqTransformerAttributes(config_json, model_config);
@@ -1193,12 +1202,11 @@ bool Environment::IsMTPEnabled() { return batch_scheduler_config_.enable_mtp_mod
 void Environment::InitializeExpertParallelConfig() {
   const char *expert_master_host = std::getenv("EXPERT_MASTER_HOST");
   const char *expert_master_port = std::getenv("EXPERT_MASTER_PORT");
-  const char *expert_world_size = std::getenv("EXPERT_WORLD_SIZE");
   const char *expert_node_rank = std::getenv("EXPERT_NODE_RANK");
+  const char *use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
 
   ExpertParallelConfig expert_parallel_config;
   GetExpertParallelConfig(expert_parallel_config);
-  expert_parallel_config.expert_world_size = expert_world_size ? std::stoi(expert_world_size) : 1;
   expert_parallel_config.expert_node_rank = expert_node_rank ? std::stoi(expert_node_rank) : 0;
   expert_parallel_config.expert_para_size = expert_parallel_size_;
   expert_parallel_config.expert_tensor_para_size = tensor_parallel_size_ / expert_parallel_size_;
@@ -1207,13 +1215,14 @@ void Environment::InitializeExpertParallelConfig() {
   if (expert_parallel_config.expert_world_size > 1) {
     if (!expert_master_host || !expert_master_port) {
       throw std::runtime_error(
-          "The environment variable MASTER_HOST and MASTER_PORT must be set in "
-          "distributed expert parallel mode.");
+          "The environment variable MASTER_HOST and MASTER_PORT must be set in distributed expert parallel mode.");
     }
   }
 
   expert_parallel_config.expert_master_host = expert_master_host ? expert_master_host : "";
   expert_parallel_config.expert_master_port = expert_master_port ? std::stoi(expert_master_port) : 0;
+
+  if (use_tcp_data_channel && strcmp(use_tcp_data_channel, "1") == 0) expert_parallel_config_.use_tcp = true;
 
   KLLM_LOG_INFO << "InferenceServer initialize expert parallel config, expert_master_host:"
                 << expert_parallel_config.expert_master_host
@@ -1221,7 +1230,8 @@ void Environment::InitializeExpertParallelConfig() {
                 << ", expert_world_size:" << expert_parallel_config.expert_world_size
                 << ", expert_para_size:" << expert_parallel_config.expert_para_size
                 << ", gloal_expert_para_size:" << expert_parallel_config.global_expert_para_size
-                << ", expert_node_rank:" << expert_parallel_config.expert_node_rank;
+                << ", expert_node_rank:" << expert_parallel_config.expert_node_rank
+                << ", use_tcp: " << expert_parallel_config.use_tcp;
   SetExpertParallelConfig(expert_parallel_config);
 }
 

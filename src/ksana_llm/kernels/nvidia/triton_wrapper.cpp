@@ -202,7 +202,7 @@ template <typename T>
 void TritonWrapper::InvokePerTokenGroupQuantFP8(void* d_data, void* d_q, void* d_s, int m, int n, bool col_major_scale,
                                                 cudaStream_t stream) {
   const std::unordered_map<std::string, std::string> map = {{"compute_type", GetComputeType<T>()},
-                                                      {"colmajor", ConvertToString(col_major_scale)}};
+                                                            {"colmajor", ConvertToString(col_major_scale)}};
   size_t grid_x = CeilDiv(static_cast<size_t>(m) * n, 128);
   if (col_major_scale) {
     std::string kernel_name = "_per_token_group_quant_fp8_colmajor";

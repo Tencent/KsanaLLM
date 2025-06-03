@@ -88,13 +88,12 @@ Status CopyFromHiddenUnitBuffer(Tensor& tensor, HiddenUnitDeviceBuffer* device_b
   if (is_prefill) {
     tensor.shape = device_buffer->prefill_tensors[rank].shape;
     tensor.dtype = device_buffer->prefill_tensors[rank].dtype;
-  } else {
-#endif
-    tensor.shape = device_buffer->tensors[rank].shape;
-    tensor.dtype = device_buffer->tensors[rank].dtype;
-#ifdef ENABLE_ACL
+    return Status();
   }
 #endif
+
+  tensor.shape = device_buffer->tensors[rank].shape;
+  tensor.dtype = device_buffer->tensors[rank].dtype;
 
   return Status();
 }
@@ -108,17 +107,99 @@ Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, Tensor& ten
     Memcpy(device_buffer->prefill_tensors[rank].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
            MEMCPY_DEVICE_TO_DEVICE);
     device_buffer->prefill_enabled = true;
-  } else {
-#endif
-    device_buffer->tensors[rank].shape = tensor.shape;
-    device_buffer->tensors[rank].dtype = tensor.dtype;
-
-    Memcpy(device_buffer->tensors[rank].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
-           MEMCPY_DEVICE_TO_DEVICE);
-#ifdef ENABLE_ACL
-    device_buffer->decode_enabled = true;
+    return Status();
   }
 #endif
+
+  device_buffer->tensors[rank].shape = tensor.shape;
+  device_buffer->tensors[rank].dtype = tensor.dtype;
+
+  Memcpy(device_buffer->tensors[rank].template GetPtr<void>(), tensor.GetPtr<void>(), tensor.GetTotalBytes(),
+         MEMCPY_DEVICE_TO_DEVICE);
+#ifdef ENABLE_ACL
+  device_buffer->decode_enabled = true;
+#endif
+
+  return Status();
+}
+
+// Called by every gpu worker.
+Status CopyToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, void* device_ptr, std::vector<size_t> shape,
+                              DataType dtype, int rank, bool is_prefill) {
+  size_t total_bytes = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) *
+                       GetTypeSize(dtype);
+#ifdef ENABLE_ACL
+  if (is_prefill) {
+    device_buffer->prefill_tensors[rank].shape = shape;
+    device_buffer->prefill_tensors[rank].dtype = dtype;
+
+    Memcpy(device_buffer->prefill_tensors[rank].template GetPtr<void>(), device_ptr, total_bytes,
+           MEMCPY_DEVICE_TO_DEVICE);
+    device_buffer->prefill_enabled = true;
+
+    return Status();
+  }
+#endif
+
+  device_buffer->tensors[rank].shape = shape;
+  device_buffer->tensors[rank].dtype = dtype;
+
+  Memcpy(device_buffer->tensors[rank].template GetPtr<void>(), device_ptr, total_bytes, MEMCPY_DEVICE_TO_DEVICE);
+#ifdef ENABLE_ACL
+  device_buffer->decode_enabled = true;
+#endif
+
+  return Status();
+}
+
+// Called by every gpu worker.
+Status CopyHostMemToHiddenUnitBuffer(HiddenUnitDeviceBuffer* device_buffer, void* host_ptr, std::vector<size_t> shape,
+                                     DataType dtype, int rank, bool is_prefill) {
+  size_t total_bytes = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) *
+                       GetTypeSize(dtype);
+#ifdef ENABLE_ACL
+  if (is_prefill) {
+    device_buffer->prefill_tensors[rank].shape = shape;
+    device_buffer->prefill_tensors[rank].dtype = dtype;
+
+    Memcpy(device_buffer->prefill_tensors[rank].template GetPtr<void>(), host_ptr, total_bytes,
+           MEMCPY_DEVICE_TO_DEVICE);
+    device_buffer->prefill_enabled = true;
+    return Status();
+  }
+#endif
+
+  device_buffer->tensors[rank].shape = shape;
+  device_buffer->tensors[rank].dtype = dtype;
+
+  Memcpy(device_buffer->tensors[rank].template GetPtr<void>(), host_ptr, total_bytes, MEMCPY_HOST_TO_DEVICE);
+#ifdef ENABLE_ACL
+  device_buffer->decode_enabled = true;
+#endif
+
+  return Status();
+}
+
+Status CopyHiddenUnitBufferToHostMem(void* host_ptr, HiddenUnitDeviceBuffer* device_buffer, std::vector<size_t> shape,
+                                     DataType dtype, int rank, bool is_prefill) {
+  size_t total_bytes = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) *
+                       GetTypeSize(dtype);
+#ifdef ENABLE_ACL
+  if (is_prefill) {
+    device_buffer->prefill_tensors[rank].shape = shape;
+    device_buffer->prefill_tensors[rank].dtype = dtype;
+
+    Memcpy(host_ptr, device_buffer->prefill_tensors[rank].template GetPtr<void>(), total_bytes,
+           MEMCPY_DEVICE_TO_DEVICE);
+    return Status();
+  }
+#endif
+
+  SetDevice(rank);
+  device_buffer->tensors[rank].shape = shape;
+  device_buffer->tensors[rank].dtype = dtype;
+
+  Memcpy(host_ptr, device_buffer->tensors[rank].template GetPtr<void>(), total_bytes, MEMCPY_DEVICE_TO_HOST);
 
   return Status();
 }
@@ -218,6 +299,7 @@ Status RecvHiddenUnits(bool do_recv, size_t schedule_id) {
   }
 
   waiter->Wait();
+
   return Status();
 }
 

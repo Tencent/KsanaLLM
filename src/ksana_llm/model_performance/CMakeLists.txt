@@ -15,7 +15,7 @@ target_link_libraries(model_performance PUBLIC cache_manager models cache_manage
 
 
 add_executable(run_model_performance ${PROJECT_SOURCE_DIR}/src/ksana_llm/model_performance/run_model_performance.cpp)
-target_link_libraries(run_model_performance PUBLIC model_performance)
+target_link_libraries(run_model_performance PUBLIC model_performance yaml-cpp)
 
 add_executable(run_communcation_performance ${PROJECT_SOURCE_DIR}/src/ksana_llm/model_performance/run_communication_performance.cpp)
 target_link_libraries(run_communcation_performance PUBLIC model_performance)

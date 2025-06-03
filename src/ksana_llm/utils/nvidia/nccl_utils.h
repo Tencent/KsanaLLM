@@ -24,6 +24,16 @@ namespace ksana_llm {
             exit(RetCode::RET_INVALID_ARGUMENT);                                                                      \
         }                                                                                                             \
     } while (0)
+
+  #define NCCL_CHECK_CALL(cmd, call)                                                                                  \
+  do {                                                                                                                \
+        ncclResult_t r = cmd;                                                                                         \
+        if (r != ncclSuccess) {                                                                                       \
+            KLLM_LOG_ERROR << fmt::format("NCCL {} runtime error:{} {}:{}", call, ncclGetErrorString(r), __FILE__,    \
+            __LINE__);                                                                                                \
+            exit(RetCode::RET_INVALID_ARGUMENT);                                                                      \
+        }                                                                                                             \
+    } while (0)
 // clang-format on
 
 struct NCCLParam {

@@ -33,7 +33,8 @@ struct HiddenUnitDeviceBuffer {
   std::vector<Tensor> prefill_tensors;
 #endif
 
-  PipelineParallelCommunicationType pipeline_para_comm_type = PipelineParallelCommunicationType::DEFAULT;
+  // Can been used for pipeline parallel, expert parallel, data parallel.
+  DistributedCommunicationType comm_type = DistributedCommunicationType::DEFAULT;
   // In scatter mode, rank 0 is the source of all downstream ranks
   // TODO(karlluo): support more group communication situation for example multi-to-multi
   uint32_t scatter_sender_rank = 0;
@@ -108,19 +109,23 @@ class HiddenUnitBufferPool {
   // Wait until computation finished, and ready to receive data from remote.
   void WaitUtilReadyToRecv();
   void NotifySendFinished();
+  void SetCommType(DistributedCommunicationType comm_type) { comm_type_ = comm_type; }
+  size_t GetFreeDeviceBufferSize() { return free_device_buffers_.Size(); }
+  size_t GetSendDeviceBufferSize() { return send_device_buffers_.Size(); }
+  size_t GetRecvDeviceBufferSize() { return recv_device_buffers_.Size(); }
 
  private:
   // Initialize hidden unit device buffer, for max possible memory size.
-  Status InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer);
+  virtual Status InitializeHiddenUnitDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit_buffer);
 
-  void InitializeBufferSize();
+  virtual void InitializeBufferSize();
 
  private:
   DataType weight_type_;
   size_t max_token_num_;
   size_t tensor_para_size_;
   size_t hidden_unit_size_;
-  PipelineParallelCommunicationType pipeline_para_comm_type_ = PipelineParallelCommunicationType::DEFAULT;
+  DistributedCommunicationType comm_type_ = DistributedCommunicationType::DEFAULT;
 
   // A waiter used to notify data receiving.
   std::shared_ptr<Waiter> recv_waiter_ = nullptr;

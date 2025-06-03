@@ -134,6 +134,8 @@ class CommonModel : public BaseModel {
   // The pipeline_config for distributed mode.
   PipelineConfig pipeline_config_;
 
+  // The expert parallel config for multi nodes.
+  ExpertParallelConfig expert_parallel_config_;
   // The model run config.
   ModelRunConfig model_run_config_;
 

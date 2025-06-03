@@ -738,16 +738,19 @@ TEST_F(EnvironmentTest, LoadBalancingConfig) {
 
 // 测试Expert-Parallel配置读取
 TEST_F(EnvironmentTest, InitExpertParaConfig) {
-  setenv("EXPERT_WORLD_SIZE", "8", 1);
   setenv("EXPERT_NODE_RANK", "5", 1);
   setenv("EXPERT_MASTER_HOST", "localhost", 1);
   setenv("EXPERT_MASTER_PORT", "12345", 1);
+  ExpertParallelConfig expert_parallel_config;
+  env_.GetExpertParallelConfig(expert_parallel_config);
+  expert_parallel_config.expert_world_size = 8;
+  env_.SetExpertParallelConfig(expert_parallel_config);
 
   env_.tensor_parallel_size_ = 12;
   env_.expert_parallel_size_ = 6;
   env_.InitializeExpertParallelConfig();
-  ExpertParallelConfig expert_parallel_config;
   env_.GetExpertParallelConfig(expert_parallel_config);
+
   EXPECT_EQ(expert_parallel_config.expert_para_size, 6);
   EXPECT_EQ(expert_parallel_config.expert_tensor_para_size, 2);
   EXPECT_EQ(expert_parallel_config.expert_world_size, 8);
@@ -789,7 +792,7 @@ TEST_F(EnvironmentTest, GetCacheBlockSize) {
   block_manager_config.device_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
   block_manager_config.host_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
   env_.block_manager_config_ = block_manager_config;
-  env_.model_configs_[""].weight_data_type =  DataType::TYPE_FP16;
+  env_.model_configs_[""].weight_data_type = DataType::TYPE_FP16;
 
   // 设置环境变量
   setenv("ENABLE_COMPRESSED_KV", "1", 1);

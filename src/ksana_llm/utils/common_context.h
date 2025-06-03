@@ -5,6 +5,7 @@
 
 #include <set>
 #include <vector>
+
 #include "ksana_llm/utils/device_utils.h"
 #include "ksana_llm/utils/environment.h"
 
@@ -50,6 +51,11 @@ class ContextT {
   // Whether current node is master node.
   bool IsChief() const;
 
+  bool IsExpertParallelStandalone() const;
+  bool IsExpertParallelChief() const;
+  size_t GetExpertParallelWorldSize() { return expert_parallel_config_.expert_world_size; }
+  size_t GetExpertParallelExpertNodeRank() { return expert_parallel_config_.expert_node_rank; }
+
  public:
   friend class ExtensionTypeTraits<T>::value_type;
   typename ExtensionTypeTraits<T>::value_type* ext = nullptr;
@@ -80,12 +86,17 @@ class ContextT {
 
   // pipeline config.
   PipelineConfig pipeline_config_;
+  ExpertParallelConfig expert_parallel_config_;
 
   // single node.
   bool is_standalone_ = false;
+  bool is_expert_standalone_ = false;
 
   // Single node or master node of distributed model
   bool is_chief_ = false;
+
+  // Single node or master node of expert parallel mode.
+  bool is_expert_chief_ = false;
 
  private:
   // Initialize and destroy extension, implemented by device.

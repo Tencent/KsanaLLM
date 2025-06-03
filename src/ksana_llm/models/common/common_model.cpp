@@ -54,7 +54,12 @@ void CommonModel<T>::InitRunConfig(const ModelRunConfig& model_run_config, std::
 
   Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
 
+  Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config_);
   model_run_config_ = model_run_config;
+
+  // Init expert_local_rank
+  expert_parallel_config_.local_expert_rank = rank_;
+  Singleton<Environment>::GetInstance()->SetExpertParallelConfig(expert_parallel_config_);
 
   // Note: better get return_hidden_states flag from RunConfig
   model_run_config_.return_hidden_states =

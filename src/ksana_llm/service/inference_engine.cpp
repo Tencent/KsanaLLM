@@ -10,6 +10,7 @@
 
 #include "ksana_llm/cache_manager/cache_manager_factory.h"
 #include "ksana_llm/data_hub/data_hub.h"
+#include "ksana_llm/data_hub/expert_data_hub.h"
 #include "ksana_llm/periphery/version_reporter.h"
 #include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/runtime/draft_generator/trie_generator.h"
@@ -71,18 +72,27 @@ Status InferenceEngine::Initialize() {
       [&](int device_id, int layer_index) { TransferEngine::GetInstance()->Send(device_id, layer_index); });
 
   // Only for distributed mode.
-  if (!context_->IsStandalone()) {
-    InitializeHiddenUnitBufferPool();
+  if (!context_->IsStandalone() || !context_->IsExpertParallelStandalone()) {
+    if (!context_->IsStandalone()) {
+      InitializeHiddenUnitBufferPool();  // Does HiddenUnitBufferPool must has one comm type? (No)
+      GetHiddenUnitBufferPool()->SetCommType(DistributedCommunicationType::SCATTER);
+    }
 
-    distributed_coordinator_ = std::make_shared<DistributedCoordinator>(
-        context_, GetPacketObject, GetScheduleOutputPool(), GetHiddenUnitBufferPool(), env);
+    if (!context_->IsExpertParallelStandalone()) {
+      InitializeExpertHiddenUnitBufferPool();
+      GetExpertHiddenUnitBufferPool()->SetCommType(DistributedCommunicationType::SCATTER);
+    }
 
-    KLLM_LOG_INFO << "Initialize distributed coordinator.";
+    distributed_coordinator_ =
+        std::make_shared<DistributedCoordinator>(context_, GetPacketObject, GetScheduleOutputPool(),
+                                                 GetHiddenUnitBufferPool(), GetExpertHiddenUnitBufferPool(), env);
+
+    KLLM_LOG_INFO << "Initialize distributed coordinator succeed.";
     distributed_coordinator_->InitializeCluster();
   }
 
   // Set model layers for standalone mode, assume only one model now.
-  KLLM_LOG_INFO << "InferenceEngine IsStandalone:" << context_->IsStandalone();
+  KLLM_LOG_INFO << "InferenceEngine PiplineParallel IsStandalone:" << context_->IsStandalone();
   if (context_->IsStandalone()) {
     ModelConfig model_config = model_configs.begin()->second;
 
@@ -111,6 +121,11 @@ Status InferenceEngine::Initialize() {
                   << pipeline_config.upper_layer_idx << "].";
   }
 
+  // Synchronize info for expert parallel.
+  if (!context_->IsExpertParallelStandalone()) {
+    distributed_coordinator_->SynchronizeExpertParallelExperts();
+  }
+
   // Get block manager config of specific layers.
   status = env->InitializeBlockManagerConfig();
   if (!status.OK()) {
@@ -127,6 +142,11 @@ Status InferenceEngine::Initialize() {
   // Allocate necessary device memory after block manager initialized.
   if (!context_->IsStandalone()) {
     GetHiddenUnitBufferPool()->PreAllocateDeviceBuffer();
+  }
+
+  // Maybe need to set communication type.
+  if (!context_->IsExpertParallelStandalone()) {
+    GetExpertHiddenUnitBufferPool()->PreAllocateDeviceBuffer();
   }
 
   ProfilerConfig profiler_config;

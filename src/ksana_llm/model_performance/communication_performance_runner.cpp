@@ -52,7 +52,7 @@ void CommunicationPerformanceRunner::InitEnvs(const std::string& config_path) {
 
   // init DistributedCoordinator
   distributed_coordinator_ = std::make_shared<DistributedCoordinator>(
-      context_, GetPacketObject, GetScheduleOutputPool(), GetHiddenUnitBufferPool(), env);
+      context_, GetPacketObject, GetScheduleOutputPool(), GetHiddenUnitBufferPool(), nullptr, env);
   KLLM_LOG_INFO << "Initialize distributed coordinator.";
   distributed_coordinator_->InitializeCluster();
   KLLM_LOG_INFO << "Start to synchronize node layers.";

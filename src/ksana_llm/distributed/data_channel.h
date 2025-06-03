@@ -35,20 +35,20 @@ class DataChannel : public DataChannelInterface {
   // disconnect from master.
   virtual Status Disconnect() override;
 
- private:
+ public:
   // Invoked when data arrives.
-  Status HandleServerPacket(NodeInfo* node_info, Packet* packet);
-  Status HandleClientPacket(NodeInfo* node_info, Packet* packet);
+  virtual Status HandleServerPacket(NodeInfo* node_info, Packet* packet);
+  virtual Status HandleClientPacket(NodeInfo* node_info, Packet* packet);
 
   // Process hidden units.
-  Status ProcessHiddenUnitRequest(NodeInfo* node_info, Packet* req_packet);
-  Status ProcessHiddenUnitResponse(NodeInfo* node_info, Packet* rsp_packet);
+  virtual Status ProcessHiddenUnitRequest(NodeInfo* node_info, Packet* req_packet);
+  virtual Status ProcessHiddenUnitResponse(NodeInfo* node_info, Packet* rsp_packet);
 
   // Send data to downstream node.
-  Status ProcessSendPacketLoop();
+  virtual Status ProcessSendPacketLoop();
 
   // Copy received packet to device if device buffer is free.
-  Status ProcessHostToDeviceLoop();
+  virtual Status ProcessHostToDeviceLoop();
 
  private:
   std::shared_ptr<RawSocket> server_raw_socket_ = nullptr;

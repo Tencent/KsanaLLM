@@ -2811,6 +2811,12 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                          stream);
   }
 
+  // Expert parallel.
+  // hidden_state[num_tokens][hidden_dim]
+  // topk_ids_ptr[num_tokens][topk]
+  // topk_weights_ptr[num_tokens][topk]
+  // token_node_map[node_ids][tokens_idx]
+
   // fused_experts_impl
   const int chunk_size = 32 * 1024;
   int M = std::min(num_tokens, chunk_size);

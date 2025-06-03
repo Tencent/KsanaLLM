@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stddef.h>
+
 #include <cstdint>
 
 #include "ksana_llm/distributed/packet_type.h"
@@ -34,6 +35,17 @@ struct AllocateLayerRequest {
   // Used to broadcast nccl unique_id to all workers.
   // Because ncclUniqueId is platform dependency, so char[] is used.
   char nccl_unique_id[128];
+};
+
+// for layer allocation, master to worker.
+struct AllocateExpertRequest {
+  char downstream_host[16];
+  uint16_t downstream_port;
+
+  // Used to broadcast nccl unique_id to all workers.
+  // Because ncclUniqueId is platform dependency, so char[] is used.
+  char nccl_unique_id[128];
+  std::vector<std::array<char, 128> > nccl_unique_ids;
 };
 
 // add node, worker to master.

@@ -3,11 +3,16 @@
 ==============================================================================*/
 
 #pragma once
-
+#ifdef ENABLE_CUDA
+#include <nccl.h>
+#endif
 #include <unistd.h>
+
 #include <any>
+#include <array>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -55,9 +60,10 @@ enum QuantMode {
 
 enum GroupQuantBackend { NONE_QUANT, CUTLASS_BACKEND, MARLIN_BACKEND, MACHETE_BACKEND };
 
-enum class PipelineParallelCommunicationType {
-  DEFAULT = 0,  // send and recevie
-  SCATTER = 1,  // scatter
+enum class DistributedCommunicationType {
+  DEFAULT = 0,   // send and recevie
+  SCATTER = 1,   // scatter
+  ALLTOALL = 2,  // all to all
 };
 
 // The Quant informations.
@@ -252,11 +258,13 @@ struct BatchSchedulerConfig {
   // The preempt mode in case of insufficient GPU blocks.
   PreemptMode preempt_mode = SWAP;
 
-  // This parameter controls the maximum number of tokens processed in a single inference round.
-  // Setting it to 256 means that during inference, each processing step (or "split") will handle up to 256 tokens.
-  // If set to 0, it indicates that there is no limit on the number of tokens processed, and the model will attempt to
-  // process the entire input at once. Adjusting this parameter can help balance inference speed and resource
-  // consumption, especially when dealing with long texts.
+  // This parameter controls the maximum number of tokens processed in a single
+  // inference round. Setting it to 256 means that during inference, each
+  // processing step (or "split") will handle up to 256 tokens. If set to 0, it
+  // indicates that there is no limit on the number of tokens processed, and the
+  // model will attempt to process the entire input at once. Adjusting this
+  // parameter can help balance inference speed and resource consumption,
+  // especially when dealing with long texts.
   size_t split_fuse_token_num = 0;
 
   // The number of tokens per request requiring decode computation defaults to 1. When MTP or speculative decoding is
@@ -309,7 +317,8 @@ struct CacheManagerConfig {
   // The tp num, cache manager use this to allocat blocks for every token.
   size_t tensor_para_size = 2;
 
-  // The minimum consecutive length of flexible cache instances that can be queried.
+  // The minimum consecutive length of flexible cache instances that can be
+  // queried.
   size_t min_flexible_cache_num = 0;
 
   // The thread number used for async swap in/out.
@@ -386,7 +395,7 @@ struct PipelineConfig {
   // The nccl unique_id.
   char nccl_unique_id[128];
 
-  PipelineParallelCommunicationType pipeline_para_comm_type = PipelineParallelCommunicationType::DEFAULT;
+  DistributedCommunicationType pipeline_para_comm_type = DistributedCommunicationType::DEFAULT;
 
   void SetDistributeRelatedConfig() {
     const char *master_host_env = std::getenv("MASTER_HOST");
@@ -424,6 +433,44 @@ struct ExpertParallelConfig {
   size_t expert_tensor_para_size = 1;
   // expert_global_para_size = expert_para_size * expert_world_size;
   size_t global_expert_para_size = 1;
+
+  size_t local_num_experts = 1;
+
+  // I.E. expert_para_size = 4, the local_expert_rank = {0, 1, 2, 3}
+  // tensor_para_size = 8, expert_para_size = 4, device_id = 0,1,2,3...,7
+  // local_expert_rank = device_id % expert_para_size
+  // When to init?
+  size_t local_expert_rank = 0;
+
+  // Node info of every node.
+  std::string data_host;
+  uint16_t data_port;
+
+  // The downstream data port for data transfer.
+  std::string downstream_host;
+  uint16_t downstream_port;
+
+  // The data port for data transfer of other expert nodes.
+  std::vector<std::string> expert_node_host;
+  std::vector<uint16_t> expert_node_port;
+
+  // Store <expert_id, ep_node_rank>.
+  std::map<uint32_t, uint32_t> expert_route_table;
+  std::vector<uint32_t> local_expert_rank_route;
+  // Expert_id on the current node.
+  std::vector<uint32_t> local_experts;
+
+  bool enable_expert_para;
+  bool use_tcp = false;
+
+  // The nccl unique_id.  [node_rank][nccl_id]
+#ifdef ENABLE_CUDA
+  std::vector<std::array<char, sizeof(ncclUniqueId)> > nccl_unique_ids;
+  char nccl_unique_id[sizeof(ncclUniqueId)];
+#endif
+
+  // Fix later @xingjinglu
+  DistributedCommunicationType expert_para_comm_type = DistributedCommunicationType::DEFAULT;
 };
 
 // The config of attention backend.
@@ -619,11 +666,12 @@ class Environment {
   // The config of profiler.
   ProfilerConfig profiler_config_;
 
+  // tp default value should be 1.
   size_t tensor_parallel_size_{1};
   size_t attn_data_parallel_size_{1};
-  size_t pipeline_parallel_size_{0};
-  size_t expert_parallel_size_{0};
-  size_t expert_world_size_{0};
+  size_t pipeline_parallel_size_{1};
+  size_t expert_parallel_size_{1};
+  size_t expert_world_size_{1};
 
   // Whether lora is enabled.
   bool enable_lora_adapter_ = false;

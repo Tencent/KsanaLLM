@@ -48,6 +48,19 @@ class BlockingQueue {
     return value;
   }
 
+  T NonBlockingGet() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    // cond_.wait(lock, [this] { return !queue_.empty() || is_closed_; });
+    if (is_closed_ || queue_.empty()) {
+      return T();
+    }
+
+    T value = std::move(queue_.front());
+    queue_.pop();
+    cond_.notify_all();
+    return value;
+  }
+
   T Get(size_t timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex_);
     cond_.wait(lock, std::chrono::milliseconds(timeout_ms), [this] { return !queue_.empty() || is_closed_; });

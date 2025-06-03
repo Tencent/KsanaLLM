@@ -3,10 +3,10 @@
 ==============================================================================*/
 
 #include "ksana_llm/distributed/nvidia/nccl_data_channel.h"
+
 #include <nccl.h>
 #include <cstring>
 #include <ios>
-
 #include "ksana_llm/data_hub/data_hub.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/singleton.h"
@@ -23,6 +23,7 @@ NcclDataChannel::NcclDataChannel(HiddenUnitBufferPool* hidden_unit_buffer_pool, 
   recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&NcclDataChannel::ProcessRecvLoop, this));
 
   send_thread_ = std::unique_ptr<std::thread>(new std::thread(&NcclDataChannel::ProcessSendLoop, this));
+  KLLM_LOG_DEBUG << "NcclDataChannel() succeed \n";
 }
 
 NcclDataChannel::~NcclDataChannel() {
@@ -248,7 +249,7 @@ Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit,
     tensor.dtype = data_type;
 
     if (is_send) {
-      if (hidden_unit->pipeline_para_comm_type == PipelineParallelCommunicationType::SCATTER) {
+      if (hidden_unit->comm_type == DistributedCommunicationType::SCATTER) {
         NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_ranks_[dev_id],
                             communicators_[hidden_unit->scatter_sender_rank],
                             context_->GetComputeStreams()[hidden_unit->scatter_sender_rank].Get()));
@@ -257,7 +258,7 @@ Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit,
                             context_->GetComputeStreams()[dev_id].Get()));
       }
     } else {
-      if (hidden_unit->pipeline_para_comm_type == PipelineParallelCommunicationType::SCATTER) {
+      if (hidden_unit->comm_type == DistributedCommunicationType::SCATTER) {
         NCCL_CHECK(ncclRecv(tensor.GetPtr<void>(), count, nccl_dtype, upstream_ranks_[hidden_unit->scatter_sender_rank],
                             communicators_[dev_id], context_->GetComputeStreams()[dev_id].Get()));
       } else {
