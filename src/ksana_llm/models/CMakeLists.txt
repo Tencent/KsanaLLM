@@ -19,7 +19,8 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlm2/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlmxcomposer2/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/*.cpp
-  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/*.cpp)
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/new_deepseek_v3/*.cpp)
 
 list(FILTER models_SRCS EXCLUDE REGEX ".*test.cpp")
 

@@ -16,7 +16,7 @@ set(utils_nvidia_LIBS, "")
 
 if(WITH_CUDA)
   file(GLOB_RECURSE utils_nvidia_SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/utils/nvidia/*.cpp)
-  list(APPEND utils_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt llm_kernels_nvidia_utils)
+  list(APPEND utils_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt -lcuda llm_kernels_nvidia_utils)
 endif()
 
 set(utils_ascend_SRCS, "")

@@ -23,4 +23,5 @@ Status FilterModelFormatFiles(ModelFormat model_format, std::vector<std::string>
 // Get python path used to search weight maps.
 Status GetPythonWeightMapPath(std::vector<std::string>& paths);
 
+int GetLayerIdxFromName(const std::string& weight_name);
 }  // namespace ksana_llm

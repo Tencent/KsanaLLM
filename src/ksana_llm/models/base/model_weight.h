@@ -22,7 +22,7 @@ class ModelWeight : public BaseWeight {
   friend class ModelWeightLoader;
 
   // Get a weight tensor by name.
-  const Tensor& GetWeightTensor(const std::string& weight_name) const;
+  const Tensor & GetWeightTensor(const std::string& weight_name) const;
 
   // Get the weight name list.
   std::vector<std::string> GetWeightNames() const;
@@ -45,8 +45,12 @@ class ModelWeight : public BaseWeight {
   virtual void PrintDebugMessage() override {}
   // //////////////////////////////////////////////////////////////////////////////////////////
 
+  // currently used for deepseek v3 and will support other models in the future
+  Status BindQuantWeightScales();
+
  private:
   std::unordered_map<std::string, Tensor> weights_map_;
+  Tensor empty_tensor_;
 };
 
 }  // namespace ksana_llm

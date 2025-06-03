@@ -117,10 +117,10 @@ Status BaseModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataTyp
   torch::Tensor torch_input_tensor =
       torch::from_blob(input_tensor.GetPtr<void>(), {static_cast<int64_t>(input_tensor.GetElementNumber())}, options);
 
-  input_tensor.dtype = new_dtype;
   if (GetTypeSize(new_dtype) > GetTypeSize(input_tensor.dtype)) {
     input_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
   }
+  input_tensor.dtype = new_dtype;
 
   // Sync before torch operation.
   StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);

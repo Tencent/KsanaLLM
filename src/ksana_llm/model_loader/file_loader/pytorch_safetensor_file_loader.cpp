@@ -95,6 +95,7 @@ Status PytorchSafetensorFileLoader::LoadModelWeights(const std::vector<std::stri
   }
 
   std::unordered_set<std::string> weight_name_set(weight_names.begin(), weight_names.end());
+  size_t last_end_index = 0;
   for (const auto& tensor_iter : tensor_dict_.items()) {
     const std::string& weight_name = tensor_iter.key();
     if (weight_name_set.find(weight_name) == weight_name_set.end()) {
@@ -119,8 +120,10 @@ Status PytorchSafetensorFileLoader::LoadModelWeights(const std::vector<std::stri
     DataType tensor_dtype = GetTensorDataType(tensor_data["dtype"]);
 
     Tensor weight_tensor = Tensor(MemoryLocation::LOCATION_HOST, tensor_dtype, tensor_shape);
+    safetensors_file_.seekg(tensor_beg_index - last_end_index, std::ios::cur);
     safetensors_file_.read(weight_tensor.GetPtr<char>(), tensor_size);
     result[weight_name] = weight_tensor;
+    last_end_index = tensor_end_index;
   }
 
   // Could read only once.

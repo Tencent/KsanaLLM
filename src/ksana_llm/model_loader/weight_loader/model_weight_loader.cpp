@@ -46,6 +46,8 @@ Status ModelWeightLoader::LoadWeights(std::shared_ptr<BaseModelConfig>& model_co
   }
 
   std::vector<std::unordered_map<std::string, Tensor>> left_host_weights(tp_size);
+  std::vector<std::unordered_map<std::string, Tensor>> dev_model_weights;
+  dev_model_weights.resize(tp_size);
 
   for (const std::string& model_file : model_file_list) {
     FileLoader file_loader(model_file);
@@ -63,9 +65,6 @@ Status ModelWeightLoader::LoadWeights(std::shared_ptr<BaseModelConfig>& model_co
 
     // Process common task for all tp devices.
     model_weight_loader->PreProcessModelWeights(host_model_weights);
-
-    std::vector<std::unordered_map<std::string, Tensor>> dev_model_weights;
-    dev_model_weights.resize(tp_size);
 
     std::vector<std::unordered_map<std::string, Tensor>> merged_tensors(tp_size);
 
@@ -87,10 +86,13 @@ Status ModelWeightLoader::LoadWeights(std::shared_ptr<BaseModelConfig>& model_co
     // Wait all task finished.
     for (size_t i = 0; i < process_weight_tasks.size(); ++i) {
       process_weight_tasks[i].get();
-      dev_weights[i]->weights_map_.insert(dev_model_weights[i].begin(), dev_model_weights[i].end());
     }
   }
 
+  for (size_t i = 0; i < tp_size; i++) {
+    dev_weights[i]->weights_map_.insert(dev_model_weights[i].begin(), dev_model_weights[i].end());
+    dev_weights[i]->BindQuantWeightScales();
+  }
   return Status();
 }
 

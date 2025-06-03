@@ -1745,7 +1745,7 @@ Tensor QuantWeight<T>::QuantMlaFp8E4m3BlockWiseTensor(const std::string& weight_
   }
 
   // 绑定scale到量化后的权重
-  weights_map_[weight_name].weight_scales = &weights_map_[scale_name];
+  weights_map_[weight_name].weight_scales = &(weights_map_[scale_name]);
 
   return weights_map_[weight_name];
 }

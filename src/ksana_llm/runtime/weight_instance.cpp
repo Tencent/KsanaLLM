@@ -30,9 +30,9 @@
 #include "ksana_llm/utils/gguf_file_tensor_loader.h"
 #include "ksana_llm/utils/pytorch_file_tensor_loader.h"
 #include "ksana_llm/utils/safetensors_file_tensor_loader.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 
-#include "ksana_llm/model_loader/config_parser/model_config_parser.h"
-#include "ksana_llm/model_loader/weight_loader/model_weight_loader.h"
+#include "ksana_llm/models/new_deepseek_v3/new_deepseek_v3_config.h"
 
 namespace ksana_llm {
 
@@ -112,15 +112,15 @@ void WeightInstance::CreateWeightInstances() {
 }
 
 void WeightInstance::Load() {
-  static const char* enable_new_loader = std::getenv("ENABLE_NEW_LOADER");
-  bool use_new_loader = (enable_new_loader != nullptr && strcmp(enable_new_loader, "1") == 0);
-  if (use_new_loader) {
-    ModelConfigParser model_config_parser;
+  static const char* enable_old_loader = std::getenv("ENABLE_OLD_LOADER");
+  bool use_old_loader = (enable_old_loader != nullptr && strcmp(enable_old_loader, "1") == 0);
 
-    std::shared_ptr<BaseModelConfig> model_config;
-    Status status = model_config_parser.ParseModelConfig(model_config_.path, model_config);
-    STATUS_CHECK_FAILURE(status);
+  ModelConfigParser model_config_parser;
+  std::shared_ptr<BaseModelConfig> model_config;
+  Status status = model_config_parser.ParseModelConfig(model_config_.path, model_config);
 
+  if (status.OK() && IsCompatibleWithNewLoader(model_config) && !use_old_loader) {
+    KLLM_LOG_INFO << "Using new loader to load model weights";
     ModelWeightLoader weight_loader(Singleton<Environment>::GetInstance(), context_);
 
     std::vector<std::shared_ptr<ModelWeight>> dev_weights;
@@ -130,14 +130,14 @@ void WeightInstance::Load() {
     for (auto weight : dev_weights) {
       weights_.push_back(weight);
     }
-    return;
-  }
-
-  CreateWeightInstances();
-  bool loaded_from_cache = false;
-  LoadWeightsAndModelsMap(loaded_from_cache);
-  if (loaded_from_cache) {
-    KLLM_LOG_INFO << "Model was loaded from cache";
+  } else {
+    KLLM_LOG_INFO << "Using old loader to load model weights";
+    CreateWeightInstances();
+    bool loaded_from_cache = false;
+    LoadWeightsAndModelsMap(loaded_from_cache);
+    if (loaded_from_cache) {
+      KLLM_LOG_INFO << "Model was loaded from cache";
+    }
   }
 }
 
@@ -319,4 +319,53 @@ void WeightInstance::ProcessWeights() {
   KLLM_LOG_INFO << fmt::format("process cost: {} seconds", elapsed.count());
 }
 
+bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> model_config) {
+// Not support HUAWEI ascend NPU
+#ifdef ENABLE_ACL
+  return false;
+#endif
+
+  // Null check should be first
+  if (model_config == nullptr) {
+    return false;
+  }
+
+  // Temporarily support llama and partly deepseek v3 on nvidia-GPU
+  switch (model_config->model_arch) {
+    case ModelArchitecture::ARCH_LLAMA:
+      return true;
+
+    case ModelArchitecture::ARCH_DEEPSEEK: {
+      std::shared_ptr<NewDeepSeekV3Config> new_deepseek_v3_config =
+        std::dynamic_pointer_cast<NewDeepSeekV3Config>(model_config);
+
+      // Early return for incompatible cases
+      // TODO(huicongyao): add weight absorbtion support
+      if (IsAbsorbWeightsEnabled()) {
+        return false;
+      }
+
+      // TODO(huicongyao): resolve errors while loading non-quantized DeepSeek V3 model.
+      if (new_deepseek_v3_config->type == "deepseek_v3" && !new_deepseek_v3_config->is_quant) {
+        return false;
+      }
+
+      if (new_deepseek_v3_config->is_quant &&
+          !(new_deepseek_v3_config->quant_config.method == QUANT_FP8_E4M3 ||
+            new_deepseek_v3_config->quant_config.method == QUANT_BLOCK_FP8_E4M3)) {
+        return false;
+      }
+
+      if (new_deepseek_v3_config->attn_data_para_size > 1 ||
+          new_deepseek_v3_config->expert_para_size > 1) {
+        return false;
+      }
+
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
 }  // namespace ksana_llm

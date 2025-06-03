@@ -514,6 +514,10 @@ class Environment {
 
   size_t GetExpertWorldSize() { return expert_world_size_; }
 
+  const std::string & GetYamlGptqBackend() const { return yaml_gptq_backend_; }
+
+  const std::string & GetYamlWeightQuantMethod() const { return yaml_weight_quant_method_; }
+
   bool EmbedTokensUseCpu() { return embed_tokens_use_cpu_; }
 
   bool IsReportVersion() { return is_version_report_; }

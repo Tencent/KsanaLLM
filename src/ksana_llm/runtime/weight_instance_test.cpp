@@ -20,6 +20,7 @@ class WeightInstanceTest : public ::testing::Test {
     tmp_cache_model_path_ =
         std::filesystem::absolute(parent_path / "../../../build/tmp" / std::to_string(std::time(nullptr)));
     setenv("MODEL_CACHE_PATH", tmp_cache_model_path_.c_str(), 1);
+    setenv("ENABLE_OLD_LOADER", "1", 1);
 
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
@@ -41,6 +42,7 @@ class WeightInstanceTest : public ::testing::Test {
   void TearDown() override {
     unsetenv("ENABLE_MODEL_CACHE");
     unsetenv("MODEL_CACHE_PATH");
+    unsetenv("ENABLE_OLD_LOADER");
     uintmax_t n = std::filesystem::remove_all(tmp_cache_model_path_);
     Py_Finalize();
   }

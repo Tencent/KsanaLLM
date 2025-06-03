@@ -26,4 +26,9 @@ if(NOT WITH_LIGHTLY_CI_TEST)
   file(GLOB_RECURSE llama_model_loader_test_SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/model_loader/llama_model_loader_test.cpp)
   message(STATUS "llama_model_loader_test_SRCS: ${llama_model_loader_test_SRCS}")
   cpp_test(llama_model_loader_test SRCS ${llama_model_loader_test_SRCS} DEPS utils models LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+
+  # new_deepseek_v3_model_loader_test
+  file(GLOB_RECURSE new_deepseek_v3_model_loader_test_SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/model_loader/new_deepseek_v3_model_loader_test.cpp)
+  message(STATUS "new_deepseek_v3_model_loader_test_SRCS: ${new_deepseek_v3_model_loader_test_SRCS}")
+  cpp_test(new_deepseek_v3_model_loader_test SRCS ${new_deepseek_v3_model_loader_test_SRCS} DEPS utils models LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
 endif()

@@ -18,7 +18,7 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"qwen2_vl", ModelArchitecture::ARCH_QWEN2_VL}, {"qwen", ModelArchitecture::ARCH_QWEN},
     {"baichuan", ModelArchitecture::ARCH_BAICHUAN}, {"chatglm", ModelArchitecture::ARCH_CHATGLM},
     {"gpt", ModelArchitecture::ARCH_GPT},           {"fairseq-transformer", ModelArchitecture::ARCH_GPT},
-    {"mixtral", ModelArchitecture::ARCH_MIXTRAL}};
+    {"mixtral", ModelArchitecture::ARCH_MIXTRAL},   {"deepseek", ModelArchitecture::ARCH_DEEPSEEK}};
 
 Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch) {
   for (const auto& [key, value] : model_type_to_archs) {

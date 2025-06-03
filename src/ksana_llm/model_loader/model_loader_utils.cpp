@@ -235,4 +235,18 @@ Status FilterModelFormatFiles(ModelFormat model_format, std::vector<std::string>
   }
 }
 
+int GetLayerIdxFromName(const std::string& weight_name) {
+  const std::regex layer_regex("model\\.layers.(\\d+)\\..+");
+  std::smatch layer_idx_match;
+
+  if (std::regex_match(weight_name, layer_idx_match, layer_regex)) {
+    if (layer_idx_match.size() == 2) {
+      std::ssub_match base_sub_match = layer_idx_match[1];
+      return std::stoi(base_sub_match.str());
+    }
+  }
+
+  return -1;
+}
+
 }  // namespace ksana_llm
