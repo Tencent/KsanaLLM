@@ -16,6 +16,9 @@ from setuptools.command.build_ext import build_ext as build_ext_orig
 
 # Retrieve the version from Git tags
 def get_version():
+    if 'CUSTOM_KSANA_VERSION' in os.environ:
+        custom_ksana_version = os.environ['CUSTOM_KSANA_VERSION']
+        return custom_ksana_version
     git_describe_output = subprocess.run(
         ["git", "describe", "--tags", "--always"],
         stdout=subprocess.PIPE,
@@ -220,6 +223,14 @@ class BuildExt(build_ext_orig):
             dst_dir = extdir.parent / "ksana_llm"
             copy_file(str(src_file), str(dst_dir))
 
+        # Copy triton cubin kernels
+        if 'KSANA_TRITON_KERNEL_PATH' in os.environ:
+            triton_kernel_dir = os.environ['KSANA_TRITON_KERNEL_PATH'] + "/triton_kernel_files"
+        else:
+            home_dir = os.path.expanduser("~")
+            triton_kernel_dir = f"{home_dir}/.cache/KsanaLLM/triton_kernel_files"
+        dst_dir = extdir.parent / "ksana_llm" / "triton_kernel_files"
+        shutil.copytree(triton_kernel_dir, dst_dir, dirs_exist_ok=True)
 
 # Setup configuration for the ksana_llm package
 setup(

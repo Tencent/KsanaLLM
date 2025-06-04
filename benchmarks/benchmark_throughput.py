@@ -544,7 +544,11 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
     elif args.backend in ["ksana-server", "vllm-server"]:
         data = {
             "model": "default_model",
-            "prompt": prompt,
+            **(
+                {"messages": [{"role": "user", "content": f"{prompt}"}]}
+                if args.model_type == "deepseek_r1"
+                else {"prompt": prompt}
+            ),
             "top_p": args.topp,
             "temperature": args.temperature,
             "top_k": args.topk,
@@ -1039,7 +1043,8 @@ def main(args: argparse.Namespace):
             api_url += "_stream"  # generate_stream
     elif args.backend in ["ksana-server", "vllm-server"]:
         api_url = "http://" + args.host + ":" + str(args.port) + "/v1/chat"
-        args.model_type = "empty"  # 在线服务不需要手动拼接前后缀
+        if args.model_type != "deepseek_r1":
+            args.model_type = "empty"  # 在线服务不需要手动拼接前后缀
     elif args.backend == "triton-grpc":
         api_url = f"{args.host}:{args.port}"
 
