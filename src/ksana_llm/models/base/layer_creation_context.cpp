@@ -62,6 +62,8 @@ void ModelCreationConfig::Init(const ModelConfig& model_config_, Tensor cos_sin_
   attn_config.max_decode_tokens_per_req = batch_scheduler_config.max_decode_tokens_per_req;
   attn_config.mrope_section_ptr = mrope_section_ptr;
   attn_config.reuse_prefix_caching = reuse_prefix_caching;
+  attn_config.model_config.enable_qk_pre_norm_before_rotary_pos = model_config_.enable_qk_pre_norm_before_rotary_pos;
+  attn_config.model_config.enable_add_qkv_bias = model_config_.enable_add_qkv_bias;
 }
 
 }  // namespace ksana_llm

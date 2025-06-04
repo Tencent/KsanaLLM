@@ -866,8 +866,8 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
       }
     } else if (model_config.type == "gpt2") {
       PrepareGPT2Attributes(config_json, model_config);
-    } else if (model_config.type == "qwen2_moe") {
-      PrepareQwen2MoeAttributes(config_json, model_config);
+    } else if (model_config.type == "qwen2_moe" || model_config.type == "qwen3_moe") {
+      PrepareQwenMoeAttributes(config_json, model_config);
     } else if (model_config.type == "mixtral") {
       PrepareMixtralAttributes(config_json, model_config);
     } else if (model_config.type == "hunyuan" && config_json.contains("use_mixed_mlp_moe")) {
@@ -891,7 +891,6 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
     cache_manager_config_.min_flexible_cache_num = 0;
     KLLM_LOG_WARNING << "flexible cache and qk norm cannot be used together, set min_flexible_cache_num to 0";
   }
-
   if (cuda_graph_ && model_config.is_moe) {
     cuda_graph_ = false;
     KLLM_LOG_WARNING << "moe model cannot be used with cuda graph, set cuda_graph to false";

@@ -14,6 +14,8 @@ enum class ModelArchitecture {
   ARCH_LLAMA,
   // qwen2_moe
   ARCH_QWEN2_MOE,
+  // qwen3_moe,
+  ARCH_QWEN3_MOE,
   // qwen2_vl
   ARCH_QWEN2_VL,
   // qwen

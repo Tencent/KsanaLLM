@@ -105,6 +105,11 @@ TEST_F(LayerTest, AttentionLayerTest) {
   int size_per_head = 128;
   int rotary_embedding = 128;
   int max_position_embeddings = 2048;
+  int max_batch_size = 1;
+  Tensor mrope_section_ptr;
+  CreateHalfDataTypeTensor(mrope_section_ptr, {(size_t)rotary_embedding,
+                          (size_t)max_position_embeddings}, GetDataType<half>());
+  bool enable_qk_pre_norm_before_rotary_pos = false;
   int stride_size = head_num * size_per_head;
   float k_scale = 1.0f;
   float v_scale = 1.0f;
@@ -144,7 +149,11 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          is_neox,
                          PositionEncoding::ROPE,
                          std::any(cos_sin_cache_tensor.GetPtr<void>()),
-                         rope_scaling_factor},
+                         rope_scaling_factor,
+                         max_batch_size,
+                         true,
+                         mrope_section_ptr,
+                         enable_qk_pre_norm_before_rotary_pos},
                         context, 0)
                   .OK());
 
@@ -268,7 +277,11 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          is_neox,
                          PositionEncoding::ROPE,
                          std::any(cos_sin_cache_tensor.GetPtr<void>()),
-                         rope_scaling_factor},
+                         rope_scaling_factor,
+                         max_batch_size,
+                         false,
+                         nullptr,
+                         enable_qk_pre_norm_before_rotary_pos},
                         context, 0)
                   .OK());
 #endif

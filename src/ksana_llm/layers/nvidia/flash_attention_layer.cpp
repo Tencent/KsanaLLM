@@ -90,7 +90,8 @@ Status FlashAttentionLayer<SCALAR_T, CACHE_T, KV_DTYPE>::Forward(const std::vect
       input_tensors[12].GetPtr<void>(), input_tensors[13].GetPtr<void>(), input_tensors[9].shape[0],
       this->layernorm_eps_, this->use_qk_norm_, input_tensors[15].GetPtr<void>(), input_tensors[16].GetPtr<void>(),
       use_cache, this->context_->GetComputeStreams()[this->rank_].Get(), k_cache_ptr, v_cache_ptr, block_table_ptr,
-      kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset, max_forwarding_tokens);
+      kv_cache_block_num, max_blocks_per_seq, input_without_prefix_offset, max_forwarding_tokens,
+      this->enable_qk_pre_norm_before_rotary_pos_);
 
   // 通知 LayerProgressTracker 该层已完成，它会在内部记录 event 并在单独的线程中监控完成情况
   Singleton<LayerProgressTracker>::GetInstance()->RecordLayerProgress(this->rank_, this->layer_index_,

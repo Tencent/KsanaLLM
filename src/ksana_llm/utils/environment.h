@@ -215,6 +215,11 @@ struct ModelConfig {
 
   // Whether enable prefix caching.
   bool enable_prefix_caching = false;
+
+  // Whether to normalize q and k before rotary position embedding in attention.
+  bool enable_qk_pre_norm_before_rotary_pos = false;
+
+  bool enable_add_qkv_bias = false;
 };
 
 enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };

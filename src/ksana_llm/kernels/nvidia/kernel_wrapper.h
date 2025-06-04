@@ -213,7 +213,7 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
                  void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,
                  void* k_cache_ptr = nullptr, void* v_cache_ptr = nullptr, int32_t* block_table_ptr = nullptr,
                  int64_t kv_cache_block_num = 0, int max_blocks_per_seq = 0, size_t* without_prefix_offsets = nullptr,
-                 int max_forwarding_tokens = 0);
+                 int max_forwarding_tokens = 0, bool enable_qk_pre_norm_before_rotary_pos = false);
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokePagedAttention(void* out,                // [num_seqs, num_heads, head_size]
@@ -231,7 +231,7 @@ void InvokePagedAttention(void* out,                // [num_seqs, num_heads, hea
                           void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
                           void* qkv_workspace, void* k_cache_ptr = nullptr, void* v_cache_ptr = nullptr,
                           int32_t* block_table_ptr = nullptr, int64_t kv_cache_block_num = 0,
-                          int max_blocks_per_seq = 0);
+                          int max_blocks_per_seq = 0, bool enable_qk_pre_norm_before_rotary_pos = false);
 
 template <typename T>
 void CustomAllReduceInit(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank,

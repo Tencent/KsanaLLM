@@ -853,7 +853,13 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
                  void* flexible_offset_uint64_ptr, int flexible_len, float layernorm_eps, bool use_qk_norm,
                  void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream, void* k_cache_ptr,
                  void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,
-                 size_t* without_prefix_offsets, int max_forwarding_tokens) {
+                 size_t* without_prefix_offsets, int max_forwarding_tokens, bool enable_qk_pre_norm_before_rotary_pos) {
+  // qk norm before rotary position embedding
+  if (enable_qk_pre_norm_before_rotary_pos && q_norm_weight != nullptr && k_norm_weight != nullptr) {
+    InvokeQKRmsNorm<SCALAR_T>(qkv_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
+      num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
+  }
+
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
   torch::Tensor qkv_tensor =
       torch::from_blob(qkv_ptr, {total_tokens, (num_heads + num_kv_heads * 2) * head_size}, options);
@@ -1031,7 +1037,8 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
       void* src_flexible_token_idx_ptr, void* flexible_offset_uint64_ptr, int flexible_len, float layernorm_eps,      \
       bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,                \
       void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,                     \
-      int max_blocks_per_seq, size_t* without_prefix_offsets, int max_forwarding_tokens)
+      int max_blocks_per_seq, size_t* without_prefix_offsets, int max_forwarding_tokens,                              \
+      bool enable_qk_pre_norm_before_rotary_pos)
 ATTEN_VARLEN(float, float, llm_kernels::utils::KVCacheType::kAuto);
 ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -1089,7 +1096,14 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
                           void* workspace_ptr, float layernorm_eps, bool use_qk_norm, void* q_norm_weight,
                           void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
                           void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
-                          int64_t kv_cache_block_num, int max_blocks_per_seq) {
+                          int64_t kv_cache_block_num, int max_blocks_per_seq,
+                          bool enable_qk_pre_norm_before_rotary_pos) {
+  // qk norm before rotary position embedding for paged attention
+  if (enable_qk_pre_norm_before_rotary_pos && q_norm_weight != nullptr && k_norm_weight != nullptr) {
+    InvokeQKRmsNorm<SCALAR_T>(query_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
+                              num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
+  }
+
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
   torch::Tensor qkv_tensor =
       torch::from_blob(query_ptr, {total_tokens, (num_heads + num_kv_heads * 2) * head_size}, options);
@@ -1111,7 +1125,7 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
         reinterpret_cast<SCALAR_T*>(q_tensor_ptr), reinterpret_cast<SCALAR_T*>(k_tensor_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
-  if (q_norm_weight != nullptr && k_norm_weight != nullptr) {
+  if (use_qk_norm && q_norm_weight != nullptr && k_norm_weight != nullptr) {
     InvokeQKRmsNorm<SCALAR_T>(query_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
@@ -1223,7 +1237,8 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
       std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda<SCALAR_T>>& rotary_embedding_cuda, void* workspace_ptr, \
       float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,   \
       const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
-      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq)
+      int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,                                  \
+      bool enable_qk_pre_norm_before_rotary_pos)
 RUN_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 RUN_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);

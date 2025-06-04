@@ -229,8 +229,8 @@ class FakeBaseLayersWeight : public FakeWeight {
 class FakeMultiHeadAttentionWeight : public FakeWeight {
  public:
   FakeMultiHeadAttentionWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias,
-                               FakeWeightValueInitializer* value_initializer = nullptr)
-      : FakeWeight(rank, value_initializer), add_qkv_bias_(add_qkv_bias) {
+        bool use_qk_norm, FakeWeightValueInitializer* value_initializer = nullptr)
+      : FakeWeight(rank, value_initializer), add_qkv_bias_(add_qkv_bias), use_qk_norm_(use_qk_norm) {
     DataType dtype = model_config.weight_data_type;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.head_num);
@@ -249,12 +249,19 @@ class FakeMultiHeadAttentionWeight : public FakeWeight {
     if (add_qkv_bias_) {
       CreateWeight(layer_prefix + ".self_attn.query_key_value.bias", {1, head_dim * total_head_num}, dtype, location);
     }
+
+    if (use_qk_norm_) {
+      CreateWeight(layer_prefix + ".self_attn.query_layernorm.weight", {head_dim}, dtype, location);
+      CreateWeight(layer_prefix + ".self_attn.key_layernorm.weight", {head_dim}, dtype, location);
+    }
+
     // attn_o_proj_
     CreateWeight(layer_prefix + ".self_attn.o_proj.weight", {head_dim * total_head_num, hidden_size}, dtype, location);
   }
 
  private:
   bool add_qkv_bias_;
+  bool use_qk_norm_;
 };
 
 class FakeTwoLayeredFFNWeight : public FakeWeight {
@@ -358,11 +365,12 @@ class FakeGptBaseBiasLayersWeight : public FakeWeight {
 class FakeSimpleWeight : public FakeWeight {
  public:
   FakeSimpleWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
-                   FakeWeightValueInitializer* value_initializer = nullptr)
+                   bool use_qk_norm, FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, rank, value_initializer);
     auto mha_weight =
-        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, value_initializer);
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, use_qk_norm,
+                                                       value_initializer);
     auto mlp_weight = std::make_shared<FakeTwoLayeredFFNWeight>(model_config, rank, value_initializer);
 
     MergeWeight(base_weight);
@@ -391,11 +399,12 @@ class FakeGptSimpleWeight : public FakeWeight {
 class FakeMoeWeight : public FakeWeight {
  public:
   FakeMoeWeight(const ModelConfig& model_config, int rank, bool add_qkv_bias, bool use_shared_moe,
-                FakeWeightValueInitializer* value_initializer = nullptr)
+                bool use_qk_norm, FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, rank, value_initializer);
     auto mha_weight =
-        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, value_initializer);
+        std::make_shared<FakeMultiHeadAttentionWeight>(model_config, rank, add_qkv_bias, use_qk_norm,
+                                                       value_initializer);
     auto moe_weight = std::make_shared<FakeMoeLayersWeight>(model_config, rank, use_shared_moe, value_initializer);
 
     MergeWeight(base_weight);

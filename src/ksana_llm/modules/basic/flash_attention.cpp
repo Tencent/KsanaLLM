@@ -53,6 +53,7 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);
   flash_attention_param.push_back(attn_config.mrope_section_ptr);
+  flash_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
   flash_attention_layer_->Init(flash_attention_param, context_, rank_);
 
   if (attn_config.model_config.rope_scaling_factor_config.type == "mrope") {

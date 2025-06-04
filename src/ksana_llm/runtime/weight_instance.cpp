@@ -26,6 +26,7 @@
 #include "ksana_llm/models/mixtral/mixtral_weight.h"
 #include "ksana_llm/models/qwen/qwen_weight.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_weight.h"
+#include "ksana_llm/models/qwen3_moe/qwen3_moe_weight.h"
 
 #include "ksana_llm/utils/gguf_file_tensor_loader.h"
 #include "ksana_llm/utils/pytorch_file_tensor_loader.h"
@@ -76,6 +77,8 @@ void WeightInstance::CreateWeightInstances() {
 
   if (unified_model_type.find("llama") != std::string::npos) {
     CreateWeightInstance<LlamaWeight>(unified_model_type, model_config_, context_, weights_);
+  } else if (unified_model_type.find("qwen3_moe") != std::string::npos) {
+    CreateWeightInstance<Qwen3MoeWeight>(unified_model_type, model_config_, context_, weights_);
   } else if (unified_model_type.find("qwen2_moe") != std::string::npos) {
     CreateWeightInstance<Qwen2MoeWeight>(unified_model_type, model_config_, context_, weights_);
   } else if (unified_model_type.find("qwen") != std::string::npos) {

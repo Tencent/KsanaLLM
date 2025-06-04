@@ -18,7 +18,7 @@ Status Qwen<T>::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelC
 template <typename T>
 Status Qwen<T>::CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) {
   bool is_neox = true;
-  bool add_qkv_bias = true;
+  bool add_qkv_bias = model_creation_config.attn_config.model_config.enable_add_qkv_bias;
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {
     decoder_layers_[layer_idx] = std::make_shared<SimpleDecoderLayer<T>>(layer_idx, is_neox, add_qkv_bias,

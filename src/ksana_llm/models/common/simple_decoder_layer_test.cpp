@@ -14,6 +14,7 @@
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
+#include "ksana_llm/models/qwen3_moe/qwen3_moe_model.h"
 #include "ksana_llm/samplers/sampler.h"
 #include "ksana_llm/utils/calc_intvec_hash.h"
 #include "ksana_llm/utils/get_custom_weight_name.h"
@@ -36,6 +37,7 @@ const char QWEN_MODEL_NAME[] = "qwen";
 const char QWEN2VL_MODEL_NAME[] = "qwen2vl";
 const char QWEN2MOE_MODEL_NAME[] = "qwen2moe";
 const char MIXTRAL_MODEL_NAME[] = "mixtral";
+const char QWEN3_MOE_MODEL_NAME[] = "qwen3_moe";
 const char INTERNLM2_MODEL_NAME[] = "internlm2";
 const char INTERNLMXCOMPOSER_MODEL_NAME[] = "internlmxcomposer2";
 const char GPT_MODEL_NAME[] = "gpt";
@@ -82,6 +84,7 @@ struct ModelTestConfig {
 
   // Model parameters
   bool add_qkv_bias = false;
+  bool use_qk_norm = false;
   bool use_shared_moe = false;
 };
 
@@ -299,7 +302,7 @@ class FakeTinyWeightTest : public testing::Test {
     DefaultWeightValueInitializer default_weight_initializer;
     std::shared_ptr<BaseWeight> llama_weight =
         std::make_shared<WeightType>(model_config, rank_, model_test_config.add_qkv_bias,
-                                     model_test_config.use_shared_moe, &default_weight_initializer);
+        model_test_config.use_shared_moe, model_test_config.use_qk_norm, &default_weight_initializer);
     TestModelInferfaceForward<ModelType, weight_data_type>(llama_weight, prefill_hidden_state_baseline,
                                                            decode_hidden_state_baseline, thresholds);
   }
@@ -487,6 +490,13 @@ TEST_F(FakeMoeModelTest, ForwardMoeTest) {
   moe_test_config.use_shared_moe = false;
   DoForwardTest<Mixtral, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[MIXTRAL_MODEL_NAME][0],
                                         model_hidden_stat_baselines[MIXTRAL_MODEL_NAME][1], thresholds);
+
+  // Test Qwen3Moe
+  moe_test_config.add_qkv_bias = false;
+  moe_test_config.use_shared_moe = false;
+  moe_test_config.use_qk_norm = true;
+  DoForwardTest<Qwen3Moe, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME][0],
+                                         model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME][1], thresholds);
 }
 
 TEST_F(FakeInternLmXComposerSimpleModelTest, ForwardTest) {
@@ -693,6 +703,33 @@ void InitModelOutputBaseline() {
       0.353760f, 0.368408f,  0.360352f, 0.402100f, 0.388916f, 0.424805f,  0.410400f, 0.394287f, 0.422119f, 0.442871f,
       0.457764f, 0.482422f,  0.514648f, 0.477051f, 0.517090f, 0.543457f,  0.543945f, 0.547852f, 0.554199f, 0.554688f,
       0.543945f, 0.563965f,  0.584961f, 0.554199f, 0.579590f, 0.594238f,  0.604492f, 0.620605f};
+  model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME] = dummy_baseline;
+  model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME][0] = {
+      3.34375f, 3.375f, 3.39062f, 3.40625f, 3.4375f, 3.45312f, 3.46875f, 3.5f, 3.5f, 3.53125f, 3.5625f, 3.57812f,
+      3.59375f, 3.625f, 3.625f, 3.64062f, 3.6875f, 3.70312f, 3.70312f, 3.71875f, 3.75f, 3.76562f, 3.78125f,
+      3.82812f, 3.82812f, 3.84375f, 3.875f, 3.89062f, 3.90625f, 3.9375f, 3.95312f, 3.96875f, 4.0f, 4.03125f,
+      4.03125f, 4.0625f, 4.0625f, 4.0625f, 4.125f, 4.15625f, 4.15625f, 4.1875f, 4.1875f, 4.1875f, 4.25f,
+      4.25f, 4.28125f, 4.3125f, 4.3125f, 4.3125f, 4.375f, 4.375f, 4.40625f, 4.4375f, 4.4375f, 4.4375f, 4.4375f,
+      4.5f, 4.53125f, 4.53125f, 4.5625f, 4.5625f, 4.5625f, 4.625f, 3.34375f, 3.375f, 3.39062f, 3.40625f,
+      3.4375f, 3.45312f, 3.46875f, 3.5f, 3.5f, 3.53125f, 3.5625f, 3.57812f, 3.59375f, 3.625f, 3.625f,
+      3.64062f, 3.6875f, 3.70312f, 3.70312f, 3.71875f, 3.75f, 3.76562f, 3.78125f, 3.82812f, 3.82812f,
+      3.84375f, 3.875f, 3.89062f, 3.90625f, 3.9375f, 3.95312f, 3.96875f, 4.0f, 4.03125f, 4.03125f, 4.0625f,
+      4.0625f, 4.0625f, 4.125f, 4.15625f, 4.15625f, 4.1875f, 4.1875f, 4.1875f, 4.25f, 4.25f, 4.28125f, 4.3125f,
+      4.3125f, 4.3125f, 4.375f, 4.375f, 4.40625f, 4.4375f, 4.4375f, 4.4375f, 4.4375f, 4.5f, 4.53125f, 4.53125f,
+      4.5625f, 4.5625f, 4.5625f, 4.625f};
+  model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME][1] = {
+      -0.100586f, 0.101074f, 0.00167847f, -0.0168457f, 0.302734f, 0.130859f, 0.416016f, 0.742188f, 0.339844f,
+      0.605469f, 0.601562f, 0.929688f, 0.75f, 0.625f, 1.17969f, 1.0f, 1.03125f, 1.375f, 1.07031f, 1.4375f, 1.42188f,
+      1.42188f, 1.27344f, 1.48438f, 1.42188f, 1.60156f, 1.82812f, 1.80469f, 1.80469f, 2.03125f, 2.09375f, 2.09375f,
+      1.88281f, 2.23438f, 2.21875f, 2.29688f, 2.1875f, 2.375f, 2.29688f, 2.46875f, 2.6875f, 2.84375f, 2.70312f,
+      2.84375f, 2.8125f, 2.92188f, 3.0f, 3.09375f, 3.0f, 3.25f, 3.6875f, 3.28125f, 3.5625f, 3.39062f, 3.34375f,
+      3.40625f, 3.84375f, 3.75f, 3.8125f, 3.76562f, 4.0625f, 4.1875f, 4.15625f, 4.0625f, 0.0585938f, 0.0375977f,
+      0.0395508f, 0.302734f, 0.234375f, 0.388672f, 0.0756836f, 0.488281f, 0.457031f, 0.652344f, 0.757812f,
+      0.648438f, 0.976562f, 0.984375f, 0.9375f, 1.13281f, 1.16406f, 1.03906f, 1.15625f, 1.5f, 1.23438f, 1.32812f,
+      1.34375f, 1.6875f, 1.46094f, 1.75f, 1.80469f, 1.82812f, 1.61719f, 2.125f, 2.1875f, 2.09375f, 2.28125f,
+      2.34375f, 2.26562f, 2.1875f, 2.3125f, 2.35938f, 2.28125f, 2.71875f, 2.5f, 2.5625f, 2.40625f, 2.875f,
+      2.75f, 3.03125f, 2.89062f, 3.03125f, 3.25f, 3.34375f, 3.28125f, 3.42188f, 3.23438f, 3.46875f, 3.46875f,
+      3.42188f, 3.53125f, 3.65625f, 3.8125f, 3.84375f, 3.8125f, 3.79688f, 3.5625f, 3.98438f};
   model_hidden_stat_baselines[INTERNLM2_MODEL_NAME] = dummy_baseline;
   model_hidden_stat_baselines[INTERNLM2_MODEL_NAME][0] = {
       1.67188f, 1.69531f, 1.70312f, 1.71875f, 1.73438f, 1.72656f, 1.76562f, 1.78906f, 1.75f,    1.82031f, 1.78125f,

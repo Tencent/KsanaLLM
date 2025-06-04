@@ -16,6 +16,7 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/common_mla/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/mixtral/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/qwen2_moe/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/qwen3_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlm2/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/internlmxcomposer2/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/*.cpp

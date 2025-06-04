@@ -38,6 +38,8 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
 
   block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
   block_token_num_ = Singleton<Environment>::GetInstance()->GetBlockTokenNum();
+  // +4 is because there are three more elements down: RoPEScalingFactor, is_multi_token_forward, mrope_section_ptr
+  enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 4]);
 
   // setting scaling factor and mode
   if (position_encoding == PositionEncoding::ROPE) {

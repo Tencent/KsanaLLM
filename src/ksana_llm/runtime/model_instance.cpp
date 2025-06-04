@@ -27,6 +27,7 @@
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
+#include "ksana_llm/models/qwen3_moe/qwen3_moe_model.h"
 
 namespace ksana_llm {
 
@@ -72,12 +73,20 @@ void ModelInstance::Load() {
   if (unified_model_type.find("llama") != std::string::npos) {
     type = "llama";
     CreateModelInstance<LlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("qwen3_moe") != std::string::npos) {
+    type = "qwen3_moe";
+    CreateModelInstance<Qwen3MoeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("qwen3") != std::string::npos) {
+    type = "qwen3";
+    model_config_.enable_qk_pre_norm_before_rotary_pos = true;
+    CreateModelInstance<QwenModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("qwen2_moe") != std::string::npos) {
     type = "qwen2_moe";
     CreateModelInstance<Qwen2MoeModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("qwen") != std::string::npos) {
     type = "qwen";
     // or qwen2_vl
+    model_config_.enable_add_qkv_bias = true;
     CreateModelInstance<QwenModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("baichuan") != std::string::npos) {
     type = "baichuan";

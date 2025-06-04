@@ -60,6 +60,7 @@ FlashMlaAttention<T>::FlashMlaAttention(const size_t layer_idx, bool is_neox,
   // is_multi_token_forward
   flash_attention_param.push_back(true);
   flash_attention_param.push_back(attn_config.mrope_section_ptr);
+  flash_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
 
   flash_mla_attention_layer_->Init(flash_attention_param, context_, rank_);
 

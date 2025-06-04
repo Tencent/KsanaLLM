@@ -56,6 +56,9 @@ PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, Ab
   std::vector<std::any> paged_attention_param = attention_param;
 
   paged_attention_param.push_back(false);
+// aligned with flash attention
+  paged_attention_param.push_back(nullptr);
+  paged_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
   paged_mla_attention_layer_->Init(paged_attention_param, creation_context.context, creation_context.rank);
   paged_mla_attention_layer_->SetWorkSpaceBuffer(creation_context.matmul_layer_factory->GetWorkspaceBuffer());
 

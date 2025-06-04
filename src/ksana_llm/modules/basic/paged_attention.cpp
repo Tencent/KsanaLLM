@@ -48,8 +48,10 @@ PagedAttention<T>::PagedAttention(bool is_neox, const LayerCreationContext<T>& c
   attention_param.push_back(attn_config.max_batch_size);
   std::vector<std::any> paged_attention_param = attention_param;
   // NOTE(karlluo): bool for is_multi_token_forward
-
   paged_attention_param.push_back(false);
+  // aligned with flash attention
+  paged_attention_param.push_back(nullptr);
+  paged_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
   paged_attention_layer_->Init(paged_attention_param, creation_context.context, creation_context.rank);
 }
 

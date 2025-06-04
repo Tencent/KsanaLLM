@@ -13,18 +13,19 @@ namespace ksana_llm {
 // The moe experts norm mode.
 enum class MoeScaleNormMode { NO_NORM = 0, RE_NORM = 1 };
 
-inline void PrepareQwen2MoeAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {
+inline void PrepareQwenMoeAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {
   PrepareCommonModelAttributes(config_json, model_config);
   model_config.moe_config.num_experts = config_json.value("num_experts", 1);
   if (model_config.moe_config.num_experts > 1) {
     model_config.is_moe = true;
     model_config.moe_config.moe_inter_size =
-        config_json.value("moe_intermediate_size", model_config.moe_config.moe_inter_size);  // qwen2-moe model
+        config_json.value("moe_intermediate_size", model_config.moe_config.moe_inter_size);
     if (config_json.contains("shared_expert_intermediate_size")) {
       model_config.has_shared_experts = true;
+      model_config.moe_config.shared_expert_inter_size = config_json.value("shared_expert_intermediate_size", 20480);
     }
-    model_config.moe_config.shared_expert_inter_size = config_json.value("shared_expert_intermediate_size", 20480);
     model_config.moe_config.experts_topk = config_json.value("num_experts_per_tok", 2);
+    model_config.moe_config.norm_topk_prob = config_json.value("norm_topk_prob", false);
     KLLM_LOG_INFO << fmt::format("Using moe model, num_experts: {}, num_shared_experts: {}, experts_topk: {}",
                                  model_config.moe_config.num_experts, model_config.moe_config.num_shared_experts,
                                  model_config.moe_config.experts_topk);
