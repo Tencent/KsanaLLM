@@ -5,6 +5,8 @@
 
 #include "ksana_llm/models/base/base_weight.h"
 #include "ksana_llm/models/quant/cutlass_utils.h"
+#include "ksana_llm/models/quant/machete_utils.h"
+#include "ksana_llm/models/quant/marlin_utils.h"
 #include "ksana_llm/utils/context.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/tensor_manager.h"
@@ -77,21 +79,8 @@ class QuantWeight {
 
  private:
 #ifdef ENABLE_CUDA
-  // Cutlass kernel
+
   torch::Tensor TrySmartAutoUnpack(const std::string& tensor_name, torch::Tensor& tensor);
-
-  // Marlin kernel
-  torch::Tensor MarlinPermuteScales(torch::Tensor s, int size_k, int size_n, int group_size);
-
-  torch::Tensor MarlinUnpackCols(const torch::Tensor& packed_q_w, int num_bits, int size_k, int size_n);
-
-  torch::Tensor MarlinPackCols(const torch::Tensor& q_w, int num_bits, int size_k, int size_n);
-
-  torch::Tensor MarlinZeroPoints(const torch::Tensor& zp_, int size_k, int size_n, int num_bits);
-
-  torch::Tensor MarlinAwqToMarlinZeroPoints(const torch::Tensor& q_zp_packed, int size_k, int size_n, int num_bits);
-
-  torch::Tensor MarlinSortGIdx(torch::Tensor& g_idx);
 
   // tools
   torch::Tensor TpSplitTensor(torch::Tensor& tensor, int split_dim, int split_pos, int single_size);
@@ -112,6 +101,8 @@ class QuantWeight {
   void GetExpertsScaleIdx(const std::string& expert_scale_name, int& layer_idx, int& expert_idx);
 
   std::shared_ptr<CutlassUtils> cutlass_helper_{nullptr};
+  std::shared_ptr<MarlinUtils> marlin_helper_{nullptr};
+  std::shared_ptr<MacheteUtils> machete_helper_{nullptr};
 
   // Weigth list for storing model weights, it needs to come from CommonWeight
   std::unordered_map<std::string, Tensor>& weights_map_;

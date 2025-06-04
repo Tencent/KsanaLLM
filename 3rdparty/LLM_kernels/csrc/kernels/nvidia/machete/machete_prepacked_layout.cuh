@@ -14,7 +14,8 @@
  * limitations under the License.
  *
  * Adapted from
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/quantization/machete/machete_prepacked_layout.cuh
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/quantization/machete/machete_prepacked_layout.cuh
  */
 
 #pragma once
@@ -35,9 +36,9 @@
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 // clang-format on
 
-#include "cutlass_extensions/cute_utils.cuh"
-#include "machete_collective_builder.cuh"
-#include "machete_interleaving_utils.cuh"
+#include "csrc/kernels/nvidia/machete/cutlass_extensions/cute_utils.cuh"
+#include "csrc/kernels/nvidia/machete/machete_collective_builder.cuh"
+#include "csrc/kernels/nvidia/machete/machete_interleaving_utils.cuh"
 
 namespace llm_kernels {
 namespace nvidia {
@@ -58,9 +59,8 @@ struct IlvBlkLayoutAuto {};
 // The contract here is that the `TiledMma` determined below matches the one
 // ultimately used in the kernel. (this is also why the other element types are
 // required along with the kernel schedule)
-template <typename ElementA_, typename ElementB_, typename ElementConvert_,
-          typename AccumulatorT, class LayoutB, class KernelSchedule,
-          typename IlvBlkLayout_ = IlvBlkLayoutAuto>
+template <typename ElementA_, typename ElementB_, typename ElementConvert_, typename AccumulatorT, class LayoutB,
+          class KernelSchedule, typename IlvBlkLayout_ = IlvBlkLayoutAuto>
 // clang-format on
 struct PrepackedLayoutBTemplate {
   using MmaType = ElementA_;
@@ -74,19 +74,15 @@ struct PrepackedLayoutBTemplate {
   // is more efficient if the data is not interleaved For 8bit+ prmt
   // instructions makes non-interleaved layouts efficient enough we don't need
   // iterleaved layouts (and can reuse more of the existing cutlass converts)
-  static constexpr bool should_interleave =
-      sizeof_bits_v<ElementB> <= 4 &&
-      !std::is_same_v<ElementConvert_, cutlass::float_e4m3_t> &&
-      !std::is_same_v<ElementConvert_, int8_t>;
+  static constexpr bool should_interleave = sizeof_bits_v<ElementB> <= 4 &&
+                                            !std::is_same_v<ElementConvert_, cutlass::float_e4m3_t> &&
+                                            !std::is_same_v<ElementConvert_, int8_t>;
 
   // Only use interleaved layouts for subbyte weights,
   using IlvdBlkLayout = std::conditional_t<
       std::is_same_v<IlvBlkLayout_, IlvBlkLayoutAuto>,
-      std::conditional_t<
-          should_interleave,
-          decltype(get_interleaved_blk_layout<
-                   ElementB, sizeof_bits_v<ElementConvert_>, 32>()),
-          void>,
+      std::conditional_t<should_interleave,
+                         decltype(get_interleaved_blk_layout<ElementB, sizeof_bits_v<ElementConvert_>, 32>()), void>,
       IlvBlkLayout_>;
 
   // TODO (LucasWilkinson): compare the performance for other sizes
@@ -106,22 +102,19 @@ struct PrepackedLayoutBTemplate {
   //  registers.
   // The _128 here doesn't actually impact the shape of the stored tile directly
   //  but may impact the op selected by rs_op_selector
-  using GemmTileShape = decltype(make_shape(size<0>(PPBlockShape_NK{}), _128{},
-                                            size<1>(PPBlockShape_NK{})));
+  using GemmTileShape = decltype(make_shape(size<0>(PPBlockShape_NK{}), _128{}, size<1>(PPBlockShape_NK{})));
 
-  static constexpr cute::GMMA::Major GmmaMajorB =
-      gmma_rs_tag_to_major_B<LayoutB>();
+  static constexpr cute::GMMA::Major GmmaMajorB = gmma_rs_tag_to_major_B<LayoutB>();
 
   // For coop schedules we have two warp groups cooperatively issuing wgmma
   // instructions so we use 2 atoms along the M dim (one for each warpgroup)
-  using AtomLayoutMNK = cute::conditional_t<
-      cute::is_same_v<KernelSchedule, KernelTmaWarpSpecializedCooperative>,
-      Layout<Shape<_2, _1, _1>>, Layout<Shape<_1, _1, _1>>>;
+  using AtomLayoutMNK = cute::conditional_t<cute::is_same_v<KernelSchedule, KernelTmaWarpSpecializedCooperative>,
+                                            Layout<Shape<_2, _1, _1>>, Layout<Shape<_1, _1, _1>>>;
 
-  using TiledMma = decltype(cute::make_tiled_mma(
-      cute::GMMA::rs_op_selector<ElementMma, ElementMma, ElementAccumulator,
-                                 GemmTileShape, GMMA::Major::K, GmmaMajorB>(),
-      AtomLayoutMNK{}));
+  using TiledMma =
+      decltype(cute::make_tiled_mma(cute::GMMA::rs_op_selector<ElementMma, ElementMma, ElementAccumulator,
+                                                               GemmTileShape, GMMA::Major::K, GmmaMajorB>(),
+                                    AtomLayoutMNK{}));
 
   // Prepacked block, (athrid, val) -> (N,K)
   // i.e. ((ThrV,(ThrN,ThrK)),(FrgV,(RestN,RestK,...))) -> (N,K)
@@ -145,8 +138,7 @@ struct PrepackedLayoutBTemplate {
   // Prepacked block, (athrid, val) -> (storage_offset)
   // i.e. ((ThrV,(ThrM,ThrK)),(IlvdFrgV,(RestM,RestK,...))) -> (storage_idx)
   CUTE_HOST_DEVICE static constexpr auto ppblock_ilvd_TV_to_offset() {
-    auto layout_no_interleave =
-        make_ordered_layout(shape(ppblock_TV_to_NK()), Step<_1, _0>{});
+    auto layout_no_interleave = make_ordered_layout(shape(ppblock_TV_to_NK()), Step<_1, _0>{});
 
     if constexpr (std::is_same_v<IlvdBlkLayout, void>) {
       return layout_no_interleave;
@@ -158,16 +150,12 @@ struct PrepackedLayoutBTemplate {
       //   then ((IlvBlk), FrgB) is {A, C, B, D, C, G, D, H}
       auto frgV = get<1, 0>(layout_no_interleave);
       auto ilvdBlk = IlvdBlkLayout{};
-      static_assert(size(frgV) % size(ilvdBlk) == 0,
-                    "FrgV must be divisible by size(ilvdBlk)");
-      auto ilvd_FrgV = make_layout(
-          make_shape(shape(ilvdBlk), Int<size(frgV) / size(ilvdBlk)>{}),
-          make_stride(stride(ilvdBlk), size(ilvdBlk)));
+      static_assert(size(frgV) % size(ilvdBlk) == 0, "FrgV must be divisible by size(ilvdBlk)");
+      auto ilvd_FrgV = make_layout(make_shape(shape(ilvdBlk), Int<size(frgV) / size(ilvdBlk)>{}),
+                                   make_stride(stride(ilvdBlk), size(ilvdBlk)));
 
       // Return iterleaved layout
-      return make_layout(
-          get<0>(layout_no_interleave),
-          make_layout(ilvd_FrgV, get<1, 1>(layout_no_interleave)));
+      return make_layout(get<0>(layout_no_interleave), make_layout(ilvd_FrgV, get<1, 1>(layout_no_interleave)));
     }
   }
 
@@ -179,20 +167,16 @@ struct PrepackedLayoutBTemplate {
 
   // ((athrid, val), (BlocksN, BlocksK), L) -> (storage_idx)
   template <typename Shape_NKL>
-  CUTE_HOST_DEVICE static constexpr auto TVbNbKL_to_offset(
-      Shape_NKL shape_mkl) {
+  CUTE_HOST_DEVICE static constexpr auto TVbNbKL_to_offset(Shape_NKL shape_mkl) {
     constexpr auto block_layout = ppblock_TV_to_offset();
 
     // (BlocksN, BlocksK, L)
     auto blocks_shape =
-        cute::transform(shape_mkl, append(PPBlockShape_NK{}, _1{}),
-                        [](auto x, auto y) { return x / y; });
+        cute::transform(shape_mkl, append(PPBlockShape_NK{}, _1{}), [](auto x, auto y) { return x / y; });
 
     // ((athrid, val), (BlocksN, BlocksK, L)) -> (storage_idx)
-    auto result = make_layout(
-        block_layout,
-        make_layout(blocks_shape,
-                    compact_col_major(blocks_shape, size(block_layout))));
+    auto result =
+        make_layout(block_layout, make_layout(blocks_shape, compact_col_major(blocks_shape, size(block_layout))));
 
     // ((athrid, val), (BlocksN, BlocksK, L))
     //   => ((athrid, val), (BlocksN, BlocksK), L)
@@ -201,29 +185,23 @@ struct PrepackedLayoutBTemplate {
 
   // ((athrid_val), (BlocksN, BlocksK, L)) -> (N, K, L)
   template <typename Shape_NKL>
-  CUTE_HOST_DEVICE static constexpr auto TVbNbKL_to_offset_copy(
-      Shape_NKL shape_mkl) {
+  CUTE_HOST_DEVICE static constexpr auto TVbNbKL_to_offset_copy(Shape_NKL shape_mkl) {
     auto layout = TVbNbKL_to_offset(shape_mkl);
-    return make_layout(coalesce(get<0>(layout)), get<1>(layout),
-                       get<2>(layout));
+    return make_layout(coalesce(get<0>(layout)), get<1>(layout), get<2>(layout));
   }
 
   // ((BlockN, BlockK), (BlocksN, BlocksK), L) -> (storage_idx)
   template <typename Shape_NKL>
-  CUTE_HOST_DEVICE static constexpr auto ilvd_NKbNbKL_to_offset(
-      Shape_NKL shape_mkl) {
+  CUTE_HOST_DEVICE static constexpr auto ilvd_NKbNbKL_to_offset(Shape_NKL shape_mkl) {
     constexpr auto block_layout = ppblock_ilvd_NK_to_offset();
 
     // (BlocksN, BlocksK, L)
     auto blocks_shape =
-        cute::transform(shape_mkl, append(PPBlockShape_NK{}, _1{}),
-                        [](auto x, auto y) { return x / y; });
+        cute::transform(shape_mkl, append(PPBlockShape_NK{}, _1{}), [](auto x, auto y) { return x / y; });
 
     // ((athrid, val), (BlocksN, BlocksK, L)) -> (storage_idx)
-    auto result = make_layout(
-        block_layout,
-        make_layout(blocks_shape,
-                    compact_col_major(blocks_shape, size(block_layout))));
+    auto result =
+        make_layout(block_layout, make_layout(blocks_shape, compact_col_major(blocks_shape, size(block_layout))));
 
     // ((athrid, val), (BlocksN, BlocksK, L)) => ((athrid, val), (BlocksN,
     // BlocksK), L)
@@ -235,8 +213,7 @@ struct PrepackedLayoutBTemplate {
   CUTE_HOST_DEVICE static constexpr auto bNbKL_to_offset(Shape_NKL shape_mkl) {
     // (BlocksN, BlocksK, L)
     auto blocks_shape =
-        cute::transform(shape_mkl, append(PPBlockShape_NK{}, _1{}),
-                        [](auto x, auto y) { return x / y; });
+        cute::transform(shape_mkl, append(PPBlockShape_NK{}, _1{}), [](auto x, auto y) { return x / y; });
     auto stride = size(PPBlockShape_NK{});
 
     // (BlocksN, BlocksK, L) -> (storage_idx)
@@ -246,8 +223,7 @@ struct PrepackedLayoutBTemplate {
   // ((athrid, val), (BlocksN, BlocksK, L)) -> (N, K, L)
   template <class Shape_NKL>
   CUTE_HOST_DEVICE static auto TVbNbK_to_NKL(Shape_NKL shape_mkl) {
-    auto tile = make_tile(make_layout(size<0>(PPBlockShape_NK{})),
-                          make_layout(size<1>(PPBlockShape_NK{})));
+    auto tile = make_tile(make_layout(size<0>(PPBlockShape_NK{})), make_layout(size<1>(PPBlockShape_NK{})));
 
     // ((BlockN, BlockK), (BlocksN, BlocksK, L)) -> (N, K, L)
     auto tiled_A = zipped_divide(make_layout(shape_mkl), tile);
@@ -258,8 +234,7 @@ struct PrepackedLayoutBTemplate {
   template <class Shape_NKL>
   CUTE_HOST_DEVICE static auto NKL_to_TVbNbK(Shape_NKL shape_mkl) {
     auto TVbNbK_to_NKL_layout = TVbNbK_to_NKL(shape_mkl);
-    return blocked_product(ppblock_NK_to_TV(),
-                           make_layout(shape<1>(TVbNbK_to_NKL_layout)));
+    return blocked_product(ppblock_NK_to_TV(), make_layout(shape<1>(TVbNbK_to_NKL_layout)));
   }
 };
 

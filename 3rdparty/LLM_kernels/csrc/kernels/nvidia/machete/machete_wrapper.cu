@@ -1,11 +1,12 @@
 /*
- * Copyright 2024 Tencent Inc.  All rights reserved.
+ * Copyright 2025 Tencent Inc.  All rights reserved.
  */
 
+#include "csrc/kernels/nvidia/machete/machete_wrapper.h"
+
+#include "csrc/kernels/nvidia/machete/machete_mm_launcher.cuh"
+#include "csrc/kernels/nvidia/machete/machete_prepack_launcher.cuh"
 #include "csrc/utils/nvidia/cuda_utils.h"
-#include "machete_mm_launcher.cuh"
-#include "machete_prepack_launcher.cuh"
-#include "machete_wrapper.h"
 
 namespace llm_kernels {
 namespace nvidia {
@@ -58,9 +59,9 @@ void elementwiseMul(cudaStream_t stream, const float* A, const float* B, float* 
   elementwiseMulKernel<<<gridSize, blockSize, 0, stream>>>(A, B, C, len);
 }
 
-std::vector<std::string> machete_supported_schedules(machete::ScalarType a_type, machete::ScalarType b_type,
-                                                     std::optional<machete::ScalarType> maybe_group_scales_type,
-                                                     std::optional<machete::ScalarType> maybe_group_zeros_type) {
+std::vector<std::string> machete_supported_schedules(vllm_dtype::ScalarType a_type, vllm_dtype::ScalarType b_type,
+                                                     std::optional<vllm_dtype::ScalarType> maybe_group_scales_type,
+                                                     std::optional<vllm_dtype::ScalarType> maybe_group_zeros_type) {
 #if defined(ENABLE_MACHETE)
   return supported_schedules_dispatch({.a_type = a_type,
                                        .b_type = b_type,
@@ -75,13 +76,13 @@ std::vector<std::string> machete_supported_schedules(machete::ScalarType a_type,
 }
 
 void machete_gemm(int64_t& workspace_size, void* workspace, cudaStream_t stream, int M, int N, int K, const void* Aptr,
-                  const void* Bptr, void* Dptr, machete::ScalarType const& a_type, machete::ScalarType const& b_type,
-                  std::optional<void*> const& maybe_group_scales_ptr,
+                  const void* Bptr, void* Dptr, vllm_dtype::ScalarType const& a_type,
+                  vllm_dtype::ScalarType const& b_type, std::optional<void*> const& maybe_group_scales_ptr,
                   std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
-                  std::optional<machete::ScalarType> const& maybe_group_scales_type,
+                  std::optional<vllm_dtype::ScalarType> const& maybe_group_scales_type,
                   std::optional<void*> const& maybe_group_zeros_ptr,
                   std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
-                  std::optional<machete::ScalarType> const& maybe_group_zeros_type,
+                  std::optional<vllm_dtype::ScalarType> const& maybe_group_zeros_type,
                   std::optional<int64_t> maybe_group_size, std::optional<std::string> maybe_schedule) {
 #if defined(ENABLE_MACHETE)
   mm_dispatch({.workspace_size = workspace_size,
@@ -118,8 +119,8 @@ void machete_gemm(int64_t& workspace_size, void* workspace, cudaStream_t stream,
 }
 
 void machete_prepack_weight(const void* B_ptr, const std::vector<size_t>& B_shape, void* out_ptr,
-                            ScalarType const& a_type, ScalarType const& b_type,
-                            std::optional<ScalarType> const& maybe_group_scales_type, cudaStream_t stream) {
+                            vllm_dtype::ScalarType const& a_type, vllm_dtype::ScalarType const& b_type,
+                            std::optional<vllm_dtype::ScalarType> const& maybe_group_scales_type, cudaStream_t stream) {
 #if defined(ENABLE_MACHETE)
   prepack_B_dispatch({.B_ptr = B_ptr,
                       .B_shape = B_shape,
@@ -134,13 +135,13 @@ void machete_prepack_weight(const void* B_ptr, const std::vector<size_t>& B_shap
 
 std::string machete_best_schedule(size_t warmup_iters, size_t record_iters, void* workspace, cudaStream_t stream, int M,
                                   int N, int K, const void* Aptr, const void* Bptr, void* Dptr,
-                                  machete::ScalarType const& a_type, machete::ScalarType const& b_type,
+                                  vllm_dtype::ScalarType const& a_type, vllm_dtype::ScalarType const& b_type,
                                   std::optional<void*> const& maybe_group_scales_ptr,
                                   std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
-                                  std::optional<machete::ScalarType> const& maybe_group_scales_type,
+                                  std::optional<vllm_dtype::ScalarType> const& maybe_group_scales_type,
                                   std::optional<void*> const& maybe_group_zeros_ptr,
                                   std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
-                                  std::optional<machete::ScalarType> const& maybe_group_zeros_type,
+                                  std::optional<vllm_dtype::ScalarType> const& maybe_group_zeros_type,
                                   std::optional<int64_t> maybe_group_size) {
 #if defined(ENABLE_MACHETE)
   std::string best_schedule_string;

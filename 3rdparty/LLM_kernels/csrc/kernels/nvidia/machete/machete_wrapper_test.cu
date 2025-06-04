@@ -7,7 +7,7 @@
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "tests/kernels/nvidia/utils/testsuit_base.h"
 
-#include "machete_wrapper.h"
+#include "csrc/kernels/nvidia/machete/machete_wrapper.h"
 
 #include "csrc/kernels/nvidia/cast/cast.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
@@ -98,11 +98,11 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
 
   template <typename T>
   void TestMacheteInt4GPTQ(const size_t m, const size_t n, const size_t k, const size_t groupsize) {
-    machete::ScalarType::Id activation_type_id;
+    vllm_dtype::ScalarType::Id activation_type_id;
     if constexpr (std::is_same_v<T, half>) {
-      activation_type_id = machete::kHalf.id();
+      activation_type_id = vllm_dtype::kHalf.id();
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      activation_type_id = machete::kBFloat16.id();
+      activation_type_id = vllm_dtype::kBFloat16.id();
     } else {
       KLLM_KERNEL_THROW("Not support type!");
     }
@@ -118,8 +118,8 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
 
     // 测试schedules
     std::vector<std::string> schedules =
-        machete::machete_supported_schedules(machete::ScalarType::from_id(activation_type_id), machete::kU4B8,
-                                             machete::ScalarType::from_id(activation_type_id), std::nullopt);
+        machete::machete_supported_schedules(vllm_dtype::ScalarType::from_id(activation_type_id), vllm_dtype::kU4B8,
+                                             vllm_dtype::ScalarType::from_id(activation_type_id), std::nullopt);
     printf("supported_schedules: %zu\n", schedules.size());
 
     // 权重预处理
@@ -129,8 +129,8 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
     InvokePermute<2ul, sizeof(int32_t)>(w_q_src.data_ptr, w_q_col.data_ptr, {k / pack_factor, n}, {1, 0}, stream);
     machete::machete_prepack_weight(reinterpret_cast<const void*>(w_q_col.data_ptr), {k / pack_factor, n},
                                     reinterpret_cast<void*>(w_q.data_ptr),
-                                    machete::ScalarType::from_id(activation_type_id), machete::kU4B8,
-                                    machete::ScalarType::from_id(activation_type_id), stream);
+                                    vllm_dtype::ScalarType::from_id(activation_type_id), vllm_dtype::kU4B8,
+                                    vllm_dtype::ScalarType::from_id(activation_type_id), stream);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     BufferMeta device_D = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n}, false);
@@ -140,8 +140,8 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
       machete::machete_gemm(
           workspace_size, nullptr, stream, m, n, k, reinterpret_cast<const void*>(a.data_ptr),
           reinterpret_cast<const void*>(w_q.data_ptr), reinterpret_cast<void*>(device_D.data_ptr),
-          machete::ScalarType::from_id(activation_type_id), machete::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
-          std::optional<std::vector<size_t>>({k / groupsize, n}), machete::ScalarType::from_id(activation_type_id),
+          vllm_dtype::ScalarType::from_id(activation_type_id), vllm_dtype::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
+          std::optional<std::vector<size_t>>({k / groupsize, n}), vllm_dtype::ScalarType::from_id(activation_type_id),
           std::nullopt, std::nullopt, std::nullopt, groupsize, std::nullopt);
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
@@ -154,9 +154,9 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
         machete::machete_gemm(
             workspace_size, reinterpret_cast<void*>(device_workspace.data_ptr), stream, m, n, k,
             reinterpret_cast<const void*>(a.data_ptr), reinterpret_cast<const void*>(w_q.data_ptr),
-            reinterpret_cast<void*>(device_D.data_ptr), machete::ScalarType::from_id(activation_type_id),
-            machete::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
-            std::optional<std::vector<size_t>>({k / groupsize, n}), machete::ScalarType::from_id(activation_type_id),
+            reinterpret_cast<void*>(device_D.data_ptr), vllm_dtype::ScalarType::from_id(activation_type_id),
+            vllm_dtype::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
+            std::optional<std::vector<size_t>>({k / groupsize, n}), vllm_dtype::ScalarType::from_id(activation_type_id),
             std::nullopt, std::nullopt, std::nullopt, groupsize, std::nullopt);
       };
       float schedule_time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);
@@ -173,8 +173,8 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
       machete::machete_gemm(
           workspace_size, nullptr, stream, m, n, k, reinterpret_cast<const void*>(a.data_ptr),
           reinterpret_cast<const void*>(w_q.data_ptr), reinterpret_cast<void*>(device_D.data_ptr),
-          machete::ScalarType::from_id(activation_type_id), machete::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
-          std::optional<std::vector<size_t>>({k / groupsize, n}), machete::ScalarType::from_id(activation_type_id),
+          vllm_dtype::ScalarType::from_id(activation_type_id), vllm_dtype::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
+          std::optional<std::vector<size_t>>({k / groupsize, n}), vllm_dtype::ScalarType::from_id(activation_type_id),
           std::nullopt, std::nullopt, std::nullopt, groupsize, schedule);
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
@@ -187,9 +187,9 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
         machete::machete_gemm(
             workspace_size, reinterpret_cast<void*>(device_workspace.data_ptr), stream, m, n, k,
             reinterpret_cast<const void*>(a.data_ptr), reinterpret_cast<const void*>(w_q.data_ptr),
-            reinterpret_cast<void*>(device_D.data_ptr), machete::ScalarType::from_id(activation_type_id),
-            machete::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
-            std::optional<std::vector<size_t>>({k / groupsize, n}), machete::ScalarType::from_id(activation_type_id),
+            reinterpret_cast<void*>(device_D.data_ptr), vllm_dtype::ScalarType::from_id(activation_type_id),
+            vllm_dtype::kU4B8, reinterpret_cast<void*>(w_g_s.data_ptr),
+            std::optional<std::vector<size_t>>({k / groupsize, n}), vllm_dtype::ScalarType::from_id(activation_type_id),
             std::nullopt, std::nullopt, std::nullopt, groupsize, schedule);
       };
       float schedule_time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);

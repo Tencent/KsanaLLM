@@ -7,9 +7,7 @@
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "tests/kernels/nvidia/utils/testsuit_base.h"
 
-#include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin.h"
-#include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin_repack.h"
-#include "csrc/kernels/nvidia/gptq_marlin/marlin_params.h"
+#include "csrc/kernels/nvidia/gptq_marlin/marlin_wrapper.h"
 
 #include "csrc/kernels/nvidia/cast/cast.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
@@ -104,7 +102,6 @@ class NvidiaMarlinTestSuit : public NvidiaTestSuitBase {
     // TODO:目前只做了4bit GPTQ的测试
     const size_t bits = 4;
     const size_t pack_factor = 32 / bits;
-    int tile_size = marlin::tile_size;
 
     // 生成随机数据
     BufferMeta a = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, k}, true);
@@ -112,66 +109,42 @@ class NvidiaMarlinTestSuit : public NvidiaTestSuitBase {
     BufferMeta w_s = CreateBuffer<T>(MemoryType::MEMORY_GPU, {k / groupsize, n}, true);
 
     // qweight预处理
-    BufferMeta w_q_repack =
-        CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {k / tile_size, n * tile_size / pack_factor}, false);
-    gptq_marlin_repack(reinterpret_cast<const uint32_t*>(w_q.data_ptr), nullptr,
-                       reinterpret_cast<uint32_t*>(w_q_repack.data_ptr), k, n, bits, false, 0, stream);
+    std::vector<int64_t> new_qweight_shape = llm_kernels::nvidia::marlin::gptq_marlin_repack_meta(k, n, bits);
+    BufferMeta w_q_repack = CreateBuffer<int32_t>(
+        MemoryType::MEMORY_GPU, {static_cast<size_t>(new_qweight_shape[0]), static_cast<size_t>(new_qweight_shape[1])},
+        false);
+    llm_kernels::nvidia::marlin::gptq_marlin_repack(reinterpret_cast<const uint32_t*>(w_q.data_ptr), nullptr,
+                                                    reinterpret_cast<uint32_t*>(w_q_repack.data_ptr), k, n, bits, false,
+                                                    0, stream);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     // scale预处理
-    std::vector<int64_t> scale_perm;
-    for (int i = 0; i < 8; i++) {
-      for (int j = 0; j < 8; j++) {
-        scale_perm.push_back(i + 8 * j);
-      }
-    }
-    std::vector<int64_t> scale_perm_single;
-    for (int i = 0; i < 4; i++) {
-      for (int j : {0, 1, 8, 9, 16, 17, 24, 25}) {
-        scale_perm_single.push_back(2 * i + j);
-      }
-    }
-    BufferMeta d_scale_perm = CreateBuffer<int64_t>(MemoryType::MEMORY_GPU, {scale_perm.size()}, false);
-    cudaMemcpy(d_scale_perm.data_ptr, scale_perm.data(), scale_perm.size() * sizeof(int64_t), cudaMemcpyHostToDevice);
-    BufferMeta d_scale_perm_single = CreateBuffer<int64_t>(MemoryType::MEMORY_GPU, {scale_perm_single.size()}, false);
-    cudaMemcpy(d_scale_perm_single.data_ptr, scale_perm_single.data(), scale_perm_single.size() * sizeof(int64_t),
-               cudaMemcpyHostToDevice);
-
     BufferMeta w_s_permute = CreateBuffer<T>(MemoryType::MEMORY_GPU, {k / groupsize, n}, false);
-    if (groupsize < k && groupsize != -1) {
-      marlin::permute_scales(
-          stream, reinterpret_cast<const T*>(w_s.data_ptr), reinterpret_cast<T*>(w_s_permute.data_ptr),
-          reinterpret_cast<const int64_t*>(d_scale_perm.data_ptr), k, n, groupsize, scale_perm.size());
-    } else {
-      marlin::permute_scales(
-          stream, reinterpret_cast<const T*>(w_s.data_ptr), reinterpret_cast<T*>(w_s_permute.data_ptr),
-          reinterpret_cast<const int64_t*>(d_scale_perm_single.data_ptr), k, n, groupsize, scale_perm_single.size());
-    }
+    llm_kernels::nvidia::marlin::permute_scales(stream, reinterpret_cast<const T*>(w_s.data_ptr),
+                                                reinterpret_cast<T*>(w_s_permute.data_ptr), k, n, groupsize);
     CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     // 开辟workspace
-    int reduce_n = n;
-    int reduce_max_m = marlin::determine_reduce_max_m(m, marlin::max_par);
-    int workspace_size = (n / marlin::min_thread_n) * marlin::max_par;
-    size_t marlin_workspace_size_ = workspace_size;
-    size_t marlin_input_tmp_size_ = m * k;
-    size_t marlin_output_tmp_size_ = reduce_max_m * reduce_n;
-    BufferMeta workspace = CreateBuffer<int32_t>(MemoryType::MEMORY_GPU, {marlin_workspace_size_}, false);
-    BufferMeta input_tmp = CreateBuffer<T>(MemoryType::MEMORY_GPU, {marlin_input_tmp_size_}, false);
-    BufferMeta output_tmp = CreateBuffer<float>(MemoryType::MEMORY_GPU, {marlin_output_tmp_size_}, false);
+    llm_kernels::nvidia::marlin::WorkspaceInfo info =
+        llm_kernels::nvidia::marlin::get_workspace<T>(true, false, 0, m, k);
+    BufferMeta workspace = CreateBuffer<char>(MemoryType::MEMORY_GPU, {info.workspace_size}, false);
+    BufferMeta a_tmp = CreateBuffer<char>(MemoryType::MEMORY_GPU, {info.a_tmp_size}, false);
+    BufferMeta c_tmp = CreateBuffer<char>(MemoryType::MEMORY_GPU, {info.c_tmp_size}, false);
+    CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
     BufferMeta device_D = CreateBuffer<T>(MemoryType::MEMORY_GPU, {m, n}, false);
     auto cuda_run = [&]() {
-      cudaMemsetAsync(workspace.data_ptr, 0, marlin_workspace_size_ * sizeof(int32_t), stream);
-      gptq_marlin_gemm<T>(reinterpret_cast<void*>(a.data_ptr), reinterpret_cast<void*>(input_tmp.data_ptr),
-                          reinterpret_cast<void*>(w_q_repack.data_ptr), reinterpret_cast<void*>(w_s_permute.data_ptr),
-                          nullptr, nullptr, nullptr, reinterpret_cast<void*>(workspace.data_ptr),
-                          reinterpret_cast<void*>(device_D.data_ptr), reinterpret_cast<void*>(output_tmp.data_ptr), m,
-                          n, k, k / groupsize, true, false, false, false, 0, stream);
+      cudaMemsetAsync(workspace.data_ptr, 0, info.workspace_size, stream);
+      llm_kernels::nvidia::marlin::gptq_marlin_gemm<T>(
+          reinterpret_cast<void*>(a.data_ptr), reinterpret_cast<void*>(a_tmp.data_ptr),
+          reinterpret_cast<void*>(w_q_repack.data_ptr), reinterpret_cast<void*>(w_s_permute.data_ptr), nullptr, nullptr,
+          nullptr, reinterpret_cast<void*>(workspace.data_ptr), reinterpret_cast<void*>(device_D.data_ptr),
+          reinterpret_cast<void*>(c_tmp.data_ptr), m, n, k, k / groupsize, true, true, true, false, false, false, false,
+          0, stream);
     };
     float cost_time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);
 
-    printf("mnk=(%zu,%zu,%zu), gs:%zu, time:%f ms\n", m, n, k, groupsize, workspace_size, cost_time);
+    printf("mnk=(%zu,%zu,%zu), gs:%zu, time:%f ms\n", m, n, k, groupsize, cost_time);
 
     BufferMeta d_R = CreateBuffer<float>(MemoryType::MEMORY_GPU, {m, n}, false);
     GetGPTQInt4Ref<T>(cublas_handle, stream, a.data_ptr, w_q.data_ptr, w_s.data_ptr, d_R.data_ptr, m, n, k, groupsize);
@@ -201,12 +174,8 @@ class NvidiaMarlinTestSuit : public NvidiaTestSuitBase {
     DeleteBuffer(w_q);
     DeleteBuffer(w_s);
     DeleteBuffer(w_q_repack);
-    DeleteBuffer(d_scale_perm);
-    DeleteBuffer(d_scale_perm_single);
     DeleteBuffer(w_s_permute);
     DeleteBuffer(workspace);
-    DeleteBuffer(input_tmp);
-    DeleteBuffer(output_tmp);
     DeleteBuffer(device_D);
     DeleteBuffer(d_R);
     DeleteBuffer(device_D_float);

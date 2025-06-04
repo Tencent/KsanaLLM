@@ -70,6 +70,7 @@ if(WITH_CUDA)
 
   if(WITH_STANDALONE_TEST)
     cpp_test(cutlass_utils_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/cutlass_utils_test.cpp DEPS models runtime LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+    cpp_test(marlin_utils_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/marlin_utils_test.cpp DEPS models runtime LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
     if(WITH_VLLM_FLASH_ATTN)
       cpp_test(quant_fp8_weight_test SRCS ${quant_test_SRCS} DEPS models runtime LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
     else()

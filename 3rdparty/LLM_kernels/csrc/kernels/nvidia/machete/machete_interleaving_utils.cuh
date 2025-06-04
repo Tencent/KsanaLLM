@@ -14,13 +14,14 @@
  * limitations under the License.
  *
  * Adapted from
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/quantization/machete/machete_interleaving_utils.cuh
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/quantization/machete/machete_interleaving_utils.cuh
  */
 
 #pragma once
 
-#include "cutlass/cutlass.h"
 #include "cute/layout.hpp"
+#include "cutlass/cutlass.h"
 
 namespace llm_kernels {
 namespace nvidia {
@@ -48,8 +49,7 @@ CUTE_HOST_DEVICE static constexpr auto get_interleaved_blk_layout() {
   } else {
     constexpr auto elems_per_stride = bit_stride / cute::sizeof_bits_v<T>;
     constexpr auto num_strides = elems_per_blk / elems_per_stride;
-    return Layout<Shape<Int<num_strides>, Int<elems_per_stride>>,
-                  Stride<Int<elems_per_stride>, Int<1>>>{};
+    return Layout<Shape<Int<num_strides>, Int<elems_per_stride>>, Stride<Int<elems_per_stride>, Int<1>>>{};
   }
 }
 

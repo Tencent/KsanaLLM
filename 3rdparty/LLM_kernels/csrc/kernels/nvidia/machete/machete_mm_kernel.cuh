@@ -35,12 +35,12 @@
 // clang-format on
 
 #include "csrc/kernels/nvidia/machete/cutlass_extensions/cute_utils.cuh"
-#include "csrc/kernels/nvidia/machete/cutlass_extensions/vllm_numeric_conversion.cuh"
 #include "csrc/kernels/nvidia/machete/cutlass_extensions/epilogue/scaled_mm_epilogues_c3x.hpp"
 #include "csrc/kernels/nvidia/machete/cutlass_extensions/torch_utils.hpp"
-#include "machete_collective_builder.cuh"
-#include "machete_prepacked_layout.cuh"
-#include "machete_interleaving_utils.cuh"
+#include "csrc/kernels/nvidia/machete/cutlass_extensions/vllm_numeric_conversion.cuh"
+#include "csrc/kernels/nvidia/machete/machete_collective_builder.cuh"
+#include "csrc/kernels/nvidia/machete/machete_interleaving_utils.cuh"
+#include "csrc/kernels/nvidia/machete/machete_prepacked_layout.cuh"
 
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "csrc/utils/nvidia/string_utils.h"
@@ -60,17 +60,14 @@ using namespace cute;
 //   register. Since the primary use case we want to support is Y = XW^t where
 //   W is quantized, in this situation or right-hand operand is quantized so
 //   we compute the transpose to move it to the left-hand side.
-template <typename ElementA_, typename ElementB_, typename ElementD_,
-          typename AccumulatorT, typename GroupScaleT, typename GroupZeroT,
-          typename ChannelScaleT, typename TokenScaleT, class KernelSchedule,
+template <typename ElementA_, typename ElementB_, typename ElementD_, typename AccumulatorT, typename GroupScaleT,
+          typename GroupZeroT, typename ChannelScaleT, typename TokenScaleT, class KernelSchedule,
           typename ScheduleConfig>
 struct MacheteKernelTemplate {
   static constexpr bool with_C = false;  // not ever used
   static constexpr bool with_group_scales = !std::is_same_v<GroupScaleT, void>;
-  static constexpr bool with_group_zeropoints =
-      !std::is_same_v<GroupZeroT, void>;
-  static constexpr bool with_channel_scales =
-      !std::is_same_v<ChannelScaleT, void>;
+  static constexpr bool with_group_zeropoints = !std::is_same_v<GroupZeroT, void>;
+  static constexpr bool with_channel_scales = !std::is_same_v<ChannelScaleT, void>;
   static constexpr bool with_token_scales = !std::is_same_v<TokenScaleT, void>;
 
   using MmaType = ElementA_;
@@ -81,21 +78,15 @@ struct MacheteKernelTemplate {
   using ElementAccumulator = AccumulatorT;
   using ElementCompute = AccumulatorT;  // For Epilogue
   // Use dummy values when we don't have scales or zeropoints
-  using ElementZGroup =
-      cute::conditional_t<with_group_zeropoints, GroupZeroT, MmaType>;
-  using ElementSGroup =
-      cute::conditional_t<with_group_scales, GroupScaleT, MmaType>;
-  using ElementConvertGroup =
-      cute::conditional_t<with_group_scales, GroupScaleT, MmaType>;
-  using ElementSChannel =
-      cute::conditional_t<with_channel_scales, ChannelScaleT, AccumulatorT>;
-  using ElementSToken =
-      cute::conditional_t<with_token_scales, TokenScaleT, AccumulatorT>;
+  using ElementZGroup = cute::conditional_t<with_group_zeropoints, GroupZeroT, MmaType>;
+  using ElementSGroup = cute::conditional_t<with_group_scales, GroupScaleT, MmaType>;
+  using ElementConvertGroup = cute::conditional_t<with_group_scales, GroupScaleT, MmaType>;
+  using ElementSChannel = cute::conditional_t<with_channel_scales, ChannelScaleT, AccumulatorT>;
+  using ElementSToken = cute::conditional_t<with_token_scales, TokenScaleT, AccumulatorT>;
 
   using BTypeTuple = cute::conditional_t<
       with_group_scales,
-      cute::conditional_t<with_group_zeropoints,
-                          cute::tuple<ElementB, ElementSGroup, ElementZGroup>,
+      cute::conditional_t<with_group_zeropoints, cute::tuple<ElementB, ElementSGroup, ElementZGroup>,
                           cute::tuple<ElementB, ElementSGroup>>,
       ElementB>;
 
@@ -113,79 +104,59 @@ struct MacheteKernelTemplate {
   using StrideSGroup = cutlass::detail::TagToStrideA_t<LayoutScale>;
   using StrideZGroup = StrideSGroup;
 
-  using LayoutA_Transpose =
-      typename cutlass::layout::LayoutTranspose<LayoutA>::type;
-  using LayoutC_Transpose =
-      typename cutlass::layout::LayoutTranspose<LayoutC>::type;
-  using LayoutD_Transpose =
-      typename cutlass::layout::LayoutTranspose<LayoutD>::type;
+  using LayoutA_Transpose = typename cutlass::layout::LayoutTranspose<LayoutA>::type;
+  using LayoutC_Transpose = typename cutlass::layout::LayoutTranspose<LayoutC>::type;
+  using LayoutD_Transpose = typename cutlass::layout::LayoutTranspose<LayoutD>::type;
 
   using ArchTag = cutlass::arch::Sm90;
   using OperatorClass = cutlass::arch::OpClassTensorOp;
 
-  using PrepackedLayoutB =
-      PrepackedLayoutBTemplate<ElementA_, ElementB_, ElementConvertGroup,
-                               AccumulatorT, LayoutA_Transpose, KernelSchedule>;
+  using PrepackedLayoutB = PrepackedLayoutBTemplate<ElementA_, ElementB_, ElementConvertGroup, AccumulatorT,
+                                                    LayoutA_Transpose, KernelSchedule>;
 
-  static int constexpr TileShapeK =
-      128 * 8 / cutlass::sizeof_bits<MmaType>::value;
+  static int constexpr TileShapeK = 128 * 8 / cutlass::sizeof_bits<MmaType>::value;
   static int constexpr AlignmentA = 128 / cutlass::sizeof_bits_v<ElementA>;
   static int constexpr AlignmentB = 128 / cutlass::sizeof_bits_v<ElementB>;
-  static int constexpr AlignmentC =
-      (with_C) ? 128 / cutlass::sizeof_bits_v<ElementC> : 0;
+  static int constexpr AlignmentC = (with_C) ? 128 / cutlass::sizeof_bits_v<ElementC> : 0;
   static int constexpr AlignmentD = 128 / cutlass::sizeof_bits_v<ElementD>;
 
-  using TileShape = decltype(append(typename ScheduleConfig::TileShapeNM{},
-                                    cute::Int<TileShapeK>{}));
+  using TileShape = decltype(append(typename ScheduleConfig::TileShapeNM{}, cute::Int<TileShapeK>{}));
   using ClusterShape = typename ScheduleConfig::ClusterShape;
   using EpilogueSchedule = typename ScheduleConfig::EpilogueSchedule;
   using EpilogueTileType = typename ScheduleConfig::EpilogueTileType;
   using TileScheduler = typename ScheduleConfig::TileScheduler;
 
-  static_assert(
-      (!with_channel_scales && !with_token_scales) ||
-          ((with_channel_scales && with_token_scales) &&
-           std::is_same_v<ElementSChannel, ElementSToken>),
-      "Currently token and channel scales (if present) must be the same type");
+  static_assert((!with_channel_scales && !with_token_scales) ||
+                    ((with_channel_scales && with_token_scales) && std::is_same_v<ElementSChannel, ElementSToken>),
+                "Currently token and channel scales (if present) must be the same type");
 
   // Currently only supports float scales
-  using ChTokScalesEpilogue =
-      typename vllm::c3x::ScaledEpilogue<ElementAccumulator, ElementD,
-                                         TileShape>;
+  using ChTokScalesEpilogue = typename vllm::c3x::ScaledEpilogue<ElementAccumulator, ElementD, TileShape>;
   static_assert((with_channel_scales || with_token_scales) ||
-                    (std::is_same_v<ElementSChannel, float> &&
-                     std::is_same_v<ElementSToken, float>),
+                    (std::is_same_v<ElementSChannel, float> && std::is_same_v<ElementSToken, float>),
                 "Currently token and channel scales (if present) must be float "
                 "(and if one is present the other must be too)");
 
-  using StoreEpilogueCompute = typename cutlass::epilogue::fusion::Sm90EVT<
-      cutlass::epilogue::fusion::Sm90AccFetch>;
+  using StoreEpilogueCompute = typename cutlass::epilogue::fusion::Sm90EVT<cutlass::epilogue::fusion::Sm90AccFetch>;
 
-  using EVTCompute =
-      std::conditional_t<with_channel_scales || with_token_scales,
-                         typename ChTokScalesEpilogue::EVTCompute,
-                         StoreEpilogueCompute>;
+  using EVTCompute = std::conditional_t<with_channel_scales || with_token_scales,
+                                        typename ChTokScalesEpilogue::EVTCompute, StoreEpilogueCompute>;
 
   // EVTCompute
-  using CollectiveEpilogue =
-      typename cutlass::epilogue::collective::CollectiveBuilder<
-          ArchTag, OperatorClass, TileShape, ClusterShape, EpilogueTileType,
-          ElementAccumulator, ElementSChannel, ElementC, LayoutC_Transpose,
-          AlignmentC, ElementD, LayoutD_Transpose, AlignmentD, EpilogueSchedule,
-          EVTCompute>::CollectiveOp;
+  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+      ArchTag, OperatorClass, TileShape, ClusterShape, EpilogueTileType, ElementAccumulator, ElementSChannel, ElementC,
+      LayoutC_Transpose, AlignmentC, ElementD, LayoutD_Transpose, AlignmentD, EpilogueSchedule,
+      EVTCompute>::CollectiveOp;
 
-  using CollectiveMainloop =
-      typename cutlass::gemm::collective::VLLMCollectiveBuilder<
-          cutlass::gemm::collective::MacheteKernelTag, ArchTag, OperatorClass,
-          BTypeTuple, PrepackedLayoutB, AlignmentB, ElementA, LayoutA_Transpose,
-          AlignmentA, ElementAccumulator, TileShape, ClusterShape,
-          cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
-              sizeof(typename CollectiveEpilogue::SharedStorage))>,
-          KernelSchedule>::CollectiveOp;
+  using CollectiveMainloop = typename cutlass::gemm::collective::VLLMCollectiveBuilder<
+      cutlass::gemm::collective::MacheteKernelTag, ArchTag, OperatorClass, BTypeTuple, PrepackedLayoutB, AlignmentB,
+      ElementA, LayoutA_Transpose, AlignmentA, ElementAccumulator, TileShape, ClusterShape,
+      cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
+          sizeof(typename CollectiveEpilogue::SharedStorage))>,
+      KernelSchedule>::CollectiveOp;
 
-  using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
-      Shape<int, int, int, int>,  // Indicates ProblemShape
-      CollectiveMainloop, CollectiveEpilogue, TileScheduler>;
+  using GemmKernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>,  // Indicates ProblemShape
+                                                          CollectiveMainloop, CollectiveEpilogue, TileScheduler>;
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
 
   // stride_B is unused (since B is prepacked), but still required by cutlass
@@ -196,8 +167,7 @@ struct MacheteKernelTemplate {
   using EpilogueArguments = typename GemmKernel::EpilogueArguments;
 
   static Arguments create_arguments(
-      cudaStream_t stream,
-      int M, int N, int K,
+      cudaStream_t stream, int M, int N, int K,
       // torch::Tensor const& A,  // MxK matrix
       const void* Aptr, const std::vector<size_t>& A_shape,
       // torch::Tensor const& B,  // KxN prepacked matrix
@@ -212,8 +182,7 @@ struct MacheteKernelTemplate {
       // std::optional<torch::Tensor> const& maybe_ch_scales,   // len N vector
       std::optional<void*> const& maybe_ch_scales_ptr, std::optional<int64_t> maybe_ch_scales_numel,
       // std::optional<torch::Tensor> const& maybe_tok_scales)  // len M vector
-      std::optional<void*> const& maybe_tok_scales_ptr, std::optional<int64_t> maybe_tok_scales_numel)
-  {
+      std::optional<void*> const& maybe_tok_scales_ptr, std::optional<int64_t> maybe_tok_scales_numel) {
     static_assert(!with_group_zeropoints || with_group_scales);
 
     // auto layout_A = make_cute_layout<StrideA>(A, "A");
@@ -249,15 +218,15 @@ struct MacheteKernelTemplate {
     if constexpr (with_group_zeropoints) {
       KLLM_KERNEL_CHECK(Z_group_ptr && layout_Z_group);
       KLLM_KERNEL_CHECK((size<0>(*layout_Z_group) == scale_k && size<1>(*layout_Z_group) == N));
-      KLLM_KERNEL_CHECK_WITH_INFO(layout_S_group && *layout_Z_group == *layout_S_group, "Scales and zeros must have the same layout");
+      KLLM_KERNEL_CHECK_WITH_INFO(layout_S_group && *layout_Z_group == *layout_S_group,
+                                  "Scales and zeros must have the same layout");
     } else {
       KLLM_KERNEL_CHECK_WITH_INFO(!Z_group_ptr, "Zeropoints not supported");
     }
 
     if constexpr (with_channel_scales || with_token_scales) {
-      KLLM_KERNEL_CHECK(
-          (*maybe_ch_scales_numel == N || *maybe_ch_scales_numel == 1) &&
-          (*maybe_tok_scales_numel == M || *maybe_tok_scales_numel == 1));
+      KLLM_KERNEL_CHECK((*maybe_ch_scales_numel == N || *maybe_ch_scales_numel == 1) &&
+                        (*maybe_tok_scales_numel == M || *maybe_tok_scales_numel == 1));
     }
 
     // Transpose A and D
@@ -271,47 +240,41 @@ struct MacheteKernelTemplate {
     EpilogueArguments epilogue_arguments{};
 
     if constexpr (with_channel_scales || with_token_scales) {
-      epilogue_arguments = EpilogueArguments{
-                                ChTokScalesEpilogue::prepare_args(*maybe_ch_scales_ptr, *maybe_ch_scales_numel, *maybe_tok_scales_ptr, *maybe_tok_scales_numel),
-                                nullptr, {}, D_ptr, stride_Dt};
+      epilogue_arguments =
+          EpilogueArguments{ChTokScalesEpilogue::prepare_args(*maybe_ch_scales_ptr, *maybe_ch_scales_numel,
+                                                              *maybe_tok_scales_ptr, *maybe_tok_scales_numel),
+                            nullptr,
+                            {},
+                            D_ptr,
+                            stride_Dt};
     } else {
       epilogue_arguments = EpilogueArguments{{}, nullptr, {}, D_ptr, stride_Dt};
     }
 
     if constexpr (with_group_scales && with_group_zeropoints) {
       auto stride_S_group = permute_layout<1, 0, 2>(*layout_S_group).stride();
-      mainloop_arguments = MainloopArguments{
-                                        B_ptr,       _StrideB{},     A_ptr,      stride_At,
-                                        S_group_ptr, stride_S_group, group_size, Z_group_ptr};
+      mainloop_arguments =
+          MainloopArguments{B_ptr, _StrideB{}, A_ptr, stride_At, S_group_ptr, stride_S_group, group_size, Z_group_ptr};
     } else if constexpr (with_group_scales) {
       auto stride_S_group = permute_layout<1, 0, 2>(*layout_S_group).stride();
-      mainloop_arguments = MainloopArguments{
-                                        B_ptr,       _StrideB{},     A_ptr,     stride_At,
-                                        S_group_ptr, stride_S_group, group_size};
+      mainloop_arguments =
+          MainloopArguments{B_ptr, _StrideB{}, A_ptr, stride_At, S_group_ptr, stride_S_group, group_size};
     } else {
       mainloop_arguments = MainloopArguments{B_ptr, _StrideB{}, A_ptr, stride_At};
     }
 
-    return Arguments{cutlass::gemm::GemmUniversalMode::kGemm,
-                     {N, M, K, 1},
-                     mainloop_arguments,
-                     epilogue_arguments};
+    return Arguments{cutlass::gemm::GemmUniversalMode::kGemm, {N, M, K, 1}, mainloop_arguments, epilogue_arguments};
   };
 
-  static size_t get_workspace_size(Arguments const& args) {
-    return Gemm::get_workspace_size(args);
-  }
+  static size_t get_workspace_size(Arguments const& args) { return Gemm::get_workspace_size(args); }
 
-  static bool can_implement(Arguments const& args) {
-    return Gemm::can_implement(args) == cutlass::Status::kSuccess;
-  }
+  static bool can_implement(Arguments const& args) { return Gemm::can_implement(args) == cutlass::Status::kSuccess; }
 
   static void run(Arguments const& args, void* workspace, cudaStream_t stream) {
     Gemm gemm_op;
 
     cutlass::Status status = gemm_op.initialize(args, workspace, stream);
-    KLLM_KERNEL_CHECK_WITH_INFO(status == cutlass::Status::kSuccess,
-                "Machete kernel failed to initialize workspace");
+    KLLM_KERNEL_CHECK_WITH_INFO(status == cutlass::Status::kSuccess, "Machete kernel failed to initialize workspace");
 
     status = gemm_op.run(stream);
     KLLM_KERNEL_CHECK_WITH_INFO(status == cutlass::Status::kSuccess, "Machete kernel failed");

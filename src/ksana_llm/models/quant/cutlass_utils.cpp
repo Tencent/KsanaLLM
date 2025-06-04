@@ -75,8 +75,8 @@ torch::Tensor CutlassUtils::CutlassPreprocessWeightsForMixedGemmWarpper(torch::T
                                          reinterpret_cast<int8_t*>(row_major_quantized_weight.data_ptr()),
                                          reinterpret_cast<const int32_t*>(row_permutation_tensor.data_ptr()),
                                          row_permutation.size(), {num_experts, num_rows, num_cols}, quant_type, false,
-                                         context_->GetComputeStreams()[rank_].Get());
-  StreamSynchronize(context_->GetComputeStreams()[rank_]);
+                                         context_->GetMemoryManageStreams()[rank_].Get());
+  StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
   return processed_tensor;
 }
 

@@ -1,30 +1,42 @@
 /*
- * Adapted from https://github.com/vllm-project/vllm
+ * Copyright 2025 vLLM Team
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Adapted from
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/65334ef3b9e4fd32ebc5c4e512debc25d5025488/csrc/core/scalar_type.hpp
  */
 
 #pragma once
 
-#include <cstdint>
-#include <string>
 #include <variant>
+
+#include "csrc/utils/nvidia/cuda_utils.h"
+#include "csrc/utils/nvidia/string_utils.h"
+
+using namespace llm_kernels::utils;
 
 namespace llm_kernels {
 namespace nvidia {
-
-namespace marlin {
-namespace scalar_type {
+namespace vllm_dtype {
 
 //
 //  ScalarType can represent a wide range of floating point and integer types,
 //  in particular it can be used to represent sub-byte data types (something
 //  that torch.dtype currently does not support).
 //
-//  ScalarTypeTorch is a subclass of ScalarType that is compatible with
-//  TORCH_LIBRARY, making it accessible from Python as well meaning this class
-//  can be used as a argument for custom operators, helping to simplify these
-//  interfaces.
-//
-//  The type definitions on the Python side can be found in: vllm/_core_ext.pyi
+//  The type definitions on the Python side can be found in: vllm/scalar_type.py
 //  these type definitions should be kept up to date with any Python API changes
 //  here.
 //
@@ -57,11 +69,17 @@ class ScalarType {
 
   // IEEE 754 compliant floating point type
   static constexpr ScalarType float_IEEE754(uint8_t exponent, uint8_t mantissa) {
+    KLLM_KERNEL_CHECK(mantissa > 0 && exponent > 0);
     return ScalarType(exponent, mantissa, true, 0, false, NAN_IEEE_754);
   }
 
   // IEEE 754 non-compliant floating point type
   static constexpr ScalarType float_(uint8_t exponent, uint8_t mantissa, bool finite_values_only, NanRepr nan_repr) {
+    KLLM_KERNEL_CHECK_WITH_INFO(nan_repr < NAN_REPR_ID_MAX, "Invalid NanRepr");
+    KLLM_KERNEL_CHECK(mantissa > 0 && exponent > 0);
+    KLLM_KERNEL_CHECK_WITH_INFO(nan_repr != NAN_IEEE_754,
+                                "use `float_IEEE754` constructor for floating point types that "
+                                "follow IEEE 754 conventions");
     return ScalarType(exponent, mantissa, true, 0, finite_values_only, nan_repr);
   }
 
@@ -120,7 +138,7 @@ class ScalarType {
   //  c++17 template specialization this is not needed once we migrate to
   //  c++20 and can pass literal classes as template parameters
   constexpr Id id() const {
-    static_assert(id_size_bits() <= sizeof(Id) * 8, "ScalarType id is too large to be stored");
+    static_assert(id_size_bits() <= static_cast<int>(sizeof(Id) * 8), "ScalarType id is too large to be stored");
 
     auto or_and_advance = [](std::pair<Id, uint32_t> result, auto member) -> std::pair<Id, uint32_t> {
       auto [id, bit_offset] = result;
@@ -160,6 +178,8 @@ class ScalarType {
 
  private:
   double _floating_point_max() const {
+    KLLM_KERNEL_CHECK_WITH_INFO(mantissa <= 52 && exponent <= 11, "Cannot represent max/min as a double for type ");
+
     uint64_t max_mantissa = (uint64_t(1) << mantissa) - 1;
     if (nan_repr == NAN_EXTD_RANGE_MAX_MIN) {
       max_mantissa -= 1;
@@ -167,6 +187,7 @@ class ScalarType {
 
     uint64_t max_exponent = (uint64_t(1) << exponent) - 2;
     if (nan_repr == NAN_EXTD_RANGE_MAX_MIN || nan_repr == NAN_NONE) {
+      KLLM_KERNEL_CHECK_WITH_INFO(exponent < 11, "Cannot represent max/min as a double for type ");
       max_exponent += 1;
     }
 
@@ -193,12 +214,15 @@ class ScalarType {
     if (is_floating_point()) {
       return {_floating_point_max()};
     } else {
+      KLLM_KERNEL_CHECK_WITH_INFO(size_bits() < 64 || (size_bits() == 64 && is_signed()),
+                                  "Cannot represent max as a int64_t");
       return {(int64_t(1) << mantissa) - 1};
     }
   }
 
   constexpr std::variant<int64_t, double> _raw_min() const {
     if (is_floating_point()) {
+      KLLM_KERNEL_CHECK_WITH_INFO(is_signed(), "We currently assume all floating point types are signed");
       constexpr uint64_t sign_bit_double = (uint64_t(1) << 63);
 
       double max = _floating_point_max();
@@ -206,6 +230,7 @@ class ScalarType {
       uint64_t min_raw = max_raw | sign_bit_double;
       return {*reinterpret_cast<double*>(&min_raw)};
     } else {
+      KLLM_KERNEL_CHECK_WITH_INFO(!is_signed() || size_bits() <= 64, "Cannot represent min as a int64_t");
       if (is_signed()) {
         // set the top bit to 1 (i.e. INT64_MIN) and the rest to 0
         // then perform an arithmetic shift right to set all the bits above
@@ -269,7 +294,7 @@ class ScalarType {
   }
 };
 
-using ScalarTypeId = int64_t;
+using ScalarTypeId = ScalarType::Id;
 
 // "rust style" names generally following:
 //   https://github.com/pytorch/pytorch/blob/6d9f74f0af54751311f0dd71f7e5c01a93260ab3/torch/csrc/api/include/torch/types.h#L60-L70
@@ -280,11 +305,13 @@ static inline constexpr auto kS8 = ScalarType::int_(8);
 static inline constexpr auto kU8 = ScalarType::uint(8);
 static inline constexpr auto kU8B128 = ScalarType::uint(8, 128);
 
+static inline constexpr auto kFE2M1f = ScalarType::float_(2, 1, true, ScalarType::NAN_NONE);
 static inline constexpr auto kFE3M2f = ScalarType::float_(3, 2, true, ScalarType::NAN_NONE);
 static inline constexpr auto kFE4M3fn = ScalarType::float_(4, 3, true, ScalarType::NAN_EXTD_RANGE_MAX_MIN);
 static inline constexpr auto kFE5M2 = ScalarType::float_IEEE754(5, 2);
 static inline constexpr auto kFE8M7 = ScalarType::float_IEEE754(8, 7);
 static inline constexpr auto kFE5M10 = ScalarType::float_IEEE754(5, 10);
+static inline constexpr auto kFE8M23 = ScalarType::float_IEEE754(8, 23);
 
 // Fixed width style names, generally following:
 //  https://github.com/pytorch/pytorch/blob/6d9f74f0af54751311f0dd71f7e5c01a93260ab3/torch/csrc/api/include/torch/types.h#L47-L57
@@ -295,6 +322,7 @@ static inline constexpr auto kInt8 = kS8;
 static inline constexpr auto kUint8 = kU8;
 static inline constexpr auto kUint8b128 = kU8B128;
 
+static inline constexpr auto kFloat4_e2m1f = kFE2M1f;
 static inline constexpr auto kFloat6_e3m2f = kFE3M2f;
 static inline constexpr auto kFloat8_e4m3fn = kFE4M3fn;
 static inline constexpr auto kFloat8_e5m2 = kFE5M2;
@@ -302,14 +330,13 @@ static inline constexpr auto kFloat16_e8m7 = kFE8M7;
 static inline constexpr auto kFloat16_e5m10 = kFE5M10;
 
 // colloquial names
+static inline constexpr auto kFloat = kFE8M23;
 static inline constexpr auto kHalf = kFE5M10;
 static inline constexpr auto kFloat16 = kHalf;
 static inline constexpr auto kBFloat16 = kFE8M7;
 
 static inline constexpr auto kFloat16Id = kFloat16.id();
 
-}  // namespace scalar_type
-}  // namespace marlin
-
+}  // namespace vllm_dtype
 }  // namespace nvidia
 }  // namespace llm_kernels

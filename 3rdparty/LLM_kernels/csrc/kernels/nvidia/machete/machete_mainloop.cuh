@@ -66,7 +66,7 @@
 #include "cutlass/detail/collective.hpp"
 // clang-format on
 
-#include "cutlass_extensions/cute_utils.cuh"
+#include "csrc/kernels/nvidia/machete/cutlass_extensions/cute_utils.cuh"
 
 namespace llm_kernels {
 namespace nvidia {
@@ -78,21 +78,18 @@ using namespace cutlass::gemm;
 using namespace cutlass::gemm::collective;
 using namespace cutlass::gemm::collective::detail;
 
-template <class ElementATuple_, class GmemLayoutA, int AlignmentA,
-          class ElementB_, class GmemLayoutB, int AlignmentB,
-          class ElementAccumulator_, class TileShape_MNK,
-          class ClusterShape_MNK, class StageCountType,
+template <class ElementATuple_, class GmemLayoutA, int AlignmentA, class ElementB_, class GmemLayoutB, int AlignmentB,
+          class ElementAccumulator_, class TileShape_MNK, class ClusterShape_MNK, class StageCountType,
           class KernelScheduleType>
 struct MacheteCollectiveMma {
   using Schedule = KernelScheduleType;
-  static_assert(
-      cute::is_same_v<Schedule, KernelTmaWarpSpecialized> ||
-          cute::is_same_v<Schedule, KernelTmaWarpSpecialized> ||
-          cute::is_same_v<Schedule, KernelTmaWarpSpecializedPingpong> ||
-          cute::is_same_v<Schedule, KernelTmaWarpSpecializedPingpong> ||
-          cute::is_same_v<Schedule, KernelTmaWarpSpecializedCooperative> ||
-          cute::is_same_v<Schedule, KernelTmaWarpSpecializedCooperative>,
-      "KernelSchedule must be one of the warp specialized policies");
+  static_assert(cute::is_same_v<Schedule, KernelTmaWarpSpecialized> ||
+                    cute::is_same_v<Schedule, KernelTmaWarpSpecialized> ||
+                    cute::is_same_v<Schedule, KernelTmaWarpSpecializedPingpong> ||
+                    cute::is_same_v<Schedule, KernelTmaWarpSpecializedPingpong> ||
+                    cute::is_same_v<Schedule, KernelTmaWarpSpecializedCooperative> ||
+                    cute::is_same_v<Schedule, KernelTmaWarpSpecializedCooperative>,
+                "KernelSchedule must be one of the warp specialized policies");
 
  public:
   static constexpr bool ALayoutIsPrepacked = true;
@@ -100,9 +97,8 @@ struct MacheteCollectiveMma {
   // Prepacked block shape (N is M in the transposed problem)
   using PPBlockShape_MK = typename GmemLayoutA::PPBlockShape_NK;
   // Prepacked blocks per dim for a single MMA tile
-  using PPBlocksPerTile_MK = decltype(make_shape(
-      size<0>(TileShape_MNK{}) / size<0>(PPBlockShape_MK{}),
-      size<2>(TileShape_MNK{}) / size<1>(PPBlockShape_MK{})));
+  using PPBlocksPerTile_MK = decltype(make_shape(size<0>(TileShape_MNK{}) / size<0>(PPBlockShape_MK{}),
+                                                 size<2>(TileShape_MNK{}) / size<1>(PPBlockShape_MK{})));
 
   using IlvdBlkLayout = typename GmemLayoutA::IlvdBlkLayout;
 
@@ -121,24 +117,20 @@ struct MacheteCollectiveMma {
   using ElementAccumulator = ElementAccumulator_;
   using ElementMma = ElementB;
   using ElementATuple =
-      cute::conditional_t<!cute::is_tuple<ElementATuple_>::value,
-                          cute::tuple<ElementA>, ElementATuple_>;
+      cute::conditional_t<!cute::is_tuple<ElementATuple_>::value, cute::tuple<ElementA>, ElementATuple_>;
 
-  static constexpr cute::GMMA::Major GmmaMajorA =
-      gmma_rs_tag_to_major_A<layout::RowMajor>();
-  static constexpr cute::GMMA::Major GmmaMajorB =
-      gmma_rs_tag_to_major_B<GmemLayoutB>();
+  static constexpr cute::GMMA::Major GmmaMajorA = gmma_rs_tag_to_major_A<layout::RowMajor>();
+  static constexpr cute::GMMA::Major GmmaMajorB = gmma_rs_tag_to_major_B<GmemLayoutB>();
 
   // For coop schedules we have two warp groups cooperatively issuing wgmma
   // instructions so we use 2 atoms along the M dim (one for each warpgroup)
-  using AtomLayoutMNK = cute::conditional_t<
-      cute::is_same_v<KernelScheduleType, KernelTmaWarpSpecializedCooperative>,
-      Layout<Shape<_2, _1, _1>>, Layout<Shape<_1, _1, _1>>>;
+  using AtomLayoutMNK = cute::conditional_t<cute::is_same_v<KernelScheduleType, KernelTmaWarpSpecializedCooperative>,
+                                            Layout<Shape<_2, _1, _1>>, Layout<Shape<_1, _1, _1>>>;
 
-  using TiledMma = decltype(cute::make_tiled_mma(
-      cute::GMMA::rs_op_selector<ElementMma, ElementMma, ElementAccumulator,
-                                 TileShape_MNK, GMMA::Major::K, GmmaMajorB>(),
-      AtomLayoutMNK{}));
+  using TiledMma =
+      decltype(cute::make_tiled_mma(cute::GMMA::rs_op_selector<ElementMma, ElementMma, ElementAccumulator,
+                                                               TileShape_MNK, GMMA::Major::K, GmmaMajorB>(),
+                                    AtomLayoutMNK{}));
 
  private:
   //
@@ -161,17 +153,14 @@ struct MacheteCollectiveMma {
   using ElementScale = deduce_mixed_width_dtype_t<1, ElementATuple_>;
   using ElementZero = deduce_mixed_width_dtype_t<2, ElementATuple_>;
 
-  static constexpr bool IsANarrow = cutlass::sizeof_bits<ElementA>::value <
-                                    cutlass::sizeof_bits<ElementB>::value;
+  static constexpr bool IsANarrow = cutlass::sizeof_bits<ElementA>::value < cutlass::sizeof_bits<ElementB>::value;
   static_assert(IsANarrow,
                 "A must be the narrow one since its the one that flows through "
                 "registers.");
 
  public:
-  static constexpr int PipelineStages =
-      compute_stage_count_or_override_single_affine_transformed_input<
-          sm90_smem_capacity_bytes, ElementA, ElementB, ElementScale,
-          ElementZero, TileShape_MNK>(StageCountType{});
+  static constexpr int PipelineStages = compute_stage_count_or_override_single_affine_transformed_input<
+      sm90_smem_capacity_bytes, ElementA, ElementB, ElementScale, ElementZero, TileShape_MNK>(StageCountType{});
 
   struct DispatchPolicy {
     constexpr static int Stages = PipelineStages;
@@ -179,32 +168,24 @@ struct MacheteCollectiveMma {
     using Schedule = KernelScheduleType;
   };
 
-  using GmemTiledCopyA =
-      decltype(sm90_cluster_shape_to_tma_atom(shape<1>(ClusterShape_MNK{})));
-  using GmemTiledCopyB =
-      decltype(sm90_cluster_shape_to_tma_atom(shape<0>(ClusterShape_MNK{})));
+  using GmemTiledCopyA = decltype(sm90_cluster_shape_to_tma_atom(shape<1>(ClusterShape_MNK{})));
+  using GmemTiledCopyB = decltype(sm90_cluster_shape_to_tma_atom(shape<0>(ClusterShape_MNK{})));
 
   // ((T, V), (BlocksM, BlocksK), pipe) -> offset
   using SmemLayoutA = decltype(GmemLayoutA::TVbNbKL_to_offset(
-      make_shape(size<0>(TileShape_MNK{}), size<2>(TileShape_MNK{}),
-                 Int<DispatchPolicy::Stages>{})));
+      make_shape(size<0>(TileShape_MNK{}), size<2>(TileShape_MNK{}), Int<DispatchPolicy::Stages>{})));
 
   using SmemLayoutACopy = decltype(GmemLayoutA::TVbNbKL_to_offset_copy(
-      make_shape(size<0>(TileShape_MNK{}), size<2>(TileShape_MNK{}),
-                 Int<DispatchPolicy::Stages>{})));
+      make_shape(size<0>(TileShape_MNK{}), size<2>(TileShape_MNK{}), Int<DispatchPolicy::Stages>{})));
 
   using SmemLayoutAtomARowMajor =
-      decltype(rs_smem_selector<GmmaMajorA, ElementA,
-                                decltype(cute::get<0>(TileShape_MNK{})),
+      decltype(rs_smem_selector<GmmaMajorA, ElementA, decltype(cute::get<0>(TileShape_MNK{})),
                                 decltype(cute::get<2>(TileShape_MNK{}))>());
 
-  using SmemLayoutAtomScale = Layout<
-      Shape<decltype(cute::shape<0>(SmemLayoutAtomARowMajor{})), cute::Int<1>>>;
+  using SmemLayoutAtomScale = Layout<Shape<decltype(cute::shape<0>(SmemLayoutAtomARowMajor{})), cute::Int<1>>>;
 
-  using SmemLayoutAtomB =
-      decltype(rs_smem_selector<GmmaMajorB, ElementB,
-                                decltype(cute::get<1>(TileShape_MNK{})),
-                                decltype(cute::get<2>(TileShape_MNK{}))>());
+  using SmemLayoutAtomB = decltype(rs_smem_selector<GmmaMajorB, ElementB, decltype(cute::get<1>(TileShape_MNK{})),
+                                                    decltype(cute::get<2>(TileShape_MNK{}))>());
 
   using SmemCopyAtomA = Copy_Atom<cute::DefaultCopy, ElementA>;
   using SmemCopyAtomB = void;
@@ -214,20 +195,14 @@ struct MacheteCollectiveMma {
   //
   static_assert(is_static<TileShape_MNK>::value);
   static_assert(is_static<ClusterShape_MNK>::value);
-  static_assert(is_aligned<ElementA, AlignmentA, ElementB, AlignmentB,
-                           tma_alignment_bytes>(),
+  static_assert(is_aligned<ElementA, AlignmentA, ElementB, AlignmentB, tma_alignment_bytes>(),
                 "Should meet TMA alignment requirement\n");
 #ifndef CUTLASS_SM90_COLLECTIVE_BUILDER_SUPPORTED
-  static_assert(cutlass::detail::dependent_false<ElementA>,
-                "Unsupported Toolkit for SM90 Collective Builder\n");
+  static_assert(cutlass::detail::dependent_false<ElementA>, "Unsupported Toolkit for SM90 Collective Builder\n");
 #endif
 
  private:
-  enum class ConversionMode {
-    DirectConvert,
-    ConvertAndScale,
-    ConvertAndScaleWithZero
-  };
+  enum class ConversionMode { DirectConvert, ConvertAndScale, ConvertAndScaleWithZero };
 
  public:
   //
@@ -237,25 +212,20 @@ struct MacheteCollectiveMma {
 
   // For cases where we can't have a void type, we can use this to allow the
   // code to compile when the scale / zero is void.
-  using NonVoidElementScale =
-      cute::conditional_t<cute::is_void_v<ElementScale>, float, ElementScale>;
-  using NonVoidElementZero =
-      cute::conditional_t<cute::is_void_v<ElementZero>, float, ElementZero>;
+  using NonVoidElementScale = cute::conditional_t<cute::is_void_v<ElementScale>, float, ElementScale>;
+  using NonVoidElementZero = cute::conditional_t<cute::is_void_v<ElementZero>, float, ElementZero>;
 
   // These are always MN major
   using StrideScale = cute::Stride<cute::Int<1>, int64_t, int64_t>;
   // For cases where we can't have a void scale, we can use this to allow the
   // code to compile when the scale is void.
   using NonVoidStrideScale =
-      cute::conditional_t<cute::is_void_v<StrideScale>,
-                          cute::Stride<_1, int64_t, int64_t>, StrideScale>;
+      cute::conditional_t<cute::is_void_v<StrideScale>, cute::Stride<_1, int64_t, int64_t>, StrideScale>;
 
-  static_assert((cutlass::gemm::detail::is_k_major<StrideA>()),
-                "The transformed matrix (A) must be K-major.");
+  static_assert((cutlass::gemm::detail::is_k_major<StrideA>()), "The transformed matrix (A) must be K-major.");
 
   static_assert((sizeof(ElementB) == 2) ||
-                    (cutlass::gemm::detail::is_k_major<StrideA>() &&
-                     cutlass::gemm::detail::is_k_major<StrideB>()),
+                    (cutlass::gemm::detail::is_k_major<StrideA>() && cutlass::gemm::detail::is_k_major<StrideB>()),
                 "The unscaled element (matrix B) must be 2 bytes OR both "
                 "inputs must be K-major");
 
@@ -275,19 +245,14 @@ struct MacheteCollectiveMma {
   // rounding by TMA.
   static constexpr bool ConvertF32toTF32A = cute::is_same_v<float, ElementA>;
   static constexpr bool ConvertF32toTF32B = cute::is_same_v<float, ElementB>;
-  using InternalElementA =
-      cute::conditional_t<ConvertF32toTF32A, tfloat32_t,
-                          uint_bit_t<sizeof_bits_v<ElementA>>>;
-  using InternalElementB =
-      cute::conditional_t<ConvertF32toTF32B, tfloat32_t,
-                          uint_bit_t<sizeof_bits_v<ElementB>>>;
+  using InternalElementA = cute::conditional_t<ConvertF32toTF32A, tfloat32_t, uint_bit_t<sizeof_bits_v<ElementA>>>;
+  using InternalElementB = cute::conditional_t<ConvertF32toTF32B, tfloat32_t, uint_bit_t<sizeof_bits_v<ElementB>>>;
 
   using TransformA = cute::identity;
   using TransformB = cute::identity;
 
   static constexpr int IsSubbyteA = cute::sizeof_bits_v<InternalElementA> < 8;
-  using TmaElementA =
-      cute::conditional_t<IsSubbyteA, uint8_t, InternalElementA>;
+  using TmaElementA = cute::conditional_t<IsSubbyteA, uint8_t, InternalElementA>;
 
   using MainloopPipeline = cutlass::PipelineTmaAsync<DispatchPolicy::Stages>;
   using PipelineState = cutlass::PipelineState<DispatchPolicy::Stages>;
@@ -297,18 +262,15 @@ struct MacheteCollectiveMma {
   // One threads per CTA are producers (1 for operand tile)
   static constexpr int NumProducerThreadEvents = 1;
 
-  using ScaleTileShape = decltype(make_shape(shape<0>(TileShape{}),
-                                             shape<1>(SmemLayoutAtomScale{})));
+  using ScaleTileShape = decltype(make_shape(shape<0>(TileShape{}), shape<1>(SmemLayoutAtomScale{})));
 
-  static_assert(cute::rank(SmemLayoutAtomB{}) == 2,
-                "SmemLayoutAtom must be rank 2 (M/N, K)");
+  static_assert(cute::rank(SmemLayoutAtomB{}) == 2, "SmemLayoutAtom must be rank 2 (M/N, K)");
   static_assert((size<1>(TileShape{}) % size<0>(SmemLayoutAtomB{})) == 0,
                 "SmemLayoutAtom must evenly divide tile shape.");
   static_assert((size<2>(TileShape{}) % size<1>(SmemLayoutAtomB{})) == 0,
                 "SmemLayoutAtom must evenly divide tile shape.");
 
-  static_assert(rank(SmemLayoutAtomScale{}) == 2,
-                "SmemLayoutAtomScale must be rank 2");
+  static_assert(rank(SmemLayoutAtomScale{}) == 2, "SmemLayoutAtomScale must be rank 2");
   static_assert((size<0>(TileShape{}) % size<0>(SmemLayoutAtomScale{})) == 0,
                 "SmemLayoutAtomScale must equal the tile shape.");
   static_assert((size<2>(TileShape{}) % size<1>(SmemLayoutAtomScale{})) == 0,
@@ -316,32 +278,23 @@ struct MacheteCollectiveMma {
 
   // Tile along modes in a way that maximizes the TMA box size
   using SmemLayoutB = decltype(tile_to_shape(
-      SmemLayoutAtomB{},
-      make_shape(shape<1>(TileShape{}), shape<2>(TileShape{}),
-                 Int<DispatchPolicy::Stages>{}),
-      conditional_t<::cutlass::gemm::detail::is_major<0, StrideB>(),
-                    Step<_2, _1, _3>, Step<_1, _2, _3>>{}));
+      SmemLayoutAtomB{}, make_shape(shape<1>(TileShape{}), shape<2>(TileShape{}), Int<DispatchPolicy::Stages>{}),
+      conditional_t<::cutlass::gemm::detail::is_major<0, StrideB>(), Step<_2, _1, _3>, Step<_1, _2, _3>>{}));
 
   // It is assumed that the scales and zero-points share the same smem layout
-  using SmemLayoutScale = decltype(tile_to_shape(
-      SmemLayoutAtomScale{},
-      make_shape(shape<0>(ScaleTileShape{}), shape<1>(ScaleTileShape{}),
-                 Int<PipelineStages>{})));
+  using SmemLayoutScale =
+      decltype(tile_to_shape(SmemLayoutAtomScale{}, make_shape(shape<0>(ScaleTileShape{}), shape<1>(ScaleTileShape{}),
+                                                               Int<PipelineStages>{})));
 
   // If A mn-layout and B mn-layout, transposing B matrix since WGMMA is k-major
   // only (e.g. tf32, fp32, fp8, int8).
   static constexpr bool IsLayoutAmnBmn =
-      cute::is_same_v<gemm::detail::StrideToLayoutTagA_t<StrideA>,
-                      layout::ColumnMajor> &&
-      cute::is_same_v<gemm::detail::StrideToLayoutTagB_t<StrideB>,
-                      layout::RowMajor>;
+      cute::is_same_v<gemm::detail::StrideToLayoutTagA_t<StrideA>, layout::ColumnMajor> &&
+      cute::is_same_v<gemm::detail::StrideToLayoutTagB_t<StrideB>, layout::RowMajor>;
 
-  static_assert(DispatchPolicy::Stages >= 2,
-                "Specialization requires Stages set to value 2 or more.");
-  static_assert(not cute::is_base_of<cute::GMMA::DescriptorIterator,
-                                     typename TiledMma::FrgTypeA>::value &&
-                    cute::is_base_of<cute::GMMA::DescriptorIterator,
-                                     typename TiledMma::FrgTypeB>::value,
+  static_assert(DispatchPolicy::Stages >= 2, "Specialization requires Stages set to value 2 or more.");
+  static_assert(not cute::is_base_of<cute::GMMA::DescriptorIterator, typename TiledMma::FrgTypeA>::value &&
+                    cute::is_base_of<cute::GMMA::DescriptorIterator, typename TiledMma::FrgTypeB>::value,
                 "MMA atom must source A from rmem and B operand from smem_desc "
                 "for this mainloop.");
   static_assert(cute::is_same_v<GmemTiledCopyA, SM90_TMA_LOAD> ||
@@ -352,19 +305,15 @@ struct MacheteCollectiveMma {
                 "GmemTiledCopy - invalid SM90 TMA copy atom specified.");
 
   using GmmaSmemLayoutB = decltype(tile_to_shape(
-      SmemLayoutAtomB{},
-      make_shape(shape<1>(TileShape{}), shape<2>(TileShape{}),
-                 Int<DispatchPolicy::Stages>{}),
-      conditional_t<::cutlass::gemm::detail::is_major<0, StrideB>(),
-                    Step<_2, _1, _3>, Step<_1, _2, _3>>{}));
+      SmemLayoutAtomB{}, make_shape(shape<1>(TileShape{}), shape<2>(TileShape{}), Int<DispatchPolicy::Stages>{}),
+      conditional_t<::cutlass::gemm::detail::is_major<0, StrideB>(), Step<_2, _1, _3>, Step<_1, _2, _3>>{}));
 
   // These two restrictions are related, so we place the assertions together.
   // To relax them, we need to handle loading more than 1 row of scales for
   // every main loop iteration. We must also handle updating the pipeline
   // transaction bytes on the fly. NOTE: Deleting this assertion without
   // required changes will cause the code to hang.
-  static_assert(size<1>(SmemLayoutAtomScale{}) == 1,
-                "size<1>(SmemLayoutAtomScale) must be 1.");
+  static_assert(size<1>(SmemLayoutAtomScale{}) == 1, "size<1>(SmemLayoutAtomScale) must be 1.");
 
  private:
   static constexpr ConversionMode get_conversion_mode() {
@@ -378,9 +327,8 @@ struct MacheteCollectiveMma {
   }
 
   static constexpr ConversionMode KernelConversionMode = get_conversion_mode();
-  static constexpr bool ModeHasScales =
-      KernelConversionMode == ConversionMode::ConvertAndScale ||
-      KernelConversionMode == ConversionMode::ConvertAndScaleWithZero;
+  static constexpr bool ModeHasScales = KernelConversionMode == ConversionMode::ConvertAndScale ||
+                                        KernelConversionMode == ConversionMode::ConvertAndScaleWithZero;
 
   // Same as upstream, should be kept the same when possible
   static constexpr auto elements_per_smem_scale() {
@@ -389,8 +337,7 @@ struct MacheteCollectiveMma {
     } else if constexpr (ModeHasScales) {
       return cute::cosize_v<SmemLayoutScale>;
     } else {
-      static_assert(cutlass::detail::dependent_false<KernelSchedule>,
-                    "Type not handled in scale smem allocation.");
+      static_assert(cutlass::detail::dependent_false<KernelSchedule>, "Type not handled in scale smem allocation.");
     }
   }
 
@@ -399,12 +346,10 @@ struct MacheteCollectiveMma {
     if constexpr (KernelConversionMode == ConversionMode::DirectConvert ||
                   KernelConversionMode == ConversionMode::ConvertAndScale) {
       return 0;
-    } else if constexpr (KernelConversionMode ==
-                         ConversionMode::ConvertAndScaleWithZero) {
+    } else if constexpr (KernelConversionMode == ConversionMode::ConvertAndScaleWithZero) {
       return cute::cosize_v<SmemLayoutScale>;
     } else {
-      static_assert(cutlass::detail::dependent_false<KernelSchedule>,
-                    "Type not handled in scale smem allocation.");
+      static_assert(cutlass::detail::dependent_false<KernelSchedule>, "Type not handled in scale smem allocation.");
     }
   }
 
@@ -447,54 +392,41 @@ struct MacheteCollectiveMma {
   // clang-format on
 
   // ((athrid, val), (BlocksM, BlockK), L) -> (storage_idx)
-  using PrepackedStrideA = decltype(stride(GmemLayoutA::TVbNbKL_to_offset_copy(
-      make_shape(int32_t(0), int32_t(0), int32_t(0)))));
+  using PrepackedStrideA =
+      decltype(stride(GmemLayoutA::TVbNbKL_to_offset_copy(make_shape(int32_t(0), int32_t(0), int32_t(0)))));
 
   using ATensor = decltype(make_tensor(
       get_logical_ptr(static_cast<InternalElementA const*>(nullptr)),
-      shape(GmemLayoutA::TVbNbKL_to_offset_copy(
-          make_shape(int32_t(0), int32_t(0), int32_t(0)))),
-      PrepackedStrideA{}));
+      shape(GmemLayoutA::TVbNbKL_to_offset_copy(make_shape(int32_t(0), int32_t(0), int32_t(0)))), PrepackedStrideA{}));
 
-  using BTensor = decltype(make_tensor(
-      get_logical_ptr(static_cast<InternalElementB const*>(nullptr)),
-      repeat_like(StrideB{}, int32_t(0)), StrideB{}));
-  using ScaleTensor = decltype(make_tensor(
-      get_logical_ptr(static_cast<NonVoidElementScale const*>(nullptr)),
-      repeat_like(NonVoidStrideScale{}, int32_t(0)), NonVoidStrideScale{}));
+  using BTensor = decltype(make_tensor(get_logical_ptr(static_cast<InternalElementB const*>(nullptr)),
+                                       repeat_like(StrideB{}, int32_t(0)), StrideB{}));
+  using ScaleTensor = decltype(make_tensor(get_logical_ptr(static_cast<NonVoidElementScale const*>(nullptr)),
+                                           repeat_like(NonVoidStrideScale{}, int32_t(0)), NonVoidStrideScale{}));
 
-  using ZeroTensor = decltype(make_tensor(
-      get_logical_ptr(static_cast<NonVoidElementZero const*>(nullptr)),
-      repeat_like(NonVoidStrideScale{}, int32_t(0)), NonVoidStrideScale{}));
+  using ZeroTensor = decltype(make_tensor(get_logical_ptr(static_cast<NonVoidElementZero const*>(nullptr)),
+                                          repeat_like(NonVoidStrideScale{}, int32_t(0)), NonVoidStrideScale{}));
 
   static constexpr auto make_tma_copy_A(ATensor tensor_a = ATensor{}) {
-    return make_tma_copy<TmaElementA>(
-        GmemTiledCopyA{}, tensor_a, SmemLayoutACopy{}(_, _, cute::Int<0>{}),
-        shape(SmemLayoutACopy{}(_, _, cute::Int<0>{})),
-        size<1>(ClusterShape{}));  // mcast along N mode for this M load, if any
+    return make_tma_copy<TmaElementA>(GmemTiledCopyA{}, tensor_a, SmemLayoutACopy{}(_, _, cute::Int<0>{}),
+                                      shape(SmemLayoutACopy{}(_, _, cute::Int<0>{})),
+                                      size<1>(ClusterShape{}));  // mcast along N mode for this M load, if any
   }
 
-  static constexpr auto make_tma_copy_scale(
-      ScaleTensor tensor_scale = ScaleTensor{}) {
-    return make_tma_copy(GmemTiledCopyScale{}, tensor_scale,
-                         SmemLayoutScale{}(_, _, cute::Int<0>{}),
-                         ScaleTileShape{},
+  static constexpr auto make_tma_copy_scale(ScaleTensor tensor_scale = ScaleTensor{}) {
+    return make_tma_copy(GmemTiledCopyScale{}, tensor_scale, SmemLayoutScale{}(_, _, cute::Int<0>{}), ScaleTileShape{},
                          _1{});  // mcast along N mode for this M load, if any
   }
 
-  static constexpr auto make_tma_copy_zero(
-      ZeroTensor tensor_zero = ZeroTensor{}) {
-    return make_tma_copy(GmemTiledCopyScale{}, tensor_zero,
-                         SmemLayoutScale{}(_, _, cute::Int<0>{}),
-                         ScaleTileShape{},
+  static constexpr auto make_tma_copy_zero(ZeroTensor tensor_zero = ZeroTensor{}) {
+    return make_tma_copy(GmemTiledCopyScale{}, tensor_zero, SmemLayoutScale{}(_, _, cute::Int<0>{}), ScaleTileShape{},
                          _1{});  // mcast along N mode for this M load, if any
   }
 
   static constexpr auto make_tma_copy_B(BTensor tensor_b = BTensor{}) {
-    return make_tma_copy(
-        GmemTiledCopyB{}, tensor_b, SmemLayoutB{}(_, _, cute::Int<0>{}),
-        make_shape(shape<1>(TileShape{}), shape<2>(TileShape{})),
-        size<0>(ClusterShape{}));  // mcast along M mode for this N load, if any
+    return make_tma_copy(GmemTiledCopyB{}, tensor_b, SmemLayoutB{}(_, _, cute::Int<0>{}),
+                         make_shape(shape<1>(TileShape{}), shape<2>(TileShape{})),
+                         size<0>(ClusterShape{}));  // mcast along M mode for this N load, if any
   }
 
  public:
@@ -581,9 +513,8 @@ struct MacheteCollectiveMma {
   //  compared to upstream we use `make_tma_copy_A` and `TVbNbKL_to_offset` here
   //  to handle the prepacked layout
   template <class ProblemShape>
-  static constexpr Params to_underlying_arguments(
-      ProblemShape const& problem_shape, Arguments const& args,
-      void* workspace) {
+  static constexpr Params to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args,
+                                                  void* workspace) {
     (void)workspace;
 
     // Optionally append 1s until problem shape is rank-4 (MNKL), in case it is
@@ -604,33 +535,25 @@ struct MacheteCollectiveMma {
     typename Params::TMA_Zero tma_load_zero;
 
     auto layout = GmemLayoutA::TVbNbKL_to_offset_copy(make_shape(M, K, L));
-    tma_load_a = make_tma_copy_A(
-        make_logical_tensor(ptr_A, shape(layout), stride(layout)));
+    tma_load_a = make_tma_copy_A(make_logical_tensor(ptr_A, shape(layout), stride(layout)));
 
-    tma_load_b = make_tma_copy_B(
-        make_logical_tensor(ptr_B, make_shape(N, K, L), args.dB));
+    tma_load_b = make_tma_copy_B(make_logical_tensor(ptr_B, make_shape(N, K, L), args.dB));
 
-    int32_t scale_k =
-        (ModeHasScales) ? (K + args.group_size - 1) / args.group_size : 0;
+    int32_t scale_k = (ModeHasScales) ? (K + args.group_size - 1) / args.group_size : 0;
     int32_t group_size = (ModeHasScales) ? args.group_size : 0;
 
     if constexpr (ModeHasScales) {
-      tma_load_scale = make_tma_copy_scale(
-          make_logical_tensor(args.ptr_S, make_shape(M, scale_k, L), args.dS));
+      tma_load_scale = make_tma_copy_scale(make_logical_tensor(args.ptr_S, make_shape(M, scale_k, L), args.dS));
     }
 
-    if constexpr (KernelConversionMode ==
-                  ConversionMode::ConvertAndScaleWithZero) {
-      tma_load_zero = make_tma_copy_zero(
-          make_logical_tensor(args.ptr_Z, make_shape(M, scale_k, L), args.dS));
+    if constexpr (KernelConversionMode == ConversionMode::ConvertAndScaleWithZero) {
+      tma_load_zero = make_tma_copy_zero(make_logical_tensor(args.ptr_Z, make_shape(M, scale_k, L), args.dS));
     }
 
     if constexpr (KernelConversionMode == ConversionMode::DirectConvert ||
                   KernelConversionMode == ConversionMode::ConvertAndScale ||
-                  KernelConversionMode ==
-                      ConversionMode::ConvertAndScaleWithZero) {
-      return {tma_load_a,    tma_load_b, tma_load_scale,
-              tma_load_zero, scale_k,    group_size};
+                  KernelConversionMode == ConversionMode::ConvertAndScaleWithZero) {
+      return {tma_load_a, tma_load_b, tma_load_scale, tma_load_zero, scale_k, group_size};
     } else {
       static_assert(cutlass::detail::dependent_false<KernelSchedule>,
                     "Conversion mode not handled in to_underlying_arguments.");
@@ -961,17 +884,11 @@ struct MacheteCollectiveMma {
   // Perform a collective-scoped matrix multiply-accumulate
   // Consumer Perspective
   template <class FrgTensorC>
-  CUTLASS_DEVICE void mma(MainloopPipeline pipeline,
-                          PipelineState smem_pipe_read, FrgTensorC& accum,
-                          int k_tile_count, int thread_idx,
-                          TensorStorage& shared_tensors,
-                          Params const& mainloop_params) {
-    static_assert(is_rmem<FrgTensorC>::value,
-                  "C tensor must be rmem resident.");
-    static_assert(cute::rank(SmemLayoutB{}) == 3,
-                  "Smem layout must be rank 3.");
-    static_assert(cute::rank(SmemLayoutAtomB{}) == 2,
-                  "SmemLayoutAtomB must be rank 2.");
+  CUTLASS_DEVICE void mma(MainloopPipeline pipeline, PipelineState smem_pipe_read, FrgTensorC& accum, int k_tile_count,
+                          int thread_idx, TensorStorage& shared_tensors, Params const& mainloop_params) {
+    static_assert(is_rmem<FrgTensorC>::value, "C tensor must be rmem resident.");
+    static_assert(cute::rank(SmemLayoutB{}) == 3, "Smem layout must be rank 3.");
+    static_assert(cute::rank(SmemLayoutAtomB{}) == 2, "SmemLayoutAtomB must be rank 2.");
     static_assert(!cute::is_void_v<SmemCopyAtomA>,
                   "SM90 GMMA mainloops must specify a non-void copy atom for "
                   "RF sourced instructions.");
@@ -993,16 +910,14 @@ struct MacheteCollectiveMma {
     // which can be thought of as:
     //   (T, MMA, (MMA_M, MMA_K), pipe) -> offset
     auto constexpr smem_A_mma_ =
-        make_layout(get<0, 0>(smem_A), get<0, 1, 0>(smem_A),
-                    zip(get<0, 1, 1>(smem_A), get<1>(smem_A)), get<2>(smem_A));
+        make_layout(get<0, 0>(smem_A), get<0, 1, 0>(smem_A), zip(get<0, 1, 1>(smem_A), get<1>(smem_A)), get<2>(smem_A));
     // flatten to:
     //   (T, MMA, MMA_M, MMA_K, pipe) -> offset
     auto constexpr smem_A_mma = smem_A_mma_(_, _, make_coord(_, _), _);
 
     Tensor sA = make_tensor(make_smem_ptr(shared_tensors.smem_A.begin()),
                             smem_A_mma);  // (T, MMA, MMA_M, MMA_K, pipe)
-    Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.begin()),
-                            SmemLayoutB{});  // (BLK_N,BLK_K,PIPE)
+    Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.begin()), SmemLayoutB{});  // (BLK_N,BLK_K,PIPE)
 
     //
     // Define C accumulators and A/B partitioning
@@ -1015,45 +930,36 @@ struct MacheteCollectiveMma {
     Tensor tCsB = thread_mma.partition_B(sB);  // (MMA,MMA_N,MMA_K,PIPE)
 
     // Allocate fragments and descriptors
-    Tensor tCrA_load = make_tensor<ElementA>(
-        tCsA(_, _, _, Int<0>{}).shape());  // (MMA,MMA_N,MMA_K)
+    Tensor tCrA_load = make_tensor<ElementA>(tCsA(_, _, _, Int<0>{}).shape());  // (MMA,MMA_N,MMA_K)
     Tensor tCrA_mma = make_fragment_like<ElementMma>(tCrA_load);
 
     Tensor tCrB = thread_mma.make_fragment_B(tCsB);  // (MMA,MMA_N,MMA_K,PIPE)
 
-    static constexpr int A_CPY_VEC =
-        decltype(max_common_vector(tCsA, tCrA_load)){};
+    static constexpr int A_CPY_VEC = decltype(max_common_vector(tCsA, tCrA_load)){};
 
-    static constexpr int COVERSION_WIDTH =
-        std::min(A_CPY_VEC, int(size<0>(tCrA_mma)));
+    static constexpr int COVERSION_WIDTH = std::min(A_CPY_VEC, int(size<0>(tCrA_mma)));
 
     auto load_A_to_registers = [&](int read_stage) {
-      copy(create_auto_vectorizing_copy<ElementA, decltype(A_CPY_VEC)>(),
-           tCsA(_, _, _, read_stage), tCrA_load(_, _, _));
+      copy(create_auto_vectorizing_copy<ElementA, decltype(A_CPY_VEC)>(), tCsA(_, _, _, read_stage),
+           tCrA_load(_, _, _));
     };
 
     // Partition of thread -> shared and thread -> RF
-    auto partitioned_extra_info =
-        partition_extra_mma_info(thread_mma, shared_tensors);
-    auto copy_partitions_extra_info = retile_extra_mma_info(
-        tiled_mma, partitioned_extra_info, warp_group_thread_idx);
-    CUTE_STATIC_ASSERT_V(size<1>(tCrA_mma) == size<1>(accum));  // MMA_M
-    CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<2>(accum));      // N
-    CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCsB));       // K
-    CUTE_STATIC_ASSERT_V(size<3>(tCsA) == size<3>(tCsB));       // PIPE
+    auto partitioned_extra_info = partition_extra_mma_info(thread_mma, shared_tensors);
+    auto copy_partitions_extra_info = retile_extra_mma_info(tiled_mma, partitioned_extra_info, warp_group_thread_idx);
+    CUTE_STATIC_ASSERT_V(size<1>(tCrA_mma) == size<1>(accum));           // MMA_M
+    CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<2>(accum));               // N
+    CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCsB));                // K
+    CUTE_STATIC_ASSERT_V(size<3>(tCsA) == size<3>(tCsB));                // PIPE
     CUTE_STATIC_ASSERT_V(Int<DispatchPolicy::Stages>{} == size<2>(sB));  // PIPE
 
     //
     // PIPELINED MAIN LOOP
     //
 
-    auto convert_A = [&, a_vec = Int<COVERSION_WIDTH>{}](int k_block,
-                                                         int read_stage) {
-      load_extra_info_to_registers(partitioned_extra_info,
-                                   copy_partitions_extra_info, k_block,
-                                   read_stage);
-      transform_A_kblock(tCrA_load, a_vec, tCrA_mma, partitioned_extra_info,
-                         k_block);
+    auto convert_A = [&, a_vec = Int<COVERSION_WIDTH>{}](int k_block, int read_stage) {
+      load_extra_info_to_registers(partitioned_extra_info, copy_partitions_extra_info, k_block, read_stage);
+      transform_A_kblock(tCrA_load, a_vec, tCrA_mma, partitioned_extra_info, k_block);
     };
 
     // We release buffers to producer warps(dma load) with some mmas in flight
@@ -1087,8 +993,7 @@ struct MacheteCollectiveMma {
         }
         warpgroup_arrive();
         // (V,M) x (V,N) => (V,M,N)
-        cute::gemm(tiled_mma, tCrA_mma(_, _, k_block),
-                   tCrB(_, _, k_block, read_stage), accum);
+        cute::gemm(tiled_mma, tCrA_mma(_, _, k_block), tCrB(_, _, k_block, read_stage), accum);
         tiled_mma.accumulate_ = GMMA::ScaleOut::One;
         warpgroup_commit_batch();
       }
@@ -1125,8 +1030,7 @@ struct MacheteCollectiveMma {
       for (int k_block = 0; k_block < K_BLOCK_MAX; ++k_block) {
         warpgroup_arrive();
         // (V,M) x (V,N) => (V,M,N)
-        cute::gemm(tiled_mma, tCrA_mma(_, _, k_block),
-                   tCrB(_, _, k_block, read_stage), accum);
+        cute::gemm(tiled_mma, tCrA_mma(_, _, k_block), tCrB(_, _, k_block, read_stage), accum);
         tiled_mma.accumulate_ = GMMA::ScaleOut::One;
         warpgroup_commit_batch();
 
@@ -1134,9 +1038,8 @@ struct MacheteCollectiveMma {
         if (k_block == K_BLOCK_MAX - 1) {
           // We have K_BLOCK_MAX - 1 GMMA instructions pending for this stage,
           // so we can release prior barrier
-          pipeline.consumer_release(
-              smem_pipe_release);  // UNLOCK smem_pipe_release, done _computing_
-                                   // on it
+          pipeline.consumer_release(smem_pipe_release);  // UNLOCK smem_pipe_release, done _computing_
+                                                         // on it
           ++smem_pipe_release;
         }
 
@@ -1171,16 +1074,14 @@ struct MacheteCollectiveMma {
       for (int k_block = 0; k_block < K_BLOCK_MAX; ++k_block) {
         warpgroup_arrive();
         // (V,M) x (V,N) => (V,M,N)
-        cute::gemm(tiled_mma, tCrA_mma(_, _, k_block),
-                   tCrB(_, _, k_block, read_stage), accum);
+        cute::gemm(tiled_mma, tCrA_mma(_, _, k_block), tCrB(_, _, k_block, read_stage), accum);
         tiled_mma.accumulate_ = GMMA::ScaleOut::One;
         warpgroup_commit_batch();
         warpgroup_wait<K_BLOCK_MAX - 1>();
         if (k_block == K_BLOCK_MAX - 1) {
           // release prior barrier
-          pipeline.consumer_release(
-              smem_pipe_release);  // UNLOCK smem_pipe_release, done _computing_
-                                   // on it
+          pipeline.consumer_release(smem_pipe_release);  // UNLOCK smem_pipe_release, done _computing_
+                                                         // on it
           ++smem_pipe_release;
         }
 
@@ -1194,9 +1095,7 @@ struct MacheteCollectiveMma {
   }
 
   // Perform a Consumer Epilogue to release all buffers
-  CUTLASS_DEVICE void mma_tail(MainloopPipeline pipeline,
-                               PipelineState smem_pipe_release,
-                               int k_tile_count) {
+  CUTLASS_DEVICE void mma_tail(MainloopPipeline pipeline, PipelineState smem_pipe_release, int k_tile_count) {
     // Prologue GMMAs
     int prologue_mma_count = 1;
     k_tile_count -= prologue_mma_count;
@@ -1207,9 +1106,8 @@ struct MacheteCollectiveMma {
     warpgroup_wait<0>();
 
     for (int count = 0; count < prologue_mma_count; ++count) {
-      pipeline.consumer_release(
-          smem_pipe_release);  // UNLOCK smem_pipe_release, done _computing_ on
-                               // it
+      pipeline.consumer_release(smem_pipe_release);  // UNLOCK smem_pipe_release, done _computing_ on
+                                                     // it
       ++smem_pipe_release;
     }
   }
@@ -1344,10 +1242,9 @@ struct MacheteCollectiveMma {
   //   not A (since we now preload more of A in the main pipeline)
   // Load scales and zeros into registers if required
   template <class... Ts, class... Us>
-  CUTLASS_DEVICE void load_extra_info_to_registers(
-      cute::tuple<Ts...> const& partitioned_mma_extra_info,
-      cute::tuple<Us...> const& tiled_copy_and_views, int k_block,
-      int read_stage) {
+  CUTLASS_DEVICE void load_extra_info_to_registers(cute::tuple<Ts...> const& partitioned_mma_extra_info,
+                                                   cute::tuple<Us...> const& tiled_copy_and_views, int k_block,
+                                                   int read_stage) {
     if (k_block == 0) {
       // We are starting a new k-tile so copy the scale
       if constexpr (KernelConversionMode == ConversionMode::DirectConvert) {
@@ -1356,23 +1253,19 @@ struct MacheteCollectiveMma {
         auto smem_tiled_copy_S = cute::get<0>(tiled_copy_and_views);
         auto tCrS_copy_view = cute::get<1>(tiled_copy_and_views);
         auto tCsS = cute::get<0>(partitioned_mma_extra_info);
-        copy(smem_tiled_copy_S, tCsS(_, _, k_block, read_stage),
-             tCrS_copy_view(_, _, k_block));
+        copy(smem_tiled_copy_S, tCsS(_, _, k_block, read_stage), tCrS_copy_view(_, _, k_block));
         if constexpr (KernelConversionMode == ConversionMode::ConvertAndScale) {
           // Nothing extra to do
-        } else if constexpr (KernelConversionMode ==
-                             ConversionMode::ConvertAndScaleWithZero) {
+        } else if constexpr (KernelConversionMode == ConversionMode::ConvertAndScaleWithZero) {
           auto tCsZ = cute::get<2>(partitioned_mma_extra_info);
           auto tCrZ_copy_view = cute::get<2>(tiled_copy_and_views);
-          copy(smem_tiled_copy_S, tCsZ(_, _, k_block, read_stage),
-               tCrZ_copy_view(_, _, k_block));
+          copy(smem_tiled_copy_S, tCsZ(_, _, k_block, read_stage), tCrZ_copy_view(_, _, k_block));
         } else {
           static_assert(cutlass::detail::dependent_false<KernelSchedule>,
                         "Conversion mode not handled in A -> RF path.");
         }
       } else {
-        static_assert(cutlass::detail::dependent_false<KernelSchedule>,
-                      "Conversion mode not handled in A -> RF path.");
+        static_assert(cutlass::detail::dependent_false<KernelSchedule>, "Conversion mode not handled in A -> RF path.");
       }
     }
   }
@@ -1383,10 +1276,8 @@ struct MacheteCollectiveMma {
   //   been inlined for code simplicity.
   // Utilities to transform A.
   template <class TCrA_load, int VectorWidthA, class TCrA_mma, class... Ts>
-  CUTLASS_DEVICE void transform_A_kblock(
-      TCrA_load const& tCrA_load, cute::Int<VectorWidthA> vec_A,
-      TCrA_mma& tCrA_mma, cute::tuple<Ts...> const& partitioned_extra_info,
-      int const k_block) {
+  CUTLASS_DEVICE void transform_A_kblock(TCrA_load const& tCrA_load, cute::Int<VectorWidthA> vec_A, TCrA_mma& tCrA_mma,
+                                         cute::tuple<Ts...> const& partitioned_extra_info, int const k_block) {
     auto in = tCrA_load(_, _, k_block);
     auto out = tCrA_mma(_, _, k_block);
 
@@ -1394,8 +1285,7 @@ struct MacheteCollectiveMma {
       convert_tensor<IlvdBlkLayout>(in, out, vec_A);
     } else if constexpr (ModeHasScales) {
       auto tCrS = cute::get<1>(partitioned_extra_info);
-      auto converted_inputs =
-          make_fragment_like<ElementScale>(tCrA_mma)(_, _, k_block);
+      auto converted_inputs = make_fragment_like<ElementScale>(tCrA_mma)(_, _, k_block);
       auto scales = tCrS(_, _, 0);
 
       // First, we upcast the inputs to the scale type
@@ -1407,66 +1297,51 @@ struct MacheteCollectiveMma {
       // float, which nvcc will not optimize to using vectorized fma
       // instructions (i.e. hfma.bf16_v2)
       if constexpr (std::is_same_v<ElementScale, cutlass::bfloat16_t>) {
-        cute::transform(
-            recast<nv_bfloat16>(converted_inputs), recast<nv_bfloat16>(scales),
-            recast<nv_bfloat16>(converted_inputs), cute::multiplies{});
+        cute::transform(recast<nv_bfloat16>(converted_inputs), recast<nv_bfloat16>(scales),
+                        recast<nv_bfloat16>(converted_inputs), cute::multiplies{});
       } else {
-        cute::transform(converted_inputs, scales, converted_inputs,
-                        cute::multiplies{});
+        cute::transform(converted_inputs, scales, converted_inputs, cute::multiplies{});
       }
 
       // Apply zeros if required
-      if constexpr (KernelConversionMode ==
-                    ConversionMode::ConvertAndScaleWithZero) {
+      if constexpr (KernelConversionMode == ConversionMode::ConvertAndScaleWithZero) {
         auto tCrZ = cute::get<3>(partitioned_extra_info);
         auto converted_zeros = make_fragment_like<ElementScale>(tCrZ)(_, _, 0);
 
         convert_tensor<void>(tCrZ(_, _, 0), converted_zeros);
         if constexpr (std::is_same_v<ElementScale, cutlass::bfloat16_t>) {
-          cute::transform(recast<nv_bfloat16>(converted_inputs),
-                          recast<nv_bfloat16>(converted_zeros),
+          cute::transform(recast<nv_bfloat16>(converted_inputs), recast<nv_bfloat16>(converted_zeros),
                           recast<nv_bfloat16>(converted_inputs), cute::plus{});
         } else {
-          cute::transform(converted_inputs, converted_zeros, converted_inputs,
-                          cute::plus{});
+          cute::transform(converted_inputs, converted_zeros, converted_inputs, cute::plus{});
         }
       }
 
       // Finally, we convert the scaled inputs to the mma type.
       convert_tensor<void>(converted_inputs, out);
     } else {
-      static_assert(cutlass::detail::dependent_false<KernelSchedule>,
-                    "No A data is loaded.");
+      static_assert(cutlass::detail::dependent_false<KernelSchedule>, "No A data is loaded.");
     }
   }
 
   // Modified from upstream, should be kept the same when possible
   //   the main differences is that this version supports interleaved converts
   // Utilities for transforming the A operand prior to issuing tensorcore math.
-  template <typename IlvdBlkLayout, class EngineIn, class EngineOut,
-            class TensorLayout,
+  template <typename IlvdBlkLayout, class EngineIn, class EngineOut, class TensorLayout,
             int ConversionVectorWidth = cosize_v<TensorLayout>>
-  CUTLASS_DEVICE void convert_tensor(
-      Tensor<EngineIn, TensorLayout> const& in,
-      Tensor<EngineOut, TensorLayout>& out,
-      cute::Int<ConversionVectorWidth> width = {}) {
+  CUTLASS_DEVICE void convert_tensor(Tensor<EngineIn, TensorLayout> const& in, Tensor<EngineOut, TensorLayout>& out,
+                                     cute::Int<ConversionVectorWidth> width = {}) {
     // This is an element-wise conversion where we expect both tensors to have
     // the same layout. As a result, we can cast as a cutlass array to use the
     // fast numeric converters without worrying about indexing into the layout.
     constexpr int N = cosize_v<TensorLayout>;
 
     // The inputs must be backed by registers & be statically sized.
-    static_assert(is_rmem<EngineIn>::value,
-                  "Input tensor for A conversion must come from registers");
-    static_assert(is_rmem<EngineOut>::value,
-                  "Output tensor for A conversion must come from registers");
-    static_assert(is_static_v<TensorLayout>,
-                  "Tensor layout for the conversion must be static");
-    static_assert(cosize_v<TensorLayout> == size(TensorLayout{}),
-                  "Cosize and size of the layout must be equal.");
-    static_assert(
-        N % ConversionVectorWidth == 0,
-        "Conversion vector width must divide cosize of the tensor layout.");
+    static_assert(is_rmem<EngineIn>::value, "Input tensor for A conversion must come from registers");
+    static_assert(is_rmem<EngineOut>::value, "Output tensor for A conversion must come from registers");
+    static_assert(is_static_v<TensorLayout>, "Tensor layout for the conversion must be static");
+    static_assert(cosize_v<TensorLayout> == size(TensorLayout{}), "Cosize and size of the layout must be equal.");
+    static_assert(N % ConversionVectorWidth == 0, "Conversion vector width must divide cosize of the tensor layout.");
 
     using SrcType = typename EngineIn::value_type;
     using DstType = typename EngineOut::value_type;
@@ -1474,19 +1349,16 @@ struct MacheteCollectiveMma {
     using SrcArray = cutlass::Array<SrcType, ConversionVectorWidth>;
     using DstArray = cutlass::Array<DstType, ConversionVectorWidth>;
 
-    constexpr cutlass::FloatRoundStyle RoundStyle =
-        cutlass::FloatRoundStyle::round_to_nearest;
+    constexpr cutlass::FloatRoundStyle RoundStyle = cutlass::FloatRoundStyle::round_to_nearest;
 
-    using Converter = cutlass::InterleavedNumericArrayConverter<
-        IlvdBlkLayout, DstType, SrcType, ConversionVectorWidth, RoundStyle>;
+    using Converter =
+        cutlass::InterleavedNumericArrayConverter<IlvdBlkLayout, DstType, SrcType, ConversionVectorWidth, RoundStyle>;
 
     constexpr int NumIterations = N / ConversionVectorWidth;
 
     for (int ii = 0; ii < NumIterations; ++ii) {
-      SrcArray const* src_array_ptr =
-          reinterpret_cast<SrcArray const*>(raw_pointer_cast(in.data())) + ii;
-      DstArray* dst_array_ptr =
-          reinterpret_cast<DstArray*>(raw_pointer_cast(out.data())) + ii;
+      SrcArray const* src_array_ptr = reinterpret_cast<SrcArray const*>(raw_pointer_cast(in.data())) + ii;
+      DstArray* dst_array_ptr = reinterpret_cast<DstArray*>(raw_pointer_cast(out.data())) + ii;
       *dst_array_ptr = Converter::convert(*src_array_ptr);
     }
   }

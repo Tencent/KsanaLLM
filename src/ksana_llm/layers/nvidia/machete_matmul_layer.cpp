@@ -14,9 +14,9 @@ using namespace llm_kernels::nvidia;
 
 namespace ksana_llm {
 
-// machete::ScalarType::Id到DataType的映射
-static const std::unordered_map<machete::ScalarType::Id, DataType> MacheteTypeIdToDataType = {
-    {machete::kHalf.id(), DataType::TYPE_FP16}, {machete::kBFloat16.id(), DataType::TYPE_BF16}};
+// vllm_dtype::ScalarType::Id到DataType的映射
+static const std::unordered_map<vllm_dtype::ScalarType::Id, DataType> MacheteTypeIdToDataType = {
+    {vllm_dtype::kHalf.id(), DataType::TYPE_FP16}, {vllm_dtype::kBFloat16.id(), DataType::TYPE_BF16}};
 
 template <typename T, DataType WT>
 Status MacheteMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, std::shared_ptr<Context> context,
@@ -58,23 +58,23 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
     size_t max_ws_bytes = 0;
 
     // 根据模板类型确定各类型
-    machete::ScalarType::Id activation_type_id;
+    vllm_dtype::ScalarType::Id activation_type_id;
     if constexpr (std::is_same_v<T, half>) {
-      activation_type_id = machete::kHalf.id();
+      activation_type_id = vllm_dtype::kHalf.id();
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      activation_type_id = machete::kBFloat16.id();
+      activation_type_id = vllm_dtype::kBFloat16.id();
     } else {
       KLLM_THROW("MacheteMatMul only supports half and bfloat16 activation types");
     }
-    machete::ScalarType::Id weight_type_id = is_awq_ ? machete::kU4.id() : machete::kU4B8.id();
-    machete::ScalarType::Id scale_type_id = activation_type_id;
-    machete::ScalarType::Id zero_type_id = activation_type_id;
+    vllm_dtype::ScalarType::Id weight_type_id = is_awq_ ? vllm_dtype::kU4.id() : vllm_dtype::kU4B8.id();
+    vllm_dtype::ScalarType::Id scale_type_id = activation_type_id;
+    vllm_dtype::ScalarType::Id zero_type_id = activation_type_id;
 
     // schedule与shape无关，只与类型有关
     std::vector<std::string> schedules = GetMacheteSupportedSchedules(
-        machete::ScalarType::from_id(activation_type_id), machete::ScalarType::from_id(weight_type_id),
-        machete::ScalarType::from_id(scale_type_id),
-        is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt);
+        vllm_dtype::ScalarType::from_id(activation_type_id), vllm_dtype::ScalarType::from_id(weight_type_id),
+        vllm_dtype::ScalarType::from_id(scale_type_id),
+        is_awq_ ? std::optional<vllm_dtype::ScalarType>(vllm_dtype::ScalarType::from_id(zero_type_id)) : std::nullopt);
 
     // 使用find方法安全地访问映射表，并添加错误处理
     auto activation_type_it = MacheteTypeIdToDataType.find(activation_type_id);
@@ -111,16 +111,17 @@ size_t MacheteMatMulLayer<T, WT>::GetWorkSpaceSize() {
       for (size_t posible_m = 1; posible_m < max_m_ + 1; posible_m++) {  // 遍历所有m
         int64_t current_workspace_size = -1;
         // 实际只获取workspace，不会消耗时间
-        InvokeMacheteGemm(
-            current_workspace_size, nullptr, context_->GetComputeStreams()[rank_].Get(), posible_m, posible_n,
-            posible_k, buffer_input_activation.GetPtr<void>(), buffer_input_weight.GetPtr<void>(),
-            buffer_output.GetPtr<void>(), machete::ScalarType::from_id(activation_type_id),
-            machete::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
-            machete::ScalarType::from_id(scale_type_id),
-            is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
-            is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
-            is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
-            groupsize_, curr_schedule);
+        InvokeMacheteGemm(current_workspace_size, nullptr, context_->GetComputeStreams()[rank_].Get(), posible_m,
+                          posible_n, posible_k, buffer_input_activation.GetPtr<void>(),
+                          buffer_input_weight.GetPtr<void>(), buffer_output.GetPtr<void>(),
+                          vllm_dtype::ScalarType::from_id(activation_type_id),
+                          vllm_dtype::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(),
+                          buffer_input_scales.shape, vllm_dtype::ScalarType::from_id(scale_type_id),
+                          is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
+                          is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
+                          is_awq_ ? std::optional<vllm_dtype::ScalarType>(vllm_dtype::ScalarType::from_id(zero_type_id))
+                                  : std::nullopt,
+                          groupsize_, curr_schedule);
 
         // 检查current_workspace_size是否成功有效
         KLLM_CHECK_WITH_INFO(current_workspace_size != -1,
@@ -169,17 +170,17 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
     machete_schedule_map_.resize(max_posible_m + 1);  // start from 1 but not 0
 
     // 确定类型
-    machete::ScalarType::Id activation_type_id;
+    vllm_dtype::ScalarType::Id activation_type_id;
     if constexpr (std::is_same_v<T, half>) {
-      activation_type_id = machete::kHalf.id();
+      activation_type_id = vllm_dtype::kHalf.id();
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      activation_type_id = machete::kBFloat16.id();
+      activation_type_id = vllm_dtype::kBFloat16.id();
     } else {
       KLLM_THROW("MacheteMatMul only supports half and bfloat16 activation types");
     }
-    machete::ScalarType::Id weight_type_id = is_awq_ ? machete::kU4.id() : machete::kU4B8.id();
-    machete::ScalarType::Id scale_type_id = activation_type_id;
-    machete::ScalarType::Id zero_type_id = activation_type_id;
+    vllm_dtype::ScalarType::Id weight_type_id = is_awq_ ? vllm_dtype::kU4.id() : vllm_dtype::kU4B8.id();
+    vllm_dtype::ScalarType::Id scale_type_id = activation_type_id;
+    vllm_dtype::ScalarType::Id zero_type_id = activation_type_id;
 
     auto activation_type_it = MacheteTypeIdToDataType.find(activation_type_id);
     if (activation_type_it == MacheteTypeIdToDataType.end()) {
@@ -218,12 +219,12 @@ Status MacheteMatMulLayer<T, WT>::Preprocess(const ModelConfig& model_config_) {
       machete_schedule_map_[posible_m] = GetMacheteBestSchedule(
           warmup_iters, record_iters, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(),
           posible_m, posible_n, posible_k, buffer_input_activation.GetPtr<void>(), buffer_input_weight.GetPtr<void>(),
-          buffer_output.GetPtr<void>(), machete::ScalarType::from_id(activation_type_id),
-          machete::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(), buffer_input_scales.shape,
-          machete::ScalarType::from_id(scale_type_id),
+          buffer_output.GetPtr<void>(), vllm_dtype::ScalarType::from_id(activation_type_id),
+          vllm_dtype::ScalarType::from_id(weight_type_id), buffer_input_scales.GetPtr<void>(),
+          buffer_input_scales.shape, vllm_dtype::ScalarType::from_id(scale_type_id),
           is_awq_ ? std::optional<void*>(buffer_input_zeros.GetPtr<void>()) : std::nullopt,
           is_awq_ ? std::optional<std::vector<size_t>>(buffer_input_zeros.shape) : std::nullopt,
-          is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
+          is_awq_ ? std::optional<vllm_dtype::ScalarType>(vllm_dtype::ScalarType::from_id(zero_type_id)) : std::nullopt,
           groupsize_);
 
       KLLM_LOG_DEBUG << fmt::format("Generate best schedule for mnk=({},{},{}) is {}", posible_m, posible_n, posible_k,
@@ -250,17 +251,17 @@ Status MacheteMatMulLayer<T, WT>::Forward(const std::vector<Tensor>& input_tenso
                                           std::vector<Tensor>& output_tensors) {
   if constexpr (WT == TYPE_I4_GROUP) {
     // 根据模板类型确定各类型
-    machete::ScalarType::Id activation_type_id;
+    vllm_dtype::ScalarType::Id activation_type_id;
     if constexpr (std::is_same_v<T, half>) {
-      activation_type_id = machete::kHalf.id();
+      activation_type_id = vllm_dtype::kHalf.id();
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      activation_type_id = machete::kBFloat16.id();
+      activation_type_id = vllm_dtype::kBFloat16.id();
     } else {
       KLLM_THROW("MacheteMatMul only supports half and bfloat16 activation types");
     }
-    machete::ScalarType::Id weight_type_id = is_awq_ ? machete::kU4.id() : machete::kU4B8.id();
-    machete::ScalarType::Id scale_type_id = activation_type_id;
-    machete::ScalarType::Id zero_type_id = activation_type_id;
+    vllm_dtype::ScalarType::Id weight_type_id = is_awq_ ? vllm_dtype::kU4.id() : vllm_dtype::kU4B8.id();
+    vllm_dtype::ScalarType::Id scale_type_id = activation_type_id;
+    vllm_dtype::ScalarType::Id zero_type_id = activation_type_id;
 
     const Tensor& weight_tensor = input_tensors[1];
     void* p_qweight_tensor = weight_tensor.GetPtr<void>();
@@ -280,11 +281,11 @@ Status MacheteMatMulLayer<T, WT>::Forward(const std::vector<Tensor>& input_tenso
     InvokeMacheteGemm(
         workspace_size, workspace_buffer_->GetPtr<void>(), context_->GetComputeStreams()[rank_].Get(), m, n, k,
         input_tensors[0].GetPtr<void>(), p_qweight_tensor, output_tensors[0].GetPtr<void>(),
-        machete::ScalarType::from_id(activation_type_id), machete::ScalarType::from_id(weight_type_id), p_scales_tensor,
-        weight_tensor.scales->shape, machete::ScalarType::from_id(scale_type_id),
+        vllm_dtype::ScalarType::from_id(activation_type_id), vllm_dtype::ScalarType::from_id(weight_type_id),
+        p_scales_tensor, weight_tensor.scales->shape, vllm_dtype::ScalarType::from_id(scale_type_id),
         is_awq_ ? std::optional<void*>(p_zeros_tensor) : std::nullopt,
         is_awq_ ? std::optional<std::vector<size_t>>(weight_tensor.zeros->shape) : std::nullopt,
-        is_awq_ ? std::optional<machete::ScalarType>(machete::ScalarType::from_id(zero_type_id)) : std::nullopt,
+        is_awq_ ? std::optional<vllm_dtype::ScalarType>(vllm_dtype::ScalarType::from_id(zero_type_id)) : std::nullopt,
         groupsize_, best_schedule);
 
     output_tensors[0].shape = {m, n};

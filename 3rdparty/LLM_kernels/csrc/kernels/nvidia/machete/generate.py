@@ -70,24 +70,24 @@ KLLMDataTypeSize: dict[Union[KLLMDataType, DataType], int] = {
 }
 
 KLLMDataTypeKLLMScalarTypeTag: dict[Union[KLLMDataType, DataType], str] = {
-    KLLMDataType.u4b8: "llm_kernels::nvidia::machete::kU4B8",
-    KLLMDataType.u8b128: "llm_kernels::nvidia::machete::kU8B128",
-    DataType.u4: "llm_kernels::nvidia::machete::kU4",
-    DataType.u8: "llm_kernels::nvidia::machete::kU8",
-    DataType.s4: "llm_kernels::nvidia::machete::kS4",
-    DataType.s8: "llm_kernels::nvidia::machete::kS8",
-    DataType.f16: "llm_kernels::nvidia::machete::kHalf",
-    DataType.bf16: "llm_kernels::nvidia::machete::kBFloat16",
+    KLLMDataType.u4b8: "llm_kernels::nvidia::vllm_dtype::kU4B8",
+    KLLMDataType.u8b128: "llm_kernels::nvidia::vllm_dtype::kU8B128",
+    DataType.u4: "llm_kernels::nvidia::vllm_dtype::kU4",
+    DataType.u8: "llm_kernels::nvidia::vllm_dtype::kU8",
+    DataType.s4: "llm_kernels::nvidia::vllm_dtype::kS4",
+    DataType.s8: "llm_kernels::nvidia::vllm_dtype::kS8",
+    DataType.f16: "llm_kernels::nvidia::vllm_dtype::kHalf",
+    DataType.bf16: "llm_kernels::nvidia::vllm_dtype::kBFloat16",
 }
 
 KLLMDataTypeTorchDataTypeTag: dict[Union[KLLMDataType, DataType], str] = {
     # DataType.u8: "at::ScalarType::Byte",
-    DataType.s8: "llm_kernels::nvidia::machete::kInt8",
-    DataType.e4m3: "llm_kernels::nvidia::machete::kFloat8_e4m3fn",
+    DataType.s8: "llm_kernels::nvidia::vllm_dtype::kInt8",
+    DataType.e4m3: "llm_kernels::nvidia::vllm_dtype::kFloat8_e4m3fn",
     # DataType.s32: "at::ScalarType::Int",
-    DataType.f16: "llm_kernels::nvidia::machete::kHalf",
-    DataType.bf16: "llm_kernels::nvidia::machete::kBFloat16",
-    DataType.f32: "llm_kernels::nvidia::machete::kFloat",
+    DataType.f16: "llm_kernels::nvidia::vllm_dtype::kHalf",
+    DataType.bf16: "llm_kernels::nvidia::vllm_dtype::kBFloat16",
+    DataType.f32: "llm_kernels::nvidia::vllm_dtype::kFloat",
 }
 
 KLLMKernelScheduleTag: dict[Union[
@@ -173,8 +173,8 @@ void mm_dispatch_{{type_sig}}(MMArgs args) {
 {%- endfor %}
 
 
-static inline std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_scalartype(
-    std::optional<llm_kernels::nvidia::machete::ScalarType> const& t) {
+static inline std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> maybe_scalartype(
+    std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> const& t) {
     if (!t) {
       return std::nullopt;
     } else {

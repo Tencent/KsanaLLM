@@ -53,10 +53,6 @@
 #include "ksana_llm/utils/nvidia/cuda_utils.h"
 #include "ksana_llm/utils/search_status.h"
 
-#include "csrc/kernels/nvidia/gptq_marlin/awq_marlin_repack.h"
-#include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin.h"
-#include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin_repack.h"
-
 namespace ksana_llm {
 
 void DequantInt4Fp8(cudaStream_t stream, void* output, const void* input, const size_t datasize) {
@@ -161,36 +157,36 @@ INVOKE_MOE_WNA16_GEMM(__nv_bfloat16);
 #endif
 #undef INVOKE_MOE_WNA16_GEMM
 
-#define GET_MACHETE_DATA_TYPE(T, MACHETE_TYPE)                       \
-  template <>                                                        \
-  llm_kernels::nvidia::machete::ScalarType GetMacheteDataType<T>() { \
-    return MACHETE_TYPE;                                             \
+#define GET_MACHETE_DATA_TYPE(T, MACHETE_TYPE)                          \
+  template <>                                                           \
+  llm_kernels::nvidia::vllm_dtype::ScalarType GetMacheteDataType<T>() { \
+    return MACHETE_TYPE;                                                \
   }
-GET_MACHETE_DATA_TYPE(float, llm_kernels::nvidia::machete::kFloat);
-GET_MACHETE_DATA_TYPE(half, llm_kernels::nvidia::machete::kHalf);
+GET_MACHETE_DATA_TYPE(float, llm_kernels::nvidia::vllm_dtype::kFloat);
+GET_MACHETE_DATA_TYPE(half, llm_kernels::nvidia::vllm_dtype::kHalf);
 #ifdef ENABLE_BFLOAT16
-GET_MACHETE_DATA_TYPE(__nv_bfloat16, llm_kernels::nvidia::machete::kBFloat16);
+GET_MACHETE_DATA_TYPE(__nv_bfloat16, llm_kernels::nvidia::vllm_dtype::kBFloat16);
 #endif
 #undef GET_MACHETE_DATA_TYPE
 
 std::vector<std::string> GetMacheteSupportedSchedules(
-    llm_kernels::nvidia::machete::ScalarType a_type, llm_kernels::nvidia::machete::ScalarType b_type,
-    std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_scales_type,
-    std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_zeros_type) {
+    llm_kernels::nvidia::vllm_dtype::ScalarType a_type, llm_kernels::nvidia::vllm_dtype::ScalarType b_type,
+    std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> maybe_group_scales_type,
+    std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> maybe_group_zeros_type) {
   return llm_kernels::nvidia::machete::machete_supported_schedules(a_type, b_type, maybe_group_scales_type,
                                                                    maybe_group_zeros_type);
 }
 
 void InvokeMacheteGemm(int64_t& workspace_size, void* workspace, cudaStream_t stream, int M, int N, int K,
                        const void* Aptr, const void* Bptr, void* Dptr,
-                       llm_kernels::nvidia::machete::ScalarType const& a_type,
-                       llm_kernels::nvidia::machete::ScalarType const& b_type,
+                       llm_kernels::nvidia::vllm_dtype::ScalarType const& a_type,
+                       llm_kernels::nvidia::vllm_dtype::ScalarType const& b_type,
                        std::optional<void*> const& maybe_group_scales_ptr,
                        std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
-                       std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+                       std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> const& maybe_group_scales_type,
                        std::optional<void*> const& maybe_group_zeros_ptr,
                        std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
-                       std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_zeros_type,
+                       std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> const& maybe_group_zeros_type,
                        std::optional<int64_t> maybe_group_size, std::optional<std::string> maybe_schedule) {
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::machete::machete_gemm(
       workspace_size, workspace, stream, M, N, K, Aptr, Bptr, Dptr, a_type, b_type, maybe_group_scales_ptr,
@@ -198,24 +194,24 @@ void InvokeMacheteGemm(int64_t& workspace_size, void* workspace, cudaStream_t st
       maybe_group_zeros_type, maybe_group_size, maybe_schedule));
 }
 
-void InvokeMachetePrepackWeight(const void* B_ptr, const std::vector<size_t>& B_shape, void* out_ptr,
-                                llm_kernels::nvidia::machete::ScalarType const& a_type,
-                                llm_kernels::nvidia::machete::ScalarType const& b_type,
-                                std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
-                                cudaStream_t stream) {
+void InvokeMachetePrepackWeight(
+    const void* B_ptr, const std::vector<size_t>& B_shape, void* out_ptr,
+    llm_kernels::nvidia::vllm_dtype::ScalarType const& a_type,
+    llm_kernels::nvidia::vllm_dtype::ScalarType const& b_type,
+    std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> const& maybe_group_scales_type, cudaStream_t stream) {
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::machete::machete_prepack_weight(B_ptr, B_shape, out_ptr, a_type, b_type,
                                                                              maybe_group_scales_type, stream));
 }
 
 std::string GetMacheteBestSchedule(
     size_t warmup_iters, size_t record_iters, void* workspace, cudaStream_t stream, int M, int N, int K,
-    const void* Aptr, const void* Bptr, void* Dptr, llm_kernels::nvidia::machete::ScalarType const& a_type,
-    llm_kernels::nvidia::machete::ScalarType const& b_type, std::optional<void*> const& maybe_group_scales_ptr,
+    const void* Aptr, const void* Bptr, void* Dptr, llm_kernels::nvidia::vllm_dtype::ScalarType const& a_type,
+    llm_kernels::nvidia::vllm_dtype::ScalarType const& b_type, std::optional<void*> const& maybe_group_scales_ptr,
     std::optional<std::vector<size_t>> const& maybe_group_scales_shape,
-    std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_scales_type,
+    std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> const& maybe_group_scales_type,
     std::optional<void*> const& maybe_group_zeros_ptr,
     std::optional<std::vector<size_t>> const& maybe_group_zeros_shape,
-    std::optional<llm_kernels::nvidia::machete::ScalarType> const& maybe_group_zeros_type,
+    std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> const& maybe_group_zeros_type,
     std::optional<int64_t> maybe_group_size) {
   return llm_kernels::nvidia::machete::machete_best_schedule(
       warmup_iters, record_iters, workspace, stream, M, N, K, Aptr, Bptr, Dptr, a_type, b_type, maybe_group_scales_ptr,
@@ -223,48 +219,80 @@ std::string GetMacheteBestSchedule(
       maybe_group_zeros_type, maybe_group_size);
 }
 
-int GetMarlinReduceMaxM(int prob_m, int max_par) {
-  return llm_kernels::nvidia::marlin::determine_reduce_max_m(prob_m, max_par);
+void InvokeMarlinAwqRepack(const void* b_q_weight_ptr, void* out_ptr, int64_t size_k, int64_t size_n, int64_t num_bits,
+                           int rank, cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::marlin::awq_marlin_repack(
+      reinterpret_cast<const uint32_t*>(b_q_weight_ptr), reinterpret_cast<uint32_t*>(out_ptr), size_k, size_n, num_bits,
+      rank, stream));
 }
 
-// Execute marlin's gptq/awq gemm
-// is_k_full indicates whether the weights are K-dimensionally splited
-// has_zp indicates zero data
-// has_act_order indicates whether it is a gptq-desc
-// is_awq indicates whether it is an AWQ model
-template <typename T>
-void InvokeMarlinGroupGemm(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx,
-                           void* perm, void* workspace, void* c, void* c_tmp, int64_t size_m, int64_t size_n,
-                           int64_t size_k, int64_t num_groups, bool is_k_full, bool has_zp, bool has_act_order,
-                           bool is_awq, int rank, cudaStream_t stream) {
-  llm_kernels::nvidia::gptq_marlin_gemm<T>(a, a_tmp, b_q_weight, b_scales, b_zeros, g_idx, perm, workspace, c, c_tmp,
-                                           size_m, size_n, size_k, num_groups, is_k_full, has_zp, has_act_order, is_awq,
-                                           rank, stream);
+std::vector<int64_t> GetMarlinAwqRepackMeta(int64_t size_k, int64_t size_n, int64_t num_bits) {
+  return llm_kernels::nvidia::marlin::awq_marlin_repack_meta(size_k, size_n, num_bits);
 }
-#define INVOKE_MARLIN_GROUP_GEMM(T)                                                                                    \
-  template void InvokeMarlinGroupGemm<T>(                                                                              \
-      void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx, void* perm, void* workspace, \
-      void* c, void* c_tmp, int64_t size_m, int64_t size_n, int64_t size_k, int64_t num_groups, bool is_k_full,        \
-      bool has_zp, bool has_act_order, bool is_awq, int rank, cudaStream_t stream)
-INVOKE_MARLIN_GROUP_GEMM(float);
-INVOKE_MARLIN_GROUP_GEMM(half);
-#ifdef ENABLE_BFLOAT16
-INVOKE_MARLIN_GROUP_GEMM(__nv_bfloat16);
-#endif
-#undef INVOKE_MARLIN_GROUP_GEMM
 
-// Weighted layout transformation for GPTQ in marlin backend
-void InvokeMarlinGptqRepack(const uint32_t* b_q_weight_ptr, const uint32_t* perm_ptr, uint32_t* out_ptr, int64_t size_k,
+void InvokeMarlinGptqRepack(const void* b_q_weight_ptr, const void* perm_ptr, void* out_ptr, int64_t size_k,
                             int64_t size_n, int64_t num_bits, bool has_perm, int rank, cudaStream_t stream) {
-  llm_kernels::nvidia::gptq_marlin_repack(b_q_weight_ptr, perm_ptr, out_ptr, size_k, size_n, num_bits, has_perm, rank,
-                                          stream);
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::marlin::gptq_marlin_repack(
+      reinterpret_cast<const uint32_t*>(b_q_weight_ptr), reinterpret_cast<const uint32_t*>(perm_ptr),
+      reinterpret_cast<uint32_t*>(out_ptr), size_k, size_n, num_bits, has_perm, rank, stream));
 }
 
-// Weighted layout transformation for AWQ in marlin backend
-void InvokeMarlinAwqRepack(const uint32_t* b_q_weight_ptr, uint32_t* out_ptr, int64_t size_k, int64_t size_n,
-                           int64_t num_bits, int rank, cudaStream_t stream) {
-  llm_kernels::nvidia::awq_marlin_repack(b_q_weight_ptr, out_ptr, size_k, size_n, num_bits, rank, stream);
+std::vector<int64_t> GetMarlinGptqRepackMeta(int64_t size_k, int64_t size_n, int64_t num_bits) {
+  return llm_kernels::nvidia::marlin::gptq_marlin_repack_meta(size_k, size_n, num_bits);
 }
+
+template <typename T>
+llm_kernels::nvidia::marlin::WorkspaceInfo GetMarlinWorkspace(bool use_fp32_reduce, bool has_act_order, int rank,
+                                                              int64_t size_m, int64_t size_k) {
+  return llm_kernels::nvidia::marlin::get_workspace<T>(use_fp32_reduce, has_act_order, rank, size_m, size_k);
+}
+#define GET_MARLIN_WORKSPACE(T)                                                                                       \
+  template llm_kernels::nvidia::marlin::WorkspaceInfo GetMarlinWorkspace<T>(bool use_fp32_reduce, bool has_act_order, \
+                                                                            int rank, int64_t size_m, int64_t size_k)
+GET_MARLIN_WORKSPACE(float);
+GET_MARLIN_WORKSPACE(half);
+#ifdef ENABLE_BFLOAT16
+GET_MARLIN_WORKSPACE(__nv_bfloat16);
+#endif
+#undef GET_MARLIN_WORKSPACE
+
+template <typename T>
+void InvokeMarlinPermuteScales(cudaStream_t stream, const void* input, void* output, const size_t k, const size_t n,
+                               const int64_t groupsize) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::marlin::permute_scales<T>(stream, reinterpret_cast<const T*>(input),
+                                                                       reinterpret_cast<T*>(output), k, n, groupsize));
+}
+#define INVOKE_MARLIN_PERMUTE_SCALES(T)                                                                            \
+  template void InvokeMarlinPermuteScales<T>(cudaStream_t stream, const void* input, void* output, const size_t k, \
+                                             const size_t n, const int64_t groupsize)
+INVOKE_MARLIN_PERMUTE_SCALES(float);
+INVOKE_MARLIN_PERMUTE_SCALES(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_MARLIN_PERMUTE_SCALES(__nv_bfloat16);
+#endif
+#undef INVOKE_MARLIN_PERMUTE_SCALES
+
+template <typename T>
+void InvokeMarlinGemm(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros, void* g_idx, void* perm,
+                      void* workspace, void* c, void* c_tmp, int64_t size_m, int64_t size_n, int64_t size_k,
+                      int64_t num_groups, bool is_k_full, bool use_atomic_add, bool use_fp32_reduce, bool is_zp_float,
+                      bool has_zp, bool has_act_order, bool is_awq, int rank, cudaStream_t stream) {
+  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::marlin::gptq_marlin_gemm<T>(
+      a, a_tmp, b_q_weight, b_scales, b_zeros, g_idx, perm, workspace, c, c_tmp, size_m, size_n, size_k, num_groups,
+      is_k_full, use_atomic_add, use_fp32_reduce, is_zp_float, has_zp, has_act_order, is_awq, rank, stream));
+}
+#define INVOKE_MARLIN_GEMM(T)                                                                                       \
+  template void InvokeMarlinGemm<T>(void* a, void* a_tmp, void* b_q_weight, void* b_scales, void* b_zeros,          \
+                                    void* g_idx, void* perm, void* workspace, void* c, void* c_tmp, int64_t size_m, \
+                                    int64_t size_n, int64_t size_k, int64_t num_groups, bool is_k_full,             \
+                                    bool use_atomic_add, bool use_fp32_reduce, bool is_zp_float, bool has_zp,       \
+                                    bool has_act_order, bool is_awq, int rank, cudaStream_t stream)
+INVOKE_MARLIN_GEMM(float);
+INVOKE_MARLIN_GEMM(half);
+#ifdef ENABLE_BFLOAT16
+INVOKE_MARLIN_GEMM(__nv_bfloat16);
+#endif
+#undef INVOKE_MARLIN_GEMM
 
 template <typename T>
 torch::ScalarType GetTorchDataType();
@@ -1642,7 +1670,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       }
       InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
                         compressed_kv_ptr, kv_b_nope_proj_weight, hidden_buffer_0, GetMacheteDataType<SCALAR_T>(),
-                        llm_kernels::nvidia::machete::kU4B8, kv_b_nope_weight_scale,
+                        llm_kernels::nvidia::vllm_dtype::kU4B8, kv_b_nope_weight_scale,
                         std::optional<std::vector<size_t>>({static_cast<size_t>(kv_lora_rank / 128),
                                                             static_cast<size_t>(num_heads * qk_nope_head_dim)}),
                         GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
@@ -1671,7 +1699,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       }
       InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * v_head_dim, kv_lora_rank,
                         compressed_kv_ptr, v_head_proj_weight, out, GetMacheteDataType<SCALAR_T>(),
-                        llm_kernels::nvidia::machete::kU4B8, v_head_weight_scale,
+                        llm_kernels::nvidia::vllm_dtype::kU4B8, v_head_weight_scale,
                         std::optional<std::vector<size_t>>(
                             {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * v_head_dim)}),
                         GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
@@ -1848,13 +1876,13 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
           if (static_cast<size_t>(total_prefix_len) < machete_schedule_map.size()) {
             best_schedule = std::optional<std::string>(machete_schedule_map[total_prefix_len]);
           }
-          InvokeMacheteGemm(workspace_size, workspace, stream, total_prefix_len, num_heads * qk_nope_head_dim,
-                            kv_lora_rank, prefix_kv_buffer, kv_b_nope_proj_weight, prefix_k_up_buffer,
-                            GetMacheteDataType<SCALAR_T>(), llm_kernels::nvidia::machete::kU4B8, kv_b_nope_weight_scale,
-                            std::optional<std::vector<size_t>>({static_cast<size_t>(kv_lora_rank / 128),
-                                                                static_cast<size_t>(num_heads * qk_nope_head_dim)}),
-                            GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128,
-                            best_schedule);
+          InvokeMacheteGemm(
+              workspace_size, workspace, stream, total_prefix_len, num_heads * qk_nope_head_dim, kv_lora_rank,
+              prefix_kv_buffer, kv_b_nope_proj_weight, prefix_k_up_buffer, GetMacheteDataType<SCALAR_T>(),
+              llm_kernels::nvidia::vllm_dtype::kU4B8, kv_b_nope_weight_scale,
+              std::optional<std::vector<size_t>>(
+                  {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * qk_nope_head_dim)}),
+              GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
         } else {
           KLLM_THROW(fmt::format("MLA not support quant mode: {}", mm_quant_mode));
         }
@@ -1881,7 +1909,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
           }
           InvokeMacheteGemm(workspace_size, workspace, stream, total_prefix_len, num_heads * v_head_dim, kv_lora_rank,
                             prefix_kv_buffer, v_head_proj_weight, prefix_v_up_buffer, GetMacheteDataType<SCALAR_T>(),
-                            llm_kernels::nvidia::machete::kU4B8, v_head_weight_scale,
+                            llm_kernels::nvidia::vllm_dtype::kU4B8, v_head_weight_scale,
                             std::optional<std::vector<size_t>>(
                                 {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * v_head_dim)}),
                             GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128,
@@ -1998,7 +2026,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
       }
       InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, o_proj_dim, num_heads * v_head_dim,
                         hidden_buffer_0, o_proj_weight, out, GetMacheteDataType<SCALAR_T>(),
-                        llm_kernels::nvidia::machete::kU4B8, o_weight_scale,
+                        llm_kernels::nvidia::vllm_dtype::kU4B8, o_weight_scale,
                         std::optional<std::vector<size_t>>(
                             {static_cast<size_t>(num_heads * v_head_dim / 128), static_cast<size_t>(o_proj_dim)}),
                         GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
@@ -2089,7 +2117,7 @@ void InvokeMlaPagedAttention(
       }
       InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * qk_nope_head_dim, kv_lora_rank,
                         compressed_kv_ptr, kv_b_nope_proj_weight, hidden_buffer_0, GetMacheteDataType<SCALAR_T>(),
-                        llm_kernels::nvidia::machete::kU4B8, kv_b_nope_weight_scale,
+                        llm_kernels::nvidia::vllm_dtype::kU4B8, kv_b_nope_weight_scale,
                         std::optional<std::vector<size_t>>({static_cast<size_t>(kv_lora_rank / 128),
                                                             static_cast<size_t>(num_heads * qk_nope_head_dim)}),
                         GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
@@ -2123,7 +2151,7 @@ void InvokeMlaPagedAttention(
       }
       InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, num_heads * v_head_dim, kv_lora_rank,
                         compressed_kv_ptr, v_head_proj_weight, output_ptr, GetMacheteDataType<SCALAR_T>(),
-                        llm_kernels::nvidia::machete::kU4B8, v_head_weight_scale,
+                        llm_kernels::nvidia::vllm_dtype::kU4B8, v_head_weight_scale,
                         std::optional<std::vector<size_t>>(
                             {static_cast<size_t>(kv_lora_rank / 128), static_cast<size_t>(num_heads * v_head_dim)}),
                         GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
@@ -2281,7 +2309,7 @@ void InvokeMlaPagedAttention(
       }
       InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, o_proj_dim, num_heads * v_head_dim,
                         hidden_buffer_0, o_proj_weight, output_ptr, GetMacheteDataType<SCALAR_T>(),
-                        llm_kernels::nvidia::machete::kU4B8, o_weight_scale,
+                        llm_kernels::nvidia::vllm_dtype::kU4B8, o_weight_scale,
                         std::optional<std::vector<size_t>>(
                             {static_cast<size_t>(num_heads * v_head_dim / 128), static_cast<size_t>(o_proj_dim)}),
                         GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);
@@ -2477,7 +2505,7 @@ void InvokeAbsorbMlaPagedAttention(
         }
         InvokeMacheteGemm(workspace_size, workspace, stream, total_tokens, w_uv_o_dim, num_heads * v_head_dim,
                           hidden_buffer_0, w_o_weight, output_ptr, GetMacheteDataType<SCALAR_T>(),
-                          llm_kernels::nvidia::machete::kU4B8, o_weight_scale,
+                          llm_kernels::nvidia::vllm_dtype::kU4B8, o_weight_scale,
                           std::optional<std::vector<size_t>>(
                               {static_cast<size_t>(num_heads * v_head_dim / 128), static_cast<size_t>(w_uv_o_dim)}),
                           GetMacheteDataType<SCALAR_T>(), std::nullopt, std::nullopt, std::nullopt, 128, best_schedule);

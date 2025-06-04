@@ -19,7 +19,7 @@ namespace ksana_llm {
 
 class CutlassUtils {
  public:
-  CutlassUtils(int rank, int bits, std::shared_ptr<Context> context) : rank_(rank), bits_(bits), context_(context) {}
+  CutlassUtils(std::shared_ptr<Context> context, int rank, int bits) : context_(context), rank_(rank), bits_(bits) {}
 
 #ifdef ENABLE_CUDA
   torch::Tensor CutlassGetReverseOrder(const torch::Tensor& iweights);

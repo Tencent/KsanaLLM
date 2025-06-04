@@ -17,7 +17,7 @@
  * [vLLM Project] https://github.com/vllm-project/vllm/tree/v0.8.2/csrc/cutlass_extensions
  */
 
-#include "cutlass_extensions/common.hpp"
+#include "csrc/kernels/nvidia/machete/cutlass_extensions/common.hpp"
 
 int32_t get_sm_version_num() {
   int32_t major_capability, minor_capability;

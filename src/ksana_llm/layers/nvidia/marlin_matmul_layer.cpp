@@ -2,8 +2,7 @@
 
 ==============================================================================*/
 #include "ksana_llm/layers/marlin_matmul_layer.h"
-#include "csrc/kernels/nvidia/gptq_marlin/gptq_marlin.h"
-#include "csrc/kernels/nvidia/gptq_marlin/marlin_params.h"
+#include "csrc/kernels/nvidia/gptq_marlin/marlin_wrapper.h"
 #include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
 #include "ksana_llm/utils/utils.h"
 
@@ -31,16 +30,16 @@ Status MarlinMatMulLayer<T, WT>::Init(const std::vector<std::any>& parameters, s
   return Status();
 }
 
+inline size_t AlignAddress(size_t size) { return (size + 255) & (~255); }
+
 template <typename T, DataType WT>
 size_t MarlinMatMulLayer<T, WT>::GetWorkSpaceSize() {
   if constexpr (WT == TYPE_I4_GROUP) {
-    int reduce_n = max_n_;
-    int reduce_max_m = GetMarlinReduceMaxM(max_m_, llm_kernels::nvidia::marlin::max_par);
-    int workspace_size = (max_n_ / llm_kernels::nvidia::marlin::min_thread_n) * llm_kernels::nvidia::marlin::max_par;
+    llm_kernels::nvidia::marlin::WorkspaceInfo info = GetMarlinWorkspace<T>(true, is_gptq_desc_, rank_, max_m_, max_k_);
 
-    marlin_workspace_size_ = workspace_size * sizeof(int32_t);
-    marlin_input_tmp_size_ = max_m_ * max_k_ * sizeof(half);
-    marlin_output_tmp_size_ = reduce_max_m * reduce_n * sizeof(float);
+    marlin_workspace_size_ = AlignAddress(info.workspace_size);
+    marlin_input_tmp_size_ = AlignAddress(info.a_tmp_size);
+    marlin_output_tmp_size_ = AlignAddress(info.c_tmp_size);
 
     marlin_workspace_offset_ = 0;
     marlin_input_tmp_offset_ = marlin_workspace_offset_ + marlin_workspace_size_;
@@ -73,12 +72,12 @@ Status MarlinMatMulLayer<T, WT>::Forward(const std::vector<Tensor>& input_tensor
     const size_t num_group = weight_tensor.scales->shape[0];
     MemsetAsync(workspace_buffer_->GetPtr<void>() + marlin_workspace_offset_, 0, marlin_workspace_size_,
                 context_->GetComputeStreams()[rank_]);
-    InvokeMarlinGroupGemm<T>(
-        input_tensors[0].GetPtr<void>(), workspace_buffer_->GetPtr<void>() + marlin_input_tmp_offset_, p_qweight_tensor,
-        p_scales_tensor, p_zeros_tensor, p_g_idx_tensor, p_perm_tensor,
-        workspace_buffer_->GetPtr<void>() + marlin_workspace_offset_, output_tensors[0].GetPtr<void>(),
-        workspace_buffer_->GetPtr<void>() + marlin_output_tmp_offset_, m, n, k, num_group, is_k_full_, is_awq_,
-        is_gptq_desc_, is_awq_, rank_, context_->GetComputeStreams()[rank_].Get());
+    InvokeMarlinGemm<T>(input_tensors[0].GetPtr<void>(), workspace_buffer_->GetPtr<void>() + marlin_input_tmp_offset_,
+                        p_qweight_tensor, p_scales_tensor, p_zeros_tensor, p_g_idx_tensor, p_perm_tensor,
+                        workspace_buffer_->GetPtr<void>() + marlin_workspace_offset_, output_tensors[0].GetPtr<void>(),
+                        workspace_buffer_->GetPtr<void>() + marlin_output_tmp_offset_, m, n, k, num_group, is_k_full_,
+                        true, true, false, is_awq_, is_gptq_desc_, is_awq_, rank_,
+                        context_->GetComputeStreams()[rank_].Get());
 
     output_tensors[0].shape = {m, n};
     output_tensors[0].dtype = input_tensors[0].dtype;

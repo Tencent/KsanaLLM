@@ -14,14 +14,15 @@
  * limitations under the License.
  *
  * Adapted from
- * [vLLM Project] https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/quantization/machete/machete_prepack_launcher.cuh
+ * [vLLM Project]
+ * https://github.com/vllm-project/vllm/blob/v0.8.2/csrc/quantization/machete/machete_prepack_launcher.cuh
  */
 
 #pragma once
 
-#include "machete_prepack_kernel.cuh"
-#include "cutlass_extensions/torch_utils.hpp"
-#include "scalar_type.hpp"
+#include "csrc/kernels/nvidia/machete/cutlass_extensions/torch_utils.hpp"
+#include "csrc/kernels/nvidia/machete/machete_prepack_kernel.cuh"
+#include "csrc/utils/nvidia/scalar_type.hpp"
 
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "csrc/utils/nvidia/string_utils.h"
@@ -35,9 +36,9 @@ namespace machete {
 struct PrepackBArgs {
   const void* B_ptr;
   const std::vector<size_t>& B_shape;
-  llm_kernels::nvidia::machete::ScalarType a_type;
-  llm_kernels::nvidia::machete::ScalarType b_type;
-  std::optional<llm_kernels::nvidia::machete::ScalarType> maybe_group_scales_type;
+  llm_kernels::nvidia::vllm_dtype::ScalarType a_type;
+  llm_kernels::nvidia::vllm_dtype::ScalarType b_type;
+  std::optional<llm_kernels::nvidia::vllm_dtype::ScalarType> maybe_group_scales_type;
 };
 
 template <typename PrepackedLayoutB>
@@ -58,10 +59,9 @@ void prepack_impl(const void* inB, const std::vector<size_t> inB_shape, void* ou
 
   KLLM_KERNEL_CHECK_WITH_INFO(
       (inB_shape[0] * eles_per_storage) % size<1>(PPBlockShape_NK{}) == 0,
-      fmtstr("B.shape[0] (in terms of unpacked elements) must be a multiple of {}",
-      size<1>(PPBlockShape_NK{})));
+      fmtstr("B.shape[0] (in terms of unpacked elements) must be a multiple of {}", size<1>(PPBlockShape_NK{})));
   KLLM_KERNEL_CHECK_WITH_INFO(inB_shape[1] % size<0>(PPBlockShape_NK{}) == 0,
-              fmtstr("B.shape[1] must be a multiple of {}", size<0>(PPBlockShape_NK{})));
+                              fmtstr("B.shape[1] must be a multiple of {}", size<0>(PPBlockShape_NK{})));
 
   using StrideB = cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>;
   // auto const l_inBt_packed = make_cute_layout<StrideB>(inBt_packed, "B");
