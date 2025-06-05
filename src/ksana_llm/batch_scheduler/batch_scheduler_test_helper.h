@@ -436,6 +436,79 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
   std::unordered_map<int, std::shared_ptr<BlockAllocatorInterface>> dev_allocators_;
 };
 
+inline void GenerateAFakeToken(std::vector<int>& input_tokens, int& output_token, int seed) {
+  int sum_of_elems = std::accumulate(input_tokens.begin(), input_tokens.end(), 0);
+  output_token = ((sum_of_elems * 0x3e1f9d7) % 0x19de1f3 + seed) % 200000;
+}
+
+inline int GetFakeSeed(int offset, const std::vector<std::pair<int, int>>& seeds) {
+  KLLM_CHECK_WITH_INFO(offset >= 0, "");
+  int seed = -1;
+  for (auto& it : seeds) {
+    if (offset >= it.first) {
+      seed = it.second;
+    }
+    if (offset < it.first) {
+      break;
+    }
+  }
+  return seed;
+}
+
+inline int GetFakeEndId() { return -1; }
+
+inline void GenerateFakeTokens(std::vector<int>& input_tokens, int output_token_num, std::vector<int>& output_tokens,
+                               bool with_eos, const std::vector<std::pair<int, int>>& seed_list) {
+  output_tokens.clear();
+  if (input_tokens.size() > 0) {
+    output_tokens.resize(input_tokens.size());
+    std::copy(input_tokens.begin(), input_tokens.end(), output_tokens.begin());
+  }
+
+  // Generate tokens
+  if (with_eos) {
+    output_token_num--;
+  }
+  for (int i = 0; i < output_token_num; i++) {
+    int output_token;
+    GenerateAFakeToken(output_tokens, output_token, GetFakeSeed(input_tokens.size() + i, seed_list));
+    output_tokens.push_back(output_token);
+  }
+  if (with_eos) {
+    output_tokens.push_back(GetFakeEndId());
+  }
+}
+
+inline std::vector<std::shared_ptr<InferRequest>> InitFakeRequest(int req_id, int input_token_num,
+                                                                  int expected_output_token_num,
+                                                                  std::shared_ptr<Request>& req,
+                                                                  const std::vector<std::pair<int, int>>& seeds,
+                                                                  size_t tp_num) {
+  KLLM_LOG_DEBUG << "Init req " << req_id << ", input_token_num=" << input_token_num
+                 << ", expect_output_token_num=" << expected_output_token_num;
+  std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
+  ksana_python_input->sampling_config.num_beams = 0;
+  ksana_python_input->sampling_config.num_return_sequences = 1;
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>(
+      std::unordered_map<std::string, std::string>{{"key1", "value1"}, {"key2", "value2"}});
+  req = std::make_shared<Request>(ksana_python_input, req_ctx);
+  req->req_id = req_id;
+  req->model_name = "llama";
+  req->waiter = std::make_shared<Waiter>(1);
+  std::vector<int> dummy_tokens;
+  GenerateFakeTokens(dummy_tokens, input_token_num, req->input_tokens, false, seeds);
+  req->output_tokens = req->input_tokens;
+
+  std::vector<std::shared_ptr<InferRequest>> infer_req_list;
+  for (size_t i = 0; i < req->output_group.size(); i++) {
+    std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
+    infer_req->sampling_config.stop_token_ids.push_back(GetFakeEndId());
+    infer_req->kv_cache_blocks.resize(tp_num);
+    infer_req_list.push_back(infer_req);
+  }
+  return infer_req_list;
+}
+
 class BatchSchedulerEnvironmentSimulator {
  public:
   BatchSchedulerEnvironmentSimulator(const BlockManagerConfig& block_manager_config, int tp_num,
@@ -501,60 +574,19 @@ class BatchSchedulerEnvironmentSimulator {
     std::this_thread::sleep_for(std::chrono::microseconds(2));
   }
 
-  void GenerateTokens(std::vector<int>& input_tokens, int output_token_num, std::vector<int>& output_tokens,
-                      bool with_eos, const std::vector<std::pair<int, int>>& seed_list) {
-    output_tokens.clear();
-    if (input_tokens.size() > 0) {
-      output_tokens.resize(input_tokens.size());
-      std::copy(input_tokens.begin(), input_tokens.end(), output_tokens.begin());
-    }
-
-    // Generate tokens
-    if (with_eos) {
-      output_token_num--;
-    }
-    for (int i = 0; i < output_token_num; i++) {
-      int output_token;
-      GenerateAToken(output_tokens, output_token, GetSeed(input_tokens.size() + i, seed_list));
-      output_tokens.push_back(output_token);
-    }
-    if (with_eos) {
-      output_tokens.push_back(GetEndId());
-    }
-  }
-
   bool IsRequestFinished(std::shared_ptr<InferRequest>& req) { return req->output_tokens.back() == GetEndId(); }
 
-  int GetEndId() { return -1; }
+  int GetEndId() { return GetFakeEndId(); }
 
   std::vector<std::shared_ptr<InferRequest>> InitRequest(int req_id, int input_token_num, int expected_output_token_num,
                                                          std::shared_ptr<Request>& req,
                                                          const std::vector<std::pair<int, int>>& seeds) {
-    KLLM_LOG_DEBUG << "Init req " << req_id << ", input_token_num=" << input_token_num
-                   << ", expect_output_token_num=" << expected_output_token_num;
-    std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
-    ksana_python_input->sampling_config.num_beams = 0;
-    ksana_python_input->sampling_config.num_return_sequences = 1;
-    auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>(
-        std::unordered_map<std::string, std::string>{{"key1", "value1"}, {"key2", "value2"}});
-    req = std::make_shared<Request>(ksana_python_input, req_ctx);
-    req->req_id = req_id;
-    req->model_name = "llama";
-    req->waiter = std::make_shared<Waiter>(1);
-    std::vector<int> dummy_tokens;
-    GenerateTokens(dummy_tokens, input_token_num, req->input_tokens, false, seeds);
-    req->output_tokens = req->input_tokens;
-
-    std::vector<std::shared_ptr<InferRequest>> infer_req_list;
+    std::vector<std::shared_ptr<InferRequest>> infer_req_list =
+        InitFakeRequest(req_id, input_token_num, expected_output_token_num, req, seeds, tp_num_);
     for (size_t i = 0; i < req->output_group.size(); i++) {
-      std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
-      infer_req->sampling_config.stop_token_ids.push_back(GetEndId());
-      infer_req->kv_cache_blocks.resize(tp_num_);
-
+      std::shared_ptr<InferRequest> infer_req = infer_req_list[i];
       SetRequestOutputTokenNum(infer_req, expected_output_token_num);
       SetRequestGenerationSeeds(infer_req->req_id, seeds);
-
-      infer_req_list.push_back(infer_req);
     }
     return infer_req_list;
   }
@@ -568,8 +600,8 @@ class BatchSchedulerEnvironmentSimulator {
     std::vector<int> expect_output_tokens;
     bool with_eos = true;
 
-    GenerateTokens(req->input_tokens, expected_generate_output_token_num, expect_output_tokens, with_eos,
-                   req_generation_seeds_[req->req_id]);
+    GenerateFakeTokens(req->input_tokens, expected_generate_output_token_num, expect_output_tokens, with_eos,
+                       req_generation_seeds_[req->req_id]);
     if (req->finish_status.OK()) {
       EXPECT_EQ(expect_output_tokens.size(), req->output_tokens.size());
       if (expect_output_tokens.size() != req->output_tokens.size()) {
@@ -618,23 +650,10 @@ class BatchSchedulerEnvironmentSimulator {
   }
 
   void GenerateAToken(std::vector<int>& input_tokens, int& output_token, int seed) {
-    int sum_of_elems = std::accumulate(input_tokens.begin(), input_tokens.end(), 0);
-    output_token = ((sum_of_elems * 0x3e1f9d7) % 0x19de1f3 + seed) % 200000;
+    GenerateAFakeToken(input_tokens, output_token, seed);
   }
 
-  int GetSeed(int offset, const std::vector<std::pair<int, int>>& seeds) {
-    KLLM_CHECK_WITH_INFO(offset >= 0, "");
-    int seed = -1;
-    for (auto& it : seeds) {
-      if (offset >= it.first) {
-        seed = it.second;
-      }
-      if (offset < it.first) {
-        break;
-      }
-    }
-    return seed;
-  }
+  int GetSeed(int offset, const std::vector<std::pair<int, int>>& seeds) { return GetFakeSeed(offset, seeds); }
 
  private:
   std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group_ = nullptr;

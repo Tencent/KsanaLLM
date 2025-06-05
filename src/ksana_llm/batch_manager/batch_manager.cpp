@@ -24,7 +24,6 @@ namespace ksana_llm {
 
 BatchManager::BatchManager(std::shared_ptr<Context> context, size_t max_pp_batch_num) {
   context_ = context;
-  queue_waiter_ = std::make_shared<Waiter>(1);
 
   // Check that max_pp_batch_num is not zero
   if (max_pp_batch_num == 0) {
@@ -103,14 +102,6 @@ Status BatchManager::Enqueue(std::shared_ptr<Request> &req) {
     }
   }
 
-  // Notify the scheduler only after the current batch of requests has been enqueued.
-  // TODO(yfjin): Requests in the same batch need to share status. if any request fails,
-  // all requests should stop and return the error status. Currently, only requests with
-  // errors will be returned, while other requests will continue the inference, although
-  // their results wiil be ignored in LocalEndpoint::HandleForward.
-  if (req->last_in_batch) {
-    queue_waiter_->Notify();
-  }
   return enqueue_status;
 }
 
@@ -126,9 +117,8 @@ Status BatchManager::MainProcess(size_t pp_batch_idx) {
     std::shared_ptr<ScheduleOutputGroup> schedule_output_group = batch_scheduler_->Schedule(pp_batch_idx);
     ScheduleOutput schedule_output = MergeScheduleOutputGroup(schedule_output_group);
     if (schedule_output_group->RunningSize() == 0) {
-      if (batch_scheduler_->IsIdle() && !terminated_) {
-        queue_waiter_->Wait();
-        queue_waiter_->Reset(1);
+      if (batch_scheduler_->IsIdle(pp_batch_idx) && !terminated_) {
+        batch_scheduler_->WaitUntilHaveReqs(pp_batch_idx);
       } else {
         KLLM_LOG_DEBUG << "pp_batch_idx=" << pp_batch_idx << " not idle, sleep 100ms";
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -254,8 +244,9 @@ Status BatchManager::Stop() {
 
   terminated_ = true;
 
-  // Break process loop.
-  queue_waiter_->Stop();
+  if (batch_scheduler_) {
+    batch_scheduler_->Stop();
+  }
 
   // stop data hub pool, will unlock the blocking Get().
   KLLM_LOG_INFO << "Stop data hub pool.";

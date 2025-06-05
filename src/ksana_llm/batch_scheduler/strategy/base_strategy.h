@@ -19,6 +19,8 @@ class BaseScheduleStrategy {
   BaseScheduleStrategy(const BatchSchedulerConfig& batch_scheduler_config, int tp_num)
       : batch_scheduler_config_(batch_scheduler_config), tp_num_(tp_num) {}
 
+  virtual void UpdateRunningRequests() = 0;
+
   // Get the next infer reqs that ready to run.
   virtual void Schedule(std::vector<std::shared_ptr<InferRequest>>& waiting_reqs) = 0;
 

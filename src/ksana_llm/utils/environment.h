@@ -226,9 +226,14 @@ enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };
 
 enum ScheduleStrategy { CONTINUOUS_BATCHING = 0 };
 
+enum PPMultibatchWBStrategy { NO_WB = 0, NO_DYNAMIC_WB = 1, WB_BATCH_REQ = 2, WB_BATCH_TOKEN = 3 };
+
 struct BatchSchedulerConfig {
   // The batch schedule strategy.
   ScheduleStrategy schedule_strategy = ScheduleStrategy::CONTINUOUS_BATCHING;
+
+  // PP Multibatch workload balance strategy
+  PPMultibatchWBStrategy pp_multibatch_wb_strategy = PPMultibatchWBStrategy::NO_WB;
 
   // Max waiting time in millisecond.
   size_t waiting_timeout_in_ms = 600000;

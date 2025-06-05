@@ -11,6 +11,7 @@
 #include "ksana_llm/batch_scheduler/batch_scheduler_interface.h"
 #include "ksana_llm/batch_scheduler/state/batch_state.h"
 #include "ksana_llm/batch_scheduler/strategy/strategy_factory.h"
+#include "ksana_llm/batch_scheduler/workload_balance/pp_multibatch_balancer.h"
 
 #include "ksana_llm/cache_manager/cache_manager_interface.h"
 
@@ -38,7 +39,11 @@ class BatchScheduler : public BatchSchedulerInterface {
   std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) override;
 
   // Whether the scheduler is idle, that is, waiting buffer and swapped queue is both empty.
-  bool IsIdle() override;
+  bool IsIdle(size_t pp_batch_idx) override;
+
+  void WaitUntilHaveReqs(size_t pp_batch_idx) override;
+
+  void Stop() override;
 
  private:
   // Add infer requests to waiting buffer queue, and reject requests if the queue is full.
@@ -50,6 +55,8 @@ class BatchScheduler : public BatchSchedulerInterface {
   // balance waiting reqs to dp_waiting_reqs_ by batch_state_
   // the output is dp_waiting_reqs_
   void BalanceWaitingReqs();
+
+  void BalancePPMultiBatchReqs(size_t pp_batch_idx);
 
   void ReportBatchState(std::shared_ptr<BatchState> batch_state);
 
@@ -80,11 +87,16 @@ class BatchScheduler : public BatchSchedulerInterface {
   // Balance requests algorithm
   std::unique_ptr<BalanceReqsAlgo> balance_reqs_algo_ = nullptr;
 
+  // Balance requests among multiple batchs in pipeline parallel
+  std::unique_ptr<PPMultibatchWorkloadBalancer> pp_multibatch_wl_balancer_ = nullptr;
+
   // NOTE(karlluo, jackyjtang): The thread pool is not thread safe, so we need to be temp variable
   // group of all strategy schedule outputs
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group_;
 
   std::mutex schedule_mutex_;
+
+  bool terminating_ = false;
 };
 
 }  // namespace ksana_llm

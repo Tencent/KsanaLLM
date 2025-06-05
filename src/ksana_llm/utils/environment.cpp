@@ -468,6 +468,8 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
   // Read batch scheduler config.
   batch_scheduler_config_.schedule_strategy = static_cast<ScheduleStrategy>(
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.schedule_strategy", 0));
+  batch_scheduler_config_.pp_multibatch_wb_strategy = static_cast<PPMultibatchWBStrategy>(
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.pp_multibatch_wb_strategy", 0));
   batch_scheduler_config_.waiting_timeout_in_ms =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.waiting_timeout_in_ms", 600000);
   batch_scheduler_config_.max_waiting_queue_len =

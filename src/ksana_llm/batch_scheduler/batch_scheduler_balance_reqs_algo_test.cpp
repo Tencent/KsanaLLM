@@ -202,7 +202,7 @@ TEST_F(BalanceReqsTest, BalanceWaitingReqsTest) {
   EXPECT_GE(test_batch_scheduler_->dp_waiting_reqs_[0].size(), test_batch_scheduler_->dp_waiting_reqs_[1].size());
   EXPECT_GE(test_batch_scheduler_->dp_waiting_reqs_[1].size(), test_batch_scheduler_->dp_waiting_reqs_[2].size());
 
-  EXPECT_TRUE(test_batch_scheduler_->IsIdle());
+  EXPECT_TRUE(test_batch_scheduler_->IsIdle(pp_batch_idx));
 }
 
 }  // namespace ksana_llm

@@ -15,6 +15,9 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
 
   virtual ~ContinuousBatchingStrategy() {}
 
+  // Update cache manager, process finished and timeout requests.
+  virtual void UpdateRunningRequests() override;
+
   virtual void Schedule(std::vector<std::shared_ptr<InferRequest>> &waiting_reqs) override;
 
  private:
@@ -56,8 +59,8 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // return [step_token_with_kv_cache, step_token_without_kv_cache]
   std::pair<size_t, size_t> CheckRunningQueueStepTokens();
 
-  // Update cache manager, process finished and timeout requests.
-  void UpdateRunningRequests(size_t &total_needed_block_num);
+  // Calculate how many blocks to be allocated.
+  size_t GetRunningRequestsBlockNeed();
 
   // Try to allocate request blocks. If failed, try the allocation again after all swapout finished.
   Status AllocateRequestBlocksWithRetry(std::shared_ptr<InferRequest> req, size_t &total_needed_block_num,

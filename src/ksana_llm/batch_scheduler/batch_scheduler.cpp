@@ -5,6 +5,7 @@
 #include "ksana_llm/batch_scheduler/batch_scheduler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <memory>
 #include <numeric>
@@ -39,7 +40,12 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
   waiting_reqs_.reserve(batch_scheduler_config_.max_waiting_queue_len * dp_num);
 
   schedule_output_group_ = std::make_shared<ScheduleOutputGroup>(dp_num);
-
+  KLLM_LOG_DEBUG << "pp_batch_num_" << pp_batch_num_ << ", batch_scheduler_config_.pp_multibatch_wb_strategy="
+                 << batch_scheduler_config_.pp_multibatch_wb_strategy;
+  if (batch_scheduler_config_.pp_multibatch_wb_strategy != PPMultibatchWBStrategy::NO_WB) {
+    pp_multibatch_wl_balancer_ =
+        std::make_unique<PPMultibatchWorkloadBalancer>(batch_scheduler_config_.pp_multibatch_wb_strategy);
+  }
   balance_reqs_algo_ = std::make_unique<BalanceReqsAlgo>();
   threadpool_ = std::make_unique<ThreadPool>(dp_num);
   threadpool_->Start();
@@ -58,7 +64,10 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
   }
 }
 
-BatchScheduler::~BatchScheduler() { threadpool_->Stop(); }
+BatchScheduler::~BatchScheduler() {
+  Stop();
+  threadpool_->Stop();
+}
 
 void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int dp_idx) {
   KLLM_CHECK_WITH_INFO(dp_idx < dp_num_, FormatStr("dp_idx %d is out of range, dp_num_ %d.", dp_idx, dp_num_));
@@ -91,7 +100,7 @@ Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>
   return EnqueueWaitingBufferQueue(infer_request_group);
 }
 
-bool BatchScheduler::IsIdle() {
+bool BatchScheduler::IsIdle(size_t pp_batch_idx) {
   bool waiting_buffer_emtpy = false;
   {
     std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
@@ -100,15 +109,22 @@ bool BatchScheduler::IsIdle() {
 
   bool batch_state_queue_empty = true;
   for (auto& dp_batch_states : batch_states_) {
-    for (auto& batch_state : dp_batch_states) {
-      std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
-      batch_state_queue_empty = batch_state_queue_empty && batch_state->swapped_queue.empty() &&
-                                batch_state->waiting_queue.empty() && batch_state->transfer_queue.empty();
-    }
+    auto& batch_state = dp_batch_states[pp_batch_idx];
+    std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
+    batch_state_queue_empty = batch_state_queue_empty && batch_state->swapped_queue.empty() &&
+                              batch_state->waiting_queue.empty() && batch_state->transfer_queue.empty();
   }
 
   return (waiting_buffer_emtpy && batch_state_queue_empty);
 }
+
+void BatchScheduler::WaitUntilHaveReqs(size_t pp_batch_idx) {
+  while (IsIdle(pp_batch_idx) && !terminating_) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+void BatchScheduler::Stop() { terminating_ = true; }
 
 Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
   std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
@@ -187,6 +203,14 @@ void BatchScheduler::BalanceWaitingReqs() {
   balance_reqs_algo_->BalanceReqs(workload, waiting_reqs_with_index, dp_waiting_reqs_);
 }
 
+void BatchScheduler::BalancePPMultiBatchReqs(size_t pp_batch_idx) {
+  if (!pp_multibatch_wl_balancer_) return;
+
+  for (size_t i = 0; i < dp_num_; ++i) {
+    pp_multibatch_wl_balancer_->BalancePPMultiBatchReqs(pp_batch_idx, dp_waiting_reqs_[i], batch_states_[i]);
+  }
+}
+
 void BatchScheduler::ReportBatchState(std::shared_ptr<BatchState> batch_state) {
   size_t batch_size = batch_state->schedule_output->running_reqs.size();
   REPORT_METRIC(batch_scheduler_batch_size, batch_size);
@@ -213,14 +237,20 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t pp_batch_id
   KLLM_LOG_DEBUG << "Try scheduler pp_batch_idx=" << pp_batch_idx << ", waiting_reqs_size:" << waiting_reqs_.size();
   Singleton<LayerProgressTracker>::GetInstance()->ResetState();
 
+  // Update running requests before workload balance
+  for (size_t i = 0; i < dp_num_; i++) {
+    schedule_strategies_[i]->SetBatchState(batch_states_[i][pp_batch_idx]);
+    schedule_strategies_[i]->UpdateRunningRequests();
+  }
+
   BalanceWaitingReqs();
+
+  BalancePPMultiBatchReqs(pp_batch_idx);
 
   std::vector<std::future<void>> futures;
   for (size_t i = 0; i < dp_num_; i++) {
-    futures.push_back(threadpool_->Submit([this, i, pp_batch_idx] {
-      schedule_strategies_[i]->SetBatchState(batch_states_[i][pp_batch_idx]);
-      schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]);
-    }));
+    futures.push_back(
+        threadpool_->Submit([this, i, pp_batch_idx] { schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]); }));
   }
 
   for (auto& future : futures) {

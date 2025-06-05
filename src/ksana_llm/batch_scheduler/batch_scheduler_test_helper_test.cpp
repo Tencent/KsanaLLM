@@ -313,7 +313,11 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
 
   virtual void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int idx) override {}
 
-  virtual bool IsIdle() override { return false; }
+  virtual bool IsIdle(size_t pp_batch_idx) override { return false; }
+
+  virtual void WaitUntilHaveReqs(size_t pp_batch_idx) override {}
+
+  virtual void Stop() override {}
 
  private:
   Status AddAnInferRequest(std::shared_ptr<InferRequest>& infer_req) {

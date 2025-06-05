@@ -240,7 +240,8 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
   return {step_token_num, step_not_kv_cached_token_num};
 }
 
-void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_block_num) {
+void ContinuousBatchingStrategy::UpdateRunningRequests() {
+  batch_state_->ResetInfoBeforeSchedule();
   KLLM_LOG_DEBUG << "update running requests size:" << batch_state_->schedule_output->running_reqs.size();
   for (auto it = batch_state_->schedule_output->running_reqs.begin();
        it != batch_state_->schedule_output->running_reqs.end();) {
@@ -388,14 +389,20 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(size_t &total_needed_bloc
     req->forwarding_tokens_draft_num = req->draft_tokens.size();
     req->sampling_token_num =
         req->logits_custom_length > 0 ? req->logits_custom_length : req->draft_tokens.size() + kStepGenerateTokenNum;
-    total_needed_block_num += cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
 
     KLLM_LOG_DEBUG << *req << "forwarding_tokens: " << req->forwarding_tokens
-                   << "total_needed_block_num:" << total_needed_block_num
                    << ", total_free_block_num:" << cache_manager_->GetUsableBlockNumber()
                    << ", future_free_block_num:" << cache_manager_->GetFutureFreeBlockNumber();
     ++it;
   }
+}
+
+size_t ContinuousBatchingStrategy::GetRunningRequestsBlockNeed() {
+  size_t total_needed_block_num = 0;
+  for (auto& req : batch_state_->schedule_output->running_reqs) {
+    total_needed_block_num += cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
+  }
+  return total_needed_block_num;
 }
 
 Status ContinuousBatchingStrategy::AllocateRequestBlocksWithRetry(std::shared_ptr<InferRequest> req,
@@ -434,9 +441,7 @@ void ContinuousBatchingStrategy::ProcessRunningQueue() {
     KLLM_LOG_ERROR << "ProcessRunningQueue error, info: " << status.GetMessage();
   }
 
-  // Update cache manager, process finished and timeout requests.
-  size_t total_needed_block_num = 0;
-  UpdateRunningRequests(total_needed_block_num);
+  size_t total_needed_block_num = GetRunningRequestsBlockNeed();
 
   if (batch_state_->schedule_output->running_reqs.empty() && batch_state_->waiting_queue.empty()) {
     // If running & waiting queue in current step is empty, wait all swapin jobs done if existed.
@@ -999,7 +1004,6 @@ void ContinuousBatchingStrategy::ProcessTransferQueue() {
 }
 
 void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferRequest>> &waiting_reqs) {
-  batch_state_->ResetInfoBeforeSchedule();
   batch_state_->MergeWaitingReqs(waiting_reqs);
   ProcessRunningQueue();
   ProcessSwappedQueue();

@@ -83,9 +83,6 @@ class BatchManager {
   // To guard result maintainer.
   std::mutex infer_reqs_maintainer_mutex_;
 
-  // A waiter used to notify scheduler.
-  std::shared_ptr<Waiter> queue_waiter_;
-
  private:
   ScheduleOutput MergeScheduleOutputGroup(std::shared_ptr<ScheduleOutputGroup> &schedule_output_group);
 };

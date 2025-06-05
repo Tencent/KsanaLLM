@@ -29,7 +29,11 @@ class BatchSchedulerInterface {
   virtual std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) = 0;
 
   // Whether the scheduler is idle, that is, waiting buffer and swapped queue is both empty.
-  virtual bool IsIdle() = 0;
+  virtual bool IsIdle(size_t pp_batch_idx) = 0;
+
+  virtual void WaitUntilHaveReqs(size_t pp_batch_idx) = 0;
+
+  virtual void Stop() = 0;
 };
 
 }  // namespace ksana_llm
