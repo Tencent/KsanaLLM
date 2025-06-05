@@ -80,8 +80,6 @@ DeepSeekV3DecoderLayer<T>::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, La
                                                        mla_buffers_);
 
   tp_comm_ = std::make_shared<TpCommunicator<T>>();
-
-  attn_dp_comm_ = std::make_unique<AttnDpCommunicator<T>>();
 }
 
 template <typename T>
@@ -90,7 +88,7 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
                                           bool need_add_residual_after_mlp) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.buffers_->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.buffers_->shared_buffer);
-  CREATE_BUFFER_SCOPE(dp_input_buffer_tensors, forwarding_context.buffers_->dp_input_buffer);
+  CREATE_BUFFER_SCOPE(extra_buffer_tensors, forwarding_context.buffers_->dp_input_buffer);
   if (need_add_residual_before_attn) {  // Adding the residual should have been done after mlp in the previous layer for
                                         // better performance.
     pre_attention_add_norm_->Forward({hidden_buffer_tensors_0[0], residual_buffer[0]}, hidden_buffer_tensors_0);
@@ -98,39 +96,12 @@ Status DeepSeekV3DecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, 
     input_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
   }
 
-  attn_dp_comm_->PrepareInput(dp_input_buffer_tensors, hidden_buffer_tensors_0, forwarding_context);
-
-  // Common attention
-  mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
-
-  ProfileEvent::PushEvent("DS_PostAttentionAllReduce", forwarding_context.rank_);
   if (forwarding_context.attn_data_parallel_size_ > 1) {
-    // NOTE(karlluo): for attention data parallel, we need to do allreduce inner attention dp and then allgather the
-    // alreduce result. for example, if we have 4 GPUs(tensor_para_size = 4), and each 2 GPUs relate to 1 attention
-    // dp(attn_data_para_size = 2).
-    // |-----------------TP 4------------------|
-    // |  GPU 0  |  GPU 1  |  GPU 2  |  GPU 3  |
-    // |  attn dp size = 2 |  attn dp size = 2 |
-    // |  dp group id = 0  |  dp group id = 1  |
-    // |    embedding tensor para forward      |
-    // |              all gather               |
-    // |----------------barrier----------------|
-    // |    layernorm tensor para forward      |
-    // |---------------------------------------|
-    // |   attn data para  |   attn data para  |
-    // |---------------------------------------|
-    // | group all reduce  | group all reduce  |
-    // |---------------------------------------|
-    // |              all gather               |
-    // |----------------barrier----------------|
-    // |       MOE tensor para forward         |
-    // |---------------------------------------|
-    attn_dp_comm_->ReorderOutput(reduce_buffer_tensors, hidden_buffer_tensors_0, dp_input_buffer_tensors,
-                                 forwarding_context);
+    mla_->DataParallelForward(hidden_buffer_tensors_0, reduce_buffer_tensors, extra_buffer_tensors, forwarding_context);
   } else {
-    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, extra_buffer_tensors, forwarding_context);
   }
-  ProfileEvent::PopEvent();
+  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
 
   post_attention_add_norm_->Forward({hidden_buffer_tensors_0[0], residual_buffer[0]}, hidden_buffer_tensors_0);
 

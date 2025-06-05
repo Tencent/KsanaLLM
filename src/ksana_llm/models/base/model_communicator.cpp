@@ -30,23 +30,15 @@ ModelCommunicator<T>::ModelCommunicator(Tensor* buffer, Tensor* input, int rank,
   nccl_all_gather_layer_ = std::make_shared<NcclAllGatherLayer<T>>();
   nccl_all_gather_layer_->Init({}, context_, rank_);
 
-  nccl_batch_all_gather_layer_ = std::make_shared<NcclBatchAllGatherLayer<T>>();
-  nccl_batch_all_gather_layer_->Init({}, context_, rank_);
-
   use_cuda_graph_ = Singleton<Environment>::GetInstance()->IsCudagraphEnabled();
 
   is_full_nvlink_ = context_->ext->IsFullNvLink();
 
   tp_size_ = context_->GetTensorParallelSize();
-  attn_dp_size_ = context_->GetAttnDataParallelSize();
 
   // ReduceSumLayer for tensor parallelism
   InitTensorParaCustomAllReduceSumLayer(input);
 
-  if (attn_dp_size_ > 1) {
-    // ReduceSumLayer for attention data parallelism
-    InitAttnDataParaCustomAllReduceSumLayer(input);
-  }
 #elif defined(ENABLE_ACL)
   hccl_all_reduce_sum_layer_ = std::make_shared<HcclAllReduceSumLayer<T>>();
   hccl_all_reduce_sum_layer_->Init({}, context, rank);
@@ -75,26 +67,6 @@ void ModelCommunicator<T>::InitTensorParaCustomAllReduceSumLayer(Tensor* input) 
   tp_custom_all_reduce_sum_layer_->Init(
       {input->GetPtr<void>(), tp_signal_tensor_.GetPtr<void>(), signal_sz,
        tp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz, /*is_group_custom_all_reduce*/ false},
-      context_, rank_);
-}
-
-template <typename T>
-void ModelCommunicator<T>::InitAttnDataParaCustomAllReduceSumLayer(Tensor* input) {
-  size_t max_size = input->GetTotalBytes();
-  size_t attn_each_dp_size = tp_size_ / attn_dp_size_;
-  if (attn_each_dp_size == 1) {
-    KLLM_LOG_DEBUG << "attn_each_dp_size is 1, no need to use custom all reduce sum layer";
-    return;
-  }
-  size_t largest_part = max_size / attn_each_dp_size + max_size % attn_each_dp_size;
-  size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
-  attn_dp_signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {signal_sz}, rank_);
-  constexpr size_t rank_data_sz = 8 * 1024 * 1024;
-  attn_dp_custom_all_reduce_sum_layer_ = std::make_shared<CustomAllReduceSumLayer<T>>();
-  attn_dp_custom_all_reduce_rank_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rank_data_sz}, rank_);
-  attn_dp_custom_all_reduce_sum_layer_->Init(
-      {input->GetPtr<void>(), attn_dp_signal_tensor_.GetPtr<void>(), signal_sz,
-       attn_dp_custom_all_reduce_rank_tensor_.GetPtr<void>(), rank_data_sz, /*is_group_custom_all_reduce*/ true},
       context_, rank_);
 }
 #endif
@@ -130,23 +102,6 @@ Status ModelCommunicator<T>::AllGather(const std::vector<Tensor>& input_tensors,
 }
 
 template <typename T>
-Status ModelCommunicator<T>::BatchAllGather(const std::vector<Tensor>& input_tensors,
-                                            std::vector<Tensor>& output_tensors) {
-#ifdef ENABLE_CUDA
-  STATUS_CHECK_RETURN(nccl_batch_all_gather_layer_->Forward(input_tensors, output_tensors));
-  if (!context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->GetCommStreams()[rank_]);
-    StreamWaitEvent(context_->GetComputeStreams()[rank_], comm_finish_event_);
-  }
-#endif
-
-#ifdef ENABLE_ACL
-  KLLM_THROW("BatchAllGather not implemented on Ascend.");
-#endif
-  return Status();
-}
-
-template <typename T>
 Status ModelCommunicator<T>::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                        bool is_multi_token_forward, bool use_custom) {
 #ifdef ENABLE_CUDA
@@ -174,31 +129,6 @@ Status ModelCommunicator<T>::ReduceSum(const std::vector<Tensor>& input_tensors,
                 MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
     output_tensors[0].shape = input_tensors[0].shape;
     output_tensors[0].dtype = input_tensors[0].dtype;
-  }
-#endif
-
-  return Status();
-}
-
-template <typename T>
-Status ModelCommunicator<T>::GroupReduceSum(const std::vector<Tensor>& input_tensors,
-                                            std::vector<Tensor>& output_tensors, bool use_custom) {
-#ifdef ENABLE_CUDA
-  size_t attn_each_dp_size = tp_size_ / attn_dp_size_;
-
-  if (attn_each_dp_size == 1) {
-    MemcpyAsync(output_tensors[0].GetPtr<void>(), input_tensors[0].GetPtr<void>(), input_tensors[0].GetTotalBytes(),
-                MEMCPY_DEVICE_TO_DEVICE, context_->GetComputeStreams()[rank_]);
-  } else {
-    STATUS_CHECK_RETURN(attn_dp_custom_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
-  }
-
-  output_tensors[0].shape = input_tensors[0].shape;
-  output_tensors[0].dtype = input_tensors[0].dtype;
-
-  if (!context_->IsRunContextDecodeAndDecodeSerially()) {
-    EventRecord(comm_finish_event_, context_->GetCommStreams()[rank_]);
-    StreamWaitEvent(context_->GetComputeStreams()[rank_], comm_finish_event_);
   }
 #endif
 

@@ -43,7 +43,7 @@ class DeepSeekV3DecoderLayer {
   std::shared_ptr<AddNorm<T>> post_attention_add_norm_;
   std::shared_ptr<Add<T>> add_;
   std::shared_ptr<TpCommunicator<T>> tp_comm_;
-  std::unique_ptr<AttnDpCommunicator<T>> attn_dp_comm_;
+
   std::shared_ptr<MultiHeadLatentAttention<T>> mla_;
 
   bool enable_full_shared_expert_;

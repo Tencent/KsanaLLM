@@ -77,8 +77,7 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", {hidden_buffer_size}, weight_type);
   shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer", {shared_buffer_size}, weight_type);
 
-  const size_t dp_input_buffer_size = model_config.attn_data_para_size > 1 ? hidden_buffer_size : 1;
-  dp_input_buffer = buffer_mgr->CreateBufferTensor("dp_input_buffer", {dp_input_buffer_size}, weight_type);
+  dp_input_buffer = buffer_mgr->CreateBufferTensor("dp_input_buffer", {hidden_buffer_size}, weight_type);
 
   const size_t max_seq_len = model_config.max_token_num;  // max seq len for one request
   // TODO(robertyuan): This buffer is too large
@@ -201,6 +200,7 @@ template <typename T>
 void ForwardingContext<T>::UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   ProfileEvent::PushEvent("UpdateBeforeForward", rank_);
   model_input_->ParseFromRequests(forward_reqs, run_mode);
+
 
   // create forward shape tensor
   attn_ctx_.forward_shape.shape = {

@@ -87,6 +87,38 @@ TypeWithCheck<T>& TypeWithCheck<T>::operator=(T val) {
 }
 
 template <typename T>
+TypeWithCheck<T>& TypeWithCheck<T>::operator+=(T val) {
+  if (std::is_integral<T>::value) {
+    value_ += val;
+    if (checker_) {
+      checker_();
+    }
+  }
+  return *this;
+}
+
+template <>
+TypeWithCheck<DataType>& TypeWithCheck<DataType>::operator+=(DataType val) {
+  KLLM_THROW("The operator+= is not supported by DataType.");
+}
+
+template <typename T>
+TypeWithCheck<T>& TypeWithCheck<T>::operator-=(T val) {
+  if (std::is_integral<T>::value) {
+    value_ -= val;
+    if (checker_) {
+      checker_();
+    }
+  }
+  return *this;
+}
+
+template <>
+TypeWithCheck<DataType>& TypeWithCheck<DataType>::operator-=(DataType val) {
+  KLLM_THROW("The operator-= is not supported by DataType.");
+}
+
+template <typename T>
 TypeWithCheck<T>::TypeWithCheck(const TypeWithCheck<T>& other) {
   value_ = other.value_;
   if (checker_) {
@@ -223,6 +255,7 @@ Tensor::~Tensor() {
     checker_ = nullptr;
     dtype.SetChecker(nullptr);
     shape.SetChecker(nullptr);
+    offset.SetChecker(nullptr);
 
     FreeMemory();
 
@@ -231,6 +264,7 @@ Tensor::~Tensor() {
 
     dtype = DataType::TYPE_INVALID;
     shape.val_.clear();
+    offset = 0;
   }
 }
 
@@ -266,6 +300,7 @@ void Tensor::AssignMembers(const Tensor& other) {
   dtype = other.dtype;
   shape = other.shape;
   data_format = other.data_format;
+  offset = other.offset;
 
   is_shared_buffer_ = other.is_shared_buffer_;
   reference_ = other.reference_;
@@ -274,6 +309,7 @@ void Tensor::AssignMembers(const Tensor& other) {
   // NOTE: Must bind current checker to new dtype & shape.
   dtype.SetChecker(this->checker_);
   shape.SetChecker(this->checker_);
+  offset.SetChecker(this->checker_);
 
   scales = other.scales;
   zeros = other.zeros;
@@ -299,13 +335,15 @@ void Tensor::InitializeChecker() {
     for (auto dim : dims) {
       bytes *= dim;
     }
-    if (bytes > this->max_buffer_size_) {
-      KLLM_THROW(fmt::format("The tensor dtype {} and shape {} exceed max memory size {}.", dtype_impl,
-                             Vector2Str(dims), this->max_buffer_size_));
+
+    if (this->offset > this->max_buffer_size_ || bytes > (this->max_buffer_size_ - this->offset)) {
+      KLLM_THROW(fmt::format("The tensor dtype {} and shape {} with offset {} exceed max memory size {}.", dtype_impl,
+                             Vector2Str(dims), this->offset, this->max_buffer_size_));
     }
   };
   dtype.SetChecker(checker_);
   shape.SetChecker(checker_);
+  offset.SetChecker(checker_);
 }
 
 size_t Tensor::GetElementNumber() const {
@@ -377,16 +415,16 @@ bool Tensor::Equal(const Tensor& other) const {
   bool need_free = false;
   size_t total_bytes = GetTotalBytes();
   if (location == MemoryLocation::LOCATION_HOST) {
-    host_data_a = data_ptr;
-    host_data_b = other.data_ptr;
+    host_data_a = GetPtr<void>();
+    host_data_b = other.GetPtr<void>();
   } else if (location == MemoryLocation::LOCATION_DEVICE) {
     host_data_a = malloc(total_bytes);
     host_data_b = malloc(total_bytes);
 
     SetDevice(device_id);
-    Memcpy(host_data_a, data_ptr, total_bytes, MEMCPY_DEVICE_TO_HOST);
+    Memcpy(host_data_a, GetPtr<void>(), total_bytes, MEMCPY_DEVICE_TO_HOST);
     SetDevice(other.device_id);
-    Memcpy(host_data_b, other.data_ptr, total_bytes, MEMCPY_DEVICE_TO_HOST);
+    Memcpy(host_data_b, other.GetPtr<void>(), total_bytes, MEMCPY_DEVICE_TO_HOST);
     need_free = true;
   }
 
@@ -639,7 +677,7 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
 
   SetDevice(device_id);
   DeviceSynchronize();
-  Memcpy(data_ptr, file_host_data_ptr, data_size, memcpy_type);
+  Memcpy(GetPtr<void>(), file_host_data_ptr, data_size, memcpy_type);
   DeviceSynchronize();
 
   free(file_host_data_ptr);

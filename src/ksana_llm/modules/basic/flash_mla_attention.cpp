@@ -83,7 +83,7 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                      Tensor& k_rope_buffer_tensor, Tensor& prefix_k_buffer_tensor,
                                      Tensor& prefix_v_buffer_tensor, Tensor& prefix_o_buffer_tensor,
                                      Tensor& prefix_kv_buffer_tensor, Tensor& prefix_k_up_buffer_tensor,
-                                     Tensor& prefix_v_up_buffer_tensor) {
+                                     Tensor& prefix_v_up_buffer_tensor, Tensor& prefill_buffer_tensor) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
   STATUS_CHECK_RETURN(flash_mla_attention_layer_->Forward({hidden_buffer_tensors_0[0],
                                                            model_input->dp_input_offset_uint64_tensor,
@@ -121,7 +121,8 @@ Status FlashMlaAttention<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_
                                                            prefix_o_buffer_tensor,
                                                            prefix_kv_buffer_tensor,
                                                            prefix_k_up_buffer_tensor,
-                                                           prefix_v_up_buffer_tensor},
+                                                           prefix_v_up_buffer_tensor,
+                                                           prefill_buffer_tensor},
                                                           hidden_buffer_tensors_1));
   return Status();
 }

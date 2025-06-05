@@ -11,7 +11,6 @@
 #include "ksana_llm/utils/status.h"
 #include "ksana_llm/utils/utils.h"
 
-#include "ksana_llm/models/communicator/attn_dp_communicator.h"
 #include "ksana_llm/models/communicator/tp_communicator.h"
 #include "ksana_llm/modules/basic/bmm.h"
 #include "ksana_llm/modules/basic/flash_mla_attention.h"
@@ -46,21 +45,36 @@ class MultiHeadLatentAttention {
                            ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers);
 
   Status Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
-                 ForwardingContext<T>& forwarding_context);
+                 std::vector<Tensor>& paged_buffer_tensors, ForwardingContext<T>& forwarding_context);
+
+  // do forward.
+  Status DataParallelForward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& reduce_buffer_tensors,
+                             std::vector<Tensor>& extra_buffer_tensors, ForwardingContext<T>& forwarding_context);
 
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               MlaBuffers& mla_buffers);
 
+  // Used for 2 stage dp forward.
+  Status ContextForward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& hidden_buffer_tensors_1,
+                        std::vector<Tensor>& reduce_buffer_tensors, std::vector<Tensor>& prefill_buffer_tensors,
+                        ForwardingContext<T>& forwarding_context);
+
+  Status DecodeForward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vector<Tensor>& hidden_buffer_tensors_1,
+                       std::vector<Tensor>& reduce_buffer_tensors, std::vector<Tensor>& paged_buffer_tensors,
+                       ForwardingContext<T>& forwarding_context);
+
  private:
   Status FlashAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-                               Tensor& prefill_q_buffer_tensor, Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor,
-                               Tensor& k_rope_buffer_tensor, ForwardingContext<T>& forwarding_context);
+                               std::vector<Tensor>& prefill_buffer_tensors, Tensor& prefill_q_buffer_tensor,
+                               Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor,
+                               ForwardingContext<T>& forwarding_context);
 
   Status PagedAttentionForward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                std::vector<Tensor>& hidden_buffer_tensors_1, std::vector<Tensor>& reduce_buffer_tensors,
-                               Tensor& prefill_q_buffer_tensor, Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor,
-                               Tensor& k_rope_buffer_tensor, ForwardingContext<T>& forwarding_context);
+                               std::vector<Tensor>& paged_buffer_tensors, Tensor& prefill_q_buffer_tensor,
+                               Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor,
+                               ForwardingContext<T>& forwarding_context);
 
  private:
   int layer_idx_;

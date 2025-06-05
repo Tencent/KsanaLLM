@@ -56,6 +56,8 @@ class TypeWithCheck {
   void SetChecker(std::function<void()> checker);
 
   TypeWithCheck<T>& operator=(T val);
+  TypeWithCheck<T>& operator+=(T val);
+  TypeWithCheck<T>& operator-=(T val);
 
   TypeWithCheck(const TypeWithCheck<T>& other);
 
@@ -157,7 +159,7 @@ class Tensor {
   // Get pointer of block
   template <typename T>
   inline T* GetPtr() const {
-    return reinterpret_cast<T*>(data_ptr.Get());
+    return reinterpret_cast<T*>(data_ptr.Get() + static_cast<size_t>(offset));
   }
 
   // Get tensor meta in string.
@@ -187,6 +189,9 @@ class Tensor {
 
   // The data format, for ascend only now.
   DataFormat data_format = DataFormat::FORMAT_DEFAULT;
+
+  // The offset based on data ptr.
+  TypeWithCheck<size_t> offset = 0;
 
  private:
   // Free tensor memory.
