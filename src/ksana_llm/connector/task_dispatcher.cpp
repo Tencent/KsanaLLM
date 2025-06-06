@@ -69,7 +69,6 @@ Status TaskDispatcher::Initialize() {
     return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "TaskDispatcher initialize failed");
   }
   running_ = true;
-  task_manager_->send_waiter_ = std::make_shared<Waiter>(1);
 
   // 首先初始化 CommunicatorManager（如果还未初始化）
   if (!comm_manager_->IsInitialized()) {
@@ -133,144 +132,74 @@ Status TaskDispatcher::Initialize() {
   return Status();
 }
 
-// ① Decode 首先发起任务给Prefill端，Prefill端收到任务后会发送张量数据
 void TaskDispatcher::SendToPrefill() {
   while (running_) {
-    // 等待任务可用
     if (task_manager_->processing_buffer_.Empty()) {
       task_manager_->send_waiter_->Wait();
       task_manager_->send_waiter_->Reset(1);
       continue;
     }
 
-    // 批量获取任务以提高处理效率
     std::vector<TaskKey> batch = BatchTasks(config_.transfer_batch);
     KLLM_LOG_DEBUG << "Fetched batch of size: " << batch.size();
     if (batch.empty()) continue;
 
-    // 按group_key和device_idx分组批量发送
     auto group_batches = task_manager_->GroupByGroupKeyAndDevice(batch);
 
-    // Check if thread pool is initialized
     if (!send_thread_pool_) {
       KLLM_LOG_ERROR << "Thread pool is not initialized. Cannot process task batches.";
       continue;
     }
-    // 为每个group批次提交独立的任务到线程池
+
     for (const auto& [key, group_vec] : group_batches) {
-      // 捕获值而不是引用，避免竞态条件
       auto future = send_thread_pool_->Submit([this, key, group_vec] {
         const std::string& group_key = key.first;
         int device_idx = key.second;
-        // 检查连接是否准备好，如果不成功会自动重新排队
         if (!CheckConnection(group_key, device_idx)) {
-          RetryFailedTasks(group_key, device_idx, group_vec);
-          return;  // 连接未准备好，任务已重新排队
+          return;
         }
         std::vector<uint8_t> buf = TaskKey::BatchSerialize(group_vec);
-
-        // 发送任务，使用重试机制
         Status status = zmq_communicator_->Send(group_key, device_idx, 0, buf.data(), buf.size(), DataType::TYPE_BYTES);
-
+        KLLM_LOG_DEBUG << "Step_1 Decode task_keys sent to Prefill for group key: " << group_key
+                       << " and first task_key is: " << group_vec[0].ToString();
         if (!status.OK()) {
           RetryFailedTasks(group_key, device_idx, group_vec);
-          return;  // 发送失败，任务已重新排队
+          return;
         }
       });
     }
   }
 }
 
-// 输入需要发送 Tensor的 task_key 列表，先向Decode端发送task_keys 再发送调用SendTensor发送Tensor
 void TaskDispatcher::HandlePrefillGroupBatch(
     const std::pair<std::pair<std::string, int>, std::vector<TaskKey>>& group_batch) {
   const std::string& group_key = group_batch.first.first;
   int device_idx = group_batch.first.second;
   const std::vector<TaskKey>& group_vec = group_batch.second;
 
-  if (!CheckConnection(group_key, device_idx)) {
-    RetryFailedTasks(group_key, device_idx, group_vec);
-    return;
-  }
-
-  // 收集和准备张量数据
-  std::vector<void*> tensors_;
-  std::vector<size_t> tensor_sizes;
-  std::vector<DataType> data_types;
-
-  // 遍历所有任务，收集有效的张量
-  for (const auto& tk : group_vec) {
-    KLLM_LOG_DEBUG << "Step_3: Prefill preparing send task_keys and tensors: " << tk.ToString();
-    auto it = task_manager_->task_map_.find(tk);
-    if (tk.token == 0 && it != task_manager_->task_map_.end() && it->second) {
-      auto& task = it->second;  // 根据通信类型添加张量信息
-      AddTensorForTask(task, tk, tensors_, tensor_sizes, data_types);
-    } else {
-      KLLM_LOG_ERROR << "Invalid or missing task for token=" << tk.token;
-    }
-  }
-
-  if (tensors_.empty() || tensor_sizes.empty() || data_types.empty()) {
-    KLLM_LOG_ERROR << "No valid tensors found for group_key=" << group_key;
-    return;
-  }
   std::string connection_id = MakeConnectionId(group_key, device_idx);
-  size_t N = group_vec.size();
-  size_t count = N * sizeof(TaskKey) / sizeof(int32_t);
-  size_t bytes = N * sizeof(TaskKey);
-  std::string signal = connection_id + "|" + std::to_string(count);
+  std::string signal = connection_id + "|" + std::to_string(group_vec.size());
   Status status = zmq_communicator_->Send(group_key, device_idx, 0, signal.data(), signal.size(), DataType::TYPE_BYTES);
   if (!status.OK()) {
     RetryFailedTasks(group_key, device_idx, group_vec);
     return;
   }
-  KLLM_LOG_DEBUG << "Step_4: Prefill  send a signal to Decode" << (group_vec.empty() ? "" : group_vec[0].ToString());
+  KLLM_LOG_DEBUG << "Step_3: Prefill signal sent to Decode for group_key=" << group_key << ", device_idx=" << device_idx
+                 << ", first task_keys is: =" << group_vec[0].ToString();
+  if (config_.communication_type == CommunicationType::NCCL) {
 #ifdef ENABLE_CUDA
-  cudaSetDevice(device_idx);
-
-  // Check if device_pools_ is properly initialized for this device
-  auto it = device_pools_.find(device_idx);
-  if (it == device_pools_.end() || !it->second) {
-    KLLM_LOG_ERROR << "BufferPool for device " << device_idx << " is not initialized";
-    throw std::runtime_error("BufferPool not initialized for device " + std::to_string(device_idx));
-  }
-
-  auto buffer_pool = it->second.get();
-  BufferBlock* blk = buffer_pool->get_block();
-
-  // 选择当前 device 的 stream
-  cudaStream_t cur_stream = device_streams_[device_idx];
-  cudaEvent_t copy_done;
-  CUDA_CHECK(cudaEventCreate(&copy_done));
-  CUDA_CHECK(cudaMemcpyAsync(blk->device_ptr, group_vec.data(), bytes, cudaMemcpyHostToDevice, cur_stream));
-  CUDA_CHECK(cudaEventRecord(copy_done, cur_stream));
-  CUDA_CHECK(cudaStreamWaitEvent(cur_stream, copy_done, 0));
-
-  Status send_status = nccl_communicator_->Send(group_key, device_idx, 0, blk->device_ptr, count, DataType::TYPE_INT32);
-  CUDA_CHECK(cudaEventDestroy(copy_done));
-  buffer_pool->put_block(blk);
-  if (!send_status.OK()) {
-    RetryFailedTasks(group_key, device_idx, group_vec);
-    return;  // 发送失败，任务已重新排队
-  }
-  KLLM_LOG_DEBUG << "Step_5: Prefill  send task_keys to Decode" << (group_vec.empty() ? "" : group_vec[0].ToString());
-
-  // 转换为发送格式
-  std::vector<const void*> const_tensors;
-  for (auto ptr : tensors_) const_tensors.push_back(ptr);
-  status = nccl_communicator_->SendGroup(group_key, device_idx, 0, const_tensors, tensor_sizes, data_types[0]);
-  KLLM_LOG_DEBUG << "Step_8: Prefill  send task_keys to Decode" << (group_vec.empty() ? "" : group_vec[0].ToString());
-  if (!status.OK()) {
-    for (const auto& tk : group_vec) {
-      KLLM_LOG_ERROR << "Group is " << group_key << "Failed to send tensors for task_key: " << tk.ToString()
-                     << " Error msg: " << status.GetMessage();
-    }
-    return;  // 发送失败，任务已重新排队
-  }
+    SendDataToDecodeWithNccl(group_key, device_idx, group_vec);
+    return;
 #endif
+  } else if (config_.communication_type == CommunicationType::ZMQ) {
+    KLLM_LOG_ERROR << "Unsupported communication type: ZMQ";
+    return;
+  } else {
+    KLLM_LOG_ERROR << "Unsupported communication type: default";
+    return;
+  }
 }
 
-// Prefill 端接收回调函数， 接收到TaskKey后直接写入 processing_buffer_，等待处理线程处理
 void TaskDispatcher::RegisterPrefillRecv() {
   if (!zmq_communicator_) {
     KLLM_LOG_ERROR << "ZMQ communicator is null in RegisterPrefillRecv";
@@ -285,7 +214,7 @@ void TaskDispatcher::RegisterPrefillRecv() {
     // Put received tasks into processing buffer for separate thread to handle
     for (const auto& task_key : received) {
       task_manager_->processing_buffer_.Put(task_key);
-      KLLM_LOG_DEBUG << "Step_2 Prefill put received task into processing buffer: " << task_key.ToString();
+      KLLM_LOG_DEBUG << "Step_2 Prefill task_key recved from Decode: " << task_key.ToString();
     }
 
     // Notify the processing thread that new tasks are available
@@ -295,29 +224,24 @@ void TaskDispatcher::RegisterPrefillRecv() {
   });
 }
 
-// Prefill 中监听 processing_buffer_ 出队
 void TaskDispatcher::ProcessPrefillReceivedTasks() {
   KLLM_LOG_INFO << "ProcessPrefillReceivedTasks thread started";
 
   while (running_) {
-    // 等待任务可用，避免空轮询
     if (task_manager_->processing_buffer_.Empty()) {
       task_manager_->send_waiter_->Wait();
       task_manager_->send_waiter_->Reset(1);
       continue;
     }
 
-    // 批量获取任务以提高处理效率
     std::vector<TaskKey> batch = BatchTasks(config_.transfer_batch);
     KLLM_LOG_DEBUG << "Fetched batch of size: " << batch.size();
     if (batch.empty()) continue;
 
-    // 处理分组后的批次
     PrefillProcessGroupBatches(batch);
   }
 }
 
-// Decode 端注册接收回调函数，接和解析Prefill 发送的信令，和数据
 void TaskDispatcher::RegisterDecodeRecv() {
   if (!zmq_communicator_) {
     KLLM_LOG_ERROR << "ZMQ communicator is null in RegisterDecodeRecv";
@@ -338,32 +262,24 @@ void TaskDispatcher::RegisterDecodeRecv() {
     std::string connection_id = signal.substr(0, sep);
     size_t count = std::stoul(signal.substr(sep + 1));
     auto [group_key, device_idx] = TaskDispatcher::ParseConnectionId(connection_id);
-
-    KLLM_LOG_DEBUG << "step_6: Decode received signal for group_key=" << group_key << ", device_idx=" << device_idx
-                   << ", count=" << count;
-
+    std::vector<TaskKey> task_keys(count);
+    KLLM_LOG_DEBUG << "Step_4: Decode signal recved from Prefill for group_key=" << group_key
+                   << ", device_idx=" << device_idx << ", count=" << count;
     switch (config_.communication_type) {
       case CommunicationType::NCCL:
 #ifdef ENABLE_CUDA
-        if (!CheckConnection(group_key, device_idx)) {
-          if (!nccl_communicator_) {
-            KLLM_LOG_ERROR << "NCCL communicator is null in RegisterDecodeRecv";
-            return;
-          }
-          // 分配host buffer用于接收TaskKeys
-          std::vector<TaskKey> task_keys(count);
-          RecvTaskKeysWithNccl(group_key, device_idx, task_keys.data(), count);
-          if (task_keys.empty()) {
-            return;
-          }
-          RecvTaskDataWithNccl(group_key, device_idx, task_keys);
-        }
+        RecvTaskKeysWithNccl(group_key, device_idx, task_keys.data(), count * sizeof(TaskKey));
+        KLLM_LOG_DEBUG << "Step_7: Decode received task_keys from Prefill for group_key: " << group_key
+                       << ", first task_key is: " << task_keys[0].ToString();
+        RecvTaskDataWithNccl(group_key, device_idx, task_keys);
 #endif
         break;
       case CommunicationType::ZMQ:
-        throw std::runtime_error("Unsupported communication type for Decode role: ZMQ");
+        KLLM_LOG_ERROR << "Unsupported communication type for Decode role: ZMQ";
+        break;
       default:
-        throw std::runtime_error("Unsupported communication type for Decode role");
+        KLLM_LOG_ERROR << "Unsupported communication type for Decode role";
+        break;
     }
   });
 }
@@ -479,10 +395,30 @@ bool TaskDispatcher::CheckConnection(const std::string& group_key, int device_id
     }
   }
 #ifdef ENABLE_CUDA
-  return nccl_communicator_->IsConnectionReady(group_key, device_idx) &&
-         zmq_communicator_->IsConnectionReady(group_key, device_idx);
+  if (nccl_communicator_->IsConnectionReady(group_key, device_idx) &&
+      zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
+    KLLM_LOG_INFO << "Connection " << connection_id << " is ready for both ZMQ and NCCL.";
+    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+    task_retry_counts_[connection_id] = 1;  // 重置重试计数
+    return true;
+  } else {
+    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+    task_retry_counts_[connection_id] = 0;  // 重置重试计数
+    KLLM_LOG_ERROR << "Connection " << connection_id << " is not ready for ZMQ or NCCL.";
+    return false;  // 连接未准备好
+  }
 #endif
-  return zmq_communicator_->IsConnectionReady(group_key, device_idx);
+  if (zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
+    KLLM_LOG_INFO << "Connection " << connection_id << " is ready for ZMQ.";
+    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+    task_retry_counts_[connection_id] = 1;  // 重置重试计数
+    return true;
+  } else {
+    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+    task_retry_counts_[connection_id] = 0;  // 重置重试计数
+    KLLM_LOG_ERROR << "Connection " << connection_id << " is not ready for ZMQ or NCCL.";
+    return false;  // 连接未准备好
+  }
 }
 
 // 把零散的各个 task中的Tensor 合并为一个Batch 列表整组发送。
@@ -490,7 +426,6 @@ void TaskDispatcher::AddTensorForTask(const std::shared_ptr<TransferTask>& task,
                                       std::vector<void*>& tensors, std::vector<size_t>& tensor_sizes,
                                       std::vector<DataType>& data_types, bool use_dst_ptr) {
   if (use_dst_ptr) {
-    // 接收操作，始终使用 dst_ptr
     tensors.push_back(task->dst_ptr);
   } else {
     tensors.push_back(task->tensor.src_ptr);
@@ -517,11 +452,8 @@ std::vector<TaskKey> TaskDispatcher::BatchTasks(int batch_size) {
   return batch;
 }
 
-// ③ Prefill端接收到Decode端发送的任务后，查找Task并且按group_key和device_idx分组批量发送
 void TaskDispatcher::PrefillProcessGroupBatches(const std::vector<TaskKey>& batch) {
-  // 按group_key和device_idx分组批量发送
   auto group_batches = task_manager_->GroupByGroupKeyAndDevice(batch);
-
   if (group_batches.empty()) {
     return;
   }
@@ -537,7 +469,6 @@ void TaskDispatcher::PrefillProcessGroupBatches(const std::vector<TaskKey>& batc
 
   // 为每个group批次提交独立的任务到线程池
   for (const auto& group_batch : group_batches) {
-    // 捕获值而不是引用，避免竞态条件
     auto future = send_thread_pool_->Submit([this, group_batch]() { HandlePrefillGroupBatch(group_batch); });
 
     futures.push_back(std::move(future));
@@ -547,15 +478,93 @@ void TaskDispatcher::PrefillProcessGroupBatches(const std::vector<TaskKey>& batc
     future.wait();
   }
   for (auto key : batch) {
-    // 标记任务为已完成
     task_manager_->CompleteTask(key);
   }
 }
 
 #ifdef ENABLE_CUDA
-void TaskDispatcher::RecvTaskKeysWithNccl(const std::string& group_key, int device_idx, TaskKey* host_ptr, size_t N) {
+
+void TaskDispatcher::SendDataToDecodeWithNccl(const std::string& group_key, int device_idx,
+                                              const std::vector<TaskKey>& group_vec) {
+  BufferPool* buffer_pool = device_pools_[device_idx].get();
+  size_t task_keys_bytes = group_vec.size() * sizeof(TaskKey);
+  cudaEvent_t copy_done;
+  cudaEventCreate(&copy_done);
+  auto task_keys_gpu = CopyTaskKeysToDevice(buffer_pool, group_vec, task_keys_bytes, device_idx, copy_done);
+
+  // Check if CopyTaskKeysToDevice failed
+  if (task_keys_gpu == nullptr) {
+    KLLM_LOG_ERROR << "Failed to copy task keys to device for group_key=" << group_key;
+    CUDA_CHECK(cudaEventDestroy(copy_done));
+    return;
+  }
+
+  // 收集和准备张量数据
+  std::vector<void*> tensors;
+  std::vector<size_t> tensor_sizes;
+  std::vector<DataType> data_types;
+
+  // 遍历所有任务，收集有效的张量
+  for (const auto& tk : group_vec) {
+    KLLM_LOG_DEBUG << "Step_5: Prefill preparing task_keys and tensors for group_key: " << group_key
+                   << " and task_key is: " << tk.ToString();
+    auto task = task_manager_->GetTask(tk);
+    if (!task) {
+      KLLM_LOG_ERROR << "Task not found for key: " << tk.ToString();
+      continue;  // 跳过未找到的任务
+    }
+    if (tk.tensor_size > 0) {
+      AddTensorForTask(task, tk, tensors, tensor_sizes, data_types);
+    }
+  }
+
+  cudaEventSynchronize(copy_done);
+  nccl_communicator_->Send(group_key, device_idx, 0, task_keys_gpu->device_ptr, task_keys_bytes, DataType::TYPE_BYTES);
+  CUDA_CHECK(cudaEventDestroy(copy_done));
+  buffer_pool->put_block(task_keys_gpu);
+  KLLM_LOG_DEBUG << "Step_6: Prefill task_keys sent to Decode for group_key=" << group_key
+                 << ", and first task_key is:=" << group_vec[0].ToString();
+
+  if (tensors.empty() || tensor_sizes.empty() || data_types.empty()) {
+    KLLM_LOG_ERROR << "No valid tensors found for group_key=" << group_key;
+    return;
+  }
+
+  std::vector<const void*> const_tensors;
+  for (auto ptr : tensors) const_tensors.push_back(ptr);
+  nccl_communicator_->SendGroup(group_key, device_idx, 0, const_tensors, tensor_sizes, data_types[0]);
+
+  KLLM_LOG_DEBUG << "Step_8: Prefill task data sent to Decode and task_key[0]= "
+                 << (group_vec.empty() ? "" : group_vec[0].ToString()) << " batch size: " << group_vec.size();
+  return;
+}
+
+BufferBlock* TaskDispatcher::CopyTaskKeysToDevice(BufferPool* buffer_pool, const std::vector<TaskKey>& task_keys,
+                                                  size_t task_keys_bytes, int device_idx, cudaEvent_t copy_done) {
+  // Check for null buffer_pool
+  if (buffer_pool == nullptr) {
+    KLLM_LOG_ERROR << "BufferPool is null in CopyTaskKeysToDevice";
+    return nullptr;
+  }
+
+  // Check for empty task_keys
+  if (task_keys.empty()) {
+    KLLM_LOG_DEBUG << "Empty task_keys in CopyTaskKeysToDevice";
+    return nullptr;
+  }
+
+  KLLM_LOG_DEBUG << "copy task_keys to device first task_key: " << task_keys[0].ToString()
+                 << ", task_keys size: " << task_keys.size();
+  BufferBlock* blk = buffer_pool->get_block();
+  cudaStream_t cur_stream = device_streams_[device_idx];
+  CUDA_CHECK(cudaEventRecord(copy_done, cur_stream));
+  CUDA_CHECK(cudaMemcpyAsync(blk->device_ptr, task_keys.data(), task_keys_bytes, cudaMemcpyHostToDevice, cur_stream));
+  return blk;
+}
+
+void TaskDispatcher::RecvTaskKeysWithNccl(const std::string& group_key, int device_idx, TaskKey* host_ptr,
+                                          size_t bytes) {
   cudaSetDevice(device_idx);
-  size_t bytes = N * sizeof(TaskKey);
   // Check if device_pools_ is properly initialized for this device
   auto it = device_pools_.find(device_idx);
   if (it == device_pools_.end() || !it->second) {
@@ -564,11 +573,10 @@ void TaskDispatcher::RecvTaskKeysWithNccl(const std::string& group_key, int devi
 
   auto buffer_pool = it->second.get();
   BufferBlock* blk = buffer_pool->get_block();
+
   if (blk->capacity < bytes) throw std::runtime_error("Buffer too small");
 
-  // 1. NCCL 接收到 device buffer
-  size_t count = N * sizeof(TaskKey) / sizeof(int32_t);  // 与发送端保持一致
-  Status recv_status = nccl_communicator_->Recv(group_key, device_idx, 0, blk->device_ptr, count, DataType::TYPE_INT32);
+  Status recv_status = nccl_communicator_->Recv(group_key, device_idx, 0, blk->device_ptr, bytes, DataType::TYPE_BYTES);
   if (!recv_status.OK()) {
     buffer_pool->put_block(blk);
     throw std::runtime_error("NCCL Recv failed");
@@ -591,12 +599,13 @@ void TaskDispatcher::RecvTaskDataWithNccl(const std::string& group_key, int devi
   std::vector<size_t> recv_sizes;
   std::vector<DataType> data_types;
   for (const auto& tk : task_keys) {
-    KLLM_LOG_DEBUG << "Step_7: Decode preparing to receive tensor for task_key: " << tk.ToString();
+    KLLM_LOG_DEBUG << "Step_9: Decode preparing to receive tensor for task_key: " << tk.ToString();
     auto task = task_manager_->GetTask(tk);
     if (!task) {
       continue;
     }
-    if (tk.token == 0) {
+
+    if (tk.tensor_size > 0) {
       AddTensorForTask(task, tk, recv_ptrs, recv_sizes, data_types, true);
     } else {
       std::memcpy(task->dst_ptr, &tk.token, sizeof(int32_t));

@@ -18,8 +18,8 @@ from db import db
 logger = logging.getLogger(__name__)
 
 # Configuration for prefill and decode nodes (used as fallback for fixed mode)
-PREFILL_NODES = [("prefill_group_0", "127.0.0.1:8088")]
-DECODE_NODES = [("decode_group_0", "127.0.0.1:8089")]
+PREFILL_NODES = [("prefill_group_1", "127.0.0.1:8088")]
+DECODE_NODES = [("decode_group_1", "127.0.0.1:8089")]
 
 router = APIRouter()
 
@@ -144,7 +144,7 @@ async def generate(req: Request):
         generate._comm_id = 0
     comm_id = generate._comm_id
     headers = {
-        "kv-comm-group-key": f"{prefill_name}_{decode_name}",
+        "kv-comm-group-key": f"{prefill_name}__{decode_name}",
         "kv-comm-request-id": str(comm_id),
     }
     generate._comm_id += 1

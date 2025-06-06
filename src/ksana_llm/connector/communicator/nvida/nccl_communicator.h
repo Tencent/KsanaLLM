@@ -89,6 +89,9 @@ struct NcclCommGroup {
   }
 
   bool IsActive() const {
+    // 如果没有设备资源，认为不活跃
+    if (device_resources_.empty()) return false;
+    // 检查所有设备资源是否都有效
     for (const auto& resource : device_resources_) {
       if (!resource || !IsResourceValid(*resource)) {
         return false;

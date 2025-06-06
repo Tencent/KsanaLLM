@@ -25,23 +25,27 @@ class TaskManagerTest : public ::testing::Test {
     }
   }
 
-  std::shared_ptr<TransferTask> CreateMockTask(int req_id, int block_idx, int layer_idx, int device_idx, int token = 0,
+  // 用于生成一个简单的TransferTensor
+  TransferTensor MakeTensor(int block_idx, int layer_idx, int device_idx, int shape_size = 2,
+                            DataType dtype = DataType::TYPE_FP32) {
+    TransferTensor tensor;
+    tensor.block_idx = block_idx;
+    tensor.layer_idx = layer_idx;
+    tensor.device_idx = device_idx;
+    tensor.shape = std::vector<int64_t>(shape_size, 1);
+    tensor.dtype = dtype;
+    tensor.src_ptr = nullptr;
+    return tensor;
+  }
+
+  std::shared_ptr<TransferTask> CreateMockTask(int req_id, const TransferTensor& tensor,
                                                const std::string& addr = "127.0.0.1:50051") {
     auto task = std::make_shared<TransferTask>();
     task->req_id = req_id;
-    task->tensor.block_idx = block_idx;
-    task->tensor.layer_idx = layer_idx;
-    task->tensor.device_idx = device_idx;
-    task->token = token;
+    task->tensor = tensor;
     task->addr = addr;
     task->is_completed = false;
-
-    // Set up some mock tensor data
-    task->tensor.shape = {10, 20};
-    task->tensor.dtype = DataType::TYPE_FP32;
-    task->tensor.src_ptr = nullptr;
     task->dst_ptr = nullptr;
-
     return task;
   }
 
@@ -63,7 +67,7 @@ TEST_F(TaskKeyTest, DefaultConstructor) {
   EXPECT_EQ(key.block_idx, 0);
   EXPECT_EQ(key.layer_idx, 0);
   EXPECT_EQ(key.device_idx, 0);
-  EXPECT_EQ(key.token, 0);
+  EXPECT_EQ(key.tensor_size, 0);
 }
 
 TEST_F(TaskKeyTest, ParameterizedConstructor) {
@@ -72,7 +76,7 @@ TEST_F(TaskKeyTest, ParameterizedConstructor) {
   EXPECT_EQ(key.block_idx, 20);
   EXPECT_EQ(key.layer_idx, 30);
   EXPECT_EQ(key.device_idx, 40);
-  EXPECT_EQ(key.token, 50);
+  EXPECT_EQ(key.tensor_size, 50);
 }
 
 TEST_F(TaskKeyTest, CopyConstructor) {
@@ -83,7 +87,7 @@ TEST_F(TaskKeyTest, CopyConstructor) {
   EXPECT_EQ(copy.block_idx, original.block_idx);
   EXPECT_EQ(copy.layer_idx, original.layer_idx);
   EXPECT_EQ(copy.device_idx, original.device_idx);
-  EXPECT_EQ(copy.token, original.token);
+  EXPECT_EQ(copy.tensor_size, original.tensor_size);
 }
 
 TEST_F(TaskKeyTest, MoveConstructor) {
@@ -94,7 +98,7 @@ TEST_F(TaskKeyTest, MoveConstructor) {
   EXPECT_EQ(moved.block_idx, 2);
   EXPECT_EQ(moved.layer_idx, 3);
   EXPECT_EQ(moved.device_idx, 4);
-  EXPECT_EQ(moved.token, 5);
+  EXPECT_EQ(moved.tensor_size, 5);
 }
 
 TEST_F(TaskKeyTest, CopyAssignment) {
@@ -106,7 +110,7 @@ TEST_F(TaskKeyTest, CopyAssignment) {
   EXPECT_EQ(copy.block_idx, original.block_idx);
   EXPECT_EQ(copy.layer_idx, original.layer_idx);
   EXPECT_EQ(copy.device_idx, original.device_idx);
-  EXPECT_EQ(copy.token, original.token);
+  EXPECT_EQ(copy.tensor_size, original.tensor_size);
 }
 
 TEST_F(TaskKeyTest, MoveAssignment) {
@@ -118,7 +122,7 @@ TEST_F(TaskKeyTest, MoveAssignment) {
   EXPECT_EQ(moved.block_idx, 2);
   EXPECT_EQ(moved.layer_idx, 3);
   EXPECT_EQ(moved.device_idx, 4);
-  EXPECT_EQ(moved.token, 5);
+  EXPECT_EQ(moved.tensor_size, 5);
 }
 
 TEST_F(TaskKeyTest, Equality) {
@@ -128,15 +132,15 @@ TEST_F(TaskKeyTest, Equality) {
 }
 
 TEST_F(TaskKeyTest, ToString) {
-  std::string expected = "req_id=1, block_idx=2, layer_idx=3, device_idx=4, token=5";
+  std::string expected = "req_id=1, block_idx=2, layer_idx=3, device_idx=4, tensor_size=5, token=0";
   EXPECT_EQ(key1_.ToString(), expected);
 
-  std::string default_expected = "req_id=0, block_idx=0, layer_idx=0, device_idx=0, token=0";
+  std::string default_expected = "req_id=0, block_idx=0, layer_idx=0, device_idx=0, tensor_size=0, token=0";
   EXPECT_EQ(default_key_.ToString(), default_expected);
 }
 
 TEST_F(TaskKeyTest, Hash) {
-  TaskKey::Hash hasher;
+  TaskKey::NoTokenHash hasher;
 
   // Same keys should have same hash
   EXPECT_EQ(hasher(key1_), hasher(key2_));
@@ -149,7 +153,7 @@ TEST_F(TaskKeyTest, Hash) {
 }
 
 TEST_F(TaskKeyTest, HashInUnorderedMap) {
-  std::unordered_map<TaskKey, int, TaskKey::Hash> map;
+  std::unordered_map<TaskKey, int, TaskKey::NoTokenHash> map;
 
   map[key1_] = 100;
   map[key3_] = 200;
@@ -175,7 +179,7 @@ TEST_F(TaskKeyTest, Deserialize) {
   EXPECT_EQ(deserialized.block_idx, key1_.block_idx);
   EXPECT_EQ(deserialized.layer_idx, key1_.layer_idx);
   EXPECT_EQ(deserialized.device_idx, key1_.device_idx);
-  EXPECT_EQ(deserialized.token, key1_.token);
+  EXPECT_EQ(deserialized.tensor_size, key1_.tensor_size);
   EXPECT_TRUE(deserialized == key1_);
 }
 
@@ -188,7 +192,7 @@ TEST_F(TaskKeyTest, DeserializeInsufficientData) {
   EXPECT_EQ(deserialized.block_idx, 0);
   EXPECT_EQ(deserialized.layer_idx, 0);
   EXPECT_EQ(deserialized.device_idx, 0);
-  EXPECT_EQ(deserialized.token, 0);
+  EXPECT_EQ(deserialized.tensor_size, 0);
 }
 
 TEST_F(TaskKeyTest, SerializeDeserializeRoundTrip) {
@@ -267,18 +271,18 @@ TEST_F(TaskKeyTest, DeserializeTaskKeysInvalidSize) {
 
 // TaskManager Tests
 TEST_F(TaskManagerTest, CreateTaskKey) {
-  auto task = CreateMockTask(100, 10, 20, 30, 40);
+  auto task = CreateMockTask(100, MakeTensor(10, 20, 30, 40));
   auto key = task_manager_->CreateTaskKey(task);
 
   EXPECT_EQ(key.req_id, 100);
   EXPECT_EQ(key.block_idx, 10);
   EXPECT_EQ(key.layer_idx, 20);
   EXPECT_EQ(key.device_idx, 30);
-  EXPECT_EQ(key.token, 40);
+  EXPECT_EQ(key.tensor_size, 40);
 }
 
 TEST_F(TaskManagerTest, AddTask) {
-  auto task = CreateMockTask(1, 2, 3, 4, 5);
+  auto task = CreateMockTask(1, MakeTensor(2, 3, 4, 5));
   auto key = task_manager_->CreateTaskKey(task);
 
   task_manager_->AddTask(key, task);
@@ -289,9 +293,9 @@ TEST_F(TaskManagerTest, AddTask) {
 }
 
 TEST_F(TaskManagerTest, AddMultipleTasks) {
-  auto task1 = CreateMockTask(1, 2, 3, 4, 5);
-  auto task2 = CreateMockTask(2, 3, 4, 5, 6);
-  auto task3 = CreateMockTask(3, 4, 5, 6, 7);
+  auto task1 = CreateMockTask(1, MakeTensor(2, 3, 4, 5));
+  auto task2 = CreateMockTask(2, MakeTensor(3, 4, 5, 6));
+  auto task3 = CreateMockTask(3, MakeTensor(4, 5, 6, 7));
 
   auto key1 = task_manager_->CreateTaskKey(task1);
   auto key2 = task_manager_->CreateTaskKey(task2);
@@ -308,7 +312,7 @@ TEST_F(TaskManagerTest, AddMultipleTasks) {
 }
 
 TEST_F(TaskManagerTest, CompleteTask) {
-  auto task = CreateMockTask(1, 2, 3, 4, 5);
+  auto task = CreateMockTask(1, MakeTensor(2, 3, 4, 5));
   auto key = task_manager_->CreateTaskKey(task);
 
   task_manager_->AddTask(key, task);
@@ -334,10 +338,11 @@ TEST_F(TaskManagerTest, CompleteNonExistentTask) {
 
 TEST_F(TaskManagerTest, GroupByGroupKeyAndDevice) {
   // Create tasks with different addresses and device indices
-  auto task1 = CreateMockTask(1, 2, 3, 0, 5, "192.168.1.1:50051");
-  auto task2 = CreateMockTask(2, 3, 4, 0, 6, "192.168.1.1:50051");  // Same address, same device
-  auto task3 = CreateMockTask(3, 4, 5, 1, 7, "192.168.1.1:50051");  // Same address, different device
-  auto task4 = CreateMockTask(4, 5, 6, 0, 8, "192.168.1.2:50051");  // Different address, same device as task1
+  auto task1 = CreateMockTask(1, MakeTensor(2, 3, 0, 5), "192.168.1.1:50051");
+  auto task2 = CreateMockTask(2, MakeTensor(3, 4, 0, 6), "192.168.1.1:50051");  // Same address, same device
+  auto task3 = CreateMockTask(3, MakeTensor(4, 5, 1, 7), "192.168.1.1:50051");  // Same address, different device
+  auto task4 =
+      CreateMockTask(4, MakeTensor(5, 6, 0, 8), "192.168.1.2:50051");  // Different address, same device as task1
 
   auto key1 = task_manager_->CreateTaskKey(task1);
   auto key2 = task_manager_->CreateTaskKey(task2);
@@ -416,8 +421,8 @@ TEST_F(TaskManagerTest, GroupDevKeyHash) {
 
 TEST_F(TaskManagerTest, Shutdown) {
   // Add some tasks
-  auto task1 = CreateMockTask(1, 2, 3, 4, 5);
-  auto task2 = CreateMockTask(2, 3, 4, 5, 6);
+  auto task1 = CreateMockTask(1, MakeTensor(2, 3, 4, 5));
+  auto task2 = CreateMockTask(2, MakeTensor(3, 4, 5, 6));
   auto key1 = task_manager_->CreateTaskKey(task1);
   auto key2 = task_manager_->CreateTaskKey(task2);
 
@@ -439,7 +444,7 @@ TEST_F(TaskManagerTest, ThreadSafetyAddTasks) {
   for (int t = 0; t < num_threads; ++t) {
     threads.emplace_back([this, t, tasks_per_thread]() {
       for (int i = 0; i < tasks_per_thread; ++i) {
-        auto task = CreateMockTask(t * tasks_per_thread + i, i, i, i, i);
+        auto task = CreateMockTask(t * tasks_per_thread + i, MakeTensor(i, i, i, i));
         auto key = task_manager_->CreateTaskKey(task);
         task_manager_->AddTask(key, task);
       }
@@ -460,7 +465,7 @@ TEST_F(TaskManagerTest, ThreadSafetyAddAndComplete) {
   // Thread 1: Add tasks
   threads.emplace_back([this, num_operations]() {
     for (int i = 0; i < num_operations; ++i) {
-      auto task = CreateMockTask(i, i, i, i, i);
+      auto task = CreateMockTask(i, MakeTensor(i, i, i, i));
       auto key = task_manager_->CreateTaskKey(task);
       task_manager_->AddTask(key, task);
       std::this_thread::sleep_for(std::chrono::microseconds(1));
@@ -504,7 +509,7 @@ TEST_F(TaskManagerTest, ProcessingBufferExists) {
 
 TEST_F(TaskManagerTest, SendWaiterExists) {
   // Verify that send_waiter_ member exists and can be set
-  EXPECT_EQ(task_manager_->send_waiter_, nullptr);
+  EXPECT_NE(task_manager_->send_waiter_, nullptr);  // 修正：构造后应非空
 
   auto waiter = std::make_shared<Waiter>(1);
   task_manager_->send_waiter_ = waiter;

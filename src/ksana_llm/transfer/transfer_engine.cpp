@@ -104,7 +104,8 @@ void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int r
     meta_map_[request_id] = std::move(transfer_meta);
   }
 
-  KLLM_LOG_DEBUG << "TransferMeta added for request ID: " << request_id;
+  KLLM_LOG_DEBUG << "TransferMeta added for request ID: " << request_id << ", shared_token_num: " << shared_token_num
+                 << ", gpu_blocks size: " << gpu_blocks.size() << ", kv_comm_group_key: " << kv_comm_group_key;
 }
 
 /**
@@ -310,6 +311,8 @@ void TransferEngine::Send(std::vector<std::tuple<std::string, int, int>>& reqs_t
  */
 void TransferEngine::CreateTransferTasksForDecodeNode(int request_id, std::shared_ptr<TransferMeta>& transfer_meta,
                                                       size_t device_num, size_t block_num) {
+  KLLM_LOG_DEBUG << "Creating transfer tasks for decode node, request_id: " << request_id
+                 << ", device_num: " << device_num << ", block_num: " << block_num;
   const size_t element_size = block_size_ / layer_num_;
 
   // 为每个设备、块和层创建任务
@@ -355,6 +358,8 @@ void TransferEngine::CreateTransferTasksForDecodeNode(int request_id, std::share
   token_task->dst_ptr = &transfer_meta->first_token;
 
   connector_->PushTask(token_task);
+  KLLM_LOG_DEBUG << "Creating transfer tasks for decode node, request_id: " << request_id
+                 << ", device_num: " << device_num << ", block_num: " << block_num;
 }
 
 }  // namespace ksana_llm

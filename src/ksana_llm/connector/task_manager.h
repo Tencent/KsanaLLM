@@ -22,30 +22,31 @@ struct TaskKey {
   int block_idx;
   int layer_idx;
   int device_idx;
-  int token;
+  int tensor_size;
+  int token;  // 可选：用于存储token数量
 
-  TaskKey() : req_id(0), block_idx(0), layer_idx(0), device_idx(0), token(0) {}
-  TaskKey(int req, int block, int layer, int device, int tok)
-      : req_id(req), block_idx(block), layer_idx(layer), device_idx(device), token(tok) {}
+  TaskKey() : req_id(0), block_idx(0), layer_idx(0), device_idx(0), tensor_size(0), token(0) {}
+  TaskKey(int req, int block, int layer, int device, int tsize = 0, int ttoken = 0)
+      : req_id(req), block_idx(block), layer_idx(layer), device_idx(device), tensor_size(tsize), token(ttoken) {}
   TaskKey(const TaskKey& other) = default;
   TaskKey(TaskKey&& other) noexcept = default;
   TaskKey& operator=(const TaskKey& other) = default;
   TaskKey& operator=(TaskKey&& other) noexcept = default;
   bool operator==(const TaskKey& other) const {
     return req_id == other.req_id && block_idx == other.block_idx && layer_idx == other.layer_idx &&
-           device_idx == other.device_idx && token == other.token;
+           device_idx == other.device_idx && tensor_size == other.tensor_size;
   }
   std::string ToString() const {
     std::ostringstream oss;
     oss << "req_id=" << req_id << ", block_idx=" << block_idx << ", layer_idx=" << layer_idx
-        << ", device_idx=" << device_idx << ", token=" << token;
+        << ", device_idx=" << device_idx << ", tensor_size=" << tensor_size << ", token=" << token;
     return oss.str();
   }
-  struct Hash {
+  struct NoTokenHash {
     size_t operator()(const TaskKey& key) const {
       return std::hash<int>()(key.req_id) ^ (std::hash<int>()(key.block_idx) << 1) ^
              (std::hash<int>()(key.layer_idx) << 2) ^ (std::hash<int>()(key.device_idx) << 3) ^
-             (std::hash<int>()(key.token) << 4);
+             (std::hash<int>()(key.tensor_size) << 4);
     }
   };
 
@@ -53,50 +54,38 @@ struct TaskKey {
   std::vector<uint8_t> Serialize() const {
     std::vector<uint8_t> data(sizeof(TaskKey));
     uint8_t* ptr = data.data();
-
-    // Copy all fields to binary buffer
     memcpy(ptr, &req_id, sizeof(int));
     ptr += sizeof(int);
-
     memcpy(ptr, &block_idx, sizeof(int));
     ptr += sizeof(int);
-
     memcpy(ptr, &layer_idx, sizeof(int));
     ptr += sizeof(int);
-
     memcpy(ptr, &device_idx, sizeof(int));
     ptr += sizeof(int);
-
+    memcpy(ptr, &tensor_size, sizeof(int));
+    ptr += sizeof(int);
     memcpy(ptr, &token, sizeof(int));
-
     return data;
   }
 
   // Deserialize binary data to TaskKey
   static TaskKey Deserialize(const std::vector<uint8_t>& data) {
     if (data.size() < sizeof(TaskKey)) {
-      // Handle error: insufficient data
       return TaskKey();
     }
-
     TaskKey key;
     const uint8_t* ptr = data.data();
-
-    // Extract all fields from binary buffer
     memcpy(&key.req_id, ptr, sizeof(int));
     ptr += sizeof(int);
-
     memcpy(&key.block_idx, ptr, sizeof(int));
     ptr += sizeof(int);
-
     memcpy(&key.layer_idx, ptr, sizeof(int));
     ptr += sizeof(int);
-
     memcpy(&key.device_idx, ptr, sizeof(int));
     ptr += sizeof(int);
-
+    memcpy(&key.tensor_size, ptr, sizeof(int));
+    ptr += sizeof(int);
     memcpy(&key.token, ptr, sizeof(int));
-
     return key;
   }
 
@@ -116,6 +105,8 @@ struct TaskKey {
       memcpy(&key.layer_idx, ptr, sizeof(int));
       ptr += sizeof(int);
       memcpy(&key.device_idx, ptr, sizeof(int));
+      ptr += sizeof(int);
+      memcpy(&key.tensor_size, ptr, sizeof(int));
       ptr += sizeof(int);
       memcpy(&key.token, ptr, sizeof(int));
       result.push_back(key);
@@ -152,14 +143,18 @@ class TaskManager {
  public:
   using TaskNotifyCallback = std::function<void()>;
 
-  TaskManager() = default;
+  TaskManager() : send_waiter_(std::make_shared<Waiter>(1)) {}
   ~TaskManager() = default;
 
   // 记录淘汰时间默认（15分钟）
   static constexpr std::chrono::minutes kDefaultExpire = std::chrono::minutes(TASK_MANAGER_DEFAULT_EXPIRE_MINUTES);
 
   TaskKey CreateTaskKey(std::shared_ptr<TransferTask> const& task) {
-    return TaskKey(task->req_id, task->tensor.block_idx, task->tensor.layer_idx, task->tensor.device_idx, task->token);
+    int tsize = 0;
+    if (task && !task->tensor.shape.empty()) {
+      tsize = static_cast<int>(task->tensor.shape.size());
+    }
+    return TaskKey(task->req_id, task->tensor.block_idx, task->tensor.layer_idx, task->tensor.device_idx, tsize);
   }
 
   using GroupDevKey = std::pair<std::string, int>;
@@ -173,10 +168,15 @@ class TaskManager {
       const std::vector<TaskKey>& batch) {
     std::unordered_map<GroupDevKey, std::vector<TaskKey>, GroupDevKeyHash> grouped;
     for (const auto& tk : batch) {
-      auto it = task_map_.find(tk);
-      if (it == task_map_.end() || !it->second) continue;
-      const std::string& group_key = it->second->addr;
+      auto task = GetTask(tk);
+      if (task == nullptr) {
+        processing_buffer_.Put(tk);
+        send_waiter_->Notify();
+        continue;
+      }
+      const std::string& group_key = task->addr;
       int device_idx = tk.device_idx;
+
       grouped[{group_key, device_idx}].push_back(tk);
     }
     return grouped;
@@ -214,7 +214,7 @@ class TaskManager {
 
   BlockingQueue<TaskKey> processing_buffer_;
   std::shared_ptr<Waiter> send_waiter_ = nullptr;
-  std::unordered_map<TaskKey, std::shared_ptr<TransferTask>, TaskKey::Hash> task_map_;
+  std::unordered_map<TaskKey, std::shared_ptr<TransferTask>, TaskKey::NoTokenHash> task_map_;
   std::mutex buffer_mutex_;
 };
 

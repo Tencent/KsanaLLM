@@ -6,6 +6,8 @@
 
 #  include <chrono>
 #  include <cstring>
+#  include <future>
+#  include <limits>
 #  include <memory>
 #  include <string>
 #  include <thread>
@@ -188,40 +190,31 @@ class TaskDispatcherTest : public ::testing::Test {
     task_dispatcher_ = std::make_unique<TaskDispatcher>(config_, task_manager_, mock_comm_manager_);
   }
 
-  std::shared_ptr<TransferTask> CreateMockTask(int req_id, int block_idx, int layer_idx, int device_idx, int token = 0,
-                                               const std::string& addr = "127.0.0.1:50051") {
+  std::shared_ptr<TransferTask> CreateMockTask(int req_id, int block_idx, int layer_idx, int device_idx,
+                                               int tensor_size = 0, const std::string& addr = "127.0.0.1:50051") {
     auto task = std::make_shared<TransferTask>();
     task->req_id = req_id;
     task->tensor.block_idx = block_idx;
     task->tensor.layer_idx = layer_idx;
     task->tensor.device_idx = device_idx;
-    task->token = token;
+    // token 字段已移除，使用 tensor_size 代替
+    task->tensor.shape = std::vector<int64_t>(tensor_size, 1);
     task->addr = addr;
     task->is_completed = false;
-
-    // Set up tensor data
-    task->tensor.shape = {10, 20};
     task->tensor.dtype = DataType::TYPE_FP32;
     task->tensor.src_ptr = nullptr;
-
-    // Allocate real memory for dst_ptr to prevent segmentation fault
-    // Calculate required memory size: element_count * data_type_size
-    size_t element_count = 10 * 20;                          // shape[0] * shape[1]
-    size_t element_size = GetTypeSize(DataType::TYPE_FP32);  // 4 bytes for float32
+    size_t element_count = tensor_size > 0 ? tensor_size : 1;
+    size_t element_size = GetTypeSize(DataType::TYPE_FP32);
     size_t total_bytes = element_count * element_size;
-
-    // Allocate host memory for the test
     task->dst_ptr = std::malloc(total_bytes);
     if (task->dst_ptr != nullptr) {
-      // Initialize memory to zero for consistent testing
       std::memset(task->dst_ptr, 0, total_bytes);
     }
-
     return task;
   }
 
-  TaskKey CreateTaskKey(int req_id, int block_idx, int layer_idx, int device_idx, int token = 0) {
-    return TaskKey(req_id, block_idx, layer_idx, device_idx, token);
+  TaskKey CreateTaskKey(int req_id, int block_idx, int layer_idx, int device_idx, int tensor_size = 0) {
+    return TaskKey(req_id, block_idx, layer_idx, device_idx, tensor_size);
   }
 
   std::vector<TaskKey> CreateTaskKeyBatch(int batch_size, int device_idx = 0) {
@@ -234,7 +227,7 @@ class TaskDispatcherTest : public ::testing::Test {
 
   void AddTasksToManager(const std::vector<TaskKey>& task_keys) {
     for (const auto& key : task_keys) {
-      auto task = CreateMockTask(key.req_id, key.block_idx, key.layer_idx, key.device_idx, key.token);
+      auto task = CreateMockTask(key.req_id, key.block_idx, key.layer_idx, key.device_idx, key.tensor_size);
       task_manager_->AddTask(key, task);
       // Add to processing buffer to simulate pending tasks
       task_manager_->processing_buffer_.Put(key);
@@ -637,6 +630,7 @@ TEST_F(TaskDispatcherTest, HandlePrefillGroupBatch_NcclSendFailure) {
   EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
   EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
   EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
   EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
       .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
   EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
@@ -671,6 +665,7 @@ TEST_F(TaskDispatcherTest, HandlePrefillGroupBatch_NcclSendGroupFailure) {
   EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
   EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
   EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
   EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
       .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
   EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
@@ -732,9 +727,9 @@ TEST_F(TaskDispatcherTest, HandlePrefillGroupBatch_MixedTasks) {
 
   // Create a mix of valid (token=0) and invalid (token!=0) tasks
   std::vector<TaskKey> task_keys;
-  task_keys.push_back(CreateTaskKey(1, 0, 0, 0, 0));  // valid task
-  task_keys.push_back(CreateTaskKey(2, 1, 0, 0, 1));  // invalid task (token != 0)
-  task_keys.push_back(CreateTaskKey(3, 2, 0, 0, 0));  // valid task
+  task_keys.push_back(CreateTaskKey(1, 0, 0, 0, 0));  // token = 0, will be valid
+  task_keys.push_back(CreateTaskKey(2, 1, 0, 0, 1));  // token = 1, will be invalid
+  task_keys.push_back(CreateTaskKey(3, 2, 0, 0, 0));  // token = 0, will be valid
 
   // Add only the valid tasks to manager
   auto valid_task1 = CreateMockTask(1, 0, 0, 0, 0);
@@ -760,9 +755,6 @@ TEST_F(TaskDispatcherTest, HandlePrefillGroupBatch_EmptyTaskVector) {
   EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
       .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
 
-  // Set up connection to succeed
-  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady(testing::_, testing::_)).WillRepeatedly(testing::Return(true));
-
   task_dispatcher_->Initialize();
 
   // Create empty task vector
@@ -784,23 +776,6 @@ TEST_F(TaskDispatcherTest, HandlePrefillGroupBatch_LargeBatch) {
   EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
   EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
       .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
-
-  // Set up connection to succeed
-  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady(testing::_, testing::_)).WillRepeatedly(testing::Return(true));
-
-  // Set up ZMQ send to succeed
-  EXPECT_CALL(*mock_zmq_communicator_, Send(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
-      .WillRepeatedly(testing::Return(Status()));
-
-  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
-      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
-
-  // Set up NCCL sends to succeed
-  EXPECT_CALL(*mock_nccl_communicator_, Send(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
-      .WillRepeatedly(testing::Return(Status()));
-  EXPECT_CALL(*mock_nccl_communicator_,
-              SendGroup(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
-      .WillRepeatedly(testing::Return(Status()));
 
   task_dispatcher_->Initialize();
 
@@ -1059,6 +1034,469 @@ TEST_F(TaskDispatcherTest, RecvTaskDataWithNccl_NonExistentTasks) {
 
   // Should handle non-existent tasks gracefully without crashing
   task_dispatcher_->RecvTaskDataWithNccl(group_key, device_idx, task_keys);
+}
+
+// SendDataToDecodeWithNccl Tests
+TEST_F(TaskDispatcherTest, SendDataToDecodeWithNccl_Success) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Create test tasks
+  std::vector<TaskKey> task_keys = CreateTaskKeyBatch(3, 0);
+  AddTasksToManager(task_keys);
+
+  std::string group_key = "test_group";
+  int device_idx = 0;
+
+  // In test environment without CUDA, BufferPools won't be initialized
+  // so the method should return gracefully without attempting NCCL operations
+  task_dispatcher_->SendDataToDecodeWithNccl(group_key, device_idx, task_keys);
+
+  // Test passes if no segmentation fault occurs
+}
+
+TEST_F(TaskDispatcherTest, SendDataToDecodeWithNccl_EmptyTaskKeys) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Empty task keys vector
+  std::vector<TaskKey> empty_task_keys;
+  std::string group_key = "test_group";
+  int device_idx = 0;
+
+  // Should handle empty task keys gracefully
+  task_dispatcher_->SendDataToDecodeWithNccl(group_key, device_idx, empty_task_keys);
+}
+
+TEST_F(TaskDispatcherTest, SendDataToDecodeWithNccl_NonExistentTasks) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Create task keys but don't add them to manager (simulate non-existent tasks)
+  std::vector<TaskKey> task_keys = CreateTaskKeyBatch(2, 0);
+  // Note: NOT calling AddTasksToManager(task_keys) here
+
+  std::string group_key = "test_group";
+  int device_idx = 0;
+
+  // Should handle non-existent tasks gracefully without crashing
+  task_dispatcher_->SendDataToDecodeWithNccl(group_key, device_idx, task_keys);
+}
+
+TEST_F(TaskDispatcherTest, SendDataToDecodeWithNccl_MixedValidInvalidTasks) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Create mixed task keys - some valid, some invalid
+  std::vector<TaskKey> task_keys;
+  task_keys.push_back(CreateTaskKey(1, 0, 0, 0, 0));  // Valid task (will be added to manager)
+  task_keys.push_back(CreateTaskKey(2, 1, 0, 0, 1));  // Invalid task (not added to manager)
+  task_keys.push_back(CreateTaskKey(3, 2, 0, 0, 0));  // Valid task (will be added to manager)
+
+  // Only add some tasks to manager
+  std::vector<TaskKey> valid_tasks = {task_keys[0], task_keys[2]};
+  AddTasksToManager(valid_tasks);
+
+  std::string group_key = "test_group";
+  int device_idx = 0;
+
+  // Should handle mixed valid/invalid tasks gracefully, skipping invalid ones
+  task_dispatcher_->SendDataToDecodeWithNccl(group_key, device_idx, task_keys);
+}
+
+TEST_F(TaskDispatcherTest, SendDataToDecodeWithNccl_LargeBatch) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Create a large batch of tasks
+  std::vector<TaskKey> large_batch = CreateTaskKeyBatch(10, 0);
+  AddTasksToManager(large_batch);
+
+  std::string group_key = "test_group";
+  int device_idx = 0;
+
+  // Should handle large batch without crashing
+  task_dispatcher_->SendDataToDecodeWithNccl(group_key, device_idx, large_batch);
+}
+
+// CheckConnection Tests
+TEST_F(TaskDispatcherTest, CheckConnection_SuccessZmqOnly) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up ZMQ connection to succeed - allow multiple calls since CheckConnection may call it multiple times
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(true));
+
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_TRUE(result);
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_SuccessZmqAndNccl) {
+  // Set communication type to NCCL to enable both communicators
+  config_.communication_type = CommunicationType::NCCL;
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up both ZMQ and NCCL connections to succeed
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(*mock_nccl_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(true));
+
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_TRUE(result);
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_ZmqConnectionFailure) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up ZMQ connection to fail - allow multiple calls since CheckConnection may call it multiple times
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(false));
+
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_FALSE(result);
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_NcclConnectionFailure) {
+  // Set communication type to NCCL to enable both communicators
+  config_.communication_type = CommunicationType::NCCL;
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up ZMQ to succeed but NCCL to fail
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(*mock_nccl_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(false));
+
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_FALSE(result);
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_FirstAttemptWithTimeout) {
+  // Set a short timeout for testing
+  config_.connector_waiting_sec = 1;  // Very short timeout for test
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up ZMQ connection to fail initially, then succeed
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0))
+      .WillOnce(testing::Return(false))  // First check fails
+      .WillOnce(testing::Return(true));  // Second check succeeds
+
+  auto start_time = std::chrono::steady_clock::now();
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  auto end_time = std::chrono::steady_clock::now();
+
+  EXPECT_TRUE(result);
+  // Should have waited at least some time for first attempt
+  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+  // Note: In test environment, the actual wait may be shorter due to mocking
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_RetryAfterFirstAttempt) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // First attempt - fails (allow multiple calls during timeout waiting and final check)
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillRepeatedly(testing::Return(false));
+
+  bool first_result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_FALSE(first_result);
+
+  // Second attempt (retry) - should not wait as long since it's not first attempt
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillOnce(testing::Return(true));
+
+  auto start_time = std::chrono::steady_clock::now();
+  bool second_result = task_dispatcher_->CheckConnection("test_group", 0);
+  auto end_time = std::chrono::steady_clock::now();
+
+  EXPECT_TRUE(second_result);
+  // Retry should be faster than first attempt
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_NullZmqCommunicator) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call but return null ZMQ communicator
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(nullptr));  // Return null communicator
+
+  task_dispatcher_->Initialize();
+
+  // Should handle null communicator gracefully
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_FALSE(result);
+}
+
+#  ifdef ENABLE_CUDA
+TEST_F(TaskDispatcherTest, CheckConnection_NullNcclCommunicator) {
+  // Set communication type to NCCL to enable both communicators
+  config_.communication_type = CommunicationType::NCCL;
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call but return null NCCL communicator
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(nullptr));  // Return null NCCL communicator
+
+  task_dispatcher_->Initialize();
+
+  // Should handle null NCCL communicator gracefully
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  EXPECT_FALSE(result);
+}
+#  endif
+
+TEST_F(TaskDispatcherTest, CheckConnection_ZeroWaitingTime) {
+  // Set zero waiting time
+  config_.connector_waiting_sec = 0;
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // With zero waiting time, should not wait and immediately check connection
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("test_group", 0)).WillOnce(testing::Return(true));
+
+  auto start_time = std::chrono::steady_clock::now();
+  bool result = task_dispatcher_->CheckConnection("test_group", 0);
+  auto end_time = std::chrono::steady_clock::now();
+
+  EXPECT_TRUE(result);
+  // Should complete very quickly with zero wait time
+  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+  EXPECT_LT(duration.count(), 100);  // Should take less than 100ms
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_ConcurrentConnections) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Test concurrent connections with different results
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("concurrent_group1", 0)).WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("concurrent_group2", 1))
+      .WillRepeatedly(testing::Return(false));
+
+  // Simulate concurrent checks
+  std::vector<std::future<bool>> futures;
+  futures.push_back(
+      std::async(std::launch::async, [this]() { return task_dispatcher_->CheckConnection("concurrent_group1", 0); }));
+  futures.push_back(
+      std::async(std::launch::async, [this]() { return task_dispatcher_->CheckConnection("concurrent_group2", 1); }));
+
+  bool result1 = futures[0].get();
+  bool result2 = futures[1].get();
+
+  EXPECT_TRUE(result1);
+  EXPECT_FALSE(result2);
+}
+
+TEST_F(TaskDispatcherTest, CheckConnection_RepeatedFailures) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up repeated failures for the same connection
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("failing_group", 0)).WillRepeatedly(testing::Return(false));
+
+  // Test multiple consecutive failures
+  for (int i = 0; i < 5; ++i) {
+    bool result = task_dispatcher_->CheckConnection("failing_group", 0);
+    EXPECT_FALSE(result);
+  }
+}
+
+#  ifdef ENABLE_CUDA
+TEST_F(TaskDispatcherTest, CheckConnection_MixedNcclStates) {
+  // Test when ZMQ fails but NCCL succeeds (should still fail overall)
+  config_.communication_type = CommunicationType::NCCL;
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateNcclCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+  EXPECT_CALL(*mock_comm_manager_, GetNcclCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<NcclCommunicator*>(mock_nccl_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Set up ZMQ to fail but NCCL to succeed
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("mixed_group", 0)).WillRepeatedly(testing::Return(false));
+  EXPECT_CALL(*mock_nccl_communicator_, IsConnectionReady("mixed_group", 0)).WillRepeatedly(testing::Return(true));
+
+  bool result = task_dispatcher_->CheckConnection("mixed_group", 0);
+  EXPECT_FALSE(result);  // Should fail because both ZMQ and NCCL must succeed
+}
+#  endif
+
+TEST_F(TaskDispatcherTest, CheckConnection_HighFrequencyChecks) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize();
+
+  // Test rapid consecutive connection checks
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("rapid_test", 0)).WillRepeatedly(testing::Return(true));
+
+  auto start_time = std::chrono::steady_clock::now();
+
+  // Perform many rapid checks
+  for (int i = 0; i < 100; ++i) {
+    bool result = task_dispatcher_->CheckConnection("rapid_test", 0);
+    EXPECT_TRUE(result);
+  }
+
+  auto end_time = std::chrono::steady_clock::now();
+  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+
+  // Should complete all checks reasonably quickly
+  EXPECT_LT(duration.count(), 1000);  // Less than 1 second for 100 checks
 }
 
 }  // namespace ksana_llm

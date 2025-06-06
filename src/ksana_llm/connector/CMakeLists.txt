@@ -107,6 +107,7 @@ if(WITH_TESTING)
         target_link_libraries(connector_test
             connector
             gtest
+            runtime
             gtest_main
             gmock
             ${CURL_LIBRARIES}
@@ -118,6 +119,7 @@ if(WITH_TESTING)
             gtest
             gtest_main
             gmock
+            runtime
             ${CURL_LIBRARIES}
         )
     endif()

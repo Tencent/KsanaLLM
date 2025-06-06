@@ -9,8 +9,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/profiler/profile_event.h"
+#include "ksana_llm/profiler/reporter.h"
 #include "ksana_llm/runtime/forward_request.h"
 #include "ksana_llm/runtime/infer_stage.h"
 #include "ksana_llm/runtime/model_instance.h"
@@ -418,7 +418,7 @@ void LlmRuntime::DraftTokenFilter(std::vector<std::shared_ptr<InferRequest>>& re
     req->accepted_tokens.swap(draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);
     req->generated_token = req->sampling_result_tokens[draft_hit_num];  // only kStepGenerateTokenNum(1) token now
-    reqs_tokens.emplace_back(req->kv_comm_group_key, req->req_id, req->generated_token);
+    reqs_tokens.emplace_back(req->kv_comm_group_key, req->kv_comm_request_id, req->generated_token);
     req->sampling_result_tokens.clear();
     req->draft_tokens.clear();
   }

@@ -41,8 +41,8 @@ Connector::Connector(const ConnectorConfig& config, int attn_tensor_para_size, i
   comm_manager_ = std::make_shared<CommunicatorManager>(config_, coordinator_);
 
   task_manager_ = std::make_shared<TaskManager>();
-
-  // 4. 注册/创建所有需要的 task_dispatcher_
+  // task_manager_->send_waiter_ = std::make_shared<Waiter>(1);
+  //  4. 注册/创建所有需要的 task_dispatcher_
   task_dispatcher_ = std::make_shared<TaskDispatcher>(config_, task_manager_, comm_manager_);
 
   is_prefill_ = (config_.group_role == GroupRole::PREFILL);
@@ -51,6 +51,10 @@ Connector::Connector(const ConnectorConfig& config, int attn_tensor_para_size, i
 void Connector::Start() {}
 
 Status Connector::Initialize(GroupRole group_role) {
+  if (group_role == GroupRole::NONE) {
+    KLLM_LOG_ERROR << "Group role is NONE, cannot initialize connector";
+    return Status(RetCode::RET_INVALID_ARGUMENT, "Group role is NONE");
+  }
   Status status = coordinator_->Initialize();
   if (!status.OK()) {
     return status;
@@ -68,6 +72,11 @@ Status Connector::Initialize(GroupRole group_role) {
 }
 
 void Connector::PushTask(const std::shared_ptr<TransferTask>& task) {
+  if (!task || !task_manager_) {
+    KLLM_LOG_ERROR << "Received null task or task_manager_ null, cannot push task";
+    return;
+  }
+
   if (task->addr.empty()) {
     KLLM_LOG_ERROR << "Task address is empty, cannot push task";
     task->is_completed = true;
@@ -81,6 +90,8 @@ void Connector::PushTask(const std::shared_ptr<TransferTask>& task) {
     task_manager_->processing_buffer_.Put(task_key);
     task_manager_->send_waiter_->Notify();
   }
+  KLLM_LOG_DEBUG << "Pushed task: " << task_key.ToString() << ", total tasks: " << task->tensor.dtype
+                 << ", shape: " << task->tensor.shape.size();
 }
 
 Connector::~Connector() {

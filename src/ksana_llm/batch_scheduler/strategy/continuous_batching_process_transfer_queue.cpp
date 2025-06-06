@@ -54,7 +54,7 @@ void ContinuousBatchingStrategy::ProcessDecodeTransferQueue() {
   for (auto it = batch_state_->transfer_queue.begin(); it != batch_state_->transfer_queue.end();) {
     auto req = *it;
     // 检查请求是否接收完成，如果完成则返回第一个token，否则返回-1
-    int first_token = transfer_engine->IsRecvDone(req->req_id);
+    int first_token = transfer_engine->IsRecvDone(req->kv_comm_request_id);
     if (first_token != -1) {
       // 接收完成，更新请求状态
       req->kv_cached_token_num = req->forwarding_tokens.size();
@@ -80,7 +80,7 @@ void ContinuousBatchingStrategy::ProcessPrefillTransferQueue() {
   auto transfer_engine = TransferEngine::GetInstance();
   for (auto it = batch_state_->transfer_queue.begin(); it != batch_state_->transfer_queue.end();) {
     // 检查请求是否发送完成
-    if (transfer_engine->IsSendDone((*it)->req_id)) {
+    if (transfer_engine->IsSendDone((*it)->kv_comm_request_id)) {
       // 发送完成，从传输队列中移除该请求
       it = batch_state_->transfer_queue.erase(it);
     } else {

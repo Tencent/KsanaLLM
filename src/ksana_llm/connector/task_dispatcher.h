@@ -134,8 +134,19 @@ class TaskDispatcher {
    */
   void PrefillProcessGroupBatches(const std::vector<TaskKey>& batch);
 #ifdef ENABLE_CUDA
+  /**
+   * @brief Handle NCCL send operation for tensor data transmission
+   * @param group_key Group identifier for the batch
+   * @param device_idx Target device index
+   * @param group_vec Vector of TaskKeys to process
+   * @return Status of the operation
+   */
+  void SendDataToDecodeWithNccl(const std::string& group_key, int device_idx, const std::vector<TaskKey>& group_vec);
+
+  BufferBlock* CopyTaskKeysToDevice(BufferPool* buffer_pool, const std::vector<TaskKey>& task_keys,
+                                    size_t task_keys_bytes, int device_idx, cudaEvent_t copy_done);
   void RecvTaskDataWithNccl(const std::string& group_key, int device_idx, const std::vector<TaskKey>& task_keys);
-  void RecvTaskKeysWithNccl(const std::string& group_key, int device_idx, TaskKey* host_ptr, size_t N);
+  void RecvTaskKeysWithNccl(const std::string& group_key, int device_idx, TaskKey* host_ptr, size_t bytes);
 #endif
 
  private:  // Changed from private to protected to allow test access
