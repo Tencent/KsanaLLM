@@ -74,6 +74,26 @@ TEST(TensorTest, CommonTest) {
     EXPECT_EQ(output_data.GetPtr<int32_t>()[src_idx], src_data[src_idx]);
   }
   EXPECT_EQ(tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(), tensor_with_block_id_on_dev.GetPtr<int32_t>());
+
+  std::string file_path = "test_tensor.npy";
+  Tensor tensor_on_device(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {2, 2}, 0);
+  Tensor tensor_on_host(MemoryLocation::LOCATION_HOST, TYPE_INT32, {2, 2}, 0);
+
+  std::vector<int32_t> data = {1, 2, 3, 4};
+  MemcpyAsync(tensor_on_device.GetPtr<int32_t>(), data.data(), tensor_on_device.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+              context->GetD2HStreams()[RANK]);
+
+  StreamSynchronize(context->GetD2HStreams()[RANK]);
+
+  tensor_on_device.SaveToNpyFile(file_path);
+
+  tensor_on_host.LoadFromNpyFile(file_path);
+  EXPECT_EQ(tensor_on_host.GetElementNumber(), tensor_on_device.GetElementNumber());
+  EXPECT_EQ(tensor_on_host.GetDTypeSize(), tensor_on_device.GetDTypeSize());
+  EXPECT_EQ(tensor_on_host.GetTotalBytes(), tensor_on_device.GetTotalBytes());
+  for (size_t i = 0; i < tensor_on_host.GetElementNumber(); ++i) {
+    EXPECT_EQ(tensor_on_host.GetPtr<int32_t>()[i], data[i]);
+  }
 }
 
 TEST(TensorTest, ShapeTypeWithCheckTest) {

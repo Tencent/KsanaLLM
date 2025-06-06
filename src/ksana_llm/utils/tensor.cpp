@@ -5,6 +5,7 @@
 
 #include <torch/torch.h>
 
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -574,7 +575,13 @@ void Tensor::Print(const std::string& name) const {
 
 void Tensor::SaveToNpyFile(const std::string& file_path) {
   std::string full_file_path = file_path;
-  KLLM_LOG_DEBUG << fmt::format("Save {} To File {}", ToString(), full_file_path);
+  std::filesystem::path dir_path = std::filesystem::path(full_file_path).parent_path();
+  if (dir_path.string().empty()) {
+    // If the directory path is empty, use the current working directory.
+    dir_path = std::filesystem::current_path();
+  }
+
+  KLLM_LOG_DEBUG << fmt::format("Save {} To file {}", ToString(), full_file_path);
 
   size_t total_size = GetTotalBytes();
   void* cpu_data = malloc(total_size);
@@ -598,7 +605,6 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
     cpu_data = cpu_fp32_data;
   }
 
-  std::filesystem::path dir_path = std::filesystem::path(full_file_path).parent_path();
   if (!std::filesystem::exists(dir_path)) {
     KLLM_LOG_WARNING << fmt::format("Do not exists the saved path {}", dir_path.string());
     std::filesystem::create_directories(dir_path);

@@ -4,10 +4,7 @@
 
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_model.h"
 
-#include <thread>
 #include <vector>
-#include "ksana_llm/data_hub/data_hub.h"
-#include "ksana_llm/data_hub/expert_data_hub.h"
 
 #include "ksana_llm/layers/assemble_tokens_hidden_layer.h"
 #include "ksana_llm/layers/concat_layer.h"
@@ -291,8 +288,6 @@ Status DeepSeekV3DecoderLayer<T>::CommonMlp(std::vector<Tensor>& hidden_buffer_t
   ProfileEvent::PopEvent();
   return Status();
 }
-
-//
 
 template <typename T>
 DeepSeekV3MtpLayer<T>::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext<T>& creation_context,

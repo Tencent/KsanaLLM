@@ -300,7 +300,6 @@ Status CommonMlaWeight<T>::PermuteVHeadWeight(Tensor& last_v_head_tensor, bool i
 
 template <typename T>
 Status CommonMlaWeight<T>::PermuteMlaWeight(bool is_weight_scale) {
-  // CommonWeight<T>::ProcessWeights(); //避免权重重复处理
   if (model_config_.mla_config.q_lora_rank != 0) {
     // 测试 lite v2 需要先注释 Permute q_a_proj Weight
     tensor_manager_->CreateTensorWithSameShape("model.layers." + std::to_string(pipeline_config_.lower_layer_idx) +
