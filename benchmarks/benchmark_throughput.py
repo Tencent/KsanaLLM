@@ -22,6 +22,7 @@ import uvloop
 from tqdm.asyncio import tqdm
 # NOTE(karlluo): mindie-service wont return tokens, we need encode tokens to get output tokens
 from transformers import AutoTokenizer
+from longbench_reader import LongBenchV2Dataset
 
 # (prompt len, output len, input token num, output token num,
 #  request latency, first token latency, inter token latencies)
@@ -175,10 +176,20 @@ def args_config():
                         default="localhost",
                         help='server host address')
     parser.add_argument('--port', type=int, default=8080, help='server port')
-    parser.add_argument('--input_csv',
+    parser.add_argument('--input_csv', '--dataset_path',
+                        dest='dataset_path',
                         type=str,
                         default="benchmark_input.csv",
                         help='input data for benchmark')
+    parser.add_argument('--dataset_name', 
+                        type=str,
+                        default="customize",
+                        choices=[
+                            'customize', 'sharegpt500', 
+                            'longbenchV2withCtx', 'longbenchV2noCtx' 
+                            # LongBench V2 dataset (questions with/no long text contexts)
+                        ],
+                        help='Name of the data to benchmark on.')
     parser.add_argument('--col_idx',
                         type=int,
                         default=0,
@@ -389,6 +400,11 @@ def check_args(args):
             raise ValueError(
                 "When chat_template is enabled or random_input_len > 0, tokenizer_path cannot be None.")
 
+    if args.dataset_name.startswith("longbenchV2"):
+        if args.tokenizer_path is None:
+            raise ValueError(
+                "When using the LongBench V2, tokenizer_path cannot be None.")
+
 
 def read_from_csv(csv_file, col_idx=0, remove_head=True):
     import csv
@@ -404,7 +420,6 @@ def prepare_tensor(client, name, input, binary_data=True):
     t.set_data_from_numpy(input)
 
     return t
-
 
 
 async def generate_req_data_async(
@@ -1061,8 +1076,20 @@ def main(args: argparse.Namespace):
                 use_fast=True
             )
 
-    # Read inputs from the input CSV file
-    inputs = read_from_csv(args.input_csv, args.col_idx)
+    # Read data from the dataset_path
+    if args.dataset_name == "sharegpt500":
+        import os
+        inputs = read_from_csv(os.path.join(os.path.dirname(__file__), "share_gpt_500.csv"),
+                                args.col_idx)
+    elif args.dataset_name.startswith("longbenchV2"):
+        with_ctx = True if "withCtx" in args.dataset_name else False
+        # we need encode tokens to check and truncate the long-context prompts
+        longbench_dataset = LongBenchV2Dataset(file_path=args.dataset_path, with_context=with_ctx, 
+                                               tokenizer_path=args.tokenizer_path)
+        inputs = longbench_dataset.get_all_prompts()
+    else:
+        inputs = read_from_csv(args.dataset_path, args.col_idx)
+
     # Adjust the length of the input list based on the provided arguments
     if args.shuffle:
         random.shuffle(inputs)
