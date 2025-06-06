@@ -19,7 +19,7 @@ Status DataChannelFactory::CreateDataChannel(PacketCreationFunc packet_creation_
                                              std::shared_ptr<DataChannelInterface>& data_channel) {
   const char* use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
   if (use_tcp_data_channel && strcmp(use_tcp_data_channel, "1") == 0) {
-    data_channel = std::make_shared<DataChannel>(packet_creation_fn, hidden_unit_buffer_pool, env, context);
+    data_channel = std::make_shared<DataChannel>(packet_creation_fn, hidden_unit_buffer_pool, env);
     return Status();
   }
 
@@ -29,7 +29,7 @@ Status DataChannelFactory::CreateDataChannel(PacketCreationFunc packet_creation_
 #endif
 
 #ifdef ENABLE_ACL
-  data_channel = std::make_shared<DataChannel>(packet_creation_fn, hidden_unit_buffer_pool, env, context);
+  data_channel = std::make_shared<DataChannel>(packet_creation_fn, hidden_unit_buffer_pool, env);
   return Status();
 #endif
 }

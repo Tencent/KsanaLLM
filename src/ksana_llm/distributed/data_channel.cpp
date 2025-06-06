@@ -19,8 +19,7 @@
 namespace ksana_llm {
 
 DataChannel::DataChannel(PacketCreationFunc packet_creation_fn, HiddenUnitBufferPool* hidden_unit_buffer_pool,
-                         std::shared_ptr<Environment> env, std::shared_ptr<Context> context) {
-  context_ = context;
+                         std::shared_ptr<Environment> env) {
   server_raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
   client_raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
 
@@ -167,7 +166,7 @@ Status DataChannel::ProcessHostToDeviceLoop() {
 
     HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
 
-    hidden_unit_buffer_pool_->ConvertHostBufferToDevice(hidden_unit_dev, hidden_unit_host, context_);
+    hidden_unit_buffer_pool_->ConvertHostBufferToDevice(hidden_unit_dev, hidden_unit_host);
     KLLM_LOG_DEBUG << "DataChannel::ProcessHostToDeviceLoop. schedule_id=" << hidden_unit_dev->schedule_id
                    << ", hidden_unit_dev=" << hidden_unit_dev;
     hidden_unit_buffer_pool_->PutToDeviceRecvQueue(hidden_unit_dev);
@@ -193,7 +192,7 @@ Status DataChannel::ProcessSendPacketLoop() {
 
     // Convert device buffer to host.
     HiddenUnitHostBuffer* hidden_unit_host = reinterpret_cast<HiddenUnitHostBuffer*>(packet->body);
-    hidden_unit_buffer_pool_->ConvertDeviceBufferToHost(hidden_unit_host, hidden_unit, context_);
+    hidden_unit_buffer_pool_->ConvertDeviceBufferToHost(hidden_unit_host, hidden_unit);
 
     // Reset packet size.
     packet->size = hidden_unit_buffer_pool_->GetHostPacketSize(packet);

@@ -18,8 +18,7 @@ namespace ksana_llm {
 class DataChannel : public DataChannelInterface {
  public:
   DataChannel(PacketCreationFunc packet_creation_fn = GetPacketObject,
-              HiddenUnitBufferPool* hidden_unit_buffer_pool = nullptr, std::shared_ptr<Environment> env = nullptr,
-              std::shared_ptr<Context> context = nullptr);
+              HiddenUnitBufferPool* hidden_unit_buffer_pool = nullptr, std::shared_ptr<Environment> env = nullptr);
 
   virtual ~DataChannel();
 
@@ -65,8 +64,6 @@ class DataChannel : public DataChannelInterface {
 
   // Send data buffers to remote.
   std::shared_ptr<std::thread> send_packet_thread_ = nullptr;
-
-  std::shared_ptr<Context> context_ = nullptr;
 
   // data ip and port.
   std::string data_host_;

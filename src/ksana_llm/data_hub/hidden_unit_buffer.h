@@ -92,10 +92,8 @@ class HiddenUnitBufferPool {
   Status PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit);
   HiddenUnitDeviceBuffer* GetFromSendQueue();
 
-  Status ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev, HiddenUnitHostBuffer* hidden_unit_host,
-                                   std::shared_ptr<Context> context);
-  Status ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host, HiddenUnitDeviceBuffer* hidden_unit_dev,
-                                   std::shared_ptr<Context> context);
+  Status ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev, HiddenUnitHostBuffer* hidden_unit_host);
+  Status ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host, HiddenUnitDeviceBuffer* hidden_unit_dev);
 
   // Get bytes of host buffer.
   size_t GetHostPacketSize(Packet* packet);

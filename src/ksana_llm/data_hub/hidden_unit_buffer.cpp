@@ -4,13 +4,13 @@
 
 #include "ksana_llm/data_hub/hidden_unit_buffer.h"
 
+#include "ksana_llm/profiler/profile_event.h"
 #include "ksana_llm/utils/device_types.h"
 #include "ksana_llm/utils/device_utils.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/memory_utils.h"
 #include "ksana_llm/utils/singleton.h"
 #include "ksana_llm/utils/status.h"
-#include "ksana_llm/profiler/profile_event.h"
 
 namespace ksana_llm {
 
@@ -27,23 +27,11 @@ void HiddenUnitBufferPool::PreAllocateDeviceBuffer() {
 }
 
 Status HiddenUnitBufferPool::ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev,
-                                                       HiddenUnitHostBuffer* hidden_unit_host,
-                                                       std::shared_ptr<Context> context) {
+                                                       HiddenUnitHostBuffer* hidden_unit_host) {
   hidden_unit_dev->schedule_id = hidden_unit_host->schedule_id;
 
   size_t buffer_bytes = hidden_unit_host->shape_dims[0] * hidden_unit_host->shape_dims[1] * GetTypeSize(weight_type_);
   std::vector<size_t> buffer_shape = {hidden_unit_host->shape_dims[0], hidden_unit_host->shape_dims[1]};
-
-  if (buffer_bytes) {
-    ProfileEvent::PushEvent("HiddenBuffer_HostToDevice");
-    for (size_t i = 0; i < hidden_unit_host->tensor_parallel; ++i) {
-      MemcpyAsync(hidden_unit_dev->tensors[i].GetPtr<void>(), hidden_unit_host->data, buffer_bytes,
-                  MEMCPY_HOST_TO_DEVICE, context->GetH2DStreams()[i]);
-      hidden_unit_dev->tensors[i].shape = buffer_shape;
-    }
-    DeviceSynchronize();
-    ProfileEvent::PopEvent();
-  }
 
 #ifdef ENABLE_ACL
   size_t prefill_buffer_bytes =
@@ -52,35 +40,39 @@ Status HiddenUnitBufferPool::ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* h
                                               hidden_unit_host->prefill_shape_dims[1]};
   hidden_unit_dev->decode_enabled = buffer_bytes > 0;
   hidden_unit_dev->prefill_enabled = prefill_buffer_bytes > 0;
-  if (prefill_buffer_bytes > 0) {
-    for (size_t i = 0; i < hidden_unit_host->tensor_parallel; ++i) {
-      SetDevice(i);
+#endif
+
+  for (size_t i = 0; i < hidden_unit_host->tensor_parallel; ++i) {
+    SetDevice(i);
+    if (buffer_bytes > 0) {
+      Memcpy(hidden_unit_dev->tensors[i].GetPtr<void>(), hidden_unit_host->data, buffer_bytes, MEMCPY_HOST_TO_DEVICE);
+      hidden_unit_dev->tensors[i].shape = buffer_shape;
+    }
+#ifdef ENABLE_ACL
+    if (prefill_buffer_bytes > 0) {
       Memcpy(hidden_unit_dev->prefill_tensors[i].GetPtr<void>(), hidden_unit_host->data + buffer_bytes,
              prefill_buffer_bytes, MEMCPY_HOST_TO_DEVICE);
       hidden_unit_dev->prefill_tensors[i].shape = prefill_buffer_shape;
     }
-  }
 #endif
+  }
 
   return Status();
 }
 
 Status HiddenUnitBufferPool::ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hidden_unit_host,
-                                                       HiddenUnitDeviceBuffer* hidden_unit_dev,
-                                                       std::shared_ptr<Context> context) {
+                                                       HiddenUnitDeviceBuffer* hidden_unit_dev) {
   hidden_unit_host->schedule_id = hidden_unit_dev->schedule_id;
   hidden_unit_host->tensor_parallel = hidden_unit_dev->tensors.size();
 
   std::vector<size_t> buffer_shape = hidden_unit_dev->tensors[0].shape;
   hidden_unit_host->shape_dims[0] = buffer_shape[0];
   hidden_unit_host->shape_dims[1] = buffer_shape[1];
-
 #ifdef ENABLE_ACL
   if (!hidden_unit_dev->decode_enabled) {
     hidden_unit_host->shape_dims[0] = 0;
     hidden_unit_host->shape_dims[1] = 0;
   }
-
   std::vector<size_t> prefill_buffer_shape = hidden_unit_dev->prefill_tensors[0].shape;
   hidden_unit_host->prefill_shape_dims[0] = prefill_buffer_shape[0];
   hidden_unit_host->prefill_shape_dims[1] = prefill_buffer_shape[1];
@@ -89,27 +81,24 @@ Status HiddenUnitBufferPool::ConvertDeviceBufferToHost(HiddenUnitHostBuffer* hid
     hidden_unit_host->prefill_shape_dims[0] = 0;
     hidden_unit_host->prefill_shape_dims[1] = 0;
   }
-
-  size_t prefill_buffer_bytes =
-      hidden_unit_host->prefill_shape_dims[0] * hidden_unit_host->prefill_shape_dims[1] * GetTypeSize(weight_type_);
 #endif
 
   size_t buffer_bytes = hidden_unit_host->shape_dims[0] * hidden_unit_host->shape_dims[1] * GetTypeSize(weight_type_);
-
+#ifdef ENABLE_ACL
+  size_t prefill_buffer_bytes =
+      hidden_unit_host->prefill_shape_dims[0] * hidden_unit_host->prefill_shape_dims[1] * GetTypeSize(weight_type_);
+#endif
   for (size_t i = 0; i < hidden_unit_dev->tensors.size(); ++i) {
+    SetDevice(i);
     if (buffer_bytes > 0) {
-      MemcpyAsync(hidden_unit_host->data, hidden_unit_dev->tensors[i].GetPtr<void>(), buffer_bytes,
-                  MEMCPY_DEVICE_TO_HOST, context->GetD2HStreams()[i]);
-      StreamSynchronize(context->GetD2HStreams()[i]);
+      Memcpy(hidden_unit_host->data, hidden_unit_dev->tensors[i].GetPtr<void>(), buffer_bytes, MEMCPY_DEVICE_TO_HOST);
     }
 #ifdef ENABLE_ACL
-    SetDevice(i);
     if (prefill_buffer_bytes > 0) {
       Memcpy(hidden_unit_host->data + buffer_bytes, hidden_unit_dev->prefill_tensors[i].GetPtr<void>(),
              prefill_buffer_bytes, MEMCPY_DEVICE_TO_HOST);
     }
 #endif
-
     break;
   }
 
@@ -208,14 +197,7 @@ Packet* HiddenUnitBufferPool::GetHostBuffer() {
   if (free_host_buffers_.Empty()) {
     size_t extra_size = max_token_num_ * hidden_unit_size_ * GetTypeSize(weight_type_);
     size_t packet_body_size = sizeof(HiddenUnitHostBuffer) + extra_size;
-#ifdef ENABLE_CUDA
-    void* packet_data = nullptr;
-    // use HostAlloc to enable cuda aynsc copy
-    HostAlloc(&packet_data, sizeof(Packet) + packet_body_size);
-    Packet* packet = reinterpret_cast<Packet*>(packet_data);
-#else
     Packet* packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + packet_body_size));
-#endif
     if (packet == nullptr) {
       KLLM_LOG_ERROR << "GetHostBuffer error, allocate memory failed.";
       return packet;
@@ -289,5 +271,4 @@ Status HiddenUnitBufferPool::Stop() {
 }
 
 bool HiddenUnitBufferPool::Stopped() { return is_stopped_; }
-
 }  // namespace ksana_llm
