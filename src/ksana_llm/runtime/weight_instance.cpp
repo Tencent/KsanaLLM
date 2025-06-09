@@ -34,6 +34,7 @@
 #include "ksana_llm/utils/absorb_weights_type.h"
 
 #include "ksana_llm/models/new_deepseek_v3/new_deepseek_v3_config.h"
+#include "ksana_llm/models/llama/llama_model_config.h"
 
 namespace ksana_llm {
 
@@ -333,40 +334,41 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
     return false;
   }
 
-  // Temporarily support llama and partly deepseek v3 on nvidia-GPU
+  // Temporarily support partly llama and deepseek v3 on nvidia-GPU
   switch (model_config->model_arch) {
-    case ModelArchitecture::ARCH_LLAMA:
-      return true;
+    case ModelArchitecture::ARCH_LLAMA: {
+      std::shared_ptr<LlamaModelConfig> llama_model_config =
+          std::dynamic_pointer_cast<LlamaModelConfig>(model_config);
+      if (!llama_model_config->is_quant) {
+        return true;
+      }
+      // not support quantized llama model
+      return false;
+    }
 
     case ModelArchitecture::ARCH_DEEPSEEK: {
       std::shared_ptr<NewDeepSeekV3Config> new_deepseek_v3_config =
         std::dynamic_pointer_cast<NewDeepSeekV3Config>(model_config);
-
       // Early return for incompatible cases
       // TODO(huicongyao): add weight absorbtion support
       if (IsAbsorbWeightsEnabled()) {
         return false;
       }
-
       // TODO(huicongyao): resolve errors while loading non-quantized DeepSeek V3 model.
       if (new_deepseek_v3_config->type == "deepseek_v3" && !new_deepseek_v3_config->is_quant) {
         return false;
       }
-
       if (new_deepseek_v3_config->is_quant &&
           !(new_deepseek_v3_config->quant_config.method == QUANT_FP8_E4M3 ||
             new_deepseek_v3_config->quant_config.method == QUANT_BLOCK_FP8_E4M3)) {
         return false;
       }
-
       if (new_deepseek_v3_config->attn_data_para_size > 1 ||
           new_deepseek_v3_config->expert_para_size > 1) {
         return false;
       }
-
       return true;
     }
-
     default:
       return false;
   }

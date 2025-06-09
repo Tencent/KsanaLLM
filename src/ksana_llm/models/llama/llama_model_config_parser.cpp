@@ -64,6 +64,8 @@ Status LlamaModelConfigParser::ParseModelConfig(const nlohmann::json& config_jso
   llama_model_config->size_per_head = size_per_head;
   llama_model_config->rotary_embedding = size_per_head;
 
+  // TODO(huicongyao): support quant config parse, and model weight process
+  llama_model_config->is_quant = config_json.contains("quantization_config");
   return Status();
 }
 

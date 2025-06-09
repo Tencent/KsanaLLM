@@ -104,28 +104,47 @@ Status LlamaModelWeightLoader::ProcessModelWeights(const std::unordered_map<std:
       const Tensor& k_host_weight_tensor = host_model_weights.at(qkv_weight_name_prefix + "k_proj.weight");
       const Tensor& v_host_weight_tensor = host_model_weights.at(qkv_weight_name_prefix + "v_proj.weight");
 
+      size_t qkv_shape_0 = q_host_weight_tensor.shape[0] + k_host_weight_tensor.shape[0] +
+          v_host_weight_tensor.shape[0];
+      size_t qkv_slice_shape_0 = static_cast<size_t>(DivRoundUp(qkv_shape_0, context_->GetTensorParallelSize()));
       std::vector<size_t> qkv_slice_shape = {
-          3 * static_cast<size_t>(DivRoundUp(host_weight_tensor.shape[0], context_->GetTensorParallelSize())),
+          qkv_slice_shape_0,
           host_weight_tensor.shape[1]};
 
       Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, qkv_slice_shape, dev_rank);
       Tensor qkv_dev_tensor =
           Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, qkv_slice_shape, dev_rank);
 
-      size_t slice_offset = (qkv_dev_tensor.GetTotalBytes() / 3) * dev_rank;
-      size_t slice_bytes = qkv_dev_tensor.GetTotalBytes() / 3;
+      size_t q_slice_offset = static_cast<size_t>(DivRoundUp(q_host_weight_tensor.shape[0],
+        context_->GetTensorParallelSize())) *
+        q_host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype) * dev_rank;
+      size_t q_slice_bytes = static_cast<size_t>(DivRoundUp(q_host_weight_tensor.shape[0],
+        context_->GetTensorParallelSize())) *
+        q_host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
+
+      if (k_host_weight_tensor.shape[0] != v_host_weight_tensor.shape[0]) {
+        KLLM_THROW(fmt::format("k & v should have same shape for llama"));
+      }
+      size_t kv_slice_offset = static_cast<size_t>(DivRoundUp(k_host_weight_tensor.shape[0],
+        context_->GetTensorParallelSize())) *
+        k_host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype) * dev_rank;
+      size_t kv_slice_bytes = static_cast<size_t>(DivRoundUp(k_host_weight_tensor.shape[0],
+        context_->GetTensorParallelSize())) *
+        k_host_weight_tensor.shape[1] * GetTypeSize(host_weight_tensor.dtype);
       if (dev_rank == context_->GetTensorParallelSize() - 1) {
-        slice_bytes = host_weight_tensor.GetTotalBytes() - slice_offset;
+        q_slice_bytes = q_host_weight_tensor.GetTotalBytes() - q_slice_offset;
+        kv_slice_bytes = k_host_weight_tensor.GetTotalBytes() - kv_slice_offset;
       }
 
-      MemcpyAsync(qkv_dev_tensor.GetPtr<void>(), q_host_weight_tensor.GetPtr<void>() + slice_offset, slice_bytes,
+      MemcpyAsync(qkv_dev_tensor.GetPtr<void>(),
+                  q_host_weight_tensor.GetPtr<void>() + q_slice_offset, q_slice_bytes,
                   MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[dev_rank]);
-      MemcpyAsync(qkv_dev_tensor.GetPtr<void>() + (qkv_dev_tensor.GetTotalBytes() / 3),
-                  k_host_weight_tensor.GetPtr<void>() + slice_offset, slice_bytes, MEMCPY_HOST_TO_DEVICE,
-                  context_->GetMemoryManageStreams()[dev_rank]);
-      MemcpyAsync(qkv_dev_tensor.GetPtr<void>() + (qkv_dev_tensor.GetTotalBytes() / 3 * 2),
-                  v_host_weight_tensor.GetPtr<void>() + slice_offset, slice_bytes, MEMCPY_HOST_TO_DEVICE,
-                  context_->GetMemoryManageStreams()[dev_rank]);
+      MemcpyAsync(qkv_dev_tensor.GetPtr<void>() + q_slice_bytes,
+                  k_host_weight_tensor.GetPtr<void>() + kv_slice_offset, kv_slice_bytes,
+                  MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[dev_rank]);
+      MemcpyAsync(qkv_dev_tensor.GetPtr<void>() + q_slice_bytes + kv_slice_bytes,
+                  v_host_weight_tensor.GetPtr<void>() + kv_slice_offset, kv_slice_bytes,
+                  MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[dev_rank]);
       StreamSynchronize(context_->GetMemoryManageStreams()[dev_rank]);
 
       PermuteDeviceTensor(qkv_dev_tensor, {1, 0}, dev_rank, dev_tensor);
