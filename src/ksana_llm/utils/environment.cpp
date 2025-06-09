@@ -636,6 +636,12 @@ void Environment::InitConnectorConfig(
   std::string role_str =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.group_role", "none");
 
+  bool decode_node_benchmark = (std::getenv("DECODE_NODE_BENCHMARK") != nullptr) &&
+                                    (strcmp(std::getenv("DECODE_NODE_BENCHMARK"), "1") == 0);
+  if (decode_node_benchmark) {
+    role_str = "decode";
+  }
+
   // Convert to lowercase for case-insensitive comparison
   std::transform(role_str.begin(), role_str.end(), role_str.begin(), [](unsigned char c) { return std::tolower(c); });
   // Check if the role is not None
@@ -697,6 +703,10 @@ void Environment::InitConnectorConfig(
     }
   } else {
     KLLM_LOG_INFO << "Connector role is set to NONE, skipping connector configuration.";
+  }
+
+  if (decode_node_benchmark) {
+    connector_config_.router_endpoint = "decode_benchmark";
   }
 }
 

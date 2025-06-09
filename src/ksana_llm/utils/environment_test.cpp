@@ -671,6 +671,52 @@ TEST_F(EnvironmentTest, ConnectorConfigInitialization) {
     }
   }
 
+  // 测试9：group_role = "prefill" 但配置了 $DECODE_NODE_BENCHMARK 的情况
+  {
+    // 设置环境变量
+    if (setenv("DECODE_NODE_BENCHMARK", "1", 1) != 0) {
+      std::cerr << "Error setting environment variable" << std::endl;
+    }
+
+    std::string yaml_path = create_temp_yaml("prefill");
+    ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+    // 设置测试配置文件路径
+    FLAGS_config_file_test = yaml_path;
+
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+
+    ConnectorConfig connector_config;
+    auto status = test_env.GetConnectorConfigs(connector_config);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(connector_config.group_role, ksana_llm::GroupRole::DECODE);
+
+    // 取消环境变量
+    if (unsetenv("DECODE_NODE_BENCHMARK") != 0) {
+      std::cerr << "Error unsetting environment variable" << std::endl;
+    }
+
+    try {
+      // 获取YAML文件的基本路径信息
+      std::filesystem::path yaml_file_path(yaml_path);
+      std::filesystem::path temp_dir = yaml_file_path.parent_path();
+      std::string role = "decode";
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_model_dir_" + role);
+
+      // 清理临时文件和目录
+      if (std::filesystem::exists(yaml_path)) {
+        std::filesystem::remove(yaml_path);
+      }
+
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+    } catch (const std::exception& e) {
+      std::cerr << "Exception during cleanup: " << e.what() << std::endl;
+    }
+  }
+
   // 恢复原始配置文件路径
   FLAGS_config_file_test = orig_config_file;
 }

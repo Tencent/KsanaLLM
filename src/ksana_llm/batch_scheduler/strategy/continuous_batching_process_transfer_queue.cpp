@@ -55,7 +55,8 @@ void ContinuousBatchingStrategy::ProcessDecodeTransferQueue() {
     auto req = *it;
     // 检查请求是否接收完成，如果完成则返回第一个token，否则返回-1
     int first_token = transfer_engine->IsRecvDone(req->kv_comm_request_id);
-    if (first_token != -1) {
+    bool queue_enough = batch_state_->schedule_output->running_reqs.size() < batch_scheduler_config_.max_batch_size;
+    if (first_token != -1 && queue_enough) {
       // 接收完成，更新请求状态
       req->kv_cached_token_num = req->forwarding_tokens.size();
       req->prefix_cache_len = req->kv_cached_token_num;

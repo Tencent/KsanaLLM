@@ -185,6 +185,9 @@ class TransferEngine {
   // 传输连接器
   std::shared_ptr<Connector> connector_;
 
+  // 不需要prefill的decode节点状态
+  bool decode_node_benchmark = false;
+
   /**
    * @brief 验证层索引是否有效
    * @param layer_idx 层索引

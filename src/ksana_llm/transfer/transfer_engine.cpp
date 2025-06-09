@@ -46,6 +46,10 @@ void TransferEngine::Initialize(GroupRole group_role) {
   block_size_ = block_manager_config_.device_allocator_config.block_size;
   kv_cache_dtype_ = block_manager_config_.device_allocator_config.kv_cache_dtype;
 
+  // 判断是否处于不需要prefill的decode状态
+  decode_node_benchmark = (std::getenv("DECODE_NODE_BENCHMARK") != nullptr) &&
+                              (strcmp(std::getenv("DECODE_NODE_BENCHMARK"), "1") == 0);
+
   KLLM_LOG_DEBUG << "TransferEngine initialized";
 }
 
@@ -149,6 +153,10 @@ int TransferEngine::IsRecvDone(int request_id) {
 
     KLLM_LOG_DEBUG << "TransferTask IsDone? request id:" << request_id
                    << " finished:" << meta->finished_tasks_deque_.size() << " expected:" << expected_tasks;
+
+    if (decode_node_benchmark) {
+      meta->first_token = 10;  // 模拟从prefill获取的首token
+    }
 
     // 检查所有任务是否完成（管道并行异构模式）
     if (block_num > 0 && meta->finished_tasks_deque_.size() == expected_tasks && meta->first_token != -1) {

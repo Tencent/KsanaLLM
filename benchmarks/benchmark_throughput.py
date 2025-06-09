@@ -390,6 +390,10 @@ def args_config():
                         type=int,
                         default=0,
                         help="the length of random input_tokens")
+    parser.add_argument('--show_decode_token_throughput',
+                        action='store_true',
+                        help="Whether to show only decode token throughput,"
+                            " which will override the default total token throughput")
     args = parser.parse_args()
     return args
 
@@ -1166,7 +1170,10 @@ def main(args: argparse.Namespace):
         )
 
         # Calculate the token throughput
-        metrics.avg_tokens_per_sec = (metrics.avg_input_tokens + metrics.avg_output_tokens
+        summary_token = metrics.avg_input_tokens + metrics.avg_output_tokens
+        if args.show_decode_token_throughput:
+            summary_token = metrics.avg_output_tokens - 1  # 只统计decode，删掉一个prefill的token
+        metrics.avg_tokens_per_sec = (summary_token
             ) * len(REQUEST_LATENCY) / metrics.total_latency / args.repeat_num_iters
 
         print(metrics)
