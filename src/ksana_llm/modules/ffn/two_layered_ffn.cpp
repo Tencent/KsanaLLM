@@ -31,6 +31,14 @@ void TwoLayeredFFN<T>::InitConfig(int layer_idx, LayerCreationContext<T>& creati
   } else {
     fuse_gate_up_proj_ = false;
   }
+  std::string gate_proj_bias_weights_name = fmt::format("model.layers.{}.mlp.{}", layer_idx, "gate_proj_bias");
+  std::string up_proj_bias_weights_name = fmt::format("model.layers.{}.mlp.{}", layer_idx, "up_proj_bias");
+  if (creation_context.base_weight->GetModelWeights(gate_proj_bias_weights_name).GetElementNumber() > 0 &&
+      creation_context.base_weight->GetModelWeights(up_proj_bias_weights_name).GetElementNumber() > 0) {
+    mlp_bias_ = true;
+  } else {
+    mlp_bias_ = false;
+  }
 }
 
 template <typename T>
@@ -47,7 +55,12 @@ void TwoLayeredFFN<T>::InitLayers(int layer_idx, LayerCreationContext<T>& creati
     mlp_up_projs_ = std::make_shared<Linear<T>>(fmt::format(layer_prefix + weight_name_format, "up_proj"),
                                                 creation_context, linear_group_quant_backend);
   }
-
+  if (mlp_bias_) {
+    mlp_gate_bias_tensor_ = creation_context.base_weight->GetModelWeights(
+        fmt::format("model.layers.{}.mlp.{}", layer_idx, "gate_proj_bias"));
+    mlp_up_bias_tensor_ =
+        creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.mlp.{}", layer_idx, "up_proj_bias"));
+  }
   mlp_down_projs_ = std::make_shared<Linear<T>>(fmt::format(layer_prefix + weight_name_format, "down_proj"),
                                                 creation_context, linear_group_quant_backend);
   adds_ = std::make_shared<Add<T>>(creation_context);
@@ -69,8 +82,16 @@ Status TwoLayeredFFN<T>::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
     auto& gated_buffer_ = reduce_buffer_tensors;
     // Mlp gate_proj MatMul
     STATUS_CHECK_RETURN(mlp_gate_projs_->Forward(hidden_buffer_tensors_0, hidden_buffer_tensors_1));
+    if (mlp_bias_) {
+      // Mlp gate_proj Bias Add
+      STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_1[0], mlp_gate_bias_tensor_, hidden_buffer_tensors_1));
+    }
     // Mlp up_proj MatMul 由于 gate_proj 与 up_proj 为并行关系,因此此处使用额外空间存储 matmul 结果
     STATUS_CHECK_RETURN(mlp_up_projs_->Forward(hidden_buffer_tensors_0, gated_buffer_));
+    if (mlp_bias_) {
+      // Mlp up_proj Bias Add
+      STATUS_CHECK_RETURN(adds_->Forward(gated_buffer_[0], mlp_up_bias_tensor_, gated_buffer_));
+    }
     std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
 
     // Activation is an in-place operation, just put the output in `hidden_buffer_tensors_0`, the

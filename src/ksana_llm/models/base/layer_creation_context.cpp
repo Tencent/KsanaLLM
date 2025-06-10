@@ -60,6 +60,7 @@ void ModelCreationConfig::Init(const ModelConfig& model_config_, Tensor cos_sin_
   attn_config.cos_sin_cache_ptr = std::any(cos_sin_cache_tensor_.GetPtr<void>());
   attn_config.max_batch_size = model_config_.max_batch_size;
   attn_config.max_decode_tokens_per_req = batch_scheduler_config.max_decode_tokens_per_req;
+  attn_config.use_qk_norm = model_config_.use_qk_norm;
   attn_config.mrope_section_ptr = mrope_section_ptr;
   attn_config.reuse_prefix_caching = reuse_prefix_caching;
   attn_config.model_config.enable_qk_pre_norm_before_rotary_pos = model_config_.enable_qk_pre_norm_before_rotary_pos;

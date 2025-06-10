@@ -38,6 +38,7 @@ struct AttentionCreationConfig {
   int num_kv_heads_per_tp;
   int size_per_head;
   int stride_size;
+  bool use_qk_norm;
   size_t tensor_para_size;
   size_t data_para_size;
   DataType data_type;

@@ -884,8 +884,12 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
       PrepareQwenMoeAttributes(config_json, model_config);
     } else if (model_config.type == "mixtral") {
       PrepareMixtralAttributes(config_json, model_config);
-    } else if (model_config.type == "hunyuan" && config_json.contains("use_mixed_mlp_moe")) {
-      PrepareHunyuanLargeAttributes(config_json, model_config);
+    } else if (model_config.type == "hunyuan") {
+      if (config_json.contains("use_mixed_mlp_moe") && config_json["use_mixed_mlp_moe"]) {
+        PrepareHunyuanLargeAttributes(config_json, model_config);
+      } else {
+        PrepareHunyuanTurboAttributes(config_json, model_config);
+      }
     } else if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
       PrepareDeepSeekV3Attributes(config_json, model_config);
     } else {

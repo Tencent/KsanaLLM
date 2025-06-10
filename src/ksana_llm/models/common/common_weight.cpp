@@ -165,6 +165,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
                                             std::vector<std::string>& custom_name_list) {
   SetDevice(rank_);
   bool use_fused_gate_up_weights = ShouldUseFusedGateUpWeights();
+  KLLM_LOG_DEBUG << "use_fused_gate_up_weights: " << use_fused_gate_up_weights;
   for (size_t idx = 0; idx < weight_name_list.size(); ++idx) {
     // tensor_para_offset 用于标记读取 weights_data 时是否做分卡处理:
     //     input_layernorm:          不做分卡处理
@@ -295,7 +296,8 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
         layer_idx = std::stoi(layer_idx_str);
       }  // End get layer_idx
       // For cla, cla layer only has q_proj weight
-      if (qkv_offset == 0 && model_config_.cla_share_factor != 0 && (layer_idx % model_config_.cla_share_factor != 0) &&
+      if (qkv_offset == 0 && model_config_.use_cla && model_config_.cla_share_factor != 0 &&
+          (layer_idx % model_config_.cla_share_factor != 0) &&
           tensor_name.find("self_attn.q_proj.weight") != std::string::npos) {
         LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first, tensor_para_offset,
                           weight_size);
@@ -325,6 +327,8 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
       }
     } else if (tensor_name.find("_proj.") != std::string::npos || tensor_name.find("norm.") != std::string::npos ||
                tensor_name == "model.embed_positions.weight" || tensor_name.find("gate.") != std::string::npos ||
+               tensor_name.find("gate_proj_bias") != std::string::npos ||
+               tensor_name.find("up_proj_bias") != std::string::npos ||
                (tensor_name == "lm_head.weight" && !model_config_.tie_word_embeddings)) {
       if (tensor_name == "model.embed_positions.weight" ||
           (tensor_name == "lm_head.weight" && !model_config_.tie_word_embeddings)) {
@@ -366,6 +370,55 @@ Status CommonWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader
           LoadRegularTensor(weight_ptr, "lm_head.weight", lm_head_shape, weight_data_type, /*transpose_first*/ false,
                             tensor_para_offset, weight_size);
         }
+      }
+    } else if (tensor_name.find("self_attn.W_pack.weight") != std::string::npos && model_config_.type == "hunyuan" &&
+               model_config_.is_moe == false) {
+      // dealing  QKV Tensor in hunyuanturbo model
+      std::string qkv_name = tensor_name.substr(0, tensor_name.find_last_of('_') - 1) + "query_key_value.weight";
+      weights_data_type_map_[qkv_name] = weight_data_type;
+      int local_head_num = head_num / tensor_para_size_;
+      int groups_per_rank = num_kv_heads / tensor_para_size_;
+      int q_heads_per_group = head_num / num_kv_heads;
+      size_t head_size = (weight_shape[0] * tensor_para_size_) / ((q_heads_per_group + 2) * num_kv_heads);
+      size_t hidden_size = weight_shape[1];
+
+      if (!weights_map_.count(qkv_name)) {
+        weight_shape.insert(weight_shape.begin(), (q_heads_per_group + 2));
+        weight_shape[1] /= (q_heads_per_group + 2);
+        tensor_manager_->AddWeightTensor(qkv_name, weight_shape, weight_data_type);
+      }
+      Tensor& qkv_weight_tensor = weights_map_[qkv_name];
+      size_t type_size = GetTypeSize(weight_data_type);
+
+      int start_group = rank_ * groups_per_rank;
+      int end_group = start_group + groups_per_rank;
+
+      size_t k_dst_start = local_head_num * head_size * hidden_size * type_size;
+      size_t v_dst_start = k_dst_start + groups_per_rank * head_size * hidden_size * type_size;
+
+      size_t q_head_size = head_size * hidden_size * type_size;
+      size_t kv_head_size = head_size * hidden_size * type_size;
+      size_t group_size = q_heads_per_group * q_head_size + 2 * kv_head_size;
+
+      for (int group = start_group; group < end_group; group++) {
+        size_t src_group_offset = group * group_size;
+        int local_group = group - start_group;
+
+        size_t total_group_q_size = q_heads_per_group * q_head_size;
+        size_t dst_q_offset = local_group * total_group_q_size;
+
+        MemcpyAsync(qkv_weight_tensor.GetPtr<void>() + dst_q_offset, weight_ptr + src_group_offset, total_group_q_size,
+                    MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+
+        size_t src_k_offset = src_group_offset + total_group_q_size;
+        size_t dst_k_offset = k_dst_start + local_group * kv_head_size;
+        MemcpyAsync(qkv_weight_tensor.GetPtr<void>() + dst_k_offset, weight_ptr + src_k_offset, kv_head_size,
+                    MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+
+        size_t src_v_offset = src_k_offset + kv_head_size;
+        size_t dst_v_offset = v_dst_start + local_group * kv_head_size;
+        MemcpyAsync(qkv_weight_tensor.GetPtr<void>() + dst_v_offset, weight_ptr + src_v_offset, kv_head_size,
+                    MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
       }
     } else if (tensor_name.find("self_attn.W_pack.weight") != std::string::npos) {
       std::string qkv_name = tensor_name.substr(0, tensor_name.find_last_of('_') - 1) + "query_key_value.weight";
@@ -459,7 +512,9 @@ Status CommonWeight<T>::PermuteQKVWeight(Tensor& last_qkv_tensor, Tensor& q_in_t
   int head_num = model_config_.head_num;
   int num_kv_heads = model_config_.num_key_value_heads;
   for (const auto layer_idx : required_layer_idx_.all) {
-    if (model_config_.cla_share_factor != 0 && (layer_idx % model_config_.cla_share_factor != 0)) continue;
+    if (model_config_.use_cla && model_config_.cla_share_factor != 0 &&
+        (layer_idx % model_config_.cla_share_factor != 0))
+      continue;
     std::string qkv_name = "model.layers." + std::to_string(layer_idx) + ".self_attn.query_key_value.weight";
     Tensor& qkv_weight_tensor = weights_map_[qkv_name];
     auto qkv_shape = qkv_weight_tensor.shape;
@@ -486,6 +541,7 @@ Status CommonWeight<T>::PermuteQKVWeight(Tensor& last_qkv_tensor, Tensor& q_in_t
     last_qkv_tensor = qkv_weight_tensor;
     TransLayout(t, context_->GetMemoryManageStreams()[rank_]);
     weights_map_[qkv_name] = t;
+    KLLM_LOG_INFO << fmt::format("weights_map[{}] = new Tensor({})", qkv_name, Vector2Str<size_t>(t.shape));
   }
   return Status();
 }
@@ -570,6 +626,18 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
       gate_para_offset *= dst_pitch;
       Memcpy2DAsync(weights_map_[tensor_name].GetPtr<void>(), dst_pitch, weight_ptr + gate_para_offset, src_pitch,
                     dst_pitch, 2, MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+    } else if (tensor_name.find("gate_up_proj.weight") != std::string::npos && model_config_.type == "hunyuan" &&
+               model_config_.is_moe == false) {
+      KLLM_LOG_DEBUG << "dealing with reverse gate up";
+      size_t half_len = weights_map_[tensor_name].GetTotalBytes() / 2;
+      size_t all_half = half_len * tensor_para_size;
+
+      MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + all_half + half_len * rank_, half_len,
+                  MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+
+      MemcpyAsync(weights_map_[tensor_name].GetPtr<void>() + half_len, weight_ptr + half_len * rank_, half_len,
+                  MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+
     } else {
       MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + tensor_para_offset,
                   weights_map_[tensor_name].GetTotalBytes() - sub_bytes, MEMCPY_HOST_TO_DEVICE,
@@ -815,7 +883,6 @@ void CommonWeight<T>::ProcessWeights() {
       StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
     }
   }
-
   if (quant_weight_solver_->IsEnable()) {
     quant_weight_solver_->ConvertGroupTensor();
     ConvertNextnProjTensor();
@@ -841,10 +908,10 @@ void CommonWeight<T>::ProcessWeights() {
 
   // We use vocab_size to determine whether it is the Baichuan2 model.
   // If vocab_size is equal to 125,696, then it is the Baichuan2 model.
-  // And Unlike Baichuan1, the Baichuan2 model requires normalizing the head weights. Refer to
-  // repo: https://huggingface.co/baichuan-inc/Baichuan2-7B-Chat
-  // commit: 84603cde5ebffb6084e476cfaeceaf0b8b91fe54
-  // file: modeling_baichuan.py#L508
+  // And Unlike Baichuan1, the Baichuan2 model requires normalizing the head
+  // weights. Refer to repo:
+  // https://huggingface.co/baichuan-inc/Baichuan2-7B-Chat commit:
+  // 84603cde5ebffb6084e476cfaeceaf0b8b91fe54 file: modeling_baichuan.py#L508
   if (model_config_.type == "baichuan" && vocab_size == 125696) {
     if (weights_data_type_map_.find("lm_head.weight") != weights_data_type_map_.end()) {
       Tensor& tensor = weights_map_["lm_head.weight"];
@@ -870,15 +937,14 @@ void CommonWeight<T>::ProcessWeights() {
                   MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
     }
   }
-
   StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
 
-  // The chatglm model does not contain up_proj.weight, but its gate_proj.weight includes up_proj.weight.
-  // We need chunk them for the convenience of later decoding.
+  // The chatglm model does not contain up_proj.weight, but its gate_proj.weight
+  // includes up_proj.weight. We need chunk them for the convenience of later
+  // decoding.
   if (!quant_weight_solver_->IsEnable() && model_config_.type == "chatglm") {
     ChunkGateWeight();
   }
-
   if (model_config_.is_quant && model_config_.quant_config.method == QUANT_FP8_E4M3) {
     if (model_config_.quant_config.is_checkpoint_fp8_serialized == false) {
 #ifdef ENABLE_FP8

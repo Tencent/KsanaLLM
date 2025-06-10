@@ -30,6 +30,9 @@ class TwoLayeredFFN {
 
  private:
   bool fuse_gate_up_proj_ = false;
+  bool mlp_bias_ = false;
+  Tensor mlp_gate_bias_tensor_;
+  Tensor mlp_up_bias_tensor_;
   std::shared_ptr<Add<T>> adds_;
   std::shared_ptr<SiluMul<T>> silu_muls_;
   std::shared_ptr<Linear<T>> mlp_gate_up_projs_;

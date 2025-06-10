@@ -34,7 +34,7 @@ SimpleDecoderLayer<T>::SimpleDecoderLayer(int layer_idx, bool is_neox, bool add_
 
   adds_ = std::make_shared<Add<T>>(creation_context);
 
-  bool use_qk_norm = false;
+  bool use_qk_norm = model_creation_config.attn_config.use_qk_norm;
   mha_ = std::make_shared<MultiHeadAttention<T>>(layer_idx, is_neox, add_qkv_bias, use_qk_norm, creation_context,
                                                  model_creation_config);
   mlps_ = std::make_shared<TwoLayeredFFN<T>>(layer_idx, creation_context, model_creation_config);
@@ -50,7 +50,6 @@ Status SimpleDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, cons
   // Pre attn layernorm
   // Pre layernorm uses layernorm input for residual connection.
   input_layernorms_->Forward(residual_buffer, hidden_buffer_tensors_0);
-
   // MultiHeadAttention
   STATUS_CHECK_RETURN(
       mha_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
@@ -68,13 +67,10 @@ Status SimpleDecoderLayer<T>::Forward(std::vector<Tensor>& residual_buffer, cons
   // Common mlp
   STATUS_CHECK_RETURN(
       mlps_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
-
   // AllReduce Sum
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-
   // Mlp residual add
   STATUS_CHECK_RETURN(adds_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
-
   return Status();
 }
 

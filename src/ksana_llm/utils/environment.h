@@ -208,7 +208,9 @@ struct ModelConfig {
 
   bool load_bias = true;     // Check if load all weights bias.
   int cla_share_factor = 0;  // Determines the number of layers that share k and v.
+  bool use_cla = false;
   bool use_qk_norm = false;  // Check if normlize the attention out q and k.
+  bool mlp_bias = false;    // Check if use bias in mlp layer.
   // For mla model
   bool use_mla = false;
   MlaConfig mla_config;

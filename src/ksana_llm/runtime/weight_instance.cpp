@@ -21,6 +21,7 @@
 #include "ksana_llm/models/deepseek_v3/deepseek_v3_weight.h"
 #include "ksana_llm/models/gpt/gpt_weight.h"
 #include "ksana_llm/models/hunyuan_large/hunyuan_large_weight.h"
+#include "ksana_llm/models/hunyuan_turbo/hunyuan_turbo_weight.h"
 #include "ksana_llm/models/internlm2/internlm2_weight.h"
 #include "ksana_llm/models/llama/llama_weight.h"
 #include "ksana_llm/models/mixtral/mixtral_weight.h"
@@ -97,6 +98,8 @@ void WeightInstance::CreateWeightInstances() {
              unified_model_type.find("internlm2") != std::string::npos ||
              unified_model_type.find("internlmxcomposer2") != std::string::npos) {
     CreateWeightInstance<Internlm2Weight>(unified_model_type, model_config_, context_, weights_);
+  } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe == false) {
+    CreateWeightInstance<HunyuanTurboWeight>(unified_model_type, model_config_, context_, weights_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     CreateWeightInstance<HunyuanLargeWeight>(unified_model_type, model_config_, context_, weights_);
   } else if (unified_model_type.find("deepseek_v3") != std::string::npos ||
