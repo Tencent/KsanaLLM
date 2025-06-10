@@ -18,6 +18,8 @@ namespace ksana_llm {
 Connector::Connector(const ConnectorConfig& config, int attn_tensor_para_size, int node_rank,
                      std::shared_ptr<Environment> env)
     : config_(config) {
+  KLLM_LOG_DEBUG << "Initializing Connector with config: " << config_.toString()
+                 << ", attn_tensor_para_size: " << attn_tensor_para_size << ", node_rank: " << node_rank;
   if (config_.world_size < 0) {
     PipelineConfig pipe_config;
     env->GetPipelineConfig(pipe_config);
@@ -88,11 +90,9 @@ void Connector::PushTask(const std::shared_ptr<TransferTask>& task) {
 
   TaskKey task_key = task_manager_->CreateTaskKey(task);
   task_manager_->AddTask(task_key, task);
+  task_manager_->processing_buffer_.Put(task_key);
+  task_manager_->send_waiter_->Notify();
 
-  if (!is_prefill_) {
-    task_manager_->processing_buffer_.Put(task_key);
-    task_manager_->send_waiter_->Notify();
-  }
   KLLM_LOG_DEBUG << "Pushed task: " << task_key.ToString() << ", total tasks: " << task->tensor.dtype
                  << ", shape: " << task->tensor.shape.size();
 }

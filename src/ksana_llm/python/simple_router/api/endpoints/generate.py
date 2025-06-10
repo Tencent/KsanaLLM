@@ -141,7 +141,7 @@ async def generate(req: Request):
 
     # 全局自增 communication id
     if not hasattr(generate, "_comm_id"):
-        generate._comm_id = 0
+        generate._comm_id = 110
     comm_id = generate._comm_id
     headers = {
         "kv-comm-group-key": f"{prefill_name}__{decode_name}",

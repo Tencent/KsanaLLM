@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "ksana_llm/profiler/timer.h"
 #include "ksana_llm/transfer/transfer_types.h"
 #include "ksana_llm/utils/blocking_queue.h"
 #include "ksana_llm/utils/waiter.h"
@@ -23,11 +24,18 @@ struct TaskKey {
   int layer_idx;
   int device_idx;
   int tensor_size;
-  int token;  // 不参与hash和对比，用于存储token的值
+  int token;  // 可选：用于存储token数量
+  std::time_t start_time_us;
 
-  TaskKey() : req_id(0), block_idx(0), layer_idx(0), device_idx(0), tensor_size(0), token(0) {}
-  TaskKey(int req, int block, int layer, int device, int tsize = 0, int ttoken = 0)
-      : req_id(req), block_idx(block), layer_idx(layer), device_idx(device), tensor_size(tsize), token(ttoken) {}
+  TaskKey() : req_id(0), block_idx(0), layer_idx(0), device_idx(0), tensor_size(0), token(0), start_time_us(0) {}
+  TaskKey(int req, int block, int layer, int device, int tsize = 0, int ttoken = 0, std::time_t timestamp_us = 0)
+      : req_id(req),
+        block_idx(block),
+        layer_idx(layer),
+        device_idx(device),
+        tensor_size(tsize),
+        token(ttoken),
+        start_time_us(timestamp_us) {}
   TaskKey(const TaskKey& other) = default;
   TaskKey(TaskKey&& other) noexcept = default;
   TaskKey& operator=(const TaskKey& other) = default;
@@ -53,39 +61,16 @@ struct TaskKey {
   // Serialize TaskKey to binary data
   std::vector<uint8_t> Serialize() const {
     std::vector<uint8_t> data(sizeof(TaskKey));
-    uint8_t* ptr = data.data();
-    memcpy(ptr, &req_id, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(ptr, &block_idx, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(ptr, &layer_idx, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(ptr, &device_idx, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(ptr, &tensor_size, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(ptr, &token, sizeof(int));
+    memcpy(data.data(), this, sizeof(TaskKey));
     return data;
   }
 
   // Deserialize binary data to TaskKey
   static TaskKey Deserialize(const std::vector<uint8_t>& data) {
-    if (data.size() < sizeof(TaskKey)) {
-      return TaskKey();
-    }
     TaskKey key;
-    const uint8_t* ptr = data.data();
-    memcpy(&key.req_id, ptr, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(&key.block_idx, ptr, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(&key.layer_idx, ptr, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(&key.device_idx, ptr, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(&key.tensor_size, ptr, sizeof(int));
-    ptr += sizeof(int);
-    memcpy(&key.token, ptr, sizeof(int));
+    if (data.size() >= sizeof(TaskKey)) {
+      memcpy(&key, data.data(), sizeof(TaskKey));
+    }
     return key;
   }
 
@@ -94,23 +79,8 @@ struct TaskKey {
     std::vector<TaskKey> result;
     size_t n = data.size() / sizeof(TaskKey);
     if (n == 0 || data.size() % sizeof(TaskKey) != 0) return result;
-    result.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-      const uint8_t* ptr = data.data() + i * sizeof(TaskKey);
-      TaskKey key;
-      memcpy(&key.req_id, ptr, sizeof(int));
-      ptr += sizeof(int);
-      memcpy(&key.block_idx, ptr, sizeof(int));
-      ptr += sizeof(int);
-      memcpy(&key.layer_idx, ptr, sizeof(int));
-      ptr += sizeof(int);
-      memcpy(&key.device_idx, ptr, sizeof(int));
-      ptr += sizeof(int);
-      memcpy(&key.tensor_size, ptr, sizeof(int));
-      ptr += sizeof(int);
-      memcpy(&key.token, ptr, sizeof(int));
-      result.push_back(key);
-    }
+    result.resize(n);
+    memcpy(result.data(), data.data(), n * sizeof(TaskKey));
     return result;
   }
 
@@ -130,7 +100,7 @@ struct TaskKey {
   // 批量序列化
   static std::vector<uint8_t> BatchSerialize(const std::vector<TaskKey>& keys) {
     std::vector<uint8_t> buf;
-    buf.reserve(keys.size() * sizeof(TaskKey) + sizeof(uint64_t));
+    buf.reserve(keys.size() * sizeof(TaskKey) + sizeof(std::time_t));
     for (const auto& k : keys) {
       auto single = k.Serialize();
       buf.insert(buf.end(), single.begin(), single.end());
@@ -155,7 +125,7 @@ class TaskManager {
       tsize = task->tensor.GetElementNumber() * GetTypeSize(task->tensor.dtype);
     }
     return TaskKey(task->req_id, task->tensor.block_idx, task->tensor.layer_idx, task->tensor.device_idx, tsize,
-                   task->token);
+                   task->token, ProfileTimer::GetCurrentTimeInUs());
   }
 
   using GroupDevKey = std::pair<std::string, int>;
@@ -171,8 +141,7 @@ class TaskManager {
     for (const auto& tk : batch) {
       auto task = GetTask(tk);
       if (task == nullptr) {
-        processing_buffer_.Put(tk);
-        send_waiter_->Notify();
+        KLLM_LOG_ERROR << "Skipping task_key without corresponding task: " << tk.ToString();
         continue;
       }
       const std::string& group_key = task->addr;
@@ -210,8 +179,81 @@ class TaskManager {
   void Shutdown() {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
     task_map_.clear();
+    prefill_pending_tasks_.clear();
+    decode_confirmed_tasks_.clear();
     processing_buffer_.Stop();
   }
+
+  // Promise 同步相关方法
+  void CleanupExpiredTasks(int timeout_seconds) {
+    std::lock_guard<std::mutex> lock(promises_mutex_);
+
+    const auto now = ProfileTimer::GetCurrentTime();
+
+    // 清理 prefill_pending_tasks_ 中的过期条目
+    auto pending_it = prefill_pending_tasks_.begin();
+    while (pending_it != prefill_pending_tasks_.end()) {
+      if (now - pending_it->second > timeout_seconds) {
+        // Note: 这里应该有日志，但为了避免依赖问题，暂时省略
+        pending_it = prefill_pending_tasks_.erase(pending_it);
+      } else {
+        ++pending_it;
+      }
+    }
+
+    // 清理 decode_confirmed_tasks_ 中的过期条目
+    auto request_it = decode_confirmed_tasks_.begin();
+    while (request_it != decode_confirmed_tasks_.end()) {
+      if (now - request_it->second > timeout_seconds) {
+        // Note: 这里应该有日志，但为了避免依赖问题，暂时省略
+        request_it = decode_confirmed_tasks_.erase(request_it);
+      } else {
+        ++request_it;
+      }
+    }
+  }
+
+  // Promise 同步相关方法
+  void RegisterDecodeConfirmedTasks(const std::vector<TaskKey>& task_keys) {
+    std::lock_guard<std::mutex> lock(promises_mutex_);
+    const auto now = ProfileTimer::GetCurrentTime();
+    for (const auto& task_key : task_keys) {
+      decode_confirmed_tasks_[task_key] = now;
+      auto it = prefill_pending_tasks_.find(task_key);
+      if (it != prefill_pending_tasks_.end()) {
+        TaskKey actual_key = it->first;
+        prefill_pending_tasks_.erase(it);
+        processing_buffer_.Put(actual_key);
+        if (send_waiter_) {
+          send_waiter_->Notify();
+        }
+      }
+    }
+  }
+
+  void AddPrefillPendingTask(const TaskKey& task_key) {
+    std::lock_guard<std::mutex> lock(promises_mutex_);
+    const auto now = ProfileTimer::GetCurrentTime();
+    prefill_pending_tasks_[task_key] = now;
+  }
+
+  bool TryActivatePendingTask(const TaskKey& task_key) {
+    std::lock_guard<std::mutex> lock(promises_mutex_);
+    if (decode_confirmed_tasks_.find(task_key) != decode_confirmed_tasks_.end()) {
+      // 如果找到匹配的TaskKey，从两个映射中移除
+      prefill_pending_tasks_.erase(task_key);
+      decode_confirmed_tasks_.erase(task_key);
+      return true;  // 可以激活
+    }
+    return false;  // 不能激活，需要等待
+  }
+
+  // Prefill端等待Decode确认的任务映射，存储TaskKey和插入时间戳
+  std::unordered_map<TaskKey, std::time_t, TaskKey::NoTokenHash> prefill_pending_tasks_;
+  // Decode端已确认的任务映射，存储TaskKey和插入时间戳
+  std::unordered_map<TaskKey, std::time_t, TaskKey::NoTokenHash> decode_confirmed_tasks_;
+
+  std::mutex promises_mutex_;
 
   BlockingQueue<TaskKey> processing_buffer_;
   std::shared_ptr<Waiter> send_waiter_ = nullptr;

@@ -4,10 +4,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "ksana_llm/connector/communicator/communicator_manager.h"
 #include "ksana_llm/connector/config.h"
@@ -161,15 +165,8 @@ class TaskDispatcher {
 
   /** @brief ThreadPool for parallel task processing */
   std::unique_ptr<ThreadPool> send_thread_pool_;
-  /** @brief Lock for protecting connection-specific resources */
-  std::mutex connection_mutex_;
-
-  /** @brief Map of active connection tasks, key: group_key_device_idx */
-  std::unordered_map<std::string, bool> connection_active_;
 
   std::atomic<size_t> job_id_{1};
-  std::mutex recv_mutex_;
-  std::unordered_map<size_t, std::vector<TaskKey>> wait_recv_job_;
 
   /** @brief Maximum number of retries per task */
   static constexpr int MAX_TASK_RETRIES = 3;

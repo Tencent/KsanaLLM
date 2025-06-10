@@ -326,26 +326,27 @@ TEST(NcclCommunicatorTest, NcclTopologyCheck) {
 
 // 直接测试 CalcNcclRanks 的单元测试
 TEST(NcclCommunicatorTest, CalcNcclRanksBasic) {
-  int world_size = 2;
+  int world_size = 8;
   int device_count = 4;
+  int nodes = 2;  // 假设有两个节点
   ConnectorConfig dummy_cfg;
   dummy_cfg.group_role = GroupRole::PREFILL;
 
   NcclCommunicator comm(dummy_cfg);
 
-  for (int node_rank = 0; node_rank < world_size; ++node_rank) {
+  for (int node_rank = 0; node_rank < nodes; ++node_rank) {
     for (int dev_id = 0; dev_id < device_count; ++dev_id) {
       // Prefill
       auto prefill = comm.CalcNcclRanks(GroupRole::PREFILL, node_rank, world_size, device_count, dev_id);
       int expected_cur = node_rank * device_count + dev_id;
-      int expected_peer = world_size * device_count + node_rank * device_count + dev_id;
+      int expected_peer = world_size + node_rank * device_count + dev_id;
       ASSERT_EQ(prefill.cur_rank, expected_cur);
       ASSERT_EQ(prefill.peer_rank, expected_peer);
       ASSERT_EQ(prefill.send_rank, expected_peer);  // send_rank = peer_rank
       ASSERT_EQ(prefill.recv_rank, expected_peer);  // recv_rank = peer_rank
       // Decode
       auto decode = comm.CalcNcclRanks(GroupRole::DECODE, node_rank, world_size, device_count, dev_id);
-      int expected_cur_d = world_size * device_count + node_rank * device_count + dev_id;
+      int expected_cur_d = world_size + node_rank * device_count + dev_id;
       int expected_peer_d = node_rank * device_count + dev_id;
       ASSERT_EQ(decode.cur_rank, expected_cur_d);
       ASSERT_EQ(decode.peer_rank, expected_peer_d);
@@ -495,7 +496,7 @@ class TestableNcclCommunicator : public NcclCommunicator {
   }
 
   // 模拟 CreateDeviceResources 方法
-  Status CreateDeviceResourcesMock(const std::string& group_key, int device_count) {
+  Status CreateDeviceResourcesMock(const std::string& group_key, int world_size, int device_count) {
     auto group = GetCommunicatorGroup(group_key);
     if (!group) {
       return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
@@ -508,7 +509,8 @@ class TestableNcclCommunicator : public NcclCommunicator {
         ConnectorConfig mock_config;
         mock_config.group_role = GroupRole::PREFILL;
         ncclUniqueId mock_comm_id = {0};
-        group->device_resources_[i] = CreateNcclDeviceResourceMock(mock_config, mock_comm_id, 0, 2, device_count, i);
+        group->device_resources_[i] =
+            CreateNcclDeviceResourceMock(mock_config, mock_comm_id, 0, world_size, device_count, i);
       } catch (const std::exception& e) {
         return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR,
                       std::string("Failed to create NCCL device resource: ") + e.what());
@@ -527,7 +529,7 @@ TEST(NcclCommunicatorTest, CreateNcclDeviceResource_ValidParameters) {
   TestableNcclCommunicator communicator(config);
 
   int node_rank = 0;
-  int world_size = 2;
+  int world_size = 4;
   int device_count = 4;
   int dev_id = 1;
 
@@ -535,7 +537,7 @@ TEST(NcclCommunicatorTest, CreateNcclDeviceResource_ValidParameters) {
   auto ranks = communicator.CalcNcclRanks(config.group_role, node_rank, world_size, device_count, dev_id);
 
   // 验证 rank 计算是否正确
-  int expected_peer = world_size * device_count + node_rank * device_count + dev_id;
+  int expected_peer = world_size + node_rank * device_count + dev_id;
   EXPECT_EQ(ranks.send_rank, expected_peer);
   EXPECT_EQ(ranks.recv_rank, expected_peer);
 }
@@ -551,14 +553,13 @@ TEST(NcclCommunicatorTest, CreateNcclDeviceResource_DifferentGroupRoles) {
     TestableNcclCommunicator communicator(config);
 
     int node_rank = 1;
-    int world_size = 2;
+    int world_size = 4;
     int device_count = 2;
     int dev_id = 0;
 
     auto ranks = communicator.CalcNcclRanks(config.group_role, node_rank, world_size, device_count, dev_id);
-    int expected_peer = (role == GroupRole::PREFILL)
-                            ? (1 * world_size * device_count + node_rank * device_count + dev_id)
-                            : (0 * world_size * device_count + node_rank * device_count + dev_id);
+    int expected_peer = (role == GroupRole::PREFILL) ? (1 * world_size + node_rank * device_count + dev_id)
+                                                     : (0 * world_size + node_rank * device_count + dev_id);
     EXPECT_EQ(ranks.send_rank, expected_peer);
     EXPECT_EQ(ranks.recv_rank, expected_peer);
   }
@@ -582,8 +583,8 @@ TEST(NcclCommunicatorTest, CreateNcclDeviceResource_EdgeCases) {
   std::vector<TestCase> test_cases = {
       {0, 1, 1, 0, "single node, single device"},
       {0, 2, 1, 0, "two nodes, single device each"},
-      {1, 2, 4, 3, "two nodes, four devices each, last device"},
-      {2, 4, 2, 1, "four nodes, two devices each"},
+      {1, 8, 4, 3, "two nodes, four devices each, last device"},
+      {2, 8, 2, 1, "four nodes, two devices each"},
   };
 
   for (const auto& test_case : test_cases) {
@@ -592,8 +593,7 @@ TEST(NcclCommunicatorTest, CreateNcclDeviceResource_EdgeCases) {
     auto ranks = communicator.CalcNcclRanks(config.group_role, test_case.node_rank, test_case.world_size,
                                             test_case.device_count, test_case.dev_id);
 
-    int expected_peer =
-        test_case.world_size * test_case.device_count + test_case.node_rank * test_case.device_count + test_case.dev_id;
+    int expected_peer = test_case.world_size + test_case.node_rank * test_case.device_count + test_case.dev_id;
     EXPECT_EQ(ranks.send_rank, expected_peer);
     EXPECT_EQ(ranks.recv_rank, expected_peer);
   }
@@ -616,7 +616,7 @@ TEST(NcclCommunicatorTest, CreateDeviceResources_ValidGroup) {
 
   // 创建设备资源
   int device_count = 4;
-  Status status = communicator.CreateDeviceResourcesMock(group_key, device_count);
+  Status status = communicator.CreateDeviceResourcesMock(group_key, 8, device_count);
 
   EXPECT_TRUE(status.OK()) << "CreateDeviceResources should succeed: " << status.GetMessage();
 
@@ -647,7 +647,7 @@ TEST(NcclCommunicatorTest, CreateDeviceResources_NonExistentGroup) {
 
   // 尝试为不存在的组创建设备资源
   std::string non_existent_group = "non_existent_group";
-  Status status = communicator.CreateDeviceResourcesMock(non_existent_group, 2);
+  Status status = communicator.CreateDeviceResourcesMock(non_existent_group, 2, 2);
 
   EXPECT_FALSE(status.OK());
   EXPECT_EQ(status.GetCode(), RetCode::RET_INVALID_ARGUMENT);
@@ -667,26 +667,26 @@ TEST(NcclCommunicatorTest, CreateDeviceResources_MultipleDevices) {
   communicator.SetCommGroupForTest(group_key, std::move(comm_group));
 
   // 测试不同数量的设备
-  std::vector<int> device_counts = {1, 2, 4, 8};
+  std::vector<std::pair<int, int>> device_pairs = {{2, 1}, {4, 2}, {8, 4}, {16, 8}};
 
-  for (int device_count : device_counts) {
-    SCOPED_TRACE("device_count: " + std::to_string(device_count));
+  for (const auto& p : device_pairs) {
+    SCOPED_TRACE("device_count: " + std::to_string(p.second));
 
     // 重新创建通信组以进行干净的测试
     auto new_group = std::make_unique<NcclCommGroup>();
     new_group->comm_id = {0};
     communicator.SetCommGroupForTest(group_key, std::move(new_group));
 
-    Status status = communicator.CreateDeviceResourcesMock(group_key, device_count);
+    Status status = communicator.CreateDeviceResourcesMock(group_key, p.first, p.second);
 
-    EXPECT_TRUE(status.OK()) << "Failed for device_count " << device_count << ": " << status.GetMessage();
+    EXPECT_TRUE(status.OK()) << "Failed for device_count " << p.second << ": " << status.GetMessage();
 
     auto* group = communicator.GetCommunicatorGroup(group_key);
     ASSERT_NE(group, nullptr);
-    EXPECT_EQ(group->device_resources_.size(), device_count);
+    EXPECT_EQ(group->device_resources_.size(), p.second);
 
     // 验证所有设备资源都有效
-    for (int i = 0; i < device_count; ++i) {
+    for (int i = 0; i < p.second; ++i) {
       EXPECT_NE(group->device_resources_[i], nullptr) << "Device resource " << i << " should not be null";
     }
   }
@@ -705,7 +705,7 @@ TEST(NcclCommunicatorTest, CreateDeviceResources_ZeroDevices) {
   communicator.SetCommGroupForTest(group_key, std::move(comm_group));
 
   // 测试零设备的情况
-  Status status = communicator.CreateDeviceResourcesMock(group_key, 0);
+  Status status = communicator.CreateDeviceResourcesMock(group_key, 1, 0);
 
   EXPECT_TRUE(status.OK()) << "CreateDeviceResources should handle zero devices gracefully";
 

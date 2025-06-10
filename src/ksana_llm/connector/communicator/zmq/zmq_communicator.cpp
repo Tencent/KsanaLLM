@@ -121,8 +121,8 @@ std::tuple<int, int, int, int> ZmqCommunicator::CalcZmqRanks(GroupRole group_rol
   int peer_role = 1 - role;
 
   // Calculate ranks
-  int cur_rank = role * world_size * device_count + node_rank * device_count + dev_id;
-  int peer_rank = peer_role * world_size * device_count + node_rank * device_count + dev_id;
+  int cur_rank = role * world_size + node_rank * device_count + dev_id;
+  int peer_rank = peer_role * world_size + node_rank * device_count + dev_id;
   int send_rank = cur_rank;
   int recv_rank = peer_rank;
 
@@ -184,9 +184,8 @@ Status ZmqCommunicator::CreateDeviceResources(const std::string& group_key) {
 
   // Calculate global world size
   const int global_world_size = address_tuples.size();
-  if (global_world_size != 2 * world_size_ * device_count_) {
-    KLLM_LOG_ERROR << "Address tuples size mismatch: " << global_world_size << " vs "
-                   << (2 * world_size_ * device_count_);
+  if (global_world_size != 2 * world_size_) {
+    KLLM_LOG_ERROR << "Address tuples size mismatch: " << global_world_size << " vs " << (2 * world_size_);
     return Status(RetCode::RET_INVALID_ARGUMENT, "Address tuples size mismatch");
   }
 

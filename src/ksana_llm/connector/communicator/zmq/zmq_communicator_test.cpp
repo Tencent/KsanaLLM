@@ -40,14 +40,14 @@ class ZmqCommunicatorTest : public ::testing::Test {
 
 TEST_F(ZmqCommunicatorTest, CalcZmqRanks) {
   // Test rank calculation for PREFILL
-  auto [cur_rank, peer_rank, send_rank, recv_rank] = ZmqCommunicator::CalcZmqRanks(GroupRole::PREFILL, 0, 2, 4, 1);
+  auto [cur_rank, peer_rank, send_rank, recv_rank] = ZmqCommunicator::CalcZmqRanks(GroupRole::PREFILL, 0, 8, 4, 1);
   EXPECT_EQ(cur_rank, 1);   // PREFILL, node 0, device 1
   EXPECT_EQ(peer_rank, 9);  // DECODE, node 0, device 1
   EXPECT_EQ(send_rank, 1);
   EXPECT_EQ(recv_rank, 9);
 
   // Test rank calculation for DECODE
-  auto [cur_rank2, peer_rank2, send_rank2, recv_rank2] = ZmqCommunicator::CalcZmqRanks(GroupRole::DECODE, 1, 2, 4, 2);
+  auto [cur_rank2, peer_rank2, send_rank2, recv_rank2] = ZmqCommunicator::CalcZmqRanks(GroupRole::DECODE, 1, 8, 4, 2);
   EXPECT_EQ(cur_rank2, 14);  // DECODE, node 1, device 2
   EXPECT_EQ(peer_rank2, 6);  // PREFILL, node 1, device 2
   EXPECT_EQ(send_rank2, 14);
@@ -742,7 +742,7 @@ class ZmqCommunicatorCreateDeviceResourcesTest : public ::testing::Test {
     config_.group_role = GroupRole::PREFILL;
     config_.coordinator_port = 5555;
     config_.router_endpoint = "mock://localhost:1234";
-    config_.world_size = 2;    // 确保 world_size 非负且与测试一致
+    config_.world_size = 8;    // 确保 world_size 非负且与测试一致
     config_.device_count = 4;  // 确保 device_count 非负且与测试一致
     config_.node_rank = 0;     // 新增：确保 node_rank_ 初始化为合法值
 
@@ -759,12 +759,12 @@ class ZmqCommunicatorCreateDeviceResourcesTest : public ::testing::Test {
   }
 
   // Helper method to create address tuples for testing
-  std::vector<std::tuple<int, int, std::string>> CreateTestAddressTuples(int world_size, int device_count) {
+  std::vector<std::tuple<int, int, std::string>> CreateTestAddressTuples(int world_size, int device_count, int nodes) {
     std::vector<std::tuple<int, int, std::string>> address_tuples;
     for (int role = 0; role < 2; ++role) {  // 0: PREFILL, 1: DECODE
-      for (int node = 0; node < world_size; ++node) {
+      for (int node = 0; node < nodes; ++node) {
         for (int dev = 0; dev < device_count; ++dev) {
-          int addr_idx = role * world_size * device_count + node * device_count + dev + 1;
+          int addr_idx = role * world_size + node * device_count + dev + 1;
           std::string addr = "127.0.0." + std::to_string(addr_idx) + ":5555";
           address_tuples.push_back(std::make_tuple(node, dev, addr));
         }
@@ -780,12 +780,17 @@ class ZmqCommunicatorCreateDeviceResourcesTest : public ::testing::Test {
 
 TEST_F(ZmqCommunicatorCreateDeviceResourcesTest, CreateDeviceResources_ValidGroup) {
   std::string group_key = "test_group";
-  int world_size = 2;
+  int world_size = 8;
+  int nodes = 2;
   int device_count = 4;
 
   // Create address tuples
-  auto address_tuples = CreateTestAddressTuples(world_size, device_count);
-
+  auto address_tuples = CreateTestAddressTuples(world_size, device_count, nodes);
+  // 打印整个 address_tuples
+  for (size_t i = 0; i < address_tuples.size(); ++i) {
+    const auto& [node, dev, addr] = address_tuples[i];
+    std::cout << "address_tuples[" << i << "]: node=" << node << ", dev=" << dev << ", addr=" << addr << std::endl;
+  }
   // Create communication group with addresses
   Status status = communicator_->CreateCommGroupWithAddresses(group_key, address_tuples);
   EXPECT_TRUE(status.OK());
@@ -862,32 +867,33 @@ TEST_F(ZmqCommunicatorCreateDeviceResourcesTest, CreateDeviceResources_RankOutOf
 
 TEST_F(ZmqCommunicatorCreateDeviceResourcesTest, CreateDeviceResources_MultipleDevices) {
   std::string group_key = "multi_device_group";
-  int world_size = 2;
-  std::vector<int> device_counts = {1, 2, 4, 8};
+  // world_size , device_counts
+  std::vector<std::pair<int, int>> device_pairs = {{2, 1}, {4, 2}, {8, 4}, {16, 8}};
+  int nodes = 2;  // Number of nodes for this test
 
-  for (int device_count : device_counts) {
-    SCOPED_TRACE("Device count: " + std::to_string(device_count));
+  for (const auto& p : device_pairs) {
+    SCOPED_TRACE("Device count: " + std::to_string(p.second) + ", World size: " + std::to_string(p.first));
 
     // 保证 config_、communicator_、mock_socket_、context 都和 device_count 同步
-    config_.device_count = device_count;
-    config_.world_size = world_size;
+    config_.device_count = p.second;
+    config_.world_size = p.first;
     communicator_ = std::make_unique<TestableZmqCommunicator>(config_);
     mock_socket_ = std::make_shared<MockZmqSocket>();
     communicator_->SetMockSocket(mock_socket_);
     communicator_->SetMockZmqContext();
 
-    std::string test_group_key = group_key + "_" + std::to_string(device_count);
-    auto address_tuples = CreateTestAddressTuples(world_size, device_count);
+    std::string test_group_key = group_key + "_" + std::to_string(p.second);
+    auto address_tuples = CreateTestAddressTuples(p.first, p.second, nodes);
 
     Status status = communicator_->CreateCommGroupWithAddresses(test_group_key, address_tuples);
     EXPECT_TRUE(status.OK());
 
     status = communicator_->TestCreateDeviceResources(test_group_key);
-    EXPECT_TRUE(status.OK()) << "Failed for device_count " << device_count << ": " << status.GetMessage();
+    EXPECT_TRUE(status.OK()) << "Failed for device_count " << p.second << ": " << status.GetMessage();
 
     auto* comm_group = communicator_->GetCommGroup(test_group_key);
     ASSERT_NE(comm_group, nullptr);
-    EXPECT_EQ(comm_group->device_resources.size(), device_count);
+    EXPECT_EQ(comm_group->device_resources.size(), p.second);
   }
 }
 
@@ -910,8 +916,9 @@ TEST_F(ZmqCommunicatorCreateDeviceResourcesTest, CreateDeviceResources_SocketCre
   std::string group_key = "socket_error_group";
   int world_size = 2;
   int device_count = 2;
+  int nodes = 1;  // Single node for simplicity
 
-  auto address_tuples = CreateTestAddressTuples(world_size, device_count);
+  auto address_tuples = CreateTestAddressTuples(world_size, device_count, nodes);
   Status status = communicator_->CreateCommGroupWithAddresses(group_key, address_tuples);
   EXPECT_TRUE(status.OK());
 
@@ -1080,7 +1087,7 @@ class ZmqCommunicatorIntegrationTest : public ::testing::Test {
     config_.group_role = GroupRole::PREFILL;
     config_.coordinator_port = 5555;
     config_.router_endpoint = "mock://localhost:1234";
-    config_.world_size = 2;    // 修复：设置 world_size
+    config_.world_size = 4;    // 修复：设置 world_size
     config_.device_count = 2;  // 修复：设置 device_count
     config_.node_rank = 0;     // 新增：确保 node_rank_ 初始化为合法值
 
@@ -1096,13 +1103,12 @@ class ZmqCommunicatorIntegrationTest : public ::testing::Test {
     }
   }
 
-  std::vector<std::tuple<int, int, std::string>> CreateValidAddressTuples(int world_size, int device_count) {
+  std::vector<std::tuple<int, int, std::string>> CreateValidAddressTuples(int world_size, int device_count, int nodes) {
     std::vector<std::tuple<int, int, std::string>> address_tuples;
     for (int role = 0; role < 2; ++role) {
-      for (int node = 0; node < world_size; ++node) {
+      for (int node = 0; node < nodes; ++node) {
         for (int dev = 0; dev < device_count; ++dev) {
-          std::string addr =
-              "127.0.0." + std::to_string(role * world_size * device_count + node * device_count + dev + 1) + ":5555";
+          std::string addr = "127.0.0." + std::to_string(role * world_size + node * device_count + dev + 1) + ":5555";
           address_tuples.push_back(std::make_tuple(node, dev, addr));
         }
       }
@@ -1117,11 +1123,12 @@ class ZmqCommunicatorIntegrationTest : public ::testing::Test {
 
 TEST_F(ZmqCommunicatorIntegrationTest, CreateCommGroup_Then_CreateDeviceResources) {
   std::string group_key = "integration_group";
-  int world_size = 2;
+  int world_size = 4;
   int device_count = 2;
+  int nodes = 2;  // Single node for simplicity
 
   // Step 1: Create communication group
-  auto address_tuples = CreateValidAddressTuples(world_size, device_count);
+  auto address_tuples = CreateValidAddressTuples(world_size, device_count, nodes);
   Status status = communicator_->TestCreateCommGroup(group_key, address_tuples);
   EXPECT_TRUE(status.OK()) << "CreateCommGroup failed: " << status.GetMessage();
 
@@ -1149,7 +1156,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, CreateCommGroup_Then_CreateDeviceResource
 
 TEST_F(ZmqCommunicatorIntegrationTest, Full_Workflow_MultipleGroups) {
   std::vector<std::string> group_keys = {"prefill_group", "decode_group"};
-  int world_size = 2;
+  int world_size = 8;
   int device_count = 4;
 
   // 循环外只 new 一次 communicator_，所有 group 都在同一个 communicator_ 上创建
@@ -1163,7 +1170,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, Full_Workflow_MultipleGroups) {
   for (const auto& group_key : group_keys) {
     SCOPED_TRACE("Processing group: " + group_key);
 
-    auto address_tuples = CreateValidAddressTuples(world_size, device_count);
+    auto address_tuples = CreateValidAddressTuples(world_size, device_count, 2);
     Status status = communicator_->TestCreateCommGroup(group_key, address_tuples);
     EXPECT_TRUE(status.OK());
 
@@ -1393,7 +1400,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, Shutdown_FullWorkflow) {
 
   // Set up some communication groups first
   std::string group_key = "shutdown_test_group";
-  auto address_tuples = CreateValidAddressTuples(2, 2);
+  auto address_tuples = CreateValidAddressTuples(2, 2, 2);
   test_communicator->TestCreateCommGroup(group_key, address_tuples);
   test_communicator->TestCreateDeviceResources(group_key);
 
@@ -1411,7 +1418,7 @@ class ZmqCommunicatorInitializeTest : public ::testing::Test {
     config_.group_role = GroupRole::PREFILL;
     config_.router_endpoint = "mock://localhost:1234";
     config_.world_size = 2;
-    config_.device_count = 2;
+    config_.device_count = 1;
     config_.node_rank = 0;
   }
 
@@ -1510,7 +1517,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, ProcessHeartbeatData_CreateCommGroupAndDe
   std::unordered_map<std::string, std::string> comm_group_to_id = {{"new_group", ""}};
 
   // Create proper address tuples that match 2 * world_size
-  auto proper_tuples = CreateValidAddressTuples(2, 1);  // 2 world_size, 1 device_count = 4 tuples
+  auto proper_tuples = CreateValidAddressTuples(4, 2, 2);  // 2 world_size, 1 device_count = 4 tuples
   std::unordered_map<std::string, std::vector<std::tuple<int, int, std::string>>> comm_group_to_address = {
       {"new_group", proper_tuples}};
 
@@ -1530,7 +1537,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, IsConnectionReady_NonExistentGroup) {
 
 TEST_F(ZmqCommunicatorIntegrationTest, IsConnectionReady_InvalidDeviceId) {
   std::string group_key = "connection_test_group";
-  auto address_tuples = CreateValidAddressTuples(2, 2);
+  auto address_tuples = CreateValidAddressTuples(2, 2, 2);
   communicator_->TestCreateCommGroup(group_key, address_tuples);
   communicator_->TestCreateDeviceResources(group_key);
 
@@ -1541,7 +1548,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, IsConnectionReady_InvalidDeviceId) {
 
 TEST_F(ZmqCommunicatorIntegrationTest, IsConnectionReady_ValidConnection) {
   std::string group_key = "valid_connection_group";
-  auto address_tuples = CreateValidAddressTuples(2, 2);
+  auto address_tuples = CreateValidAddressTuples(2, 2, 2);
   communicator_->TestCreateCommGroup(group_key, address_tuples);
   communicator_->TestCreateDeviceResources(group_key);
 
@@ -1560,7 +1567,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, CreateDeviceResources_InvalidConfig) {
   auto invalid_communicator = std::make_unique<TestableZmqCommunicator>(config_);
 
   std::string group_key = "invalid_config_group";
-  auto address_tuples = CreateValidAddressTuples(1, 1);
+  auto address_tuples = CreateValidAddressTuples(1, 1, 2);
   invalid_communicator->TestCreateCommGroup(group_key, address_tuples);
 
   Status status = invalid_communicator->TestCreateDeviceResources(group_key);
@@ -1716,7 +1723,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, CreateDeviceResources_NullContext) {
   // Create a communicator and manually clear its context
   std::string group_key = "null_context_group";
   // Use config world_size and device_count to match expected tuple count
-  auto address_tuples = CreateValidAddressTuples(config_.world_size, config_.device_count);
+  auto address_tuples = CreateValidAddressTuples(config_.world_size, config_.device_count, 2);
   communicator_->TestCreateCommGroup(group_key, address_tuples);
 
   // Clear the ZMQ context to simulate null context
@@ -1731,7 +1738,7 @@ TEST_F(ZmqCommunicatorIntegrationTest, CreateDeviceResources_NullContext) {
 // Tests for socket creation errors
 TEST_F(ZmqCommunicatorIntegrationTest, CreateDeviceResources_SocketError) {
   std::string group_key = "socket_error_group";
-  auto address_tuples = CreateValidAddressTuples(config_.world_size, config_.device_count);
+  auto address_tuples = CreateValidAddressTuples(config_.world_size, config_.device_count, 2);
   communicator_->TestCreateCommGroup(group_key, address_tuples);
 
   // Mock socket to fail on connect

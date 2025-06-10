@@ -34,10 +34,12 @@ NcclCommunicator::NcclRankInfo NcclCommunicator::CalcNcclRanks(GroupRole group_r
   // int global_world_size = 2 * world_size * device_count; // unused, remove warning
   int role = (group_role == GroupRole::PREFILL) ? 0 : 1;
   int peer_role = 1 - role;
-  info.cur_rank = role * world_size * device_count + node_rank * device_count + dev_id;
-  info.peer_rank = peer_role * world_size * device_count + node_rank * device_count + dev_id;
+  info.cur_rank = role * world_size + node_rank * device_count + dev_id;
+  info.peer_rank = peer_role * world_size + node_rank * device_count + dev_id;
   info.send_rank = info.peer_rank;
   info.recv_rank = info.peer_rank;
+  KLLM_LOG_DEBUG << "NCCL ranks: " << "cur_rank=" << info.cur_rank << ", peer_rank=" << info.peer_rank
+                 << ", send_rank=" << info.send_rank << ", recv_rank=" << info.recv_rank;
   return info;
 }
 
@@ -48,7 +50,7 @@ std::unique_ptr<NcclDeviceResource> NcclCommunicator::CreateNcclDeviceResource(c
                                                                                int device_count, int dev_id) {
   auto resource = std::make_unique<NcclDeviceResource>();
   // 计算全局 world size（两组）
-  const int global_world_size = 2 * world_size * device_count;
+  const int global_world_size = 2 * world_size;
   NcclRankInfo ranks = CalcNcclRanks(config.group_role, node_rank, world_size, device_count, dev_id);
 
   // NCCL communicator 初始化 - 使用单个通信器进行发送和接收
@@ -60,6 +62,7 @@ std::unique_ptr<NcclDeviceResource> NcclCommunicator::CreateNcclDeviceResource(c
   ncclComm_t nccl_comm = nullptr;
 
   // 使用当前节点的rank初始化单个NCCL通信器
+  CUDA_CHECK(cudaSetDevice(dev_id));
   ncclResult_t result = ncclCommInitRank(&nccl_comm, global_world_size, comm_id, ranks.cur_rank);
   if (result != ncclSuccess) {
     KLLM_LOG_ERROR << "Failed to initialize NCCL communicator: " << ncclGetErrorString(result);
@@ -123,8 +126,10 @@ Status NcclCommunicator::CreateDeviceResources(const std::string& group_key) {
   }
 
   comm_group->device_resources_.resize(device_count_);
+  NCCL_CHECK(ncclGroupStart());
   for (int i = 0; i < device_count_; ++i) {
     try {
+      cudaSetDevice(i);
       comm_group->device_resources_[i] =
           CreateNcclDeviceResource(config_, comm_group->comm_id, node_rank_, world_size_, device_count_, i);
     } catch (const std::exception& e) {
@@ -132,6 +137,7 @@ Status NcclCommunicator::CreateDeviceResources(const std::string& group_key) {
                     std::string("Failed to create NCCL device resource: ") + e.what());
     }
   }
+  NCCL_CHECK(ncclGroupEnd());
 
   return Status();
 }

@@ -55,9 +55,9 @@ class TaskManagerTest : public ::testing::Test {
 // TaskKey Tests
 class TaskKeyTest : public ::testing::Test {
  protected:
-  TaskKey key1_{1, 2, 3, 4, 5};
-  TaskKey key2_{1, 2, 3, 4, 5};
-  TaskKey key3_{2, 3, 4, 5, 6};
+  TaskKey key1_{1, 2, 3, 4, 5, 0, 123456};
+  TaskKey key2_{1, 2, 3, 4, 5, 0, 123456};
+  TaskKey key3_{2, 3, 4, 5, 6, 0, 654321};
   TaskKey default_key_{};
 };
 
@@ -68,61 +68,69 @@ TEST_F(TaskKeyTest, DefaultConstructor) {
   EXPECT_EQ(key.layer_idx, 0);
   EXPECT_EQ(key.device_idx, 0);
   EXPECT_EQ(key.tensor_size, 0);
+  EXPECT_EQ(key.token, 0);
+  EXPECT_EQ(key.start_time_us, 0);
 }
 
 TEST_F(TaskKeyTest, ParameterizedConstructor) {
-  TaskKey key(10, 20, 30, 40, 50);
+  TaskKey key(10, 20, 30, 40, 50, 60, 123456789);
   EXPECT_EQ(key.req_id, 10);
   EXPECT_EQ(key.block_idx, 20);
   EXPECT_EQ(key.layer_idx, 30);
   EXPECT_EQ(key.device_idx, 40);
   EXPECT_EQ(key.tensor_size, 50);
+  EXPECT_EQ(key.token, 60);
+  EXPECT_EQ(key.start_time_us, 123456789);
 }
 
 TEST_F(TaskKeyTest, CopyConstructor) {
-  TaskKey original(1, 2, 3, 4, 5);
+  TaskKey original(1, 2, 3, 4, 5, 6, 123);
   TaskKey copy(original);
-
   EXPECT_EQ(copy.req_id, original.req_id);
   EXPECT_EQ(copy.block_idx, original.block_idx);
   EXPECT_EQ(copy.layer_idx, original.layer_idx);
   EXPECT_EQ(copy.device_idx, original.device_idx);
   EXPECT_EQ(copy.tensor_size, original.tensor_size);
+  EXPECT_EQ(copy.token, original.token);
+  EXPECT_EQ(copy.start_time_us, original.start_time_us);
 }
 
 TEST_F(TaskKeyTest, MoveConstructor) {
-  TaskKey original(1, 2, 3, 4, 5);
+  TaskKey original(1, 2, 3, 4, 5, 6, 123);
   TaskKey moved(std::move(original));
-
   EXPECT_EQ(moved.req_id, 1);
   EXPECT_EQ(moved.block_idx, 2);
   EXPECT_EQ(moved.layer_idx, 3);
   EXPECT_EQ(moved.device_idx, 4);
   EXPECT_EQ(moved.tensor_size, 5);
+  EXPECT_EQ(moved.token, 6);
+  EXPECT_EQ(moved.start_time_us, 123);
 }
 
 TEST_F(TaskKeyTest, CopyAssignment) {
-  TaskKey original(1, 2, 3, 4, 5);
+  TaskKey original(1, 2, 3, 4, 5, 6, 123);
   TaskKey copy;
   copy = original;
-
   EXPECT_EQ(copy.req_id, original.req_id);
   EXPECT_EQ(copy.block_idx, original.block_idx);
   EXPECT_EQ(copy.layer_idx, original.layer_idx);
   EXPECT_EQ(copy.device_idx, original.device_idx);
   EXPECT_EQ(copy.tensor_size, original.tensor_size);
+  EXPECT_EQ(copy.token, original.token);
+  EXPECT_EQ(copy.start_time_us, original.start_time_us);
 }
 
 TEST_F(TaskKeyTest, MoveAssignment) {
-  TaskKey original(1, 2, 3, 4, 5);
+  TaskKey original(1, 2, 3, 4, 5, 6, 123);
   TaskKey moved;
   moved = std::move(original);
-
   EXPECT_EQ(moved.req_id, 1);
   EXPECT_EQ(moved.block_idx, 2);
   EXPECT_EQ(moved.layer_idx, 3);
   EXPECT_EQ(moved.device_idx, 4);
   EXPECT_EQ(moved.tensor_size, 5);
+  EXPECT_EQ(moved.token, 6);
+  EXPECT_EQ(moved.start_time_us, 123);
 }
 
 TEST_F(TaskKeyTest, Equality) {
@@ -134,7 +142,6 @@ TEST_F(TaskKeyTest, Equality) {
 TEST_F(TaskKeyTest, ToString) {
   std::string expected = "req_id=1, block_idx=2, layer_idx=3, device_idx=4, tensor_size=5, token=0";
   EXPECT_EQ(key1_.ToString(), expected);
-
   std::string default_expected = "req_id=0, block_idx=0, layer_idx=0, device_idx=0, tensor_size=0, token=0";
   EXPECT_EQ(default_key_.ToString(), default_expected);
 }
@@ -166,7 +173,6 @@ TEST_F(TaskKeyTest, HashInUnorderedMap) {
 
 TEST_F(TaskKeyTest, Serialize) {
   auto serialized = key1_.Serialize();
-
   EXPECT_EQ(serialized.size(), sizeof(TaskKey));
   EXPECT_FALSE(serialized.empty());
 }
@@ -174,59 +180,59 @@ TEST_F(TaskKeyTest, Serialize) {
 TEST_F(TaskKeyTest, Deserialize) {
   auto serialized = key1_.Serialize();
   auto deserialized = TaskKey::Deserialize(serialized);
-
   EXPECT_EQ(deserialized.req_id, key1_.req_id);
   EXPECT_EQ(deserialized.block_idx, key1_.block_idx);
   EXPECT_EQ(deserialized.layer_idx, key1_.layer_idx);
   EXPECT_EQ(deserialized.device_idx, key1_.device_idx);
   EXPECT_EQ(deserialized.tensor_size, key1_.tensor_size);
+  EXPECT_EQ(deserialized.token, key1_.token);
+  EXPECT_EQ(deserialized.start_time_us, key1_.start_time_us);
   EXPECT_TRUE(deserialized == key1_);
 }
 
 TEST_F(TaskKeyTest, DeserializeInsufficientData) {
   std::vector<uint8_t> insufficient_data(sizeof(TaskKey) - 1);
   auto deserialized = TaskKey::Deserialize(insufficient_data);
-
   // Should return default TaskKey when data is insufficient
   EXPECT_EQ(deserialized.req_id, 0);
   EXPECT_EQ(deserialized.block_idx, 0);
   EXPECT_EQ(deserialized.layer_idx, 0);
   EXPECT_EQ(deserialized.device_idx, 0);
   EXPECT_EQ(deserialized.tensor_size, 0);
+  EXPECT_EQ(deserialized.token, 0);
+  EXPECT_EQ(deserialized.start_time_us, 0);
 }
 
 TEST_F(TaskKeyTest, SerializeDeserializeRoundTrip) {
-  std::vector<TaskKey> test_keys = {TaskKey(0, 0, 0, 0, 0), TaskKey(1, 2, 3, 4, 5), TaskKey(-1, -2, -3, -4, -5),
-                                    TaskKey(INT_MAX, INT_MAX, INT_MAX, INT_MAX, INT_MAX),
-                                    TaskKey(INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN)};
-
+  std::vector<TaskKey> test_keys = {TaskKey(0, 0, 0, 0, 0, 0, 0), TaskKey(1, 2, 3, 4, 5, 6, 7),
+                                    TaskKey(-1, -2, -3, -4, -5, -6, -7),
+                                    TaskKey(INT_MAX, INT_MAX, INT_MAX, INT_MAX, INT_MAX, INT_MAX, INT64_MAX),
+                                    TaskKey(INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT_MIN, INT64_MIN)};
   for (const auto& original : test_keys) {
     auto serialized = original.Serialize();
     auto deserialized = TaskKey::Deserialize(serialized);
     EXPECT_TRUE(original == deserialized) << "Failed for key: " << original.ToString();
+    EXPECT_EQ(original.start_time_us, deserialized.start_time_us);
   }
 }
 
 TEST_F(TaskKeyTest, BatchSerialize) {
   std::vector<TaskKey> keys = {key1_, key3_, default_key_};
-
   auto serialized = TaskKey::BatchSerialize(keys);
-
   EXPECT_EQ(serialized.size(), keys.size() * sizeof(TaskKey));
   EXPECT_FALSE(serialized.empty());
 }
 
 TEST_F(TaskKeyTest, DeserializeBatch) {
   std::vector<TaskKey> original_keys = {key1_, key3_, default_key_};
-
   auto serialized = TaskKey::BatchSerialize(original_keys);
   auto deserialized_keys = TaskKey::DeserializeBatch(serialized);
-
   ASSERT_EQ(deserialized_keys.size(), original_keys.size());
   for (size_t i = 0; i < original_keys.size(); ++i) {
     EXPECT_TRUE(original_keys[i] == deserialized_keys[i])
         << "Mismatch at index " << i << ": " << original_keys[i].ToString() << " vs "
         << deserialized_keys[i].ToString();
+    EXPECT_EQ(original_keys[i].start_time_us, deserialized_keys[i].start_time_us);
   }
 }
 
@@ -245,27 +251,25 @@ TEST_F(TaskKeyTest, DeserializeBatchInvalidSize) {
 TEST_F(TaskKeyTest, DeserializeTaskKeysWithSingleKey) {
   auto serialized = key1_.Serialize();
   auto result = TaskKey::DeserializeTaskKeys(reinterpret_cast<const char*>(serialized.data()), serialized.size());
-
   ASSERT_EQ(result.size(), 1);
   EXPECT_TRUE(result[0] == key1_);
+  EXPECT_EQ(result[0].start_time_us, key1_.start_time_us);
 }
 
 TEST_F(TaskKeyTest, DeserializeTaskKeysWithMultipleKeys) {
   std::vector<TaskKey> original_keys = {key1_, key3_, default_key_};
   auto serialized = TaskKey::BatchSerialize(original_keys);
-
   auto result = TaskKey::DeserializeTaskKeys(reinterpret_cast<const char*>(serialized.data()), serialized.size());
-
   ASSERT_EQ(result.size(), original_keys.size());
   for (size_t i = 0; i < original_keys.size(); ++i) {
     EXPECT_TRUE(original_keys[i] == result[i]);
+    EXPECT_EQ(original_keys[i].start_time_us, result[i].start_time_us);
   }
 }
 
 TEST_F(TaskKeyTest, DeserializeTaskKeysInvalidSize) {
   std::vector<uint8_t> invalid_data(sizeof(TaskKey) + 1);
   auto result = TaskKey::DeserializeTaskKeys(reinterpret_cast<const char*>(invalid_data.data()), invalid_data.size());
-
   EXPECT_TRUE(result.empty());
 }
 
@@ -514,6 +518,215 @@ TEST_F(TaskManagerTest, SendWaiterExists) {
   auto waiter = std::make_shared<Waiter>(1);
   task_manager_->send_waiter_ = waiter;
   EXPECT_EQ(task_manager_->send_waiter_, waiter);
+}
+
+// Promise同步相关功能测试
+class TaskManagerPromiseTest : public ::testing::Test {
+ protected:
+  void SetUp() override { task_manager_ = std::make_unique<TaskManager>(); }
+
+  void TearDown() override {
+    if (task_manager_) {
+      task_manager_->Shutdown();
+    }
+  }
+
+  std::unique_ptr<TaskManager> task_manager_;
+};
+
+TEST_F(TaskManagerPromiseTest, AddPrefillPendingTask) {
+  TaskKey key1(1, 2, 3, 4, 5);
+  TaskKey key2(2, 3, 4, 5, 6);
+
+  // 添加 pending tasks
+  task_manager_->AddPrefillPendingTask(key1);
+  task_manager_->AddPrefillPendingTask(key2);
+
+  // 验证任务已添加到 prefill_pending_tasks_
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 2);
+  EXPECT_TRUE(task_manager_->prefill_pending_tasks_.find(key1) != task_manager_->prefill_pending_tasks_.end());
+  EXPECT_TRUE(task_manager_->prefill_pending_tasks_.find(key2) != task_manager_->prefill_pending_tasks_.end());
+}
+
+TEST_F(TaskManagerPromiseTest, RegisterDecodeConfirmedTasks) {
+  TaskKey key1(1, 2, 3, 4, 5);
+  TaskKey key2(2, 3, 4, 5, 6);
+
+  std::vector<TaskKey> task_keys = {key1, key2};
+
+  // 注册 decode confirmed tasks
+  task_manager_->RegisterDecodeConfirmedTasks(task_keys);
+
+  // 验证任务已添加到 decode_confirmed_tasks_
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 2);
+  EXPECT_TRUE(task_manager_->decode_confirmed_tasks_.find(key1) != task_manager_->decode_confirmed_tasks_.end());
+  EXPECT_TRUE(task_manager_->decode_confirmed_tasks_.find(key2) != task_manager_->decode_confirmed_tasks_.end());
+}
+
+TEST_F(TaskManagerPromiseTest, RegisterDecodeConfirmedTasksWithPendingMatch) {
+  TaskKey key1(1, 2, 3, 4, 5);
+  TaskKey key2(2, 3, 4, 5, 6);
+
+  // 先添加 pending task
+  task_manager_->AddPrefillPendingTask(key1);
+  task_manager_->AddPrefillPendingTask(key2);
+
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 2);
+
+  // 注册其中一个 key 为 confirmed
+  std::vector<TaskKey> task_keys = {key1};
+  task_manager_->RegisterDecodeConfirmedTasks(task_keys);
+
+  // 验证：key1 应从 pending 中移除，并添加到 confirmed 中
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 1);
+  EXPECT_TRUE(task_manager_->prefill_pending_tasks_.find(key2) != task_manager_->prefill_pending_tasks_.end());
+  EXPECT_TRUE(task_manager_->prefill_pending_tasks_.find(key1) == task_manager_->prefill_pending_tasks_.end());
+
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 1);
+  EXPECT_TRUE(task_manager_->decode_confirmed_tasks_.find(key1) != task_manager_->decode_confirmed_tasks_.end());
+}
+
+TEST_F(TaskManagerPromiseTest, TryActivatePendingTaskSuccess) {
+  TaskKey key1(1, 2, 3, 4, 5);
+
+  // 先注册为 confirmed
+  std::vector<TaskKey> task_keys = {key1};
+  task_manager_->RegisterDecodeConfirmedTasks(task_keys);
+
+  // 再添加 pending
+  task_manager_->AddPrefillPendingTask(key1);
+
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 1);
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 1);
+
+  // 尝试激活
+  bool result = task_manager_->TryActivatePendingTask(key1);
+
+  // 验证激活成功，两个映射都应清空对应 key
+  EXPECT_TRUE(result);
+  EXPECT_TRUE(task_manager_->decode_confirmed_tasks_.find(key1) == task_manager_->decode_confirmed_tasks_.end());
+  EXPECT_TRUE(task_manager_->prefill_pending_tasks_.find(key1) == task_manager_->prefill_pending_tasks_.end());
+}
+
+TEST_F(TaskManagerPromiseTest, TryActivatePendingTaskFailure) {
+  TaskKey key1(1, 2, 3, 4, 5);
+  TaskKey key2(2, 3, 4, 5, 6);
+
+  // 只添加 pending，没有 confirmed
+  task_manager_->AddPrefillPendingTask(key1);
+
+  // 尝试激活不存在的 confirmed key
+  bool result = task_manager_->TryActivatePendingTask(key2);
+
+  // 验证激活失败
+  EXPECT_FALSE(result);
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 1);
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 0);
+}
+
+TEST_F(TaskManagerPromiseTest, CleanupExpiredTasks) {
+  TaskKey key1(1, 2, 3, 4, 5);
+  TaskKey key2(2, 3, 4, 5, 6);
+  TaskKey key3(3, 4, 5, 6, 7);
+
+  // 添加一些任务
+  task_manager_->AddPrefillPendingTask(key1);
+  task_manager_->AddPrefillPendingTask(key2);
+  std::vector<TaskKey> confirmed_keys = {key3};
+  task_manager_->RegisterDecodeConfirmedTasks(confirmed_keys);
+
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 2);
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 1);
+
+  // 等待1秒，确保时间戳不同
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+
+  // 清理过期任务（使用较小的超时时间强制过期）
+  task_manager_->CleanupExpiredTasks(0);  // 0秒超时，应该清理所有任务
+
+  // 验证所有任务都被清理
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 0);
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 0);
+}
+
+TEST_F(TaskManagerPromiseTest, CleanupExpiredTasksPartial) {
+  TaskKey key1(1, 2, 3, 4, 5);
+  TaskKey key2(2, 3, 4, 5, 6);
+
+  // 添加任务
+  task_manager_->AddPrefillPendingTask(key1);
+
+  // 等待一段时间后添加第二个任务
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  task_manager_->AddPrefillPendingTask(key2);
+
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 2);
+
+  // 使用较大的超时时间，应该保留所有任务
+  task_manager_->CleanupExpiredTasks(60);  // 60秒超时
+
+  // 验证任务仍然存在
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 2);
+}
+
+TEST_F(TaskManagerPromiseTest, ThreadSafetyPromiseOperations) {
+  const int num_keys = 100;
+  std::vector<std::thread> threads;
+
+  // 线程1：添加 pending tasks
+  threads.emplace_back([this, num_keys]() {
+    for (int i = 0; i < num_keys; ++i) {
+      TaskKey key(i, i, i, i, i);
+      task_manager_->AddPrefillPendingTask(key);
+      std::this_thread::sleep_for(std::chrono::microseconds(1));
+    }
+  });
+
+  // 线程2：注册 confirmed tasks
+  threads.emplace_back([this, num_keys]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));  // 让pending先执行
+    for (int i = 0; i < num_keys / 2; ++i) {
+      TaskKey key(i, i, i, i, i);
+      std::vector<TaskKey> keys = {key};
+      task_manager_->RegisterDecodeConfirmedTasks(keys);
+      std::this_thread::sleep_for(std::chrono::microseconds(2));
+    }
+  });
+
+  // 线程3：尝试激活任务
+  threads.emplace_back([this, num_keys]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // 让前面的操作先执行
+    for (int i = 0; i < num_keys / 4; ++i) {
+      TaskKey key(i, i, i, i, i);
+      task_manager_->TryActivatePendingTask(key);
+      std::this_thread::sleep_for(std::chrono::microseconds(3));
+    }
+  });
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  // 验证操作后数据结构状态合理
+  size_t total_tasks = task_manager_->prefill_pending_tasks_.size() + task_manager_->decode_confirmed_tasks_.size();
+  EXPECT_GT(total_tasks, 0);
+  EXPECT_LE(total_tasks, num_keys);
+}
+
+TEST_F(TaskManagerPromiseTest, EmptyOperations) {
+  // 测试空向量的情况
+  std::vector<TaskKey> empty_keys;
+  EXPECT_NO_THROW(task_manager_->RegisterDecodeConfirmedTasks(empty_keys));
+
+  // 测试对不存在key的操作
+  TaskKey non_existent_key(999, 999, 999, 999, 999);
+  EXPECT_FALSE(task_manager_->TryActivatePendingTask(non_existent_key));
+
+  // 测试空状态下的清理
+  EXPECT_NO_THROW(task_manager_->CleanupExpiredTasks(60));
+
+  EXPECT_EQ(task_manager_->prefill_pending_tasks_.size(), 0);
+  EXPECT_EQ(task_manager_->decode_confirmed_tasks_.size(), 0);
 }
 
 }  // namespace ksana_llm
