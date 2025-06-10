@@ -106,7 +106,6 @@ void LlmRuntime::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req
   forward_req.is_use_prefix_cache = req_ptr->is_use_prefix_cache;
   forward_req.flexible_cache_len = req_ptr->flexible_cached_copy_tasks.size();
   forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
-  forward_req.prefix_cache_blocks_number = req_ptr->prefix_cache_blocks_number;
   forward_req.is_cudagraph_capture_request = req_ptr->is_cudagraph_capture_request;
   forward_req.sampling_config = &(req_ptr->sampling_config);
   forward_req.span_context = req_ptr->span_context;
@@ -158,7 +157,6 @@ void LlmRuntime::BuildForwardRequests(
     forward_req.is_use_prefix_cache = req_ptr->is_use_prefix_cache;
     forward_req.flexible_cache_len = 0;
     forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
-    forward_req.prefix_cache_blocks_number = req_ptr->prefix_cache_blocks_number;
     forward_req.is_cudagraph_capture_request = false;
     forward_req.timestamp_in_ms = 0;
     forward_req.cache_manager = req_ptr->cache_manager;

@@ -156,9 +156,6 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
     // prefix_cache_len
     serialized_bytes += sizeof(int);
 
-    // prefix_cache_blocks_number
-    serialized_bytes += sizeof(int);
-
     // kv_cached_token_num
     serialized_bytes += sizeof(int);
 
@@ -217,10 +214,6 @@ Status ScheduleOutputParser::SerializeAsWorkerInferRequest(const std::vector<std
 
     // prefix_cache_len
     std::memcpy(data + offset, &req->prefix_cache_len, sizeof(int));
-    offset += sizeof(int);
-
-    // prefix_cache_blocks_number
-    std::memcpy(data + offset, &req->prefix_cache_blocks_number, sizeof(int));
     offset += sizeof(int);
 
     // kv_cached_token_num
@@ -291,10 +284,6 @@ Status ScheduleOutputParser::DeserializeWorkerInferRequest(
 
     // prefix_cache_len
     req->prefix_cache_len = *reinterpret_cast<int*>(data + offset);
-    offset += sizeof(int);
-
-    // prefix_cache_blocks_number
-    req->prefix_cache_blocks_number = *reinterpret_cast<int*>(data + offset);
     offset += sizeof(int);
 
     // kv_cached_token_num

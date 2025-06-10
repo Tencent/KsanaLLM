@@ -331,7 +331,6 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
     // set prefix info
     infer_req->is_use_prefix_cache = true;
     infer_req->prefix_cache_len = prefix_token_num_;
-    infer_req->prefix_cache_blocks_number = prefix_block_num_;
     waiting_reqs.push_back(infer_req);
     return Status();
   }

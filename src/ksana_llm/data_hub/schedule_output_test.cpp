@@ -43,7 +43,6 @@ class ScheduleOutputTest : public testing::Test {
     infer_req->kv_cache_blocks = {{101, 103, 105}, {101, 103, 105}};
     infer_req->is_use_prefix_cache = false;
     infer_req->prefix_cache_len = 10;
-    infer_req->prefix_cache_blocks_number = 12;
   }
 
   bool CheckInferRequest(std::shared_ptr<InferRequest> infer_req,
@@ -77,10 +76,6 @@ class ScheduleOutputTest : public testing::Test {
     }
 
     if (infer_req->prefix_cache_len != worker_infer_req->prefix_cache_len) {
-      return false;
-    }
-
-    if (infer_req->prefix_cache_blocks_number != worker_infer_req->prefix_cache_blocks_number) {
       return false;
     }
 

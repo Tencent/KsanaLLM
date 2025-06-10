@@ -199,8 +199,6 @@ class InferRequest {
 
   // The prefix cache tokens number
   int prefix_cache_len = 0;
-  // The prefix cache blocks number
-  int prefix_cache_blocks_number = 0;
 
   // A vector containing pointers to FlexibleCachedCopyTask objects, which represent tasks that involve copying data
   // flexibly between different memory regions.

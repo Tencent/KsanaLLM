@@ -270,7 +270,7 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   dp_single_token_request_num = page_single_input.dp_reqs.size() + page_dual_input.dp_reqs.size();
   dp_batch_size = dp_single_token_request_num + dp_multi_token_request_num;
 
-  KLLM_LOG_DEBUG << "run mode: " << (run_mode == RunMode::kMain ? ", main" : "next")
+  KLLM_LOG_DEBUG << "run mode: " << (run_mode == RunMode::kMain ? "main" : "next")
                  << ", flash_input: " << flash_input.reqs.size()
                  << ", page_single_input: " << page_single_input.reqs.size()
                  << ", page_dual_input: " << page_dual_input.reqs.size()

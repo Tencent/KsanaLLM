@@ -39,9 +39,6 @@ struct WorkerInferRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
-  // The prefix cache blocks number
-  int prefix_cache_blocks_number = 0;
-
   // The number of tokens for which kv caches have been generated.
   int kv_cached_token_num = 0;
 
@@ -124,7 +121,6 @@ struct ScheduleOutput {
       }
       result += "\n";
       result += "        is_use_prefix_cache:" + std::to_string(req->is_use_prefix_cache) + "\n";
-      result += "        prefix_cache_blocks_number:" + std::to_string(req->prefix_cache_blocks_number) + "\n";
       result += "        kv_cached_token_num:" + std::to_string(req->kv_cached_token_num) + "\n";
       result += "        mrotary_embedding_pos_offset:" + std::to_string(req->mrotary_embedding_pos_offset) + "\n";
       result += "        attn_dp_group_id:" + std::to_string(req->attn_dp_group_id) + "\n";

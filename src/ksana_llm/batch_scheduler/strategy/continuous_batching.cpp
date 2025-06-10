@@ -401,7 +401,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests() {
 
 size_t ContinuousBatchingStrategy::GetRunningRequestsBlockNeed() {
   size_t total_needed_block_num = 0;
-  for (auto& req : batch_state_->schedule_output->running_reqs) {
+  for (auto &req : batch_state_->schedule_output->running_reqs) {
     total_needed_block_num += cache_manager_->GetRequestStepBlockNumber(req->req_id, req->forwarding_tokens.size());
   }
   return total_needed_block_num;
@@ -825,7 +825,6 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     }
 
     req->prefix_cache_len = shared_token_num;
-    req->prefix_cache_blocks_number = shared_block_num;
     req->is_use_prefix_cache = shared_token_num > 0;
 
     if (req->is_use_prefix_cache) {
@@ -851,16 +850,15 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
         // if full matched, skip decode and put it to the end of decode list.
         if (shared_token_num == req->forwarding_tokens.size()) {
-          KLLM_LOG_DEBUG << "Full matched, skip prefill, " << req;
+          KLLM_LOG_DEBUG << "Full matched, skip prefill, " << *req;
           REPORT_COUNTER(full_prompt_matched_req_num, static_cast<size_t>(1));
           REPORT_COUNTER(full_prompt_matched_block_num, shared_block_num);
           REPORT_METRIC(time_to_first_token_ms, ProfileTimer::GetCurrentTimeInMs() - req->timestamp_in_ms);
 
           req->infer_stage = InferStage::STATE_DECODE;
-          req->prefix_cache_len = 0;
-          req->prefix_cache_blocks_number = 0;
+          req->kv_cached_token_num = shared_token_num - kStepGenerateTokenNum;
+          req->prefix_cache_len = req->kv_cached_token_num;
           req->is_use_prefix_cache = false;
-          req->kv_cached_token_num = shared_token_num;
           batch_state_->schedule_output->running_reqs.insert(
               batch_state_->schedule_output->running_reqs.begin() + decode_request_num, req);
         } else {
