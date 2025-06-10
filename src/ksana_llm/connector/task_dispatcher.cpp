@@ -177,6 +177,32 @@ void TaskDispatcher::HandlePrefillGroupBatch(
   int device_idx = group_batch.first.second;
   const std::vector<TaskKey>& group_vec = group_batch.second;
 
+  if (config_.communication_type == CommunicationType::ZMQ) {
+    for (const TaskKey& tk : group_vec) {
+      auto it = task_manager_->task_map_.find(tk);
+      if (it != task_manager_->task_map_.end() && it->second) {
+        const TaskKey& tk = it->first;
+        KLLM_LOG_DEBUG << "Step_3: Prefill preparing send task_keys and tensors: " << tk.ToString();
+        auto& task = it->second;
+        std::vector<char> buf(sizeof(TaskKey) + tk.tensor_size);
+        memcpy(buf.data(), &tk, sizeof(TaskKey));
+        if (tk.tensor_size > 0) {
+#ifdef ENABLE_CUDA
+          cudaStream_t cur_stream = device_streams_[device_idx];
+          CUDA_CHECK(cudaMemcpyAsync(buf.data() + sizeof(TaskKey), task->tensor.src_ptr, tk.tensor_size,
+                                     cudaMemcpyDeviceToHost, cur_stream));
+          CUDA_CHECK(cudaStreamSynchronize(cur_stream));
+#endif
+        }
+        Status status = zmq_communicator_->Send(group_key, device_idx, 0, buf.data(), buf.size(), DataType::TYPE_BYTES);
+        if (!status.OK()) {
+          KLLM_LOG_WARNING << "Failed to send task_keys to Decode";
+          return;
+        }
+      }
+    }
+    return;
+  }
   std::string connection_id = MakeConnectionId(group_key, device_idx);
   std::string signal = connection_id + "|" + std::to_string(group_vec.size());
   Status status = zmq_communicator_->Send(group_key, device_idx, 0, signal.data(), signal.size(), DataType::TYPE_BYTES);
@@ -250,6 +276,29 @@ void TaskDispatcher::RegisterDecodeRecv() {
   zmq_communicator_->SetReceiveCallback([this](const char* data, size_t size, uint64_t job_id, void* /*user_data*/) {
     if (size == 0 || data == nullptr) {
       KLLM_LOG_ERROR << "Received empty data in RegisterDecodeRecv";
+      return;
+    }
+    if (config_.communication_type == CommunicationType::ZMQ) {
+      TaskKey tk;
+      memcpy(&tk, data, sizeof(TaskKey));
+
+      KLLM_LOG_DEBUG << "Step_7: Decode preparing to receive tensor for task_key: " << tk.ToString();
+      auto task = task_manager_->GetTask(tk);
+      if (!task) {
+        KLLM_LOG_ERROR << "Task not found for task_key: " << tk.ToString();
+        return;
+      }
+      if (tk.tensor_size == 0) {
+        std::memcpy(task->dst_ptr, &tk.token, sizeof(int32_t));
+      } else {
+#ifdef ENABLE_CUDA
+        cudaStream_t cur_stream = device_streams_[tk.device_idx];
+        CUDA_CHECK(
+            cudaMemcpyAsync(task->dst_ptr, data + sizeof(TaskKey), tk.tensor_size, cudaMemcpyHostToDevice, cur_stream));
+        CUDA_CHECK(cudaStreamSynchronize(cur_stream));
+#endif
+      }
+      task_manager_->CompleteTask(tk);
       return;
     }
     std::string signal(data, size);
@@ -360,7 +409,7 @@ bool TaskDispatcher::CheckConnection(const std::string& group_key, int device_id
   }
 
 #ifdef ENABLE_CUDA
-  if (!nccl_communicator_) {
+  if (config_.communication_type == CommunicationType::NCCL && !nccl_communicator_) {
     KLLM_LOG_ERROR << "NCCL communicator is null in CheckConnection";
     return false;
   }
@@ -379,7 +428,8 @@ bool TaskDispatcher::CheckConnection(const std::string& group_key, int device_id
     const int max_wait_sec = config_.connector_waiting_sec;
     int waited_sec = 0;
 #ifdef ENABLE_CUDA
-    while (waited_sec < max_wait_sec && !nccl_communicator_->IsConnectionReady(group_key, device_idx)) {
+    while (config_.communication_type == CommunicationType::NCCL && waited_sec < max_wait_sec &&
+           !nccl_communicator_->IsConnectionReady(group_key, device_idx)) {
       KLLM_LOG_INFO << "Waiting for connection to " << connection_id << ", " << waited_sec
                     << " seconds elapsed, will wait up to " << max_wait_sec << " seconds";
       std::this_thread::sleep_for(std::chrono::seconds(wait_interval_sec));
@@ -395,17 +445,19 @@ bool TaskDispatcher::CheckConnection(const std::string& group_key, int device_id
     }
   }
 #ifdef ENABLE_CUDA
-  if (nccl_communicator_->IsConnectionReady(group_key, device_idx) &&
-      zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
-    KLLM_LOG_INFO << "Connection " << connection_id << " is ready for both ZMQ and NCCL.";
-    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
-    task_retry_counts_[connection_id] = 1;  // 重置重试计数
-    return true;
-  } else {
-    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
-    task_retry_counts_[connection_id] = 0;  // 重置重试计数
-    KLLM_LOG_ERROR << "Connection " << connection_id << " is not ready for ZMQ or NCCL.";
-    return false;  // 连接未准备好
+  if (config_.communication_type == CommunicationType::NCCL) {
+    if (nccl_communicator_->IsConnectionReady(group_key, device_idx) &&
+        zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
+      KLLM_LOG_INFO << "Connection " << connection_id << " is ready for both ZMQ and NCCL.";
+      std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+      task_retry_counts_[connection_id] = 1;  // 重置重试计数
+      return true;
+    } else {
+      std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+      task_retry_counts_[connection_id] = 0;  // 重置重试计数
+      KLLM_LOG_ERROR << "Connection " << connection_id << " is not ready for ZMQ or NCCL.";
+      return false;  // 连接未准备好
+    }
   }
 #endif
   if (zmq_communicator_->IsConnectionReady(group_key, device_idx)) {

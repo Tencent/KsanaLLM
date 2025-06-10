@@ -26,7 +26,10 @@ class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
 
   void SetSplitFuseTokenNum(const size_t val) { batch_scheduler_config_.split_fuse_token_num = val; }
 
-  void SetConnectorRole(GroupRole role) { connector_config_.group_role = role; }
+  void SetConnectorRole(GroupRole role) {
+    connector_config_.group_role = role;
+    TransferEngine::GetInstance()->Initialize(connector_config_.group_role);
+  }
 };
 
 class ContinuousBatchingTest : public testing::Test {

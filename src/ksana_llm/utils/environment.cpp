@@ -690,6 +690,8 @@ void Environment::InitConnectorConfig(
 
       if (type_str == "nccl") {
         connector_config_.communication_type = CommunicationType::NCCL;
+      } else if (type_str == "zmq") {
+        connector_config_.communication_type = CommunicationType::ZMQ;
       } else {
         connector_config_.communication_type = CommunicationType::TCP;
       }

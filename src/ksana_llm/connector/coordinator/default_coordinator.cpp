@@ -33,6 +33,11 @@ Status DefaultCoordinator::RegisterNode() {
     auto inference_port = infer_port ? std::stoi(infer_port) : config_.inference_port;
     node_info_.inference_addr = host_ip + ":" + std::to_string(inference_port);
   } else {
+    auto sep = config_.inference_addr.rfind(':');
+    if (sep != std::string::npos) {
+      host_ip = config_.inference_addr.substr(0, sep);
+      KLLM_LOG_INFO << "host_ip: " << host_ip << " port: " << config_.inference_addr.substr(sep + 1);
+    }
     node_info_.inference_addr = config_.inference_addr;
   }
   node_info_.devices = DeviceCollector::CollectDeviceInformation(config_.device_count, host_ip);

@@ -7,6 +7,7 @@
 #include <regex>
 
 #include "ksana_llm/runtime/threadpool.h"
+#include "ksana_llm/utils/absorb_weights_type.h"
 #include "ksana_llm/utils/environment.h"
 #include "ksana_llm/utils/safetensors_file_saver.h"
 #include "ksana_llm/utils/safetensors_file_tensor_loader.h"
@@ -137,10 +138,13 @@ std::string BaseWeight::GetCacheFolder() {
   if (model_cache_path_env != nullptr) {
     base_path = std::string(model_cache_path_env);
   }
-  std::string model_cache_path = base_path +
-                                 fmt::format("/cached_model_{}/tp{}", GetTypeString(model_config_.weight_data_type),
-                                             model_config_.tensor_para_size) +
-                                 fmt::format("/tp_rank_{}", rank_);
+  std::string model_info = fmt::format("/cached_model_{}/tp{}", GetTypeString(model_config_.weight_data_type),
+                                       model_config_.tensor_para_size);
+  if (GetAbsorbWeightsType() != AbsorbWeightsType::kAbsorbDisabled) {
+    model_info += fmt::format("/absorb_{}", GetAbsorbWeightsType());
+  }
+  std::string model_index = fmt::format("/tp_rank_{}", rank_);
+  std::string model_cache_path = base_path + model_info + model_index;
   KLLM_LOG_INFO << fmt::format("using cache folder: {}", model_cache_path);
   return model_cache_path;
 }

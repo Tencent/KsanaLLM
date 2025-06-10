@@ -364,6 +364,7 @@ void TransferEngine::CreateTransferTasksForDecodeNode(int request_id, std::share
   auto token_task = std::make_shared<TransferTask>();
   token_task->req_id = request_id;
   token_task->dst_ptr = &transfer_meta->first_token;
+  token_task->addr = transfer_meta->kv_comm_group_key;
 
   connector_->PushTask(token_task);
   KLLM_LOG_DEBUG << "Creating transfer tasks for decode node, request_id: " << request_id

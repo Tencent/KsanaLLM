@@ -476,6 +476,80 @@ TEST_F(TaskDispatcherTest, ProcessPrefillReceivedTasks) {
   // Test passes if we reach here without hanging
 }
 
+TEST_F(TaskDispatcherTest, ZMQSendAndRecv) {
+  config_.communication_type = CommunicationType::ZMQ;
+  CreateTaskDispatcher();
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  // Set up ZMQ communicator expectations
+  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady(testing::_, testing::_)).WillRepeatedly(testing::Return(true));
+  EXPECT_CALL(*mock_zmq_communicator_, Send(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .WillRepeatedly(testing::Return(Status()));
+
+  task_dispatcher_->Initialize();
+
+  // 创建测试任务和group batch
+  std::vector<TaskKey> task_keys = CreateTaskKeyBatch(2, 0);
+  AddTasksToManager(task_keys);
+
+  std::pair<std::pair<std::string, int>, std::vector<TaskKey>> group_batch =
+      std::make_pair(std::make_pair("test_group", 0), task_keys);
+
+  // 测试发送
+  EXPECT_NO_THROW(task_dispatcher_->HandlePrefillGroupBatch(group_batch));
+
+  // 捕获callback并执行它
+  Communicator::ReceiveCallback captured_callback;
+  EXPECT_CALL(*mock_zmq_communicator_, DoSetReceiveCallback(testing::_))
+      .WillOnce(testing::DoAll(testing::SaveArg<0>(&captured_callback),
+                               testing::Invoke([](const auto& callback) { callback("", 0, 0, nullptr); }),
+                               testing::Return()));
+  // Should not crash when called
+  task_dispatcher_->RegisterDecodeRecv();
+
+  // 验证callback被设置并执行它
+  ASSERT_TRUE(captured_callback != nullptr) << "Callback should be captured";
+
+  // 模拟接收到数据并执行callback
+  TaskKey task_key = CreateTaskKey(111, 0, 0, 0, 0);
+  std::vector<char> test_data(sizeof(TaskKey) + sizeof(int));
+
+  std::shared_ptr<TransferTask> task = std::make_shared<TransferTask>();
+
+  task_manager_->AddTask(task_key, nullptr);
+  memcpy(test_data.data(), &task_key, sizeof(TaskKey));
+  captured_callback(test_data.data(), test_data.size(), 0, nullptr);
+
+  task_manager_->AddTask(task_key, task);
+  task_key.token = 1;
+  int token = 0;
+  task->dst_ptr = &token;
+  memcpy(test_data.data(), &task_key, sizeof(TaskKey));
+  captured_callback(test_data.data(), test_data.size(), 0, nullptr);
+  EXPECT_EQ(token, 1);
+
+#  ifdef ENABLE_CUDA
+  task_key = CreateTaskKey(111, 0, 0, 0, sizeof(int));
+  token = 1;
+  task_manager_->AddTask(task_key, task);
+  int* data_ptr = nullptr;
+  cudaMalloc(&data_ptr, sizeof(int));
+  task->dst_ptr = data_ptr;
+  memcpy(test_data.data(), &task_key, sizeof(TaskKey) + sizeof(int));
+  memcpy(test_data.data() + sizeof(TaskKey), &token, sizeof(token));
+  captured_callback(test_data.data(), test_data.size(), 0, nullptr);
+  token = 0;
+  cudaMemcpy(&token, data_ptr, sizeof(int), cudaMemcpyDeviceToHost);
+  EXPECT_EQ(token, 1);
+  cudaFree(data_ptr);
+#  endif
+}
+
 // HandlePrefillGroupBatch Tests
 TEST_F(TaskDispatcherTest, HandlePrefillGroupBatch) {
   CreateTaskDispatcher();

@@ -27,7 +27,9 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
   auto env = Singleton<Environment>::GetInstance();
 
   env->GetConnectorConfigs(connector_config_);
-  TransferEngine::GetInstance()->Initialize(connector_config_.group_role);
+  if (connector_config_.group_role != GroupRole::NONE) {
+    TransferEngine::GetInstance()->Initialize(connector_config_.group_role);
+  }
 
   if (env->IsFlashMlaEnable() && IsAbsorbWeightsEnabled()) {
     decode_token_num_threshold_ = 2;  // input_ids <= 2 will regard as decode, using page attention

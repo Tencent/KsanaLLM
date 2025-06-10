@@ -26,13 +26,13 @@ class TaskManagerTest : public ::testing::Test {
   }
 
   // 用于生成一个简单的TransferTensor
-  TransferTensor MakeTensor(int block_idx, int layer_idx, int device_idx, int shape_size = 2,
+  TransferTensor MakeTensor(int block_idx, int layer_idx, int device_idx, int data_len = 2,
                             DataType dtype = DataType::TYPE_FP32) {
     TransferTensor tensor;
     tensor.block_idx = block_idx;
     tensor.layer_idx = layer_idx;
     tensor.device_idx = device_idx;
-    tensor.shape = std::vector<int64_t>(shape_size, 1);
+    tensor.shape = {data_len};
     tensor.dtype = dtype;
     tensor.src_ptr = nullptr;
     return tensor;
@@ -278,7 +278,7 @@ TEST_F(TaskManagerTest, CreateTaskKey) {
   EXPECT_EQ(key.block_idx, 10);
   EXPECT_EQ(key.layer_idx, 20);
   EXPECT_EQ(key.device_idx, 30);
-  EXPECT_EQ(key.tensor_size, 40);
+  EXPECT_EQ(key.tensor_size, 160);
 }
 
 TEST_F(TaskManagerTest, AddTask) {

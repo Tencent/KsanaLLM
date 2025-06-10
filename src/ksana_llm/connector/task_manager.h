@@ -23,7 +23,7 @@ struct TaskKey {
   int layer_idx;
   int device_idx;
   int tensor_size;
-  int token;  // 可选：用于存储token数量
+  int token;  // 不参与hash和对比，用于存储token的值
 
   TaskKey() : req_id(0), block_idx(0), layer_idx(0), device_idx(0), tensor_size(0), token(0) {}
   TaskKey(int req, int block, int layer, int device, int tsize = 0, int ttoken = 0)
@@ -152,9 +152,10 @@ class TaskManager {
   TaskKey CreateTaskKey(std::shared_ptr<TransferTask> const& task) {
     int tsize = 0;
     if (task && !task->tensor.shape.empty()) {
-      tsize = static_cast<int>(task->tensor.shape.size());
+      tsize = task->tensor.GetElementNumber() * GetTypeSize(task->tensor.dtype);
     }
-    return TaskKey(task->req_id, task->tensor.block_idx, task->tensor.layer_idx, task->tensor.device_idx, tsize);
+    return TaskKey(task->req_id, task->tensor.block_idx, task->tensor.layer_idx, task->tensor.device_idx, tsize,
+                   task->token);
   }
 
   using GroupDevKey = std::pair<std::string, int>;

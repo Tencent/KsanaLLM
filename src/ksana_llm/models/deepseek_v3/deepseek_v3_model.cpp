@@ -377,6 +377,9 @@ Status DeepSeekV3Model<T>::CreateLayers(LayerCreationContext<T>& creation_contex
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
   const size_t max_token_num = model_creation_config.attn_config.model_config.max_step_token_num;
   size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
+  // Used for TwoLayeredFFN
+  moe_buffer_size = std::max(
+      moe_buffer_size, max_token_num * model_creation_config.attn_config.model_config.moe_config.moe_inter_size * 2);
   if (model_creation_config.attn_config.model_config.enable_full_shared_expert) {
     moe_buffer_size = std::max(
         moe_buffer_size, max_token_num * model_creation_config.attn_config.model_config.moe_config.moe_inter_size *
