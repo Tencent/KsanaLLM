@@ -22,7 +22,7 @@ if(WITH_ACL)
 endif()
 
 add_library(modules STATIC ${modules_SRCS})
-target_link_libraries(modules PUBLIC layers "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+target_link_libraries(modules PUBLIC layers ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)
@@ -30,7 +30,7 @@ if(WITH_STANDALONE_TEST)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
   if(WITH_VLLM_FLASH_ATTN)
-    set(MODELS_TEST_LIBS "${TORCH_LIBRARIES}"  ${TORCH_PYTHON_LIBRARY})
+    set(MODELS_TEST_LIBS ${TORCH_LIBRARIES}  ${TORCH_PYTHON_LIBRARY})
   else()
     set(MODELS_TEST_LIBS  samplers ${kernels_ascend_LIBS})
   endif()

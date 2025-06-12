@@ -4,6 +4,11 @@
 
 ==============================================================================*/
 
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <vector>
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #ifdef ENABLE_BFLOAT16
@@ -12,11 +17,6 @@
 #include <cutlass/array.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/numeric_types.h>
-
-#include <algorithm>
-#include <cmath>
-#include <vector>
-
 #include <cub/cub.cuh>
 
 #include "csrc/kernels/nvidia/grouped_topk/grouped_topk.h"
@@ -26,7 +26,8 @@ namespace nvidia {
 
 static constexpr int32_t kMaxCandidateExpertNum = 256;
 // Adapted from
-// [Sglang Project] https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L40
+// [Sglang Project]
+// https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L40
 static constexpr int WARP_SIZE = 32;
 static constexpr int WARPS_PER_CTA = 6;
 static constexpr int MAX_VPT = 32;
@@ -284,22 +285,15 @@ __device__ void GetTopKIndices(const float* data, int* indices, int n, int k, in
 }
 
 // Adapted from
-// [Sglang Project] https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L51
+// [Sglang Project]
+// https://github.com/sgl-project/sglang/blob/9858113c336f4565a0a35f9a990cdada0de1988f/sgl-kernel/csrc/moe/moe_fused_gate.cu#L51
 // typename T: the type of the compute type in kernel
 // typename Input_T: the type of the input data
 // typename BT: the type of the bias data
-template <typename T, typename Input_T, typename BT,typename Params>
-__device__ void moe_fused_gate_impl(
-    void* input,
-    void* bias,
-    float* output_ptr,
-    int32_t* indices_ptr,
-    int64_t num_rows,
-    int64_t topk_group,
-    int64_t topk,
-    int64_t n_share_experts_fusion,
-    float routed_scaling_factor,
-    Params params) {
+template <typename T, typename Input_T, typename BT, typename Params>
+__device__ void moe_fused_gate_impl(void* input, void* bias, float* output_ptr, int32_t* indices_ptr, int64_t num_rows,
+                                    int64_t topk_group, int64_t topk, int64_t n_share_experts_fusion,
+                                    float routed_scaling_factor, Params params) {
   int tidx = threadIdx.x;
   int64_t thread_row =
       blockIdx.x * params.ROWS_PER_CTA + threadIdx.y * params.ROWS_PER_WARP + tidx / params.THREADS_PER_ROW;
@@ -500,38 +494,15 @@ __device__ void moe_fused_gate_impl(
                                                n_share_experts_fusion, routed_scaling_factor);                \
   } while (0)
 
-template <
-    typename T,
-    int VPT,
-    int NUM_EXPERTS,
-    int THREADS_PER_ROW,
-    int ROWS_PER_WARP,
-    int ROWS_PER_CTA,
-    int WARPS_PER_CTA>
-__global__ void moe_fused_gate_kernel(
-    void* input,
-    void* bias,
-    float* output_ptr,
-    int32_t* indices_ptr,
-    int64_t num_rows,
-    int64_t topk_group,
-    int64_t topk,
-    int64_t n_share_experts_fusion,
-    float routed_scaling_factor) {
+template <typename T, int VPT, int NUM_EXPERTS, int THREADS_PER_ROW, int ROWS_PER_WARP, int ROWS_PER_CTA,
+          int WARPS_PER_CTA>
+__global__ void moe_fused_gate_kernel(void* input, void* bias, float* output_ptr, int32_t* indices_ptr,
+                                      int64_t num_rows, int64_t topk_group, int64_t topk,
+                                      int64_t n_share_experts_fusion, float routed_scaling_factor) {
   KernelParams<VPT, NUM_EXPERTS, THREADS_PER_ROW, ROWS_PER_WARP, ROWS_PER_CTA, WARPS_PER_CTA> params;
-  moe_fused_gate_impl<float, T, float>(
-      input,
-      bias,
-      output_ptr,
-      indices_ptr,
-      num_rows,
-      topk_group,
-      topk,
-      n_share_experts_fusion,
-      routed_scaling_factor,
-      params);
+  moe_fused_gate_impl<float, T, float>(input, bias, output_ptr, indices_ptr, num_rows, topk_group, topk,
+                                       n_share_experts_fusion, routed_scaling_factor, params);
 }
-
 
 template <typename T>
 __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* e_bias, float routed_scaling_factor,
@@ -561,9 +532,9 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
   __syncthreads();
 
   // NOTE(karlluo): for original py code: group_scores = scores.view(num_token, num_expert_group, -1).max(dim=-1).values
-  // NOTE(rockcao): But here refer to https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/modeling_deepseek.py#L441,
-  // we using scores.view(num_token, num_expert_group, -1).topk(2, -1).sum(-1)
-  // [num_token, num_expert_group] get each expert group's max val
+  // NOTE(rockcao): But here refer to
+  // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/modeling_deepseek.py#L441, we using scores.view(num_token,
+  // num_expert_group, -1).topk(2, -1).sum(-1) [num_token, num_expert_group] get each expert group's max val
   // TODO(karlluo): optimized with shuffle/ballot instruction
   if (threadIdx.x % experts_per_group == 0) {
     float group_max_val_1 = -INFINITY;
@@ -598,7 +569,7 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
       break;
     }
   }
-  if (!is_selected_group){
+  if (!is_selected_group) {
     return;
   }
   __syncthreads();
@@ -609,7 +580,8 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
     for (int topk_g_idx = 0; topk_g_idx < topk_group; ++topk_g_idx) {
       if (group_idx == group_indices[topk_g_idx]) {
         GetTopKIndices<kMaxCandidateExpertNum>(static_cast<float*>(buf + num_experts + group_idx * experts_per_group),
-                           group_topk_index + topk_g_idx * topk, experts_per_group, topk, threadIdx.x);
+                                               group_topk_index + topk_g_idx * topk, experts_per_group, topk,
+                                               threadIdx.x);
       }
     }
   }
@@ -617,9 +589,9 @@ __global__ void FusedDSV3GroupedTopkKernel(const T* gating_output, const float* 
 
   // NOTE(rockcao): select topk expert from local topk experts
   bool is_working_thread = (threadIdx.x == group_indices[0] * experts_per_group);
-  if (is_working_thread ) {
-    GetTopKIndices<kMaxCandidateExpertNum>(static_cast<float*>(buf + num_experts), topk_ids + blockIdx.x * topk, topk_group * topk, topk,
-    group_topk_index);
+  if (is_working_thread) {
+    GetTopKIndices<kMaxCandidateExpertNum>(static_cast<float*>(buf + num_experts), topk_ids + blockIdx.x * topk,
+                                           topk_group * topk, topk, group_topk_index);
   }
   __syncthreads();
 
@@ -660,11 +632,12 @@ void DeepSeekV3GroupedTopkCudaKernel(const T* gating_output, const float* e_bias
   //     topk_group * sizeof(int32_t) for group_idx
   //     topk_group * topk * sizeof(int32_t) for topk_id_in_group
 
-  size_t each_token_shm_buf_size = (2 * num_experts + num_expert_group) * sizeof(float) +
-                                   topk_group * sizeof(int32_t) + topk_group * topk * sizeof(int32_t);
+  size_t each_token_shm_buf_size = (2 * num_experts + num_expert_group) * sizeof(float) + topk_group * sizeof(int32_t) +
+                                   topk_group * topk * sizeof(int32_t);
 
   FusedDSV3GroupedTopkKernel<T><<<grid_size, block_size, each_token_shm_buf_size, stream>>>(
-      gating_output, e_bias, routed_scaling_factor, topk_weights, topk_ids, num_expert_group, experts_per_group, topk_group, topk);
+      gating_output, e_bias, routed_scaling_factor, topk_weights, topk_ids, num_expert_group, experts_per_group,
+      topk_group, topk);
 }
 
 // Wrapper function for external calls
@@ -686,8 +659,8 @@ void InvokeDeepSeekV3GroupedTopk(void* gating_output, void* e_bias, float routed
   } else {
     DeepSeekV3GroupedTopkCudaKernel<T>(static_cast<const T*>(gating_output), static_cast<const float*>(e_bias),
                                        routed_scaling_factor, static_cast<float*>(topk_weights),
-                                       static_cast<int32_t*>(topk_ids), tokens_num, num_experts, topk,
-                                       num_expert_group, topk_group, stream);
+                                       static_cast<int32_t*>(topk_ids), tokens_num, num_experts, topk, num_expert_group,
+                                       topk_group, stream);
   }
 }
 

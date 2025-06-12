@@ -12,7 +12,7 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 - Efficient management of attention key and value memory with [PagedAttention](https://arxiv.org/abs/2309.06180)
 - Detailed optimization of task-scheduling and memory-uitlization for dynamic batching 
 - (Experimental) Prefix caching support
-- Sufficient testing has been conducted on GPU/NPU cards such as A10, A100, L20, L40, 910B2C etc
+- Sufficient testing has been conducted on GPU/NPU cards such as A10, A100, L20, L40, H20, 910B2C etc
 
 **Flexibility and easy to use:**
 
@@ -28,7 +28,6 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 - Support NVIDIA GPUs and Huawei Ascend NPU
 
-  
 
 **KsanaLLM seamlessly supports many Hugging Face models, including the below models that have been verified:**
 
@@ -36,10 +35,11 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 - Baichuan1 7B/13B & Baichuan2 7B/13B
 - Qwen 7B/14B & QWen1.5 7B/14B/72B/110B Qwen-VL
 - Yi1.5-34B 
+- DeepSeek V3/R1
 
 **Supported Hardware**
 
- - Nvidia GPUs: A10, A100, L40, L20
+ - Nvidia GPUs: A10, A100, L40, L20, H20
  - Huawei Ascend NPUs: 910B2C
 
 ## Usage
@@ -50,10 +50,19 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 ```bash
 # need install nvidia-docker from https://github.com/NVIDIA/nvidia-container-toolkit
-sudo nvidia-docker run -itd --network host --privileged \
-    nvcr.io/nvidia/pytorch:24.03-py3 bash
-# for download huggingface model
-apt update && apt install git-lfs -y
+cd docker
+nvidia-docker build -f Dockerfile.gpu -t ksanallm-gpu .
+nvidia-docker run \
+    -u root \
+    -itd --privileged \
+    --shm-size=50g \
+    --network host \
+    --cap-add=SYS_ADMIN \
+    --cap-add=SYS_PTRACE \
+    ksanallm-gpu bash
+
+# goto KsanaLLM root directory 
+pip install -r requirements.txt
 ```
 
 #### 1.2 For Huawei Ascend NPU
@@ -66,7 +75,7 @@ apt update && apt install git-lfs -y
 
 ```bash
 cd docker
-docker build -f Dockerfile.npu -t ksana-npu .
+docker build -f Dockerfile.npu -t ksanallm-npu .
 docker run \
     -u root \
     -itd --privileged \
@@ -86,7 +95,7 @@ docker run \
     -v /var/log/npu/:/usr/slog \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /etc/ascend_install.info:/etc/ascend_install.info \
-    ksana-npu bash
+    ksanallm-npu bash
 
 # install Ascend-cann-toolkit, Ascend-cann-nnal from https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/softwareinst/instg/instg_0000.html?Mode=PmIns&OS=Ubuntu&Software=cannToolKit
 # download torch_npu-2.1.0.post6-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl from https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/softwareinst/instg/instg_0000.html?Mode=PmIns&OS=Ubuntu&Software=cannToolKit

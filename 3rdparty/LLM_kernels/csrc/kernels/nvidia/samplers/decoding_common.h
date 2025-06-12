@@ -1,6 +1,6 @@
 /*
  * Adapted from
- * https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/decodingCommon.h
+ * https://github.com/NVIDIA/TensorRT-LLM/blob/main/cpp/tensorrt_llm/kernels/decoding_common.h
  * Copyright (c) 2024, Tencent Inc.
  * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
  *
@@ -19,8 +19,9 @@
 
 #pragma once
 
-#include <curand_kernel.h>
 #include <cstdint>
+
+#include <curand_kernel.h>
 
 namespace tensorrt_llm {
 namespace kernels {
@@ -89,63 +90,53 @@ static_assert(FinishedState::finishedEOS().isFinishedEOS());
 static_assert(FinishedState::finishedStopWords().isFinishedStopWords());
 static_assert(FinishedState::finishedMaxLength().isFinishedMaxLength());
 
-//! \brief Initialize batchSize curand states with given seed.
+//! \brief Initialize batch_size curand states with given seed.
 //!
-//! \param state output buffer [maxBatchSize]. Curand states to be initialized
-//! \param batchSlots input buffer[batchSize], optional. Indices of rows of data in memory pool
-//! \param batchSize number of states to initialize
-//! \param randomSeed seed to initialize states
+//! \param state output buffer [max_batch_size]. Curand states to be initialized
+//! \param batch_slots input buffer[batch_size], optional. Indices of rows of data in memory pool
+//! \param batch_size number of states to initialize
+//! \param random_seed seed to initialize states
 //! \param stream stream
-void invokeCurandInitialize(curandState_t* state, const int* batchSlots, const size_t batchSize, uint64_t randomSeed,
+void InvokeCurandInitialize(curandState_t* state, const int* batch_slots, const size_t batch_size, uint64_t random_seed,
                             cudaStream_t stream);
 
-//! \brief Initialize batchSize curand states with given seed per request.
+//! \brief Initialize batch_size curand states with given seed per request.
 //!
-//! \param state output buffer [maxBatchSize] of curand states to be initialized
-//! \param batchSlots input buffer[batchSize], optional. Indices of rows of data in memory pool
-//! \param batchSize number of states to initialize
-//! \param randomSeeds input buffer [maxBatchSize] with seeds
+//! \param state output buffer [max_batch_size] of curand states to be initialized
+//! \param batch_slots input buffer[batch_size], optional. Indices of rows of data in memory pool
+//! \param batch_size number of states to initialize
+//! \param random_seeds input buffer [max_batch_size] with seeds
 //! \param stream stream
-void invokeCurandBatchInitialize(curandState_t* states, const int* batchSlots, const size_t batchSize,
-                                 const uint64_t* randomSeeds, cudaStream_t stream);
+void InvokeCurandBatchInitialize(curandState_t* states, const int* batch_slots, const size_t batch_size,
+                                 const uint64_t* random_seeds, cudaStream_t stream);
 
 //! \brief Applies mask, adds bias to logits and computes softmax values.
-//! Sets -MAX_FLT value for tokens in range [vocabSize; vocabSizePadded) to prevent them from being chosen.
+//! Sets -MAX_FLT value for tokens in range [vocab_size; vocab_size_padded) to prevent them from being chosen.
 //! If request finished the generation, sets MAX_FLT to endId token and -MAX_FLT to all other tokens forcing to choose
 //! endId token. Otherwise, adds bias per token if bias pointer is not nullptr.
 //!
-//! \param logits input/output buffer [maxBatchSize, vocabSize]. Logits to be modified by mask and bias.
-//! If nullptr, logitsPtrs has to be provided.
-//! \param logitsPtrs input/output buffer [maxBatchSize][vocabSize]. Vector of pointers to the logits.
+//! \param logits input/output buffer [max_batch_size, vocab_size]. Logits to be modified by mask and bias.
+//! If nullptr, logits_ptrs has to be provided.
+//! \param logits_ptrs input/output buffer [max_batch_size][vocab_size]. Vector of pointers to the logits.
 //! If nullptr, logits has to be provided.
 //! \param temperatures
 //! Can be the same pointer as logits
-//! \param bias input buffer [vocabSize]. Bias to logit per token. Ignored if nullptr
-//! \param endIds input buffer [maxBatchSize]. EOS token ids per request
-//! \param finished input buffer [maxBatchSize] with flags set to true if request has finished the generation
-//! \param batchSlots input buffer[batchSize], optional. Indices of rows of data in memory pool
-//! \param batchSize current batch size
-//! \param maxBatchSize max batch size
-//! \param beamWidth beam width
-//! \param vocabSize unpadded vocab size
-//! \param vocabSizePadded padded vocab size
-//! \param skipSoftMax flag to skip softmax computation
-//! \param batchSlotsLogits flag to use batchSlot as index for logits and probs
+//! \param bias input buffer [vocab_size]. Bias to logit per token. Ignored if nullptr
+//! \param end_ids input buffer [max_batch_size]. EOS token ids per request
+//! \param finished input buffer [max_batch_size] with flags set to true if request has finished the generation
+//! \param batch_slots input buffer[batch_size], optional. Indices of rows of data in memory pool
+//! \param batch_size current batch size
+//! \param max_batch_size max batch size
+//! \param beam_width beam width
+//! \param vocab_size unpadded vocab size
+//! \param vocab_size_padded padded vocab size
+//! \param skip_soft_max flag to skip softmax computation
+//! \param batch_slots_logits flag to use batchSlot as index for logits and probs
 //! \param stream stream
 template <typename T>
-void invokeAddBiasSoftMax(T* logits, T** logitsPtrs, T* temperatures, T const* bias, int32_t const* endIds,
-                          FinishedState const* finished, int32_t const* batchSlots, int32_t batchSize,
-                          int32_t maxBatchSize, int32_t beamWidth, int32_t vocabSize, int32_t vocabSizePadded,
-                          bool skipSoftMax, bool batchSlotsLogits, cudaStream_t stream);
-
-//! \brief Distributes values located in src to dst according to the indieces from batchSlots
-//!
-//! \param src input buffer [batchSize].
-//! \param dst output buffer [maxBatchSize].
-//! \param batchSlots input buffer [batchSize], optional. Indices of rows of data in memory pool
-//! \param batchSize batch size
-//! \param stream stream
-template <typename T>
-void invokeScatterDecodingParams(T const* src, T* dst, int const* batchSlots, int batchSize, cudaStream_t stream);
+void InvokeAddBiasSoftMax(T* logits, T** logits_ptrs, T* temperatures, T const* bias, int32_t const* end_ids,
+                          FinishedState const* finished, int32_t const* batch_slots, int32_t batch_size,
+                          int32_t max_batch_size, int32_t beam_width, int32_t vocab_size, int32_t vocab_size_padded,
+                          bool skip_soft_max, bool batch_slots_logits, cudaStream_t stream);
 }  // namespace kernels
 }  // namespace tensorrt_llm

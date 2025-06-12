@@ -5,7 +5,7 @@
 #ifdef ENABLE_CUDA
 #  include <curand_kernel.h>
 #  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/copy_elements.cuh"
-#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/decodingCommon.h"
+#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/decoding_common.h"
 #  include "ksana_llm/kernels/nvidia/kernel_wrapper.h"
 #endif
 
@@ -414,7 +414,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
   // Apply softmax on logits.
   if (sampling_device_parameter.logits_softmax) {
 #ifdef ENABLE_CUDA
-    CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invokeAddBiasSoftMax<float>(
+    CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::InvokeAddBiasSoftMax<float>(
         device_logits, nullptr, sampling_device_parameter.device_temperatures, nullptr, nullptr, nullptr, nullptr,
         sampling_device_parameter.bs, 0, 1, sampling_device_parameter.vocab_size_padded,
         sampling_device_parameter.vocab_size_padded, false, true, stream.Get()));

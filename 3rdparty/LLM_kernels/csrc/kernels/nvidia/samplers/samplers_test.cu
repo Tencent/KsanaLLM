@@ -8,7 +8,7 @@
 
 #include "csrc/kernels/nvidia/samplers/greedy.h"
 #include "csrc/kernels/nvidia/samplers/repetition_penalty.h"
-#include "csrc/kernels/nvidia/samplers/samplingTopKKernels.h"
+#include "csrc/kernels/nvidia/samplers/sampling_topk_kernels.h"
 #include "tests/kernels/nvidia/utils/testsuit_base.h"
 
 namespace llm_kernels {
@@ -190,7 +190,7 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeTopKSampling) {
   BufferMeta randomSeeds = CreateBuffer<uint64_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size)});
   curandState_t* d_state;
   cudaMalloc(&d_state, batch_size * sizeof(curandState_t));
-  tensorrt_llm::kernels::invokeCurandBatchInitialize(d_state, nullptr, batch_size,
+  tensorrt_llm::kernels::InvokeCurandBatchInitialize(d_state, nullptr, batch_size,
                                                      static_cast<uint64_t*>(randomSeeds.data_ptr), 0);
   float topP = 1;  // Set the top P value
 
@@ -205,12 +205,12 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeTopKSampling) {
   }
   BufferMeta d_ids = CopyToDevice<uintptr_t>(ids);
 
-  tensorrt_llm::kernels::invokeBatchTopKSampling(
+  tensorrt_llm::kernels::invoke_batch_topk_sampling(
       workspace, workspaceSize, static_cast<float*>(logProbs.data_ptr), reinterpret_cast<int**>(d_ids.data_ptr),
       nullptr, nullptr, nullptr, nullptr, nullptr, d_state, maxTopK, static_cast<int*>(d_topKs.data_ptr), topP, nullptr,
       vocab_size, nullptr, nullptr, 0, batch_size, 0, nullptr, normalizeLogProbs, logitsHasProbs);
   cudaMalloc(&workspace, workspaceSize);
-  tensorrt_llm::kernels::invokeBatchTopKSampling(
+  tensorrt_llm::kernels::invoke_batch_topk_sampling(
       workspace, workspaceSize, static_cast<float*>(logProbs.data_ptr), reinterpret_cast<int**>(d_ids.data_ptr),
       nullptr, nullptr, nullptr, nullptr, nullptr, d_state, maxTopK, static_cast<int*>(d_topKs.data_ptr), topP, nullptr,
       vocab_size, nullptr, nullptr, 0, batch_size, 0, nullptr, normalizeLogProbs, logitsHasProbs);
@@ -249,7 +249,7 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeTopKTopPSampling) {
   BufferMeta randomSeeds = CreateBuffer<uint64_t>(MemoryType::MEMORY_GPU, {static_cast<size_t>(batch_size)});
   curandState_t* d_state;
   cudaMalloc(&d_state, batch_size * sizeof(curandState_t));
-  tensorrt_llm::kernels::invokeCurandBatchInitialize(d_state, nullptr, batch_size,
+  tensorrt_llm::kernels::InvokeCurandBatchInitialize(d_state, nullptr, batch_size,
                                                      static_cast<uint64_t*>(randomSeeds.data_ptr), 0);
 
   bool normalizeLogProbs = false;  // Set whether to normalize log probabilities
@@ -273,18 +273,18 @@ TEST_F(LlamaNvidiaSamplersTestSuit, InvokeTopKTopPSampling) {
   BufferMeta d_temperatures = CopyToDevice<float>(temperatures);
   BufferMeta d_topKs = CopyToDevice<int32_t>(topKs);
   BufferMeta d_topPs = CopyToDevice<int32_t>(topPs);
-  tensorrt_llm::kernels::invokeAddBiasSoftMax<float>(static_cast<float*>(logProbs.data_ptr), nullptr,
+  tensorrt_llm::kernels::InvokeAddBiasSoftMax<float>(static_cast<float*>(logProbs.data_ptr), nullptr,
                                                      static_cast<float*>(d_temperatures.data_ptr), nullptr, nullptr,
                                                      nullptr, static_cast<int32_t*>(d_batch_slots.data_ptr), batch_size,
                                                      0, 1, vocab_size, vocab_size, false, false, nullptr);
 
-  tensorrt_llm::kernels::invokeBatchTopKSampling(
+  tensorrt_llm::kernels::invoke_batch_topk_sampling(
       workspace, workspaceSize, static_cast<float*>(logProbs.data_ptr), reinterpret_cast<int**>(d_ids.data_ptr),
       nullptr, nullptr, nullptr, nullptr, nullptr, d_state, maxTopK, static_cast<int*>(d_topKs.data_ptr), 1.0,
       static_cast<float*>(d_topPs.data_ptr), vocab_size, nullptr, static_cast<int32_t*>(d_batch_slots.data_ptr), 0,
       batch_size, 0, nullptr, normalizeLogProbs, logitsHasProbs);
   cudaMalloc(&workspace, workspaceSize);
-  tensorrt_llm::kernels::invokeBatchTopKSampling(
+  tensorrt_llm::kernels::invoke_batch_topk_sampling(
       workspace, workspaceSize, static_cast<float*>(logProbs.data_ptr), reinterpret_cast<int**>(d_ids.data_ptr),
       nullptr, nullptr, nullptr, nullptr, nullptr, d_state, maxTopK, static_cast<int*>(d_topKs.data_ptr), 1.0,
       static_cast<float*>(d_topPs.data_ptr), vocab_size, nullptr, static_cast<int32_t*>(d_batch_slots.data_ptr), 0,

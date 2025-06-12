@@ -19,14 +19,14 @@ if(WITH_CUDA)
     ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/nvidia/nccl_data_channel_test.cpp)
 
   message(STATUS "nccl_data_channel_test_SRCS: ${nccl_data_channel_test_SRCS}")
-  cpp_test(distributed_nccl_data_channel_test SRCS ${nccl_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
+  cpp_test(distributed_nccl_data_channel_test SRCS ${nccl_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
 
   # expert_parallel_nccl_data_channel_test
   file(GLOB_RECURSE expert_parallel_nccl_data_channel_test_SRCS
     ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/nvidia/expert_parallel_nccl_data_channel_test.cpp)
 
   message(STATUS "expert_parallel_nccl_data_channel_test_SRCS: ${expert_parallel_nccl_data_channel_test_SRCS}")
-  cpp_test(expert_parallel_nccl_data_channel_test SRCS ${expert_parallel_nccl_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY} ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
+  cpp_test(expert_parallel_nccl_data_channel_test SRCS ${expert_parallel_nccl_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
 endif()
 
 if(WITH_ACL)
@@ -45,21 +45,21 @@ file(GLOB_RECURSE raw_socket_test_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/raw_socket_test.cpp)
 
 message(STATUS "raw_socket_test_SRCS: ${raw_socket_test_SRCS}")
-cpp_test(distributed_raw_socket_test SRCS ${raw_socket_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+cpp_test(distributed_raw_socket_test SRCS ${raw_socket_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
 # control_channel_test
 file(GLOB_RECURSE control_channel_test_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/control_channel_test.cpp)
 
 message(STATUS "control_channel_test_SRCS: ${control_channel_test_SRCS}")
-cpp_test(distributed_control_channel_test SRCS ${control_channel_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+cpp_test(distributed_control_channel_test SRCS ${control_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
 # expert_parallel_control_channel_test
 file(GLOB_RECURSE expert_parallel_control_channel_test_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/expert_parallel_control_channel_test.cpp)
 
 message(STATUS "expert_parallel_control_channel_test_SRCS: ${expert_parallel_control_channel_test_SRCS}")
-cpp_test(expert_parallel_control_channel_test SRCS ${expert_parallel_control_channel_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+cpp_test(expert_parallel_control_channel_test SRCS ${expert_parallel_control_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
 
 
@@ -68,14 +68,14 @@ file(GLOB_RECURSE data_channel_test_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/data_channel_test.cpp)
 
 message(STATUS "data_channel_test_SRCS: ${data_channel_test_SRCS}")
-cpp_test(distributed_data_channel_test SRCS ${data_channel_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+cpp_test(distributed_data_channel_test SRCS ${data_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
 # expert_parallel_data_channel_test
 file(GLOB_RECURSE expert_parallel_data_channel_test_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/expert_parallel_data_channel_test.cpp)
 
 message(STATUS "expert_parallel_data_channel_test_SRCS: ${expert_parallel_data_channel_test_SRCS}")
-cpp_test(expert_parallel_data_channel_test SRCS ${expert_parallel_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+cpp_test(expert_parallel_data_channel_test SRCS ${expert_parallel_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
 # distributed_coordinator_test
 if(WITH_CUDA)
@@ -83,5 +83,5 @@ if(WITH_CUDA)
     ${PROJECT_SOURCE_DIR}/src/ksana_llm/distributed/distributed_coordinator_test.cpp)
 
   message(STATUS "distributed_coordinator_test_SRCS: ${distributed_coordinator_test_SRCS}")
-  cpp_test(distributed_coordinator_test SRCS ${distributed_coordinator_test_SRCS} DEPS utils runtime data_hub LIBS "${TORCH_LIBRARIES}" ${TORCH_PYTHON_LIBRARY})
+  cpp_test(distributed_coordinator_test SRCS ${distributed_coordinator_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 endif()

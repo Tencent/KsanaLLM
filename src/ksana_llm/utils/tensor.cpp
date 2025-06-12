@@ -690,4 +690,53 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
   fclose(f_ptr);
 }
 
+float CosineSimilarity(const Tensor& tensor_a, const Tensor& tensor_b) {
+  // Checks basic compatibility of two tensors
+  if (tensor_a.dtype != tensor_b.dtype) {
+    KLLM_THROW("Tensors must have the same data type for cosine similarity calculation");
+  }
+
+  if (tensor_a.GetElementNumber() != tensor_b.GetElementNumber()) {
+    KLLM_THROW("Tensors must have the same number of elements for cosine similarity calculation");
+  }
+
+  if (tensor_a.location != tensor_b.location) {
+    KLLM_THROW("Tensors must be on the same memory location for cosine similarity calculation");
+  }
+
+  size_t element_count = tensor_a.GetElementNumber();
+  if (element_count == 0) {
+    KLLM_THROW("Cannot calculate cosine similarity for empty tensors");
+  }
+
+  // Convert data to float32 for calculation
+  std::vector<float> data_a(element_count);
+  std::vector<float> data_b(element_count);
+
+  DataType dtype_impl = tensor_a.dtype;
+  CastToFloat32Cpu(tensor_a.GetPtr<void>(), element_count, dtype_impl, tensor_a.location, data_a.data());
+  CastToFloat32Cpu(tensor_b.GetPtr<void>(), element_count, dtype_impl, tensor_b.location, data_b.data());
+
+  double dot_product = 0.0;
+  double norm_a = 0.0;
+  double norm_b = 0.0;
+
+  for (size_t i = 0; i < element_count; ++i) {
+    dot_product += static_cast<double>(data_a[i]) * static_cast<double>(data_b[i]);
+    norm_a += static_cast<double>(data_a[i]) * static_cast<double>(data_a[i]);
+    norm_b += static_cast<double>(data_b[i]) * static_cast<double>(data_b[i]);
+  }
+
+  norm_a = std::sqrt(norm_a);
+  norm_b = std::sqrt(norm_b);
+
+  if (norm_a == 0.0 || norm_b == 0.0) {
+    KLLM_THROW("Cannot calculate cosine similarity with zero vectors");
+  }
+
+  float cosine_similarity = static_cast<float>(dot_product / (norm_a * norm_b));
+
+  return cosine_similarity;
+}
+
 }  // namespace ksana_llm

@@ -11,11 +11,11 @@ message(STATUS "torch_op_SRCS: ${torch_op_SRCS}")
 add_library(torch_serving SHARED ${torch_op_SRCS} ${host_stub_SRCS})
 
 if(WITH_CUDA OR WITH_TOPS)
-  target_link_libraries(torch_serving PRIVATE "${TORCH_LIBRARIES}" ksana_llm_libs)
+  target_link_libraries(torch_serving PRIVATE ${TORCH_LIBRARIES} ksana_llm_libs)
 endif()
 
 if(WITH_ACL)
-  target_link_libraries(torch_serving PRIVATE "${TORCH_LIBRARIES}" ksana_llm_libs layers kernels)
+  target_link_libraries(torch_serving PRIVATE ${TORCH_LIBRARIES} ksana_llm_libs layers kernels)
 endif()
 
 # for test

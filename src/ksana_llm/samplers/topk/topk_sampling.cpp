@@ -9,7 +9,7 @@
 #include "ksana_llm/utils/logger.h"
 
 #ifdef ENABLE_CUDA
-#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/samplingTopKKernels.h"
+#  include "3rdparty/LLM_kernels/csrc/kernels/nvidia/samplers/sampling_topk_kernels.h"
 #endif
 
 #include "ksana_llm/kernels/argmax.h"
@@ -19,7 +19,7 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
     : BaseSampling(max_batch_size, max_vocab_size) {
 #ifdef ENABLE_CUDA
   float* logits = nullptr;
-  CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invokeBatchTopKSampling(
+  CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invoke_batch_topk_sampling(
       nullptr, workspace_size_, logits, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1024, nullptr, 0,
       nullptr, static_cast<int>(max_vocab_size), nullptr, nullptr, nullptr, static_cast<int>(max_batch_size), 0,
       nullptr, false, false));
@@ -35,7 +35,7 @@ TopkSampling::TopkSampling(size_t max_batch_size, size_t max_vocab_size, RandSta
   Memcpy(workspace_ + workspace_size_, host_random_seeds.data(), sizeof(uint64_t) * max_batch_size,
          MEMCPY_HOST_TO_DEVICE);
 
-  CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invokeCurandBatchInitialize(
+  CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::InvokeCurandBatchInitialize(
       device_curandstates, nullptr, max_batch_size, static_cast<uint64_t*>(workspace_ + workspace_size_), 0));
 #elif defined(ENABLE_ACL)
   // TODO(karlluo): support topk > 1 and toppp
@@ -64,7 +64,7 @@ Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const Sa
 #endif
   } else {
 #ifdef ENABLE_CUDA
-    CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invokeBatchTopKSampling(
+    CUDA_CHECK_LAST_ERROR(tensorrt_llm::kernels::invoke_batch_topk_sampling(
         workspace_, workspace_size_, logits, sampling_device_parameter.device_output_tokens_ptrs, nullptr, nullptr,
         nullptr, nullptr, nullptr, sampling_device_parameter.device_curandstates, sampling_device_parameter.max_topK,
         sampling_device_parameter.device_topKs, 1.0, sampling_device_parameter.device_topPs,

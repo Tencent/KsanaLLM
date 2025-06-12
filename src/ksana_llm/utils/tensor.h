@@ -244,4 +244,7 @@ class Tensor {
 
 c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
 
+// Calculate cosine similarity between two tensors
+float CosineSimilarity(const Tensor& tensor_a, const Tensor& tensor_b);
+
 }  // namespace ksana_llm
