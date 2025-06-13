@@ -283,8 +283,8 @@ class KsanaLLMEngine:
         sampling_config.num_beams = _get_generation_value(
             generation_config, "num_beams", 1
         )
-        sampling_config.topk = _get_generation_value(generation_config, "topk", 1)
-        sampling_config.topp = _get_generation_value(generation_config, "topp", 1.0)
+        sampling_config.topk = _get_generation_value(generation_config, "top_k", 1)
+        sampling_config.topp = _get_generation_value(generation_config, "top_p", 1.0)
         sampling_config.temperature = _get_generation_value(
             generation_config, "temperature", 1.0
         )
