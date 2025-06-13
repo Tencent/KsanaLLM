@@ -21,4 +21,3 @@ include(external/libzmq)
 
 # import subprojects
 add_subdirectory(ksana_llm)
-add_subdirectory(endpoints_impl)

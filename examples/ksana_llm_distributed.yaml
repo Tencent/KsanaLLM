@@ -88,7 +88,7 @@ setting:
         container_name: "container_name_001"
         version: "1.1"
   # 服务端类型，支持python（默认）或自定义的rpc框架（如trpc/grpc）
-  # 自定义的rpc框架需要在src/endpoints_impl目录下实现服务代码，编译
+  # 自定义的rpc框架需要在src/ksana_llm/endpoints/wrapper 目录下实现服务代码，编译
   # 为共享库f"lib{endpoint_type}_endpoint.so"，由ksana_llm查找和启动
   endpoint_type: python
   # tokenizer配置

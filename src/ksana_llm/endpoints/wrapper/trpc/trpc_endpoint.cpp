@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "endpoints_impl/trpc/trpc_endpoint.h"
+#include "ksana_llm/endpoints/wrapper/trpc/trpc_endpoint.h"
 
 #include "ksana_llm/endpoints/local/local_endpoint.h"
 #include "ksana_llm/utils/optional_file.h"

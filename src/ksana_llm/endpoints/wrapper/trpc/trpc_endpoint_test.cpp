@@ -8,8 +8,8 @@
 #include <memory>
 #include <string>
 
-#include "endpoints_impl/trpc/trpc_endpoint.h"
 #include "ksana_llm/endpoints/endpoint_factory.h"
+#include "ksana_llm/endpoints/wrapper/trpc/trpc_endpoint.h"
 #include "ksana_llm/service/inference_engine.h"
 #include "ksana_llm/service/inference_server.h"
 #include "ksana_llm/utils/request_serial.h"

@@ -76,8 +76,8 @@ class BuildExt(build_ext_orig):
         extdir = pathlib.Path(self.get_ext_fullpath(ext.name))
         extdir.mkdir(parents=True, exist_ok=True)
 
-        # Collect all the implemented endpoints from the 'endpoints_impl' directory
-        endpoints_dir = cwd / "src" / "endpoints_impl"
+        # Collect all the implemented endpoints from the 'endpoints/warpper' directory
+        endpoints_dir = cwd / "src" / "ksana_llm" / "endpoints" / "wrapper"
         implemented_endpoints = [
             entry.name for entry in endpoints_dir.iterdir() if entry.is_dir()
         ]
@@ -165,7 +165,7 @@ class BuildExt(build_ext_orig):
 
         # Include endpoint libraries that are enabled
         for endpoint in implemented_endpoints:
-            if endpoint_status[endpoint] and endpoint != "triton_backend":
+            if endpoint_status[endpoint] and endpoint != "triton":
                 target_libs.append(f"lib{endpoint}_endpoint.so")
 
         # Copy libraries to both the local development directory and the package directory
@@ -195,9 +195,9 @@ class BuildExt(build_ext_orig):
         # Copy endpoint configuration files if they exist
         for endpoint in implemented_endpoints:
             if endpoint_status[endpoint]:
-                if endpoint == "triton_backend":
-                    # For 'triton_backend', copy the entire endpoint directory
-                    src_dir = cwd / "src" / "endpoints_impl" / endpoint
+                if endpoint == "triton":
+                    # For 'triton backend', copy the entire endpoint directory
+                    src_dir = cwd / "src" / "ksana_llm" / "endpoints" / "wrapper" / endpoint
                     dst_dir = extdir.parent / "ksana_llm" / "triton_backend"
                     shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
@@ -206,7 +206,7 @@ class BuildExt(build_ext_orig):
                     shutil.copyfile(src_conf, dst_conf)
                 else:
                     # For other endpoints, copy the 'rpc_config' directory
-                    src_dir = cwd / "src" / "endpoints_impl" / endpoint / "rpc_config"
+                    src_dir = cwd / "src" / "ksana_llm" / "endpoints" / "wrapper" / endpoint / "rpc_config"
                     dst_dir = extdir.parent / "ksana_llm" / "rpc_config"
                     shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
 
