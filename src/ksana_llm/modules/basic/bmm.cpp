@@ -29,11 +29,6 @@ Status Bmm<T>::Forward(const std::vector<Tensor>& input_tensors, std::vector<Ten
   auto qk_nope_head_dim = weight_.shape[1];
   KLLM_CHECK_WITH_INFO(input_tensors.size() >= 1, "should have one input tensor.");
 
-  if (input_tensors[0].shape[0] == heads_num_per_tp) {
-    STATUS_CHECK_RETURN(bmm_layer_->Forward({input_tensors[0], weight_}, output_tensors));
-    return Status();
-  }
-
   if (input_tensors.size() >= 3 && input_tensors[0].shape[1] == heads_num_per_tp &&
       input_tensors[0].shape[2] == qk_nope_head_dim) {
     // last two inputs are temp tensors
