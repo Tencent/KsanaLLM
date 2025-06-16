@@ -11,7 +11,8 @@
 - 使用极致优化的 CUDA kernels, 包括来自 [vLLM](https://github.com/vllm-project/vllm), [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM), [FastTransformer](https://github.com/NVIDIA/FasterTransformer), [SGLang](https://github.com/sgl-project/sglang), [LightLLM](https://github.com/ModelTC/lightllm) 等工作的高性能算子
 - 基于 [PagedAttention](https://arxiv.org/abs/2309.06180) 实现地对注意力机制中key和value的高效显存管理
 - 对任务调度和显存占用精细调优的动态batching
-- (实验版) 支持前缀缓存(Prefix caching)
+- 支持前缀缓存(Prefix caching)
+- 支持DeepSeek-MTP
 - 在A10, A100, L20, L40, H20, 910B2C等卡上做了较充分的验证测试
 
 **灵活易用:**
@@ -65,7 +66,20 @@ nvidia-docker run \
 pip install -r requirements.txt
 ```
 
-#### 1.2 华为昇腾 NPU
+#### 1.2 直接使用内部英伟达GPU镜像（H20）
+
+1. 内部镜像名称：
+
+```bash
+mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2
+```
+
+2. 容器创建：
+```bash
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+ ```
+
+#### 1.3 华为昇腾 NPU
 
 **请先安装Huawei Ascend NPU驱动和CANN：[驱动下载链接](https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/softwareinst/instg/instg_0000.html?Mode=PmIns&OS=Ubuntu&Software=cannToolKit)**
 
@@ -181,7 +195,7 @@ MASTER_HOST: 推理集群master结点的IP地址
 MASTER_PORT: 推理集群master管理端口
 
 
-下面已IP1和IP2，master节点部署在IP1，监听端口为port_1，演示双机执行的命令
+下面以IP1和IP2，master节点部署在IP1，监听端口为port_1，演示双机执行的命令
 ```bash
 # 在IP1上执行
 export WORLD_SIZE=2
@@ -207,6 +221,105 @@ python serving_server.py \
 
 备注：默认走NCCL通信，如果要强制走TCP通信，可以增加下面环境变量：
 export USE_TCP_DATA_CHANNEL=1
+
+#### 4.3 H20执行DeepSeek模型示例
+
+**建议**：使用1.2中的内部英伟达镜像
+
+##### 4.3.1 NVIDIA H20 编译
+
+```bash
+cmake -DSM=90a -DWITH_VLLM_FLASH_ATTN=ON -DCMAKE_BUILD_TYPE=Release ..  && make -j
+
+cd ${GIT_PROJECT_REPO_ROOT}/src/ksana_llm/python
+ln -s ${GIT_PROJECT_REPO_ROOT}/build/lib .
+```
+
+##### 4.3.2 双机16卡H20执行（以[DeepSeek-R1-0528模型](https://huggingface.co/deepseek-ai/DeepSeek-R1-0528)为例）
+并行策略：节点间使用流水线并行，节点内使用张量并行，以下为性能最优配置
+
+1. IP1节点（master节点）执行：
+```bash
+# 将IP1节点设置为master节点
+export WORLD_SIZE=2
+export NODE_RANK=0
+export MASTER_HOST=master_node_ip
+export MASTER_PORT=master_node_port
+# 最优环境变量配置
+export ENABLE_COMPRESSED_KV=2
+export ENABLE_FLASH_MLA=1
+export SELECT_ALL_REDUCE_BY_SIZE=1
+export PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync
+export USE_TCP_DATA_CHANNEL=1
+export MASTER_OFFLOAD_LAYER_NUM=0
+# 服务启动
+python serving_server.py \
+--config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_fp8_perf.yaml \
+--port service_port
+```
+
+2. IP2节点（work节点）执行：
+```bash
+# 将IP2节点设置为work节点
+export WORLD_SIZE=2
+export NODE_RANK=1
+export MASTER_HOST=master_node_ip
+export MASTER_PORT=master_node_port
+# 最优环境变量配置
+export ENABLE_COMPRESSED_KV=2
+export ENABLE_FLASH_MLA=1
+export SELECT_ALL_REDUCE_BY_SIZE=1
+export PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync
+export USE_TCP_DATA_CHANNEL=1
+# 服务启动
+python serving_server.py \
+--config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_fp8_perf.yaml \
+--port service_port
+```
+备注：当前版本若使用mutil-batch功能(deepseek_fp8_perf.yaml中的max_pp_batch_num=2)需在节点间使用TCP(export USE_TCP_DATA_CHANNEL=1)进行通信，后续会支持NCCL通信。
+
+3. 提升服务启动速度（可选）:
+
+如果你觉得服务启动过慢，可以通过配置以下环境变量生成cache模型，这样在下一次服务启动的时候会加载cache模型，加快服务启动。
+```bash
+export ENABLE_MODEL_CACHE=1
+export MODEL_CACHE_PATH=/xxx_cache_model_dir/
+```
+备注：生成cache模型和使用cache模型都需配置以上环境变量，且每个节点都需要配置。
+
+##### 4.3.3 单机8卡H20执行DeepSeek-R1-0528-GPTQ-int4模型
+
+```bash
+# 最优环境变量配置
+export ENABLE_COMPRESSED_KV=2
+export ENABLE_FLASH_MLA=1
+export SELECT_ALL_REDUCE_BY_SIZE=1
+export PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync
+#（可选）进一步提升性能，略有精度损失
+export EXPERIMENTAL_INT4_FP8_MOE=1
+# 服务启动
+python serving_server.py \
+--config_file ${GIT_PROJECT_REPO_ROOT}/examples/deepseek_int4_perf.yaml \
+--port service_port
+```
+备注：int4模型的服务启动也可以通过配置4.3.2中的生成cache模型的环境变量来加速
+
+##### 4.3.4 性能压测（通用）
+```bash
+python ${GIT_PROJECT_REPO_ROOT}/benchmarks/benchmark_throughput.py \
+--host master_node_ip \
+--port service_port \
+--prompt_num 512 \
+--input_csv xxx_dataset.csv \
+--stream \
+--backend ksana \
+--model_type deepseek_r1/deepseek_v3 \
+--mode async \
+--request_rate xx_qps \
+--output_csv output_res.csv \
+--perf_csv perf_res.csv
+# request_rate可以控制请求发送的速率，默认为"inf"(同时发送所有请求)
+```
 
 ### 5. 分发
 
