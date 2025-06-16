@@ -30,6 +30,19 @@ static constexpr size_t MAX_BLOCKS_NUM = 1024;
 static constexpr size_t DEFAULT_THREADS_NUM = 256;
 static constexpr size_t DEFAULT_WARP_THREADS_NUM = 32;
 
+__global__ void ConvertInt64ToIntKernel(const int64_t* input, int* output, size_t size) {
+  size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
+  if (idx < size) {
+    output[idx] = static_cast<int>(input[idx]);
+  }
+}
+
+void Int64ToInt(const int64_t* input, size_t input_length, int* output, cudaStream_t& stream) {
+  dim3 grid((input_length + DEFAULT_CUDA_BLOCK_THREADS_NUM - 1) / DEFAULT_CUDA_BLOCK_THREADS_NUM);
+  dim3 block(DEFAULT_CUDA_BLOCK_THREADS_NUM);
+  ConvertInt64ToIntKernel<<<grid, block, 0, stream>>>(input, output, input_length);
+}
+
 __global__ void ConvertFloatToHalfKernel(const float* input, half* output, size_t size) {
   size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
   if (idx < size) {

@@ -427,6 +427,12 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     tensor_parallel_size_ = static_cast<size_t>(device_size);
   }
 
+  if (attn_data_parallel_size_ > 1 && std::getenv("PYTORCH_CUDA_ALLOC_CONF") != nullptr) {
+    KLLM_THROW(
+        fmt::format("Set env PYTORCH_CUDA_ALLOC_CONF to backend:cudaMallocAsync while attn_data_parallel_size_ > 1 may "
+                    "cause libtorch blocked, please unset it."));
+  }
+
   if (tensor_parallel_size_ < attn_data_parallel_size_) {
     KLLM_THROW(
         fmt::format("Tensor Para Size(tensor_para_size) {} should >= Attention Data Para Size(attn_data_para_size) {}",

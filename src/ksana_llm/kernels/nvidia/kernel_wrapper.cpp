@@ -1658,8 +1658,26 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
 
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
   auto int_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt64);
-  torch::Tensor seqlen_tensor = torch::from_blob(seqlen, {batch + 1}, int_options);
-  torch::Tensor prefill_seq_q_tensor = torch::from_blob(seqlens_q_ptr, {batch + 1}, int_options);
+  auto int32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt32);
+
+  static thread_local void* seqlen_int32 = nullptr;
+  static thread_local void* seqlens_q_ptr_int32 = nullptr;
+  static thread_local void* without_prefix_offsets_int32 = nullptr;
+  if (seqlen_int32 == nullptr) {
+    BatchSchedulerConfig batch_scheduler_config;
+    Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
+
+    cudaMallocAsync(&seqlen_int32, batch_scheduler_config.max_batch_size * sizeof(int), stream);
+    cudaMallocAsync(&seqlens_q_ptr_int32, batch_scheduler_config.max_batch_size * sizeof(int), stream);
+    cudaMallocAsync(&without_prefix_offsets_int32, batch_scheduler_config.max_batch_size * sizeof(int), stream);
+  }
+  llm_kernels::nvidia::Int64ToInt(reinterpret_cast<const int64_t*>(seqlen), batch + 1,
+                                  reinterpret_cast<int*>(seqlen_int32), stream);
+  llm_kernels::nvidia::Int64ToInt(reinterpret_cast<const int64_t*>(seqlens_q_ptr), batch + 1,
+                                  reinterpret_cast<int*>(seqlens_q_ptr_int32), stream);
+
+  torch::Tensor seqlen_tensor = torch::from_blob(seqlen_int32, {batch + 1}, int32_options);
+  torch::Tensor prefill_seq_q_tensor = torch::from_blob(seqlens_q_ptr_int32, {batch + 1}, int32_options);
 
   // kv_b_proj升维矩阵乘
   // 1. kv_nope_proj
@@ -1962,20 +1980,21 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
           torch::from_blob(out, {total_tokens, num_heads, head_size}, options);
 
       c10::optional<at::Tensor> block_table = c10::nullopt;
-      mha_output = mha_varlen_fwd(q_tensor, prefix_k_tensor, prefix_v_tensor, prefix_out_tensor,
-                                  prefill_seq_q_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
-                                  block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f, attn_scale, false,
-                                  is_causal, -1, -1, 0.f, false, c10::nullopt);
+      mha_output = mha_varlen_fwd(q_tensor, prefix_k_tensor, prefix_v_tensor, prefix_out_tensor, prefill_seq_q_tensor,
+                                  seqlen_tensor, seqused_k, block_table, alibi_slopes_tensor, max_tokens, max_tokens,
+                                  0.f, attn_scale, false, is_causal, -1, -1, 0.f, false, c10::nullopt);
     } else {
       c10::optional<at::Tensor> block_table = c10::nullopt;  // batch_size x max_num_blocks_per_seq
       mha_output = mha_varlen_fwd(q_tmp_tensor, torch::reshape(k_tensor, {total_tokens, num_kv_heads, head_size}),
                                   torch::reshape(v_tensor, {total_tokens, num_kv_heads, head_size}), out_tensor,
-                                  seqlen_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
-                                  block_table, alibi_slopes_tensor, max_tokens, max_tokens, 0.f, attn_scale, false,
-                                  is_causal, -1, -1, 0.f, false, c10::nullopt);
+                                  seqlen_tensor, seqlen_tensor, seqused_k, block_table, alibi_slopes_tensor, max_tokens,
+                                  max_tokens, 0.f, attn_scale, false, is_causal, -1, -1, 0.f, false, c10::nullopt);
     }
   } else {
-    torch::Tensor seqlen_q_tensor = torch::from_blob(without_prefix_offsets, {batch + 1}, int_options);
+    llm_kernels::nvidia::Int64ToInt(reinterpret_cast<const int64_t*>(without_prefix_offsets), batch + 1,
+                                    reinterpret_cast<int*>(without_prefix_offsets_int32), stream);
+    torch::Tensor seqlen_q_tensor = torch::from_blob(without_prefix_offsets_int32, {batch + 1}, int32_options);
+
     auto cache_options = options;
     if (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2 ||
         KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
@@ -1990,10 +2009,9 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
     c10::optional<at::Tensor> block_table =
         torch::from_blob(block_table_ptr, {batch, max_blocks_per_seq}, int32_options);
 
-    mha_output = mha_varlen_fwd(q_tmp_tensor, k_cache_tensor, v_cache_tensor, out_tensor,
-                                seqlen_q_tensor.to(torch::kInt32), seqlen_tensor.to(torch::kInt32), seqused_k,
-                                block_table, alibi_slopes_tensor, max_forwarding_tokens, max_tokens, 0.f, attn_scale,
-                                false, is_causal, -1, -1, 0.f, false, c10::nullopt);
+    mha_output = mha_varlen_fwd(q_tmp_tensor, k_cache_tensor, v_cache_tensor, out_tensor, seqlen_q_tensor,
+                                seqlen_tensor, seqused_k, block_table, alibi_slopes_tensor, max_forwarding_tokens,
+                                max_tokens, 0.f, attn_scale, false, is_causal, -1, -1, 0.f, false, c10::nullopt);
   }
 #    else
   KLLM_THROW("Only support ENABLE_FLASH_ATTN_WITH_CACHE");
@@ -2004,7 +2022,8 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   KLLM_THROW("Only support ENABLE_FLASH_ATTN_MINOR_6 or ENABLE_FLASH_ATTN_MINOR_7");
 #  endif
   if (seqlenq_ngroups_swapped) {
-    KLLM_LOG_DEBUG << "To prevent a core dump when seqlenq_ngroups_swapped is True, set the output tensor to nullptr.";
+    KLLM_LOG_DEBUG << "To prevent a core dump when seqlenq_ngroups_swapped is True, "
+                      "set the output tensor to nullptr.";
     at::Tensor& out_data = mha_output[0];
     size_t total_size = out_data.numel() * out_data.element_size();
     CUDA_CHECK(cudaMemcpyAsync(hidden_buffer_0, out_data.data_ptr(), total_size, cudaMemcpyDeviceToDevice, stream));
@@ -2017,7 +2036,8 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
   //  当 v_tensor 被 pad 时调用, 取out_tensor 的 v_head_dim 大小
   size_t dst_pitch = v_head_dim * sizeof(SCALAR_T);
   size_t src_pitch = head_size * sizeof(SCALAR_T);
-  // Tensor(MEMORY_DEVICE, TYPE_FP16, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}
+  // Tensor(MEMORY_DEVICE, TYPE_FP16, {total_tokens, num_heads, qk_nope_head_dim +
+  // qk_rope_head_dim}
   CUDA_CHECK(cudaMemcpy2DAsync(hidden_buffer_0, dst_pitch, out, src_pitch, dst_pitch, total_tokens * num_heads,
                                cudaMemcpyDeviceToDevice, stream));
   torch::Tensor out_ttt = torch::from_blob(hidden_buffer_0, {total_tokens, num_heads, v_head_dim}, options);
@@ -2639,7 +2659,8 @@ MLA_ABSORB_WEIGHT(__nv_bfloat16);
 #undef MLA_ABSORB_WEIGHT
 
 // Adapted from
-// [vLLM Project] https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L923
+// [vLLM Project]
+// https://github.com/Chen-XiaoBing/vllm/blob/main/vllm/model_executor/layers/fused_moe/fused_moe.py#L923
 template <typename T>
 void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, int num_experts,
                        int topk, bool renormalize, int num_expert_group, int topk_group, std::string scoring_func,

@@ -54,5 +54,8 @@ void BFloat16ToFp8E4M3(const __nv_bfloat16* input, size_t input_length, __nv_fp8
 void Fp8E4M3ToBFloat16(const __nv_fp8_e4m3* input, size_t input_length, __nv_bfloat16* output, cudaStream_t stream);
 #endif
 
+// Int64 to int
+void Int64ToInt(const int64_t* input, size_t input_length, int* output, cudaStream_t& stream);
+
 }  // namespace nvidia
 }  // namespace llm_kernels
