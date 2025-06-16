@@ -98,6 +98,7 @@ include(ascend)
 include(flashinfer)
 
 if(WITH_CUDA)
+  include(fmt)
   include(yaml-cpp)
 endif()
 

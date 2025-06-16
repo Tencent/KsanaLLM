@@ -329,27 +329,48 @@ Status InferenceEngine::DoWarmupRun() {
     KLLM_LOG_DEBUG << "warmup is disabled";
     return Status();
   }
+  std::unordered_map<std::string, ModelConfig> model_configs;
+  Singleton<Environment>::GetInstance()->GetModelConfigs(model_configs);
+  if (model_configs.empty()) {
+    return Status(RET_INVALID_ARGUMENT, "No model config found for warmup run.");
+  }
+  size_t max_warmup_input_length = std::min(model_configs.begin()->second.max_token_num, (size_t)2048);
+  if (std::getenv("MAX_WARMUP_INPUT_LENGTH") != nullptr) {
+    max_warmup_input_length = std::stoi(std::getenv("MAX_WARMUP_INPUT_LENGTH"));
+  }
+  std::vector<int> warmup_input_lengths;
+  const size_t warmup_input_length_step = 64;
+  for (int i = warmup_input_length_step; i < max_warmup_input_length; i += warmup_input_length_step) {
+    warmup_input_lengths.push_back(i);
+  }
+
   pybind11::gil_scoped_release release;
   KLLM_LOG_INFO << "Start to do warmup run";
-  auto warmup_run_input = std::make_shared<KsanaPythonInput>();
-  // Prepare the warm up input.
-  warmup_run_input->input_tokens = std::vector<int>{2, 0};
-  // Warm up with one context and one decoding.
-  warmup_run_input->sampling_config.max_new_tokens = 2;
-  warmup_run_input->sampling_config.ignore_eos = true;
+  for (int input_length : warmup_input_lengths) {
+    auto warmup_run_input = std::make_shared<KsanaPythonInput>();
+    // Prepare the warm up input.
+    std::vector<int> input_tokens(input_length, 0);
+    for (int i = 0; i < input_length; ++i) {
+      input_tokens[i] = i % 100;  // Fill with some dummy tokens.
+    }
+    warmup_run_input->input_tokens = input_tokens;
+    // Warm up with one context and one decoding.
+    warmup_run_input->sampling_config.max_new_tokens = 2;
+    warmup_run_input->sampling_config.ignore_eos = true;
 
-  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
-  auto req = std::make_shared<Request>(warmup_run_input, req_ctx);
-  req->waiter = std::make_shared<Waiter>(1);
-  HandleRequest(req);
+    auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto req = std::make_shared<Request>(warmup_run_input, req_ctx);
+    req->waiter = std::make_shared<Waiter>(1);
+    HandleRequest(req);
 
-  // Wait the warm up.
-  req->waiter->Wait();
-
-  for (const auto &[output, req_logprobs, total_score] : req->output_group) {
-    KLLM_CHECK_WITH_INFO(req->input_tokens.size() < output.size(),
-                         "Ksana warmup run generate empty output tokens. Warmup inference run failed");
+    // Wait the warm up.
+    req->waiter->Wait();
+    for (const auto &[output, req_logprobs, total_score] : req->output_group) {
+      KLLM_CHECK_WITH_INFO(req->input_tokens.size() < output.size(),
+                           "Ksana warmup run generate empty output tokens. Warmup inference run failed");
+    }
   }
+
   KLLM_LOG_INFO << "End to do warmup run";
   pybind11::gil_scoped_acquire acquire;
   return Status();

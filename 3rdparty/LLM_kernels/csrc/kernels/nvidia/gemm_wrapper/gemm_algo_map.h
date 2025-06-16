@@ -84,7 +84,7 @@ struct DeepGEMMOpConfig {
   uint32_t m = 0;
   uint32_t n = 0;
   uint32_t k = 0;
-  uint32_t smem_size = 0;
+  uint64_t smem_size = 0;
   uint32_t num_sms = 0;
 };
 

@@ -183,14 +183,21 @@ class MatMulLayerFactory {
     // fp8 layer
     if (base_weight->GetModelWeights(weight_name).dtype == TYPE_FP8_E4M3) {
       if (model_config_.quant_config.method == QUANT_BLOCK_FP8_E4M3) {
-        // fp8_blockwise layer
         std::vector<std::any> fp8_blockwise_matmul_params;
-        // max_m_
-        fp8_blockwise_matmul_params.push_back(model_config_.max_step_token_num);
-        // weight is [n， k], k is shape[1],
-        fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));
+        fp8_blockwise_matmul_params.push_back(model_config_.max_step_token_num);  // m
+        // weight is [n， k]
+        fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[0]));  // n
+        fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));  // k
         // block_k size
         fp8_blockwise_matmul_params.push_back(model_config_.quant_config.weight_block_size[1]);
+        fp8_blockwise_matmul_params.push_back(model_config_.tensor_para_size);
+
+        // weight is [n， k], k is shape[1],
+        if (rank_ == 0) {
+          KLLM_LOG_INFO << fmt::format("rockcao weight_name: {}, weight_shape: {}", weight_name,
+                                       base_weight->GetModelWeights(weight_name).ToString());
+        }
+
         return CreateLayer(TYPE_FP8_E4M3, input_type, output_type, fp8_blockwise_matmul_params, QUANT_BLOCK_FP8_E4M3,
                            NONE_QUANT);
       } else {

@@ -3,11 +3,13 @@
 # Adapt from:
 # https://github.com/deepseek-ai/DeepGEMM/tree/9b0dad86407609fed7b9046f9e4f298f04b2f3d5/tests/test_core.py
 # ==============================================================================
-
+import argparse
 import random
 import torch
 import sys
 import os
+import glob
+import shutil
 import subprocess
 import yaml
 from typing import Tuple, Dict, Any, Optional
@@ -15,7 +17,6 @@ from typing import Tuple, Dict, Any, Optional
 from cuda_data_type_enum import CudaDataType
 
 is_deep_gemm_available = False
-
 try:
     import deep_gemm
     from deep_gemm import bench_kineto, get_col_major_tma_aligned_tensor, ceil_div
@@ -25,6 +26,32 @@ try:
     is_deep_gemm_available = True
 except ImportError as e:
     print(e, file=sys.stderr)
+
+
+def args_config():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--m',
+                        type=int,
+                        required=True,
+                        help='GEMM M dimension')
+    parser.add_argument('--n',
+                        type=int,
+                        required=True,
+                        help='GEMM N dimension')
+    parser.add_argument('--k',
+                        type=int,
+                        required=True,
+                        help='GEMM K dimension')
+    parser.add_argument('--kernel_saved_path',
+                        type=str,
+                        default="",
+                        help='Path to save the generated kernel files')
+    parser.add_argument('--tuner_device_id',
+                        type=int,
+                        default=0,
+                        help='the card id to run the tuner on, default is 0')
+    args = parser.parse_args()
+    return args
 
 
 def update_yaml_config(config_path: str, new_config: Dict[str, Any]) -> bool:
@@ -97,11 +124,22 @@ def construct_deep_gemm_fp8fp8bf16nt_input(m: int, k: int, n: int) -> \
     return x_fp8, y_fp8, out, ref_out
 
 
+def copy_files(src_dir: str, dst_dir: str):
+    if not os.path.exists(dst_dir):
+        os.makedirs(dst_dir)
+    for filename in os.listdir(src_dir):
+        file_path = os.path.join(src_dir, filename)
+        if os.path.isfile(file_path):
+            shutil.copy(file_path, dst_dir)
+
+
 # DeepGEMM kernel only support fp8 x fp8 => bf16
 def generate_deep_gemm_kernel(m: int, n: int, k: int, input_dtype: str,
                               output_dtype: str, op_type: int,
-                              config_path: str) -> str:
-    # update config to yaml
+                              config_path: str, kernel_saved_path: str = "",
+                              tuner_device_id: int = 0):
+    torch.cuda.set_device(tuner_device_id)
+
     original_kernel_conf = load_yaml_config(config_path)
     if original_kernel_conf is None:
         original_kernel_conf = {}
@@ -141,16 +179,16 @@ def generate_deep_gemm_kernel(m: int, n: int, k: int, input_dtype: str,
                 ('out', torch.bfloat16), ('m', int),
                 ('stream', torch.cuda.Stream), ('num_sms', int), ('smem_size',
                                                                   int))
-    block_m, block_n, num_stages, num_tma_multicast, smem_size = get_best_configs(
+
+    num_min_sms, block_m, block_n, num_stages, tma_multicast_config, smem_config = get_best_configs(
         m, n, k, 1, num_sms)
-    keys = {
-        'N': n,
-        'K': k,
-        'BLOCK_M': block_m,
-        'BLOCK_N': block_n,
-        'NUM_STAGES': num_stages,
-        'NUM_TMA_MULTICAST': num_tma_multicast
-    }
+    smem_size = smem_config[0]
+    keys = {'N': n, 'K': k, 'BLOCK_M': block_m, 'BLOCK_N': block_n,
+            'SWIZZLE_D_MODE': smem_config[1],
+            'BLOCK_N_PADDING': smem_config[2],
+            'NUM_STAGES': num_stages,
+            'NUM_TMA_MULTICAST': tma_multicast_config[0],
+            'IS_TMA_MULTICAST_ON_A': tma_multicast_config[1]}
     keys = {k: keys[k] for k in sorted(keys.keys())}
     signature = (name, f'{keys}')
     kernel_dir = jit_tuner.tuned[signature].path
@@ -180,9 +218,26 @@ def generate_deep_gemm_kernel(m: int, n: int, k: int, input_dtype: str,
             }]
         }],
     }
+    kernel_config = {
+        "m": m,
+        "n": n,
+        "k": k,
+        "smem_size": smem_size,
+        "num_sms": num_sms
+    }
+    with open(os.path.join(kernel_dir, "config.yaml"), 'w') as config_file:
+        yaml.dump(kernel_config, config_file, default_flow_style=False)
     # merge config
     merged_config = {**original_kernel_conf, **gemm_algo_config}
     with open(config_path, "w", encoding="utf-8") as _f:
         yaml.dump(merged_config, _f, allow_unicode=True, sort_keys=False)
+    if kernel_saved_path:
+        copy_files(kernel_dir, kernel_saved_path)
+    else:
+        print(f"Kernel saved to {kernel_dir}, please copy it to your desired location.")
 
-    return cubin_file_path
+
+if __name__ == "__main__":
+    args = args_config()
+    generate_deep_gemm_kernel(args.m, args.n, args.k, "fp8",
+                              "bf16", 4, "gemm_algo_map.yaml", args.kernel_saved_path, args.tuner_device_id)

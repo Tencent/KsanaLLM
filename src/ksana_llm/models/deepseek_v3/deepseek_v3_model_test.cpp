@@ -206,6 +206,11 @@ class DeepSeekV3Test : public testing::Test {
     EXPECT_TRUE(deepseek_v3->Forward(schedule_id, deepseek_v3_weight, forward_reqs, false).OK());
     Singleton<LayerProgressTracker>::GetInstance()->Cleanup();
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
+    // warmup
+    for (int i = 0; i < rounds; ++i) {
+      deepseek_v3->Forward(schedule_id, deepseek_v3_weight, multi_forward_reqs, false);
+    }
+    // test performance
     EventRecord(start, context->GetComputeStreams()[device_id]);
     for (int i = 0; i < rounds; ++i) {
       deepseek_v3->Forward(schedule_id, deepseek_v3_weight, multi_forward_reqs, false);
@@ -216,7 +221,7 @@ class DeepSeekV3Test : public testing::Test {
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
     if (model_config.quant_config.method == QUANT_BLOCK_FP8_E4M3) {
-      EXPECT_TRUE((milliseconds / rounds) < 25);
+      EXPECT_TRUE((milliseconds / rounds) < 20);
     }
 
     // Sampling

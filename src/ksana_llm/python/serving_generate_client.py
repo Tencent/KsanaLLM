@@ -70,6 +70,7 @@ if __name__ == "__main__":
             # },
             # Configure the sampling parameters
             "sampling_config": {
+                "num_return_sequences": 1,
                 "temperature": 0.0,  # temperature for sampling
                 "topk": 1,  # top-k sampling
                 "topp": 0.0,  # top-p sampling

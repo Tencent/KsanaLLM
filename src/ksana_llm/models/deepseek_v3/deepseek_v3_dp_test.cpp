@@ -99,9 +99,7 @@ class DeepSeekV3DPTest : public testing::Test {
   std::vector<std::shared_ptr<BaseWeight>> deepseek_v3_weight_dps;
 
   void LoadModel(std::filesystem::path &model_path) {
-    std::vector<std::thread> loader_threads;
     for (int device_id : {0, 1}) {
-      loader_threads.emplace_back([&, this, device_id]() {
         SetDevice(device_id);
 
         std::shared_ptr<BaseWeight> deepseek_v3_weight =
@@ -134,10 +132,6 @@ class DeepSeekV3DPTest : public testing::Test {
 
         deepseek_v3_dps.push_back(deepseek_v3);
         deepseek_v3_weight_dps.push_back(deepseek_v3_weight);
-      });
-    }
-    for (auto &thread : loader_threads) {
-      thread.join();
     }
   }
 

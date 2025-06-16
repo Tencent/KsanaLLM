@@ -142,7 +142,7 @@ if(GIT_FOUND)
       message(FATAL_ERROR "python setup.py develop under DeepGEMM failed with ${DEEPGEMM_INSTALL_RESULT}, please checkout DeepGEMM install problem")
     endif()
 
-    execute_process(COMMAND python setup.py install
+    execute_process(COMMAND pip install .
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/DeepGEMM
       RESULT_VARIABLE DEEPGEMM_INSTALL_RESULT)
 

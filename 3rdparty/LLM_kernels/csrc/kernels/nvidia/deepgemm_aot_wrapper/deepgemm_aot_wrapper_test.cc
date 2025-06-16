@@ -158,87 +158,69 @@ class DeepGEMMAOTWrapperTestSuit : public NvidiaTestSuitBase {
    */
   void TestDeepGEMMAOTWrapper() {
     // Test parameters for matrix dimensions
-    uint32_t m = 64;
+    uint32_t m = 16;
     uint32_t k = 7168;
-    uint32_t n = 2112;
-    uint32_t smem_size = 104800;
+    uint32_t n = 36864;
+    uint32_t smem_size = 158752;
     uint32_t num_sms = 78;
-
-    // Construct test data including inputs and reference output
-    auto result = construct(m, k, n);
-
-    // Extract elements from the nested tuple
-    auto x_tuple = std::get<0>(result);
-    auto y_tuple = std::get<1>(result);
-    auto out = std::get<2>(result);
-    auto ref_out = std::get<3>(result);
-
-    // Extract elements from the inner tuples
-    auto x_fp8 = std::get<0>(x_tuple);
-    auto x_scales_aligned = std::get<1>(x_tuple);
-    auto y_fp8 = std::get<0>(y_tuple);
-    auto y_scales = std::get<1>(y_tuple);
-
-    std::cout << "Test data constructed successfully." << std::endl;
-    std::cout << "x_fp8 shape: [" << x_fp8.sizes() << "]" << std::endl;
-    std::cout << "y_fp8 shape: [" << y_fp8.sizes() << "]" << std::endl;
-    std::cout << "out shape: [" << out.sizes() << "]" << std::endl;
-    std::cout << "ref_out shape: [" << ref_out.sizes() << "]" << std::endl;
 
     // Execute gemm_algo_config_generator.py script
     std::cout << "Generating GEMM algorithm configuration..." << std::endl;
+    DeepGEMMAOTWrapper deepgemm_aot_wrapper(m, n, k, /*need_generate_kernel*/ true,
+                                            /*tuner_device_id*/ 0);
 
-    // Construct the command with proper directory path
-    // The path is relative to the current working directory
-    std::string cmd =
-        "cd ../3rdparty/LLM_kernels/tools/search_best_gemm_algo && "
-        "python gemm_algo_config_generator.py "
-        "--input_file gemm_problem_space_template.csv "
-        "--output_file gemm_algo_map.yaml";
-    // Execute the command
-    int gen_status_code = std::system(cmd.c_str());
-    if (gen_status_code == 0) {
-      std::cout << "Successfully generated GEMM algorithm configuration." << std::endl;
-    } else {
-      std::cerr << "Failed to generate GEMM algorithm configuration. Error code: " << gen_status_code << std::endl;
-    }
+    std::vector<uint32_t> compute_ms({4, 8, 12, 16});
+    for (auto compute_m : compute_ms) {
+      // Construct test data including inputs and reference output
+      // uint32_t compute_m = 7;
+      auto result = construct(compute_m, k, n);
 
-    DeepGEMMOpConfig deepgemm_config{
-        "../3rdparty/LLM_kernels/tools/search_best_gemm_algo/cache/kernel.gemm_fp8_fp8_bf16_nt.e5d5e85a4ad1/kernel.so",
-        m,
-        n,
-        k,
-        smem_size,
-        num_sms};
-    DeepGEMMAOTWrapper deepgemm_aot_wrapper(deepgemm_config);
-    deepgemm_aot_wrapper.Forward(x_fp8.data_ptr(), x_scales_aligned.data_ptr(), y_fp8.data_ptr(), y_scales.data_ptr(),
-                                 out.data_ptr(), m, stream, num_sms, smem_size);
-    CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+      // Extract elements from the nested tuple
+      auto x_tuple = std::get<0>(result);
+      auto y_tuple = std::get<1>(result);
+      auto out = std::get<2>(result);
+      auto ref_out = std::get<3>(result);
 
-    // Calculate cosine similarity between out and ref_out
-    // Flatten tensors into vectors
-    auto out_flat = out.view(-1);
-    auto ref_out_flat = ref_out.view(-1);
-    
-    // Calculate dot product
-    auto dot_product = torch::sum(out_flat * ref_out_flat);
-    
-    // Calculate L2 norms
-    auto out_norm = torch::sqrt(torch::sum(out_flat * out_flat));
-    auto ref_out_norm = torch::sqrt(torch::sum(ref_out_flat * ref_out_flat));
-    
-    // Calculate cosine similarity
-    auto cosine_similarity = dot_product / (out_norm * ref_out_norm);
-    
-    // Calculate cosine similarity difference (compared to perfect match)
-    auto cosine_diff = 1.0 - cosine_similarity;
-    
-    std::cout << "Cosine similarity between out and ref_out: " << cosine_similarity.item<float>() << std::endl;
-    std::cout << "Cosine similarity difference: " << cosine_diff.item<float>() << std::endl;
-    
-    // Output warning if cosine similarity difference is too large
-    if (cosine_diff.item<float>() > 0.01) {
-        std::cout << "Warning: Large difference detected between output and reference!" << std::endl;
+      // Extract elements from the inner tuples
+      auto x_fp8 = std::get<0>(x_tuple);
+      auto x_scales_aligned = std::get<1>(x_tuple);
+      auto y_fp8 = std::get<0>(y_tuple);
+      auto y_scales = std::get<1>(y_tuple);
+
+      std::cout << "Test data constructed successfully." << std::endl;
+      std::cout << "x_fp8 shape: [" << x_fp8.sizes() << "]" << std::endl;
+      std::cout << "y_fp8 shape: [" << y_fp8.sizes() << "]" << std::endl;
+      std::cout << "out shape: [" << out.sizes() << "]" << std::endl;
+      std::cout << "ref_out shape: [" << ref_out.sizes() << "]" << std::endl;
+
+      deepgemm_aot_wrapper.Forward(x_fp8.data_ptr(), x_scales_aligned.data_ptr(), y_fp8.data_ptr(), y_scales.data_ptr(),
+                                   out.data_ptr(), compute_m, stream);
+      CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+      // Calculate cosine similarity between out and ref_out
+      // Flatten tensors into vectors
+      auto out_flat = out.view(-1);
+      auto ref_out_flat = ref_out.view(-1);
+
+      // Calculate dot product
+      auto dot_product = torch::sum(out_flat * ref_out_flat);
+
+      // Calculate L2 norms
+      auto out_norm = torch::sqrt(torch::sum(out_flat * out_flat));
+      auto ref_out_norm = torch::sqrt(torch::sum(ref_out_flat * ref_out_flat));
+
+      // Calculate cosine similarity
+      auto cosine_similarity = dot_product / (out_norm * ref_out_norm);
+
+      // Calculate cosine similarity difference (compared to perfect match)
+      auto cosine_diff = 1.0 - cosine_similarity;
+
+      std::cout << compute_m << "Cosine similarity between out and ref_out: " << cosine_similarity.item<float>()
+                << std::endl;
+      std::cout << compute_m << "Cosine similarity difference: " << cosine_diff.item<float>() << std::endl;
+
+      EXPECT_TRUE(cosine_diff.item<float>() < 0.01)
+          << "Cosine similarity difference is too large: " << cosine_diff.item<float>();
     }
   }
 };

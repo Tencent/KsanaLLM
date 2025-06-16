@@ -71,7 +71,7 @@ if __name__ == "__main__":
         # NOTE(karlluo): DeepGEMM only support Hopper, check first
         if deep_gemm_kernel_generator.is_deep_gemm_available:
             logging.info(f"Generating DeepGEMM on shape m,n,k = {m},{n},{k}")
-            kernel_ptx_file = deep_gemm_kernel_generator.generate_deep_gemm_kernel(
+            deep_gemm_kernel_generator.generate_deep_gemm_kernel(
                 m, n, k, input_dtype, output_dtype, op_type, args.output_file)
 
         if is_cublas_algo_searcher_avaliable and op_type == 0:

@@ -257,16 +257,16 @@ bool WeightInstance::TryToLoadWeightsFromCache() {
       return res;
     }));
   }
-  bool is_succss = true;
+  bool is_success = true;
   for (auto&& load_weight_task : load_weight_tasks) {
-    is_succss = is_succss && load_weight_task.get();
+    is_success = is_success && load_weight_task.get();
   }
   std::chrono::duration<double> elapsed = std::chrono::high_resolution_clock::now() - start_time;
   KLLM_LOG_INFO << fmt::format("load cache cost: {} seconds", elapsed.count());
-  if (is_succss) {
+  if (is_success) {
     KLLM_LOG_INFO << "Load model from cache successfully";
   }
-  return is_succss;
+  return is_success;
 }
 
 void WeightInstance::LoadWeights() {
