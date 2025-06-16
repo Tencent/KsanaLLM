@@ -1,5 +1,5 @@
 /*
- * Copyright 2024 Tencent Inc.  All rights reserved.
+ * Copyright 2025 Tencent Inc.  All rights reserved.
  */
 
 #include <random>
@@ -74,8 +74,8 @@ TEST_F(LlamaNvidiaFlashMlaTestSuit, FlashMlaKernelTest) {
   // detail see ApplyWorkspaceBuffer
   void* workspace = CreateFlashMlaTensor<float>({4096});
   constexpr int q_seq_len = 1;
-  InvokeFlashMla<half>(reinterpret_cast<half*>(q), reinterpret_cast<half*>(k_buffer), v_buffer, q_seq_len, sm_scale,
-                       req_to_token, b_seqlen, nullptr, nullptr, workspace, attn_out, batch, num_heads, kv_lora_rank,
+  InvokeFlashMla<half>(reinterpret_cast<half*>(q), reinterpret_cast<half*>(k_buffer), q_seq_len, sm_scale, req_to_token,
+                       b_seqlen, nullptr, nullptr, workspace, attn_out, batch, num_heads, kv_lora_rank,
                        qk_rope_head_dim, page_size, max_blocks_per_seq, 0, block_num, stream);
 }
 

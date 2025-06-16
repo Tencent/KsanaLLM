@@ -2474,7 +2474,7 @@ void InvokeAbsorbMlaPagedAttention(
     // Absorb has two versions
     if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
       llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
-          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, q_seq_len, attn_scale,
+          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), q_seq_len, attn_scale,
           block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, qkv_workspace /*workspace*/,
           hidden_buffer_0, batch, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
           kv_cache_block_num, stream);
@@ -2489,7 +2489,7 @@ void InvokeAbsorbMlaPagedAttention(
       InvokePermute<SCALAR_T>(output_ptr, hidden_buffer_0, {num_heads, total_tokens, v_head_dim}, {1, 0, 2}, stream);
     } else {
       llm_kernels::nvidia::InvokeFlashMla<SCALAR_T>(
-          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), k_cache_ptr, q_seq_len, attn_scale,
+          static_cast<SCALAR_T*>(q_tensor_ptr), static_cast<SCALAR_T*>(k_cache_ptr), q_seq_len, attn_scale,
           block_table_ptr, context_lens_ptr, tile_scheduler_metadata_ptr, num_splits_ptr, qkv_workspace /*workspace*/,
           hidden_buffer_0, batch, num_heads, kv_lora_rank, qk_rope_head_dim, block_size, max_blocks_per_seq, rank,
           kv_cache_block_num, stream);

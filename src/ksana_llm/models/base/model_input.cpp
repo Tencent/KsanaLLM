@@ -10,6 +10,7 @@
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#  include "csrc/kernels/nvidia/flash_mla/kernels/params.h"
 #endif
 
 #include "ksana_llm/profiler/profile_event.h"
