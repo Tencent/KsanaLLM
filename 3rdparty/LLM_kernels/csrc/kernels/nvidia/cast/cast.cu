@@ -30,10 +30,6 @@ static constexpr size_t MAX_BLOCKS_NUM = 1024;
 static constexpr size_t DEFAULT_THREADS_NUM = 256;
 static constexpr size_t DEFAULT_WARP_THREADS_NUM = 32;
 
-inline size_t CeilDivTwice(size_t input, size_t div1, size_t div2) {
-  return ((input + div1 - 1) / div1 + div2 - 1) / div2;
-}
-
 __global__ void ConvertFloatToHalfKernel(const float* input, half* output, size_t size) {
   size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
   if (idx < size) {
@@ -43,7 +39,7 @@ __global__ void ConvertFloatToHalfKernel(const float* input, half* output, size_
   }
 }
 
-void FloatToHalf(const float* input, size_t input_length, half* output, cudaStream_t& stream) {
+void FloatToHalf(const float* input, size_t input_length, half* output, cudaStream_t stream) {
   dim3 grid((input_length + DEFAULT_CUDA_BLOCK_THREADS_NUM - 1) / DEFAULT_CUDA_BLOCK_THREADS_NUM);
   dim3 block(DEFAULT_CUDA_BLOCK_THREADS_NUM);
   ConvertFloatToHalfKernel<<<grid, block, 0, stream>>>(input, output, input_length);
@@ -58,7 +54,7 @@ __global__ void ConvertFloatToBFloat16Kernel(const float* input, __nv_bfloat16* 
   }
 }
 
-void FloatToBFloat16(const float* input, size_t input_length, __nv_bfloat16* output, cudaStream_t& stream) {
+void FloatToBFloat16(const float* input, size_t input_length, __nv_bfloat16* output, cudaStream_t stream) {
   dim3 grid((input_length + DEFAULT_CUDA_BLOCK_THREADS_NUM - 1) / DEFAULT_CUDA_BLOCK_THREADS_NUM);
   dim3 block(DEFAULT_CUDA_BLOCK_THREADS_NUM);
   ConvertFloatToBFloat16Kernel<<<grid, block, 0, stream>>>(input, output, input_length);
@@ -79,7 +75,7 @@ __global__ void ConvertHalfToFloatKernel(const half* input, float* output, size_
   }
 }
 
-void HalfToFloat(const half* input, size_t input_length, float* output, cudaStream_t& stream, const size_t input_stride,
+void HalfToFloat(const half* input, size_t input_length, float* output, cudaStream_t stream, const size_t input_stride,
                  const size_t output_stride) {
   dim3 grid((input_length + DEFAULT_CUDA_BLOCK_THREADS_NUM - 1) / DEFAULT_CUDA_BLOCK_THREADS_NUM);
   dim3 block(DEFAULT_CUDA_BLOCK_THREADS_NUM);
@@ -101,7 +97,7 @@ __global__ void ConvertBFloat16ToFloatKernel(const __nv_bfloat16* input, float* 
   }
 }
 
-void BFloat16ToFloat(const __nv_bfloat16* input, size_t input_length, float* output, cudaStream_t& stream,
+void BFloat16ToFloat(const __nv_bfloat16* input, size_t input_length, float* output, cudaStream_t stream,
                      const size_t input_stride, const size_t output_stride) {
   dim3 grid((input_length + DEFAULT_CUDA_BLOCK_THREADS_NUM - 1) / DEFAULT_CUDA_BLOCK_THREADS_NUM);
   dim3 block(DEFAULT_CUDA_BLOCK_THREADS_NUM);
@@ -127,7 +123,7 @@ __global__ void ConvertHalfToBFloat16Kernel(half* input_output, size_t size) {
   }
 }
 
-void HalfToBFloat16(void* data_ptr, size_t input_length, cudaStream_t& stream) {
+void HalfToBFloat16(void* data_ptr, size_t input_length, cudaStream_t stream) {
   int block_size = (input_length < DEFAULT_THREADS_NUM) ? DEFAULT_WARP_THREADS_NUM : DEFAULT_THREADS_NUM;
   int grid_size = min((input_length + block_size - 1) / block_size, MAX_BLOCKS_NUM);
   grid_size = max(1, grid_size);
@@ -158,7 +154,7 @@ __global__ void ConvertBFloat16ToHalfKernel(__nv_bfloat16* input_output, size_t 
   }
 }
 
-void BFloat16ToHalf(void* data_ptr, size_t input_length, cudaStream_t& stream) {
+void BFloat16ToHalf(void* data_ptr, size_t input_length, cudaStream_t stream) {
   int block_size = (input_length < DEFAULT_THREADS_NUM) ? DEFAULT_WARP_THREADS_NUM : DEFAULT_THREADS_NUM;
   int grid_size = min((input_length + block_size - 1) / block_size, MAX_BLOCKS_NUM);
   grid_size = max(1, grid_size);
@@ -168,6 +164,80 @@ void BFloat16ToHalf(void* data_ptr, size_t input_length, cudaStream_t& stream) {
   ConvertBFloat16ToHalfKernel<<<grid, block, shared_mem_size, stream>>>(reinterpret_cast<__nv_bfloat16*>(data_ptr),
                                                                         input_length);
 }
+
+#if defined(ENABLE_FP8)
+__global__ void ConvertFloatToFp8E4M3Kernel(const float* input, __nv_fp8_e4m3* output, size_t num_elements) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    output[idx] = __nv_fp8_e4m3(input[idx]);
+  }
+}
+
+void FloatToFp8E4M3(const float* input, size_t input_length, __nv_fp8_e4m3* output, cudaStream_t stream) {
+  int num_blocks = (input_length + DEFAULT_THREADS_NUM - 1) / DEFAULT_THREADS_NUM;
+  ConvertFloatToFp8E4M3Kernel<<<num_blocks, DEFAULT_THREADS_NUM, 0, stream>>>(input, output, input_length);
+}
+
+__global__ void ConvertFp8E4M3toFloatKernel(const __nv_fp8_e4m3* input, float* output, size_t num_elements) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    output[idx] = float(input[idx]);
+  }
+}
+
+void Fp8E4M3ToFloat(const __nv_fp8_e4m3* input, size_t input_length, float* output, cudaStream_t stream) {
+  int num_blocks = (input_length + DEFAULT_THREADS_NUM - 1) / DEFAULT_THREADS_NUM;
+  ConvertFp8E4M3toFloatKernel<<<num_blocks, DEFAULT_THREADS_NUM, 0, stream>>>(input, output, input_length);
+}
+
+__global__ void ConvertHalfToFp8E4M3Kernel(const half* input, __nv_fp8_e4m3* output, size_t num_elements) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    output[idx] = __nv_fp8_e4m3(float(input[idx]));
+  }
+}
+
+void HalfToFp8E4M3(const half* input, size_t input_length, __nv_fp8_e4m3* output, cudaStream_t stream) {
+  int num_blocks = (input_length + DEFAULT_THREADS_NUM - 1) / DEFAULT_THREADS_NUM;
+  ConvertHalfToFp8E4M3Kernel<<<num_blocks, DEFAULT_THREADS_NUM, 0, stream>>>(input, output, input_length);
+}
+
+__global__ void ConvertFp8E4M3toHalfKernel(const __nv_fp8_e4m3* input, half* output, size_t num_elements) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    output[idx] = __float2half(float(input[idx]));
+  }
+}
+
+void Fp8E4M3ToHalf(const __nv_fp8_e4m3* input, size_t input_length, half* output, cudaStream_t stream) {
+  int num_blocks = (input_length + DEFAULT_THREADS_NUM - 1) / DEFAULT_THREADS_NUM;
+  ConvertFp8E4M3toHalfKernel<<<num_blocks, DEFAULT_THREADS_NUM, 0, stream>>>(input, output, input_length);
+}
+
+__global__ void ConvertBFloat16ToFp8E4M3Kernel(const __nv_bfloat16* input, __nv_fp8_e4m3* output, size_t num_elements) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    output[idx] = __nv_fp8_e4m3(float(input[idx]));
+  }
+}
+
+void BFloat16ToFp8E4M3(const __nv_bfloat16* input, size_t input_length, __nv_fp8_e4m3* output, cudaStream_t stream) {
+  int num_blocks = (input_length + DEFAULT_THREADS_NUM - 1) / DEFAULT_THREADS_NUM;
+  ConvertBFloat16ToFp8E4M3Kernel<<<num_blocks, DEFAULT_THREADS_NUM, 0, stream>>>(input, output, input_length);
+}
+
+__global__ void ConvertFp8E4M3toBFloat16Kernel(const __nv_fp8_e4m3* input, __nv_bfloat16* output, size_t num_elements) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    output[idx] = __float2bfloat16(float(input[idx]));
+  }
+}
+
+void Fp8E4M3ToBFloat16(const __nv_fp8_e4m3* input, size_t input_length, __nv_bfloat16* output, cudaStream_t stream) {
+  int num_blocks = (input_length + DEFAULT_THREADS_NUM - 1) / DEFAULT_THREADS_NUM;
+  ConvertFp8E4M3toBFloat16Kernel<<<num_blocks, DEFAULT_THREADS_NUM, 0, stream>>>(input, output, input_length);
+}
+#endif
 
 }  // namespace nvidia
 }  // namespace llm_kernels

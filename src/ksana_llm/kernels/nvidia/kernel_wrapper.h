@@ -107,8 +107,6 @@ torch::ScalarType GetTorchDataType();
 
 DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type);
 
-c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
-
 template <typename T, typename WT, typename OT>
 void GetMoeGemmWorkspaceSize(size_t token_num, size_t expert_num, size_t expert_hidden_size, size_t expert_inter_size,
                              size_t expert_topk, int tp_size, int rank, bool use_lora, size_t& ws_bytes);
@@ -380,7 +378,6 @@ void InvokePerTokenGroupQuantFp8E4m3(void* input, void* output_q, void* output_s
                                      float min_fp8 = -448.0, float max_fp8 = 448.0);
 
 template <typename T>
-void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n,
-                           cudaStream_t stream);
+void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n, cudaStream_t stream);
 
 }  // namespace ksana_llm

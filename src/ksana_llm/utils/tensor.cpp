@@ -3,8 +3,6 @@
 ==============================================================================*/
 #include "ksana_llm/utils/tensor.h"
 
-#include <torch/torch.h>
-
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -438,139 +436,19 @@ bool Tensor::Equal(const Tensor& other) const {
   return is_equal;
 }
 
-c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type) {
-  c10::ScalarType torch_type = torch::kFloat32;
-  switch (data_type) {
-    case TYPE_BF16:
-      torch_type = c10::kBFloat16;
-      break;
-    case TYPE_FP16:
-      torch_type = torch::kFloat16;
-      break;
-    case TYPE_FP32:
-      torch_type = torch::kFloat32;
-      break;
-    case TYPE_INT32:
-      torch_type = torch::kInt32;
-      break;
-#if defined(ENABLE_CUDA)
-    case TYPE_INT8:
-      torch_type = torch::kInt8;
-      break;
-    case TYPE_UINT8:
-      torch_type = torch::kUInt8;
-      break;
-#  ifdef ENABLE_FP8_TORCH
-    case TYPE_FP8_E4M3:
-      torch_type = torch::kFloat8_e4m3fn;
-      break;
-    case TYPE_FP8_E5M2:
-      torch_type = torch::kFloat8_e5m2;
-      break;
-#  endif
-#endif
-    default:
-      break;
-  }
-  return torch_type;
-}
-
-void CastToFloat32Cpu(void* input, size_t len, DataType data_type, MemoryLocation location, void* output) {
-  torch::Tensor cast_tensor;
-  if (location == MemoryLocation::LOCATION_HOST) {
-    auto options = torch::TensorOptions().dtype(GetTorchTypeFromDataType(data_type));
-    cast_tensor = torch::from_blob(input, {static_cast<int64_t>(len)}, options).to(torch::kFloat32);
-  } else {
-    int device_rank;
-    GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
-    auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(data_type));
-    cast_tensor = torch::from_blob(input, {static_cast<int64_t>(len)}, options).to(torch::kFloat32).cpu();
-  }
-  memcpy(output, cast_tensor.data_ptr(), len * sizeof(float));
-}
-
 void Tensor::Fill(float f) {
   DeviceSynchronize();
-  int device_rank;
-  GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
-
-  DataType dtype_impl = dtype;
-  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype_impl));
   void* tensor_data_ptr = GetPtr<void>();
-  torch::Tensor cast_tensor = torch::from_blob(tensor_data_ptr, {static_cast<int64_t>(GetElementNumber())}, options);
-  cast_tensor.fill_(f);
-  DeviceSynchronize();
-}
-
-void Tensor::AssignFromVector(const std::vector<float>& f_vector) {
-  DeviceSynchronize();
-  int device_rank;
-  GetDeviceT<DEVICE_TYPE_NVIDIA>(&device_rank);
-
-  // 检查向量长度与Tensor元素数量是否匹配
-  if (f_vector.size() != GetElementNumber()) {
-    KLLM_LOG_ERROR << "Vector size does not match tensor element count";
+  int val = reinterpret_cast<int&>(f);
+  if (location == MemoryLocation::LOCATION_DEVICE) {
+    Memset(tensor_data_ptr, val, GetTotalBytes());
+  } else if (location == MemoryLocation::LOCATION_HOST) {
+    std::memset(tensor_data_ptr, val, GetTotalBytes());
+  } else {
+    KLLM_LOG_WARNING << "Do nothing when LOCATION_UNKNOWN";
     return;
   }
-
-  // 创建CPU端的Tensor并拷贝数据
-  torch::Tensor cpu_tensor =
-      torch::from_blob(const_cast<float*>(f_vector.data()), {static_cast<int64_t>(f_vector.size())}, torch::kFloat32);
-
-  // 创建目标GPU Tensor的options
-  DataType dtype_impl = dtype;
-  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype_impl));
-
-  // 将数据拷贝到GPU Tensor
-  void* tensor_data_ptr = GetPtr<void>();
-  torch::Tensor gpu_tensor = torch::from_blob(tensor_data_ptr, {static_cast<int64_t>(GetElementNumber())}, options);
-  gpu_tensor.copy_(cpu_tensor.to(options.device()));
-
   DeviceSynchronize();
-}
-
-void Tensor::Print(const std::string& name) const {
-  if (device_id.Get() != 0) {
-    return;
-  }
-  std::vector<float> cpu_fp32_data(GetElementNumber());
-  DeviceSynchronize();
-
-  DataType dtype_impl = dtype;
-  CastToFloat32Cpu(GetPtr<void>(), GetElementNumber(), dtype_impl, location,
-                   reinterpret_cast<void*>(cpu_fp32_data.data()));
-  if (shape.val_.size() != 2) {
-    KLLM_LOG_DEBUG << "Tensor::Print shape(" << shape.val_ << ") not support now";
-    return;
-  }
-  const size_t row = shape.val_[0], col = shape.val_[1];
-  bool row_skip = false, col_skip = false;
-  std::string result = ToString();
-  result += ", name = <" + name + "> data: \n";
-  constexpr size_t kShowNum = 3;
-  for (size_t i = 0; i < row; ++i) {
-    if (i >= kShowNum && i < row - kShowNum) {
-      if (!row_skip) {
-        row_skip = true;
-        result += "...\n";
-      }
-      continue;
-    }
-
-    for (size_t j = 0; j < col; ++j) {
-      if (j >= kShowNum && j < col - kShowNum) {
-        if (!col_skip) {
-          col_skip = true;
-          result += " ... ";
-        }
-        continue;
-      }
-      result += std::to_string(cpu_fp32_data[i * col + j]) + ", ";
-    }
-    col_skip = false;
-    result += "\n";
-  }
-  KLLM_LOG_DEBUG << result;
 }
 
 void Tensor::SaveToNpyFile(const std::string& file_path) {
@@ -579,6 +457,11 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
   if (dir_path.string().empty()) {
     // If the directory path is empty, use the current working directory.
     dir_path = std::filesystem::current_path();
+  }
+
+  if (!std::filesystem::exists(dir_path)) {
+    KLLM_LOG_WARNING << fmt::format("Do not exists the saved path {}", dir_path.string());
+    std::filesystem::create_directories(dir_path);
   }
 
   KLLM_LOG_DEBUG << fmt::format("Save {} To file {}", ToString(), full_file_path);
@@ -596,20 +479,6 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
   Memcpy(cpu_data, tensor_data_ptr, total_size, memcpy_type);
 
   DataType dtype_impl = dtype;
-  if (dtype_impl == TYPE_BF16 || dtype_impl == TYPE_FP8_E4M3 || dtype_impl == TYPE_FP8_E5M2) {
-    total_size = GetElementNumber() * sizeof(float);
-    cpu_fp32_data = malloc(total_size);
-
-    CastToFloat32Cpu(tensor_data_ptr, GetElementNumber(), dtype_impl, location, cpu_fp32_data);
-    free(cpu_data);
-    cpu_data = cpu_fp32_data;
-  }
-
-  if (!std::filesystem::exists(dir_path)) {
-    KLLM_LOG_WARNING << fmt::format("Do not exists the saved path {}", dir_path.string());
-    std::filesystem::create_directories(dir_path);
-  }
-
   std::ofstream file(full_file_path, std::ios::binary);
   if (!file.is_open()) {
     KLLM_LOG_ERROR << fmt::format("Could not open file {}", full_file_path);
@@ -629,7 +498,6 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
       header_stream << ",";
     }
   }
-  // header_stream << "1600,";
   header_stream << ")}";
   int base_length = 6 + 4 + header_stream.str().size();
   int pad_length = 16 * ((base_length + 1 + 15) / 16);
@@ -688,55 +556,6 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
 
   free(file_host_data_ptr);
   fclose(f_ptr);
-}
-
-float CosineSimilarity(const Tensor& tensor_a, const Tensor& tensor_b) {
-  // Checks basic compatibility of two tensors
-  if (tensor_a.dtype != tensor_b.dtype) {
-    KLLM_THROW("Tensors must have the same data type for cosine similarity calculation");
-  }
-
-  if (tensor_a.GetElementNumber() != tensor_b.GetElementNumber()) {
-    KLLM_THROW("Tensors must have the same number of elements for cosine similarity calculation");
-  }
-
-  if (tensor_a.location != tensor_b.location) {
-    KLLM_THROW("Tensors must be on the same memory location for cosine similarity calculation");
-  }
-
-  size_t element_count = tensor_a.GetElementNumber();
-  if (element_count == 0) {
-    KLLM_THROW("Cannot calculate cosine similarity for empty tensors");
-  }
-
-  // Convert data to float32 for calculation
-  std::vector<float> data_a(element_count);
-  std::vector<float> data_b(element_count);
-
-  DataType dtype_impl = tensor_a.dtype;
-  CastToFloat32Cpu(tensor_a.GetPtr<void>(), element_count, dtype_impl, tensor_a.location, data_a.data());
-  CastToFloat32Cpu(tensor_b.GetPtr<void>(), element_count, dtype_impl, tensor_b.location, data_b.data());
-
-  double dot_product = 0.0;
-  double norm_a = 0.0;
-  double norm_b = 0.0;
-
-  for (size_t i = 0; i < element_count; ++i) {
-    dot_product += static_cast<double>(data_a[i]) * static_cast<double>(data_b[i]);
-    norm_a += static_cast<double>(data_a[i]) * static_cast<double>(data_a[i]);
-    norm_b += static_cast<double>(data_b[i]) * static_cast<double>(data_b[i]);
-  }
-
-  norm_a = std::sqrt(norm_a);
-  norm_b = std::sqrt(norm_b);
-
-  if (norm_a == 0.0 || norm_b == 0.0) {
-    KLLM_THROW("Cannot calculate cosine similarity with zero vectors");
-  }
-
-  float cosine_similarity = static_cast<float>(dot_product / (norm_a * norm_b));
-
-  return cosine_similarity;
 }
 
 }  // namespace ksana_llm

@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <torch/torch.h>
+
 #include <string>
 #include <unordered_map>
 
@@ -215,5 +217,7 @@ enum MemoryLocation { LOCATION_UNKNOWN, LOCATION_HOST, LOCATION_DEVICE };
 
 // A dummy class used as a real defined class.
 struct DummyClass {};
+
+c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
 
 }  // namespace ksana_llm

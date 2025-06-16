@@ -117,7 +117,7 @@ class NvidiaAsymmetricGemmTestSuit : public NvidiaTestSuitBase {
                          nullptr,  // no zeros
                          buffer_ws.data_ptr, m, n, k, groupsize, best_config_index, stream);
     };
-    float cutlass_time = measureCudaExecutionTime(cutlass_run, stream);
+    float cutlass_time = MeasureCudaExecutionTime(cutlass_run, stream);
 
     // 执行cuda gemm
     auto cuda_gemm = std::make_shared<FpAIntBGroupCudaGemmWrapper<half, WeightType::INT4>>();
@@ -131,7 +131,7 @@ class NvidiaAsymmetricGemmTestSuit : public NvidiaTestSuitBase {
                       nullptr,  // no zeros
                       m, n, k, groupsize, stream);
     };
-    float cuda_time = measureCudaExecutionTime(cuda_run, stream);
+    float cuda_time = MeasureCudaExecutionTime(cuda_run, stream);
 
     // 校验
     printf("TestAsymmetricGemmCudaCutlass[%zu,%zu,%zu] cuda time: %fms, cutlass time: %fms\n", m, n, k, cuda_time,

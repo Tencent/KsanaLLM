@@ -177,7 +177,7 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
           n / pack_factor * k / group_size, 1, k / group_size, mul_routed_weight, topk, has_zp, weight_bits, group_size,
           config, stream);
     };
-    float quant16_time = measureCudaExecutionTime(quant16_kernel, stream);
+    float quant16_time = MeasureCudaExecutionTime(quant16_kernel, stream);
 
     // 激活量化
     torch::Tensor d_qa = torch::empty({m, k}, torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt8));
@@ -199,7 +199,7 @@ class FusedMoeGptqInt4Fp8KernelTestSuit : public testing::Test {
           d_sorted_token_ids.data_ptr(), d_expert_ids.data_ptr(), d_num_tokens_post_padded.data_ptr(), n, k, em, numel,
           mul_routed_weight, topk, group_size, config, stream);
     };
-    float quant8_time = measureCudaExecutionTime(quant8_kernel, stream);
+    float quant8_time = MeasureCudaExecutionTime(quant8_kernel, stream);
 
     printf("FuseMoeGptqInt4Fp8KernelTest 16bit percision cost: %f ms, 8bit percison cost: %f ms\n", quant16_time,
            quant8_time);

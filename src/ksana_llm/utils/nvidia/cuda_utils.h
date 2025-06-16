@@ -86,7 +86,7 @@ void CheckCUDAError(T result, const char* func, const char* file, const int line
   }
 
 template <typename Func>
-float measureCudaExecutionTime(Func&& func, cudaStream_t stream, int warmups = 10, int iterations = 100) {
+float MeasureCudaExecutionTime(Func&& func, cudaStream_t stream, int warmups = 10, int iterations = 100) {
   cudaEvent_t begin, end;
   cudaEventCreate(&begin);
   cudaEventCreate(&end);

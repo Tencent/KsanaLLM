@@ -29,6 +29,7 @@
 #include "csrc/kernels/nvidia/embedding/embedding.h"
 #include "csrc/kernels/nvidia/expand/expand.h"
 #include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#include "csrc/kernels/nvidia/fused_add_norm/fused_add_norm.h"
 #include "csrc/kernels/nvidia/fused_moe_gptq_int4_fp8_kernel/dequant.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
 #include "csrc/kernels/nvidia/grouped_topk/grouped_topk.h"
@@ -40,7 +41,6 @@
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/paged_attention.h"
 #include "csrc/kernels/nvidia/per_token_group_quant/per_token_group_quant_8bit.h"
-#include "csrc/kernels/nvidia/fused_add_norm/fused_add_norm.h"
 #include "csrc/kernels/nvidia/permute/permute.h"
 #include "csrc/kernels/nvidia/samplers/greedy.h"
 #include "csrc/utils/nvidia/cuda_fp8_utils.h"
@@ -563,7 +563,7 @@ void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_
   gemm.GetWorkspaceSize(m, n, k, ws_bytes);
 }
 #define GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(T, WT) \
-  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t & ws_bytes)
+  template void GetFpAIntBGroupCutlassGemmWorkspaceSize<T, WT>(size_t m, size_t n, size_t k, size_t& ws_bytes)
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT4);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(float, llm_kernels::nvidia::WeightType::INT8);
 GET_FPA_INTB_GROUP_CUTLASS_GEMM_WORKSPACE_SIZE(half, llm_kernels::nvidia::WeightType::INT4);
@@ -857,7 +857,7 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
   // qk norm before rotary position embedding
   if (enable_qk_pre_norm_before_rotary_pos && q_norm_weight != nullptr && k_norm_weight != nullptr) {
     InvokeQKRmsNorm<SCALAR_T>(qkv_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
-      num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
+                              num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
 
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
@@ -1617,10 +1617,10 @@ size_t InvokeGetCublasWorkspaceSize() { return llm_kernels::nvidia::GetCublasWor
 
 #ifdef ENABLE_VLLM_FLASH_ATTN_2
 cudaStream_t InvokeSetTorchStream(cudaStream_t& stream, int rank) {
-  cudaStream_t old_stream = torch::cuda::getCurrentCUDAStream(rank).stream();
+  cudaStream_t old_stream = c10::cuda::getCurrentCUDAStream(rank).stream();
   // set compute stream as torch stream
-  torch::cuda::CUDAStream new_stream = torch::cuda::getStreamFromExternal(stream, rank);
-  torch::cuda::setCurrentCUDAStream(new_stream);
+  c10::cuda::CUDAStream new_stream = c10::cuda::getStreamFromExternal(stream, rank);
+  c10::cuda::setCurrentCUDAStream(new_stream);
   return old_stream;
 }
 #endif
@@ -2965,8 +2965,8 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, void* gating_output
                                                  fill_info.size(), stream);
       llm_kernels::nvidia::InvokeSglMoeAlignBlockSize<int32_t>(
           reinterpret_cast<int32_t*>(curr_topk_ids), reinterpret_cast<int32_t*>(sorted_ids_ptr),
-          reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr),
-          num_experts, block_size, numel, reinterpret_cast<int32_t*>(cumsum_ptr), stream);
+          reinterpret_cast<int32_t*>(expert_ids_ptr), reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), num_experts,
+          block_size, numel, reinterpret_cast<int32_t*>(cumsum_ptr), stream);
     } else {
       // https://github.com/vllm-project/vllm/blob/185cc19f922a29868bf62e4f2674c763df36c8b5/csrc/moe/moe_align_sum_kernels.cu#L296
       llm_kernels::nvidia::InvokeFillIntToBuffer(reinterpret_cast<int32_t*>(curr_fused_id_buffer),
@@ -3179,13 +3179,12 @@ INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(__nv_bfloat16);
 #undef INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3
 
 template <typename T>
-void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m,
-                                     int n, cudaStream_t stream) {
+void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n, cudaStream_t stream) {
   llm_kernels::nvidia::InvokeFusedAddRMSNorm<T>(input, residual, weight, eps, /*enable_pdl*/ false, m, n, stream);
 }
-#define INVOKE_FUSED_ADD_RMS_NORM(T)                                                                             \
-  template void InvokeFusedAddRmsNorm<T>(void* input, void* residual, void* weight, double eps, \
-                                         int m, int n, cudaStream_t stream);
+#define INVOKE_FUSED_ADD_RMS_NORM(T)                                                                          \
+  template void InvokeFusedAddRmsNorm<T>(void* input, void* residual, void* weight, double eps, int m, int n, \
+                                         cudaStream_t stream);
 INVOKE_FUSED_ADD_RMS_NORM(float);
 INVOKE_FUSED_ADD_RMS_NORM(half);
 #ifdef ENABLE_BFLOAT16

@@ -142,7 +142,7 @@ class NvidiaMarlinTestSuit : public NvidiaTestSuitBase {
           reinterpret_cast<void*>(c_tmp.data_ptr), m, n, k, k / groupsize, true, true, true, false, false, false, false,
           0, stream);
     };
-    float cost_time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);
+    float cost_time = MeasureCudaExecutionTime(cuda_run, stream, warmup, iters);
 
     printf("mnk=(%zu,%zu,%zu), gs:%zu, time:%f ms\n", m, n, k, groupsize, cost_time);
 

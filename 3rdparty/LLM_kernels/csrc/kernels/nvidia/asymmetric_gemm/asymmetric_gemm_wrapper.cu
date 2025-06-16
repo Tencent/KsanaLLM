@@ -131,7 +131,7 @@ size_t FpAIntBGroupCutlassGemmWrapper<T, WT>::GetBestConfigIndex(size_t warmup, 
       auto cuda_run = [&]() {
         Gemm(output, input, weight, scales, zeros, ws, m, n, k, groupsize, config_index, stream);
       };
-      float time = measureCudaExecutionTime(cuda_run, stream, warmup, iter);
+      float time = MeasureCudaExecutionTime(cuda_run, stream, warmup, iter);
 
       if (time < fast_time) {
         fast_time = time;

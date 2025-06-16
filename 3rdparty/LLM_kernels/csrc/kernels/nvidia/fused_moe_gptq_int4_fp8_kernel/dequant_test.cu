@@ -36,7 +36,7 @@ class NvidiaDequantTestSuit : public NvidiaTestSuitBase {
       dequant::dequant_int4_fp8(stream, reinterpret_cast<void*>(weight.data_ptr),
                                 reinterpret_cast<const void*>(qweight.data_ptr), num_experts * n * k / 2);
     };
-    float time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);
+    float time = MeasureCudaExecutionTime(cuda_run, stream, warmup, iters);
 
     size_t FLOPS = num_experts * k * n;
     FLOPS = FLOPS * 3 / 2;

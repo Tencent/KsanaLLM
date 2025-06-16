@@ -2,6 +2,8 @@
 
 ==============================================================================*/
 
+#include <torch/torch.h>
+
 #include <stdlib.h>
 #include <filesystem>
 
@@ -37,6 +39,29 @@ GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
 #undef GET_KSANA_DATA_TYPE
 
 size_t schedule_id = 123;
+
+void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector) {
+  DeviceSynchronize();
+  int device_rank;
+  GetDevice(&device_rank);
+
+  if (f_vector.size() != tensor.GetElementNumber()) {
+    KLLM_THROW("Vector size does not match tensor element count");
+  }
+
+  torch::Tensor cpu_tensor =
+      torch::from_blob(const_cast<float*>(f_vector.data()), {static_cast<int64_t>(f_vector.size())}, torch::kFloat32);
+
+  DataType dtype_impl = tensor.dtype;
+  auto options = torch::TensorOptions().device(torch::kCUDA, device_rank).dtype(GetTorchTypeFromDataType(dtype_impl));
+
+  void* tensor_data_ptr = tensor.GetPtr<void>();
+  torch::Tensor gpu_tensor =
+      torch::from_blob(tensor_data_ptr, {static_cast<int64_t>(tensor.GetElementNumber())}, options);
+  gpu_tensor.copy_(cpu_tensor.to(options.device()));
+
+  DeviceSynchronize();
+}
 
 template <typename T>
 class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
@@ -113,7 +138,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel<T> {
     for (int i = 0; i < input_data.size(); i++) {
       input_data[i] = 1.0f / (i % 97 * 0.1f + 1.0f) * pow(-1, (i % 7));
     }
-    hidden_buffer_tensors_0[0].AssignFromVector(input_data);
+    AssignFromVector(hidden_buffer_tensors_0[0], input_data);
     Status status =
         mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, paged_buffer_tensors, *forwarding_context_);
     forwarding_context_->attn_ctx_.forward_shape.shape = {0, 1, 1};
@@ -179,7 +204,7 @@ class MultiHeadLatentAttentionTestWeight : public CommonMlaWeight<T> {
       for (int i = 0; i < input_data.size(); i++) {
         input_data[i] = 1.0f / (i % 97 * 0.1f + 1.0f) * pow(-1, (i % 7));
       }
-      tensor.AssignFromVector(input_data);
+      AssignFromVector(tensor, input_data);
     }
   }
 };

@@ -159,7 +159,7 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
             std::optional<std::vector<size_t>>({k / groupsize, n}), vllm_dtype::ScalarType::from_id(activation_type_id),
             std::nullopt, std::nullopt, std::nullopt, groupsize, std::nullopt);
       };
-      float schedule_time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);
+      float schedule_time = MeasureCudaExecutionTime(cuda_run, stream, warmup, iters);
 
       // 卸载workspace
       DeleteBuffer(device_workspace);
@@ -192,7 +192,7 @@ class NvidiaMacheteTestSuit : public NvidiaTestSuitBase {
             std::optional<std::vector<size_t>>({k / groupsize, n}), vllm_dtype::ScalarType::from_id(activation_type_id),
             std::nullopt, std::nullopt, std::nullopt, groupsize, schedule);
       };
-      float schedule_time = measureCudaExecutionTime(cuda_run, stream, warmup, iters);
+      float schedule_time = MeasureCudaExecutionTime(cuda_run, stream, warmup, iters);
 
       // 卸载workspace
       DeleteBuffer(device_workspace);

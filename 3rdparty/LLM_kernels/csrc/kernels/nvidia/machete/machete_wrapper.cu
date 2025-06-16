@@ -158,7 +158,7 @@ std::string machete_best_schedule(size_t warmup_iters, size_t record_iters, void
                    maybe_group_scales_ptr, maybe_group_scales_shape, maybe_group_scales_type, maybe_group_zeros_ptr,
                    maybe_group_zeros_shape, maybe_group_zeros_type, maybe_group_size, curr_schedule);
     };
-    float curr_time = measureCudaExecutionTime(cuda_run, stream, warmup_iters, record_iters);
+    float curr_time = MeasureCudaExecutionTime(cuda_run, stream, warmup_iters, record_iters);
 
     if (curr_time < best_schedule_time) {
       best_schedule_time = curr_time;

@@ -167,7 +167,7 @@ class FusedMoeGptqAwqKernelTestSuit : public testing::Test {
           k / pack_factor, n, 1, n * k / group_size, 1, k / group_size, n / pack_factor * k / group_size, 1,
           k / group_size, mul_routed_weight, topk, has_zp, weight_bits, group_size, config, stream);
     };
-    float quant_time = measureCudaExecutionTime(quant_kernel, stream);
+    float quant_time = MeasureCudaExecutionTime(quant_kernel, stream);
 
     auto default_kernel = [&]() {
       Singleton<TritonWrapper>::GetInstance()->InvokeFusedMoeKernel<T>(
@@ -175,7 +175,7 @@ class FusedMoeGptqAwqKernelTestSuit : public testing::Test {
           d_expert_ids.data_ptr(), d_num_tokens_post_padded.data_ptr(), n, k, em, numel, k, 1, n * k, 1, k, n, 1,
           k / 128, 1, n / 128 * k / 128, 1, k / 128, 0, 0, mul_routed_weight, topk, false, false, config, stream);
     };
-    float default_time = measureCudaExecutionTime(default_kernel, stream);
+    float default_time = MeasureCudaExecutionTime(default_kernel, stream);
 
     printf("FuseMoeGptqAwqKernelFP16Test default percision cost: %f ms, quant percison cost: %f ms\n", default_time,
            quant_time);
@@ -267,7 +267,7 @@ class FusedMoeGptqAwqKernelTestSuit : public testing::Test {
           n / pack_factor * k / group_size, 1, k / group_size, mul_routed_weight, topk, has_zp, weight_bits, group_size,
           triton_config, stream);
     };
-    float triton_time = measureCudaExecutionTime(triton_kernel, stream);
+    float triton_time = MeasureCudaExecutionTime(triton_kernel, stream);
 
     bool use_moe_wna16_cuda = ShouldMoeWna16UseCuda(m * topk, group_size, num_experts, weight_bits);
     std::unordered_map<std::string, int> cuda_config = {{"block_size_m", std::min(16, m)}};
@@ -287,7 +287,7 @@ class FusedMoeGptqAwqKernelTestSuit : public testing::Test {
                             cuda_config["block_size_n"], cuda_config["block_size_k"], weight_bits, num_experts, m, n, k,
                             group_size, num_token_blocks);
     };
-    float cuda_time = measureCudaExecutionTime(cuda_kernel, stream);
+    float cuda_time = MeasureCudaExecutionTime(cuda_kernel, stream);
 
     printf("TestMoeWna16Kernel triton cost: %f ms, cuda cost: %f ms\n", triton_time, cuda_time);
 

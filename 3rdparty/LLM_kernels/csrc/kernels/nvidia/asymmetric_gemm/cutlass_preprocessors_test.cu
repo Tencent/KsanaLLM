@@ -77,7 +77,7 @@ class NvidiaAsymmetricGemmPreprocessTestSuit : public NvidiaTestSuitBase {
                                          reinterpret_cast<const int32_t*>(device_row_permutation.data_ptr),
                                          row_permutation.size(), {1, num_rows, num_cols}, quant_type, arch, stream);
     };
-    float cuda_time = measureCudaExecutionTime(cuda_run, stream);
+    float cuda_time = MeasureCudaExecutionTime(cuda_run, stream);
 
     printf("permute_B_rows_for_mixed_gemm_kernel(%zu,%zu): cpu time:%f ms, cuda time: %f ms\n", num_rows, num_cols,
            cpp_time, cuda_time);
@@ -127,7 +127,7 @@ class NvidiaAsymmetricGemmPreprocessTestSuit : public NvidiaTestSuitBase {
                              reinterpret_cast<const int8_t*>(device_quantized_tensor.data_ptr), {1, num_rows, num_cols},
                              quant_type, stream);
     };
-    float cuda_time = measureCudaExecutionTime(cuda_run, stream);
+    float cuda_time = MeasureCudaExecutionTime(cuda_run, stream);
 
     printf("subbyte_transpose(%zu,%zu): cpu time:%f ms, cuda time: %f ms\n", num_rows, num_cols, cpp_time, cuda_time);
 
@@ -175,7 +175,7 @@ class NvidiaAsymmetricGemmPreprocessTestSuit : public NvidiaTestSuitBase {
                                           reinterpret_cast<const int8_t*>(device_quantized_tensor.data_ptr),
                                           {1, num_rows, num_cols}, quant_type, details, stream);
     };
-    float cuda_time = measureCudaExecutionTime(cuda_run, stream);
+    float cuda_time = MeasureCudaExecutionTime(cuda_run, stream);
 
     printf("interleave_column_major_tensor(%zu,%zu): cpu time:%f ms, cuda time: %f ms\n", num_rows, num_cols, cpp_time,
            cuda_time);
@@ -215,7 +215,7 @@ class NvidiaAsymmetricGemmPreprocessTestSuit : public NvidiaTestSuitBase {
       fast_add_bias_and_interleave_quantized_tensor_inplace(reinterpret_cast<int8_t*>(device_tensor.data_ptr), num_elts,
                                                             quant_type, stream);
     };
-    float cuda_time = measureCudaExecutionTime(cuda_run, stream);
+    float cuda_time = MeasureCudaExecutionTime(cuda_run, stream);
 
     printf("add_bias_and_interleave_quantized_tensor_inplace(%zu,%zu): cpu time:%f ms, cuda time: %f ms\n", num_rows,
            num_cols, cpp_time, cuda_time);

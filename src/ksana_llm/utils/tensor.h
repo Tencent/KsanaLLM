@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,7 +45,7 @@ class NotAssignable {
   std::string error_message_;
 };
 
-// Trigger a check if the value is assgined.
+// Trigger a check if the value is assigned.
 template <typename T>
 class TypeWithCheck {
  public:
@@ -74,7 +75,7 @@ class ShapeTypeWithCheck {
   friend class Tensor;
   ShapeTypeWithCheck();
 
-  // NOCC:runtime/explicit(Desinged like this for elegant)
+  // NOCC:runtime/explicit(Designed like this for elegant)
   ShapeTypeWithCheck(const std::vector<size_t> val);
 
   ~ShapeTypeWithCheck();
@@ -236,15 +237,6 @@ class Tensor {
   Tensor* weight_scales = nullptr;
 
   void Fill(float f);
-
-  void AssignFromVector(const std::vector<float>& f_vector);
-
-  void Print(const std::string& name = "") const;
 };
-
-c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type);
-
-// Calculate cosine similarity between two tensors
-float CosineSimilarity(const Tensor& tensor_a, const Tensor& tensor_b);
 
 }  // namespace ksana_llm

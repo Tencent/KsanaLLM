@@ -9,10 +9,10 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 #include <nvml.h>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <chrono>
 #include "csrc/utils/nvidia/assert.h"
 
 #ifdef ENABLE_FP8
@@ -133,9 +133,7 @@ template <typename T_INPUT, typename T_STEP>
 void InvokeRange(T_INPUT* output, T_INPUT start, int32_t nstep, T_STEP step, cudaStream_t stream);
 
 template <typename T>
-void ResetGPUBufferWithStep(T* data_ptr, size_t n_elems,
-                            const float max_val = 1.0f,
-                            const float min_val = -1.0f,
+void ResetGPUBufferWithStep(T* data_ptr, size_t n_elems, const float max_val = 1.0f, const float min_val = -1.0f,
                             const float val_step = 0.000001f);
 
 typedef struct __align__(4) {
@@ -163,8 +161,7 @@ struct PackTypeAlign<__nv_bfloat16> {
 };
 #endif
 
-
-#  ifdef ENABLE_BF16
+#ifdef ENABLE_BF16
 typedef struct __CUDA_ALIGN__(4) {
   __nv_bfloat16 array[2];
 } __nv_bfloat16_2;
@@ -193,7 +190,7 @@ typedef struct __CUDA_ALIGN__(16) {
 typedef struct __CUDA_ALIGN__(32) {
   __nv_bfloat16 array[16];
 } __nv_bfloat1616;
-#  endif
+#endif
 
 template <typename T>
 struct ElemsNum;
@@ -352,10 +349,8 @@ inline int getMaxThreadPerBlock() {
   int device_id;
   int max_threads_per_block;
   CHECK_NVIDIA_CUDA_ERROR(cudaGetDevice(&device_id));
-  CHECK_NVIDIA_CUDA_ERROR(
-      cudaDeviceGetAttribute(&max_threads_per_block, cudaDevAttrMaxThreadsPerBlock, device_id));
+  CHECK_NVIDIA_CUDA_ERROR(cudaDeviceGetAttribute(&max_threads_per_block, cudaDevAttrMaxThreadsPerBlock, device_id));
   return max_threads_per_block;
-
 }
 
 /// Get the memory info
@@ -390,27 +385,27 @@ float measureCPUExecutionTime(Func&& func, int warmups = 10, int iterations = 10
 }
 
 template <typename Func>
-float measureCudaExecutionTime(Func&& func, cudaStream_t stream, int warmups = 10, int iterations = 100) {
+float MeasureCudaExecutionTime(Func&& func, cudaStream_t stream, int warmups = 10, int iterations = 100) {
   cudaEvent_t begin, end;
-  cudaEventCreate(&begin);
-  cudaEventCreate(&end);
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventCreate(&begin));
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventCreate(&end));
 
   for (int i = 0; i < warmups; ++i) {
     func();
   }
 
-  cudaEventRecord(begin, stream);
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(begin, stream));
   for (int i = 0; i < iterations; ++i) {
     func();
   }
-  cudaEventRecord(end, stream);
-  cudaEventSynchronize(end);
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventRecord(end, stream));
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventSynchronize(end));
 
   float cost_time;
-  cudaEventElapsedTime(&cost_time, begin, end);
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventElapsedTime(&cost_time, begin, end));
 
-  cudaEventDestroy(begin);
-  cudaEventDestroy(end);
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventDestroy(begin));
+  CHECK_NVIDIA_CUDA_ERROR(cudaEventDestroy(end));
 
   return cost_time / iterations;
 }
