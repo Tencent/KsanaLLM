@@ -11,6 +11,7 @@
 #include "ksana_llm/models/internlm2/internlm_model.h"
 #include "ksana_llm/models/internlmxcomposer2/internlmxcomposer2_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
+#include "ksana_llm/models/llama4/llama4_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
@@ -32,6 +33,7 @@ using namespace ksana_llm;
 
 std::map<std::string, std::vector<std::vector<float>>> model_hidden_stat_baselines;
 const char LLAMA_MODEL_NAME[] = "llama";
+const char LLAMA4_MODEL_NAME[] = "llama4";
 const char BAICHUAN_MODEL_NAME[] = "baichuan";
 const char QWEN_MODEL_NAME[] = "qwen";
 const char QWEN2VL_MODEL_NAME[] = "qwen2vl";
@@ -497,6 +499,15 @@ TEST_F(FakeMoeModelTest, ForwardMoeTest) {
   moe_test_config.use_qk_norm = true;
   DoForwardTest<Qwen3Moe, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME][0],
                                          model_hidden_stat_baselines[QWEN3_MOE_MODEL_NAME][1], thresholds);
+
+  // Test Llama4Moe
+  moe_test_config.add_qkv_bias = false;
+  moe_test_config.use_shared_moe = true;
+  moe_test_config.use_qk_norm = true;
+  model_config.moe_config.moe_layers = {0};
+  model_config.no_rope_layers = {1, 0};
+  DoForwardTest<Llama4, FakeMoeWeight>(moe_test_config, model_hidden_stat_baselines[LLAMA4_MODEL_NAME][0],
+                                       model_hidden_stat_baselines[LLAMA4_MODEL_NAME][1], thresholds);
 }
 
 TEST_F(FakeInternLmXComposerSimpleModelTest, ForwardTest) {
@@ -550,6 +561,33 @@ void InitModelOutputBaseline() {
       0.393066f, 0.372314f,  0.385986f, 0.442139f, 0.381592f, 0.415283f, 0.423340f, 0.443848f, 0.418457f, 0.437012f,
       0.426270f, 0.421143f,  0.516113f, 0.464600f, 0.470215f, 0.483643f, 0.529297f, 0.590820f, 0.571289f, 0.536621f,
       0.604004f, 0.582520f,  0.597168f, 0.583008f, 0.596680f, 0.604492f, 0.592773f, 0.572266f};
+  model_hidden_stat_baselines[LLAMA4_MODEL_NAME] = dummy_baseline;
+  model_hidden_stat_baselines[LLAMA4_MODEL_NAME][0] = {
+      -74.25,   201.625,  -153.5,   86.875,   -89.6875, 18.625,   -124.062, 27.5625,  -198.375, 44.1562,  87.375,
+      112.375,  -179.125, -90.25,   195.875,  273,      -232.375, 316.25,   -7.17969, -277.5,   253.375,  21.9844,
+      -51.0938, 170.625,  390.25,   -12.2812, 118.188,  -312.75,  69.625,   24.125,   284.25,   249.5,    -59.7812,
+      34.9688,  -116.312, 436.25,   44.4375,  -343.5,   -414.25,  -329.5,   194.5,    312,      -65.9375, 246.375,
+      -354.75,  -150,     178.375,  -337,     133.25,   19.0625,  84.6875,  -299,     -84.625,  15.1953,  535,
+      19.5938,  97.625,   34.375,   24.3906,  82.875,   -141.5,   -187,     -12.8125, -29.9219, -110.375, 322.75,
+      224.375,  -18.1562, -2.94922, -158,     -17.9219, 220.375,  -4.05078, -319.5,   -190.125, 15.8828,  -72.375,
+      -170.625, -403.75,  -22.375,  141.625,  177.75,   165,      -490.5,   105,      -230.375, -285,     -55.375,
+      147.125,  -210.875, -293.25,  -489.25,  -68.9375, -532.5,   -33.2188, 110.625,  223.625,  78.25,    137.75,
+      435,      215.5,    -231,     73.9375,  -415.75,  -185.25,  -184,     265.5,    344.25,   -34.0312, -255.875,
+      -67.4375, -285.75,  -574,     228,      406.5,    -33.2188, 49.6875,  13.1406,  -130.5,   -358.25,  -102.312,
+      87.9375,  -70.5625, -37.5625, 99.375,   207.125,  165.375,  324.75};
+  model_hidden_stat_baselines[LLAMA4_MODEL_NAME][1] = {
+      -143.5,   95.625,   -134.75,  307.25,   -170.625, -74.25,   -185.75,  -112.438, 50.6875,  81.5,     1.60547,
+      239.5,    -159.625, 32.0625,  114.438,  396.5,    -132,     144.625,  25.2969,  -173.25,  17.5625,  19.7812,
+      -13.4531, 142.5,    335.5,    -18.4219, 107.375,  -164,     137.5,    41.8125,  416,      243.75,   -62.625,
+      93.0625,  15.3203,  451.5,    205.25,   -229.125, -198.875, -196.875, 62.0625,  315,      -87.5625, 153.25,
+      -494.25,  -17.1719, 207,      -101.688, 192.75,   68.6875,  94.1875,  -238.5,   67.375,   -1.6582,  323.25,
+      -90.6875, 20.625,   -108.688, -105.625, 25.3438,  -142.75,  -223.5,   -140.875, -133,     -242.25,  210,
+      113.75,   -118.875, -161,     -201.25,  81.6875,  126.938,  174.125,  -409.25,  -84.0625, -73.3125, -287.5,
+      -395.5,   -468,     -74.25,   127,      106.812,  76.3125,  -408,     146.625,  -79.5,    -227,     -39.5938,
+      319.75,   -137.75,  -293.25,  -479.25,  -302.75,  -441.25,  -170.375, 294.25,   207,      53.6875,  130.875,
+      451.75,   202.5,    -262.5,   153.75,   -322.75,  -75.75,   -87.9375, 432.5,    414.75,   -46.75,   -85.1875,
+      -74,      -126.875, -265.5,   70.5,     219.125,  -60.5,    3.41406,  -44.9375, 143.875,  -347.75,  -28.8125,
+      144.5,    47.2188,  104.625,  78.75,    228.25,   198.5,    209};
   model_hidden_stat_baselines[BAICHUAN_MODEL_NAME] = dummy_baseline;
   model_hidden_stat_baselines[BAICHUAN_MODEL_NAME][0] = {
       1.681641f, 1.704102f, 1.700195f, 1.722656f, 1.734375f, 1.727539f, 1.768555f, 1.789062f, 1.758789f, 1.824219f,

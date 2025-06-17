@@ -20,7 +20,7 @@
 namespace ksana_llm {
 
 // The positional encoding.
-enum PositionEncoding { LEARNED_ABSOLUTE = 0, ROPE = 1, ALIBI = 2 };
+enum PositionEncoding { LEARNED_ABSOLUTE = 0, ROPE = 1, ALIBI = 2, NO_ROPE = 3 };
 
 template <typename T, template <typename, typename, llm_kernels::utils::KVCacheType> class ATTENTION_LAYER>
 std::shared_ptr<BaseLayer> CreateAttentionLayer(DataType kv_cache_dtype) {
@@ -55,8 +55,8 @@ class AttentionLayer : public BaseLayer {
   size_t tensor_para_size_;
   int max_position_embeddings_;
   float base_;
-  bool use_qk_norm_;     // Check if normlize the attention out q and k.
-  float layernorm_eps_;  // The epsilon value used in layer normalization layers.
+  bool use_qk_norm_;                           // Check if normlize the attention out q and k.
+  float layernorm_eps_;                        // The epsilon value used in layer normalization layers.
   bool enable_qk_pre_norm_before_rotary_pos_;  // Whether to normalize q and k before rotary position
   // kv_cache storage type and kv scale
   DataType kv_cache_dtype_;
@@ -88,6 +88,10 @@ class AttentionLayer : public BaseLayer {
   size_t max_batch_size_;
   bool is_multi_token_forward_;
 #endif
+
+  bool no_rope_;
+  size_t attn_temperature_tuning_;
+  size_t floor_scale_;
 };
 
 }  // namespace ksana_llm

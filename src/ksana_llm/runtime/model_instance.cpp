@@ -25,6 +25,7 @@
 #include "ksana_llm/models/internlmxcomposer2/internlmxcomposer2_model.h"
 #include "ksana_llm/models/hunyuan_turbo/hunyuan_turbo_model.h"
 #include "ksana_llm/models/llama/llama_model.h"
+#include "ksana_llm/models/llama4/llama4_model.h"
 #include "ksana_llm/models/mixtral/mixtral_model.h"
 #include "ksana_llm/models/qwen/qwen_model.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_model.h"
@@ -71,7 +72,10 @@ void ModelInstance::Load() {
   // unify it to lower case
   std::transform(unified_model_type.begin(), unified_model_type.end(), unified_model_type.begin(),
                  [](unsigned char c) { return std::tolower(c); });
-  if (unified_model_type.find("llama") != std::string::npos) {
+  if (unified_model_type.find("llama4") != std::string::npos) {
+    type = "llama4";
+    CreateModelInstance<Llama4Model>(unified_model_type, model_config_, context_, models_, weight_instance_);
+  } else if (unified_model_type.find("llama") != std::string::npos) {
     type = "llama";
     CreateModelInstance<LlamaModel>(unified_model_type, model_config_, context_, models_, weight_instance_);
   } else if (unified_model_type.find("qwen3_moe") != std::string::npos) {

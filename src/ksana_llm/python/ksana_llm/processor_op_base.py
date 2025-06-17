@@ -135,6 +135,9 @@ class TokenizerProcessorOpBase:
             return VideoLlavaProcessor.from_pretrained(model_path)
         if tokenizer_config.get("tokenizer_class", "") == "LlamaTokenizer":
             return LlamaTokenizer.from_pretrained(model_path)
+        if tokenizer_config.get("processor_class", "") == "Llama4Processor" \
+            and tokenizer_config.get("tokenizer_class", "") == "PreTrainedTokenizer":
+            return PreTrainedTokenizerFast.from_pretrained(model_path)
 
         if os.path.exists(model_path + "/preprocessor_config.json"):
             return AutoProcessor.from_pretrained(model_path, trust_remote_code=True)

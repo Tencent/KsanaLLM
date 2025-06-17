@@ -35,11 +35,13 @@ BaseWeight::BaseWeight(const ModelConfig& model_config, int rank, std::shared_pt
                   << pipeline_config_.lower_nextn_layer_idx << ", " << pipeline_config_.upper_nextn_layer_idx << "].";
   }
   // extract dense and moe layer idx
+  std::vector<size_t>& moe_layers = model_config_.moe_config.moe_layers;
   for (const auto idx : required_layer_idx_.all) {
-    if (!model_config_.is_moe || idx < model_config_.moe_config.first_k_dense_replace) {
-      required_layer_idx_.dense.emplace(idx);
-    } else {
+    if (model_config_.is_moe && idx >= model_config_.moe_config.first_k_dense_replace &&
+        (moe_layers.empty() || std::find(moe_layers.begin(), moe_layers.end(), idx) != moe_layers.end())) {
       required_layer_idx_.moe.emplace(idx);
+    } else {
+      required_layer_idx_.dense.emplace(idx);
     }
   }
 }

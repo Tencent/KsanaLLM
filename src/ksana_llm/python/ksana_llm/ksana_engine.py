@@ -134,6 +134,9 @@ class KsanaLLMEngine:
             return VideoLlavaProcessor.from_pretrained(tokenizer_path)
         if tokenizer_config.get("tokenizer_class", "") == "LlamaTokenizer":
             return LlamaTokenizer.from_pretrained(tokenizer_path)
+        if tokenizer_config.get("processor_class", "") == "Llama4Processor" \
+            and tokenizer_config.get("tokenizer_class", "") == "PreTrainedTokenizer":
+            return PreTrainedTokenizerFast.from_pretrained(tokenizer_path)
 
         if os.path.exists(os.path.join(tokenizer_path, "preprocessor_config.json")):
             return AutoProcessor.from_pretrained(tokenizer_path, trust_remote_code=True)

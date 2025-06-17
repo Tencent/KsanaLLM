@@ -106,9 +106,12 @@ TEST_F(LayerTest, AttentionLayerTest) {
   int rotary_embedding = 128;
   int max_position_embeddings = 2048;
   int max_batch_size = 1;
+  size_t attn_temperature_tuning = 0;
+  float attn_scale = 0;
+  size_t floor_scale = 0;
   Tensor mrope_section_ptr;
-  CreateHalfDataTypeTensor(mrope_section_ptr, {(size_t)rotary_embedding,
-                          (size_t)max_position_embeddings}, GetDataType<half>());
+  CreateHalfDataTypeTensor(mrope_section_ptr, {(size_t)rotary_embedding, (size_t)max_position_embeddings},
+                           GetDataType<half>());
   bool enable_qk_pre_norm_before_rotary_pos = false;
   int stride_size = head_num * size_per_head;
   float k_scale = 1.0f;
@@ -151,6 +154,9 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          std::any(cos_sin_cache_tensor.GetPtr<void>()),
                          rope_scaling_factor,
                          max_batch_size,
+                         attn_temperature_tuning,
+                         attn_scale,
+                         floor_scale,
                          true,
                          mrope_section_ptr,
                          enable_qk_pre_norm_before_rotary_pos},
@@ -279,6 +285,9 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          std::any(cos_sin_cache_tensor.GetPtr<void>()),
                          rope_scaling_factor,
                          max_batch_size,
+                         attn_temperature_tuning,
+                         attn_scale,
+                         floor_scale,
                          false,
                          nullptr,
                          enable_qk_pre_norm_before_rotary_pos},
@@ -1076,8 +1085,6 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   size_t expert_inter_size = 2688;
   size_t expert_topk = 1;
   size_t tp_size = 1;
-  size_t group_size = 128;
-  size_t num_bits = 4;
   int pack_factor = 32;
   bool use_vllm_moe = false;
   uint32_t num_expert_group = 1;
@@ -1089,6 +1096,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   bool use_e_score_correction_bias = false;
   DataType fp8_weight_dtype = DataType::TYPE_INVALID;
   DataType int_weight_dtype = DataType::TYPE_INVALID;
+  bool apply_weight = false;
 
   std::vector<std::any> params;
   params.push_back(moe_scale_norm_mode);
@@ -1108,8 +1116,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   params.push_back(use_e_score_correction_bias);
   params.push_back(fp8_weight_dtype);
   params.push_back(int_weight_dtype);
-  params.push_back(group_size);
-  params.push_back(num_bits);
+  params.push_back(apply_weight);
 
   // 初始化tensor
   // input_tensors[0]:9:1024

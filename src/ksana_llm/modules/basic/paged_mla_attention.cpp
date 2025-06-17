@@ -53,10 +53,15 @@ PagedMlaAttention<T>::PagedMlaAttention(const size_t layer_idx, bool is_neox, Ab
   attention_param.push_back(attn_config.cos_sin_cache_ptr);
   attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);
   attention_param.push_back(attn_config.max_batch_size);
+  // add for applying temperature tuning
+  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);
+  attention_param.push_back(attn_config.model_config.attn_scale);
+  attention_param.push_back(attn_config.model_config.floor_scale);
+  // end for applying temperature tuning
   std::vector<std::any> paged_attention_param = attention_param;
 
   paged_attention_param.push_back(false);
-// aligned with flash attention
+  // aligned with flash attention
   paged_attention_param.push_back(nullptr);
   paged_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
   paged_mla_attention_layer_->Init(paged_attention_param, creation_context.context, creation_context.rank);

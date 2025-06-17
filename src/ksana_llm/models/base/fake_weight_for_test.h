@@ -294,36 +294,53 @@ class FakeMoeLayersWeight : public FakeWeight {
                       FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer), use_shared_moe_(use_shared_moe) {
     DataType dtype = model_config.weight_data_type;
+    const std::vector<size_t>& moe_layers = model_config.moe_config.moe_layers;
+    size_t shared_expert_inter_size = (size_t)model_config.moe_config.shared_expert_inter_size;
+    size_t moe_inter_size = (size_t)model_config.moe_config.moe_inter_size;
+    size_t inter_size = (size_t)model_config.inter_size;
+    size_t hidden_units = (size_t)model_config.hidden_units;
+    size_t num_experts = (size_t)model_config.moe_config.num_experts;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
-      InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units,
-                   (size_t)model_config.moe_config.shared_expert_inter_size,
-                   (size_t)model_config.moe_config.num_experts, (size_t)model_config.moe_config.moe_inter_size);
+      InitOneLayer(layer_idx, dtype, hidden_units, shared_expert_inter_size, num_experts, moe_inter_size, inter_size,
+                   moe_layers);
     }
   }
 
  private:
   void InitOneLayer(int layer_idx, DataType dtype, size_t hidden_size, size_t shared_expert_inter_size,
-                    size_t num_experts, size_t moe_inter_size) {
+                    size_t num_experts, size_t moe_inter_size, size_t inter_size,
+                    const std::vector<size_t>& moe_layers) {
     std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
     MemoryLocation location = MemoryLocation::LOCATION_DEVICE;
-    // expert_gates_
-    CreateWeight(layer_prefix + ".mlp.gate.weight", {hidden_size, num_experts}, dtype, location);
-    // moes_
-    CreateWeight(layer_prefix + ".mlp.experts.up_gate_proj.weight", {num_experts, moe_inter_size * 2, hidden_size},
-                 dtype, location);
-    CreateWeight(layer_prefix + ".mlp.experts.down_proj.weight", {num_experts, hidden_size, moe_inter_size}, dtype,
-                 location);
+    bool is_moe_layer =
+        (moe_layers.empty() || std::find(moe_layers.begin(), moe_layers.end(), layer_idx) != moe_layers.end());
+    if (is_moe_layer) {
+      // expert_gates_
+      CreateWeight(layer_prefix + ".mlp.gate.weight", {hidden_size, num_experts}, dtype, location);
+      // moes_
+      CreateWeight(layer_prefix + ".mlp.experts.up_gate_proj.weight", {num_experts, moe_inter_size * 2, hidden_size},
+                   dtype, location);
+      CreateWeight(layer_prefix + ".mlp.experts.down_proj.weight", {num_experts, hidden_size, moe_inter_size}, dtype,
+                   location);
 
-    if (use_shared_moe_) {
-      // shared_mlps_
-      CreateWeight(layer_prefix + ".mlp.shared_expert.gate_proj.weight", {hidden_size, shared_expert_inter_size}, dtype,
-                   location);
-      CreateWeight(layer_prefix + ".mlp.shared_expert.up_proj.weight", {hidden_size, shared_expert_inter_size}, dtype,
-                   location);
-      CreateWeight(layer_prefix + ".mlp.shared_expert.down_proj.weight", {shared_expert_inter_size, hidden_size}, dtype,
-                   location);
-      // shared_expert_gates_
-      CreateWeight(layer_prefix + ".mlp.shared_expert_gate.weight", {1, hidden_size}, dtype, location);
+      if (use_shared_moe_) {
+        // shared_mlps_
+        CreateWeight(layer_prefix + ".mlp.shared_expert.gate_proj.weight", {hidden_size, shared_expert_inter_size},
+                     dtype, location);
+        CreateWeight(layer_prefix + ".mlp.shared_expert.up_proj.weight", {hidden_size, shared_expert_inter_size}, dtype,
+                     location);
+        CreateWeight(layer_prefix + ".mlp.shared_expert.down_proj.weight", {shared_expert_inter_size, hidden_size},
+                     dtype, location);
+        // shared_expert_gates_
+        CreateWeight(layer_prefix + ".mlp.shared_expert_gate.weight", {1, hidden_size}, dtype, location);
+      }
+    } else {
+      // mlp_gate_proj_
+      CreateWeight(layer_prefix + ".mlp.gate_proj.weight", {hidden_size, inter_size}, dtype, location);
+      // mlp_up_proj_
+      CreateWeight(layer_prefix + ".mlp.up_proj.weight", {hidden_size, inter_size}, dtype, location);
+      // mlp_down_proj_
+      CreateWeight(layer_prefix + ".mlp.down_proj.weight", {inter_size, hidden_size}, dtype, location);
     }
   }
 

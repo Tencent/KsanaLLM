@@ -55,6 +55,7 @@ Status MoeLayer<T>::Init(const std::vector<std::any>& parameters, std::shared_pt
     block_shape_ = {0, 128};  // TODO(jinxcwu) 当前只支持groupsize=128
   }
 
+  apply_weight_ = std::any_cast<bool>(parameters[parameter_index++]);
   return Status();
 }
 #  define VLLM_FUSED_MOE_CHUNK_SIZE ((size_t)(32 * 1024))
@@ -279,7 +280,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
           static_cast<int*>(workspace_info_.src_to_dest_map), static_cast<int*>(workspace_info_.selected_experts),
           tp_size_, rank_, use_lora_, best_config_index, use_vllm_moe_, num_expert_group_, expert_groups_topk_,
           scoring_func_, topk_method_, norm_topk_prob_, routed_scaling_factor_, use_e_score_correction_bias_,
-          context_->GetComputeStreams()[rank_].Get());
+          context_->GetComputeStreams()[rank_].Get(), false, nullptr, nullptr, nullptr, apply_weight_);
     } else if (moe_scale_norm_mode_ == MoeScaleNormMode::NO_NORM) {
       InvokeMoeCutlassGemm<T, T, T, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE>(
           input_tensors[0].GetPtr<void>(), input_tensors[1].GetPtr<void>(), input_tensors[2].GetPtr<void>(),
@@ -289,7 +290,7 @@ Status MoeLayer<T>::Forward(const std::vector<Tensor>& input_tensors, std::vecto
           static_cast<int*>(workspace_info_.src_to_dest_map), static_cast<int*>(workspace_info_.selected_experts),
           tp_size_, rank_, use_lora_, best_config_index, use_vllm_moe_, num_expert_group_, expert_groups_topk_,
           scoring_func_, topk_method_, norm_topk_prob_, routed_scaling_factor_, use_e_score_correction_bias_,
-          context_->GetComputeStreams()[rank_].Get());
+          context_->GetComputeStreams()[rank_].Get(), false, nullptr, nullptr, nullptr, apply_weight_);
     }
   }
   output_tensors[0].shape = input_tensors[0].shape;

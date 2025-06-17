@@ -888,6 +888,10 @@ Status Environment::ParseModelConfig(const std::string &model_dir, const std::st
       PrepareGPT2Attributes(config_json, model_config);
     } else if (model_config.type == "qwen2_moe" || model_config.type == "qwen3_moe") {
       PrepareQwenMoeAttributes(config_json, model_config);
+    } else if (model_config.type == "llama4") {
+      config_json = config_json["text_config"];
+      model_config.weight_data_type = GetModelDataType(config_json, model_config);
+      PrepareLlama4Attributes(config_json, model_config);
     } else if (model_config.type == "mixtral") {
       PrepareMixtralAttributes(config_json, model_config);
     } else if (model_config.type == "hunyuan") {

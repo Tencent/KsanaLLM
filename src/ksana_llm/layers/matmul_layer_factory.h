@@ -266,6 +266,7 @@ class MatMulLayerFactory {
     } else {
       moe_matmul_param.push_back(DataType::TYPE_INVALID);
     }
+    moe_matmul_param.push_back(model_config_.moe_config.apply_weight);
 
     weight_type = base_weight->GetModelWeights(weight_names[0]).dtype;
     DataType down_weight_type = base_weight->GetModelWeights(weight_names[1]).dtype;

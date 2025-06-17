@@ -50,6 +50,11 @@ FlashAttention<T>::FlashAttention(bool is_neox, const LayerCreationContext<T>& c
   attention_param.push_back(attn_config.cos_sin_cache_ptr);
   attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);
   attention_param.push_back(attn_config.max_batch_size);
+  // add for applying temperature tuning
+  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);
+  attention_param.push_back(attn_config.model_config.attn_scale);
+  attention_param.push_back(attn_config.model_config.floor_scale);
+  // end for applying temperature tuning
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);
   flash_attention_param.push_back(attn_config.mrope_section_ptr);

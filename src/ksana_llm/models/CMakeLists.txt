@@ -8,6 +8,7 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/communicator/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/quant/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama4/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/qwen/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/baichuan/*.cpp
   ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/chatglm/*.cpp
@@ -56,6 +57,7 @@ if(WITH_STANDALONE_TEST)
   if(WITH_CUDA)
     cpp_test(hunyuan_large_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_large/hunyuan_large_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     cpp_test(hunyuan_turbo_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/hunyuan_turbo/hunyuan_turbo_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(llama4_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/llama4/llama4_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
     if(DEFINED SM AND "${SM}" STREQUAL "90a")
       cpp_test(deepseek_v3_test SRCS ${PROJECT_SOURCE_DIR}/src/ksana_llm/models/deepseek_v3/deepseek_v3_model_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

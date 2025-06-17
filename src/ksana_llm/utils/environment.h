@@ -4,7 +4,7 @@
 
 #pragma once
 #ifdef ENABLE_CUDA
-#include <nccl.h>
+#  include <nccl.h>
 #endif
 #include <unistd.h>
 
@@ -117,6 +117,17 @@ struct MoeConfig {
 
   // TODO(winminkong): 增加临时算子选择项，后期改为配置项
   bool use_vllm_moe = false;
+
+  // for llama4
+  size_t interleave_moe_layer_step = 1;
+  // when is_moe == true,
+  // if moe_layers.empty() means all layers' mlp use moe,
+  // else only layer_idx in moe_layers use moe.
+  std::vector<size_t> moe_layers;
+  bool output_router_logits = true;
+  float router_aux_loss_coef = 0;
+  float router_jitter_noise = 0;
+  bool apply_weight = false;
 };
 
 // The MLA informations.
@@ -222,6 +233,13 @@ struct ModelConfig {
   bool enable_qk_pre_norm_before_rotary_pos = false;
 
   bool enable_add_qkv_bias = false;
+
+  // for llama4
+  std::vector<size_t> no_rope_layers;
+  size_t attn_temperature_tuning = 0;
+  float attn_scale = 0;
+  size_t floor_scale = 0;
+  size_t attention_chunk_size = 0;
 };
 
 enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };
@@ -573,9 +591,9 @@ class Environment {
 
   size_t GetExpertWorldSize() { return expert_world_size_; }
 
-  const std::string & GetYamlGptqBackend() const { return yaml_gptq_backend_; }
+  const std::string &GetYamlGptqBackend() const { return yaml_gptq_backend_; }
 
-  const std::string & GetYamlWeightQuantMethod() const { return yaml_weight_quant_method_; }
+  const std::string &GetYamlWeightQuantMethod() const { return yaml_weight_quant_method_; }
 
   bool EmbedTokensUseCpu() { return embed_tokens_use_cpu_; }
 

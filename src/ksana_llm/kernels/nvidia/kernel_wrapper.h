@@ -124,7 +124,8 @@ void InvokeMoeCutlassGemm(void const* input_activations, void* gating_output, vo
                           uint32_t num_expert_group_, uint32_t expert_groups_topk_, const std::string& scoring_func_,
                           const std::string& topk_method_, bool norm_topk_prob_, float routed_scaling_factor_,
                           bool use_e_score_correction_bias_, cudaStream_t stream, bool is_fp8 = false,
-                          void const* scale1 = nullptr, void const* scale2 = nullptr, void const* scale3 = nullptr);
+                          void const* scale1 = nullptr, void const* scale2 = nullptr, void const* scale3 = nullptr,
+                          bool apply_weight = false);
 
 template <typename T, llm_kernels::nvidia::WeightType WT>
 void GetFpAIntBGroupCutlassGemmWorkspaceSize(size_t m, size_t n, size_t k, size_t& ws_bytes);
@@ -211,7 +212,8 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
                  void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,
                  void* k_cache_ptr = nullptr, void* v_cache_ptr = nullptr, int32_t* block_table_ptr = nullptr,
                  int64_t kv_cache_block_num = 0, int max_blocks_per_seq = 0, size_t* without_prefix_offsets = nullptr,
-                 int max_forwarding_tokens = 0, bool enable_qk_pre_norm_before_rotary_pos = false);
+                 int max_forwarding_tokens = 0, bool enable_qk_pre_norm_before_rotary_pos = false, bool no_rope = false,
+                 bool attn_temperature_tuning = false, float attn_scale = 0, size_t floor_scale = 0);
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokePagedAttention(void* out,                // [num_seqs, num_heads, head_size]
@@ -229,7 +231,9 @@ void InvokePagedAttention(void* out,                // [num_seqs, num_heads, hea
                           void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
                           void* qkv_workspace, void* k_cache_ptr = nullptr, void* v_cache_ptr = nullptr,
                           int32_t* block_table_ptr = nullptr, int64_t kv_cache_block_num = 0,
-                          int max_blocks_per_seq = 0, bool enable_qk_pre_norm_before_rotary_pos = false);
+                          int max_blocks_per_seq = 0, bool enable_qk_pre_norm_before_rotary_pos = false,
+                          bool no_rope = false, bool attn_temperature_tuning = false, float attn_scale = 0,
+                          size_t floor_scale = 0);
 
 template <typename T>
 void CustomAllReduceInit(void** ptr, void** signals, void* rank_data, size_t rank_data_sz, int cur_rank,

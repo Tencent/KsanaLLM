@@ -24,6 +24,7 @@
 #include "ksana_llm/models/hunyuan_turbo/hunyuan_turbo_weight.h"
 #include "ksana_llm/models/internlm2/internlm2_weight.h"
 #include "ksana_llm/models/llama/llama_weight.h"
+#include "ksana_llm/models/llama4/llama4_weight.h"
 #include "ksana_llm/models/mixtral/mixtral_weight.h"
 #include "ksana_llm/models/qwen/qwen_weight.h"
 #include "ksana_llm/models/qwen2_moe/qwen2_moe_weight.h"
@@ -77,7 +78,9 @@ void WeightInstance::CreateWeightInstances() {
   std::transform(unified_model_type.begin(), unified_model_type.end(), unified_model_type.begin(),
                  [](unsigned char c) { return std::tolower(c); });
 
-  if (unified_model_type.find("llama") != std::string::npos) {
+  if (unified_model_type.find("llama4") != std::string::npos) {
+    CreateWeightInstance<Llama4Weight>(unified_model_type, model_config_, context_, weights_);
+  } else if (unified_model_type.find("llama") != std::string::npos) {
     CreateWeightInstance<LlamaWeight>(unified_model_type, model_config_, context_, weights_);
   } else if (unified_model_type.find("qwen3_moe") != std::string::npos) {
     CreateWeightInstance<Qwen3MoeWeight>(unified_model_type, model_config_, context_, weights_);
@@ -192,7 +195,8 @@ void WeightInstance::CheckTieEmbeddings(int weight_file_size) {
       nlohmann::json weights_index_json;
       file >> weights_index_json;
       if (!weights_index_json["weight_map"].contains("lm_head.weight") &&
-          !weights_index_json["weight_map"].contains("transformer.output_layer.weight")) {
+          !weights_index_json["weight_map"].contains("transformer.output_layer.weight") &&
+          !weights_index_json["weight_map"].contains("language_model.lm_head.weight")) {
         SetEmbeddingsConfig();
         KLLM_LOG_INFO
             << "tie_word_embeddings param and lm_head.weight are not exist, replace it with embedd_tokens.weight";

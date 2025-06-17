@@ -50,11 +50,14 @@ Status CommonMoeWeight<T>::GetExpertsIdx(const std::string& expert_name, int& la
   if (next != end) {
     std::smatch match = *next;
     layer_idx = std::stoi(match.str());
-    next++;
-    match = *next;
-    expert_idx = std::stoi(match.str());
+    if (++next != end) {
+      match = *next;
+      expert_idx = std::stoi(match.str());
+    } else {
+      expert_idx = -1;
+    }
   } else {
-    KLLM_LOG_ERROR << fmt::format("Failed to get Expert ID from tensor name {}", expert_name);
+    layer_idx = -1;
     return Status(RET_INIT_FAILED);
   }
   return Status();
@@ -98,13 +101,12 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
     }
 
     if (tensor_name.find(".experts.") != std::string::npos) {
-      int layer_idx, expert_idx;
+      int layer_idx = -1, expert_idx = -1;
       STATUS_CHECK_RETURN(GetExpertsIdx(tensor_name, layer_idx, expert_idx));
-      if (expert_map_[expert_idx] >= num_experts_per_rank_) {
+      if (expert_idx >= 0 && expert_map_[expert_idx] >= num_experts_per_rank_) {
         // Skip load weight when the expert_id will be not used in current rank.
         continue;
       }
-      expert_idx = expert_map_[expert_idx];
 
       // cast TYPE_FP32 to weight_data_type_.
       torch::Tensor weight_cpu_tensor;
@@ -134,12 +136,70 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
       size_t hidden_units = model_config_.hidden_units;
       bool use_vllm_moe = model_config_.moe_config.use_vllm_moe;
 
-      size_t moe_inter_size_per_rank =
-          DivRoundUp(model_config_.moe_config.moe_inter_size, model_config_.moe_tensor_para_size);
-      std::vector<size_t> up_gate_experts_shape, down_experts_shape;
-      up_gate_experts_shape = {num_experts_per_rank_, moe_inter_size_per_rank * 2, hidden_units};
-      down_experts_shape = {num_experts_per_rank_, hidden_units, moe_inter_size_per_rank};
-      if (tensor_name.find(".up_proj.") != std::string::npos || tensor_name.find(".gate_proj.") != std::string::npos) {
+      size_t moe_inter_size = model_config_.moe_config.moe_inter_size;
+      size_t moe_inter_size_per_rank = DivRoundUp(moe_inter_size, model_config_.moe_tensor_para_size);
+      if (tensor_name.find(".experts.gate_up_proj.") != std::string::npos) {
+        // cpu weight is [config.num_experts, hidden_units, 2 * moe_inter_size]
+        // Create gpu up_gate_proj Tensor
+        std::vector<size_t> up_gate_experts_shape = {num_experts_per_rank_, hidden_units, 2 * moe_inter_size_per_rank};
+        std::string up_gate_experts_name =
+            "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
+        if (weights_map_.find(tensor_name) == weights_map_.end()) {
+          KLLM_LOG_INFO << fmt::format("will create {} in rank {}", up_gate_experts_name, rank_);
+          tensor_manager_->AddWeightTensor(up_gate_experts_name, up_gate_experts_shape, weight_data_type);
+          weights_data_type_map_[up_gate_experts_name] = weight_data_type;
+        }
+        Tensor& tensor = weights_map_[up_gate_experts_name];
+        // view as Memcpy2D
+        // from cpu[config.num_experts * hidden_units, moe_inter_size + moe_inter_size]
+        // to gpu [num_experts * hidden_units, moe_inter_size_per_rank + moe_inter_size_per_rank]
+        size_t start_expert = std::distance(expert_map_.begin(), std::find(expert_map_.begin(), expert_map_.end(), 0));
+        size_t height = num_experts_per_rank_ * hidden_units;
+        size_t width = moe_inter_size_per_rank * GetTypeSize(weight_data_type);
+        size_t src_width = moe_inter_size * GetTypeSize(weight_data_type);
+        size_t src_pitch = 2 * src_width;
+        size_t dst_pitch = 2 * width;
+        // gate
+        void* src_ptr = weight_ptr + start_expert * hidden_units * src_pitch + 0 * src_width + rank_ * width;
+        void* dst_ptr = tensor.GetPtr<void>() + 1 * width;
+        Memcpy2DAsync(dst_ptr, dst_pitch, src_ptr, src_pitch, width, height, MEMCPY_HOST_TO_DEVICE,
+                      context_->GetMemoryManageStreams()[rank_]);
+        // up
+        src_ptr = weight_ptr + start_expert * hidden_units * src_pitch + 1 * src_width + rank_ * width;
+        dst_ptr = tensor.GetPtr<void>() + 0 * width;
+        Memcpy2DAsync(dst_ptr, dst_pitch, src_ptr, src_pitch, width, height, MEMCPY_HOST_TO_DEVICE,
+                      context_->GetMemoryManageStreams()[rank_]);
+      } else if (tensor_name.find(".experts.down_proj.") != std::string::npos) {
+        // cpu weight is [config.num_experts, moe_inter_size, hidden_units]
+        // Create gpu down_proj Tensor
+        std::vector<size_t> down_experts_shape = {num_experts_per_rank_, moe_inter_size_per_rank, hidden_units};
+        if (weights_map_.find(tensor_name) == weights_map_.end()) {
+          KLLM_LOG_INFO << fmt::format("will create {} in rank {}", tensor_name, rank_);
+          tensor_manager_->AddWeightTensor(tensor_name, down_experts_shape, weight_data_type);
+          weights_data_type_map_[tensor_name] = weight_data_type;
+        }
+        Tensor& tensor = weights_map_[tensor_name];
+
+        // view as Memcpy2D
+        // from cpu [config.num_experts, moe_inter_size * hidden_units]
+        // to gpu [num_experts, moe_inter_size_per_rank * hidden_units]
+        size_t start_expert = std::distance(expert_map_.begin(), std::find(expert_map_.begin(), expert_map_.end(), 0));
+        size_t height = num_experts_per_rank_;
+        size_t width = moe_inter_size_per_rank * hidden_units * GetTypeSize(weight_data_type);
+        size_t src_pitch = moe_inter_size * hidden_units * GetTypeSize(weight_data_type);
+        size_t dst_pitch = width;
+        void* src_ptr = weight_ptr + start_expert * src_pitch + rank_ * dst_pitch;
+        void* dst_ptr = tensor.GetPtr<void>();
+        Memcpy2DAsync(dst_ptr, dst_pitch, src_ptr, src_pitch, width, height, MEMCPY_HOST_TO_DEVICE,
+                      context_->GetMemoryManageStreams()[rank_]);
+      } else if (tensor_name.find(".up_proj.") != std::string::npos ||
+                 tensor_name.find(".gate_proj.") != std::string::npos) {
+        if (expert_idx < 0) {
+          continue;
+        }
+        expert_idx = expert_map_[expert_idx];
+        std::vector<size_t> up_gate_experts_shape;
+        up_gate_experts_shape = {num_experts_per_rank_, moe_inter_size_per_rank * 2, hidden_units};
         std::string up_gate_experts_name =
             "model.layers." + std::to_string(layer_idx) + ".mlp.experts.up_gate_proj.weight";
         // Create up_gate_proj Tensor
@@ -166,6 +226,12 @@ Status CommonMoeWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoa
                       context_->GetMemoryManageStreams()[rank_]);
         }
       } else if (tensor_name.find(".down_proj.") != std::string::npos) {
+        if (expert_idx < 0) {
+          continue;
+        }
+        expert_idx = expert_map_[expert_idx];
+        std::vector<size_t> down_experts_shape;
+        down_experts_shape = {num_experts_per_rank_, hidden_units, moe_inter_size_per_rank};
         std::string down_experts_name = "model.layers." + std::to_string(layer_idx) + ".mlp.experts.down_proj.weight";
         if (weights_map_.find(down_experts_name) == weights_map_.end()) {
           tensor_manager_->AddWeightTensor(down_experts_name, down_experts_shape, weight_data_type);

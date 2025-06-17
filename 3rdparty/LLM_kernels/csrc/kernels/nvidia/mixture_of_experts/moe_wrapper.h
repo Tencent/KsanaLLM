@@ -28,8 +28,12 @@ class MoeGemmWrapper {
             void* final_output_void, void* token_topk_final_scales_void, int* expanded_source_row_to_expanded_dest_row,
             int* expert_for_source_row, int tp_size, int rank, bool use_lora, size_t best_config_index,
             MOEExpertScaleNormalizationMode moe_norm_mode, cudaStream_t stream, bool is_fp8 = false,
-            void const* scale1_void = nullptr, void const* scale2_void = nullptr, void const* scale3_void = nullptr);
+            void const* scale1_void = nullptr, void const* scale2_void = nullptr, void const* scale3_void = nullptr,
+            RoutingFunctionType custom_routing_function = RoutingFunctionType::GREEDY_TOPK_SOFTMAX_SCORE,
+            bool apply_weight = false);
 };
 
+void topkSigmoidKernelLauncher(const float* input, float* output, int* indices, int* source_row, int num_rows,
+                               int num_experts, int topk, cudaStream_t stream = 0);
 }  // namespace nvidia
 }  // namespace llm_kernels

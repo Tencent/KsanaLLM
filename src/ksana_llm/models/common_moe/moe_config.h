@@ -30,6 +30,7 @@ inline void PrepareQwenMoeAttributes(const nlohmann::json &config_json, ModelCon
                                  model_config.moe_config.num_experts, model_config.moe_config.num_shared_experts,
                                  model_config.moe_config.experts_topk);
   }
+  model_config.moe_config.apply_weight = false;
 }
 
 inline void PrepareMixtralAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {
@@ -43,6 +44,8 @@ inline void PrepareMixtralAttributes(const nlohmann::json &config_json, ModelCon
     KLLM_LOG_INFO << fmt::format("Using moe model, num_experts: {}, experts_topk: {}",
                                  model_config.moe_config.num_experts, model_config.moe_config.experts_topk);
   }
+
+  model_config.moe_config.apply_weight = false;
 }
 
 inline void PrepareHunyuanLargeAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {
@@ -71,6 +74,8 @@ inline void PrepareHunyuanLargeAttributes(const nlohmann::json &config_json, Mod
       model_config.moe_config.num_experts, model_config.moe_config.num_shared_experts,
       model_config.moe_config.experts_topk, model_config.cla_share_factor, model_config.use_qk_norm,
       model_config.load_bias);
+
+  model_config.moe_config.apply_weight = false;
 }
 
 template <typename T>
@@ -130,4 +135,56 @@ inline void PrepareHunyuanTurboAttributes(const nlohmann::json &config_json, Mod
   KLLM_LOG_INFO << fmt::format("using moe model, num_experts: {}", model_config.moe_config.num_experts);
 }
 
+inline void PrepareLlama4Attributes(const nlohmann::json &config_json, ModelConfig &model_config) {
+  PrepareCommonModelAttributes(config_json, model_config);
+  model_config.moe_config.num_experts = config_json.value("num_local_experts", 1);
+  if (model_config.moe_config.num_experts > 1) {
+    model_config.is_moe = true;
+    model_config.has_shared_experts = true;
+    // if layer has moe, layer uses model_config.inter_size as moe_inter_size and shared_expert_inter_size,
+    model_config.moe_config.moe_inter_size = model_config.inter_size;
+    model_config.moe_config.shared_expert_inter_size = model_config.inter_size;
+    // else FFN use intermediate_size_mlp as inter_size for common mlp.
+    model_config.inter_size = config_json.value("intermediate_size_mlp", model_config.inter_size);
+    model_config.moe_config.experts_topk = config_json.value("num_experts_per_tok", 1);
+    KLLM_LOG_INFO << fmt::format("Using moe model, num_experts: {}, experts_topk: {}",
+                                 model_config.moe_config.num_experts, model_config.moe_config.experts_topk);
+  }
+  size_t interleave_moe_layer_step = config_json.value("interleave_moe_layer_step", 1);
+  model_config.moe_config.interleave_moe_layer_step = interleave_moe_layer_step;
+  if (config_json.contains("moe_layers") && config_json["moe_layers"].is_array()) {
+    model_config.moe_config.moe_layers = config_json["moe_layers"].get<std::vector<size_t>>();
+  }
+  if (model_config.moe_config.moe_layers.empty()) {
+    for (int layer_idx = interleave_moe_layer_step - 1; layer_idx < model_config.num_layer;
+         layer_idx += interleave_moe_layer_step) {
+      model_config.moe_config.moe_layers.push_back(layer_idx);
+    }
+  }
+
+  model_config.use_qk_norm = config_json.value("use_qk_norm", true);
+  if (config_json.contains("no_rope_layers") && config_json["no_rope_layers"].is_array()) {
+    model_config.no_rope_layers = config_json["no_rope_layers"].get<std::vector<size_t>>();
+  }
+  if (model_config.no_rope_layers.empty()) {
+    size_t no_rope_layer_interval = 4;
+    for (int layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
+      model_config.no_rope_layers.push_back((layer_idx + 1) % no_rope_layer_interval != 0);
+    }
+  }
+  model_config.attn_temperature_tuning = config_json.value("attn_temperature_tuning", 4);
+  model_config.attn_scale = config_json.value("attn_scale", 0.1);
+  model_config.moe_config.output_router_logits = config_json.value("output_router_logits", false);
+
+  model_config.moe_config.router_aux_loss_coef = config_json.value("router_aux_loss_coef", 0.001);
+  model_config.moe_config.router_jitter_noise = config_json.value("router_jitter_noise", 0.0);
+  model_config.attention_chunk_size = config_json.value("attention_chunk_size", 8192);
+  model_config.floor_scale = config_json.value("floor_scale", 8192);
+  KLLM_LOG_WARNING << "Configs router_aux_loss_coef, router_jitter_noise, attention_chunk_size "
+                   << "are not implemented for Llama4.";
+
+  model_config.moe_config.topk_method = "fast";
+  model_config.moe_config.scoring_func = "sigmoid";
+  model_config.moe_config.apply_weight = true;
+}
 }  // namespace ksana_llm

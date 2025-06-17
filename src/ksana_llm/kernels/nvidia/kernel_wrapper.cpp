@@ -508,17 +508,26 @@ void InvokeMoeCutlassGemm(void const* input_activations, void* gating_output, vo
                           uint32_t num_expert_group_, uint32_t expert_groups_topk_, const std::string& scoring_func_,
                           const std::string& topk_method_, bool norm_topk_prob_, float routed_scaling_factor_,
                           bool use_e_score_correction_bias_, cudaStream_t stream, bool is_fp8, void const* scale1,
-                          void const* scale2, void const* scale3) {
+                          void const* scale2, void const* scale3, bool apply_weight) {
   auto origin_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<OT>());
   torch::Tensor gating_tensor = torch::from_blob(
       gating_output, {static_cast<int64_t>(num_rows), static_cast<int64_t>(num_experts)}, origin_options);
   gating_tensor = gating_tensor.to(torch::kFloat32);
 
+  llm_kernels::nvidia::RoutingFunctionType custom_routing_function;
+  if (topk_method_ == "greedy" && scoring_func_ == "softmax") {
+    custom_routing_function = llm_kernels::nvidia::RoutingFunctionType::GREEDY_TOPK_SOFTMAX_SCORE;
+  } else if (topk_method_ == "fast" && scoring_func_ == "sigmoid") {
+    custom_routing_function = llm_kernels::nvidia::RoutingFunctionType::FAST_TOPK_SIGMOID_SCORE;
+  } else {
+    KLLM_THROW(fmt::format("topk_method_ {} with scoring_func_ {} is not supported", topk_method_, scoring_func_));
+  }
+
   auto moe_gemm = llm_kernels::nvidia::MoeGemmWrapper<T, WT, OT>();
   moe_gemm.Gemm(input_activations, gating_tensor.data_ptr(), fc1_expert_weights, fc2_expert_weights, num_rows,
                 hidden_size, inter_size, num_experts, topk, workspace_ptr, final_output, token_topk_final_scales,
                 expanded_source_row_to_expanded_dest_row, expert_for_source_row, tp_size, rank, use_lora,
-                best_config_index, NT, stream, is_fp8, scale1, scale2, scale3);
+                best_config_index, NT, stream, is_fp8, scale1, scale2, scale3, custom_routing_function, apply_weight);
 }
 
 #define INVOKE_MOE_CUTLASS_GEMM(T, WT, OT, NT)                                                                         \
@@ -531,7 +540,7 @@ void InvokeMoeCutlassGemm(void const* input_activations, void* gating_output, vo
       uint32_t num_expert_group_, uint32_t expert_groups_topk_, const std::string& scoring_func_,                      \
       const std::string& topk_method_, bool norm_topk_prob_, float routed_scaling_factor_,                             \
       bool use_e_score_correction_bias_, cudaStream_t stream, bool is_fp8, void const* scale1, void const* scale2,     \
-      void const* scale3)
+      void const* scale3, bool apply_weight)
 
 INVOKE_MOE_CUTLASS_GEMM(float, float, float, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::NONE);
 INVOKE_MOE_CUTLASS_GEMM(float, float, float, llm_kernels::nvidia::MOEExpertScaleNormalizationMode::RENORMALIZE);
@@ -853,14 +862,15 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
                  void* flexible_offset_uint64_ptr, int flexible_len, float layernorm_eps, bool use_qk_norm,
                  void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream, void* k_cache_ptr,
                  void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,
-                 size_t* without_prefix_offsets, int max_forwarding_tokens, bool enable_qk_pre_norm_before_rotary_pos) {
+                 size_t* without_prefix_offsets, int max_forwarding_tokens, bool enable_qk_pre_norm_before_rotary_pos,
+                 bool no_rope, bool attn_temperature_tuning, float attn_scale, size_t floor_scale) {
   // qk norm before rotary position embedding
   if (enable_qk_pre_norm_before_rotary_pos && q_norm_weight != nullptr && k_norm_weight != nullptr) {
     InvokeQKRmsNorm<SCALAR_T>(qkv_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
-
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
+  auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
   torch::Tensor qkv_tensor =
       torch::from_blob(qkv_ptr, {total_tokens, (num_heads + num_kv_heads * 2) * head_size}, options);
   auto tt = qkv_tensor.split({num_heads * head_size, num_kv_heads * head_size, num_kv_heads * head_size}, -1);
@@ -892,7 +902,7 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
         k_scale, v_scale, stream));
   }
 
-  if (rotary_embedding_cuda.has_value()) {
+  if (!no_rope && rotary_embedding_cuda.has_value()) {
     if (flexible_len != 0) {
       rotary_embedding_cuda->SetInput(reinterpret_cast<int64_t*>(flexible_rotary_embedding_pos_ptr),
                                       reinterpret_cast<int64_t*>(flexible_rotary_embedding_mask_ptr), nullptr,
@@ -907,10 +917,22 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
 
-  if (use_qk_norm && q_norm_weight != nullptr && k_norm_weight != nullptr) {
+  if (!no_rope && use_qk_norm) {
     InvokeQKRmsNorm<SCALAR_T>(qkv_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
+
+  if (attn_temperature_tuning) {
+    torch::Tensor positions_tensor =
+        torch::from_blob(rotary_embedding_pos, {total_tokens}, int_options).to(torch::kFloat32);
+    torch::Tensor attn_scale_tensor =
+        torch::log(torch::floor((positions_tensor + 1.0f) / static_cast<float>(floor_scale)) + 1.0f) * attn_scale +
+        1.0f;
+    attn_scale_tensor = attn_scale_tensor.unsqueeze(-1).to(q_tensor.dtype());
+    // Notice: attn_scale_tensor and q_tensor's multiplication is fp32 in transformers
+    torch::mul_out(q_tensor, q_tensor, attn_scale_tensor);
+  }
+
   if (use_cache) {
     if (attn_backend_config.enable_blocked_multi_token_forwarding_kv)
       CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::CacheCopyFlashAttnLayout<SCALAR_T, CACHE_T, KV_DTYPE>(
@@ -939,7 +961,6 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
   }
   at::Tensor q_tmp_tensor = torch::reshape(q_tensor, {total_tokens, num_heads, head_size});
   c10::optional<at::Tensor> seqused_k = c10::nullopt;
-  auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
   c10::optional<at::Tensor> alibi_slopes_tensor = c10::nullopt;
   if (alibi_slopes.has_value()) {
     alibi_slopes_tensor = torch::from_blob(alibi_slopes.value(), {num_heads}, float32_options);
@@ -1038,7 +1059,8 @@ void AttenVarlen(void* qkv_ptr, void* rotary_embedding_pos, void* rotary_embeddi
       bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, bool use_cache, cudaStream_t stream,                \
       void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr, int64_t kv_cache_block_num,                     \
       int max_blocks_per_seq, size_t* without_prefix_offsets, int max_forwarding_tokens,                              \
-      bool enable_qk_pre_norm_before_rotary_pos)
+      bool enable_qk_pre_norm_before_rotary_pos, bool no_rope, bool attn_temperature_tuning, float attn_scale,        \
+      size_t floor_scale)
 ATTEN_VARLEN(float, float, llm_kernels::utils::KVCacheType::kAuto);
 ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 ATTEN_VARLEN(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -1096,15 +1118,16 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
                           void* workspace_ptr, float layernorm_eps, bool use_qk_norm, void* q_norm_weight,
                           void* k_norm_weight, size_t work_size, int rank, const std::optional<void*>& alibi_slopes,
                           void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr, int32_t* block_table_ptr,
-                          int64_t kv_cache_block_num, int max_blocks_per_seq,
-                          bool enable_qk_pre_norm_before_rotary_pos) {
+                          int64_t kv_cache_block_num, int max_blocks_per_seq, bool enable_qk_pre_norm_before_rotary_pos,
+                          bool no_rope, bool attn_temperature_tuning, float attn_scale, size_t floor_scale) {
   // qk norm before rotary position embedding for paged attention
   if (enable_qk_pre_norm_before_rotary_pos && q_norm_weight != nullptr && k_norm_weight != nullptr) {
     InvokeQKRmsNorm<SCALAR_T>(query_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
   }
-
   auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
+  auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
+  auto int_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kInt64);
   torch::Tensor qkv_tensor =
       torch::from_blob(query_ptr, {total_tokens, (num_heads + num_kv_heads * 2) * head_size}, options);
   auto tt = qkv_tensor.split({num_heads * head_size, num_kv_heads * head_size, num_kv_heads * head_size}, -1);
@@ -1119,15 +1142,26 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
   AttnBackendConfig attn_backend_config;
   Singleton<Environment>::GetInstance()->GetAttnBackendConfig(attn_backend_config);
 
-  if (rotary_embedding_cuda.has_value()) {
+  if (!no_rope && rotary_embedding_cuda.has_value()) {
     rotary_embedding_cuda->SetInput(
         reinterpret_cast<int64_t*>(rotary_embedding_pos), reinterpret_cast<int64_t*>(rotary_embedding_mask),
         reinterpret_cast<SCALAR_T*>(q_tensor_ptr), reinterpret_cast<SCALAR_T*>(k_tensor_ptr), total_tokens, stream);
     CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward());
   }
-  if (use_qk_norm && q_norm_weight != nullptr && k_norm_weight != nullptr) {
+  if (!no_rope && use_qk_norm) {
     InvokeQKRmsNorm<SCALAR_T>(query_ptr, q_norm_weight, k_norm_weight, layernorm_eps, total_tokens, num_heads,
                               num_kv_heads, head_size, reinterpret_cast<int64_t*>(rotary_embedding_mask), stream);
+  }
+
+  if (attn_temperature_tuning) {
+    torch::Tensor positions_tensor =
+        torch::from_blob(rotary_embedding_pos, {total_tokens}, int_options).to(torch::kFloat32);
+    torch::Tensor attn_scale_tensor =
+        torch::log(torch::floor((positions_tensor + 1.0f) / static_cast<float>(floor_scale)) + 1.0f) * attn_scale +
+        1.0f;
+    attn_scale_tensor = attn_scale_tensor.unsqueeze(-1).to(q_tensor.dtype());
+    // Notice: attn_scale_tensor and q_tensor's multiplication is fp32 in transformers
+    torch::mul_out(q_tensor, q_tensor, attn_scale_tensor);
   }
 
   if (attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
@@ -1166,7 +1200,6 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
     c10::optional<const at::Tensor> const_null_tensor = c10::nullopt;
     c10::optional<at::Tensor> alibi_slopes_tensor = c10::nullopt;
     if (alibi_slopes.has_value()) {
-      auto float32_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat32);
       alibi_slopes_tensor = torch::from_blob(alibi_slopes.value(), {num_heads}, float32_options);
     }
 
@@ -1238,7 +1271,8 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
       float layernorm_eps, bool use_qk_norm, void* q_norm_weight, void* k_norm_weight, size_t work_size, int rank,   \
       const std::optional<void*>& alibi_slopes, void* qkv_workspace, void* k_cache_ptr, void* v_cache_ptr,           \
       int32_t* block_table_ptr, int64_t kv_cache_block_num, int max_blocks_per_seq,                                  \
-      bool enable_qk_pre_norm_before_rotary_pos)
+      bool enable_qk_pre_norm_before_rotary_pos, bool no_rope, bool attn_temperature_tuning, float attn_scale,       \
+      size_t floor_scale)
 RUN_PAGED_ATTENTION(float, float, llm_kernels::utils::KVCacheType::kAuto);
 RUN_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
 RUN_PAGED_ATTENTION(float, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2);
@@ -1844,7 +1878,7 @@ void MlaAttenVarlen(void* hidden_buffer_0, void* q_nope_ptr, void* q_pe_ptr, voi
 #endif
   }
 
-// flash attention 2 or flash attention 1
+  // flash attention 2 or flash attention 1
 #if defined(ENABLE_FLASH_ATTN_2) || defined(ENABLE_VLLM_FLASH_ATTN_2)
 
   // refer to github Dao-AILab/flash-attention csrc/flash_attn/flash_api.cpp#L374

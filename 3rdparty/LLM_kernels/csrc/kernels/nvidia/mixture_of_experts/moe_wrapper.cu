@@ -62,7 +62,8 @@ void MoeGemmWrapper<T, WT, OT>::Gemm(void const* input_activations_void, void co
                                      int* expanded_source_row_to_expanded_dest_row, int* expert_for_source_row,
                                      int tp_size, int rank, bool use_lora, size_t best_config_index,
                                      MOEExpertScaleNormalizationMode moe_norm_mode, cudaStream_t stream, bool is_fp8,
-                                     void const* scale1_void, void const* scale2_void, void const* scale3_void) {
+                                     void const* scale1_void, void const* scale2_void, void const* scale3_void,
+                                     RoutingFunctionType custom_routing_function, bool apply_weight) {
   int64_t const num_not_finished = num_rows;
   llm_kernels::nvidia::MOEParallelismConfig parallelism_config(tp_size, rank, 1, 0);
   QuantParams quant_params{};
@@ -83,7 +84,8 @@ void MoeGemmWrapper<T, WT, OT>::Gemm(void const* input_activations_void, void co
                    llm_kernels::nvidia::ActivationType::Swiglu, fc2_expert_weights_void, nullptr, quant_params,
                    num_rows, hidden_size, inter_size, num_experts, topk, workspace_ptr, final_output_void, nullptr,
                    num_not_finished, token_topk_final_scales_void, expanded_source_row_to_expanded_dest_row,
-                   expert_for_source_row, parallelism_config, moe_norm_mode, use_lora, lora_params, stream);
+                   expert_for_source_row, parallelism_config, moe_norm_mode, use_lora, lora_params, stream,
+                   custom_routing_function, apply_weight);
 }
 
 template class MoeGemmWrapper<float, float, float>;

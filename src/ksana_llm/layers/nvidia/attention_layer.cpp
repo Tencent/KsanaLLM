@@ -38,13 +38,14 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
 
   block_size_ = Singleton<Environment>::GetInstance()->GetBlockSize();
   block_token_num_ = Singleton<Environment>::GetInstance()->GetBlockTokenNum();
-  // +4 is because there are three more elements down: RoPEScalingFactor, is_multi_token_forward, mrope_section_ptr
-  enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 4]);
+  // +7 is because there are 6 more elements down:
+  // attn_temperature_tuning_, attn_scale_, floor_scale_, RoPEScalingFactor, is_multi_token_forward, mrope_section_ptr
+  enable_qk_pre_norm_before_rotary_pos_ = std::any_cast<const bool>(parameters[parameter_index + 7]);
 
   // setting scaling factor and mode
   if (position_encoding == PositionEncoding::ROPE) {
-    RoPEScalingFactor rope_scaling_factor_config =
-        std::any_cast<const RoPEScalingFactor>(parameters[parameter_index++]);
+    RoPEScalingFactor rope_scaling_factor_config = std::any_cast<const RoPEScalingFactor>(parameters[parameter_index]);
+    // parameters[parameter_index + 1] is max_batch_size
     llm_kernels::nvidia::RotaryEmbeddingType rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::DEFAULT;
     float scaling_factor = 1.0f;
     float low_freq_factor = 1.0f;
@@ -97,9 +98,9 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
       rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::INTERNLM2_DYNAMIC_NTK_SCALING;
       scaling_factor = rope_scaling_factor_config.factor;
     } else if (rope_scaling_factor_config.type == "mrope") {
-      if (/* is_multi_token_forward */ std::any_cast<const bool>(parameters[parameter_index + 1])) {
+      if (/* is_multi_token_forward */ std::any_cast<const bool>(parameters[parameter_index + 5])) {
         rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::MROPE;
-        mrope_section_ptr = std::any_cast<const int*>(parameters[parameter_index + 2]);
+        mrope_section_ptr = std::any_cast<const int*>(parameters[parameter_index + 6]);
       } else {
         // At the decoding stage, the effect of mrope and rope (default) are the same,
         // so we just adopt rope.
@@ -119,6 +120,11 @@ Status AttentionLayer<T>::Init(const std::vector<std::any>& parameters, std::sha
                                                                   num_heads_ * tensor_para_size_,
                                                                   context_->GetComputeStreams()[rank_].Get()));
     alibi_slopes_ = reinterpret_cast<void*>(cos_sin_cache_ptr) + num_heads_ * rank_ * sizeof(float);
+  } else if (position_encoding == PositionEncoding::NO_ROPE) {
+    no_rope_ = true;
+    attn_temperature_tuning_ = std::any_cast<const size_t>(parameters[parameter_index + 2]) > 0;
+    attn_scale_ = std::any_cast<const float>(parameters[parameter_index + 3]);
+    floor_scale_ = std::any_cast<const size_t>(parameters[parameter_index + 4]);
   }
   StreamSynchronize(context_->GetComputeStreams()[rank_]);
   return Status();

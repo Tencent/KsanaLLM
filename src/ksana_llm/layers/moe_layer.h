@@ -58,6 +58,8 @@ class MoeLayer : public BaseLayer {
   size_t lora_workspace_size_;
   size_t moe_workspace_size_;
 
+  bool apply_weight_ = false;
+
   void* topk_weights_ptr_;
   size_t topk_weights_ptr_size;
   void* topk_ids_ptr_;

@@ -641,8 +641,8 @@ template void InvokeAddResPreLayerNorm(__nv_bfloat16* output, __nv_bfloat16* nor
 
 template <typename T>
 __global__ void InvokeRmsNorm3DKernel(const T* __restrict input, const T* __restrict gamma, T* output,
-                                        const float layernorm_eps, int32_t len, int32_t m, int32_t n, int32_t start,
-                                        int32_t end, const int64_t* __restrict__ mask) {
+                                      const float layernorm_eps, int32_t len, int32_t m, int32_t n, int32_t start,
+                                      int32_t end, const int64_t* __restrict__ mask) {
   const int32_t tid = threadIdx.x;
   const int token_idx = blockIdx.x;
   // Filter out some unnecessary 2D matrices.
@@ -669,9 +669,15 @@ __global__ void InvokeRmsNorm3DKernel(const T* __restrict input, const T* __rest
     }
     __syncthreads();
 
-    for (int32_t i = tid; i < n; i += blockDim.x) {
-      output[matrix_offset + i] =
-          ClampInfForHalf<T>((((float)input[matrix_offset + i]) * s_variance) * (float)(ldg(&gamma[i])));
+    if (gamma != nullptr) {
+      for (int32_t i = tid; i < n; i += blockDim.x) {
+        output[matrix_offset + i] =
+            ClampInfForHalf<T>((((float)input[matrix_offset + i]) * s_variance) * (float)(ldg(&gamma[i])));
+      }
+    } else {
+      for (int32_t i = tid; i < n; i += blockDim.x) {
+        output[matrix_offset + i] = ClampInfForHalf<T>((((float)input[matrix_offset + i]) * s_variance));
+      }
     }
   }
 }
