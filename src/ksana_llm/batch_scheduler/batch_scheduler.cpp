@@ -40,7 +40,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
   waiting_reqs_.reserve(batch_scheduler_config_.max_waiting_queue_len * dp_num);
 
   schedule_output_group_ = std::make_shared<ScheduleOutputGroup>(dp_num);
-  KLLM_LOG_DEBUG << "pp_batch_num_" << pp_batch_num_ << ", batch_scheduler_config_.pp_multibatch_wb_strategy="
+  KLLM_LOG_DEBUG << "pp_batch_num_=" << pp_batch_num_ << ", batch_scheduler_config_.pp_multibatch_wb_strategy="
                  << batch_scheduler_config_.pp_multibatch_wb_strategy;
   if (batch_scheduler_config_.pp_multibatch_wb_strategy != PPMultibatchWBStrategy::NO_WB) {
     pp_multibatch_wl_balancer_ =
@@ -184,6 +184,13 @@ void BatchScheduler::BalanceWaitingReqs() {
   std::vector<float> workload(dp_num_, 0);
   for (size_t i = 0; i < dp_num_; ++i) {
     auto& waiting_reqs = dp_waiting_reqs_[i];
+    for (auto& req : waiting_reqs) {
+      int64_t tokens_num = req->forwarding_tokens.size() - req->kv_cached_token_num;
+      tokens_num = tokens_num > 0 ? tokens_num : 1;
+      waiting_reqs_with_index.emplace_back(
+          std::make_pair<size_t, std::shared_ptr<InferRequest>>(static_cast<size_t>(tokens_num), std::move(req)));
+    }
+    waiting_reqs.clear();
 
     size_t running_size = 0;
     size_t swapped_size = 0;
