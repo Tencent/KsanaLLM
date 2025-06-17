@@ -434,18 +434,19 @@ bool TaskDispatcher::CheckConnection(const std::string& group_key, int device_id
     }
   }
 #ifdef ENABLE_CUDA
-  if (config_.communication_type == CommunicationType::NCCL &&
-      nccl_communicator_->IsConnectionReady(group_key, device_idx) &&
-      zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
-    KLLM_LOG_INFO << "Connection " << connection_id << " is ready for both ZMQ and NCCL.";
-    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
-    task_retry_counts_[connection_id] = 1;  // 重置重试计数
-    return true;
-  } else {
-    std::lock_guard<std::mutex> lock(retry_counts_mutex_);
-    task_retry_counts_.erase(connection_id);
-    KLLM_LOG_ERROR << "Connection " << connection_id << " is not ready for ZMQ or NCCL.";
-    return false;  // 连接未准备好
+  if (config_.communication_type == CommunicationType::NCCL) {
+    if (nccl_communicator_->IsConnectionReady(group_key, device_idx) &&
+        zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
+      KLLM_LOG_INFO << "Connection " << connection_id << " is ready for both ZMQ and NCCL.";
+      std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+      task_retry_counts_[connection_id] = 1;  // 重置重试计数
+      return true;
+    } else {
+      std::lock_guard<std::mutex> lock(retry_counts_mutex_);
+      task_retry_counts_.erase(connection_id);
+      KLLM_LOG_ERROR << "Connection " << connection_id << " is not ready for ZMQ or NCCL.";
+      return false;  // 连接未准备好
+    }
   }
 #endif
   if (zmq_communicator_->IsConnectionReady(group_key, device_idx)) {
