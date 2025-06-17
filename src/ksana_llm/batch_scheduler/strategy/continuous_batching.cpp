@@ -288,8 +288,9 @@ void ContinuousBatchingStrategy::UpdateRunningRequests() {
     req->output_mutex.unlock();
 
     req->req_ctx->emplace("status_code", std::to_string(static_cast<int>(req->finish_status.GetCode())));
-    opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(*req->req_ctx);
-
+    std::unordered_map<std::string, std::string> filtered_ctx = *req->req_ctx;
+    filtered_ctx.erase("kv-comm-request-id");
+    opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(filtered_ctx);
     if (!status.OK()) {
       KLLM_LOG_ERROR << "UpdateRequestTokens " << req << " error, recompute it, info: " << status.GetMessage();
       req->draft_tokens.clear();

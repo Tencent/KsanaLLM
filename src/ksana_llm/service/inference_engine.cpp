@@ -283,7 +283,9 @@ Status InferenceEngine::Initialize() {
 }
 
 Status InferenceEngine::HandleRequest(std::shared_ptr<Request> &req) {
-  opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(*req->req_ctx);
+  std::unordered_map<std::string, std::string> filtered_ctx = *req->req_ctx;
+  filtered_ctx.erase("kv-comm-request-id");
+  opentelemetry::common::KeyValueIterableView<std::unordered_map<std::string, std::string>> attributes(filtered_ctx);
   REPORT_COUNTER(forward_req_total_num, static_cast<size_t>(1), attributes);
   REPORT_METRIC(metric_input_tokens_num, req->input_tokens.size(), attributes);
 
