@@ -77,11 +77,6 @@ std::vector<Tensor>& ExpertParallelDataTransfer<T>::RecvHiddenUnitBufferForEP(
   // rank = 0, receive hidden_states from other nodes.
   HiddenUnitDeviceBuffer* hidden_unit = RecvExpertHiddenUnits(forwarding_context.rank_);
   if (hidden_unit != nullptr) {
-    bool is_prefill = forwarding_context.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
-    // Every ep-worker copy residual_buffer_ for MoE computation. need barrier???
-    // CopyFromHiddenUnitBuffer(buffer[0], GetCurrentExpertRecvHiddenUnitBuffer(), forwarding_context_.rank_,
-    // is_prefill);
-
     hidden_device_buffer_.push_back(hidden_unit);
     size_t rank = forwarding_context.rank_;
     KLLM_LOG_DEBUG << fmt::format(
@@ -112,11 +107,6 @@ std::vector<Tensor>& ExpertParallelDataTransfer<T>::AsyncRecvHiddenUnitBufferFor
   // rank = 0, receive hidden_states from other nodes.
   HiddenUnitDeviceBuffer* hidden_unit = AsyncRecvExpertHiddenUnits(forwarding_context.rank_);
   if (hidden_unit != nullptr) {
-    bool is_prefill = forwarding_context.model_input_->infer_stage == InferStage::STAGE_CONTEXT;
-    // Every ep-worker copy residual_buffer_ for MoE computation. need barrier???
-    // CopyFromHiddenUnitBuffer(buffer[0], GetCurrentExpertRecvHiddenUnitBuffer(), forwarding_context_.rank_,
-    // is_prefill);
-
     hidden_device_buffer_.push_back(hidden_unit);
 
     std::vector<Tensor>& buffer = GetExpertRecvHiddenUnitBufferRef(hidden_unit, forwarding_context);

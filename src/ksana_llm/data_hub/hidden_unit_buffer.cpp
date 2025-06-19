@@ -18,6 +18,7 @@ HiddenUnitBufferPool::HiddenUnitBufferPool() {
   InitializeBufferSize();
   recv_waiter_ = std::make_shared<Waiter>(1);
   send_waiter_ = std::make_shared<Waiter>(1);
+  pending_recv_count_ = 0;
 }
 
 void HiddenUnitBufferPool::PreAllocateDeviceBuffer() {
@@ -236,15 +237,43 @@ Status HiddenUnitBufferPool::PutToDeviceRecvQueue(HiddenUnitDeviceBuffer* hidden
 }
 
 void HiddenUnitBufferPool::WaitUtilReadyToRecv() {
-  recv_waiter_->Wait();
-  recv_waiter_->Reset(1);
+  bool should_wait = false;
+  {
+    std::lock_guard<std::mutex> lock(recv_mutex_);
+    // If no threads have called GetFromDeviceRecvQueue, we should wait
+    if (pending_recv_count_ <= 0) {
+      should_wait = true;
+    } else {
+      // The caller will add a buffer to device buffer, decrease in advance
+      pending_recv_count_--;
+    }
+  }
+
+  // Release the mutex before waiting to avoid deadlock
+  if (should_wait) {
+    recv_waiter_->Wait();
+    recv_waiter_->Reset(1);
+    {
+      // After being notified, we need to decrement the counter
+      std::lock_guard<std::mutex> lock(recv_mutex_);
+      pending_recv_count_--;
+    }
+  }
 }
 
 void HiddenUnitBufferPool::NotifySendFinished() { send_waiter_->Notify(); }
 
 HiddenUnitDeviceBuffer* HiddenUnitBufferPool::GetFromDeviceRecvQueue(size_t schedule_id) {
+  {
+    std::lock_guard<std::mutex> lock(recv_mutex_);
+    // Increment the count of pending receives
+    pending_recv_count_++;
+  }
+  // Notify one waiter if any
   recv_waiter_->Notify();
-  return recv_device_buffers_.Get(schedule_id);
+  auto buffer = recv_device_buffers_.Get(schedule_id);
+
+  return buffer;
 }
 
 Status HiddenUnitBufferPool::PutToSendQueue(HiddenUnitDeviceBuffer* hidden_unit) {

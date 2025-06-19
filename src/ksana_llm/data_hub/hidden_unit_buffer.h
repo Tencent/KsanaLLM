@@ -131,6 +131,12 @@ class HiddenUnitBufferPool {
   // Make send operation blocked until finished.
   std::shared_ptr<Waiter> send_waiter_ = nullptr;
 
+  // Mutex to protect pending_recv_count_
+  std::mutex recv_mutex_;
+
+  // Count of pending receives (GetFromDeviceRecvQueue calls that need matching WaitUtilReadyToRecv calls)
+  int pending_recv_count_ = 0;
+
   // free device buffer, resuable.
   BlockingQueue<HiddenUnitDeviceBuffer*> free_device_buffers_;
 

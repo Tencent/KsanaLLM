@@ -239,3 +239,94 @@ TEST_F(HiddenUnitBufferTest, TestHiddenUnitBufferPool) {
 
   DestroyHiddenUnitBufferPool();
 }
+
+TEST_F(HiddenUnitBufferTest, TestMultiThreadRecvWait) {
+  InitializeHiddenUnitBufferPool();
+  InitBufferSize();
+
+  // Test with one sender and multiple receivers with different timing
+  {
+    std::vector<int> num_iterations = {5, 4, 8, 6};  // Number of buffers for every receiver
+    const int num_receivers = 4;                  // Number of receiver threads
+
+    std::atomic<int> sender_iteration(0);
+    std::vector<std::atomic<int>> receiver_counts(num_receivers);
+
+    // Sender thread: repeatedly calls WaitUtilReadyToRecv -> PutToDeviceRecvQueue
+    auto sender_fn = [&]() {
+      int total_iterations = 0;
+      std::vector<int> sent_buffer_num(num_receivers);
+      for (int r = 0; r < num_receivers; r++) {
+        total_iterations += num_iterations[r];
+        sent_buffer_num[r] = 0;
+      }
+
+      while (total_iterations > 0) {
+        for (int r = 0; r < num_receivers; r++) {
+          if (sent_buffer_num[r] >= num_iterations[r]) {
+            continue;
+          }
+          // First wait until ready to receive
+          GetHiddenUnitBufferPool()->WaitUtilReadyToRecv();
+
+          auto buffer = GetHiddenUnitBufferPool()->GetDeviceBuffer();
+          buffer->schedule_id = r;
+
+          // Then put buffer in the queue
+          GetHiddenUnitBufferPool()->PutToDeviceRecvQueue(buffer);
+
+          sent_buffer_num[r]++;
+          total_iterations--;
+
+          // Add some delay between iterations
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+      }
+    };
+
+    // Receiver threads: call GetFromDeviceRecvQueue at different times
+    std::vector<std::thread> receiver_threads;
+    for (int r = 0; r < num_receivers; r++) {
+      receiver_threads.emplace_back([&, r]() {
+        // Each receiver has a different delay pattern
+        int delay_ms = (r * 30) % 100;  // Different initial delay for each receiver
+
+        for (int i = 0; i < num_iterations[r]; i++) {
+          // Add some variable delay to create different timing patterns
+          std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+
+          // Try to get the buffer for the current iteration
+          try {
+            HiddenUnitDeviceBuffer* received_buffer = GetHiddenUnitBufferPool()->GetFromDeviceRecvQueue(r);
+            // Verify the buffer and free it
+            EXPECT_EQ(received_buffer->schedule_id, r);
+
+            GetHiddenUnitBufferPool()->FreeDeviceBuffer(received_buffer);
+            receiver_counts[r]++;
+            // Change delay for next iteration to create different timing patterns
+            delay_ms = (delay_ms + 23) % 120;
+          } catch (const std::exception& e) {
+            // If we get an exception, just continue
+            KLLM_LOG_ERROR << "Receiver " << r << " got exception: " << e.what();
+          }
+        }
+      });
+    }
+
+    // Start sender thread
+    std::thread sender_thread(sender_fn);
+    sender_thread.join();
+
+    // Wait for receivers to finish
+    for (auto& thread : receiver_threads) {
+      thread.join();
+    }
+
+    // Verify that all receivers got expected number of buffers
+    for (int r = 0; r < num_receivers; r++) {
+      EXPECT_EQ(num_iterations[r], receiver_counts[r]);
+    }
+  }
+
+  DestroyHiddenUnitBufferPool();
+}
