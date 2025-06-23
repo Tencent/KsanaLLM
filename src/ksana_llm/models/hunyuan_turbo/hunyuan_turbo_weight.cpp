@@ -11,9 +11,9 @@ HunyuanTurboWeight<T>::HunyuanTurboWeight(const ModelConfig& model_config, int r
     : CommonWeight<T>(model_config, rank, context) {}
 
 template <typename T>
-Status HunyuanTurboWeight<T>::LoadWeightsFromFile(std::shared_ptr<BaseFileTensorLoader>& weights_loader,
-                                                  std::vector<std::string>& weight_name_list,
-                                                  std::vector<std::string>& custom_name_list) {
+Status HunyuanTurboWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensorLoader> weights_loader,
+                                                  const std::vector<std::string>& weight_name_list,
+                                                  const std::vector<std::string>& custom_name_list) {
   CommonWeight<T>::LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
   SetDevice(rank_);
   return Status();
