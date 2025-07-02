@@ -65,17 +65,28 @@ nvidia-docker run \
 pip install -r requirements.txt
 ```
 
-#### 1.2 Direct Use of Internal Nvidia GPU Image (For H20)
+#### 1.2 Direct Use of Internal Nvidia GPU Image 
 
-1. Internal Image Name:
+1. Internal Image Name (For H20 / cuda-124):
 
 ```bash
 mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2
 ```
 
-2. Container Creation:
+
+2. Internal Image Name (For A10 / cuda-118):
+
 ```bash
- sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia  mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+mirrors.tencent.com/todacc/venus-numerous-llm:1.0.0
+```
+
+3. Container Creation:
+```bash
+ # For H20 / cuda-124
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-std-base-tlinux4-ksana-hopper-gpu-rdma:0.1.2 /bin/bash
+
+ # For A10 / cuda-118
+ sudo docker run -itd --name xxx -v /data1/:/data1 --network host  --shm-size=10g --privileged --gpus all -v /usr/local/nvidia:/usr/local/nvidia mirrors.tencent.com/todacc/venus-numerous-llm:1.0.0 /bin/bash
  ```
 
 #### 1.3 Direct Use of Tencent Cloud Nvidia GPU Image
