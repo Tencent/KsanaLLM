@@ -35,10 +35,8 @@ class HunyuanTurboTest : public testing::Test {
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
     const auto &env = Singleton<Environment>::GetInstance();
-    env->ParseConfig(config_path);
-    env->batch_scheduler_config_.max_token_len = 256;
-    env->ParseModelConfig("/model/hunyuan_turbo/Hunyuan-Turbo-2B", "/model/hunyuan_turbo/Hunyuan-Turbo-2B");
-    env->GetModelConfig("", model_config);
+    env->ParseConfig(config_path, "/model/hunyuan_turbo/Hunyuan-Turbo-2B");
+    env->GetModelConfig(model_config);
 
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();
@@ -124,7 +122,7 @@ class HunyuanTurboTest : public testing::Test {
     // ContextDecode
     ForwardRequest forward;
     forward.cache_manager = cache_manager;
-    std::vector<int> input_ids = {233, 1203};;
+    std::vector<int> input_ids = {233, 1203};
     forward.forwarding_tokens = &input_ids;
     forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
