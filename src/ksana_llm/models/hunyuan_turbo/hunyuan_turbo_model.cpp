@@ -51,7 +51,6 @@ Status HunyuanTurboModel<T>::LayerForward(ForwardingContext<T>& forwarding_conte
 
 template class HunyuanTurboModel<float>;
 template class HunyuanTurboModel<float16>;
-#ifdef ENABLE_BFLOAT16
 template class HunyuanTurboModel<bfloat16>;
-#endif
+
 }  // namespace ksana_llm

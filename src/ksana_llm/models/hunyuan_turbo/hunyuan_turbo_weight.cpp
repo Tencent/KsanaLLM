@@ -26,8 +26,6 @@ void HunyuanTurboWeight<T>::ProcessWeights() {
 
 template class HunyuanTurboWeight<float>;
 template class HunyuanTurboWeight<float16>;
-#ifdef ENABLE_BFLOAT16
 template class HunyuanTurboWeight<bfloat16>;
-#endif
 
 }  // namespace ksana_llm
