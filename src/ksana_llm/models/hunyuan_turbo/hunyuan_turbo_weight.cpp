@@ -7,8 +7,9 @@
 namespace ksana_llm {
 
 template <typename T>
-HunyuanTurboWeight<T>::HunyuanTurboWeight(const ModelConfig& model_config, int rank, std::shared_ptr<Context> context)
-    : CommonWeight<T>(model_config, rank, context) {}
+HunyuanTurboWeight<T>::HunyuanTurboWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
+                                          int rank, std::shared_ptr<Context> context)
+    : CommonWeight<T>(model_config, runtime_config, rank, context) {}
 
 template <typename T>
 Status HunyuanTurboWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensorLoader> weights_loader,

@@ -18,8 +18,8 @@ namespace ksana_llm {
 template <typename T>
 class HunyuanTurboModel : public CommonModel<T> {
  public:
-  HunyuanTurboModel(const ModelConfig& model_config, const int rank, std::shared_ptr<Context> context,
-                    std::shared_ptr<BaseWeight> base_weight);
+  HunyuanTurboModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
+                    std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight);
 
  private:
   Status CreateLayers(LayerCreationContext<T>& creation_context, ModelCreationConfig& model_creation_config) override;

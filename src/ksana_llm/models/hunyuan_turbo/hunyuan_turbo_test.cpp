@@ -37,6 +37,7 @@ class HunyuanTurboTest : public testing::Test {
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path, "/model/hunyuan_turbo/Hunyuan-Turbo-2B");
     env->GetModelConfig(model_config);
+    env->GetRuntimeConfig(runtime_config);
 
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();
@@ -70,6 +71,7 @@ class HunyuanTurboTest : public testing::Test {
 
  protected:
   ModelConfig model_config;
+  RuntimeConfig runtime_config;
   std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
   std::shared_ptr<Context> context_{nullptr};
   size_t schedule_id = 123;
@@ -94,7 +96,7 @@ class HunyuanTurboTest : public testing::Test {
     EventCreate(&stop);
 
     std::shared_ptr<BaseWeight> hunyuan_turbo_weight =
-        std::make_shared<HunyuanTurboWeight<weight_data_type>>(model_config, 0, context_);
+        std::make_shared<HunyuanTurboWeight<weight_data_type>>(model_config, runtime_config, 0, context_);
     // Start Loader Weight
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
@@ -116,7 +118,8 @@ class HunyuanTurboTest : public testing::Test {
     }
     hunyuan_turbo_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<HunyuanTurboModel<weight_data_type>> hunyuan_turbo =
-        std::make_shared<HunyuanTurboModel<weight_data_type>>(model_config, 0, context_, hunyuan_turbo_weight);
+        std::make_shared<HunyuanTurboModel<weight_data_type>>(model_config, runtime_config, 0, context_,
+                                                              hunyuan_turbo_weight);
     hunyuan_turbo->AllocResources(schedule_id);
 
     // ContextDecode
@@ -147,7 +150,7 @@ class HunyuanTurboTest : public testing::Test {
     // prepare base block ids in rank_0
     int32_t origin_block_id = (uintptr_t(forward.kv_cache_ptrs[0][0]) -
                                uintptr_t(block_allocator_group->GetDeviceBlockAllocator(0)->GetBlocksBasePtr())) /
-                              (2 * model_config.num_layer * model_config.block_token_num * model_config.head_num *
+                              (2 * model_config.num_layer * runtime_config.block_token_num * model_config.head_num *
                                model_config.size_per_head) /
                               GetTypeSize(Singleton<Environment>::GetInstance()->GetKVCacheType());
     forward.atb_kv_cache_base_blk_ids[0].push_back(
