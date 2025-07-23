@@ -37,7 +37,6 @@ class HunyuanTurboTest : public testing::Test {
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path, "/model/hunyuan_turbo/Hunyuan-Turbo-2B");
     env->GetModelConfig(model_config);
-    env->GetRuntimeConfig(runtime_config);
 
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig();
@@ -46,6 +45,8 @@ class HunyuanTurboTest : public testing::Test {
 
     block_manager_config.device_allocator_config.blocks_num = 10;  // This test just need a few blocks;
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
+
+    env->GetRuntimeConfig(runtime_config);
 
     BlockAllocatorGroupConfig group_1_config;
     group_1_config.devices = {0};
@@ -150,16 +151,15 @@ class HunyuanTurboTest : public testing::Test {
     // prepare base block ids in rank_0
     int32_t origin_block_id = (uintptr_t(forward.kv_cache_ptrs[0][0]) -
                                uintptr_t(block_allocator_group->GetDeviceBlockAllocator(0)->GetBlocksBasePtr())) /
-                              (2 * model_config.num_layer * runtime_config.block_token_num * model_config.head_num *
-                               model_config.size_per_head) /
-                              GetTypeSize(Singleton<Environment>::GetInstance()->GetKVCacheType());
+                              (2 * model_config.num_layer * runtime_config.attn_backend_config.block_token_num *
+                               model_config.head_num * model_config.size_per_head) /
+                              runtime_config.attn_backend_config.kv_cache_dtype;
     forward.atb_kv_cache_base_blk_ids[0].push_back(
         {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
 #endif
-    Memset(forward.kv_cache_ptrs[0][0], 0, Singleton<Environment>::GetInstance()->GetBlockSize());
-    KLLM_LOG_DEBUG << fmt::format(
-        "kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
-        forward.kv_cache_ptrs[0][0] + (Singleton<Environment>::GetInstance()->GetBlockSize()));
+    Memset(forward.kv_cache_ptrs[0][0], 0, runtime_config.attn_backend_config.block_size);
+    KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
+                                  forward.kv_cache_ptrs[0][0] + (runtime_config.attn_backend_config.block_size));
 
     ForwardRequest decode_forward = forward;
     decode_forward.cache_manager = cache_manager;
