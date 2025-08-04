@@ -20,7 +20,7 @@ HunyuanTurboModel<T>::HunyuanTurboModel(const ModelConfig& model_config, const R
 }
 
 template <typename T>
-Status HunyuanTurboModel<T>::CreateLayers(LayerCreationContext<T>& creation_context,
+Status HunyuanTurboModel<T>::CreateLayers(LayerCreationContext& creation_context,
                                           ModelCreationConfig& model_creation_config) {
   auto& model_config = model_creation_config.attn_config.model_config;
   DataType weight_type = model_config.weight_data_type;
@@ -35,7 +35,7 @@ Status HunyuanTurboModel<T>::CreateLayers(LayerCreationContext<T>& creation_cont
 }
 
 template <typename T>
-Status HunyuanTurboModel<T>::LayerForward(ForwardingContext<T>& forwarding_context, const RunMode run_mode) {
+Status HunyuanTurboModel<T>::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
 
   std::vector<Tensor>& residual_buffer =

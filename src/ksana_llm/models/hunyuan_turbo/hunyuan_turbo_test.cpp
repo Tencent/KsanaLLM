@@ -283,6 +283,7 @@ TEST_F(HunyuanTurboTest, ForwardTest) {
   // fp16 forward
   model_config.is_quant = false;
   model_config.weight_data_type = TYPE_FP16;
+  runtime_config.inter_data_type = model_config.weight_data_type;
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestHunyuanTurboForward<float16>();
@@ -292,6 +293,7 @@ TEST_F(HunyuanTurboTest, ForwardTest) {
 
   model_config.is_quant = false;
   model_config.weight_data_type = TYPE_BF16;
+  runtime_config.inter_data_type = model_config.weight_data_type;
   model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   TestHunyuanTurboForward<bfloat16>();
