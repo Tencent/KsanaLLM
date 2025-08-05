@@ -13,10 +13,10 @@ template <typename T>
 HunyuanTurboModel<T>::HunyuanTurboModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
                                         const int rank, std::shared_ptr<Context> context,
                                         std::shared_ptr<BaseWeight> base_weight)
-    : CommonModel<T>(model_config, runtime_config, rank, context), cla_share_factor_(model_config.cla_share_factor) {
+    : CommonModel(model_config, runtime_config, rank, context), cla_share_factor_(model_config.cla_share_factor) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
-  CommonModel<T>::InitRunConfig(model_run_config, base_weight);
+  CommonModel::InitRunConfig(model_run_config, base_weight);
 }
 
 template <typename T>

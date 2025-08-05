@@ -16,7 +16,7 @@
 namespace ksana_llm {
 
 template <typename T>
-class HunyuanTurboModel : public CommonModel<T> {
+class HunyuanTurboModel : public CommonModel {
  public:
   HunyuanTurboModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
                     std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight);
@@ -28,8 +28,8 @@ class HunyuanTurboModel : public CommonModel<T> {
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using CommonModel<T>::GetHiddenUnitBuffer;
-  using CommonModel<T>::SetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBuffer;
+  using CommonModel::SetHiddenUnitBuffer;
 
  private:
   // for cla (if the model not use cross of attention, default nullptr)
