@@ -118,9 +118,8 @@ class HunyuanTurboTest : public testing::Test {
       StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
     }
     hunyuan_turbo_weight->ProcessWeights();  // End Loader Weight
-    std::shared_ptr<HunyuanTurboModel<weight_data_type>> hunyuan_turbo =
-        std::make_shared<HunyuanTurboModel<weight_data_type>>(model_config, runtime_config, 0, context_,
-                                                              hunyuan_turbo_weight);
+    std::shared_ptr<HunyuanTurboModel> hunyuan_turbo =
+        std::make_shared<HunyuanTurboModel>(model_config, runtime_config, 0, context_, hunyuan_turbo_weight);
     hunyuan_turbo->AllocResources(schedule_id);
 
     // ContextDecode

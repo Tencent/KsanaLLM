@@ -15,7 +15,6 @@
 
 namespace ksana_llm {
 
-template <typename T>
 class HunyuanTurboModel : public CommonModel {
  public:
   HunyuanTurboModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
@@ -37,7 +36,7 @@ class HunyuanTurboModel : public CommonModel {
   ClaBuffers cla_buffers_;
   TensorBuffer* moe_buffer_;
 
-  std::map<int, std::shared_ptr<SimpleDecoderLayer<T>>> decoder_layers_;
+  std::map<int, std::shared_ptr<SimpleDecoderLayer>> decoder_layers_;
 };
 
 }  // namespace ksana_llm
