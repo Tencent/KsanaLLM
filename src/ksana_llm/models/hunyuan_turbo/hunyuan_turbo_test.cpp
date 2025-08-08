@@ -75,7 +75,7 @@ class HunyuanTurboTest : public testing::Test {
   RuntimeConfig runtime_config;
   std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
   std::shared_ptr<Context> context_{nullptr};
-  size_t schedule_id = 123;
+  size_t schedule_id = 0;
 
   CacheManagerConfig cache_manager_config;
   std::shared_ptr<CacheManagerInterface> cache_manager = nullptr;
