@@ -277,7 +277,6 @@ class HunyuanTurboTest : public testing::Test {
 };
 
 TEST_F(HunyuanTurboTest, ForwardTest) {
-//  Py_Initialize();
 #ifdef ENABLE_CUDA
   // fp16 forward
   model_config.is_quant = false;
@@ -300,5 +299,4 @@ TEST_F(HunyuanTurboTest, ForwardTest) {
   // fp8 forward
 #  endif
 #endif
-  //  Py_Finalize();
 }
