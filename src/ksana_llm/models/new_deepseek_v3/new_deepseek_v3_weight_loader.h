@@ -39,6 +39,6 @@ class NewDeepSeekV3WeightLoader : public BaseModelWeightLoader {
   RuntimeConfig runtime_config_;
   std::unique_ptr<NewDeepSeekV3WeightImplBase> weight_impl_;
   // rank -> weight_name
-  std::vector<std::unordered_set<std::string>> to_be_permuted_weights_;
+  std::vector<std::unordered_set<std::string>> weights_to_permute_;
 };
 }  // namespace ksana_llm
