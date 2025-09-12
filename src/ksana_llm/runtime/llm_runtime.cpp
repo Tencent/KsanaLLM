@@ -466,13 +466,13 @@ Status LlmRuntime::MTPForward(
 
   ReorderInferRequests(mtp_reqs);
 
-  std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_req;
-  std::vector<SamplingRequest> sampling_req;
-  BuildForwardRequests(multi_batch_id, mtp_reqs, grouped_req);
-  BuildSamplingRequest(multi_batch_id, mtp_reqs, sampling_req);
+  std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> sync_grouped_req;
+  std::vector<SamplingRequest> sync_sampling_req;
+  BuildForwardRequests(multi_batch_id, mtp_reqs, sync_grouped_req);
+  BuildSamplingRequest(multi_batch_id, mtp_reqs, sync_sampling_req);
 
-  Forward(multi_batch_id, mtp_reqs, epilogue, grouped_req, RunMode::kNextN);
-  Sampling(multi_batch_id, mtp_reqs, sampling_reqs, false);
+  Forward(multi_batch_id, mtp_reqs, epilogue, sync_grouped_req, RunMode::kNextN);
+  Sampling(multi_batch_id, mtp_reqs, sync_sampling_req, false);
 
   for (size_t i = 0; i < mtp_reqs.size(); ++i) {
     auto& req = mtp_reqs[i];

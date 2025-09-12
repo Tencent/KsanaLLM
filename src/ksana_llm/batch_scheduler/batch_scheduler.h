@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -96,6 +97,16 @@ class BatchScheduler : public BatchSchedulerInterface {
   // grammar compilation
   void ProcessGrammarCompilation(std::shared_ptr<InferRequest> req);
 
+  // ADP Balance related methods
+  void BalanceADPRequests(size_t multi_batch_id);
+  void CalculatePrefillWorkload(std::vector<float> &workload);
+  void DistributeRequestsByToken(
+      const std::vector<std::pair<size_t, std::shared_ptr<InferRequest>>> &requests_with_tokens);
+  bool IsADPBalanceTimeout();
+  void UpdateQPS(size_t request_count);
+  size_t GetCurrentPrefillAccumulationMaxSteps();
+  size_t GetCurrentPrefillAccumulationMaxTimeMs();
+
  private:
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
@@ -155,6 +166,17 @@ class BatchScheduler : public BatchSchedulerInterface {
   std::shared_ptr<LlmRuntime> llm_runtime_ = nullptr;
 
   std::shared_ptr<MultiBatchController> multi_batch_controller_ = nullptr;
+
+  // ADP Balance related members
+  size_t adp_balance_waiting_iters_ = 0;
+  size_t adp_balance_context_batches_ = 0;
+  std::chrono::steady_clock::time_point adp_balance_start_time_;
+
+  // QPS tracking members
+  std::chrono::steady_clock::time_point last_qps_update_time_;
+  size_t request_count_window_ = 0;
+  double current_qps_ = 0.0;
+  static constexpr size_t QPS_UPDATE_INTERVAL_SECONDS = 10;
 };
 
 }  // namespace ksana_llm
