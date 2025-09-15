@@ -1,0 +1,382 @@
+/* Copyright 2025 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "engine/inference_engine.h"
+
+#include <chrono>
+#include <memory>
+#include <thread>
+
+#include "cache_manager/cache_manager_factory.h"
+#include "data_hub/data_hub.h"
+#include "data_hub/expert_data_hub.h"
+#include "engine/model_driver.h"
+#include "periphery/version_reporter.h"
+#include "profiler/reporter.h"
+#include "runtime/draft_generator/trie_generator.h"
+#include "runtime/infer_request.h"
+#include "runtime/layer_progress_tracker.h"
+#include "runtime/weight_instance.h"
+#include "transfer/transfer_engine.h"
+#include "utils/dynamic_memory_counter.h"
+#include "utils/dynamic_memory_pool.h"
+#include "utils/environment.h"
+#include "utils/memory_allocator.h"
+#include "utils/ret_code.h"
+#include "utils/singleton.h"
+#include "utils/status.h"
+#include "utils/tensor.h"
+#include "utils/tokenizer.h"
+#include "utils/waiter.h"
+
+namespace ksana_llm {
+
+InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue,
+                                 std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
+    : request_queue_(request_queue), env_(env), context_(context) {
+#ifdef ENABLE_ACL
+  // Disable dynamic memory buffer for ascend device, because atb attention maybe crash in this.
+  DeviceMemoryPool::Disable();
+#else
+  // TODO(yancyliu): Enable memory pool later.
+  DeviceMemoryPool::Disable();
+#endif
+
+  model_driver_ = std::make_shared<ModelDriver>(request_queue_, context_);
+}
+
+InferenceEngine::~InferenceEngine() { KLLM_LOG_DEBUG << "InferenceEngine destroyed."; }
+
+void InferenceEngine::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
+  model_driver_->SetIpcFuncWrapper(ipc_func_wrapper);
+}
+
+Status InferenceEngine::Initialize() {
+  // Initialize schedule output and hidden unit buffer pool, only for engine.
+  // Must be called after block manager is set.
+  InitializeScheduleOutputPool();
+
+  // Initialize device communications.
+  STATUS_CHECK_RETURN(model_driver_->InitDeviceCommuniction());
+
+  RuntimeConfig runtime_config;
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+
+  ModelConfig model_config;
+  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
+
+  PipelineConfig pipeline_config;
+  STATUS_CHECK_RETURN(env_->GetPipelineConfig(pipeline_config));
+
+  // Only for distributed mode.
+  if (!context_->global->IsStandalone()) {
+    InitializeHiddenUnitBufferPool();  // Does HiddenUnitBufferPool must has one comm type? (No)
+    GetHiddenUnitBufferPool()->SetCommType(DistributedCommunicationType::ALLTOALL);
+
+    distributed_control_coordinator_ =
+        std::make_shared<DistributedControlCoordinator>(GetPacketObject, GetScheduleOutputPool(), context_);
+
+    KLLM_LOG_INFO << "InferenceEngine::Initialize distributed mode, start to initialize control cluster.";
+    distributed_control_coordinator_->InitializeCluster();
+    KLLM_LOG_INFO << "Initialize control cluster succeed.";
+
+    const char *master_offload_layer_num_env = std::getenv("MASTER_OFFLOAD_LAYER_NUM");
+    size_t master_offload_layer_num = master_offload_layer_num_env ? std::stoi(master_offload_layer_num_env) : 0;
+
+    std::vector<int16_t> layer_nums = {static_cast<int16_t>(model_config.num_layer),
+                                       static_cast<int16_t>(model_config.num_nextn_predict_layers)};
+
+    KLLM_LOG_INFO << "Start to synchronize node layers, master_offload_layer_num:" << master_offload_layer_num;
+    std::vector<int16_t> layer_indexes;
+    distributed_control_coordinator_->SynchronizeNodeLayers(layer_nums, runtime_config.enable_mtp_module,
+                                                            master_offload_layer_num, layer_indexes);
+    pipeline_config.lower_layer_idx = layer_indexes[0];
+    pipeline_config.upper_layer_idx = layer_indexes[1];
+    pipeline_config.lower_nextn_layer_idx = layer_indexes[2];
+    pipeline_config.upper_nextn_layer_idx = layer_indexes[3];
+    env_->SetPipelineConfig(pipeline_config);
+
+    KLLM_LOG_INFO << "InferenceEngine Synchronize layer range:[" << pipeline_config.lower_layer_idx << ", "
+                  << pipeline_config.upper_layer_idx << ", " << pipeline_config.lower_nextn_layer_idx << ", "
+                  << pipeline_config.upper_nextn_layer_idx << "].";
+
+  } else {
+    KLLM_LOG_INFO << "InferenceEngine::Initialize standalone mode, skip distributed coordinator.";
+
+    pipeline_config.lower_layer_idx = 0;
+    pipeline_config.upper_layer_idx = model_config.num_layer - 1;
+    if (model_config.num_nextn_predict_layers != 0 && runtime_config.enable_mtp_module) {
+      pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
+      pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+    }
+    env_->SetPipelineConfig(pipeline_config);
+    KLLM_LOG_INFO << "InferenceEngine set layer range:[" << pipeline_config.lower_layer_idx << ", "
+                  << pipeline_config.upper_layer_idx << ", " << pipeline_config.lower_nextn_layer_idx << ", "
+                  << pipeline_config.upper_nextn_layer_idx << "].";
+  }
+
+  // Get block size config of specific layers,  runtime_config is changed, get it again.
+  STATUS_CHECK_RETURN(env_->InitializeBlockManagerConfig());
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+
+  // set layer range to executors.
+  KLLM_LOG_INFO << "InferenceEngine start reset pipeline config.";
+  STATUS_CHECK_RETURN(model_driver_->ResetPipelineConfig(pipeline_config));
+  KLLM_LOG_INFO << "InferenceEngine reset pipeline config finished.";
+
+  // Build data communications between executors.
+  if (!context_->global->IsStandalone()) {
+    KLLM_LOG_INFO << "InferenceEngine start connect data channels..";
+    STATUS_CHECK_RETURN(model_driver_->ConnectDataChannels(distributed_control_coordinator_));
+    KLLM_LOG_INFO << "InferenceEngine connect data channels finished.";
+  }
+
+  // Load weight.
+  KLLM_LOG_INFO << "InferenceEngine start load weight.";
+  STATUS_CHECK_RETURN(model_driver_->LoadWeight());
+  KLLM_LOG_INFO << "InferenceEngine load weight finished.";
+
+  // Load model.
+  KLLM_LOG_INFO << "InferenceEngine start load model.";
+  STATUS_CHECK_RETURN(model_driver_->LoadModel());
+  KLLM_LOG_INFO << "InferenceEngine load model finished.";
+
+  ProfilerConfig profiler_config;
+  STATUS_CHECK_RETURN(env_->GetProfilerConfig(profiler_config));
+  Singleton<Profiler>::GetInstance()->InitMetrics(profiler_config);
+
+  // Create batch scheduler.
+  BatchSchedulerConfig batch_scheduler_config;
+  if (context_->global->IsChief()) {
+    STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(batch_scheduler_config));
+    batch_scheduler_config.max_batch_size = runtime_config.max_batch_size;
+    batch_scheduler_config.max_vocab_size = model_config.vocab_size;
+    KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size= " << batch_scheduler_config.max_batch_size
+                   << ", Max Vocab Size= " << batch_scheduler_config.max_vocab_size
+                   << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;
+
+    multi_batch_controller_ = std::make_shared<MultiBatchController>(batch_scheduler_config.max_pp_batch_num);
+  }
+
+  // Calc block number after model loaded.
+  KLLM_LOG_INFO << "InferenceEngine calc block number.";
+  STATUS_CHECK_RETURN(env_->CalculateBlockNumber());
+
+  if (!context_->global->IsStandalone()) {
+    KLLM_LOG_INFO << "Start to synchronize cache block num.";
+
+    std::vector<size_t> node_block_nums;
+    std::vector<size_t> block_nums = {env_->GetTotalDeviceBlockNum(), env_->GetTotalHostBlockNum()};
+    distributed_control_coordinator_->SynchronizeCacheBlockNum(block_nums, node_block_nums);
+
+    pipeline_config.device_block_num = node_block_nums[0];
+    pipeline_config.host_block_num = node_block_nums[1];
+    KLLM_LOG_INFO << "InferenceEngine Synchronize device block num " << pipeline_config.device_block_num
+                  << ", host block_num " << pipeline_config.host_block_num << ".";
+
+    env_->SetPipelineConfig(pipeline_config);
+    env_->ResetPipelineBlockNumber();
+  }
+
+  KLLM_LOG_INFO << "InferenceEngine create block allocator group.";
+  BlockAllocatorManagerConfig block_allocator_manager_config;
+  for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+    BlockAllocatorGroupConfig dp_group_config;
+    dp_group_config.devices = env_->GetDataParaGroupDevices(dp_id);
+    dp_group_config.device_block_num = env_->GetTotalDeviceBlockNum();
+    dp_group_config.host_block_num = env_->GetTotalHostBlockNum();
+    dp_group_config.block_size = runtime_config.attn_backend_config.block_size;
+
+    block_allocator_manager_config[dp_id] = dp_group_config;
+  }
+
+  // Create cache manager.
+  if (context_->global->IsChief()) {
+    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
+
+    CacheManagerConfig cache_manager_config;
+    STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_manager_config));
+
+    KLLM_LOG_INFO << "InferenceEngine create cache manager.";
+    for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+      std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
+          block_allocator_manager.GetBlockAllocatorGroup(dp_id);
+      cache_managers_.emplace_back(
+          CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group));
+    }
+
+    // Register to data hub.
+    SetCacheManagers(cache_managers_);
+  }
+
+  // Create block manager on executors.
+  STATUS_CHECK_RETURN(model_driver_->CreateBlockManager(block_allocator_manager_config));
+
+  if (!context_->global->IsStandalone()) {
+    distributed_control_coordinator_->Barrier();
+  }
+
+  // Initialize tokenzier
+  Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_config.path);
+
+  // Create batch scheduler.
+  if (context_->global->IsChief()) {
+    KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
+    std::vector<std::shared_ptr<ModelInstance>> model_instances;
+    batch_scheduler_ = std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, model_instances);
+    batch_scheduler_->SetMultiBatchController(multi_batch_controller_);
+
+    for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+      batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
+    }
+    model_driver_->SetBatchScheduler(batch_scheduler_);
+  }
+
+  if (Singleton<Environment>::GetInstance()->IsReportVersion()) {
+    VersionReporter::GetInstance().Init();
+  }
+
+  // Create executor runtime on executor process.
+  STATUS_CHECK_RETURN(model_driver_->CreateExecutorRuntime());
+
+  return Status();
+}
+
+Status InferenceEngine::DoWarmupRun() {
+  if (std::getenv("DISABLE_WARMUP") != nullptr) {
+    KLLM_LOG_DEBUG << "warmup is disabled";
+    return Status();
+  }
+  ModelConfig model_config;
+  Status status = Singleton<Environment>::GetInstance()->GetModelConfig(model_config);
+  if (!status.OK()) {
+    return Status(RET_INVALID_ARGUMENT, "No model config found for warmup run. " + status.ToString());
+  }
+  RuntimeConfig runtime_config;
+  Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+  size_t max_warmup_input_length = std::min(runtime_config.max_seq_len, (size_t)2048);
+  if (std::getenv("MAX_WARMUP_INPUT_LENGTH") != nullptr) {
+    max_warmup_input_length = std::stoi(std::getenv("MAX_WARMUP_INPUT_LENGTH"));
+  }
+  std::vector<int> warmup_input_lengths;
+  const size_t warmup_input_length_step = 64;
+  for (int i = warmup_input_length_step; i < max_warmup_input_length; i += warmup_input_length_step) {
+    warmup_input_lengths.push_back(i);
+  }
+
+  pybind11::gil_scoped_release release;
+  KLLM_LOG_INFO << "Start to do warmup run";
+  for (int input_length : warmup_input_lengths) {
+    auto warmup_run_input = std::make_shared<KsanaPythonInput>();
+    // Prepare the warm up input.
+    std::vector<int> input_tokens(input_length, 0);
+    for (int i = 0; i < input_length; ++i) {
+      input_tokens[i] = i % 100;  // Fill with some dummy tokens.
+    }
+    warmup_run_input->input_tokens = input_tokens;
+    // Warm up with one context and one decoding.
+    warmup_run_input->sampling_config.max_new_tokens = 2;
+    warmup_run_input->sampling_config.ignore_eos = true;
+
+    auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto req = std::make_shared<Request>(warmup_run_input, req_ctx);
+
+    ConnectorConfig connector_config;
+    Singleton<Environment>::GetInstance()->GetConnectorConfigs(connector_config);
+    // NOTE(winminkong): To prevent PD disaggregate waiting in a loop for the configuration to be transmitted.
+    if (connector_config.group_role == GroupRole::PREFILL) {
+      req->kv_comm_request_id = -1;
+    }
+    req->waiter = std::make_shared<Waiter>(1);
+    request_queue_.Write({Status(), req});
+
+    // Wait the warm up.
+    req->waiter->Wait();
+    for (const auto &[output, req_logprobs, total_score] : req->output_group) {
+      KLLM_CHECK_WITH_INFO(req->input_tokens.size() < output.size(),
+                           "Ksana warmup run generate empty output tokens. Warmup inference run failed");
+    }
+  }
+
+  KLLM_LOG_INFO << "End to do warmup run";
+  pybind11::gil_scoped_acquire acquire;
+  return Status();
+}
+
+Status InferenceEngine::Start() {
+  // Initialize cached block tree only for chief node.
+  if (context_->global->IsChief()) {
+    for (auto &cache_manager : cache_managers_) {
+      cache_manager->InitializeCachedBlocks();
+    }
+  }
+
+  // Start batch manager.
+  model_driver_->Start();
+
+  if (!context_->global->IsStandalone()) {
+    distributed_control_coordinator_->Barrier();
+    distributed_control_coordinator_->Frozen();
+    KLLM_LOG_INFO << "All Nodes are ready, ready to server";
+  }
+#ifndef ENABLE_ACL
+  // Start warmup run
+  if (context_->global->IsChief()) {
+    DoWarmupRun();
+  }
+#endif
+
+  return Status();
+}
+
+Status InferenceEngine::Stop() {
+  if (terminated_) {
+    return Status();
+  }
+
+  terminated_ = true;
+  request_queue_.Write({Status(RET_REQUEST_TERMINATED), nullptr});
+
+  request_queue_.Close();
+
+  // Destroy the tokenizer.
+  Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();
+  if (!context_->global->IsStandalone()) {
+    KLLM_LOG_INFO << "Destroy distributed coordinator.";
+    distributed_control_coordinator_->DestroyCluster();
+    distributed_control_coordinator_ = nullptr;
+  }
+
+  // Stop model driver and all its threads.
+  model_driver_->Stop();
+
+  // Destroy all CacheManager
+  KLLM_LOG_INFO << "Destroy batch scheduler.";
+  DestroyCacheManager();
+
+  // Clear batch scheduler
+  KLLM_LOG_INFO << "Destroy batch scheduler.";
+  batch_scheduler_.reset();
+
+  // Destroy schedule output and hidden unit buffer pool.
+  DestroyScheduleOutputPool();
+  if (!context_->global->IsStandalone()) {
+    DestroyHiddenUnitBufferPool();
+  }
+
+  if (Singleton<Environment>::GetInstance()->IsReportVersion()) {
+    KLLM_LOG_INFO << "Stop version reporter.";
+    VersionReporter::GetInstance().StopReporting();
+    VersionReporter::GetInstance().Destroy();
+  }
+
+  KLLM_LOG_INFO << "Destroy Profiler";
+  Singleton<Profiler>::DeleteInstance();
+
+  KLLM_LOG_INFO << "The Inference Engine has stopped.";
+  return Status();
+}
+
+}  // namespace ksana_llm

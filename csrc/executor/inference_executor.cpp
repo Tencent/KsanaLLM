@@ -1,0 +1,136 @@
+/* Copyright 2025 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "executor/inference_executor.h"
+
+#include <unistd.h>
+
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include "data_hub/data_hub.h"
+#include "data_hub/expert_data_hub.h"
+#include "data_hub/expert_parallel_hidden_unit_buffer.h"
+#include "runtime/weight_instance.h"
+#include "utils/memory_allocator.h"
+
+namespace ksana_llm {
+
+InferenceExecutor::InferenceExecutor(int executor_id, std::shared_ptr<Environment> env,
+                                     std::shared_ptr<Context> context)
+    : executor_id_(executor_id), env_(env), context_(context) {
+  terminated_.store(false);
+
+  // Set distributed config.
+  PipelineConfig pipeline_config;
+  env_->GetPipelineConfig(pipeline_config);
+  pipeline_config.SetDistributeRelatedConfig();
+  env_->SetPipelineConfig(pipeline_config);
+  context_->global->InitDistributedConfig();
+  KLLM_LOG_DEBUG << "Set distributed config, is_standalone:" << context_->global->IsStandalone()
+                 << ", is_chief:" << context_->global->IsChief();
+
+  int world_size = context_->global->GetTensorParallelSize();
+  context_->device = std::make_shared<DeviceContext>(world_size, executor_id_);
+
+  model_runner_ = std::make_shared<ModelRunner>(context_);
+}
+
+void InferenceExecutor::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
+  ipc_func_wrapper_ = ipc_func_wrapper;
+  model_runner_->SetIpcFuncWrapper(ipc_func_wrapper_);
+}
+
+void InferenceExecutor::Start() {
+  KLLM_LOG_INFO << "InferenceExecutor::Start invoked.";
+  STATUS_CHECK_FAILURE(model_runner_->Start());
+  KLLM_LOG_INFO << "InferenceExecutor::Start finished.";
+}
+
+void InferenceExecutor::Stop() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  terminated_.store(true);
+  cond_.notify_all();
+}
+
+void InferenceExecutor::BlockingForever() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  cond_.wait(lock, [this] { return terminated_.load(); });
+
+  // Force exit, should not return.
+  _exit(EXIT_FAILURE);
+}
+
+Status InferenceExecutor::Initialize() {
+  KLLM_LOG_INFO << "InferenceExecutor::Initialize invoked.";
+
+  ModelConfig model_config;
+  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
+
+  RuntimeConfig runtime_config;
+  STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
+
+  size_t max_batch_size = (size_t)runtime_config.max_batch_size;
+  size_t max_vocab_size = (size_t)model_config.vocab_size;
+  BatchSchedulerConfig batch_scheduler_config;
+  STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(batch_scheduler_config));
+
+  batch_scheduler_config.max_batch_size = max_batch_size;
+  batch_scheduler_config.max_vocab_size = max_vocab_size;
+  env_->SetBatchSchedulerConfig(batch_scheduler_config);
+  KLLM_LOG_DEBUG << "Reset batch_scheduler_config, max_batch_size: " << max_batch_size
+                 << ", max_vocab_size: " << max_vocab_size;
+
+  model_weight_ = std::make_shared<WeightInstance>(model_config, runtime_config, context_);
+  ipc_func_wrapper_->SetWeightInstance(model_weight_);
+
+  model_instance_ = std::make_shared<ModelInstance>(model_config, runtime_config, context_, model_weight_);
+  ipc_func_wrapper_->SetModelInstance(model_instance_);
+
+  ipc_func_wrapper_->SetEnvironment(env_);
+  ipc_func_wrapper_->SetContext(context_);
+
+  // Set block manager, created in ipc function.
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator = std::make_shared<MemoryAllocator>();
+  block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
+  ipc_func_wrapper_->SetBlockAllocatorManager(block_allocator_manager_);
+
+  // Set executor runtime, created in ipc function.
+  executor_runtime_ = std::make_shared<ExecutorRuntime>(env_, context_);
+  ipc_func_wrapper_->SetExecutorRuntime(executor_runtime_);
+
+  model_runner_->SetExecutorRuntime(executor_runtime_);
+  model_runner_->SetModelInstance(model_instance_);
+  model_runner_->SetModelWeight(model_weight_);
+  model_runner_->SetBlockAllocatorManager(block_allocator_manager_);
+
+  // Only for distributed mode.
+  if (!context_->global->IsStandalone()) {
+    InitializeHiddenUnitBufferPool();  // Does HiddenUnitBufferPool must has one comm type? (No)
+    GetHiddenUnitBufferPool()->SetCommType(DistributedCommunicationType::ALLTOALL);
+
+    distributed_data_coordinator_ =
+        std::make_shared<DistributedDataCoordinator>(GetPacketObject, GetHiddenUnitBufferPool(), context_);
+
+    const char* use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
+    if (use_tcp_data_channel && strcmp(use_tcp_data_channel, "1") == 0) {
+      distributed_data_coordinator_->InitializeTcpDataChannel();
+      ipc_func_wrapper_->SetTcpDistributedDataCoordinator(distributed_data_coordinator_);
+#ifdef ENABLE_CUDA
+    } else {
+      distributed_data_coordinator_->InitializeNcclDataChannl();
+      ipc_func_wrapper_->SetNcclDistributedDataCoordinator(distributed_data_coordinator_);
+#endif
+    }
+
+    KLLM_LOG_INFO << "InferenceExecutor::Initialize distributed mode, initialize data coordinator succeed.";
+  } else {
+    KLLM_LOG_INFO << "InferenceExecutor::Initialize standalone mode, skip distributed coordinator.";
+  }
+
+  KLLM_LOG_INFO << "InferenceExecutor::Initialize finished.";
+  return Status();
+}
+
+}  // namespace ksana_llm

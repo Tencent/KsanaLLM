@@ -898,7 +898,7 @@ async def send_request_async(args: argparse.Namespace, prompt: int,
     input_token_num = len(output.get("input_token_ids", ""))
     out_tokens = None
     in_tokens = None
-    show_tokens = False
+    show_tokens = True
 
     server_map_idx = "delta" if args.stream else "message"
     if args.backend == "ksana":

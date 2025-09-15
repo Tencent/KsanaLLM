@@ -1,0 +1,93 @@
+/* Copyright 2025 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include <atomic>
+#include <thread>
+
+#include "batch_scheduler/batch_scheduler.h"
+#include "data_hub/sampling_output.h"
+#include "data_hub/schedule_output.h"
+#include "distributed/distributed_control_coordinator.h"
+#include "ipc/ipc_func_wrapper.h"
+#include "utils/blocking_queue.h"
+#include "utils/channel.h"
+#include "utils/request.h"
+#include "utils/status.h"
+
+namespace ksana_llm {
+
+// Used to manage all engine threads and queues.
+class ModelDriver {
+ public:
+  ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue, std::shared_ptr<Context> context);
+
+  void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
+
+  // Initialize communication between multiple devices such as nccl.
+  Status InitDeviceCommuniction();
+
+  // Load weight and model, blocked until all executor finished.
+  Status LoadWeight();
+  Status LoadModel();
+
+  // Reset pipeline config on executor process.
+  Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
+
+  // Build data communications between executors.
+  Status ConnectDataChannels(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
+
+  // Create block manager on executor process.
+  Status CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config);
+
+  // Create executor runtime on executor process.
+  Status CreateExecutorRuntime();
+
+  // Start driver, all worker threads should be ready.
+  Status Start();
+
+  // Stop driver, all thread must exit gracefully.
+  Status Stop();
+
+  void SetBatchScheduler(std::shared_ptr<BatchScheduler> batch_scheduler);
+
+ private:
+  Status HandleRequestRecv();
+  Status HandleSchedule();
+  Status HandleScheduleOutputSend();
+  Status HandleScheduleUpdate();
+
+  // For distributed worker only.
+  Status HandleDistributedScheduleOutput();
+
+ private:
+  // The channel used to pass request from endpoint.
+  Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue_;
+  std::shared_ptr<Context> context_ = nullptr;
+
+  // The ipc func wrapper, used to invoke functions between processes.
+  std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_ = nullptr;
+
+  // The batch scheduler for the whole inference.
+  std::shared_ptr<BatchScheduler> batch_scheduler_ = nullptr;
+
+  // Recv incoming requests to schedule queue.
+  std::unique_ptr<std::thread> request_recv_thread_ = nullptr;
+
+  // The Schedule() function should be blocking.
+  std::unique_ptr<std::thread> schedule_thread_ = nullptr;
+
+  // Recv schedule output from master and send to executor.
+  std::unique_ptr<std::thread> distribted_worker_thread_ = nullptr;
+
+  std::unique_ptr<std::thread> schedule_output_send_thread_ = nullptr;
+  std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue_ = nullptr;
+
+  std::unique_ptr<std::thread> schedule_update_thread_ = nullptr;
+  std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;
+
+  std::atomic<bool> terminated_ = false;
+};
+
+}  // namespace ksana_llm

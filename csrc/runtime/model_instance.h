@@ -1,0 +1,98 @@
+/* Copyright 2024 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+#pragma once
+
+#include <future>
+#include <memory>
+#include <string>
+
+#include "kernels/cast.h"
+#include "models/base/base_model.h"
+#include "runtime/forward_request.h"
+#include "runtime/infer_stage.h"
+#include "runtime/threadpool.h"
+#include "runtime/weight_instance_inferface.h"
+#include "utils/context.h"
+#include "utils/environment.h"
+#include "utils/search_path.h"
+#include "utils/singleton.h"
+#include "utils/tensor.h"
+
+namespace ksana_llm {
+
+class ModelInstance {
+ public:
+  ModelInstance(const ModelConfig& model_config, const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
+                std::shared_ptr<WeightInstanceInterface>& weight_instance)
+      : model_config_(model_config),
+        runtime_config_(runtime_config),
+        context_(context),
+        weight_instance_(weight_instance) {
+    loader_models_threadpool_ = std::make_shared<ThreadPool>(context->global->GetTensorParallelSize());
+    loader_models_threadpool_->Start();
+  }
+
+  ~ModelInstance() { loader_models_threadpool_->Stop(); }
+
+  // Load model with specified model config.
+  void Load();
+
+  // The instance name.
+  std::string name;
+  std::string type;
+
+  Status Forward(size_t multi_batch_id, std::shared_ptr<BaseWeight> weight, InferStage stage,
+                 std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode);
+
+  // Get  the data type.
+  DataType GetWeightDataType() { return model_config_.weight_data_type; }
+
+  // Get the base ptr of model's logits buf.
+  std::vector<float*> GetLogitsPtr(size_t multi_batch_id);
+
+  const ModelConfig& GetModelConfig() { return model_config_; }
+
+  size_t GetMaxTokenNum() { return runtime_config_.max_seq_len; }
+
+  uint32_t GetLayerNum() {
+    static bool initialized = false;
+    if (!initialized) {
+      Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
+      initialized = true;
+    }
+    uint32_t layer_num = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+      layer_num += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+    }
+    return layer_num;
+  }
+
+  void Reset() {
+    KLLM_LOG_INFO << "ModelInstance::Reset clear models and weights.";
+    weight_instance_ = nullptr;
+  }
+
+  // Allocate resources for a specific multi_batch_id
+  Status AllocResources(size_t multi_batch_id);
+
+  // Free resources for a specific multi_batch_id
+  Status FreeResources(size_t multi_batch_id);
+
+ private:
+  // The model config.
+  ModelConfig model_config_;
+  RuntimeConfig runtime_config_;
+
+  PipelineConfig pipeline_config_;
+
+  // The global context.
+  std::shared_ptr<Context> context_ = nullptr;
+  std::shared_ptr<WeightInstanceInterface> weight_instance_;
+
+  // The base modes
+  std::shared_ptr<BaseModel> model_instance_;
+  std::shared_ptr<ThreadPool> loader_models_threadpool_ = nullptr;
+};
+
+}  // namespace ksana_llm
