@@ -16,11 +16,11 @@
 #include "cuda_runtime.h"
 #include "test.h"
 
+#include "device/device_types.h"
+#include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "kernels/nvidia/triton_wrapper.h"
-#include "utils/device_types.h"
 #include "utils/logger.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/singleton.h"
 #include "utils/tensor.h"
 

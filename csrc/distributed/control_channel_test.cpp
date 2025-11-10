@@ -15,16 +15,17 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include "data_hub/data_hub.h"
-#include "data_hub/schedule_output.h"
-#include "distributed/control_channel.h"
 
-#include "utils/environment.h"
+#include "distributed/control_channel.h"
+#include "runtime/schedule_output.h"
+
+#include "test.h"
+
+#include "configure/environment.h"
+#include "distributed/socket_util.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
-#include "utils/socket_util.h"
 #include "utils/status.h"
-#include "test.h"
 
 #include "helpers/environment_test_helper.h"
 

@@ -3,15 +3,17 @@
 ==============================================================================*/
 
 #include "runtime/draft_generator/trie_generator.h"
+
 #include <gtest/gtest.h>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <vector>
+
+#include "configure/environment.h"
 #include "runtime/infer_request.h"
 #include "runtime/llm_runtime.h"
-#include "utils/environment.h"
 
 namespace ksana_llm {
 

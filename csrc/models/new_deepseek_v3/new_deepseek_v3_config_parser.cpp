@@ -6,8 +6,8 @@
 
 #include <memory>
 
+#include "configure/json_config_utils.h"
 #include "models/new_deepseek_v3/new_deepseek_v3_config.h"
-#include "utils/json_config_utils.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

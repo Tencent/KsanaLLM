@@ -3,10 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
 #include "models/common/common_weight.h"
 #include "models/common/model_interface.h"
 #include "runtime/forward_request.h"
-#include "utils/environment.h"
 #include "utils/status.h"
 #include "utils/utils.h"
 
@@ -112,8 +112,7 @@ class InternlmxComposer2Model : public CommonModel {
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using CommonModel::GetHiddenUnitBuffer;
-  using CommonModel::SetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBufferTensors;
 
  private:
   ModelConfig model_config_;

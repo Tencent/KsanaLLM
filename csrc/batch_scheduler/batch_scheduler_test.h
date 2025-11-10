@@ -10,7 +10,6 @@
 
 #include "cache_manager/direct_cache_manager.h"
 #include "cache_manager/prefix_cache_manager.h"
-#include "data_hub/data_hub.h"
 #include "helpers/environment_test_helper.h"
 
 #include "test.h"

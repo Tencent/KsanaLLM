@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <numeric>
 
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/singleton.h"
 #include "tensor.h"
 #include "tensor_test_helper.h"

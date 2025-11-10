@@ -7,7 +7,6 @@
 #include <map>
 #include <vector>
 
-#include "profiler/profiler.h"
 #include "utils/finite_state_machine.h"
 #include "utils/grammar_matcher.h"
 #include "utils/id_generator.h"

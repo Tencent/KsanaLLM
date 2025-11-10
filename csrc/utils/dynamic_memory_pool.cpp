@@ -8,7 +8,7 @@
 #include <stdexcept>
 
 #include "fmt/format.h"
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {

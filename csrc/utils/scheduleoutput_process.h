@@ -3,9 +3,10 @@
 #pragma once
 
 #include <memory>
-#include "data_hub/schedule_output.h"
+
 #include "runtime/forward_request.h"
 #include "runtime/sampling_request.h"
+#include "runtime/schedule_output.h"
 
 namespace ksana_llm {
 

@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include "connector/communicator/communicator_manager.h"
 #include "connector/task_manager.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 
 #include "connector/communicator/zmq/zmq_communicator.h"
 #ifdef ENABLE_CUDA

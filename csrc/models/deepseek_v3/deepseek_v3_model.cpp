@@ -6,15 +6,14 @@
 
 #include <vector>
 
-#include "data_hub/expert_data_hub.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "profiler/profile_event.h"
 #include "profiler/sched_event_tracer.h"
 #include "utils/barrier.h"
-#include "utils/common_device.h"
-#include "utils/device_utils.h"
+#include "device/common_device.h"
+#include "device/device_utils.h"
 
 namespace ksana_llm {
 
@@ -82,7 +81,6 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-
   const size_t org_token_size = residual_buffer[0].shape[0];
   const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
   if (need_add_residual_before_attn) {  // Adding the residual should have been done after mlp in the previous layer for
@@ -92,12 +90,10 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     input_layernorm_->Forward(residual_buffer, hidden_buffer_tensors_0);
   }
 
-
   // Mla
   mla_->AcquireBuffers(forwarding_context);
   mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward, forwarding_context);
   mla_->ReleaseBuffers();
-
 
   // g_mla_tensor_parallel_barrier.arrive_and_wait();
   // Mla all reduce
@@ -106,7 +102,6 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   } else {
     tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
   }
-
 
   post_attention_add_norm_->Forward({hidden_buffer_tensors_0[0], residual_buffer[0]}, hidden_buffer_tensors_0);
 
@@ -133,13 +128,11 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
   }
 
-
   // Common mlp/moe
   AcquireMoeBuffers(forwarding_context);
   STATUS_CHECK_RETURN(
       CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
   ReleaseMoeBuffers();
-
 
   // Mlp/moe all reduce
   // TODO(zakwang): 非 MOE 层会执行 TP 分卡，后续去除 AllReduce 逻辑时，需要将这些层在各卡上完整持有
@@ -161,14 +154,12 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     residual_buffer[0].shape = hidden_buffer_tensors_0[0].shape;
   }
 
-
   // Mlp/moe residual add
   // need_add_residual_after_mlp==false: residual is expected to be added before attn in the next layer for better
   // performance.
   if (need_add_residual_after_mlp) {
     STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
   }
-
 
   return Status();
 }
@@ -312,17 +303,6 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
   size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
-  if (creation_context.runtime_config.parallel_basic_config.expert_world_size > 1 ||
-      creation_context.runtime_config.parallel_basic_config.expert_parallel_size > 1) {
-    CREATE_BUFFER_SCOPE(moe_buffer_tensors, moe_buffer_);
-    if (GetExpertParallelDeepepWrapper()) {
-      GetExpertParallelDeepepWrapper()->SetMoeBuffer(moe_buffer_tensors, creation_context.rank);
-    } else {
-      KLLM_LOG_ERROR << fmt::format(
-          "Failed to initialize moe buffer tensor data_ptr with DeepEPWrapper: GetExpertParallelDeepepWrapper failed.");
-    }
-  }
-
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
@@ -350,10 +330,9 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
   PROFILE_EVENT_SCOPE(DS_LayerForward_, fmt::format("DS_LayerForward_{}", forwarding_context.GetMultiBatchId()),
                       forwarding_context.GetCurrentRank());
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  const bool need_recv = !forwarding_context.GetContext()->global->IsChief() && run_mode == RunMode::kMain;
 
   if (run_mode == RunMode::kMain) {
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
          layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(
@@ -361,10 +340,9 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
           /* need_add_residual_before_attn */ layer_idx != forwarding_context.GetPipelineConfig().lower_layer_idx,
           /* need_add_residual_after_mlp */ layer_idx == forwarding_context.GetPipelineConfig().upper_layer_idx));
     }
-    SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   } else if (run_mode == RunMode::kNextN && !nextn_layers_.empty()) {
     forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     for (int layer_idx = forwarding_context.GetPipelineConfig().lower_nextn_layer_idx;
          layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(nextn_layers_[layer_idx]->Forward(residual_buffer, forwarding_context));
@@ -373,7 +351,7 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
 
   if (forwarding_context.GetForwardingBuffers()->runtime_config.enable_full_shared_expert) {
     // EP 开启时，需要清除其他 DP 的脏数据
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBuffer(forwarding_context, need_recv);
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     const size_t org_token_size = residual_buffer[0].shape[0];
     const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
     const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;

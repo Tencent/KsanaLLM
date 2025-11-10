@@ -10,9 +10,9 @@
 #include <mutex>
 #include <queue>
 #include <vector>
+#include "device/common_device.h"
+#include "device/device_utils.h"
 #include "utils/blocking_queue.h"
-#include "utils/common_device.h"
-#include "utils/device_utils.h"
 
 namespace ksana_llm {
 struct PinnedMemoryBufferBlock {

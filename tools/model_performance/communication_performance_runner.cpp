@@ -9,10 +9,9 @@
 #include <thread>
 
 #include "cache_manager/cache_manager_factory.h"
-#include "data_hub/data_hub.h"
+#include "configure/yaml_reader.h"
 #include "distributed/distributed_coordinator.h"
 #include "utils/singleton.h"
-#include "utils/yaml_reader.h"
 
 namespace ksana_llm {
 

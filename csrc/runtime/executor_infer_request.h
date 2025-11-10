@@ -9,12 +9,11 @@
 #include <string>
 #include <vector>
 
-#include "profiler/reporter.h"
+#include "configure/environment.h"
 #include "runtime/draft_generator/draft_tokens.h"
 #include "runtime/infer_stage.h"
 #include "runtime/model_instance.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/environment.h"
 #include "utils/grammar_matcher.h"
 #include "utils/request.h"
 #include "utils/status.h"

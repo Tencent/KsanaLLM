@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_builder.h"
 #include "runtime/model_executor.h"
 #include "runtime/model_sampler.h"
@@ -24,9 +25,11 @@ class ExecutorRuntime {
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
 
   Status BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output, std::shared_ptr<NewModelInput> model_input);
-  Status Forward(std::shared_ptr<NewModelInput> model_input, std::shared_ptr<NewModelOutput> model_output);
+  Status Forward(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
+                 std::shared_ptr<NewModelOutput> model_output);
   Status Sampling(std::shared_ptr<NewModelOutput> model_output, std::shared_ptr<SamplingOutput> sampling_output);
 
  private:
@@ -40,6 +43,8 @@ class ExecutorRuntime {
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
   std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+
+  std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 };
 
 }  // namespace ksana_llm

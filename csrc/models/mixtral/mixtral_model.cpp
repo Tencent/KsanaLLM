@@ -99,7 +99,6 @@ Status Mixtral::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext&
   return Status();
 }
 
-
 /* **************************************
  * MixtralModel
  */
@@ -116,13 +115,10 @@ Status MixtralModel::CreateLayers(LayerCreationContext& creation_context, ModelC
 }
 
 Status MixtralModel::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(mixtral_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
 
   return Status();
 }
-
 
 }  // namespace ksana_llm

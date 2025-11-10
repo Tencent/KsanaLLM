@@ -9,7 +9,8 @@
 #include <queue>
 #include <type_traits>
 #include <vector>
-#include "utils/device_types.h"
+
+#include "device/device_types.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

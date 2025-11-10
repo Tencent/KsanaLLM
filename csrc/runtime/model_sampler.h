@@ -3,9 +3,9 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/model_output.h"
-#include "data_hub/sampling_output.h"
 #include "runtime/infer_request.h"
+#include "runtime/model_output.h"
+#include "runtime/sampling_output.h"
 #include "runtime/sampling_request.h"
 #include "samplers/sampler.h"
 #include "utils/status.h"

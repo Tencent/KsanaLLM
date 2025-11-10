@@ -3,15 +3,17 @@
 ==============================================================================*/
 
 #include "distributed/packet_util.h"
+
 #ifdef ENABLE_CUDA
 #  include <nccl.h>
 #endif
 
 #include <cstdlib>
 
-#include "data_hub/data_hub.h"
+#include "configure/environment.h"
 #include "distributed/control_message.h"
-#include "utils/environment.h"
+#include "runtime/hidden_unit_buffer.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -19,14 +21,15 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
   Packet* packet = nullptr;
   switch (packet_type) {
     case PacketType::DATA_REQ_HIDDEN_UNIT: {
-      packet = GetHiddenUnitBufferPool()->GetHostBuffer();
+      packet = HiddenUnitBufferHelper::CreateHostBufferPacket();
       if (packet != nullptr) {
-        packet->size = GetHiddenUnitBufferPool()->GetHostPacketSize(packet);
+        packet->size = HiddenUnitBufferHelper::GetHostBufferPacketSize(packet);
       }
       break;
     }
     case PacketType::PACKET_TYPE_UNKNOWN:
-    case PacketType::CONTROL_REQ_SCHEDULE: {
+    case PacketType::CONTROL_REQ_SCHEDULE:
+    case PacketType::CONTROL_REQ_SAMPLING_OUTPUT: {
       packet = GetRawPacket(body_size);
       if (packet != nullptr) {
         packet->size = body_size;
@@ -65,20 +68,6 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(AllocateLayerRequest)));
       if (packet != nullptr) {
         packet->size = sizeof(AllocateLayerRequest);
-      }
-      break;
-    }
-    // 2048: used to store nccl_unique_id info.
-    case PacketType::CONTROL_REQ_EXPERT_PARALLEL: {
-      ExpertParallelConfig expert_parallel_config;
-      Singleton<Environment>::GetInstance()->GetExpertParallelConfig(expert_parallel_config);
-      size_t ncclId_size = 0;
-#ifdef ENABLE_CUDA
-      ncclId_size = expert_parallel_config.expert_world_size * sizeof(ncclUniqueId);
-#endif
-      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + ncclId_size + sizeof(AllocateExpertRequest)));
-      if (packet != nullptr) {
-        packet->size = sizeof(AllocateExpertRequest) + ncclId_size;
       }
       break;
     }
@@ -150,8 +139,8 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
     }
     case PacketType::DATA_RSP_HIDDEN_UNIT:
     case PacketType::CONTROL_RSP_SCHEDULE:
+    case PacketType::CONTROL_RSP_SAMPLING_OUTPUT:
     case PacketType::CONTROL_RSP_LAYER:
-    case PacketType::CONTROL_RSP_EXPERT_PARALLEL:
     case PacketType::CONTROL_RSP_ADD_NODE:
     case PacketType::CONTROL_REQ_SHUTDOWN:
     case PacketType::CONTROL_RSP_SHUTDOWN: {

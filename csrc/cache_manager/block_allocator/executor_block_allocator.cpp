@@ -3,10 +3,10 @@
 ==============================================================================*/
 #include "cache_manager/block_allocator/executor_block_allocator.h"
 
+#include "configure/context.h"
+#include "device/device_types.h"
+#include "device/device_utils.h"
 #include "fmt/core.h"
-#include "utils/context.h"
-#include "utils/device_types.h"
-#include "utils/device_utils.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/logger.h"
 #include "utils/string_utils.h"

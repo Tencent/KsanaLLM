@@ -4,18 +4,19 @@
 #include <curl/curl.h>
 #include <gtest/gtest.h>
 
-#include <cstdlib>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
-#include <vector>
 #include <string>
+#include <vector>
+
 #include "connector/node_info.h"
-#include "utils/logger.h"
-#include "utils/socket_util.h"
-#include "utils/status.h"
-#include "test.h"
 #include "connector/router_client/http_router_client.h"
 #include "connector/router_client/resolved_endpoint.h"
+#include "distributed/socket_util.h"
+#include "test.h"
+#include "utils/logger.h"
+#include "utils/status.h"
 
 using namespace ksana_llm;
 

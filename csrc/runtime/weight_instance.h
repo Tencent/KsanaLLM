@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "kernels/cast.h"
 #include "model_loader/config_parser/model_config_parser.h"
 #include "model_loader/weight_loader/model_weight_loader.h"
@@ -15,8 +17,6 @@
 #include "runtime/infer_stage.h"
 #include "runtime/threadpool.h"
 #include "runtime/weight_instance_inferface.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
 #include "utils/tensor.h"

@@ -14,9 +14,9 @@
 #include <filesystem>
 #include <regex>
 
+#include "configure/environment.h"
+#include "device/common_device.h"
 #include "nlohmann/json.hpp"
-#include "utils/common_device.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
@@ -201,7 +201,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensor
       continue;
     }
 
-    if (context_->global->IsChief()) {
+    if (!context_->global->IsDistributedWorker()) {
       if (runtime_config_.embed_tokens_use_cpu && tensor_name.find("embed_positions") != std::string::npos) {
         KLLM_THROW("CPU embedding lookup does not support learned absolute position encoding, please turn it off.");
       }
@@ -346,7 +346,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensor
       if (tensor_name == "model.embed_positions.weight" ||
           (tensor_name == "lm_head.weight" && !model_config_.tie_word_embeddings)) {
         // Load embd only for standalone or distributed master node.
-        if (context_->global->IsChief()) {
+        if (!context_->global->IsDistributedWorker()) {
           LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first,
                             tensor_para_offset, weight_size);
         }
@@ -364,7 +364,7 @@ Status CommonWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensor
 
     } else if (tensor_name == "model.embed_tokens.weight") {
       // Load lm head only for standalone or distributed master node.
-      if (context_->global->IsChief()) {
+      if (!context_->global->IsDistributedWorker()) {
         LoadRegularTensor(weight_ptr, tensor_name, weight_shape, weight_data_type, transpose_first, tensor_para_offset,
                           weight_size);
         if (model_config_.tie_word_embeddings) {
@@ -733,7 +733,7 @@ Status CommonWeight<T>::ConvertMLPWeight(const std::string& weight_name_format,
 template <typename T>
 Status CommonWeight<T>::ConvertLmheadTensor() {
   // Worker node do not need lm head.
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     // permute lm_head: permute(1, 0)
     tensor_manager_->CreateTensorWithSameShape("lm_head.weight", "empty_lm_head_tensor");
     Tensor& lm_head_transpose_tensor = weights_map_["empty_lm_head_tensor"];
@@ -885,7 +885,7 @@ void CommonWeight<T>::ProcessWeights() {
   }
 
   // Load embed only for standalone or distributed master node.
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     if (runtime_config_.embed_tokens_use_cpu) {
       KLLM_LOG_INFO << "Enable EmbedTokensUseCpu";
       auto weight_name = "model.embed_tokens.weight";

@@ -27,8 +27,7 @@ class HunyuanTurboModel : public CommonModel {
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using CommonModel::GetHiddenUnitBuffer;
-  using CommonModel::SetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBufferTensors;
 
  private:
   // for cla (if the model not use cross of attention, default nullptr)

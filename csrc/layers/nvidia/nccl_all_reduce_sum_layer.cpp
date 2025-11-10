@@ -3,8 +3,10 @@
 ==============================================================================*/
 
 #include "layers/nccl_all_reduce_sum_layer.h"
+
+#include "device/nvidia/nccl_utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
-#include "utils/nvidia/nccl_utils.h"
+
 namespace ksana_llm {
 
 Status NcclAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,

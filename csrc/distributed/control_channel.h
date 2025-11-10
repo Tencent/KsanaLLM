@@ -8,12 +8,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "data_hub/schedule_output.h"
 #include "distributed/control_message.h"
 #include "distributed/node_info.h"
 #include "distributed/raw_packet.h"
 #include "distributed/raw_socket.h"
-#include "utils/environment.h"
+#include "runtime/sampling_output.h"
+#include "runtime/schedule_output.h"
+#include "configure/environment.h"
 #include "utils/status.h"
 
 #ifdef ENABLE_CUDA
@@ -25,8 +26,8 @@ namespace ksana_llm {
 // Used to send & recv control message.
 class ControlChannel {
  public:
-  ControlChannel(PacketCreationFunc packet_creation_fn, ScheduleOutputPool* schedule_output_pool,
-                 std::shared_ptr<Context> context);
+  ControlChannel(PacketCreationFunc packet_creation_fn, std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+                 std::shared_ptr<SamplingOutputPool> sampling_output_pool, std::shared_ptr<Context> context);
   ~ControlChannel();
 
   // For master node only.
@@ -114,6 +115,10 @@ class ControlChannel {
   Status ProcessScheduleRequest(NodeInfo* node_info, Packet* req_packet);
   Status ProcessScheduleResponse(NodeInfo* node_info, Packet* rsp_packet);
 
+  // Sampling output, from worker to master.
+  Status ProcessSamplingOutputRequest(NodeInfo* node_info, Packet* req_packet);
+  Status ProcessSamplingOutputResponse(NodeInfo* node_info, Packet* rsp_packet);
+
   // Process shutdown message.
   Status ProcessShutdownRequest(NodeInfo* node_info, Packet* req_packet);
   Status ProcessShutdownResponse(NodeInfo* node_info, Packet* rsp_packet);
@@ -123,6 +128,7 @@ class ControlChannel {
 
   // send schedule output to workers.
   virtual Status ProcessSendScheduleOutputLoop();
+  virtual Status ProcessSendSamplingOutputLoop();
 
   virtual Status ProcessExpertParallelResponse(NodeInfo* node_info, Packet* req_packet) { return Status(); }
   virtual Status ProcessExpertParallelRequest(NodeInfo* node_info, Packet* req_packet) { return Status(); }
@@ -141,7 +147,8 @@ class ControlChannel {
   std::shared_ptr<Context> context_ = nullptr;
 
   // The buffer pool.
-  ScheduleOutputPool* schedule_output_pool_ = nullptr;
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
+  std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
 
   std::string master_host_;
   uint16_t master_port_;
@@ -209,8 +216,9 @@ class ControlChannel {
   // rank to timestamp.
   std::unordered_map<int, time_t> node_heartbeat_timestamp_;
 
-  // Send schedule_output async.
-  std::shared_ptr<std::thread> send_packet_thread_ = nullptr;
+  // Send packet threads.
+  std::shared_ptr<std::thread> send_schedule_output_thread_ = nullptr;
+  std::shared_ptr<std::thread> send_sampling_output_thread_ = nullptr;
 
   // Protect multi-thread receive handles.
   std::mutex mutex_;

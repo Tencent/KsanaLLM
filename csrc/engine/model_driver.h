@@ -7,10 +7,10 @@
 #include <thread>
 
 #include "batch_scheduler/batch_scheduler.h"
-#include "data_hub/sampling_output.h"
-#include "data_hub/schedule_output.h"
 #include "distributed/distributed_control_coordinator.h"
 #include "ipc/ipc_func_wrapper.h"
+#include "runtime/sampling_output.h"
+#include "runtime/schedule_output.h"
 #include "utils/blocking_queue.h"
 #include "utils/channel.h"
 #include "utils/request.h"
@@ -21,7 +21,9 @@ namespace ksana_llm {
 // Used to manage all engine threads and queues.
 class ModelDriver {
  public:
-  ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue, std::shared_ptr<Context> context);
+  ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue,
+              std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+              std::shared_ptr<SamplingOutputPool> sampling_output_pool, std::shared_ptr<Context> context);
 
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
 
@@ -61,6 +63,9 @@ class ModelDriver {
   // For distributed worker only.
   Status HandleDistributedScheduleOutput();
 
+  // For distributed master only.
+  Status HandleDistributedSamplingOutput();
+
  private:
   // The channel used to pass request from endpoint.
   Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue_;
@@ -72,6 +77,10 @@ class ModelDriver {
   // The batch scheduler for the whole inference.
   std::shared_ptr<BatchScheduler> batch_scheduler_ = nullptr;
 
+  // object pool of schedule and sampling output buffer.
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
+  std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
+
   // Recv incoming requests to schedule queue.
   std::unique_ptr<std::thread> request_recv_thread_ = nullptr;
 
@@ -80,6 +89,9 @@ class ModelDriver {
 
   // Recv schedule output from master and send to executor.
   std::unique_ptr<std::thread> distribted_worker_thread_ = nullptr;
+
+  // Recv sampling output from last worker and update schedule state.
+  std::unique_ptr<std::thread> distribted_master_thread_ = nullptr;
 
   std::unique_ptr<std::thread> schedule_output_send_thread_ = nullptr;
   std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue_ = nullptr;

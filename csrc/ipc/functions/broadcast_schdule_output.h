@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/schedule_output.h"
+#include "runtime/schedule_output.h"
 #include "ipc/ipc_func_types.h"
 
 namespace ksana_llm {

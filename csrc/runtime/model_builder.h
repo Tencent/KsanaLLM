@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/model_input.h"
-#include "data_hub/schedule_output.h"
+#include "runtime/model_input.h"
+#include "runtime/schedule_output.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

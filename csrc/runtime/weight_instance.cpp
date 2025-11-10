@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"

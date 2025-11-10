@@ -9,6 +9,7 @@
 #include <regex>
 #include <string>
 
+#include "device/device_types.h"
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
 #include "models/base/model_arch.h"
@@ -16,7 +17,6 @@
 #include "models/new_deepseek_v3/new_deepseek_v3_config.h"
 #include "models/new_deepseek_v3/new_deepseek_v3_weight_loader.h"
 #include "utils/absorb_weights_type.h"
-#include "utils/device_types.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -47,7 +47,8 @@ NewDeepSeekV3WeightLoader::~NewDeepSeekV3WeightLoader() {}
 
 Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   std::vector<std::string> skip_list = {"self_attn.rotary_emb.inv_freq"};
-  std::vector<std::string> master_only_list = {"model.embed_tokens.weight", "lm_head.weight"};
+  std::vector<std::string> master_only_list = {"model.embed_tokens.weight"};
+  std::vector<std::string> tail_only_list = {"lm_head.weight"};
 
   int lower_layer_idx = pipeline_config_.lower_layer_idx;
   int upper_layer_idx = pipeline_config_.upper_layer_idx;
@@ -69,18 +70,28 @@ Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& we
         continue;
       }
       // Skip nextn layer in distributed non-master node
-      if (layer_idx >= 0 && !context_->global->IsChief() &&
+      if (layer_idx >= 0 && context_->global->IsDistributedWorker() &&
           (layer_idx >= lower_nextn_layer_idx && layer_idx <= upper_nextn_layer_idx)) {
         weight_names.erase(it);
         continue;
       }
     }
 
-    // Skip embedding and lm_head on worker node in distributed mode.
-    if (!context_->global->IsStandalone() && !context_->global->IsChief()) {
-      if (CheckWeightNameMatched(*it, master_only_list, false)) {
-        weight_names.erase(it);
-        continue;
+    if (!context_->global->IsStandalone()) {
+      // Skip embedding on if not master mode.
+      if (context_->global->IsDistributedWorker()) {
+        if (CheckWeightNameMatched(*it, master_only_list, false)) {
+          weight_names.erase(it);
+          continue;
+        }
+      }
+
+      // Skip lm_head if not tail mode.
+      if (!context_->global->IsDistributedLastWorker()) {
+        if (CheckWeightNameMatched(*it, tail_only_list, false)) {
+          weight_names.erase(it);
+          continue;
+        }
       }
     }
     ++it;

@@ -191,7 +191,6 @@ TEST_F(BatchSchedulerTest, AsyncBuild) {
 
   BatchScheduler* batch_scheduler = static_cast<BatchScheduler*>(batch_scheduler_);
   batch_scheduler->SetLlmRuntime(llm_runtime);
-  batch_scheduler->SetMultiBatchController(multi_batch_controller);
 
   batch_scheduler->batch_scheduler_config_.enable_async = true;
   EXPECT_EQ(batch_scheduler->GetMockRequest().size(), 1);

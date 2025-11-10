@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "c10/core/ScalarType.h"
-#include "utils/device_types.h"
-#include "utils/device_utils.h"
+#include "device/device_types.h"
+#include "device/device_utils.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"

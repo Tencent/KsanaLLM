@@ -6,14 +6,15 @@
 #include <condition_variable>
 #include <mutex>
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "distributed/distributed_data_coordinator.h"
 #include "executor/model_runner.h"
 #include "ipc/ipc_func_utils.h"
 #include "ipc/ipc_func_wrapper.h"
+#include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_instance.h"
 #include "runtime/weight_instance_inferface.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 
 namespace ksana_llm {
 
@@ -52,6 +53,9 @@ class InferenceExecutor {
 
   // Used for pipeline mode.
   std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator_ = nullptr;
+
+  // manage hidden_unit_buffer, for both standalone and distributed mode.
+  std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 
   // The model and weight instances, do not support multiple model or lora.
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;

@@ -12,9 +12,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include "configure/environment.h"
 #include "connector/connector.h"
 #include "transfer/transfer_types.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/tensor.h"

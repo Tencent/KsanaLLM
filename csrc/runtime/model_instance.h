@@ -7,14 +7,15 @@
 #include <memory>
 #include <string>
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "kernels/cast.h"
 #include "models/base/base_model.h"
 #include "runtime/forward_request.h"
+#include "runtime/hidden_unit_buffer.h"
 #include "runtime/infer_stage.h"
 #include "runtime/threadpool.h"
 #include "runtime/weight_instance_inferface.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
 #include "utils/tensor.h"
@@ -43,7 +44,7 @@ class ModelInstance {
   std::string type;
 
   Status Forward(size_t multi_batch_id, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                 std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode);
+                 std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode);
 
   // Get  the data type.
   DataType GetWeightDataType() { return model_config_.weight_data_type; }

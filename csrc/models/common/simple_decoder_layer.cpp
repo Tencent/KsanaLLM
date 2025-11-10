@@ -7,10 +7,9 @@
 #include <memory>
 #include <vector>
 
+#include "device/common_device.h"
 #include "fmt/core.h"
-#include "data_hub/data_hub.h"
 #include "runtime/infer_stage.h"
-#include "utils/common_device.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -34,10 +33,10 @@ SimpleDecoderLayer::SimpleDecoderLayer(int layer_idx, bool is_neox, bool add_qkv
   tp_comm_ = std::make_shared<TpCommunicator>();
 
   pre_attention_add_norm_ = std::make_shared<FusePreAttentionAddNorm>(
-    layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps, creation_context);
-  post_attention_add_norm_ =
-    std::make_shared<FusePostAttentionAddNorm>(layer_prefix + ".post_attention_layernorm.weight",
-                                  model_creation_config.layernorm_config.layernorm_eps, creation_context);
+      layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps, creation_context);
+  post_attention_add_norm_ = std::make_shared<FusePostAttentionAddNorm>(
+      layer_prefix + ".post_attention_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps,
+      creation_context);
 
   if (creation_context.weight_type == TYPE_FP16 || creation_context.weight_type == TYPE_BF16) {
     use_fused_add_layernorm_ = true;
@@ -61,8 +60,8 @@ Status SimpleDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context.GetForwardingBuffers()->shared_buffer);
 
-  STATUS_CHECK_RETURN(pre_attention_add_norm_->Forward(hidden_buffer_tensors_0, residual_buffer,
-                      need_add_residual_before_attn_));
+  STATUS_CHECK_RETURN(
+      pre_attention_add_norm_->Forward(hidden_buffer_tensors_0, residual_buffer, need_add_residual_before_attn_));
   // MultiHeadAttention
   STATUS_CHECK_RETURN(
       mha_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));

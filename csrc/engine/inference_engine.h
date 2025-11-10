@@ -9,7 +9,6 @@
 #include "distributed/distributed_control_coordinator.h"
 #include "engine/model_driver.h"
 #include "ipc/ipc_func_wrapper.h"
-#include "multi_batch_controller/multi_batch_controller.h"
 #include "runtime/weight_instance_inferface.h"
 #include "utils/channel.h"
 #include "utils/grammar_backend.h"
@@ -53,8 +52,9 @@ class InferenceEngine {
   // The batch scheduler used for inference engine.
   std::shared_ptr<BatchScheduler> batch_scheduler_ = nullptr;
 
-  // The multibatch controllor for inference engine.
-  std::shared_ptr<MultiBatchController> multi_batch_controller_ = nullptr;
+  // object pool of schedule and sampling output buffer.
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
+  std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
 
   // Used for pipeline mode.
   std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator_ = nullptr;

@@ -7,16 +7,16 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "device/device_types.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_model.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_weight.h"
 #include "samplers/sampler.h"
+#include "test.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/device_types.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
-#include "test.h"
 
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/pytorch_file_tensor_loader.h"

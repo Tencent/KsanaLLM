@@ -15,10 +15,11 @@
 #include <map>
 #include <string>
 #include <vector>
+
 #include "connector/node_info.h"
-#include "utils/socket_util.h"
+#include "distributed/socket_util.h"
 #ifdef ENABLE_CUDA
-#  include "utils/nvidia/cuda_utils.h"
+#  include "device/nvidia/cuda_utils.h"
 #endif
 
 namespace ksana_llm {

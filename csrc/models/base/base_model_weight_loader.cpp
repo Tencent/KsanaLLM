@@ -18,9 +18,9 @@
 #  include "kernels/ascend/kernel_wrapper.h"
 #endif
 
+#include "device/device_types.h"
 #include "kernels/permute.h"
 #include "kernels/trans_layout.h"
-#include "utils/device_types.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
 #include "utils/status.h"

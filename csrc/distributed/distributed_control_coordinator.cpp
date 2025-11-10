@@ -12,17 +12,19 @@
 namespace ksana_llm {
 
 DistributedControlCoordinator::DistributedControlCoordinator(PacketCreationFunc packet_creation_fn,
-                                                             ScheduleOutputPool* schedule_output_pool,
+                                                             std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+                                                             std::shared_ptr<SamplingOutputPool> sampling_output_pool,
                                                              std::shared_ptr<Context> context) {
   context_ = context;
-  control_channel_ = std::make_shared<ControlChannel>(packet_creation_fn, schedule_output_pool, context_);
+  control_channel_ =
+      std::make_shared<ControlChannel>(packet_creation_fn, schedule_output_pool, sampling_output_pool, context_);
 }
 
 DistributedControlCoordinator::~DistributedControlCoordinator() { control_channel_.reset(); }
 
 // Extract function for pipeline parallel later.
 Status DistributedControlCoordinator::InitializeCluster() {
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     Status status = control_channel_->Listen();
     if (!status.OK()) {
       throw std::runtime_error(fmt::format("Listen on {}:{} error: {}", context_->global->GetMasterHost(),
@@ -89,7 +91,7 @@ void DistributedControlCoordinator::Frozen() {
 Status DistributedControlCoordinator::Barrier() { return control_channel_->Barrier(); }
 
 void DistributedControlCoordinator::DestroyCluster() {
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     control_channel_->Close();
   } else {
     control_channel_->Disconnect();

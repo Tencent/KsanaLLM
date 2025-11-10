@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "utils/common_device.h"
+#include "device/common_device.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

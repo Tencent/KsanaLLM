@@ -9,16 +9,17 @@
 #include <unordered_map>
 #include <vector>
 
-#include "data_hub/data_hub.h"
-#include "data_hub/schedule_output.h"
 #include "runtime/infer_request.h"
+#include "runtime/schedule_output.h"
 
 namespace ksana_llm {
 
 struct BatchState {
-  explicit BatchState(size_t multi_batch_id, const BatchSchedulerConfig& batch_scheduler_config)
+  explicit BatchState(size_t multi_batch_id, const BatchSchedulerConfig& batch_scheduler_config,
+                      std::shared_ptr<ScheduleOutputPool> schedule_output_pool)
       : multi_batch_id_(multi_batch_id), batch_scheduler_config_(batch_scheduler_config) {
-    schedule_output = GetScheduleOutputPool()->GetScheduleOutput();
+    schedule_output_pool_ = schedule_output_pool;
+    schedule_output = schedule_output_pool_->GetScheduleOutput();
 
     schedule_output->running_reqs.reserve(batch_scheduler_config_.max_batch_size);
   }
@@ -113,6 +114,9 @@ struct BatchState {
 
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
+
+  // object pool of schedule output buffer.
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
 
   // The waiting queue, double end queue.
   std::deque<std::shared_ptr<InferRequest>> waiting_queue;

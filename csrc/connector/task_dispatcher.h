@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
 #include "connector/communicator/communicator_manager.h"
 #include "connector/config.h"
 #include "connector/device_info_manager.h"
@@ -22,8 +23,8 @@
 #include "utils/pinned_mem_buffer_pool.h"
 
 #ifdef ENABLE_CUDA
-#  include "utils/nvidia/cuda_utils.h"
-#  include "utils/nvidia/nccl_utils.h"
+#  include "device/nvidia/cuda_utils.h"
+#  include "device/nvidia/nccl_utils.h"
 #endif
 
 namespace ksana_llm {

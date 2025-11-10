@@ -12,8 +12,8 @@
 #include "connector/communicator/communicator.h"
 #include "utils/logger.h"
 #ifdef ENABLE_CUDA
-#  include "utils/nvidia/cuda_utils.h"
-#  include "utils/nvidia/nccl_utils.h"
+#  include "device/nvidia/cuda_utils.h"
+#  include "device/nvidia/nccl_utils.h"
 #endif
 #include "utils/ret_code.h"
 #include "utils/status.h"

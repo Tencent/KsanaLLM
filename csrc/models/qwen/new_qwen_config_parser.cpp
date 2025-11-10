@@ -6,8 +6,8 @@
 
 #include <memory>
 
+#include "configure/json_config_utils.h"
 #include "models/qwen/new_qwen_config.h"
-#include "utils/json_config_utils.h"
 
 namespace ksana_llm {
 

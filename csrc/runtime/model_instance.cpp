@@ -8,8 +8,8 @@
 #include <memory>
 #include <vector>
 
+#include "device/device_types.h"
 #include "nlohmann/json.hpp"
-#include "utils/device_types.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
@@ -140,8 +140,9 @@ std::vector<float*> ModelInstance::GetLogitsPtr(size_t multi_batch_id) {
 }
 
 Status ModelInstance::Forward(size_t multi_batch_id, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                              std::vector<ForwardRequest>& forward_reqs, bool epilogue, RunMode run_mode) {
-  return model_instance_->Forward(multi_batch_id, weight, forward_reqs, epilogue, run_mode);
+                              std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
+                              RunMode run_mode) {
+  return model_instance_->Forward(multi_batch_id, weight, forward_reqs, hidden_unit, run_mode);
 }
 
 Status ModelInstance::AllocResources(size_t multi_batch_id) {

@@ -127,7 +127,7 @@ void BgeRerankerMinicpmModel::InitRunConfig(const ModelRunConfig& model_run_conf
 
   KLLM_LOG_DEBUG << "BgeRerankerMinicpmModel InitRunConfig called";
 #ifdef ENABLE_CUDA
-  if (context_->global->IsChief() && rank_ == 0) {
+  if (!context_->global->IsDistributedWorker() && rank_ == 0) {
     DataType weight_type = model_config_.weight_data_type;
     DataType input_type = weight_type;
     DataType output_type = weight_type;
@@ -144,10 +144,8 @@ Status BgeRerankerMinicpmModel::CreateLayers(LayerCreationContext& creation_cont
 }
 
 Status BgeRerankerMinicpmModel::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(bge_reranker_minicpm_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   return Status();
 }
 
@@ -199,7 +197,7 @@ Status BgeRerankerMinicpmModel::LmHead(ForwardingContext& forwarding_context,
 
   int layer_idx = cutoff_layer - model_config_.start_layer;
   Tensor lm_head_weight = base_weight->GetModelWeights(fmt::format("lm_head.{}.linear_head.weight", layer_idx));
-  std::vector<Tensor>& cutoff_hidden_states = this->GetHiddenUnitBuffer(forwarding_context, false);
+  std::vector<Tensor>& cutoff_hidden_states = this->GetHiddenUnitBufferTensors(forwarding_context);
 
   this->lm_head_prenorm_->Forward(cutoff_hidden_states, cutoff_hidden_states);
 

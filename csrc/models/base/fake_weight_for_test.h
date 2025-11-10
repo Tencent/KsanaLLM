@@ -4,10 +4,10 @@
 #pragma once
 
 #include "models/base/base_model.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 
 #ifdef ENABLE_CUDA
-#  include "csrc/utils/nvidia/cuda_utils.h"
+#  include "csrc/device/nvidia/cuda_utils.h"
 #endif
 
 #include <iostream>

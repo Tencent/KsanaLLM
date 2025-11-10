@@ -5,10 +5,10 @@
 
 #include <memory>
 
-#include "data_hub/hidden_unit_buffer.h"
 #include "distributed/raw_socket.h"
-#include "utils/context.h"
-#include "utils/environment.h"
+#include "runtime/hidden_unit_buffer.h"
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -16,7 +16,7 @@ namespace ksana_llm {
 // Used to send & recv data message.
 class TcpDataChannel {
  public:
-  TcpDataChannel(PacketCreationFunc packet_creation_fn, HiddenUnitBufferPool* hidden_unit_buffer_pool);
+  TcpDataChannel(PacketCreationFunc packet_creation_fn, std::shared_ptr<Environment> env);
 
   ~TcpDataChannel();
 
@@ -35,6 +35,10 @@ class TcpDataChannel {
   // Stop to accept any new connection.
   Status Frozen();
 
+  // Send & recv data.
+  Status SendData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape, DataType data_type);
+  Status RecvData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape, DataType data_type);
+
  public:
   // Invoked when data arrives.
   Status HandleServerPacket(NodeInfo* node_info, Packet* packet);
@@ -51,14 +55,18 @@ class TcpDataChannel {
   Status ProcessHostToDeviceLoop();
 
  private:
+  std::shared_ptr<Environment> env_ = nullptr;
+  std::shared_ptr<HiddenUnitBufferHelper> hidden_unit_buffer_helper_ = nullptr;
+
   std::shared_ptr<RawSocket> server_raw_socket_ = nullptr;
   std::shared_ptr<RawSocket> client_raw_socket_ = nullptr;
 
-  // The buffer pool.
-  HiddenUnitBufferPool* hidden_unit_buffer_pool_ = nullptr;
+  // The send and recv host buffer.
+  BlockingQueue<Packet*> send_host_buffer_;
+  BlockingQueue<Packet*> recv_host_buffer_;
 
-  // Used to copy host memory to device buffer, and vice versa
-  std::shared_ptr<std::thread> host_to_device_thread_ = nullptr;
+  // The free host buffer, used as intermediate buffer.
+  BlockingQueue<Packet*> free_host_buffer_;
 
   // Send data buffers to remote.
   std::shared_ptr<std::thread> send_packet_thread_ = nullptr;

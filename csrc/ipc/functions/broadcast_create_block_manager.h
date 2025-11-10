@@ -4,9 +4,10 @@
 #pragma once
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+
+#include "configure/environment.h"
 #include "ipc/ipc_func_types.h"
 #include "ipc/ipc_func_utils.h"
-#include "utils/environment.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {

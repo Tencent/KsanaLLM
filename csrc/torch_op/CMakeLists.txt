@@ -23,5 +23,5 @@ if(WITH_STANDALONE_TEST)
   file(GLOB_RECURSE serving_op_test_SRCS
     ${PROJECT_SOURCE_DIR}/csrc/torch_op/*test.cpp)
   message(STATUS "serving_op_test_SRCS: ${serving_op_test_SRCS}")
-  cpp_test(serving_op_test SRCS ${serving_op_test_SRCS} DEPS torch_serving runtime utils data_hub)
+  cpp_test(serving_op_test SRCS ${serving_op_test_SRCS} DEPS torch_serving runtime utils)
 endif()

@@ -8,7 +8,7 @@
 #include "cache_manager/block_allocator/engine_block_allocator.h"
 #include "cache_manager/block_allocator/executor_block_allocator.h"
 #include "fmt/format.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

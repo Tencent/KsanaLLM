@@ -6,14 +6,12 @@
 #include <memory>
 #include <vector>
 
-#include "data_hub/data_hub.h"
-#include "data_hub/expert_data_hub.h"
+#include "device/common_device.h"
+#include "device/device_types.h"
 #include "fmt/core.h"
 #include "profiler/profile_event.h"
 #include "profiler/sched_event_tracer.h"
 #include "runtime/infer_stage.h"
-#include "utils/common_device.h"
-#include "utils/device_types.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -37,7 +35,7 @@ CommonModel::CommonModel(const ModelConfig& model_config, const RuntimeConfig& r
   GetBufferManager()->SetRank(rank_);
 
   KLLM_LOG_DEBUG << "Working mode info, is_standalone:" << context_->global->IsStandalone()
-                 << ", is_chief:" << context_->global->IsChief();
+                 << ", is_distributed_master:" << context_->global->IsDistributedMaster();
 }
 
 CommonModel::~CommonModel() {}
@@ -84,24 +82,6 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
     }
 
     KLLM_LOG_DEBUG << "Initialized forwarding context buffer with " << forwarding_context_buffer_size_ << " contexts";
-  }
-
-  // When using Expert-Parallel, we should init hidden_buffer_ptr in DeepEPWrapper.
-  if (forwarding_context_buffer_size_ == 1 && expert_parallel_config_.global_expert_para_size > 1) {
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0,
-                        forwarding_context_buffer_[0]->GetForwardingBuffers()->hidden_buffer_0);
-    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1,
-                        forwarding_context_buffer_[0]->GetForwardingBuffers()->hidden_buffer_1);
-    CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_buffer_[0]->GetForwardingBuffers()->shared_buffer);
-    std::vector<Tensor> hidden_buffer_tensors = {hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0],
-                                                 reduce_buffer_tensors[0]};
-    if (GetExpertParallelDeepepWrapper()) {
-      GetExpertParallelDeepepWrapper()->SetHiddenBuffers(hidden_buffer_tensors, rank_);
-    } else {
-      KLLM_LOG_ERROR << fmt::format(
-          "Failed to initialize hidden buffer tensor data_ptr with DeepEPWrapper: GetExpertParallelDeepepWrapper "
-          "failed.");
-    }
   }
 
   layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
@@ -178,7 +158,7 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   // create matmul layer
   CreateLayers(layer_creation_context_, model_creation_config);
 
-  if (context_->global->IsChief()) {
+  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
     lm_head_ = std::make_shared<Linear>("lm_head.weight", layer_creation_context_,
                                         model_creation_config.attn_config.model_config.quant_config.backend);
     if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
@@ -208,7 +188,7 @@ Status CommonModel::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<Forw
          forwarding_context.GetModelInput()->input_ids_cpu.size() * sizeof(int));
   cpu_input_tokens_tensor_.shape = {forwarding_context.GetModelInput()->input_ids_cpu.size()};
 
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef(forwarding_context);
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   cpu_emb_lookup_layer_->Forward({cpu_input_tokens_tensor_, cpu_tokens_emb_tensor_, embedding_weight}, residual_buffer);
   return Status();
 }
@@ -221,7 +201,7 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
                     forwarding_context.GetModelInput()->rotary_embedding_event);
   }
 
-  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef(forwarding_context);
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
 
   KLLM_LOG_DEBUG << "CommonModel::EmbedTokensUseGpu before emb residual_buffer.shape:"
                  << Vector2Str(residual_buffer[0].shape);
@@ -319,78 +299,36 @@ bool CommonModel::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tens
   return ret;
 }
 
-std::vector<Tensor>& CommonModel::GetHiddenUnitBufferRef(ForwardingContext& forwarding_context) {
-  if (context_->global->IsStandalone()) {
-    return model_buffers_.local_residual_buffer_tensors_;
-  }
-
+std::vector<Tensor>& CommonModel::GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context) {
 #ifdef ENABLE_ACL
   if (forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT) {
-    HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer(forwarding_context.GetMultiBatchId());
     if (distributed_device_buffer_prefill_.empty()) {
-      distributed_device_buffer_prefill_.push_back(device_buffer->prefill_tensors[rank_]);
+      distributed_device_buffer_prefill_.push_back(current_hidden_unit_->prefill_tensor);
     } else {
-      // keep shape and dtype, just assign memory reference
-      auto shape = distributed_device_buffer_prefill_[0].shape;
-      auto dtype = distributed_device_buffer_prefill_[0].dtype;
-      distributed_device_buffer_prefill_[0] = device_buffer->prefill_tensors[rank_];
-      distributed_device_buffer_prefill_[0].shape = shape;
-      distributed_device_buffer_prefill_[0].dtype = dtype;
+      distributed_device_buffer_prefill_[0] = current_hidden_unit_->prefill_tensor;
     }
-
     return distributed_device_buffer_prefill_;
   } else {
 #endif
-    HiddenUnitDeviceBuffer* device_buffer = GetCurrentHiddenUnitBuffer(forwarding_context.GetMultiBatchId());
     if (distributed_device_buffer_.empty()) {
-      distributed_device_buffer_.push_back(device_buffer->tensor);
+      distributed_device_buffer_.push_back(current_hidden_unit_->tensor);
     } else {
-      // keep shape and dtype, just assign memory reference
-      auto shape = distributed_device_buffer_[0].shape;
-      auto dtype = distributed_device_buffer_[0].dtype;
-      distributed_device_buffer_[0] = device_buffer->tensor;
-      distributed_device_buffer_[0].shape = shape;
-      distributed_device_buffer_[0].dtype = dtype;
+      distributed_device_buffer_[0] = current_hidden_unit_->tensor;
     }
-
-    KLLM_LOG_DEBUG << "CommonModel::GetHiddenUnitBufferRef, shape:" << Vector2Str(distributed_device_buffer_[0].shape)
-                   << ", dtype:" << distributed_device_buffer_[0].dtype;
-
     return distributed_device_buffer_;
 #ifdef ENABLE_ACL
   }
 #endif
 }
 
-std::vector<Tensor>& CommonModel::GetHiddenUnitBuffer(ForwardingContext& forwarding_context, bool do_recv) {
-  if (do_recv) {
-    RecordRequestSchedEventWithFContext(forwarding_context, "RecvHiddenUnitBuffer", RequestEventPhase::Begin);
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef(forwarding_context);
-    bool is_prefill = forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT;
-    CopyFromHiddenUnitBuffer(residual_buffer[0], GetCurrentHiddenUnitBuffer(forwarding_context.GetMultiBatchId()),
-                             forwarding_context.GetCurrentRank(), is_prefill);
-    RecordRequestSchedEventWithFContext(forwarding_context, "RecvHiddenUnitBuffer", RequestEventPhase::End);
-
-    if (forwarding_context.IsForwardingLayers()) {
-      RecordRequestSchedEventWithFContext(forwarding_context, "ForwardingLayers", RequestEventPhase::Begin);
-    }
-    return residual_buffer;
-  } else {
-    if (forwarding_context.IsForwardingLayers()) {
-      RecordRequestSchedEventWithFContext(forwarding_context, "ForwardingLayers", RequestEventPhase::Begin);
-    }
-    return GetHiddenUnitBufferRef(forwarding_context);
-  }
-}
-
 Status CommonModel::AllocResources(size_t multi_batch_id) {
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     KLLM_CHECK_WITH_INFO(multi_batch_id < forwarding_context_buffer_size_,
                          FormatStr("multi_batch_id: %d should be smaller than max_pp: %d.", multi_batch_id,
                                    forwarding_context_buffer_size_));
   }
 
-  size_t id = context_->global->IsChief() ? multi_batch_id : 0;
+  size_t id = context_->global->IsDistributedWorker() ? 0 : multi_batch_id;
   if (forwarding_context_buffer_.at(id)->GetMultiBatchId() == multi_batch_id) {
     KLLM_LOG_DEBUG << "ForwardingContext for multi_batch_id=" << multi_batch_id << " already allocated";
     return Status();
@@ -401,35 +339,21 @@ Status CommonModel::AllocResources(size_t multi_batch_id) {
 
 Status CommonModel::FreeResources(size_t multi_batch_id) { return Status(); }
 
-void CommonModel::SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
-  if (forwarding_context.IsForwardingLayers()) {
-    RecordRequestSchedEventWithFContext(forwarding_context, "ForwardingLayers", RequestEventPhase::End);
-  }
-  // Copy to hidden_unit_buffer if not standalone.
-  if (!forwarding_context.GetContext()->global->IsStandalone()) {
-    RecordRequestSchedEventWithFContext(forwarding_context, "StreamSynchronize", RequestEventPhase::Begin);
-    bool is_prefill = forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT;
-
-    auto working_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-    StreamSynchronize(working_stream);
-    RecordRequestSchedEventWithFContext(forwarding_context, "StreamSynchronize", RequestEventPhase::End);
-    CopyToHiddenUnitBuffer(GetCurrentHiddenUnitBuffer(forwarding_context.GetMultiBatchId()), residual_buffer[0],
-                           forwarding_context.GetCurrentRank(), is_prefill, working_stream);
-  }
-}
-
 ForwardingContext* CommonModel::GetForwardingContext(size_t multi_batch_id) {
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     KLLM_CHECK_WITH_INFO(multi_batch_id < forwarding_context_buffer_size_,
                          FormatStr("multi_batch_id: %d should be smaller than max_pp: %d.", multi_batch_id,
                                    forwarding_context_buffer_size_));
   }
-  size_t id = context_->global->IsChief() ? multi_batch_id : 0;
+  size_t id = context_->global->IsDistributedWorker() ? 0 : multi_batch_id;
   return forwarding_context_buffer_[id].get();
 }
 
 Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                            std::vector<ForwardRequest>& forward_reqs, bool epilogue, const RunMode run_mode) {
+                            std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
+                            const RunMode run_mode) {
+  current_hidden_unit_ = hidden_unit;
+
   // Get the forwarding context for this multi_batch_id
   time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
   ForwardingContext* forwarding_context = GetForwardingContext(multi_batch_id);
@@ -439,7 +363,7 @@ Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::Ba
 
   PROFILE_EVENT_SCOPE(
       CommonModel_Forward,
-      fmt::format("CommonModel_Forward_{}_{}_rank{}", multi_batch_id, epilogue, forwarding_context->GetCurrentRank()),
+      fmt::format("CommonModel_Forward_{}_rank{}", multi_batch_id, forwarding_context->GetCurrentRank()),
       forwarding_context->GetCurrentRank());
 
   forwarding_context->GetBatchRequestSchedInfo() =
@@ -449,32 +373,27 @@ Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::Ba
   forwarding_context->AcquireBuffers();
   model_buffers_.AcquireBuffers(forwarding_context->GetModelInput());
 
-  // Set shape and type of hidden unit.
-  SetHiddenUnitMeta(multi_batch_id,
-                    {forwarding_context->GetModelInput()->input_ids.shape[0], model_config_.hidden_units},
-                    model_config_.weight_data_type);
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     RecordRequestSchedEventWithFContext(*forwarding_context, "PrepareForwarding", RequestEventPhase::End);
   }
-  if (!epilogue || run_mode == RunMode::kNextN) {
-    if (context_->global->IsChief()) {
-      RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::Begin);
-      LookupEmbedding(*forwarding_context, base_weight, forward_reqs);
-      RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::End);
-    }
-    forwarding_context->SetIsForwardingLayers(true);
-    if (!runtime_config_.is_profile_mode) {
-      LayerForward(*forwarding_context, run_mode);
-    } else {
-      // Used for layer forwarding performance profile
-      for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
-        LayerForward(*forwarding_context, run_mode);
-      }
-    }
-    forwarding_context->SetIsForwardingLayers(false);
+
+  if (!context_->global->IsDistributedWorker()) {
+    RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::Begin);
+    LookupEmbedding(*forwarding_context, base_weight, forward_reqs);
+    RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::End);
   }
-  // Invode lm head only in standalone mode.
-  if (context_->global->IsStandalone() || epilogue) {
+  forwarding_context->SetIsForwardingLayers(true);
+  if (!runtime_config_.is_profile_mode) {
+    LayerForward(*forwarding_context, run_mode);
+  } else {
+    // Used for layer forwarding performance profile
+    for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
+      LayerForward(*forwarding_context, run_mode);
+    }
+  }
+  forwarding_context->SetIsForwardingLayers(false);
+
+  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
     LmHead(*forwarding_context, base_weight, forward_reqs, run_mode);
   }
 
@@ -482,7 +401,7 @@ Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::Ba
   forwarding_context->ReleaseBuffers();
 
   time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
-  KLLM_LOG_DEBUG << "CommonModel Forward multi_batch_id=" << multi_batch_id << ", epilogue=" << epilogue
+  KLLM_LOG_DEBUG << "CommonModel Forward multi_batch_id=" << multi_batch_id
                  << ", time cost=" << end_time_ms - start_time_ms << "ms";
   return Status();
 }
@@ -518,7 +437,7 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
   // refit input needs to be processed only in the multi-token forwarding.
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
-    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferRef(forwarding_context);
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
     input_refit_layer_->Forward({forwarding_context.GetModelInput()->cpu_input_refit_tensor.pos_pair_tensor,
                                  forwarding_context.GetModelInput()->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
                                 residual_buffer);
@@ -529,12 +448,11 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
 Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                            std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !context_->global->IsStandalone() && context_->global->IsChief() &&
-                                                  run_mode == RunMode::kMain);
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::Begin);
   // save hidden result if enable MTP model
-  if (model_run_config_.return_hidden_states && context_->global->IsChief() && run_mode == RunMode::kMain) {
+  if (model_run_config_.return_hidden_states && !context_->global->IsDistributedWorker() &&
+      run_mode == RunMode::kMain) {
     auto& mtp_hidden_tensor = forwarding_context.GetForwardingBuffers()->mtp_hidden_buffer_tensors[0];
     mtp_hidden_tensor.shape = residual_buffer[0].shape;
     mtp_hidden_tensor.dtype = residual_buffer[0].dtype;

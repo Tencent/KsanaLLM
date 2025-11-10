@@ -3,12 +3,12 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "models/base/base_weight.h"
 #include "models/quant/cutlass_utils.h"
 #include "models/quant/machete_utils.h"
 #include "models/quant/marlin_utils.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/tensor_manager.h"
 #include "utils/utils.h"
 

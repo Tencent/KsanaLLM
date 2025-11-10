@@ -19,7 +19,6 @@
 #include <thread>
 #include <vector>
 
-#include "data_hub/data_hub.h"
 #include "distributed/node_info.h"
 #include "distributed/packet_type.h"
 #include "distributed/packet_util.h"

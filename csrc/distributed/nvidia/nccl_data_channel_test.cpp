@@ -19,18 +19,17 @@
 #include <vector>
 
 #include "cache_manager/prefix_cache_manager_test_helper.h"
-#include "data_hub/data_hub.h"
 #include "distributed/control_channel.h"
 
+#include "configure/environment.h"
 #include "distributed/data_channel.h"
 #include "distributed/nvidia/nccl_data_channel.h"
-#include "utils/environment.h"
+#include "distributed/socket_util.h"
+#include "test.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
-#include "utils/socket_util.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
-#include "test.h"
 
 using namespace ksana_llm;
 

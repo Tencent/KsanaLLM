@@ -8,7 +8,7 @@
 
 #include "runtime/request_state.h"
 #include "runtime/threadpool.h"
-#include "utils/environment.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 

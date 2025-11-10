@@ -9,8 +9,8 @@
 
 #include "kernels/nvidia/kernel_wrapper.h"
 
-#include "utils/device_types.h"
-#include "utils/device_utils.h"
+#include "device/device_types.h"
+#include "device/device_utils.h"
 
 #include "kernels/nvidia/flash_attn_cpp_wrapper.h"
 #include "utils/singleton.h"
@@ -49,9 +49,9 @@
 #include "kernels/argmax.h"
 #include "kernels/cast.h"
 
+#include "device/nvidia/cuda_utils.h"
 #include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/search_status.h"
 
 namespace ksana_llm {

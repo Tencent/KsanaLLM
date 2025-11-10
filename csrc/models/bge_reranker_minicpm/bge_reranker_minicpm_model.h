@@ -3,12 +3,12 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
+#include "configure/model_config_parser.h"
 #include "models/common/common_model.h"
 #include "models/common/common_weight.h"
 #include "models/common/model_interface.h"
 #include "runtime/forward_request.h"
-#include "utils/config/model_config_parser.h"
-#include "utils/environment.h"
 #include "utils/status.h"
 #include "utils/utils.h"
 
@@ -79,10 +79,9 @@ class BgeRerankerMinicpmModel : public CommonModel {
   using CommonModel::context_;
   using CommonModel::rank_;
 
-  using CommonModel::GetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBufferTensors;
   using CommonModel::model_config_;
   using CommonModel::model_run_config_;
-  using CommonModel::SetHiddenUnitBuffer;
 
  private:
   std::shared_ptr<BaseLayer> add_layer_;

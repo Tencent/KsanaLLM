@@ -7,6 +7,8 @@
 #include <set>
 
 #include "3rdparty/half/include/half.hpp"
+#include "device/common_device.h"
+#include "device/device_types.h"
 #include "layers/activation_layer.h"
 #include "layers/add_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
@@ -29,11 +31,9 @@
 #include "layers/paged_attention_layer.h"
 #include "layers/silu_mul_layer.h"
 #include "models/common_moe/moe_config.h"
-#include "utils/common_device.h"
-#include "utils/device_types.h"
+#include "test.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
-#include "test.h"
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/cast/cast.h"

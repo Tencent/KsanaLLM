@@ -9,7 +9,7 @@
 #include "request_serial.h"
 #include "tests/test.h"
 
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
 #include "utils/singleton.h"
 #include "utils/tokenizer.h"
 

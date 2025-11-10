@@ -2,8 +2,9 @@
 
 ==============================================================================*/
 #include "layers/grouped_topk_layer.h"
+
+#include "configure/environment.h"
 #include "kernels/nvidia/moe_kernel_wrapper.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

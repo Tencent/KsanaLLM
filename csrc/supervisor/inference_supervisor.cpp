@@ -7,9 +7,9 @@
 
 #include <memory>
 
+#include "configure/schedule_config_parser.h"
+#include "device/device_utils.h"
 #include "ipc/ipc_process_watchdog.h"
-#include "utils/config/schedule_config_parser.h"
-#include "utils/device_utils.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"

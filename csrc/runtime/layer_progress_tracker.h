@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

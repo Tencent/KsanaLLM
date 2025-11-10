@@ -3,10 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
 #include "runtime/sampling_request.h"
 #include "samplers/base/base_sampling.h"
 #include "samplers/topk/topk_sampling.h"
-#include "utils/environment.h"
 #include "utils/grammar_matcher.h"
 #include "utils/status.h"
 #include "utils/tensor.h"

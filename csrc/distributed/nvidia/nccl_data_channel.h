@@ -5,9 +5,9 @@
 
 #include <thread>
 
-#include "data_hub/hidden_unit_buffer.h"
+#include "runtime/hidden_unit_buffer.h"
 #include "utils/blocking_queue.h"
-#include "utils/context.h"
+#include "configure/context.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
@@ -15,36 +15,21 @@ namespace ksana_llm {
 // A fast data channel implement using NCCL.
 class NcclDataChannel {
  public:
-  NcclDataChannel(HiddenUnitBufferPool* hidden_unit_buffer_pool, std::shared_ptr<Context> context);
+  NcclDataChannel(std::shared_ptr<Context> context);
   ~NcclDataChannel();
 
   Status InitializeNcclCluster(ncclUniqueId nccl_unique_id);
   Status DestroyNcclCluster();
+
+  // Send & recv data.
+  Status SendData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape, DataType data_type);
+  Status RecvData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape, DataType data_type);
 
  protected:
   // Convert data type to nccl data type.
 #ifdef ENABLE_CUDA
   Status GetNcclDataType(DataType dtype, ncclDataType_t& nccl_dtype);
 #endif
-
- private:
-  // Send or receive hidden unit through nccl.
-  Status ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit, bool is_send);
-
-  // Thread loop.
-  Status ProcessRecvLoop();
-  Status ProcessSendLoop();
-
-  // just mark as called ncclsend / ncclrecv functions.
-  // donot actually send done or really recved the data.
-  void NotifyRecvCommandLaunched(HiddenUnitDeviceBuffer* hidden_unit);
-  void NotifySendCommandLaunched(HiddenUnitDeviceBuffer* hidden_unit);
-
-  size_t GetRecordEventsBatchId(size_t multi_batch_id);
-  void WaitUtilRecvFinished(HiddenUnitDeviceBuffer* hidden_unit);
-
-  // keep send and recv in order to have better performance.
-  void WaitLastRecvDone();
 
  private:
   int device_id_;
@@ -54,6 +39,8 @@ class NcclDataChannel {
 
   // The communicator for current device.
   ncclComm_t communicator_;
+
+  DistributedCommunicationType comm_type_ = DistributedCommunicationType::DEFAULT;
 #endif
 
   // [multi_batch_id, device_id]
@@ -65,9 +52,6 @@ class NcclDataChannel {
 
   // The context.
   std::shared_ptr<Context> context_ = nullptr;
-
-  // The buffer pool.
-  HiddenUnitBufferPool* hidden_unit_buffer_pool_ = nullptr;
 
   // Receive data buffer from remote.
   std::unique_ptr<std::thread> recv_thread_ = nullptr;

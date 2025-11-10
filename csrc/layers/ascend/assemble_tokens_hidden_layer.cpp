@@ -3,11 +3,12 @@
 ==============================================================================*/
 
 #include "layers/assemble_tokens_hidden_layer.h"
+
 #include <cstdlib>
 
+#include "device/common_device.h"
+#include "device/device_utils.h"
 #include "kernels/ascend/kernel_wrapper.h"
-#include "utils/common_device.h"
-#include "utils/device_utils.h"
 
 namespace ksana_llm {
 

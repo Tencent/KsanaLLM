@@ -22,9 +22,9 @@
 #include "csrc/utils/nvidia/scalar_type.hpp"
 #include "csrc/utils/quant_type.h"
 
-#include "utils/common_device.h"
-#include "utils/environment.h"
-#include "utils/nvidia/nccl_utils.h"
+#include "configure/environment.h"
+#include "device/common_device.h"
+#include "device/nvidia/nccl_utils.h"
 
 namespace ksana_llm {
 

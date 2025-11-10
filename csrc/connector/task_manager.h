@@ -20,9 +20,9 @@
 #include <vector>
 
 #include "connector/task_key.h"
+#include "device/device_types.h"
 #include "profiler/timer.h"
 #include "transfer/transfer_types.h"
-#include "utils/device_types.h"
 #include "utils/singleton.h"
 #include "utils/waiter.h"
 
@@ -91,9 +91,9 @@ class TaskManager {
    */
   static std::shared_ptr<TaskManager> GetInstance(int circular_bucket_num = 16, int bucket_size_hint = 16384);
 
-  //=============================================================================
+  // =============================================================================
   // Processing Buffer Operations (Priority Queue Interface)
-  //=============================================================================
+  // =============================================================================
 
   /**
    * @brief Add a task to the processing buffer
@@ -126,9 +126,9 @@ class TaskManager {
    */
   size_t GetProcessingBufferSize() const;
 
-  //=============================================================================
+  // =============================================================================
   // Core Task Management Operations
-  //=============================================================================
+  // =============================================================================
 
   /**
    * @brief Create a TaskKey from a TransferTask
@@ -176,9 +176,9 @@ class TaskManager {
    */
   float GetLoadFactor() const;
 
-  //=============================================================================
+  // =============================================================================
   // Promise-based Task Synchronization
-  //=============================================================================
+  // =============================================================================
 
   /**
    * @brief Register confirmed tasks from decode phase
@@ -199,9 +199,9 @@ class TaskManager {
    */
   bool TryActivatePendingTask(TaskKey& task_key);
 
-  //=============================================================================
+  // =============================================================================
   // Batch Operations and Utilities
-  //=============================================================================
+  // =============================================================================
 
   /**
    * @brief Hash function for GroupDevKey (group_key, (src_device_idx, dst_device_idx)) pairs
@@ -221,9 +221,9 @@ class TaskManager {
   std::unordered_map<GroupDevKey, std::vector<TaskKey>, GroupDevKeyHash> GroupByGroupKeyAndDevice(
       const std::vector<TaskKey>& batch, bool is_prefill);
 
-  //=============================================================================
+  // =============================================================================
   // Maintenance Operations
-  //=============================================================================
+  // =============================================================================
 
   /**
    * @brief Clean up expired tasks using parallel processing
@@ -242,17 +242,17 @@ class TaskManager {
    */
   void SetNotificationWaiter(std::shared_ptr<Waiter> waiter);
 
-  //=============================================================================
+  // =============================================================================
   // Public Member Variables
-  //=============================================================================
+  // =============================================================================
 
   // Notification system (public for direct access)
   std::shared_ptr<Waiter> notification_waiter_;  ///< Notifies when new tasks are available
 
  private:
-  //=============================================================================
+  // =============================================================================
   // Member Variables
-  //=============================================================================
+  // =============================================================================
 
   // Sharded data structures
   std::vector<std::unique_ptr<TaskShard>> shards_;  ///< Task shards indexed by req_id % circular_bucket_num
@@ -265,9 +265,9 @@ class TaskManager {
 
   // Processing buffer (priority queue)
   tbb::concurrent_priority_queue<TaskKey> processing_buffer_;
-  //=============================================================================
+  // =============================================================================
   // Private Methods
-  //=============================================================================
+  // =============================================================================
 
   /**
    * @brief Get shard index for a request ID

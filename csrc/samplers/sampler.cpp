@@ -9,10 +9,10 @@
 #  include "kernels/nvidia/kernel_wrapper.h"
 #endif
 
+#include "device/common_device.h"
+#include "device/device_utils.h"
 #include "profiler/profile_event.h"
 #include "samplers/sampler.h"
-#include "utils/common_device.h"
-#include "utils/device_utils.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 

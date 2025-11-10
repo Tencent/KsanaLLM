@@ -7,7 +7,7 @@
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
 #include "runtime/infer_request.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/memory_allocator_interface.h"
 #include "test.h"
 

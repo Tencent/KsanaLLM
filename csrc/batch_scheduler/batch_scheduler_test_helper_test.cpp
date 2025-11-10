@@ -6,9 +6,9 @@
 #include "batch_scheduler/batch_scheduler_test_client.h"
 
 #include <memory>
+#include "test.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
-#include "test.h"
 
 using namespace ksana_llm;
 
@@ -320,8 +320,6 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
   virtual void Stop() override {}
 
   virtual void SetLlmRuntime(std::shared_ptr<LlmRuntime> llm_runtime) override {}
-
-  virtual void SetMultiBatchController(std::shared_ptr<MultiBatchController> controller) override {}
 
   virtual void Start() override {}
 

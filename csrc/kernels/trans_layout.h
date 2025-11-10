@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 

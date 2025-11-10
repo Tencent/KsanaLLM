@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/sampling_output.h"
 #include "ipc/ipc_func_types.h"
+#include "runtime/sampling_output.h"
 #include "utils/blocking_queue.h"
 
 namespace ksana_llm {

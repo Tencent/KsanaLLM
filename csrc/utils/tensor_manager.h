@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "utils/environment.h"
+#include "configure/environment.h"
 #include "utils/tensor.h"
 #include "utils/utils.h"
 

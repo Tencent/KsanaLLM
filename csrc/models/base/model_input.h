@@ -5,10 +5,10 @@
 
 #include <vector>
 
+#include "configure/environment.h"
 #include "models/base/base_model.h"
 #include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
-#include "utils/environment.h"
 #include "utils/tensor.h"
 
 namespace ksana_llm {

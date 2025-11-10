@@ -7,11 +7,10 @@
 #include <vector>
 
 #include "cache_manager/cache_manager_interface.h"
-#include "data_hub/schedule_output.h"
-#include "multi_batch_controller/multi_batch_controller.h"
 #include "runtime/forward_request.h"
 #include "runtime/infer_request.h"
 #include "runtime/sampling_request.h"
+#include "runtime/schedule_output.h"
 
 namespace ksana_llm {
 
@@ -40,8 +39,6 @@ class BatchSchedulerInterface {
 
   // Set the cache manager instance of batch scheduler.
   virtual void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int attn_dp_idx) = 0;
-
-  virtual void SetMultiBatchController(std::shared_ptr<MultiBatchController> controller) = 0;
 
   // Get cache manager
   virtual std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) = 0;

@@ -8,8 +8,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "device/nvidia/cuda_utils.h"
 #include "utils/logger.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/string_utils.h"
 
 namespace fs = std::filesystem;
@@ -61,7 +61,7 @@ TritonWrapper::TritonWrapper() {
   // 初始化,声明kernel关键key的组合顺序
   kernel_key_map_["fused_moe_kernel"] = {"group_n",      "group_k",      "BLOCK_SIZE_M",      "BLOCK_SIZE_N",
                                          "BLOCK_SIZE_K", "GROUP_SIZE_M", "MUL_ROUTED_WEIGHT", "top_k",
-                                         "compute_type", "use_fp8_w8a8", "use_int8_w8a16", "even_Ks"};
+                                         "compute_type", "use_fp8_w8a8", "use_int8_w8a16",    "even_Ks"};
   kernel_key_map_["fused_moe_gptq_awq_kernel"] = {"BLOCK_SIZE_M",      "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M",
                                                   "MUL_ROUTED_WEIGHT", "top_k",        "compute_type", "has_zp",
                                                   "weight_bits",       "group_size"};

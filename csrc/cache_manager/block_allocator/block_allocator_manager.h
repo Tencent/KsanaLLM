@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
-#include "utils/context.h"
+#include "configure/context.h"
 #include "utils/memory_allocator_interface.h"
 
 namespace ksana_llm {

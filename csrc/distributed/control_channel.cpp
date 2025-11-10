@@ -12,13 +12,12 @@
 #include <unordered_set>
 #include <utility>
 
-#include "data_hub/data_hub.h"
+#include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/node_info.h"
 #include "distributed/packet_util.h"
 #include "distributed/raw_packet.h"
 #include "distributed/raw_socket.h"
-#include "utils/environment.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -27,7 +26,9 @@
 
 namespace ksana_llm {
 
-ControlChannel::ControlChannel(PacketCreationFunc packet_creation_fn, ScheduleOutputPool* schedule_output_pool,
+ControlChannel::ControlChannel(PacketCreationFunc packet_creation_fn,
+                               std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+                               std::shared_ptr<SamplingOutputPool> sampling_output_pool,
                                std::shared_ptr<Context> context) {
   context_ = context;
 
@@ -37,20 +38,23 @@ ControlChannel::ControlChannel(PacketCreationFunc packet_creation_fn, ScheduleOu
   world_size_ = context->global->GetWorldSize();
   node_rank_ = context->global->GetNodeRank();
 
-  if (world_size_ > 1) {
+  if (!context_->global->IsStandalone()) {
     raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
 
     schedule_output_pool_ = schedule_output_pool;
+    sampling_output_pool_ = sampling_output_pool;
 
     // Start assisant threads.
     heartbeat_thread_ = std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessHeartbeatLoop, this));
-    send_packet_thread_ =
+    send_schedule_output_thread_ =
         std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendScheduleOutputLoop, this));
+    send_sampling_output_thread_ =
+        std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendSamplingOutputLoop, this));
   }
 }
 
 ControlChannel::~ControlChannel() {
-  if (world_size_ > 1) {
+  if (!context_->global->IsStandalone()) {
     terminated_ = true;
     schedule_output_pool_->Stop();
 
@@ -58,8 +62,11 @@ ControlChannel::~ControlChannel() {
       heartbeat_thread_->join();
     }
 
-    if (send_packet_thread_) {
-      send_packet_thread_->join();
+    if (send_schedule_output_thread_) {
+      send_schedule_output_thread_->join();
+    }
+    if (send_sampling_output_thread_) {
+      send_sampling_output_thread_->join();
     }
   }
 }
@@ -129,6 +136,26 @@ Status ControlChannel::ProcessSendScheduleOutputLoop() {
         KLLM_LOG_ERROR << "ControlChannel broadcast schedule output error, send packet failed, info:"
                        << status.GetMessage();
       }
+    }
+
+    free(packet);
+  }
+
+  return Status();
+}
+
+Status ControlChannel::ProcessSendSamplingOutputLoop() {
+  while (!terminated_) {
+    Packet* packet = sampling_output_pool_->GetFromSendQueue();
+    if (!packet) {
+      KLLM_LOG_WARNING << "ProcessSendSamplingOutputLoop empty packet from send queue, break..";
+      break;
+    }
+
+    // Send to master.
+    Status status = raw_socket_->Send({master_host_, master_port_}, packet);
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "ControlChannel send sampling output error, send packet failed, info:" << status.GetMessage();
     }
 
     free(packet);
@@ -438,6 +465,24 @@ Status ControlChannel::ProcessScheduleRequest(NodeInfo* node_info, Packet* req_p
 }
 
 Status ControlChannel::ProcessScheduleResponse(NodeInfo* node_info, Packet* rsp_packet) {
+  free(rsp_packet);
+  return Status();
+}
+
+Status ControlChannel::ProcessSamplingOutputRequest(NodeInfo* node_info, Packet* req_packet) {
+  SamplingOutput* sampling_output = sampling_output_pool_->GetSamplingOutput();
+  if (sampling_output == nullptr) {
+    return Status(RET_SERVICE_TERMINATED);
+  }
+
+  SamplingOutputParser::DeserializeSamplingOutput(reinterpret_cast<void*>(req_packet->body), sampling_output);
+  sampling_output_pool_->PutToRecvQueue(sampling_output);
+
+  free(req_packet);
+  return Status();
+}
+
+Status ControlChannel::ProcessSamplingOutputResponse(NodeInfo* node_info, Packet* rsp_packet) {
   free(rsp_packet);
   return Status();
 }
@@ -936,6 +981,9 @@ Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packe
     case PacketType::CONTROL_RSP_SCHEDULE: {
       return ProcessScheduleResponse(node_info, packet);
     }
+    case PacketType::CONTROL_REQ_SAMPLING_OUTPUT: {
+      return ProcessSamplingOutputRequest(node_info, packet);
+    }
     case PacketType::CONTROL_RSP_SHUTDOWN: {
       return ProcessShutdownResponse(node_info, packet);
     }
@@ -981,6 +1029,9 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
     }
     case PacketType::CONTROL_REQ_SCHEDULE: {
       return ProcessScheduleRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_RSP_SAMPLING_OUTPUT: {
+      return ProcessSamplingOutputResponse(node_info, packet);
     }
     case PacketType::CONTROL_REQ_SHUTDOWN: {
       return ProcessShutdownRequest(node_info, packet);

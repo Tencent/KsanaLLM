@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "utils/environment.h"
+#include "configure/environment.h"
 #include "nlohmann/json.hpp"
 
 namespace ksana_llm {

@@ -71,6 +71,7 @@ template <typename T>
 struct packed_t {
   // the (P)acked type for load/store
   using P = array_t<T, 16 / sizeof(T)>;
+
   // the (A)ccumulator type for reduction
   using A = array_t<float, 16 / sizeof(T)>;
 };

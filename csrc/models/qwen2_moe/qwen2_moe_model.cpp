@@ -155,7 +155,6 @@ Status Qwen2Moe::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext
   return Status();
 }
 
-
 /* **************************************
  * Qwen2MoeModel
  */
@@ -172,13 +171,10 @@ Status Qwen2MoeModel::CreateLayers(LayerCreationContext& creation_context, Model
 }
 
 Status Qwen2MoeModel::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(qwen2moe_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
 
   return Status();
 }
-
 
 }  // namespace ksana_llm

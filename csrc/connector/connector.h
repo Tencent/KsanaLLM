@@ -14,7 +14,7 @@
 #include "connector/config.h"
 #include "connector/task_dispatcher.h"
 #include "transfer/transfer_types.h"
-#include "utils/environment.h"
+#include "configure/environment.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

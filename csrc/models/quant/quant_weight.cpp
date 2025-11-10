@@ -29,7 +29,7 @@
 
 #include "nlohmann/json.hpp"
 
-#include "utils/common_device.h"
+#include "device/common_device.h"
 
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"
@@ -77,16 +77,18 @@ QuantWeight<T>::QuantWeight(const ModelConfig& model_config, const RuntimeConfig
   for (auto idx = pipeline_config_.lower_layer_idx; idx <= pipeline_config_.upper_layer_idx; ++idx) {
     required_layer_idx_.all.emplace(idx);
   }
-  KLLM_LOG_INFO << fmt::format("QuantWeight IsChief:{}, layer:[{}, {}].", context_->global->IsChief(),
-                               pipeline_config_.lower_layer_idx, pipeline_config_.upper_layer_idx);
+  KLLM_LOG_INFO << fmt::format("QuantWeight is_distributed_master:{}, layer:[{}, {}].",
+                               context_->global->IsDistributedMaster(), pipeline_config_.lower_layer_idx,
+                               pipeline_config_.upper_layer_idx);
 
   // add nextn predict layers
   if (static_cast<int>(pipeline_config_.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
     for (auto idx = pipeline_config_.lower_nextn_layer_idx; idx <= pipeline_config_.upper_nextn_layer_idx; ++idx) {
       required_layer_idx_.all.emplace(idx);
     }
-    KLLM_LOG_INFO << fmt::format("QuantWeight IsChief:{}, nextn layer:[{}, {}].", context_->global->IsChief(),
-                                 pipeline_config_.lower_nextn_layer_idx, pipeline_config_.upper_nextn_layer_idx);
+    KLLM_LOG_INFO << fmt::format("QuantWeight is_distributed_master:{}, nextn layer:[{}, {}].",
+                                 context_->global->IsDistributedMaster(), pipeline_config_.lower_nextn_layer_idx,
+                                 pipeline_config_.upper_nextn_layer_idx);
   }
 
   // extract dense and moe layer idx

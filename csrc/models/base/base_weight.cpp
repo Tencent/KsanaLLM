@@ -6,9 +6,9 @@
 #include <future>
 #include <regex>
 
+#include "configure/environment.h"
 #include "runtime/threadpool.h"
 #include "utils/absorb_weights_type.h"
-#include "utils/environment.h"
 #include "utils/safetensors_file_saver.h"
 #include "utils/safetensors_file_tensor_loader.h"
 #include "utils/singleton.h"
@@ -25,14 +25,16 @@ BaseWeight::BaseWeight(const ModelConfig& model_config, const RuntimeConfig& run
   for (auto idx = pipeline_config_.lower_layer_idx; idx <= pipeline_config_.upper_layer_idx; ++idx) {
     required_layer_idx_.all.emplace(idx);
   }
-  KLLM_LOG_INFO << "CommonWeight IsChief:" << context_->global->IsChief() << ", layer:["
+  KLLM_LOG_INFO << "CommonWeight is_standalone::" << context_->global->IsStandalone()
+                << ", is_distributed_master:" << context_->global->IsDistributedMaster() << ", layer:["
                 << pipeline_config_.lower_layer_idx << ", " << pipeline_config_.upper_layer_idx << "].";
   // add nextn predict layers
   if (static_cast<int>(pipeline_config_.lower_nextn_layer_idx) >= static_cast<int>(model_config_.num_layer)) {
     for (auto idx = pipeline_config_.lower_nextn_layer_idx; idx <= pipeline_config_.upper_nextn_layer_idx; ++idx) {
       required_layer_idx_.all.emplace(idx);
     }
-    KLLM_LOG_INFO << "CommonWeight IsChief:" << context_->global->IsChief() << ", nextn layer:["
+    KLLM_LOG_INFO << "CommonWeight is_standalone::" << context_->global->IsStandalone()
+                  << ", is_distributed_master:" << context_->global->IsDistributedMaster() << ", nextn layer:["
                   << pipeline_config_.lower_nextn_layer_idx << ", " << pipeline_config_.upper_nextn_layer_idx << "].";
   }
   // extract dense and moe layer idx

@@ -3,7 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "utils/device_utils.h"
+#include "configure/model_config_parser.h"
+#include "device/device_utils.h"
 #include "utils/request.h"
 #include "utils/status.h"
 

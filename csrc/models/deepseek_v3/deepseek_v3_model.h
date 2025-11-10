@@ -3,11 +3,9 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/expert_parallel_data_transfer.h"
-#include "data_hub/expert_parallel_hidden_unit_buffer.h"
-#include "data_hub/hidden_unit_buffer.h"
 #include "layers/activation_layer.h"
 #include "layers/mul_layer.h"
+#include "runtime/hidden_unit_buffer.h"
 
 #include "models/common/common_model.h"
 #include "modules/attention/multihead_latent_attention.h"
@@ -65,8 +63,6 @@ class DeepSeekV3DecoderLayer {
   std::vector<Tensor> distributed_device_buffer_;
   std::vector<Tensor> distributed_device_buffer_prefill_;
 
-  // Used to send and recive moe input/output among expert parallel nodes.
-  std::shared_ptr<ExpertParallelDataTransfer> ep_data_transfer_;
   // Store the moe-computing-tasks from remote expert parallel nodes.
   std::vector<std::vector<Tensor>> moe_queue_in_;
 };
@@ -102,8 +98,7 @@ class DeepSeekV3Model : public CommonModel {
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using CommonModel::GetHiddenUnitBuffer;
-  using CommonModel::SetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBufferTensors;
 
   std::map<int, std::shared_ptr<DeepSeekV3DecoderLayer>> layers_;
   std::map<int, std::shared_ptr<DeepSeekV3MtpLayer>> nextn_layers_;

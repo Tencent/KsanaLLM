@@ -3,11 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
+#include "configure/model_config_parser.h"
 #include "models/common/common_config.h"
-#include "utils/environment.h"
-#include "utils/config/model_config_parser.h"
-#include "utils/logger.h"
 #include "nlohmann/json.hpp"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 

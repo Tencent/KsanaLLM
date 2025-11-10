@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include "device/common_device.h"
 #include "layers/base_layer.h"
-#include "utils/common_device.h"
 
 namespace ksana_llm {
 

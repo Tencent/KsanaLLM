@@ -9,7 +9,7 @@
 #include "runtime/request_state.h"
 #include "runtime/threadpool.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/environment.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 

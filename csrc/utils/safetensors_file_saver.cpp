@@ -9,7 +9,8 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
-#include "utils/device_types.h"
+
+#include "device/device_types.h"
 
 using json = nlohmann::json;
 

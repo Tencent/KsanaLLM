@@ -3,11 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
 #include "models/common/common_model.h"
 #include "models/common/common_weight.h"
 #include "models/common/model_interface.h"
 #include "runtime/forward_request.h"
-#include "utils/environment.h"
 #include "utils/status.h"
 #include "utils/utils.h"
 
@@ -99,8 +99,7 @@ class GptModel : public CommonModel {
   void InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
  protected:
-  using CommonModel::GetHiddenUnitBuffer;
-  using CommonModel::SetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBufferTensors;
 
  private:
   ModelConfig model_config_;

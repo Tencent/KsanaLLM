@@ -5,8 +5,8 @@
 
 #include "ipc/ipc_func_types.h"
 #include "ipc/ipc_func_utils.h"
-#include "utils/context.h"
-#include "utils/environment.h"
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {

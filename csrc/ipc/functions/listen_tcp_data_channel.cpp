@@ -42,7 +42,7 @@ Status ListenTcpDataChannelCallable::Call(const IpcRequest* request, IpcResponse
   uint16_t port;
   std::string host;
   distributed_data_coordinator_->Listen(host, port);
-  KLLM_LOG_INFO << "ListenTcpDataChannelCallable list data on " << host << ":" << port;
+  KLLM_LOG_INFO << "ListenTcpDataChannelCallable listen data on " << host << ":" << port;
 
   ListenTcpDataChannelResponse* rsp = reinterpret_cast<ListenTcpDataChannelResponse*>(response);
   rsp->executor_host_port.port = port;

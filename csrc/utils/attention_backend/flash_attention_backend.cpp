@@ -9,10 +9,10 @@
 #include "utils/attention_backend/flash_attention_backend.h"
 
 #ifdef ENABLE_CUDA
-#  include "utils/nvidia/cuda_utils.h"
+#  include "device/nvidia/cuda_utils.h"
 #endif
 
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {

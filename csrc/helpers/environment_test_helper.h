@@ -4,7 +4,7 @@
 #pragma once
 
 #include <filesystem>
-#include "utils/environment.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 

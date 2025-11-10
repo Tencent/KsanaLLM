@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <streambuf>
@@ -14,10 +15,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <memory>
 
+#include "configure/environment.h"
 #include "profiler/timer.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 
 #include "opentelemetry/context/propagation/global_propagator.h"

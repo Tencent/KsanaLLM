@@ -8,10 +8,10 @@
 
 #include <unordered_set>
 
+#include "device/device_types.h"
 #include "model_loader/model_loader_utils.h"
 #include "models/base/model_arch.h"
 #include "models/base/model_format.h"
-#include "utils/device_types.h"
 #include "utils/logger.h"
 
 #include "kernels/trans_layout.h"
@@ -38,7 +38,8 @@ LlamaModelWeightLoader::~LlamaModelWeightLoader() {}
 
 Status LlamaModelWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   std::vector<std::string> skip_list = {"self_attn.rotary_emb.inv_freq"};
-  std::vector<std::string> master_only_list = {"model.embed_tokens.weight", "lm_head.weight"};
+  std::vector<std::string> master_only_list = {"model.embed_tokens.weight"};
+  std::vector<std::string> tail_only_list = {"lm_head.weight"};
 
   int lower_layer_idx = pipeline_config_.lower_layer_idx;
   int upper_layer_idx = pipeline_config_.upper_layer_idx;
@@ -58,14 +59,23 @@ Status LlamaModelWeightLoader::FilterWeightNames(std::vector<std::string>& weigh
       }
     }
 
-    // Skip embedding and lm_head on worker node in distributed mode.
-    if (!context_->global->IsStandalone() && !context_->global->IsChief()) {
-      if (CheckWeightNameMatched(*it, master_only_list, false)) {
-        weight_names.erase(it);
-        continue;
+    if (!context_->global->IsStandalone()) {
+      // Skip embedding on if not master mode.
+      if (context_->global->IsDistributedWorker()) {
+        if (CheckWeightNameMatched(*it, master_only_list, false)) {
+          weight_names.erase(it);
+          continue;
+        }
+      }
+
+      // Skip lm_head if not tail mode.
+      if (!context_->global->IsDistributedLastWorker()) {
+        if (CheckWeightNameMatched(*it, tail_only_list, false)) {
+          weight_names.erase(it);
+          continue;
+        }
       }
     }
-
     ++it;
   }
 

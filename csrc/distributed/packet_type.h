@@ -54,6 +54,10 @@ enum PacketType {
   CONTROL_REQ_NCCL_DATA = 22,
   CONTROL_RSP_NCCL_DATA = 23,
 
+  // report sampling output.
+  CONTROL_REQ_SAMPLING_OUTPUT = 24,
+  CONTROL_RSP_SAMPLING_OUTPUT = 25,
+
   // unknown type.
   PACKET_TYPE_UNKNOWN = 255
 };

@@ -5,10 +5,10 @@
 #include <stdlib.h>
 #include <filesystem>
 
+#include "device/device_types.h"
 #include "models/base/fake_weight_for_test.h"
 #include "models/common/common_config.h"
 #include "utils/absorb_weights_type.h"
-#include "utils/device_types.h"
 #include "utils/tensor_test_helper.h"
 
 #include "tests/test.h"

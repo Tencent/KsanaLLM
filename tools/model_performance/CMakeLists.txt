@@ -25,12 +25,11 @@ target_link_libraries(model_performance PUBLIC
   -Wl,--whole-archive
   layers
   -Wl,--no-whole-archive
-  cache_manager models samplers runtime ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS} data_hub distributed)
+  cache_manager models samplers runtime ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS} distributed)
 
 add_executable(run_model_performance ${PROJECT_SOURCE_DIR}/tools/model_performance/run_model_performance.cpp)
 target_link_libraries(run_model_performance PUBLIC model_performance yaml-cpp
   -Wl,--whole-archive
-  data_hub
   layers
   -Wl,--no-whole-archive
 )

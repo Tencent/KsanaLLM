@@ -112,13 +112,10 @@ Status HunyuanLargeModel::CreateLayers(LayerCreationContext& creation_context,
 }
 
 Status HunyuanLargeModel::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(hunyuan_large_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   return Status();
 }
-
 
 Status HunyuanLarge::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;

@@ -6,9 +6,9 @@
 
 #include <memory>
 
+#include "configure/json_config_utils.h"
 #include "models/llama/llama_model_config.h"
 #include "utils/gguf_file_utils.h"
-#include "utils/json_config_utils.h"
 
 namespace ksana_llm {
 

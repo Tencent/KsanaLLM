@@ -18,7 +18,7 @@ void ModelExecutor::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManag
   block_allocator_manager_ = block_allocator_manager;
 }
 
-Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input,
+Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
                               std::shared_ptr<NewModelOutput> model_output) {
   model_output->schedule_output = model_input->schedule_output;
   model_output->multi_batch_id = model_input->multi_batch_id;
@@ -26,11 +26,10 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input,
   // Alloc resources before forwarding
   model_instance_->AllocResources(model_input->multi_batch_id);
 
-  bool epilogue = model_input->schedule_output->is_sampling ? true : false;
   Status result_status = Status();
   for (auto& [stage, vec_req] : model_input->grouped_reqs) {
     Status status = model_instance_->Forward(model_input->multi_batch_id, model_weight_->GetWeight(), stage, vec_req,
-                                             epilogue, RunMode::kMain);
+                                             hidden_unit, RunMode::kMain);
     if (!status.OK()) {
       result_status = status;
     }

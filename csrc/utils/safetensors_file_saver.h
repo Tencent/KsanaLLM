@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "utils/context.h"
-#include "utils/device_types.h"
+#include "configure/context.h"
+#include "device/device_types.h"
 #include "utils/tensor.h"
 
 namespace ksana_llm {

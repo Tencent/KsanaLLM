@@ -6,7 +6,6 @@
 #include <mutex>
 #include <unordered_map>
 
-#include "data_hub/hidden_unit_buffer.h"
 #include "layers/add_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/base_layer.h"
@@ -18,10 +17,13 @@
 #include "layers/matmul_layer_factory.h"
 #include "layers/paged_attention_layer.h"
 #include "layers/silu_mul_layer.h"
+#include "runtime/hidden_unit_buffer.h"
 #include "runtime/infer_stage.h"
 #ifdef ENABLE_CUDA
 #  include "layers/set_torch_stream_layer.h"
 #endif
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "models/base/base_model.h"
 #include "models/base/model_communicator.h"
 #include "models/base/model_input.h"
@@ -29,8 +31,6 @@
 #include "models/common_moe/moe_config.h"
 #include "models/communicator/tp_communicator.h"
 #include "models/llama/llama_weight.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/optional_file.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -83,11 +83,11 @@ class CommonModel : public BaseModel {
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
   Status Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                 std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                 std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
                  const RunMode run_mode = RunMode::kMain) override;
 
-  Status AllocResources(size_t multi_batch_id);
-  Status FreeResources(size_t multi_batch_id);
+  Status AllocResources(size_t multi_batch_id) override;
+  Status FreeResources(size_t multi_batch_id) override;
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
@@ -105,19 +105,13 @@ class CommonModel : public BaseModel {
 
   // Execute the lm head, and generate the logits.
   virtual Status LmHead(ForwardingContext& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
-
-  // Get a reference for hidden buffer.
-  std::vector<Tensor>& GetHiddenUnitBufferRef(ForwardingContext& forwarding_context);
+                        std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 
  protected:
-  // Get hidden state from previous pipeline block
-  std::vector<Tensor>& GetHiddenUnitBuffer(ForwardingContext& forwarding_context, bool do_recv);
-
-  // Set hidden state, it will be send  to next pipeline block
-  void SetHiddenUnitBuffer(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context);
-
   ForwardingContext* GetForwardingContext(size_t multi_batch_id);
+
+  // Get tensors hidden buffer.
+  std::vector<Tensor>& GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context);
 
  public:
   using BaseModel::context_;
@@ -171,6 +165,9 @@ class CommonModel : public BaseModel {
   // Be a replacement of residual_buffer_, for distributed mode only.
   std::vector<Tensor> distributed_device_buffer_;
   std::vector<Tensor> distributed_device_buffer_prefill_;
+
+  // The current hidden unit buffer for current step.
+  HiddenUnitDeviceBuffer* current_hidden_unit_ = nullptr;
 
   Tensor cpu_input_tokens_tensor_;
   Tensor cpu_tokens_emb_tensor_;

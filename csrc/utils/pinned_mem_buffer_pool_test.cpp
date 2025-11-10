@@ -3,10 +3,12 @@
 ==============================================================================*/
 
 #include "utils/pinned_mem_buffer_pool.h"
+
 #include <chrono>
 #include <thread>
 #include <vector>
-#include "utils/device_utils.h"
+
+#include "device/device_utils.h"
 #include "tests/test.h"
 
 namespace ksana_llm {

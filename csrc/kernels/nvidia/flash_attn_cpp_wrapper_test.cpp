@@ -18,12 +18,12 @@
 #include <random>
 #include <vector>
 
+#include "configure/environment.h"
+#include "configure/schedule_config_parser.h"
 #include "kernels/nvidia/flash_attn_cpp_wrapper.h"
-#include "utils/attention_backend/flash_attention_backend.h"
-#include "utils/config/schedule_config_parser.h"
-#include "utils/environment.h"
-#include "utils/singleton.h"
 #include "tests/test.h"
+#include "utils/attention_backend/flash_attention_backend.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -219,7 +219,8 @@ class DirectFlashAttnComparisonTest : public ::testing::Test {
     // 余弦相似度应该非常接近1
     if (result.cosine_similarity < cosine_threshold) {
       if (isPrint) {
-        std::cout << "⚠️  余弦相似度较低: " << result.cosine_similarity << " < " << cosine_threshold << std::endl;
+        std::cout << "⚠️  余弦相似度较低: " << result.cosine_similarity << " < " << cosine_threshold
+                  << std::endl;
       }
       result.comparison_passed = false;
     }
@@ -227,7 +228,8 @@ class DirectFlashAttnComparisonTest : public ::testing::Test {
     // 最大绝对误差不应该太大
     if (result.max_abs_diff > max_abs_threshold) {
       if (isPrint) {
-        std::cout << "⚠️  最大绝对误差较大: " << result.max_abs_diff << " > " << max_abs_threshold << std::endl;
+        std::cout << "⚠️  最大绝对误差较大: " << result.max_abs_diff << " > " << max_abs_threshold
+                  << std::endl;
       }
       result.comparison_passed = false;
     }
@@ -235,7 +237,8 @@ class DirectFlashAttnComparisonTest : public ::testing::Test {
     // 平均绝对误差应该很小
     if (result.mean_abs_diff > mean_abs_threshold) {
       if (isPrint) {
-        std::cout << "⚠️  平均绝对误差较大: " << result.mean_abs_diff << " > " << mean_abs_threshold << std::endl;
+        std::cout << "⚠️  平均绝对误差较大: " << result.mean_abs_diff << " > " << mean_abs_threshold
+                  << std::endl;
       }
       result.comparison_passed = false;
     }

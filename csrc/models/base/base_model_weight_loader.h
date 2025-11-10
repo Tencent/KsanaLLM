@@ -6,9 +6,9 @@
 #include <string>
 #include <unordered_map>
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "models/base/base_model_config.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 

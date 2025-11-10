@@ -9,9 +9,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include "data_hub/data_hub.h"
-#include "data_hub/expert_data_hub.h"
-#include "data_hub/expert_parallel_hidden_unit_buffer.h"
+
 #include "runtime/weight_instance.h"
 #include "utils/memory_allocator.h"
 
@@ -29,10 +27,10 @@ InferenceExecutor::InferenceExecutor(int executor_id, std::shared_ptr<Environmen
   env_->SetPipelineConfig(pipeline_config);
   context_->global->InitDistributedConfig();
   KLLM_LOG_DEBUG << "Set distributed config, is_standalone:" << context_->global->IsStandalone()
-                 << ", is_chief:" << context_->global->IsChief();
+                 << ", is_distributed_master::" << context_->global->IsDistributedMaster();
 
-  int world_size = context_->global->GetTensorParallelSize();
-  context_->device = std::make_shared<DeviceContext>(world_size, executor_id_);
+  int node_device_num = context_->global->GetTensorParallelSize();
+  context_->device = std::make_shared<DeviceContext>(node_device_num, executor_id_);
 
   model_runner_ = std::make_shared<ModelRunner>(context_);
 }
@@ -107,11 +105,7 @@ Status InferenceExecutor::Initialize() {
 
   // Only for distributed mode.
   if (!context_->global->IsStandalone()) {
-    InitializeHiddenUnitBufferPool();  // Does HiddenUnitBufferPool must has one comm type? (No)
-    GetHiddenUnitBufferPool()->SetCommType(DistributedCommunicationType::ALLTOALL);
-
-    distributed_data_coordinator_ =
-        std::make_shared<DistributedDataCoordinator>(GetPacketObject, GetHiddenUnitBufferPool(), context_);
+    distributed_data_coordinator_ = std::make_shared<DistributedDataCoordinator>(GetPacketObject, env_, context_);
 
     const char* use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
     if (use_tcp_data_channel && strcmp(use_tcp_data_channel, "1") == 0) {
@@ -128,6 +122,10 @@ Status InferenceExecutor::Initialize() {
   } else {
     KLLM_LOG_INFO << "InferenceExecutor::Initialize standalone mode, skip distributed coordinator.";
   }
+
+  // For standalone mode, the first argument is nullptr.
+  hidden_unit_buffer_pool_ = std::make_shared<HiddenUnitBufferPool>(distributed_data_coordinator_, env_, context_);
+  model_runner_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool_);
 
   KLLM_LOG_INFO << "InferenceExecutor::Initialize finished.";
   return Status();

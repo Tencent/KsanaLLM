@@ -7,8 +7,8 @@
 #include <memory>
 #include <string>
 
+#include "configure/environment.h"
 #include "supervisor/inference_supervisor.h"
-#include "utils/environment.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

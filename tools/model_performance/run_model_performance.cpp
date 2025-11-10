@@ -1,9 +1,10 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 #include <iomanip>
+
 #include "model_performance/model_performance_runner.h"
 #include "model_performance/perf_profile_config_builder_for_json.h"
-#include "utils/environment.h"
+#include "configure/environment.h"
 
 using namespace ksana_llm;
 

@@ -16,12 +16,12 @@
 #include <utility>
 #include <vector>
 
+#include "configure/context.h"
 #include "profiler/reporter.h"
 #include "profiler/sched_event_tracer.h"
 #include "runtime/infer_request.h"
 #include "runtime/layer_progress_tracker.h"
 #include "utils/channel.h"
-#include "utils/context.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -33,11 +33,13 @@
 namespace ksana_llm {
 
 BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
-                               std::vector<std::shared_ptr<ModelInstance>>& model_instances)
+                               std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+                               std::shared_ptr<Environment> env)
     : batch_scheduler_config_(batch_scheduler_config),
-      dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size),
-      model_instances_(model_instances) {
+      dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size) {
+  env_ = env;
   runtime_config_ = runtime_config;
+  schedule_output_pool_ = schedule_output_pool;
 
   // Config validation.
   KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_step_token_num >= batch_scheduler_config_.max_token_len,
@@ -67,21 +69,21 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
   dp_waiting_reqs_.resize(dp_num_);
 
   for (int i = 0; i < dp_num_; i++) {
-    schedule_strategies_[i] = ScheduleStrategyFactory::CreateScheduleStrategy(batch_scheduler_config_, runtime_config);
+    schedule_strategies_[i] =
+        ScheduleStrategyFactory::CreateScheduleStrategy(batch_scheduler_config_, runtime_config, env_);
     schedule_strategies_[i]->SetSharedCounter(scheduler_shared_counter_);
     schedule_strategies_[i]->SetSchedulerTickTok(scheduler_ticktok_);
     schedule_strategies_[i]->SetDataParaGroupId(i);
 
     batch_states_[i].resize(pp_batch_num_);
     for (size_t j = 0; j < pp_batch_num_; j++) {
-      batch_states_[i][j] = std::make_shared<BatchState>(j, batch_scheduler_config_);
+      batch_states_[i][j] = std::make_shared<BatchState>(j, batch_scheduler_config_, schedule_output_pool_);
     }
     dp_waiting_reqs_[i].reserve(batch_scheduler_config_.max_waiting_queue_len);
   }
   // Need different req for every batch?
-  std::shared_ptr<Environment> env = Singleton<Environment>::GetInstance();
   ExpertParallelConfig ep_config;
-  env->GetExpertParallelConfig(ep_config);
+  env_->GetExpertParallelConfig(ep_config);
 
   if (ep_config.expert_world_size > 1) {
     CreateMockReq(runtime_config, mock_request_group_);
@@ -98,7 +100,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
     }
   }
 
-  STATUS_CHECK_FAILURE(env->GetModelConfig(model_config_));
+  STATUS_CHECK_FAILURE(env_->GetModelConfig(model_config_));
 
   // Initialize QPS tracking
   last_qps_update_time_ = std::chrono::steady_clock::now();
@@ -114,10 +116,6 @@ BatchScheduler::~BatchScheduler() {
 void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int dp_idx) {
   KLLM_CHECK_WITH_INFO(dp_idx < dp_num_, FormatStr("dp_idx %d is out of range, dp_num_ %zu.", dp_idx, dp_num_));
   schedule_strategies_.at(dp_idx)->SetCacheManager(cache_manager);
-}
-
-void BatchScheduler::SetMultiBatchController(std::shared_ptr<MultiBatchController> controller) {
-  multi_batch_controller_ = controller;
 }
 
 std::shared_ptr<CacheManagerInterface>& BatchScheduler::GetCacheManager(int dp_idx) {
@@ -299,7 +297,6 @@ std::shared_ptr<ScheduleOutput> BatchScheduler::Schedule() {
 
     schedule_output = std::make_shared<ScheduleOutput>(MergeScheduleOutputGroup(schedule_output_group));
     if (schedule_output_group->RunningSize() == 0) {
-      multi_batch_controller_->NotifyCurrentBatchThreadNotReady(0);
       if (IsIdle(multi_batch_id)) {
         WaitUntilHaveReqs(multi_batch_id);
       } else {
@@ -409,7 +406,6 @@ void BatchScheduler::ProcessSchedulingTask(ScheTask& task) {
     MergeScheduleOutputGroup(schedule_output_group, *schedule_output.get());
 
     if (schedule_output_group->RunningSize() == 0) {
-      multi_batch_controller_->NotifyCurrentBatchThreadNotReady(multi_batch_id);
       if (IsIdle(multi_batch_id) && !terminating_) {
         WaitUntilHaveReqs(multi_batch_id);
       } else {
@@ -654,7 +650,7 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
 
   // Add mock req when total_running_size == 0.
   ExpertParallelConfig ep_config;
-  Singleton<Environment>::GetInstance()->GetExpertParallelConfig(ep_config);
+  env_->GetExpertParallelConfig(ep_config);
   KLLM_LOG_DEBUG << "expert_world_size: " << ep_config.expert_world_size
                  << ", total_running_size: " << total_running_size;
   if (ep_config.expert_world_size > 1 && total_running_size == 0) {
@@ -778,10 +774,10 @@ Status BatchScheduler::CreateMockReq(const RuntimeConfig& runtime_config,
     std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(mock_req, i);
     infer_request_group.push_back(infer_req);
     RuntimeConfig runtime_config;
-    Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+    env_->GetRuntimeConfig(runtime_config);
     infer_req->kv_cache_blocks.resize(runtime_config.parallel_basic_config.attn_tensor_parallel_size);
     CacheManagerConfig cache_manager_config;
-    Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_manager_config);
+    env_->GetCacheManagerConfig(cache_manager_config);
     infer_req->block_token_num = cache_manager_config.block_token_num;
     infer_req->infer_stage = InferStage::STAGE_CONTEXT;
     infer_req->step = 0;

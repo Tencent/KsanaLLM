@@ -3,12 +3,13 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/context.h"
+#include "device/device_types.h"
 #include "models/base/base_weight.h"
 #include "models/base/buffer_manager.h"
 #include "profiler/profile_event.h"
 #include "runtime/forward_request.h"
-#include "utils/context.h"
-#include "utils/device_types.h"
+#include "runtime/hidden_unit_buffer.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 
@@ -28,7 +29,7 @@ class BaseModel {
 
   // Forward model.
   virtual Status Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                         std::vector<ForwardRequest>& forward_reqs, bool epilogue,
+                         std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
                          RunMode run_mode = RunMode::kMain) = 0;
 
   // Manage resources for different multi_batch_id because Forward is invoked multiple times to serve a multi_batch_id

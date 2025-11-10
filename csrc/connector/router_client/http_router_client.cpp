@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 #include "connector/router_client/http_router_client.h"
+
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <ifaddrs.h>
@@ -16,7 +17,8 @@
 #include <random>
 #include <sstream>
 #include <string>
-#include "utils/socket_util.h"
+
+#include "distributed/socket_util.h"
 #include "connector/router_client/resolved_endpoint.h"
 
 

@@ -4,14 +4,15 @@
 ==============================================================================*/
 #include <tuple>
 
+#include "configure/environment.h"
+#include "device/device_types.h"
 #include "kernels/nvidia/flash_attn_cpp_wrapper.h"
 #include "utils/attention_backend/flash_attention_backend.h"
-#include "utils/device_types.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
 namespace ksana_llm {
+
 // Helper to get user preference for FlashAttention implementation.
 static AttnBackendConfig::FlashAttnImplChoice GetFlashAttnImplChoice() {
   RuntimeConfig runtime_config;

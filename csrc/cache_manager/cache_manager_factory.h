@@ -4,7 +4,7 @@
 #pragma once
 
 #include "cache_manager/cache_manager_interface.h"
-#include "utils/environment.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 

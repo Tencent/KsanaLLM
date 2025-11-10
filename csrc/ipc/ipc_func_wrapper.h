@@ -3,13 +3,13 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/sampling_output.h"
-#include "data_hub/schedule_output.h"
 #include "distributed/control_message.h"
 #include "distributed/distributed_data_coordinator.h"
 #include "ipc/ipc_func_proxy.h"
 #include "ipc/ipc_func_types.h"
 #include "runtime/executor_runtime.h"
+#include "runtime/sampling_output.h"
+#include "runtime/schedule_output.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

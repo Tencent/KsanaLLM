@@ -14,10 +14,15 @@ namespace ksana_llm {
 
 Status InitNcclDataChannelRequest::Serialize(void* ptr, size_t* bytes) const {
   SerializeInit(*bytes);
+  SerializePod<ncclUniqueId>(nccl_unique_id, ptr, *bytes);
   return Status();
 }
 
-Status InitNcclDataChannelRequest::Deserialize(const void* ptr) { return Status(); }
+Status InitNcclDataChannelRequest::Deserialize(const void* ptr) {
+  size_t offset = 0;
+  nccl_unique_id = DeserializePod<ncclUniqueId>(ptr, offset);
+  return Status();
+}
 
 Status InitNcclDataChannelResponse::Serialize(void* ptr, size_t* bytes) const {
   SerializeInit(*bytes);
@@ -38,6 +43,9 @@ void InitNcclDataChannelCallable::SetDistributedDataCoordinator(
 
 Status InitNcclDataChannelCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const InitNcclDataChannelRequest* real_req = reinterpret_cast<const InitNcclDataChannelRequest*>(request);
+
+  KLLM_LOG_INFO << "Init nccl cluster with nccl_unique_id.";
+  STATUS_CHECK_RETURN(distributed_data_coordinator_->InitializeNcclCluster(real_req->nccl_unique_id));
 
   return Status();
 }

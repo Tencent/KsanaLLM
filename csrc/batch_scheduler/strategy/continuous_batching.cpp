@@ -24,11 +24,12 @@
 namespace ksana_llm {
 
 ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config,
-                                                       const RuntimeConfig &runtime_config)
+                                                       const RuntimeConfig &runtime_config,
+                                                       std::shared_ptr<Environment> env)
     : BaseScheduleStrategy(batch_scheduler_config, runtime_config) {
-  const auto env = Singleton<Environment>::GetInstance();
+  env_ = env;
 
-  env->GetConnectorConfigs(connector_config_);
+  env_->GetConnectorConfigs(connector_config_);
   if (connector_config_.group_role != GroupRole::NONE) {
     TransferEngine::GetInstance()->Initialize(connector_config_.group_role);
   }
@@ -73,7 +74,7 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
   // Add request to the beginning of waiting queue.
   req->kv_cache_blocks.clear();
   RuntimeConfig runtime_config;
-  Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+  env_->GetRuntimeConfig(runtime_config);
   req->kv_cache_blocks.resize(runtime_config.parallel_basic_config.attn_tensor_parallel_size);
   req->infer_stage = InferStage::STAGE_CONTEXT;
   req->step = 0;
@@ -258,7 +259,8 @@ void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, 
 void ContinuousBatchingStrategy::AsyncStopRequest(std::shared_ptr<InferRequest> req, Status req_status,
                                                   bool is_swap_req) {
   KLLM_LOG_DEBUG << "ResetRequest " << *req << ", req_status:" << req_status.ToString()
-                 << ", is_swapped_req:" << is_swap_req << ", terminated:" << "true";
+                 << ", is_swapped_req:" << is_swap_req << ", terminated:"
+                 << "true";
   req->finish_status = req_status;
   req->finished = true;
   cached_destroyed_ids_.push_back(req->req_id);
@@ -442,7 +444,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests() {
       }
 
       if (output_token_num != 0) {
-        REPORT_METRIC("time_per_output_token_ms", duration  / output_token_num);
+        REPORT_METRIC("time_per_output_token_ms", duration / output_token_num);
       }
 
       // Record finish req_id

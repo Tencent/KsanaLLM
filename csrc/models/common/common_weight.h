@@ -5,8 +5,8 @@
 
 #include "models/base/base_weight.h"
 #include "models/quant/quant_weight.h"
-#include "utils/context.h"
-#include "utils/environment.h"
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "utils/tensor_manager.h"
 #include "utils/utils.h"
 

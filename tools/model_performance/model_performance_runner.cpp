@@ -12,10 +12,10 @@
 #include <random>
 
 #include "cache_manager/cache_manager_factory.h"
+#include "configure/yaml_reader.h"
 #include "runtime/weight_instance.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-#include "utils/yaml_reader.h"
 
 namespace py = pybind11;
 

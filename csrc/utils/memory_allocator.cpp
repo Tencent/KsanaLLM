@@ -4,7 +4,7 @@
 
 #include "utils/memory_allocator.h"
 
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
 
 namespace ksana_llm {
 

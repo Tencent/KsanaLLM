@@ -10,7 +10,7 @@
 #include "models/llama/llama_model.h"
 #include "samplers/sampler.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"

@@ -3,11 +3,11 @@
 ==============================================================================*/
 #include "layers/cutlass_moe_layer.h"
 
+#include "configure/environment.h"
 #include "csrc/kernels/nvidia/others/tensorrt-llm/dev/cutlass_kernels/utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "layers/grouped_topk_layer.h"
 #include "profiler/timer.h"
-#include "utils/environment.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"

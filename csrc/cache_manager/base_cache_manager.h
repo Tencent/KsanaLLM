@@ -13,8 +13,8 @@
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "configure/environment.h"
 #include "runtime/threadpool.h"
-#include "utils/environment.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/status.h"

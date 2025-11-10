@@ -15,7 +15,7 @@
 #include "connector/config.h"
 #include "connector/coordinator/coordinator.h"
 #include "transfer/transfer_types.h"
-#include "utils/environment.h"
+#include "configure/environment.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 #include "utils/status.h"

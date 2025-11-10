@@ -9,8 +9,8 @@
 #include <memory>
 #include <optional>
 
-#include "utils/common_device.h"
-#include "utils/device_utils.h"
+#include "device/common_device.h"
+#include "device/device_utils.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"

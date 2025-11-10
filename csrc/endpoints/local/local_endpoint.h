@@ -4,8 +4,9 @@
 #pragma once
 
 #include "endpoints/streaming/streaming_iterator.h"
+
+#include "configure/environment.h"
 #include "utils/channel.h"
-#include "utils/environment.h"
 #include "utils/request.h"
 #include "utils/request_packer.h"
 #include "utils/status.h"

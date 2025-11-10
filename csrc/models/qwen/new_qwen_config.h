@@ -5,9 +5,10 @@
 #pragma once
 
 #include <vector>
+
 #include "models/base/base_model_config.h"
-#include "utils/device_types.h"
-#include "utils/environment.h"
+#include "device/device_types.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 

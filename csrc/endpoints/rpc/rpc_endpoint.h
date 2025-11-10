@@ -5,7 +5,7 @@
 
 #include <memory>
 
-#include "utils/environment.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 

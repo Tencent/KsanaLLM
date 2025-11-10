@@ -5,8 +5,8 @@
 #include <numeric>
 #include <regex>
 
+#include "configure/environment.h"
 #include "kernels/cast.h"
-#include "utils/environment.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 

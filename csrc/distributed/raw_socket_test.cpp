@@ -11,13 +11,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
 #include "distributed/packet_util.h"
 #include "distributed/raw_packet.h"
 #include "distributed/raw_socket.h"
-#include "utils/socket_util.h"
+#include "distributed/socket_util.h"
 
-#include "utils/status.h"
 #include "test.h"
+#include "utils/status.h"
 
 using namespace ksana_llm;
 

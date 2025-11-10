@@ -151,7 +151,6 @@ Status Llama4::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& 
   return Status();
 }
 
-
 /* **************************************
  * Llama4Model
  */
@@ -168,13 +167,10 @@ Status Llama4Model::CreateLayers(LayerCreationContext& creation_context, ModelCr
 }
 
 Status Llama4Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(Llama4_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
 
   return Status();
 }
-
 
 }  // namespace ksana_llm

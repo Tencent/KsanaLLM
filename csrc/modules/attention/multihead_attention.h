@@ -3,10 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
 #include "models/common/common_model.h"
 #include "models/common/common_weight.h"
 #include "runtime/forward_request.h"
-#include "utils/environment.h"
 #include "utils/status.h"
 #include "utils/utils.h"
 

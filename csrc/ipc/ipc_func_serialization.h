@@ -143,7 +143,7 @@ void SerializeKeyToVector(const std::unordered_map<K, std::vector<V>>& dict, voi
 
 template <typename K, typename V>
 void DeserializeKeyToVector(std::unordered_map<K, std::vector<V>>& dict, const void* ptr, size_t& offset) {
-  int dict_size = DeserializePod<size_t>(ptr, offset);
+  size_t dict_size = DeserializePod<size_t>(ptr, offset);
 
   for (int i = 0; i < dict_size; ++i) {
     std::vector<V> vec;

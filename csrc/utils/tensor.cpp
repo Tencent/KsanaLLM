@@ -12,8 +12,8 @@
 #include <unordered_map>
 
 #include "3rdparty/LLM_kernels/csrc/utils/common.h"
-#include "utils/common_device.h"
-#include "utils/device_types.h"
+#include "device/common_device.h"
+#include "device/device_types.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"

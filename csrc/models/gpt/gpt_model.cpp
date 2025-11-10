@@ -7,10 +7,9 @@
 #include <memory>
 #include <vector>
 
-#include "data_hub/data_hub.h"
+#include "device/common_device.h"
 #include "fmt/core.h"
 #include "runtime/infer_stage.h"
-#include "utils/common_device.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -201,10 +200,8 @@ Status GptModel::CreateLayers(LayerCreationContext& creation_context, ModelCreat
 }
 
 Status GptModel::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(gpt_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
   return Status();
 }
 

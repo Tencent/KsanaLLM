@@ -12,7 +12,7 @@ namespace ksana_llm {
 class ContinuousBatchingStrategy : public BaseScheduleStrategy {
  public:
   explicit ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config,
-                                      const RuntimeConfig &runtime_config);
+                                      const RuntimeConfig &runtime_config, std::shared_ptr<Environment> env);
 
   virtual ~ContinuousBatchingStrategy() {}
 
@@ -120,6 +120,8 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   void AddTransferMeta(std::vector<std::shared_ptr<InferRequest>> &queue);
 
  private:
+  std::shared_ptr<Environment> env_ = nullptr;
+
   // Wait pending swap out/in requests done, and merge these requests.
   // If blocking is false, the function will return immediately even no request finished.
   // If early_stop is false, the function return until all requests finished.

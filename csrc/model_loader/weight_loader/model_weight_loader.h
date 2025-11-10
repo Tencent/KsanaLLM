@@ -5,11 +5,11 @@
 
 #include <memory>
 
+#include "configure/context.h"
 #include "model_loader/file_loader/model_file_loader.h"
 #include "models/base/base_model_config.h"
 #include "models/base/model_weight.h"
 #include "runtime/threadpool.h"
-#include "utils/context.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

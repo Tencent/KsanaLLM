@@ -3,7 +3,7 @@
 ==============================================================================*/
 
 #include "utils/grammar_backend.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 
 #include "utils/nvidia/grammar_backend_nvidia.h"
 // Note: Ascend header removed since we return nullptr for Ascend platform

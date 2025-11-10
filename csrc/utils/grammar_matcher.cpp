@@ -3,7 +3,7 @@
 ==============================================================================*/
 
 #include "utils/grammar_matcher.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 
 #include "utils/nvidia/grammar_matcher_nvidia.h"
 

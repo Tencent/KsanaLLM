@@ -8,7 +8,8 @@
 #include <thread>
 #include <vector>
 #include "gtest/gtest.h"
-#include "utils/device_utils.h"
+
+#include "device/device_utils.h"
 
 // Namespace alias for convenience
 namespace ksana = ksana_llm;

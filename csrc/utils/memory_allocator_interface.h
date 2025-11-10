@@ -4,7 +4,8 @@
 #pragma once
 
 #include <cstddef>
-#include "utils/device_utils.h"
+
+#include "device/device_utils.h"
 
 namespace ksana_llm {
 

@@ -9,8 +9,7 @@
 #include <thread>
 
 #include "cache_manager/cache_manager_factory.h"
-#include "data_hub/data_hub.h"
-#include "data_hub/expert_data_hub.h"
+#include "configure/environment.h"
 #include "engine/model_driver.h"
 #include "periphery/version_reporter.h"
 #include "profiler/reporter.h"
@@ -21,7 +20,6 @@
 #include "transfer/transfer_engine.h"
 #include "utils/dynamic_memory_counter.h"
 #include "utils/dynamic_memory_pool.h"
-#include "utils/environment.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -43,7 +41,10 @@ InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Reque
   DeviceMemoryPool::Disable();
 #endif
 
-  model_driver_ = std::make_shared<ModelDriver>(request_queue_, context_);
+  schedule_output_pool_ = std::make_shared<ScheduleOutputPool>();
+  sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
+
+  model_driver_ = std::make_shared<ModelDriver>(request_queue_, schedule_output_pool_, sampling_output_pool_, context_);
 }
 
 InferenceEngine::~InferenceEngine() { KLLM_LOG_DEBUG << "InferenceEngine destroyed."; }
@@ -53,10 +54,6 @@ void InferenceEngine::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func
 }
 
 Status InferenceEngine::Initialize() {
-  // Initialize schedule output and hidden unit buffer pool, only for engine.
-  // Must be called after block manager is set.
-  InitializeScheduleOutputPool();
-
   // Initialize device communications.
   STATUS_CHECK_RETURN(model_driver_->InitDeviceCommuniction());
 
@@ -71,11 +68,8 @@ Status InferenceEngine::Initialize() {
 
   // Only for distributed mode.
   if (!context_->global->IsStandalone()) {
-    InitializeHiddenUnitBufferPool();  // Does HiddenUnitBufferPool must has one comm type? (No)
-    GetHiddenUnitBufferPool()->SetCommType(DistributedCommunicationType::ALLTOALL);
-
-    distributed_control_coordinator_ =
-        std::make_shared<DistributedControlCoordinator>(GetPacketObject, GetScheduleOutputPool(), context_);
+    distributed_control_coordinator_ = std::make_shared<DistributedControlCoordinator>(
+        GetPacketObject, schedule_output_pool_, sampling_output_pool_, context_);
 
     KLLM_LOG_INFO << "InferenceEngine::Initialize distributed mode, start to initialize control cluster.";
     distributed_control_coordinator_->InitializeCluster();
@@ -148,15 +142,13 @@ Status InferenceEngine::Initialize() {
 
   // Create batch scheduler.
   BatchSchedulerConfig batch_scheduler_config;
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(batch_scheduler_config));
     batch_scheduler_config.max_batch_size = runtime_config.max_batch_size;
     batch_scheduler_config.max_vocab_size = model_config.vocab_size;
     KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size= " << batch_scheduler_config.max_batch_size
                    << ", Max Vocab Size= " << batch_scheduler_config.max_vocab_size
                    << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;
-
-    multi_batch_controller_ = std::make_shared<MultiBatchController>(batch_scheduler_config.max_pp_batch_num);
   }
 
   // Calc block number after model loaded.
@@ -192,7 +184,7 @@ Status InferenceEngine::Initialize() {
   }
 
   // Create cache manager.
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
     BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
 
@@ -206,9 +198,6 @@ Status InferenceEngine::Initialize() {
       cache_managers_.emplace_back(
           CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group));
     }
-
-    // Register to data hub.
-    SetCacheManagers(cache_managers_);
   }
 
   // Create block manager on executors.
@@ -222,11 +211,10 @@ Status InferenceEngine::Initialize() {
   Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_config.path);
 
   // Create batch scheduler.
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
-    std::vector<std::shared_ptr<ModelInstance>> model_instances;
-    batch_scheduler_ = std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, model_instances);
-    batch_scheduler_->SetMultiBatchController(multi_batch_controller_);
+    batch_scheduler_ =
+        std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_, env_);
 
     for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
       batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
@@ -234,7 +222,7 @@ Status InferenceEngine::Initialize() {
     model_driver_->SetBatchScheduler(batch_scheduler_);
   }
 
-  if (Singleton<Environment>::GetInstance()->IsReportVersion()) {
+  if (env_->IsReportVersion()) {
     VersionReporter::GetInstance().Init();
   }
 
@@ -250,12 +238,12 @@ Status InferenceEngine::DoWarmupRun() {
     return Status();
   }
   ModelConfig model_config;
-  Status status = Singleton<Environment>::GetInstance()->GetModelConfig(model_config);
+  Status status = env_->GetModelConfig(model_config);
   if (!status.OK()) {
     return Status(RET_INVALID_ARGUMENT, "No model config found for warmup run. " + status.ToString());
   }
   RuntimeConfig runtime_config;
-  Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+  env_->GetRuntimeConfig(runtime_config);
   size_t max_warmup_input_length = std::min(runtime_config.max_seq_len, (size_t)2048);
   if (std::getenv("MAX_WARMUP_INPUT_LENGTH") != nullptr) {
     max_warmup_input_length = std::stoi(std::getenv("MAX_WARMUP_INPUT_LENGTH"));
@@ -284,7 +272,7 @@ Status InferenceEngine::DoWarmupRun() {
     auto req = std::make_shared<Request>(warmup_run_input, req_ctx);
 
     ConnectorConfig connector_config;
-    Singleton<Environment>::GetInstance()->GetConnectorConfigs(connector_config);
+    env_->GetConnectorConfigs(connector_config);
     // NOTE(winminkong): To prevent PD disaggregate waiting in a loop for the configuration to be transmitted.
     if (connector_config.group_role == GroupRole::PREFILL) {
       req->kv_comm_request_id = -1;
@@ -307,7 +295,7 @@ Status InferenceEngine::DoWarmupRun() {
 
 Status InferenceEngine::Start() {
   // Initialize cached block tree only for chief node.
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     for (auto &cache_manager : cache_managers_) {
       cache_manager->InitializeCachedBlocks();
     }
@@ -323,7 +311,7 @@ Status InferenceEngine::Start() {
   }
 #ifndef ENABLE_ACL
   // Start warmup run
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     DoWarmupRun();
   }
 #endif
@@ -352,21 +340,11 @@ Status InferenceEngine::Stop() {
   // Stop model driver and all its threads.
   model_driver_->Stop();
 
-  // Destroy all CacheManager
-  KLLM_LOG_INFO << "Destroy batch scheduler.";
-  DestroyCacheManager();
-
   // Clear batch scheduler
   KLLM_LOG_INFO << "Destroy batch scheduler.";
   batch_scheduler_.reset();
 
-  // Destroy schedule output and hidden unit buffer pool.
-  DestroyScheduleOutputPool();
-  if (!context_->global->IsStandalone()) {
-    DestroyHiddenUnitBufferPool();
-  }
-
-  if (Singleton<Environment>::GetInstance()->IsReportVersion()) {
+  if (env_->IsReportVersion()) {
     KLLM_LOG_INFO << "Stop version reporter.";
     VersionReporter::GetInstance().StopReporting();
     VersionReporter::GetInstance().Destroy();

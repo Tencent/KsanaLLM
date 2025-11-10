@@ -9,8 +9,8 @@
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
-#include "utils/context.h"
-#include "utils/device_types.h"
+#include "configure/context.h"
+#include "device/device_types.h"
 #include "utils/memory_allocator_interface.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"

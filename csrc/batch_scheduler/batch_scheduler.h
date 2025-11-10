@@ -15,14 +15,14 @@
 #include "batch_scheduler/state/scheduler_tick_tok.h"
 #include "batch_scheduler/strategy/strategy_factory.h"
 #include "batch_scheduler/workload_balance/pp_multibatch_balancer.h"
-#include "data_hub/sampling_output.h"
 #include "runtime/infer_request.h"
+#include "runtime/sampling_output.h"
 
 #include "cache_manager/cache_manager_interface.h"
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "runtime/threadpool.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/grammar_backend.h"
 #include "utils/scheduleoutput_process.h"
 #include "utils/status.h"
@@ -32,7 +32,7 @@ namespace ksana_llm {
 class BatchScheduler : public BatchSchedulerInterface {
  public:
   BatchScheduler(const BatchSchedulerConfig &batch_scheduler_config, const RuntimeConfig &runtime_config,
-                 std::vector<std::shared_ptr<ModelInstance>> &model_instances);
+                 std::shared_ptr<ScheduleOutputPool> schedule_output_pool, std::shared_ptr<Environment> env);
   ~BatchScheduler();
 
   // Get the next infer reqs that ready to run.
@@ -50,8 +50,6 @@ class BatchScheduler : public BatchSchedulerInterface {
 
   // Set the cache manager instance of batch scheduler.
   void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int attn_dp_idx) override;
-
-  void SetMultiBatchController(std::shared_ptr<MultiBatchController> controller) override;
 
   std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) override;
 
@@ -114,6 +112,8 @@ class BatchScheduler : public BatchSchedulerInterface {
   size_t GetCurrentPrefillAccumulationMaxTimeMs();
 
  private:
+  std::shared_ptr<Environment> env_ = nullptr;
+
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
 
@@ -122,6 +122,9 @@ class BatchScheduler : public BatchSchedulerInterface {
 
   size_t dp_num_;
   size_t pp_batch_num_;
+
+  // object pool of schedule output buffer.
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
 
   // The thread pool of batch scheduler.
   std::unique_ptr<ThreadPool> threadpool_ = nullptr;
@@ -158,9 +161,6 @@ class BatchScheduler : public BatchSchedulerInterface {
   bool terminating_ = false;
   std::vector<std::shared_ptr<InferRequest>> mock_request_group_;
 
-  // The model name to model instance.
-  std::vector<std::shared_ptr<ModelInstance>> model_instances_;
-
   // To avoid variables destruction， while mock req will reference KsanaPythonInput and Request.
   std::shared_ptr<Request> alias_mock_request_;
   std::shared_ptr<KsanaPythonInput> alias_python_input_;
@@ -174,8 +174,6 @@ class BatchScheduler : public BatchSchedulerInterface {
   std::vector<std::unique_ptr<std::thread>> sched_threads_;
 
   BlockingQueue<ScheTask> task_queue_;
-
-  std::shared_ptr<MultiBatchController> multi_batch_controller_ = nullptr;
 
   // ADP Balance related members
   size_t adp_balance_waiting_iters_ = 0;

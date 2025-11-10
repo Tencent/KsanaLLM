@@ -7,7 +7,7 @@
 #include <torch/script.h>
 #include <tuple>
 
-#include "utils/device_types.h"
+#include "device/device_types.h"
 
 namespace ksana_llm {
 

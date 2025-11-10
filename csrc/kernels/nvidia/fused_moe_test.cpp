@@ -12,8 +12,8 @@
 #include "cuda_runtime.h"
 #include "test.h"
 
+#include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/triton_wrapper.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

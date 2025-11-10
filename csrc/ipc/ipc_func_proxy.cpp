@@ -8,7 +8,8 @@
 
 #include "ipc/ipc_func_types.h"
 
-#include "utils/device_utils.h"
+#include "device/device_utils.h"
+
 namespace ksana_llm {
 
 IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id) {

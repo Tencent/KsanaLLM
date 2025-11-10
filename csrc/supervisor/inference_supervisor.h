@@ -5,10 +5,10 @@
 
 #include <string>
 
+#include "configure/environment.h"
 #include "executor/inference_executor.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "service/inference_service.h"
-#include "utils/environment.h"
 
 namespace ksana_llm {
 

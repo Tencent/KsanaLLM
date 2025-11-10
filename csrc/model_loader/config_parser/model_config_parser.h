@@ -6,8 +6,8 @@
 #include <memory>
 #include <string>
 
+#include "configure/schedule_config_parser.h"
 #include "models/base/base_model_config.h"
-#include "utils/config/schedule_config_parser.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

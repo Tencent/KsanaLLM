@@ -3,14 +3,14 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/model_input.h"
-#include "data_hub/model_output.h"
-#include "data_hub/sampling_output.h"
-#include "data_hub/schedule_output.h"
+#include "device/device_context.h"
 #include "ipc/ipc_func_wrapper.h"
-#include "runtime/device_context.h"
 #include "runtime/executor_runtime.h"
+#include "runtime/model_input.h"
 #include "runtime/model_instance.h"
+#include "runtime/model_output.h"
+#include "runtime/sampling_output.h"
+#include "runtime/schedule_output.h"
 #include "runtime/weight_instance_inferface.h"
 #include "utils/blocking_queue.h"
 
@@ -26,6 +26,7 @@ class ModelRunner {
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
 
   // Start runner, all worker threads should be ready.
   Status Start();
@@ -40,6 +41,9 @@ class ModelRunner {
   Status HandleResultReportProcess();
   Status HandleDistributedScheduleOutput();
 
+  void GetHiddenShape(const std::shared_ptr<ScheduleOutput>& schedule_output, std::vector<size_t>& shape);
+  DataType GetHiddenDataType();
+
  private:
   std::shared_ptr<Context> context_ = nullptr;
 
@@ -52,6 +56,8 @@ class ModelRunner {
 
   // The really executor runtime.
   std::shared_ptr<ExecutorRuntime> executor_runtime_ = nullptr;
+
+  std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 
  private:
   // Read schedule_output and build model input.
@@ -70,13 +76,7 @@ class ModelRunner {
   std::unique_ptr<std::thread> result_report_thread_ = nullptr;
   std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;
 
-  // The schedule_output that waiting for sampling.
-  std::unique_ptr<std::thread> distribted_master_thread_ = nullptr;
-  std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> pending_schedule_output_queue_ = nullptr;
-
   std::atomic<bool> terminated_ = false;
-
-  std::shared_ptr<Waiter> distribted_waiter_ = nullptr;
 };
 
 }  // namespace ksana_llm

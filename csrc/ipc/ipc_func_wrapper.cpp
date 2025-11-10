@@ -226,7 +226,15 @@ void IpcFuncWrapper::SetNcclDistributedDataCoordinator(
 
 #ifdef ENABLE_CUDA
 Status IpcFuncWrapper::ConnectNcclDataChannel(ncclUniqueId nccl_unique_id) {
-  // to do.
+  auto callback = ipc_func_proxy_->GetIpcFuncCallback<InitNcclDataChannelCallback>(IPC_FUNC_INIT_NCCL_DATA_CHANNEL);
+  callback->Reset(executor_num_);
+
+  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_INIT_NCCL_DATA_CHANNEL, true, false);
+  std::shared_ptr<InitNcclDataChannelRequest> request = std::make_shared<InitNcclDataChannelRequest>();
+  request->nccl_unique_id = nccl_unique_id;
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+
+  callback->Wait();
   return Status();
 }
 #endif

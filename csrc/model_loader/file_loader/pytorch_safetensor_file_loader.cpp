@@ -12,7 +12,7 @@
 #include <iostream>
 #include <unordered_set>
 
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 

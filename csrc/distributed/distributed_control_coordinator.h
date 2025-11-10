@@ -7,7 +7,7 @@
 
 #include "distributed/control_channel.h"
 
-#include "utils/context.h"
+#include "configure/context.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -15,7 +15,9 @@ namespace ksana_llm {
 // manage all the distributed pipeline nodes.
 class DistributedControlCoordinator {
  public:
-  DistributedControlCoordinator(PacketCreationFunc packet_creation_fn, ScheduleOutputPool* schedule_output_pool,
+  DistributedControlCoordinator(PacketCreationFunc packet_creation_fn,
+                                std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+                                std::shared_ptr<SamplingOutputPool> sampling_output_pool,
                                 std::shared_ptr<Context> context);
   ~DistributedControlCoordinator();
 

@@ -5,8 +5,8 @@
 
 #include "3rdparty/LLM_kernels/csrc/utils/ascend/atb_executor.h"
 #include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
-#include "utils/ascend/acl_utils.h"
-#include "utils/device_utils.h"
+#include "device/ascend/acl_utils.h"
+#include "device/device_utils.h"
 #include "utils/memory_utils.h"
 #include "utils/tensor.h"
 

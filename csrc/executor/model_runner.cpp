@@ -3,10 +3,13 @@
 ==============================================================================*/
 
 #include "executor/model_runner.h"
+
 #include <unistd.h>
 
-#include "data_hub/data_hub.h"
+#include <algorithm>
+
 #include "utils/waiter.h"
+
 namespace ksana_llm {
 
 ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
@@ -16,12 +19,6 @@ ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
   model_input_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<NewModelInput>>>();
   model_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<NewModelOutput>>>();
   sampling_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<SamplingOutput>>>();
-
-  if (!context_->global->IsStandalone() && context_->global->IsChief()) {
-    pending_schedule_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
-  }
-
-  distribted_waiter_ = std::make_shared<Waiter>(1);
 }
 
 void ModelRunner::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
@@ -47,19 +44,19 @@ void ModelRunner::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager
   executor_runtime_->SetBlockAllocatorManager(block_allocator_manager_);
 }
 
+void ModelRunner::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool) {
+  hidden_unit_buffer_pool_ = hidden_unit_buffer_pool;
+  executor_runtime_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool);
+}
+
 Status ModelRunner::Start() {
   preprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePreprocess, this));
   execute_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleExecute, this));
 
-  if (context_->global->IsChief()) {
+  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
     postprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePostprocess, this));
     result_report_thread_ =
         std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleResultReportProcess, this));
-
-    if (!context_->global->IsStandalone()) {
-      distribted_master_thread_ =
-          std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleDistributedScheduleOutput, this));
-    }
   }
 
   return Status();
@@ -72,10 +69,6 @@ Status ModelRunner::Stop() {
   model_input_queue_->Stop();
   model_output_queue_->Stop();
   sampling_output_queue_->Stop();
-
-  if (!context_->global->IsStandalone() && context_->global->IsChief()) {
-    pending_schedule_output_queue_->Stop();
-  }
 
   if (preprocess_thread_) {
     preprocess_thread_->join();
@@ -90,17 +83,24 @@ Status ModelRunner::Stop() {
     result_report_thread_->join();
   }
 
-  if (!context_->global->IsStandalone() && context_->global->IsChief()) {
-    distribted_master_thread_->join();
-  }
-
   return Status();
 }
+
+void ModelRunner::GetHiddenShape(const std::shared_ptr<ScheduleOutput>& schedule_output, std::vector<size_t>& shape) {
+  std::vector<size_t> input_ids_cpu;
+  for (const auto& req : schedule_output->executor_running_reqs) {
+    const size_t skip_token_num = std::max(req->kv_cached_token_num, static_cast<size_t>(req->prefix_cache_len));
+    input_ids_cpu.insert(input_ids_cpu.end(), req->forwarding_tokens.begin() + skip_token_num,
+                         req->forwarding_tokens.end());
+  }
+  shape = {input_ids_cpu.size(), model_instance_->GetModelConfig().hidden_units};
+}
+
+DataType ModelRunner::GetHiddenDataType() { return model_instance_->GetModelConfig().weight_data_type; }
 
 Status ModelRunner::HandlePreprocess() {
   SetDevice(context_->device->GetDeviceId());
 
-  // set attributes of recv function.
   ipc_func_wrapper_->SetScheduleOutputRecvQueue(schedule_output_queue_);
 
   while (!terminated_.load()) {
@@ -111,15 +111,15 @@ Status ModelRunner::HandlePreprocess() {
     }
 
     if (!context_->global->IsStandalone()) {
-      // Set current batch id of hidden buffer.
-      if (!schedule_output->is_buffer_ready) {
-        InitHiddenUnits(schedule_output->multi_batch_id);
-        schedule_output->is_buffer_ready = false;
+      std::vector<size_t> shape;
+      GetHiddenShape(schedule_output, shape);
+      DataType data_type = GetHiddenDataType();
+      if (context_->global->IsDistributedWorker()) {
+        hidden_unit_buffer_pool_->AddHiddenUnitRecvMeta(shape, data_type);
       }
 
-      // Cache it for sampling later.
-      if (context_->global->IsChief() && !schedule_output->is_sampling) {
-        pending_schedule_output_queue_->Put(schedule_output);
+      if (!context_->global->IsDistributedLastWorker()) {
+        hidden_unit_buffer_pool_->AddHiddenUnitSendMeta(shape, data_type);
       }
     }
 
@@ -144,28 +144,21 @@ Status ModelRunner::HandleExecute() {
 
     std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
 
-    // For distributed worker.
-    if (!context_->global->IsChief()) {
-      RecvHiddenUnits(model_input->schedule_output->multi_batch_id);
-    }
+    HiddenUnitDeviceBuffer* hidden_unit = hidden_unit_buffer_pool_->GetBuffer();
 
-    executor_runtime_->Forward(model_input, model_output);
+    // Force set shape and dtype.
+    std::vector<size_t> shape;
+    GetHiddenShape(model_input->schedule_output, shape);
+    DataType data_type = GetHiddenDataType();
+    hidden_unit->tensor.shape = shape;
+    hidden_unit->tensor.dtype = data_type;
 
-    if (context_->global->IsStandalone()) {
+    executor_runtime_->Forward(model_input, hidden_unit, model_output);
+
+    if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
       model_output_queue_->Put(model_output);
-    } else {
-      if (model_output->schedule_output->is_sampling) {
-        model_output_queue_->Put(model_output);
-      } else {
-        SendHiddenUnits(model_output->schedule_output->multi_batch_id);
-        distribted_waiter_->Notify();
-      }
-
-      // Free hidden_units if distributed worker.
-      if (!context_->global->IsChief()) {
-        FreeHiddenUnits(model_output->schedule_output->multi_batch_id);
-      }
     }
+    hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
   }
   return Status();
 }
@@ -184,11 +177,6 @@ Status ModelRunner::HandlePostprocess() {
     executor_runtime_->Sampling(model_output, sampling_output);
 
     sampling_output_queue_->Put(sampling_output);
-
-    // Free hidden_units if distributed master.
-    if (!context_->global->IsStandalone()) {
-      FreeHiddenUnits(sampling_output->schedule_output->multi_batch_id);
-    }
   }
   return Status();
 }
@@ -199,35 +187,11 @@ Status ModelRunner::HandleResultReportProcess() {
   while (!terminated_.load()) {
     std::shared_ptr<SamplingOutput> sampling_output = sampling_output_queue_->Get();
     if (!sampling_output) {
-      KLLM_LOG_INFO << "HandleScheduleOutputSend stopped.";
+      KLLM_LOG_INFO << "HandleResultReportProcess stopped.";
       break;
     }
 
     ipc_func_wrapper_->ReportSamplingOutput(sampling_output);
-  }
-  return Status();
-}
-
-Status ModelRunner::HandleDistributedScheduleOutput() {
-  if (context_->global->IsStandalone() || !context_->global->IsChief()) {
-    return Status(RET_INVALID_ARGUMENT, "HandleDistributedScheduleOutput only for distributed master.");
-  }
-
-  while (!terminated_.load()) {
-    std::shared_ptr<ScheduleOutput> schedule_output = pending_schedule_output_queue_->Get();
-    if (!schedule_output) {
-      KLLM_LOG_INFO << "HandleDistributedScheduleOutput stopped.";
-      break;
-    }
-
-    distribted_waiter_->Wait();
-    distribted_waiter_->Reset(1);
-
-    RecvHiddenUnits(schedule_output->multi_batch_id);
-
-    schedule_output->is_sampling = true;
-    schedule_output->is_buffer_ready = true;
-    schedule_output_queue_->Put(schedule_output);
   }
   return Status();
 }

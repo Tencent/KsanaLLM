@@ -10,7 +10,7 @@
 #include <vector>
 #include "profiler/timer.h"
 #include "transfer/transfer_types.h"
-#include "utils/device_types.h"
+#include "device/device_types.h"
 
 namespace ksana_llm {
 

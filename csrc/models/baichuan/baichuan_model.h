@@ -32,8 +32,7 @@ class BaichuanModel : public CommonModel {
   Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) override;
 
  protected:
-  using CommonModel::GetHiddenUnitBuffer;
-  using CommonModel::SetHiddenUnitBuffer;
+  using CommonModel::GetHiddenUnitBufferTensors;
 
  private:
   Baichuan baichuan_;

@@ -3,14 +3,17 @@
 ==============================================================================*/
 
 #include "engine/model_driver.h"
-#include "data_hub/data_hub.h"
 #include "distributed/control_message.h"
 
 namespace ksana_llm {
 
 ModelDriver::ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue,
-                         std::shared_ptr<Context> context)
+                         std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
+                         std::shared_ptr<SamplingOutputPool> sampling_output_pool, std::shared_ptr<Context> context)
     : request_queue_(request_queue), context_(context) {
+  schedule_output_pool_ = schedule_output_pool;
+  sampling_output_pool_ = sampling_output_pool;
+
   schedule_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
   sampling_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<SamplingOutput>>>();
 }
@@ -33,24 +36,30 @@ Status ModelDriver::ConnectDataChannels(
     std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator) {
   const char* use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
   if (use_tcp_data_channel && strcmp(use_tcp_data_channel, "1") == 0) {
-    KLLM_LOG_INFO << "Start to listen tcp data channel.";
     std::vector<HostPort> executor_host_ports;
-    ipc_func_wrapper_->ListenTcpDataChannel(executor_host_ports);
-    for (size_t i = 0; i < executor_host_ports.size(); ++i) {
-      KLLM_LOG_INFO << "Executor id:" << i << ", host_port:" << executor_host_ports[i].host << ":"
-                    << executor_host_ports[i].port;
+
+    if (context_->global->IsDistributedWorker()) {
+      KLLM_LOG_INFO << "Start to listen tcp data channel.";
+      ipc_func_wrapper_->ListenTcpDataChannel(executor_host_ports);
+      for (size_t i = 0; i < executor_host_ports.size(); ++i) {
+        KLLM_LOG_INFO << "Executor id:" << i << ", host_port:" << executor_host_ports[i].host << ":"
+                      << executor_host_ports[i].port;
+      }
     }
 
     KLLM_LOG_INFO << "Start to sync tcp downstream data channel.";
     std::vector<HostPort> executor_downstream_host_ports;
     distributed_control_coordinator->SynchronizeTcpDataPort(executor_host_ports, executor_downstream_host_ports);
-    for (size_t i = 0; i < executor_downstream_host_ports.size(); ++i) {
-      KLLM_LOG_INFO << "Executor id:" << i << ", downstream:" << executor_downstream_host_ports[i].host << ":"
-                    << executor_downstream_host_ports[i].port;
-    }
 
-    KLLM_LOG_INFO << "Start to connect tcp downstream data channel.";
-    ipc_func_wrapper_->ConnectTcpDataChannel(executor_downstream_host_ports);
+    if (!context_->global->IsDistributedLastWorker()) {
+      for (size_t i = 0; i < executor_downstream_host_ports.size(); ++i) {
+        KLLM_LOG_INFO << "Executor id:" << i << ", downstream:" << executor_downstream_host_ports[i].host << ":"
+                      << executor_downstream_host_ports[i].port;
+      }
+
+      KLLM_LOG_INFO << "Start to connect tcp downstream data channel.";
+      ipc_func_wrapper_->ConnectTcpDataChannel(executor_downstream_host_ports);
+    }
 
     distributed_control_coordinator->Barrier();
     KLLM_LOG_INFO << "ModelDriver::ConnectDataChannels finished.";
@@ -80,11 +89,21 @@ void ModelDriver::SetBatchScheduler(std::shared_ptr<BatchScheduler> batch_schedu
 }
 
 Status ModelDriver::Start() {
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     request_recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleRequestRecv, this));
     schedule_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleSchedule, this));
+  }
+
+  if (!context_->global->IsDistributedWorker() || context_->global->IsDistributedLastWorker()) {
     schedule_update_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleScheduleUpdate, this));
-  } else {
+  }
+
+  if (context_->global->IsDistributedMaster()) {
+    distribted_master_thread_ =
+        std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleDistributedSamplingOutput, this));
+  }
+
+  if (context_->global->IsDistributedWorker()) {
     distribted_worker_thread_ =
         std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleDistributedScheduleOutput, this));
   }
@@ -161,10 +180,9 @@ Status ModelDriver::HandleSchedule() {
                     << schedule_output->running_reqs.size() << ", multi_batch_id:" << schedule_output->multi_batch_id;
       schedule_output_queue_->Put(schedule_output);
 
-      // distributed master only.
-      if (!context_->global->IsStandalone() && context_->global->IsChief()) {
+      if (context_->global->IsDistributedMaster()) {
         KLLM_LOG_INFO << "ModelDriver::HandleSchedule, send schedule_output to workers.";
-        BroadcastScheduleOutput(schedule_output.get());
+        schedule_output_pool_->PutToSendQueue(schedule_output.get());
       }
     }
   }
@@ -197,20 +215,26 @@ Status ModelDriver::HandleScheduleUpdate() {
       break;
     }
 
-    KLLM_LOG_INFO << "ModelRunner::HandleScheduleUpdate, update sampling output from executors.";
-    batch_scheduler_->UpdateSamplingOutput(sampling_output);
+    if (!context_->global->IsDistributedWorker()) {
+      KLLM_LOG_INFO << "ModelRunner::HandleScheduleUpdate, update sampling output from executors.";
+      batch_scheduler_->UpdateSamplingOutput(sampling_output);
+    } else if (context_->global->IsDistributedLastWorker()) {
+      KLLM_LOG_INFO << "ModelRunner::HandleScheduleUpdate, report sampling output to master, size:"
+                    << sampling_output->sampling_result.size();
+      sampling_output_pool_->PutToSendQueue(sampling_output.get());
+    }
   }
   return Status();
 }
 
 Status ModelDriver::HandleDistributedScheduleOutput() {
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     return Status(RET_INVALID_ARGUMENT, "HandleDistributedScheduleOutput only for distributed worker.");
   }
 
   while (!terminated_.load()) {
     KLLM_LOG_MAIN << "Wait schedule_output from master node.";
-    ScheduleOutput* schedule_output = GetScheduleOutputPool()->GetFromRecvQueue();
+    ScheduleOutput* schedule_output = schedule_output_pool_->GetFromRecvQueue();
     if (!schedule_output) {
       KLLM_LOG_INFO << "HandleDistributedScheduleOutput stopped.";
       break;
@@ -222,6 +246,29 @@ Status ModelDriver::HandleDistributedScheduleOutput() {
     KLLM_LOG_INFO << "ModelDriver::HandleDistributedScheduleOutput, put schedule_output to executors, running_queue:"
                   << schedule_output->executor_running_reqs.size();
     schedule_output_queue_->Put(shared_schedule_output);
+  }
+
+  return Status();
+}
+
+Status ModelDriver::HandleDistributedSamplingOutput() {
+  if (!context_->global->IsDistributedMaster()) {
+    return Status(RET_INVALID_ARGUMENT, "HandleDistributedSamplingOutput only for distributed master.");
+  }
+
+  while (!terminated_.load()) {
+    KLLM_LOG_MAIN << "Wait sampling_output from tail node.";
+    SamplingOutput* sampling_output = sampling_output_pool_->GetFromRecvQueue();
+    if (!sampling_output) {
+      KLLM_LOG_INFO << "HandleDistributedSamplingOutput stopped.";
+      break;
+    }
+
+    auto nop_deleter = [](SamplingOutput* p) {};
+    std::shared_ptr<SamplingOutput> shared_sampling_output(sampling_output, nop_deleter);
+
+    KLLM_LOG_INFO << "ModelDriver::HandleDistributedSamplingOutput, put sampling_output to schedule update queue.";
+    sampling_output_queue_->Put(shared_sampling_output);
   }
 
   return Status();

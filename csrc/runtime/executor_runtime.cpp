@@ -3,7 +3,6 @@
 ==============================================================================*/
 
 #include "runtime/executor_runtime.h"
-#include "data_hub/data_hub.h"
 
 namespace ksana_llm {
 
@@ -24,12 +23,13 @@ void ExecutorRuntime::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMan
   block_allocator_manager_ = block_allocator_manager;
 }
 
+void ExecutorRuntime::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool) {
+  hidden_unit_buffer_pool_ = hidden_unit_buffer_pool;
+}
+
 Status ExecutorRuntime::Initialize() {
   // Allocate necessary device memory after block manager initialized.
-  if (!context_->global->IsStandalone()) {
-    GetHiddenUnitBufferPool()->PreAllocateDeviceBuffer();
-  }
-  InitHiddenUnitsMetaInfoMap(1);
+  hidden_unit_buffer_pool_->InitializeHiddenUnitBuffer();
 
   model_builder_ = std::make_shared<ModelBuilder>(context_);
   model_builder_->SetModelInstance(model_instance_);
@@ -49,9 +49,9 @@ Status ExecutorRuntime::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule
   return model_builder_->BuildModelInput(schedule_output, model_input);
 }
 
-Status ExecutorRuntime::Forward(std::shared_ptr<NewModelInput> model_input,
+Status ExecutorRuntime::Forward(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
                                 std::shared_ptr<NewModelOutput> model_output) {
-  return model_executor_->Forward(model_input, model_output);
+  return model_executor_->Forward(model_input, hidden_unit, model_output);
 }
 
 Status ExecutorRuntime::Sampling(std::shared_ptr<NewModelOutput> model_output,

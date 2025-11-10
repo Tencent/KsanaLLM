@@ -2,12 +2,12 @@
 
 ==============================================================================*/
 #include "layers/moe_layer.h"
+
+#include "configure/environment.h"
 #include "csrc/kernels/nvidia/asymmetric_gemm/cutlass_preprocessors.h"
-#include "data_hub/expert_data_hub.h"
 #include "kernels/nvidia/basic_kernel_wrapper.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "layers/grouped_topk_layer.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 #include "utils/utils.h"
 
@@ -97,8 +97,7 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
   grouped_topk_layer_->Init(grouped_topk_params, runtime_config, context, rank);
 
   // 判断是否在使用DeepEP
-  using_deepep_ =
-      (global_expert_para_size_ > 1) && (GetExpertParallelDeepepWrapper() != nullptr) || enable_full_shared_expert_;
+  using_deepep_ = false;
   // 初始化非DeepEP的EP ExpertMap映射
   if (global_expert_para_size_ > 1 && !using_deepep_) {
     size_t ep_rank = context_->global->GetExpertParallelExpertNodeRank() *
@@ -468,16 +467,10 @@ Status MoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tensors, st
 }
 
 Status MoeLayer::Dispatch(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  if (GetExpertParallelDeepepWrapper()) {
-    GetExpertParallelDeepepWrapper()->Dispatch(input_tensors, output_tensors, rank_);
-  }
   return Status();
 }
 
 Status MoeLayer::Combine(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  if (GetExpertParallelDeepepWrapper()) {
-    GetExpertParallelDeepepWrapper()->Combine(input_tensors, output_tensors, rank_);
-  }
   return Status();
 }
 

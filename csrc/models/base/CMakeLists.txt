@@ -26,7 +26,6 @@ target_link_libraries(model_base PUBLIC layers  ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)
-  set(MODELS_TEST_DEPS data_hub)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
   if(WITH_CUDA)

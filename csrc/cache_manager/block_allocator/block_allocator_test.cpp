@@ -3,11 +3,13 @@
 ==============================================================================*/
 
 #include "cache_manager/block_allocator/block_allocator.h"
+
 #include <gtest/gtest.h>
+
 #include "cache_manager/block_allocator/block_allocator_manager.h"
-#include "utils/device_types.h"
-#include "utils/memory_allocator.h"
+#include "device/device_types.h"
 #include "test.h"
+#include "utils/memory_allocator.h"
 
 using namespace ksana_llm;
 

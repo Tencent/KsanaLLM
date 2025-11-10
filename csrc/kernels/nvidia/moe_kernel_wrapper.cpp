@@ -9,8 +9,8 @@
 
 #include "kernels/nvidia/kernel_wrapper.h"
 
-#include "utils/device_types.h"
-#include "utils/device_utils.h"
+#include "device/device_types.h"
+#include "device/device_utils.h"
 
 #include "kernels/nvidia/flash_attn_cpp_wrapper.h"
 #include "utils/singleton.h"
@@ -46,9 +46,9 @@
 #include "kernels/argmax.h"
 #include "kernels/cast.h"
 
+#include "device/nvidia/cuda_utils.h"
 #include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/search_status.h"
 
 namespace ksana_llm {
@@ -585,13 +585,13 @@ void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, int topk, DataType 
     }
 
     // invoke_fused_moe_kernel
-    InvokeFusedMoeKernelFunc<T>(
-        curr_hidden_states, w1, curr_intermediate_cache1, a1_q, a1_scale, w1_scale, w1_zp, curr_topk_weights,
-        curr_topk_ids, reinterpret_cast<int32_t*>(sorted_ids_ptr), reinterpret_cast<int32_t*>(expert_ids_ptr),
-        reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), false, topk, tokens_in_chunk, numel, tokens_in_chunk,
-        hidden_size, inter_size * 2, max_num_tokens_padded, config, weight_dtype, compute_dtype, use_moe_wna16_cuda,
-        dequant_workspace, block_shape, num_experts_per_node, /*fuse_silu_mul*/ false, hidden_states == nullptr,
-        stream);
+    InvokeFusedMoeKernelFunc<T>(curr_hidden_states, w1, curr_intermediate_cache1, a1_q, a1_scale, w1_scale, w1_zp,
+                                curr_topk_weights, curr_topk_ids, reinterpret_cast<int32_t*>(sorted_ids_ptr),
+                                reinterpret_cast<int32_t*>(expert_ids_ptr),
+                                reinterpret_cast<int32_t*>(num_tokens_post_pad_ptr), false, topk, tokens_in_chunk,
+                                numel, tokens_in_chunk, hidden_size, inter_size * 2, max_num_tokens_padded, config,
+                                weight_dtype, compute_dtype, use_moe_wna16_cuda, dequant_workspace, block_shape,
+                                num_experts_per_node, /*fuse_silu_mul*/ false, hidden_states == nullptr, stream);
 
     // When T is __nv_fp8e4m3, we fuse silu_mul into group quant
     bool fuse_silu_mul =

@@ -19,7 +19,7 @@ if(WITH_CUDA)
     ${PROJECT_SOURCE_DIR}/csrc/distributed/nvidia/nccl_data_channel_test.cpp)
 
   message(STATUS "nccl_data_channel_test_SRCS: ${nccl_data_channel_test_SRCS}")
-  cpp_test(distributed_nccl_data_channel_test SRCS ${nccl_data_channel_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
+  cpp_test(distributed_nccl_data_channel_test SRCS ${nccl_data_channel_test_SRCS} DEPS utils runtime LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${NCCL_LIBRARIES} -lcudart -lcublas -lcublasLt)
 endif()
 
 if(WITH_ACL)
@@ -31,12 +31,12 @@ list(FILTER distributed_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "distributed_SRCS: ${distributed_SRCS}")
 
 add_library(distributed STATIC ${distributed_SRCS} ${data_channel_nvidia_SRCS})
-target_link_libraries(distributed PUBLIC utils data_hub ${data_channel_nvidia_LIBS})
+target_link_libraries(distributed PUBLIC utils ${data_channel_nvidia_LIBS})
 
 # raw_socket_test
 file(GLOB_RECURSE raw_socket_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/distributed/raw_socket_test.cpp)
 
 message(STATUS "raw_socket_test_SRCS: ${raw_socket_test_SRCS}")
-cpp_test(distributed_raw_socket_test SRCS ${raw_socket_test_SRCS} DEPS utils runtime data_hub LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+cpp_test(distributed_raw_socket_test SRCS ${raw_socket_test_SRCS} DEPS utils runtime LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 

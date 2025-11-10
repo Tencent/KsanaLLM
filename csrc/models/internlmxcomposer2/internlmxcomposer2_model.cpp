@@ -287,10 +287,8 @@ Status InternlmxComposer2Model::CreateLayers(LayerCreationContext& creation_cont
 }
 
 Status InternlmxComposer2Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  std::vector<Tensor>& residual_buffer =
-      GetHiddenUnitBuffer(forwarding_context, !forwarding_context.GetContext()->global->IsChief());
+  std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   STATUS_CHECK_RETURN(internlmx_composer2_.Forward(residual_buffer, forwarding_context));
-  SetHiddenUnitBuffer(residual_buffer, forwarding_context);
 
   return Status();
 }

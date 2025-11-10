@@ -4,8 +4,9 @@
 #pragma once
 
 #include <memory>
+
+#include "configure/model_config_parser.h"
 #include "models/common/common_weight.h"
-#include "utils/config/model_config_parser.h"
 
 namespace ksana_llm {
 

@@ -13,10 +13,10 @@
 #  include "kernels/nvidia/kernel_wrapper.h"
 #endif
 #include "cache_manager/block_allocator/block_allocator_interface.h"
+#include "configure/environment.h"
+#include "device/device_types.h"
 #include "profiler/profile_event.h"
-#include "utils/device_types.h"
 #include "utils/dynamic_memory_counter.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

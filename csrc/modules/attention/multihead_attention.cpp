@@ -7,9 +7,9 @@
 #include <memory>
 #include <vector>
 
+#include "device/common_device.h"
 #include "fmt/core.h"
 #include "runtime/infer_stage.h"
-#include "utils/common_device.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"

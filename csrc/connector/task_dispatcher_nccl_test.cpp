@@ -13,16 +13,16 @@
 #  include <thread>
 #  include <vector>
 
-#  include "gmock/gmock.h"
-#  include "gtest/gtest.h"
 #  include "connector/communicator/communicator_manager.h"
 #  include "connector/communicator/zmq/zmq_communicator.h"
+#  include "gmock/gmock.h"
+#  include "gtest/gtest.h"
 
 #  include "connector/communicator/nvida/nccl_communicator.h"
 #  include "connector/config.h"
 #  include "connector/task_manager.h"
+#  include "device/device_types.h"
 #  include "transfer/transfer_types.h"
-#  include "utils/device_types.h"
 #  include "utils/status.h"
 
 namespace ksana_llm {

@@ -3,11 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/schedule_config_parser.h"
 #include "models/base/base_model_config.h"
-#include "utils/config/schedule_config_parser.h"
+#include "nlohmann/json.hpp"
 #include "utils/gguf_file_utils.h"
 #include "utils/status.h"
-#include "nlohmann/json.hpp"
 
 namespace ksana_llm {
 

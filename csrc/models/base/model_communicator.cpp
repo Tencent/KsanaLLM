@@ -3,7 +3,8 @@
 ==============================================================================*/
 
 #include "models/base/model_communicator.h"
-#include "utils/environment.h"
+
+#include "configure/environment.h"
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA

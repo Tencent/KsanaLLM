@@ -9,7 +9,7 @@
 #include <pybind11/pybind11.h>
 #include <torch/nn/functional/normalization.h>
 
-#include "utils/context.h"
+#include "configure/context.h"
 
 namespace ksana_llm {
 

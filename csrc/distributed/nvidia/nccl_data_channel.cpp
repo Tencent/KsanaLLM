@@ -8,20 +8,18 @@
 #include <cstring>
 #include <ios>
 
-#include "data_hub/data_hub.h"
-#include "utils/context.h"
+#include "configure/context.h"
 #include "utils/singleton.h"
 
 #include "profiler/profile_event.h"
 
 namespace ksana_llm {
 
-NcclDataChannel::NcclDataChannel(HiddenUnitBufferPool* hidden_unit_buffer_pool, std::shared_ptr<Context> context) {
+NcclDataChannel::NcclDataChannel(std::shared_ptr<Context> context) {
   context_ = context;
-  hidden_unit_buffer_pool_ = hidden_unit_buffer_pool;
 
   // keep send and recv in order to have better performance.
-  if (context_->global->IsChief()) {
+  if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "init for master";
     last_recv_done_waiter_ = std::unique_ptr<Waiter>(new Waiter(0));
   } else {
@@ -29,14 +27,11 @@ NcclDataChannel::NcclDataChannel(HiddenUnitBufferPool* hidden_unit_buffer_pool, 
     last_recv_done_waiter_ = std::unique_ptr<Waiter>(new Waiter(1));
   }
 
-  recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&NcclDataChannel::ProcessRecvLoop, this));
-  send_thread_ = std::unique_ptr<std::thread>(new std::thread(&NcclDataChannel::ProcessSendLoop, this));
   KLLM_LOG_COMMUNICATION << "NcclDataChannel() succeed \n";
 }
 
 NcclDataChannel::~NcclDataChannel() {
   terminated_ = true;
-  hidden_unit_buffer_pool_->Stop();
   last_recv_done_waiter_->Stop();
   for (auto& multi_events : recved_events_) {
     for (auto& event : multi_events) {
@@ -61,7 +56,7 @@ Status NcclDataChannel::InitializeNcclCluster(ncclUniqueId nccl_unique_id) {
   int node_rank = context_->global->GetNodeRank();
   int tp_size = context_->global->GetTensorParallelSize();
   KLLM_LOG_INFO << "Initialize nccl communicators, pp_size:" << pp_size << ", node_rank:" << node_rank
-                << ", tp_size:" << tp_size << "device_id:" << device_id_;
+                << ", tp_size:" << tp_size << ", device_id:" << device_id_;
 
   int cur_dev_rank = node_rank * tp_size + device_id_;
   KLLM_LOG_INFO << "Initialize nccl communicator, dev_id:" << device_id_ << ", cur rank:" << cur_dev_rank;
@@ -70,12 +65,12 @@ Status NcclDataChannel::InitializeNcclCluster(ncclUniqueId nccl_unique_id) {
   // Build upstream and downstream node ranks.
   int upstream_node_rank = node_rank - 1;
   if (upstream_node_rank < 0) {
-    upstream_node_rank = pp_size - 1;
+    upstream_node_rank = -1;
   }
 
   int downstream_node_rank = node_rank + 1;
   if (downstream_node_rank > pp_size - 1) {
-    downstream_node_rank = 0;
+    downstream_node_rank = -1;
   }
 
   // Build upstream and downstream device ranks.
@@ -94,75 +89,6 @@ Status NcclDataChannel::InitializeNcclCluster(ncclUniqueId nccl_unique_id) {
 
 Status NcclDataChannel::DestroyNcclCluster() {
   NCCL_CHECK(ncclCommDestroy(communicator_));
-  return Status();
-}
-
-void NcclDataChannel::NotifySendCommandLaunched(HiddenUnitDeviceBuffer* hidden_unit) { hidden_unit->waiter->Notify(); }
-
-void NcclDataChannel::NotifyRecvCommandLaunched(HiddenUnitDeviceBuffer* hidden_unit) { hidden_unit->waiter->Notify(); }
-
-void NcclDataChannel::WaitLastRecvDone() {
-  last_recv_done_waiter_->Wait();
-  last_recv_done_waiter_->Reset(1);
-}
-
-Status NcclDataChannel::ProcessSendLoop() {
-  while (!terminated_) {
-    PROFILE_EVENT_SCOPE(nccl_wait_to_send, "nccl_wait_to_send");
-    HiddenUnitDeviceBuffer* hidden_unit = hidden_unit_buffer_pool_->GetFromPendingSendQueue();
-    if (!hidden_unit) {
-      KLLM_LOG_WARNING << "ProcessSendLoop empty hidden_unit from device send queue, break..";
-      break;
-    }
-    Status status = ProcessDeviceBuffer(hidden_unit, true);
-    if (!status.OK()) {
-      KLLM_LOG_ERROR << "ProcessSendLoop send data failed, info:" << status.GetMessage();
-    }
-    NotifySendCommandLaunched(hidden_unit);
-    KLLM_LOG_COMMUNICATION << "notitfy send commands launched, multi_batch_id:" << hidden_unit->multi_batch_id << ", "
-                           << hidden_unit;
-  }
-
-  return Status();
-}
-
-void NcclDataChannel::WaitUtilRecvFinished(HiddenUnitDeviceBuffer* hidden_unit) {
-  PROFILE_EVENT_SCOPE(WaitUtilRecvFinished, "WaitUtilRecvFinished");
-  if (!context_->global->IsChief()) {
-    // worker use compute stream donot need wait
-    return;
-  }
-
-  // TODO(TJ): cloud use events to get better sync performance
-  StreamSynchronize(context_->device->GetCommNodesStream());
-}
-
-Status NcclDataChannel::ProcessRecvLoop() {
-  while (!terminated_) {
-    if (hidden_unit_buffer_pool_->Stopped()) {
-      KLLM_LOG_WARNING << "ProcessRecvLoop hidden unit buffer pool stopped, break..";
-      break;
-    }
-    PROFILE_EVENT_SCOPE(nccl_wait_to_recv, "nccl_wait_to_recv");
-    HiddenUnitDeviceBuffer* hidden_unit = hidden_unit_buffer_pool_->GetFromPendingRecvQueue();
-    if (!hidden_unit) {
-      KLLM_LOG_WARNING << "ProcessRecvLoop empty hidden unit from host send queue, break..";
-      break;
-    }
-    Status status = ProcessDeviceBuffer(hidden_unit, false);
-    if (!status.OK()) {
-      KLLM_LOG_ERROR << "ProcessRecvLoop send data failed, info:" << status.GetMessage();
-    }
-    NotifyRecvCommandLaunched(hidden_unit);
-    KLLM_LOG_COMMUNICATION << "notify recv commands launched, multi_batch_id:" << hidden_unit->multi_batch_id << ", "
-                           << hidden_unit;
-
-    WaitUtilRecvFinished(hidden_unit);
-    KLLM_LOG_COMMUNICATION << "notify recv done, multi_batch_id:" << hidden_unit->multi_batch_id << ", " << hidden_unit;
-    // return the recved buffer to be used
-    hidden_unit_buffer_pool_->PutToDeviceRecvedQueue(hidden_unit);
-  }
-
   return Status();
 }
 
@@ -220,15 +146,9 @@ Status NcclDataChannel::GetNcclDataType(DataType dtype, ncclDataType_t& nccl_dty
   return Status();
 }
 
-size_t NcclDataChannel::GetRecordEventsBatchId(size_t multi_batch_id) {
-  return context_->global->IsChief() ? 0 : multi_batch_id;
-}
-
-Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit, bool is_send) {
-  DataType data_type;
-  std::vector<size_t> shape;
-  const size_t multi_batch_id = hidden_unit->multi_batch_id;
-  GetHiddenUnitMeta(multi_batch_id, shape, data_type);
+Status NcclDataChannel::SendData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape,
+                                 DataType data_type) {
+  Tensor& tensor = hidden_unit_dev->tensor;
 
   ncclDataType_t nccl_dtype;
   GetNcclDataType(data_type, nccl_dtype);
@@ -238,50 +158,55 @@ Status NcclDataChannel::ProcessDeviceBuffer(HiddenUnitDeviceBuffer* hidden_unit,
     count *= i;
   }
 
-  std::string send_or_recv_str = (is_send ? "send" : "recv");
-  KLLM_LOG_COMMUNICATION << "start to " << send_or_recv_str << " multi_batch_id= " << multi_batch_id
-                         << ", shape:" << Vector2Str(shape);
-
-  PROFILE_EVENT_SCOPE(ProcessDeviceBuffe_, fmt::format("nccl_{}_multi_batch_id_{}", send_or_recv_str, multi_batch_id));
-
-  auto comm_stream = context_->global->IsChief() ? context_->device->GetCommNodesStream()
-                                                 : context_->device->GetPrimaryComputeStream();
-
-  Tensor& tensor = hidden_unit->tensor;
-  tensor.shape = shape;
-  tensor.dtype = data_type;
-
-  // Recv
-  if (!is_send) {
-    int upstream_dev_rank = hidden_unit->comm_type == DistributedCommunicationType::SCATTER
-                                ? upstream_dev_ranks_[0]
-                                : upstream_dev_ranks_[device_id_];
-
-    NCCL_CHECK(ncclRecv(tensor.GetPtr<void>(), count, nccl_dtype, upstream_dev_rank, communicator_, comm_stream.Get()));
-    last_recv_done_waiter_->Notify();
-    return Status();
-  }
-
-  // Send
-  WaitLastRecvDone();
-
-  // node0-dev0 -> [node1-dev0, node1-dev1, ...]
-  if (hidden_unit->comm_type == DistributedCommunicationType::SCATTER) {
+  if (comm_type_ == DistributedCommunicationType::SCATTER) {
     if (device_id_ != 0) {
       return Status();
     }
 
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
     ncclGroupStart();
     for (int dev_id = 0; dev_id < context_->global->GetTensorParallelSize(); ++dev_id) {
       NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_dev_ranks_[dev_id], communicator_,
-                          comm_stream.Get()));
+                          context_->device->GetDistributedSendCommStream().Get()));
     }
     ncclGroupEnd();
-    return Status();
+  } else {
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+    NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_dev_ranks_[device_id_], communicator_,
+                        context_->device->GetDistributedSendCommStream().Get()));
+  }
+  StreamSynchronize(context_->device->GetDistributedSendCommStream());
+  return Status();
+}
+
+Status NcclDataChannel::RecvData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape,
+                                 DataType data_type) {
+  Tensor& tensor = hidden_unit_dev->tensor;
+  tensor.shape = shape;
+  tensor.dtype = data_type;
+
+  ncclDataType_t nccl_dtype;
+  GetNcclDataType(data_type, nccl_dtype);
+
+  int64_t count = 1;
+  for (auto i : shape) {
+    count *= i;
   }
 
-  NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_dev_ranks_[device_id_], communicator_,
-                      comm_stream.Get()));
+  int upstream_dev_rank =
+      comm_type_ == DistributedCommunicationType::SCATTER ? upstream_dev_ranks_[0] : upstream_dev_ranks_[device_id_];
+
+  NCCL_CHECK(ncclRecv(tensor.GetPtr<void>(), count, nccl_dtype, upstream_dev_rank, communicator_,
+                      context_->device->GetDistributedRecvCommStream().Get()));
+
+  // Reset tensor shape.
+  tensor.shape = shape;
+  tensor.dtype = data_type;
+
+  StreamSynchronize(context_->device->GetDistributedRecvCommStream());
+
   return Status();
 }
 

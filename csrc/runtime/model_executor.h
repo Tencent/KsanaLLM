@@ -3,16 +3,18 @@
 ==============================================================================*/
 #pragma once
 
-#include "data_hub/model_input.h"
-#include "data_hub/model_output.h"
+#include "runtime/hidden_unit_buffer.h"
+#include "runtime/model_input.h"
 #include "runtime/model_instance.h"
+#include "runtime/model_output.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
 
 class ModelExecutor {
  public:
-  Status Forward(std::shared_ptr<NewModelInput> model_input, std::shared_ptr<NewModelOutput> model_output);
+  Status Forward(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
+                 std::shared_ptr<NewModelOutput> model_output);
 
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);

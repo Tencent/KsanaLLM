@@ -3,11 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "endpoints/local/local_endpoint.h"
 #include "endpoints/rpc/rpc_endpoint.h"
 #include "engine/inference_engine.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 
 namespace ksana_llm {
 

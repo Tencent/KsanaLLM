@@ -2,9 +2,11 @@
 
 ==============================================================================*/
 #include "connector/communicator/zmq/zmq_communicator.h"
+
 #include <chrono>
 #include <thread>
-#include "utils/socket_util.h"
+
+#include "distributed/socket_util.h"
 
 namespace ksana_llm {
 

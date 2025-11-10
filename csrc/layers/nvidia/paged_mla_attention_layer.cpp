@@ -16,12 +16,12 @@
 #include "csrc/kernels/nvidia/paged_attention/paged_attention.h"
 #include "csrc/kernels/nvidia/permute/permute.h"
 #include "csrc/utils/nvidia/cuda_fp8_utils.h"
+#include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/flash_attn_cpp_wrapper.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
 

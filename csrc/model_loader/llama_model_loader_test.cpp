@@ -20,13 +20,13 @@
 
 #include "models/llama/llama_model_config.h"
 
+#include "configure/environment.h"
+#include "device/common_device.h"
+#include "device/device_types.h"
 #include "include/gtest/gtest.h"
-#include "utils/common_device.h"
-#include "utils/device_types.h"
-#include "utils/environment.h"
+#include "test.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
-#include "test.h"
 
 #include "helpers/environment_test_helper.h"
 

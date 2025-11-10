@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/context.h"
 #include "utils/base_file_tensor_loader.h"
-#include "utils/context.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 #include "utils/tensor_manager.h"

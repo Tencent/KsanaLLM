@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "utils/environment.h"
+#include "configure/environment.h"
 #include "nlohmann/json.hpp"
 
 namespace ksana_llm {
@@ -41,8 +41,7 @@ inline void PrepareCommonModelAttributes(const nlohmann::json &config_json, Mode
   model_config.tie_word_embeddings = config_json.value("tie_word_embeddings", false);
   model_config.is_visual = config_json.contains("visual");
 
-  size_t size_per_head =
-    config_json.value("head_dim", model_config.hidden_units / model_config.head_num);
+  size_t size_per_head = config_json.value("head_dim", model_config.hidden_units / model_config.head_num);
   model_config.size_per_head = size_per_head;
   model_config.rotary_embedding = size_per_head;
 }

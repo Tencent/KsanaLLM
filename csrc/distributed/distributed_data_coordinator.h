@@ -5,12 +5,12 @@
 
 #include <memory>
 
-#include "data_hub/hidden_unit_buffer.h"
 #include "distributed/control_message.h"
 #include "distributed/packet_util.h"
 #include "distributed/tcp_data_channel.h"
-#include "utils/context.h"
-#include "utils/environment.h"
+#include "runtime/hidden_unit_buffer.h"
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "utils/status.h"
 
 #ifdef ENABLE_CUDA
@@ -22,7 +22,7 @@ namespace ksana_llm {
 // manage all the distributed pipeline nodes.
 class DistributedDataCoordinator {
  public:
-  DistributedDataCoordinator(PacketCreationFunc packet_creation_fn, HiddenUnitBufferPool* hidden_unit_buffer_pool,
+  DistributedDataCoordinator(PacketCreationFunc packet_creation_fn, std::shared_ptr<Environment> env,
                              std::shared_ptr<Context> context);
   ~DistributedDataCoordinator();
 
@@ -44,15 +44,19 @@ class DistributedDataCoordinator {
   Status InitializeNcclCluster(ncclUniqueId nccl_unique_id);
 #endif
 
+  // Send & recv data.
+  Status SendData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape, DataType data_type);
+  Status RecvData(HiddenUnitDeviceBuffer* hidden_unit_dev, const std::vector<size_t>& shape, DataType data_type);
+
   // Stop to accept any new connection.
   void Frozen();
 
  private:
   // The environment & context.
+  std::shared_ptr<Environment> env_ = nullptr;
   std::shared_ptr<Context> context_ = nullptr;
 
   PacketCreationFunc packet_creation_fn_;
-  HiddenUnitBufferPool* hidden_unit_buffer_pool_;
 
   // data communication, for executor process only.
   std::shared_ptr<TcpDataChannel> tcp_data_channel_ = nullptr;

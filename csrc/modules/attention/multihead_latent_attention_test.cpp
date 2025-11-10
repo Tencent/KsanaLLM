@@ -8,12 +8,12 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
-#include "data_hub/data_hub.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "models/base/model_weight.h"
 #include "modules/attention/multihead_latent_attention.h"
 #include "runtime/llm_runtime.h"
 #include "samplers/sampler.h"
+#include "tests/test.h"
 #include "utils/absorb_weights_type.h"
 #include "utils/calc_intvec_hash.h"
 #include "utils/dynamic_memory_pool.h"
@@ -21,7 +21,6 @@
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
-#include "tests/test.h"
 
 using namespace ksana_llm;
 

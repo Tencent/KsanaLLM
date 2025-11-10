@@ -24,11 +24,11 @@
 
 #include "csrc/kernels/nvidia/grouped_topk/grouped_topk.h"
 #include "csrc/kernels/nvidia/moe_utils/moe_utils.h"
+#include "device/device_types.h"
+#include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "kernels/nvidia/triton_wrapper.h"
-#include "utils/device_types.h"
 #include "utils/logger.h"
-#include "utils/nvidia/cuda_utils.h"
 #include "utils/singleton.h"
 
 #include "utils/tensor.h"

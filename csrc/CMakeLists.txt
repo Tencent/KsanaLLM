@@ -39,9 +39,8 @@ add_subdirectory(modules)
 add_subdirectory(model_loader)
 add_subdirectory(models)
 add_subdirectory(models/base)
-add_subdirectory(multi_batch_controller)
-add_subdirectory(data_hub)
 add_subdirectory(runtime)
+add_subdirectory(configure)
 add_subdirectory(samplers)
 add_subdirectory(service)
 add_subdirectory(engine)
@@ -49,6 +48,7 @@ add_subdirectory(supervisor)
 add_subdirectory(connector)
 add_subdirectory(transfer)
 add_subdirectory(profiler)
+add_subdirectory(device)
 add_subdirectory(utils)
 add_subdirectory(periphery)
 
@@ -66,16 +66,16 @@ target_link_libraries(ksana_llm_libs INTERFACE
   ipc
   utils
   connector
-  data_hub
-  multi_batch_controller
   batch_scheduler
   cache_manager
   distributed
   runtime
+  configure 
   endpoints
   samplers
   kernels
   profiler
+  device 
   loguru
   gflags
   periphery

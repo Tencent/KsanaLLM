@@ -6,10 +6,10 @@
 #include <filesystem>
 #include <numeric>
 
-#include "utils/context.h"
+#include "configure/context.h"
+#include "tensor.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
-#include "tensor.h"
 
 namespace ksana_llm {
 

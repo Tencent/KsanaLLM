@@ -1,13 +1,13 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "test.h"
 
 #include "3rdparty/half/include/half.hpp"
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "kernels/trans_layout.h"
-#include "utils/context.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 #include "utils/tensor.h"
 

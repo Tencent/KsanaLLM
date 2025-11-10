@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "utils/device_types.h"
+#include "device/device_types.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {

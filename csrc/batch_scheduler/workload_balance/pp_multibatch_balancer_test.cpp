@@ -8,7 +8,6 @@
 
 #include "batch_scheduler/batch_scheduler_test_helper.h"
 #include "batch_scheduler/workload_balance/pp_multibatch_balancer.h"
-#include "data_hub/data_hub.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
