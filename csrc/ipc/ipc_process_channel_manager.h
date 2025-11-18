@@ -10,7 +10,7 @@ namespace ksana_llm {
 // Manage ipc invocations between processes.
 class IpcProcessChannelManager {
  public:
-  IpcProcessChannelManager(size_t executor_num, bool create_ipc_resource);
+  IpcProcessChannelManager(size_t executor_num, int executor_id, bool is_engine);
   ~IpcProcessChannelManager();
 
   // Initialize ipc resource.
@@ -22,6 +22,7 @@ class IpcProcessChannelManager {
   // Get process channel.
   std::shared_ptr<IpcProcessChannel>& GetEngine2ExecutorChannel(int device_id);
   std::shared_ptr<IpcProcessChannel>& GetExecutor2EngineChannel(int device_id);
+  std::shared_ptr<IpcProcessChannel>& GetBroadcastChannel();
 
  private:
   // Get total buffer size for ipc.
@@ -39,16 +40,17 @@ class IpcProcessChannelManager {
  private:
   // The shared memory address
   int shm_fd_ = -1;
-  void* shm_ptr_ = nullptr;
+  uint8_t* shm_ptr_ = nullptr;
   size_t bytes_ = 0;
 
   std::string shared_memory_name_;
 
   // The num of child processes.
   size_t executor_num_ = 0;
+  int executor_id_ = -1;
 
   // we should create or just attach ipc resource.
-  bool create_ipc_resource_ = false;
+  bool is_engine_ = false;
 
  private:
   // engine to executor, the index is executor id.
@@ -58,12 +60,18 @@ class IpcProcessChannelManager {
   std::vector<std::shared_ptr<IpcProcessChannel>> executor2engine_channels_;
 
   // The base pointer for meta buffer of every executor.
-  std::vector<void*> engine2executor_meta_ptrs_;
-  std::vector<void*> executor2engine_meta_ptrs_;
+  std::vector<uint8_t*> engine2executor_meta_ptrs_;
+  std::vector<uint8_t*> executor2engine_meta_ptrs_;
 
   // The base pointer for send and recv buffers of every executor.
-  std::vector<void*> engine2executor_data_ptrs_;
-  std::vector<void*> executor2engine_data_ptrs_;
+  std::vector<uint8_t*> engine2executor_data_ptrs_;
+  std::vector<uint8_t*> executor2engine_data_ptrs_;
+
+  // For broadcast handle.
+  uint8_t* broadcast_meta_ptr_ = nullptr;
+  uint8_t* broadcast_data_ptr_ = nullptr;
+
+  std::shared_ptr<IpcProcessChannel> broadcast_channel_ = nullptr;
 };
 
 }  // namespace ksana_llm

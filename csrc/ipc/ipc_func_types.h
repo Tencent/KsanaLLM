@@ -10,6 +10,7 @@
 
 #define SHARED_MEMORY_NAME "/ksana_llm_shm"
 
+#define CHANNEL_SLOT_NUM (4)
 #define CHANNEL_META_SIZE (1024 * 1024)
 #define CHANNEL_DATA_SIZE (1024 * 1024 * 8)
 
@@ -28,9 +29,6 @@ struct IpcContext {
   // The unique sequence for a execution.
   size_t exec_seq;
 
-  // engine to executor, or executor to engine.
-  IpcDirect call_direct;
-
   // The rank of from and to process, -1 means all, not support sync mode in this case.
   int from_rank;
   int to_rank;
@@ -43,6 +41,12 @@ struct IpcContext {
 
   // Whehter it is a one-way invocation, no waiting and skip result if it is true.
   bool is_oneway = false;
+
+  // whether all executors share the same callable object.
+  bool share_callable = false;
+
+  // whether all executors share the same callback object.
+  bool share_callback = false;
 };
 
 // ipc request.

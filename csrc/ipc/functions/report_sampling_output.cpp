@@ -19,13 +19,13 @@ Status ReportSamplingOutputRequest::Deserialize(const void* ptr) {
 
 Status ReportSamplingOutputCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const ReportSamplingOutputRequest* real_req = reinterpret_cast<const ReportSamplingOutputRequest*>(request);
-  schedule_output_queue_->Put(real_req->sampling_output);
+  sampling_output_queue_->Put(real_req->sampling_output);
   return Status();
 }
 
 void ReportSamplingOutputCallable::SetRecvQueue(
     std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> schedule_output_queue) {
-  schedule_output_queue_ = schedule_output_queue;
+  sampling_output_queue_ = schedule_output_queue;
 }
 
 }  // namespace ksana_llm

@@ -104,7 +104,7 @@ void IpcFuncWrapper::SetIpcFunctions() {
 }
 
 Status IpcFuncWrapper::WaitAllIpcExecutorsReady() {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<AddIpcExecutorCallable>(IPC_FUNC_ADD_IPC_EXECUTOR);
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<AddIpcExecutorCallable>(IPC_FUNC_ADD_IPC_EXECUTOR);
   callable->Reset(executor_num_);
   callable->Wait();
 
@@ -114,54 +114,55 @@ Status IpcFuncWrapper::WaitAllIpcExecutorsReady() {
 }
 
 Status IpcFuncWrapper::AddIpcExcutorToEngine() {
-  std::shared_ptr<IpcContext> context =
-      CreateExecutor2EngineContext(IPC_FUNC_ADD_IPC_EXECUTOR, executor_id_, true, true);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateExecutor2EngineContext(IPC_FUNC_ADD_IPC_EXECUTOR, executor_id_, true, true, true, false);
   std::shared_ptr<AddIpcExecutorRequest> request = std::make_shared<AddIpcExecutorRequest>();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   return Status();
 }
 
-Status IpcFuncWrapper::SetContext(std::shared_ptr<Context> context) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<BroadcastInitDeviceCommunicationCallable>(
+Status IpcFuncWrapper::SetContext(std::shared_ptr<Context> ipc_context) {
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastInitDeviceCommunicationCallable>(
       IPC_FUNC_BROADCAST_INIT_DEVICE_COMMUNICTION);
-  callable->SetContext(context);
+  callable->SetContext(ipc_context);
   return Status();
 }
 
 Status IpcFuncWrapper::InitDeviceCommuniction() {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<BroadcastInitDeviceCommunicationCallback>(
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<BroadcastInitDeviceCommunicationCallback>(
       IPC_FUNC_BROADCAST_INIT_DEVICE_COMMUNICTION);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context =
-      CreateBroadcastContext(IPC_FUNC_BROADCAST_INIT_DEVICE_COMMUNICTION, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_BROADCAST_INIT_DEVICE_COMMUNICTION, true, false, false, true);
   std::shared_ptr<BroadcastInitDeviceCommunicationRequest> request =
       std::make_shared<BroadcastInitDeviceCommunicationRequest>();
   request->nccl_uid = GenerateNCCLUniqueID();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return Status();
 }
 
 Status IpcFuncWrapper::SetEnvironment(std::shared_ptr<Environment> env) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<BroadcastResetPipelineConfigCallable>(
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastResetPipelineConfigCallable>(
       IPC_FUNC_BROADCAST_RESET_PIPELINE_CONFIG);
   callable->SetEnvironment(env);
   return Status();
 }
 
 Status IpcFuncWrapper::BroadcastResetPipelineConfig(const PipelineConfig& pipeline_config) {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<BroadcastResetPipelineConfigCallback>(
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<BroadcastResetPipelineConfigCallback>(
       IPC_FUNC_BROADCAST_RESET_PIPELINE_CONFIG);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_BROADCAST_RESET_PIPELINE_CONFIG, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_BROADCAST_RESET_PIPELINE_CONFIG, true, false, false, true);
   std::shared_ptr<BroadcastResetPipelineConfigRequest> request =
       std::make_shared<BroadcastResetPipelineConfigRequest>();
   request->pipeline_config = pipeline_config;
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return Status();
@@ -170,22 +171,24 @@ Status IpcFuncWrapper::BroadcastResetPipelineConfig(const PipelineConfig& pipeli
 void IpcFuncWrapper::SetTcpDistributedDataCoordinator(
     std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator) {
   auto callable_listen =
-      ipc_func_proxy_->GetIpcFuncCallable<ListenTcpDataChannelCallable>(IPC_FUNC_LISTEN_TCP_DATA_CHANNEL);
+      ipc_func_proxy_->GetSharedIpcFuncCallable<ListenTcpDataChannelCallable>(IPC_FUNC_LISTEN_TCP_DATA_CHANNEL);
   callable_listen->SetDistributedDataCoordinator(distributed_data_coordinator);
 
   auto callable_connect =
-      ipc_func_proxy_->GetIpcFuncCallable<ConnectTcpDataChannelCallable>(IPC_FUNC_CONNECT_TCP_DATA_CHANNEL);
+      ipc_func_proxy_->GetSharedIpcFuncCallable<ConnectTcpDataChannelCallable>(IPC_FUNC_CONNECT_TCP_DATA_CHANNEL);
   callable_connect->SetDistributedDataCoordinator(distributed_data_coordinator);
 }
 
 Status IpcFuncWrapper::ListenTcpDataChannel(std::vector<HostPort>& executor_host_ports) {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<ListenTcpDataChannelCallback>(IPC_FUNC_LISTEN_TCP_DATA_CHANNEL);
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<ListenTcpDataChannelCallback>(IPC_FUNC_LISTEN_TCP_DATA_CHANNEL);
   callback->Reset(executor_num_);
   callback->executor_host_ports.resize(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_LISTEN_TCP_DATA_CHANNEL, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_LISTEN_TCP_DATA_CHANNEL, true, false, false, true);
   std::shared_ptr<ListenTcpDataChannelRequest> request = std::make_shared<ListenTcpDataChannelRequest>();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   executor_host_ports = callback->executor_host_ports;
@@ -200,16 +203,17 @@ Status IpcFuncWrapper::ListenTcpDataChannel(std::vector<HostPort>& executor_host
 }
 
 Status IpcFuncWrapper::ConnectTcpDataChannel(const std::vector<HostPort>& executor_downstream_host_ports) {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<ConnectTcpDataChannelCallback>(IPC_FUNC_CONNECT_TCP_DATA_CHANNEL);
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectTcpDataChannelCallback>(IPC_FUNC_CONNECT_TCP_DATA_CHANNEL);
   callback->Reset(executor_num_);
 
   for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
-    std::shared_ptr<IpcContext> context =
-        CreateEngine2ExecutorContext(IPC_FUNC_CONNECT_TCP_DATA_CHANNEL, executor_id, true, false);
+    std::shared_ptr<IpcContext> ipc_context =
+        CreateEngine2ExecutorContext(IPC_FUNC_CONNECT_TCP_DATA_CHANNEL, executor_id, true, false, false, true);
     std::shared_ptr<ConnectTcpDataChannelRequest> request = std::make_shared<ConnectTcpDataChannelRequest>();
     request->executor_downstream_host_port = executor_downstream_host_ports[executor_id];
 
-    STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+    STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   }
 
   callback->Wait();
@@ -219,20 +223,23 @@ Status IpcFuncWrapper::ConnectTcpDataChannel(const std::vector<HostPort>& execut
 #ifdef ENABLE_CUDA
 void IpcFuncWrapper::SetNcclDistributedDataCoordinator(
     std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<InitNcclDataChannelCallable>(IPC_FUNC_INIT_NCCL_DATA_CHANNEL);
+  auto callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<InitNcclDataChannelCallable>(IPC_FUNC_INIT_NCCL_DATA_CHANNEL);
   callable->SetDistributedDataCoordinator(distributed_data_coordinator);
 }
 #endif
 
 #ifdef ENABLE_CUDA
 Status IpcFuncWrapper::ConnectNcclDataChannel(ncclUniqueId nccl_unique_id) {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<InitNcclDataChannelCallback>(IPC_FUNC_INIT_NCCL_DATA_CHANNEL);
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<InitNcclDataChannelCallback>(IPC_FUNC_INIT_NCCL_DATA_CHANNEL);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_INIT_NCCL_DATA_CHANNEL, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_INIT_NCCL_DATA_CHANNEL, true, false, false, true);
   std::shared_ptr<InitNcclDataChannelRequest> request = std::make_shared<InitNcclDataChannelRequest>();
   request->nccl_unique_id = nccl_unique_id;
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return Status();
@@ -240,43 +247,47 @@ Status IpcFuncWrapper::ConnectNcclDataChannel(ncclUniqueId nccl_unique_id) {
 #endif
 
 Status IpcFuncWrapper::SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<BroadcastLoadWeightCallable>(IPC_FUNC_BROADCAST_LOAD_WEIGHT);
+  auto callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastLoadWeightCallable>(IPC_FUNC_BROADCAST_LOAD_WEIGHT);
   callable->SetWeightInstance(model_weight);
   return Status();
 }
 
 Status IpcFuncWrapper::BroadcastLoadWeight() {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<BroadcastLoadWeightCallback>(IPC_FUNC_BROADCAST_LOAD_WEIGHT);
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<BroadcastLoadWeightCallback>(IPC_FUNC_BROADCAST_LOAD_WEIGHT);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_BROADCAST_LOAD_WEIGHT, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_BROADCAST_LOAD_WEIGHT, true, false, false, true);
   std::shared_ptr<BroadcastLoadWeightRequest> request = std::make_shared<BroadcastLoadWeightRequest>();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return callback->load_status;
 }
 
 Status IpcFuncWrapper::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<BroadcastLoadModelCallable>(IPC_FUNC_BROADCAST_LOAD_MODEL);
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastLoadModelCallable>(IPC_FUNC_BROADCAST_LOAD_MODEL);
   callable->SetModelInstance(model_instance);
   return Status();
 }
 
 Status IpcFuncWrapper::BroadcastLoadModel() {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<BroadcastLoadModelCallback>(IPC_FUNC_BROADCAST_LOAD_MODEL);
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<BroadcastLoadModelCallback>(IPC_FUNC_BROADCAST_LOAD_MODEL);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_BROADCAST_LOAD_MODEL, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_BROADCAST_LOAD_MODEL, true, false, false, true);
   std::shared_ptr<BroadcastLoadModelRequest> request = std::make_shared<BroadcastLoadModelRequest>();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return callback->load_status;
 }
 
 Status IpcFuncWrapper::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<BroadcastCreateBlockManagerCallable>(
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastCreateBlockManagerCallable>(
       IPC_FUNC_BROADCAST_CREATE_BLOCK_ALLOCATOR);
   callable->SetBlockAllocatorManager(block_allocator_manager);
   return Status();
@@ -284,54 +295,68 @@ Status IpcFuncWrapper::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMa
 
 Status IpcFuncWrapper::BroadcastCreateBlockAllocatorManager(
     const BlockAllocatorManagerConfig& block_allocator_manager_config) {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<BroadcastCreateBlockManagerCallback>(
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<BroadcastCreateBlockManagerCallback>(
       IPC_FUNC_BROADCAST_CREATE_BLOCK_ALLOCATOR);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_BROADCAST_CREATE_BLOCK_ALLOCATOR, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_BROADCAST_CREATE_BLOCK_ALLOCATOR, true, false, false, true);
   std::shared_ptr<BroadcastCreateBlockManagerRequest> request = std::make_shared<BroadcastCreateBlockManagerRequest>();
   request->block_allocator_manager_config = block_allocator_manager_config;
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return callback->load_status;
 }
 
 Status IpcFuncWrapper::SetExecutorRuntime(std::shared_ptr<ExecutorRuntime> executor_runtime) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<BroadcastCreateExecutorRuntimeCallable>(
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastCreateExecutorRuntimeCallable>(
       IPC_FUNC_BROADCAST_CREATE_EXECUTOR_RUNTIME);
   callable->SetExecutorRuntime(executor_runtime);
   return Status();
 }
 
 Status IpcFuncWrapper::BroadcastCreateExecutorRuntime() {
-  auto callback = ipc_func_proxy_->GetIpcFuncCallback<BroadcastCreateExecutorRuntimeCallback>(
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<BroadcastCreateExecutorRuntimeCallback>(
       IPC_FUNC_BROADCAST_CREATE_EXECUTOR_RUNTIME);
   callback->Reset(executor_num_);
 
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_BROADCAST_CREATE_EXECUTOR_RUNTIME, true, false);
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_BROADCAST_CREATE_EXECUTOR_RUNTIME, true, false, false, true);
   std::shared_ptr<BroadcastCreateExecutorRuntimeRequest> request =
       std::make_shared<BroadcastCreateExecutorRuntimeRequest>();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
   return callback->create_status;
 }
 
-Status IpcFuncWrapper::BroadcastScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output) {
-  std::shared_ptr<IpcContext> context = CreateBroadcastContext(IPC_FUNC_BROADCAST_SCHEDULE_OUTPUT, true, true);
-  std::shared_ptr<BroadcastScheduleOutputRequest> request = std::make_shared<BroadcastScheduleOutputRequest>();
-  request->schedule_output = schedule_output;
-
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
-  return Status();
-}
-
 Status IpcFuncWrapper::SetScheduleOutputRecvQueue(
     std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue) {
   auto callable =
-      ipc_func_proxy_->GetIpcFuncCallable<BroadcastScheduleOutputCallable>(IPC_FUNC_BROADCAST_SCHEDULE_OUTPUT);
+      ipc_func_proxy_->GetSharedIpcFuncCallable<BroadcastScheduleOutputCallable>(IPC_FUNC_BROADCAST_SCHEDULE_OUTPUT);
   callable->SetRecvQueue(schedule_output_queue);
+  return Status();
+}
+
+Status IpcFuncWrapper::BroadcastScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output) {
+  std::shared_ptr<IpcContext> ipc_context = CreateBroadcastContext(IPC_FUNC_BROADCAST_SCHEDULE_OUTPUT, true, true);
+  std::shared_ptr<BroadcastScheduleOutputRequest> request = std::make_shared<BroadcastScheduleOutputRequest>();
+  request->schedule_output = schedule_output;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  return Status();
+}
+
+Status IpcFuncWrapper::SetSamplingOutputRecvQueue(
+    std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue) {
+  // Make sure any callee could process it without lock.
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    auto callable =
+        ipc_func_proxy_->GetIpcFuncCallable<ReportSamplingOutputCallable>(IPC_FUNC_REPORT_SAMPLING_OUTPUT, executor_id);
+    callable->SetRecvQueue(sampling_output_queue);
+  }
+
   return Status();
 }
 
@@ -341,19 +366,11 @@ Status IpcFuncWrapper::ReportSamplingOutput(std::shared_ptr<SamplingOutput> samp
     return Status();
   }
 
-  std::shared_ptr<IpcContext> context =
+  std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_REPORT_SAMPLING_OUTPUT, executor_id_, true, true);
   std::shared_ptr<ReportSamplingOutputRequest> request = std::make_shared<ReportSamplingOutputRequest>();
   request->sampling_output = sampling_output;
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, context.get()));
-  return Status();
-}
-
-Status IpcFuncWrapper::SetSamplingOutputRecvQueue(
-    std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue) {
-  auto callable = ipc_func_proxy_->GetIpcFuncCallable<ReportSamplingOutputCallable>(IPC_FUNC_REPORT_SAMPLING_OUTPUT);
-  callable->SetRecvQueue(sampling_output_queue);
-
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   return Status();
 }
 

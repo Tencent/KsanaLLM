@@ -9,6 +9,7 @@
 
 #include <atomic>
 
+#include "ipc/ipc_func_types.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -18,12 +19,13 @@ class IpcProcessChannel {
  public:
   struct SharedData {
     pthread_mutex_t mutex;
+    pthread_rwlock_t rwlock;
 
     pthread_cond_t read_cond;
     pthread_cond_t write_cond;
 
-    // The ite number of channel.
-    int item_num = 1;
+    // The item number in channel now.
+    int used_slot_num = 1;
 
     // Whether the channel should stopped.
     std::atomic<bool> stopped;
@@ -31,10 +33,19 @@ class IpcProcessChannel {
     // Process number waiting for read/write.
     int read_waiting_num = 0;
     int write_waiting_num = 0;
+
+    // Set N-th bit to 1 if executor N is readed, support at most 64 executors.
+    uint64_t broadcast_flag = 0;
+
+    // The offset of write and read, maybe updated by any executor in broadcast mode.
+    // So must maintained in shared memory.
+    size_t read_offset = 0;
+    size_t write_offset = 0;
   };
 
  public:
-  IpcProcessChannel(void* meta_ptr, void* data_ptr, bool create_ipc_resource);
+  IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_t executor_num, int executor_id, bool is_broadcast,
+                    bool is_engine);
 
   ~IpcProcessChannel() {}
 
@@ -51,7 +62,8 @@ class IpcProcessChannel {
   bool ReadAndUnlock();
 
   // Get memory address of a channel.
-  void* GetDataPtr();
+  void* GetWritePtr();
+  void* GetReadPtr();
 
   // Stop the process channel.
   void Stop();
@@ -64,10 +76,17 @@ class IpcProcessChannel {
  private:
   // The meta and data memory pointers.
   SharedData* meta_ptr_ = nullptr;
-  void* data_ptr_ = nullptr;
+  uint8_t* data_ptr_ = nullptr;
+
+  int executor_id_;
+  size_t executor_num_;
+
+  bool is_broadcast_ = false;
+  uint64_t broadcast_executor_flag_ = 0;
+  uint64_t broadcast_checkall_flag_ = 0;
 
   // we should create or just attach ipc resource.
-  bool create_ipc_resource_ = false;
+  bool is_engine_ = false;
 };
 
 }  // namespace ksana_llm

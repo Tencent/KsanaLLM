@@ -33,16 +33,24 @@ class IpcFuncProxy {
   // Set function info of a ipc function.
   template <typename CallableType, typename RequestType, typename ResponseType, typename CallbackType>
   void SetFuncInfo(int func_id) {
-    if (ipc_func_infos_.find(func_id) != ipc_func_infos_.end()) {
+    if (ipc_shared_func_infos_.find(func_id) != ipc_shared_func_infos_.end()) {
       KLLM_THROW(fmt::format("SetFuncInfo failed, the func id {} is already existed.", func_id));
     }
 
-    IpcFuncInfo ipc_func_info;
-    ipc_func_info.callable = std::make_shared<CallableType>();
-    ipc_func_info.request = std::make_shared<RequestType>();
-    ipc_func_info.response = std::make_shared<ResponseType>();
-    ipc_func_info.callback = std::make_shared<CallbackType>();
-    ipc_func_infos_[func_id] = ipc_func_info;
+    ipc_func_infos_[func_id].resize(ipc_executor_num_);
+    for (int executor_id = -1; executor_id < ipc_executor_num_; ++executor_id) {
+      IpcFuncInfo ipc_func_info;
+      ipc_func_info.callable = std::make_shared<CallableType>();
+      ipc_func_info.request = std::make_shared<RequestType>();
+      ipc_func_info.response = std::make_shared<ResponseType>();
+      ipc_func_info.callback = std::make_shared<CallbackType>();
+
+      if (executor_id == -1) {
+        ipc_shared_func_infos_[func_id] = ipc_func_info;
+      } else {
+        ipc_func_infos_[func_id][executor_id] = ipc_func_info;
+      }
+    }
   }
 
   // Initialize or destroy the function proxy.
@@ -51,43 +59,49 @@ class IpcFuncProxy {
 
   template <typename CallableType>
   std::shared_ptr<CallableType> GetIpcFuncCallable(int func_id) {
-    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id);
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id, ipc_executor_id_);
     return std::dynamic_pointer_cast<CallableType>(ipc_func_info.callable);
   }
 
-  template <typename RequestType>
-  std::shared_ptr<RequestType> GetIpcFuncRequest(int func_id) {
-    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id);
-    return std::dynamic_pointer_cast<RequestType>(ipc_func_info.request);
-  }
-
-  template <typename ResponseType>
-  std::shared_ptr<ResponseType> GetIpcFuncResponse(int func_id) {
-    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id);
-    return std::dynamic_pointer_cast<ResponseType>(ipc_func_info.response);
+  template <typename CallableType>
+  std::shared_ptr<CallableType> GetIpcFuncCallable(int func_id, int executor_id) {
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id, executor_id);
+    return std::dynamic_pointer_cast<CallableType>(ipc_func_info.callable);
   }
 
   template <typename CallbackType>
   std::shared_ptr<CallbackType> GetIpcFuncCallback(int func_id) {
-    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id);
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id, ipc_executor_id_);
+    return std::dynamic_pointer_cast<CallbackType>(ipc_func_info.callback);
+  }
+
+  template <typename CallbackType>
+  std::shared_ptr<CallbackType> GetIpcFuncCallback(int func_id, int executor_id) {
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id, executor_id);
+    return std::dynamic_pointer_cast<CallbackType>(ipc_func_info.callback);
+  }
+
+  template <typename CallableType>
+  std::shared_ptr<CallableType> GetSharedIpcFuncCallable(int func_id) {
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id, -1);
+    return std::dynamic_pointer_cast<CallableType>(ipc_func_info.callable);
+  }
+
+  template <typename CallbackType>
+  std::shared_ptr<CallbackType> GetSharedIpcFuncCallback(int func_id) {
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(func_id, -1);
     return std::dynamic_pointer_cast<CallbackType>(ipc_func_info.callback);
   }
 
  private:
-  // send to or recv from ipc channel, as a loop.
-  Status SendToIpcChannel(std::shared_ptr<IpcProcessChannel> ipc_channel,
-                          std::shared_ptr<BlockingQueue<IpcPacket>> io_queue);
-  Status RecvFromIpcChannel(std::shared_ptr<IpcProcessChannel> ipc_channel,
-                            std::shared_ptr<BlockingQueue<IpcPacket>> exec_queue);
+  void SendIpcRequest(const IpcRequest* request, IpcContext* context);
+  void SendIpcResponse(const IpcResponse* response, IpcContext* context);
 
-  // Execute all packets, including received and callback.
-  Status ExecuteIpcPackets();
+  // Execute all packets, including received and callback, executor_id with -1 for broadcast.
+  Status ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProcessChannel> ipc_channel);
 
-  // Send ipc packet to right io queues.
-  Status SendIpcPacket(const IpcPacket& ipc_packet, IpcContext* ipc_context);
-
-  // Get ipc function info.
-  IpcFuncInfo& GetIpcFuncInfo(int func_id);
+  // Get ipc function info, executor_id with -1 for broadcast.
+  IpcFuncInfo& GetIpcFuncInfo(int func_id, int executor_id);
 
   // Get notifier through execute sequence.
   std::shared_ptr<IpcNotifier>& GetIpcNotifier(size_t exec_seq);
@@ -101,9 +115,10 @@ class IpcFuncProxy {
 
   // engine or executor.
   IpcRole ipc_role_ = IpcRole::IPC_ROLE_ENGINE;
-  IpcDirect ipc_direct_ = IpcDirect::IPC_ENGINE_TO_EXECUTOR;
-  int ipc_executor_num_ = 0;
+
+  // -1 for engine.
   int ipc_executor_id_ = -1;
+  int ipc_executor_num_ = 0;
 
   // Used to generate unique id.
   IdGenerator id_generator_;
@@ -112,23 +127,20 @@ class IpcFuncProxy {
   bool stopped_ = false;
 
   // The parser objects of all ipc functions.
-  std::unordered_map<int, IpcFuncInfo> ipc_func_infos_;
+  std::unordered_map<int, std::vector<IpcFuncInfo>> ipc_func_infos_;
+  std::unordered_map<int, IpcFuncInfo> ipc_shared_func_infos_;
 
   // The channel manager.
   std::shared_ptr<IpcProcessChannelManager> ipc_channel_manager_ = nullptr;
 
-  // For engine, the index is executo id, for executor, only index 0 is valid.
-  std::vector<std::unique_ptr<std::thread>> ipc_channel_send_threads_;
-  std::vector<std::unique_ptr<std::thread>> ipc_channel_recv_threads_;
+  // The execute thread
+  std::vector<std::unique_ptr<std::thread>> ipc_exec_threads_;
 
-  // The execute thread, for engine process, shared by all executors.
-  std::unique_ptr<std::thread> ipc_exec_thread_;
+  // The broadcast execute thread, only for executor.
+  std::unique_ptr<std::thread> ipc_broadcast_exec_thread_ = nullptr;
 
-  // The io packet queue, for every channel.
-  std::vector<std::shared_ptr<BlockingQueue<IpcPacket>>> ipc_send_queues_;
-
-  // For engine process, it is all received packets from different executors.
-  std::shared_ptr<BlockingQueue<IpcPacket>> ipc_exec_queue_;
+  // For thread-safe if broadcast response.
+  std::mutex share_mutext_;
 
   // exec seq id to notifier.
   std::unordered_map<size_t, std::shared_ptr<IpcNotifier>> ipc_notifiers_;

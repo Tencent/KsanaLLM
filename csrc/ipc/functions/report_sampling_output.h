@@ -33,7 +33,7 @@ class ReportSamplingOutputCallable : public IpcCallable {
 
  private:
   // Store received schdule output.
-  std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> schedule_output_queue_;
+  std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_;
 };
 
 class ReportSamplingOutputCallback : public IpcCallback {

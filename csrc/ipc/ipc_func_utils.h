@@ -32,9 +32,16 @@ class IpcWaiter {
   std::shared_ptr<Waiter> waiter = nullptr;
 };
 
-void SetIpcContext(std::shared_ptr<IpcContext> context, int func_id, bool is_async, bool is_oneway);
-std::shared_ptr<IpcContext> CreateBroadcastContext(int func_id, bool is_async, bool is_oneway);
-std::shared_ptr<IpcContext> CreateEngine2ExecutorContext(int func_id, int executor_id, bool is_async, bool is_oneway);
-std::shared_ptr<IpcContext> CreateExecutor2EngineContext(int func_id, int executor_id, bool is_async, bool is_oneway);
+void SetIpcContext(std::shared_ptr<IpcContext> context, int func_id, bool is_async, bool is_oneway,
+                   bool share_callable = false, bool share_callback = false);
+
+std::shared_ptr<IpcContext> CreateBroadcastContext(int func_id, bool is_async, bool is_oneway,
+                                                   bool share_callable = false, bool share_callback = false);
+
+std::shared_ptr<IpcContext> CreateEngine2ExecutorContext(int func_id, int executor_id, bool is_async, bool is_oneway,
+                                                         bool share_callable = false, bool share_callback = false);
+
+std::shared_ptr<IpcContext> CreateExecutor2EngineContext(int func_id, int executor_id, bool is_async, bool is_oneway,
+                                                         bool share_callable = false, bool share_callback = false);
 
 }  // namespace ksana_llm
