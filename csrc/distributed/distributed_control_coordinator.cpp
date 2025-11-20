@@ -82,6 +82,10 @@ Status DistributedControlCoordinator::SynchronizeCacheBlockNum(const std::vector
   return control_channel_->SynchronizeCacheBlockNum(block_nums, node_block_nums);
 }
 
+Status DistributedControlCoordinator::InitializeResultReporter() {
+  return control_channel_->InitializeResultReporter();
+}
+
 void DistributedControlCoordinator::Frozen() {
   if (control_channel_) {
     control_channel_->Frozen();

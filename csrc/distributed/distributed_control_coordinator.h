@@ -46,6 +46,9 @@ class DistributedControlCoordinator {
   Status SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id);
 #endif
 
+  // Create control channel used for result report.
+  Status InitializeResultReporter();
+
   // Stop to accept any new connection.
   void Frozen();
 

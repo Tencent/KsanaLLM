@@ -62,6 +62,11 @@ struct AddNodeRequest {
   std::size_t node_rank;
 };
 
+// add reporter, worker to master.
+struct AddReporterRequest {
+  std::size_t node_rank;
+};
+
 // for data channel communications.
 struct TcpDataRequest {
   size_t node_rank;

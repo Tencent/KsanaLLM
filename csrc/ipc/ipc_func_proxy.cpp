@@ -153,10 +153,11 @@ void IpcFuncProxy::SendIpcRequest(const IpcRequest* request, IpcContext* context
 
 void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* context) {
   std::shared_ptr<IpcProcessChannel> ipc_channel = nullptr;
+
+  int to_rank = (context->to_rank >= 0) ? context->to_rank : ipc_executor_id_;
   if (ipc_role_ == IpcRole::IPC_ROLE_ENGINE) {
     ipc_channel = ipc_channel_manager_->GetEngine2ExecutorChannel(context->from_rank);
   } else {
-    int to_rank = (context->to_rank >= 0) ? context->to_rank : ipc_executor_id_;
     ipc_channel = ipc_channel_manager_->GetExecutor2EngineChannel(to_rank);
   }
 
@@ -174,6 +175,9 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
   *size_ptr += sizeof(IpcContext);
   context_ptr->is_response = true;
 
+  // Reset to_rank to real, so the broadcast caller knows who reply it.
+  context_ptr->to_rank = to_rank;
+
   if (!ipc_channel->WriteAndUnlock()) {
     KLLM_LOG_WARNING << "SendIpcResponse error, channel stopped, break..";
     return;
@@ -181,8 +185,10 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
 }
 
 Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProcessChannel> ipc_channel) {
+  int current_rank = 0;
   if (ipc_role_ == IpcRole::IPC_ROLE_EXECUTOR) {
     SetDevice(ipc_executor_id_);
+    current_rank = ipc_executor_id_;
   }
 
   while (!stopped_) {
@@ -191,6 +197,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
       break;
     }
 
+    // The memory is shared by multiple executors, DO NOT modify anything here.
     size_t* size_ptr = reinterpret_cast<size_t*>(ipc_channel->GetReadPtr());
     IpcContext* context_ptr = reinterpret_cast<IpcContext*>(size_ptr + 1);
     void* data_ptr = reinterpret_cast<void*>(context_ptr + 1);
@@ -206,6 +213,8 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
 
       // This will change ipc_func_info.request state, so it is not thread-safe.
       ipc_func_info.request->Deserialize(data_ptr);
+      ipc_func_info.request->role = ipc_role_;
+      ipc_func_info.request->rank = current_rank;
       ipc_func_info.callable->Call(ipc_func_info.request.get(), ipc_func_info.response.get(), context_ptr);
 
       if (context_ptr->share_callable) {
@@ -227,6 +236,8 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
         }
 
         ipc_func_info.response->Deserialize(data_ptr);
+        ipc_func_info.response->role = ipc_role_;
+        ipc_func_info.response->rank = current_rank;
         ipc_func_info.callback->Call(ipc_func_info.response.get(), context_ptr);
 
         if (context_ptr->share_callback) {
@@ -237,6 +248,8 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
         // sync mode, weakup waiting caller.
         std::shared_ptr<IpcNotifier>& ipc_notifier = GetIpcNotifier(context_ptr->exec_seq);
         ipc_notifier->response->Deserialize(data_ptr);
+        ipc_notifier->response->role = ipc_role_;
+        ipc_notifier->response->rank = current_rank;
         NotifyWaitingIpcFunc(ipc_notifier);
       }
     }

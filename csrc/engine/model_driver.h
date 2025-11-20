@@ -40,6 +40,9 @@ class ModelDriver {
   // Build data communications between executors.
   Status ConnectDataChannels(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
 
+  // Create control channel used for result report.
+  Status InitializeResultReporter(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
+
   // Create block manager on executor process.
   Status CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config);
 

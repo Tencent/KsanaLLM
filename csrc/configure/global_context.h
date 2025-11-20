@@ -35,6 +35,9 @@ class GlobalContext {
   // Whether current node is distributed last worker.
   bool IsDistributedLastWorker() const;
 
+  // Whether current node is result reporter.
+  bool IsDistributedResultReporter() const;
+
   // Whether current node is standalone mode in Expert-Parallel.
   bool IsExpertParallelStandalone() const;
 

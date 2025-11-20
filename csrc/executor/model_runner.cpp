@@ -49,6 +49,10 @@ void ModelRunner::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> 
   executor_runtime_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool);
 }
 
+void ModelRunner::SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> sampling_output_pool) {
+  sampling_output_pool_ = sampling_output_pool;
+}
+
 Status ModelRunner::Start() {
   preprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePreprocess, this));
   execute_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleExecute, this));
@@ -191,7 +195,16 @@ Status ModelRunner::HandleResultReportProcess() {
       break;
     }
 
-    ipc_func_wrapper_->ReportSamplingOutput(sampling_output);
+    // Only device 0 need report sampling output.
+    if (context_->device->GetDeviceId() != 0) {
+      continue;
+    }
+
+    if (context_->global->IsStandalone()) {
+      ipc_func_wrapper_->ReportSamplingOutput(sampling_output);
+    } else if (context_->global->IsDistributedResultReporter()) {
+      sampling_output_pool_->PutToSendQueue(sampling_output.get());
+    }
   }
   return Status();
 }

@@ -18,9 +18,6 @@ namespace ksana_llm {
 
 enum IpcRole { IPC_ROLE_ENGINE, IPC_ROLE_EXECUTOR };
 
-// excutor to executo is not supported.
-enum IpcDirect { IPC_ENGINE_TO_EXECUTOR, IPC_EXECUTOR_TO_ENGINE };
-
 // The context for a ipc invocation.
 struct IpcContext {
   // The unique id for a ipc function.
@@ -55,6 +52,10 @@ class IpcRequest {
   virtual ~IpcRequest() {}
   virtual Status Serialize(void* ptr, size_t* bytes) const;
   virtual Status Deserialize(const void* ptr);
+
+  // Current rank and role.
+  int rank;
+  IpcRole role;
 };
 
 // ipc response.
@@ -63,6 +64,10 @@ class IpcResponse {
   virtual ~IpcResponse() {}
   virtual Status Serialize(void* ptr, size_t* bytes) const;
   virtual Status Deserialize(const void* ptr);
+
+  // Current rank and role.
+  int rank;
+  IpcRole role;
 };
 
 // ipc func define.

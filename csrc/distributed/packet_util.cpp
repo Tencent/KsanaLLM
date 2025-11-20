@@ -78,6 +78,13 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
       }
       break;
     }
+    case PacketType::CONTROL_REQ_ADD_REPORTER: {
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(AddReporterRequest)));
+      if (packet != nullptr) {
+        packet->size = sizeof(AddReporterRequest);
+      }
+      break;
+    }
     case PacketType::CONTROL_REQ_TCP_DATA: {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(TcpDataRequest)));
       if (packet != nullptr) {
@@ -142,6 +149,7 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
     case PacketType::CONTROL_RSP_SAMPLING_OUTPUT:
     case PacketType::CONTROL_RSP_LAYER:
     case PacketType::CONTROL_RSP_ADD_NODE:
+    case PacketType::CONTROL_RSP_ADD_REPORTER:
     case PacketType::CONTROL_REQ_SHUTDOWN:
     case PacketType::CONTROL_RSP_SHUTDOWN: {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet)));

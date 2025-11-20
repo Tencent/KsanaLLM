@@ -12,10 +12,12 @@ ModelDriver::ModelDriver(Channel<std::pair<Status, std::shared_ptr<Request>>>& r
                          std::shared_ptr<SamplingOutputPool> sampling_output_pool, std::shared_ptr<Context> context)
     : request_queue_(request_queue), context_(context) {
   schedule_output_pool_ = schedule_output_pool;
-  sampling_output_pool_ = sampling_output_pool;
-
   schedule_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
-  sampling_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<SamplingOutput>>>();
+
+  sampling_output_pool_ = sampling_output_pool;
+  if (sampling_output_pool_) {
+    sampling_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<SamplingOutput>>>();
+  }
 }
 
 void ModelDriver::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
@@ -75,6 +77,19 @@ Status ModelDriver::ConnectDataChannels(
   return Status();
 }
 
+Status ModelDriver::InitializeResultReporter(
+    std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator) {
+  Status status;
+  if (context_->global->IsDistributedLastWorker()) {
+    KLLM_LOG_INFO << "Start to initialize result reporter channel.";
+    status = ipc_func_wrapper_->ConnectResultReporterChannel();
+  }
+
+  distributed_control_coordinator->Barrier();
+  KLLM_LOG_INFO << "ModelDriver::InitializeResultReporter initialize result reporter channel finished.";
+  return status;
+}
+
 Status ModelDriver::CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config) {
   return ipc_func_wrapper_->BroadcastCreateBlockAllocatorManager(block_allocator_manager_config);
 }
@@ -94,7 +109,7 @@ Status ModelDriver::Start() {
     schedule_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleSchedule, this));
   }
 
-  if (!context_->global->IsDistributedWorker() || context_->global->IsDistributedLastWorker()) {
+  if (!context_->global->IsDistributedWorker()) {
     schedule_update_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleScheduleUpdate, this));
   }
 
@@ -118,7 +133,10 @@ Status ModelDriver::Stop() {
   terminated_.store(true);
 
   schedule_output_queue_->Stop();
-  sampling_output_queue_->Stop();
+
+  if (sampling_output_queue_) {
+    sampling_output_queue_->Stop();
+  }
 
   if (request_recv_thread_) {
     request_recv_thread_->join();
@@ -208,6 +226,10 @@ Status ModelDriver::HandleScheduleUpdate() {
   // set attributes of recv function.
   ipc_func_wrapper_->SetSamplingOutputRecvQueue(sampling_output_queue_);
 
+  if (sampling_output_queue_ == nullptr) {
+    throw std::runtime_error("HandleScheduleUpdate error, sampling_output_queue is nullptr.");
+  }
+
   while (!terminated_.load()) {
     std::shared_ptr<SamplingOutput> sampling_output = sampling_output_queue_->Get();
     if (!sampling_output) {
@@ -218,10 +240,6 @@ Status ModelDriver::HandleScheduleUpdate() {
     if (!context_->global->IsDistributedWorker()) {
       KLLM_LOG_INFO << "ModelRunner::HandleScheduleUpdate, update sampling output from executors.";
       batch_scheduler_->UpdateSamplingOutput(sampling_output);
-    } else if (context_->global->IsDistributedLastWorker()) {
-      KLLM_LOG_INFO << "ModelRunner::HandleScheduleUpdate, report sampling output to master, size:"
-                    << sampling_output->sampling_result.size();
-      sampling_output_pool_->PutToSendQueue(sampling_output.get());
     }
   }
   return Status();

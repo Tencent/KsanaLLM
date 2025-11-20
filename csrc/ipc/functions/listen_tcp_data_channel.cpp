@@ -58,7 +58,7 @@ Status ListenTcpDataChannelCallback::Call(const IpcResponse* response, IpcContex
     status = rsp->status;
   }
 
-  int executor_id = context->from_rank;
+  int executor_id = context->to_rank;
   if (executor_host_ports.size() <= executor_id) {
     KLLM_LOG_ERROR << "Listen tcp data channel error, wrong executor id: " << executor_id;
     status = Status(RET_RUNTIME_FAILED, fmt::format("Wrong executor_id {}.", executor_id));

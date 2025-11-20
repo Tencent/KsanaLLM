@@ -8,6 +8,7 @@
 
 #include "configure/context.h"
 #include "configure/environment.h"
+#include "distributed/distributed_control_coordinator.h"
 #include "distributed/distributed_data_coordinator.h"
 #include "executor/model_runner.h"
 #include "ipc/ipc_func_utils.h"
@@ -53,6 +54,10 @@ class InferenceExecutor {
 
   // Used for pipeline mode.
   std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator_ = nullptr;
+
+  // Used for report result to master.
+  std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator_ = nullptr;
+  std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
 
   // manage hidden_unit_buffer, for both standalone and distributed mode.
   std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;

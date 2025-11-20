@@ -27,6 +27,7 @@ class ModelRunner {
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
+  void SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> sampling_output_pool);
 
   // Start runner, all worker threads should be ready.
   Status Start();
@@ -75,6 +76,8 @@ class ModelRunner {
   // Read sampling output and report to engine process.
   std::unique_ptr<std::thread> result_report_thread_ = nullptr;
   std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;
+
+  std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;
 
   std::atomic<bool> terminated_ = false;
 };

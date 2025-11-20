@@ -56,6 +56,8 @@ bool GlobalContext::IsDistributedWorker() const { return is_distributed_worker_;
 
 bool GlobalContext::IsDistributedLastWorker() const { return is_distributed_last_worker_; }
 
+bool GlobalContext::IsDistributedResultReporter() const { return is_distributed_last_worker_; }
+
 bool GlobalContext::IsExpertParallelStandalone() const { return is_expert_standalone_; }
 
 bool GlobalContext::IsExpertParallelChief() const { return is_expert_chief_; }

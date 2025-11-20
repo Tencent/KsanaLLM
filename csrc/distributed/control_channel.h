@@ -72,6 +72,9 @@ class ControlChannel {
   // output: [device_block_num, host_block_num]
   Status SynchronizeCacheBlockNum(const std::vector<size_t>& block_nums, std::vector<size_t>& node_block_nums);
 
+  // Create control channel used for result report.
+  Status InitializeResultReporter();
+
   // Shutdown the pipeline cluster.
   virtual Status ShutdownCluster();
 
@@ -86,6 +89,10 @@ class ControlChannel {
   // Add node.
   virtual Status ProcessAddNodeRequest(NodeInfo* node_info, Packet* req_packet);
   virtual Status ProcessAddNodeResponse(NodeInfo* node_info, Packet* rsp_packet);
+
+  // Add reporter.
+  virtual Status ProcessAddReporterRequest(NodeInfo* node_info, Packet* req_packet);
+  virtual Status ProcessAddReporterResponse(NodeInfo* node_info, Packet* rsp_packet);
 
   // tcp data
   virtual Status ProcessTcpDataRequest(NodeInfo* node_info, Packet* req_packet);
@@ -170,6 +177,7 @@ class ControlChannel {
   bool tcp_data_allocated_ = false;
   bool nccl_data_allocated_ = false;
   bool block_num_synchronized_ = false;
+  bool reporter_initialized_ = false;
 
   // The barrier clocks that has checked by master.
   std::unordered_set<int> barrier_rsp_clocks_;
@@ -184,6 +192,7 @@ class ControlChannel {
   std::condition_variable nccl_data_cv_;
   std::condition_variable layer_allocation_cv_;
   std::condition_variable block_num_cv_;
+  std::condition_variable reporter_cv_;
 
   // rank to nodes and vice versa.
   std::unordered_map<int, NodeInfo> rank_nodes_;

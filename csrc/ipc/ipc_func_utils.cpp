@@ -20,7 +20,9 @@ void SetIpcContext(std::shared_ptr<IpcContext> context, int func_id, bool is_asy
 std::shared_ptr<IpcContext> CreateBroadcastContext(int func_id, bool is_async, bool is_oneway,
                                                    bool share_callable /* = false*/, bool share_callback /* = false*/) {
   std::shared_ptr<IpcContext> context = std::make_shared<IpcContext>();
-  SetIpcContext(context, func_id, is_async, is_oneway, share_callable, share_callback);
+
+  // For share callable if in broadcast mode.
+  SetIpcContext(context, func_id, is_async, is_oneway, true, share_callback);
   context->from_rank = 0;
   context->to_rank = -1;
 

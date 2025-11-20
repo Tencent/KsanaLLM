@@ -118,6 +118,15 @@ Status InferenceExecutor::Initialize() {
 #endif
     }
 
+    // Initialize result report, on executor 0 of last worker only.
+    if (context_->global->IsDistributedResultReporter() && context_->device->GetDeviceId() == 0) {
+      sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
+      distributed_control_coordinator_ =
+          std::make_shared<DistributedControlCoordinator>(GetPacketObject, nullptr, sampling_output_pool_, context_);
+      ipc_func_wrapper_->SetReporterDistributedControlCoordinator(distributed_control_coordinator_);
+      model_runner_->SetSamplingOutputPool(sampling_output_pool_);
+    }
+
     KLLM_LOG_INFO << "InferenceExecutor::Initialize distributed mode, initialize data coordinator succeed.";
   } else {
     KLLM_LOG_INFO << "InferenceExecutor::Initialize standalone mode, skip distributed coordinator.";

@@ -42,7 +42,9 @@ InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Reque
 #endif
 
   schedule_output_pool_ = std::make_shared<ScheduleOutputPool>();
-  sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
+  if (!context_->global->IsDistributedWorker()) {
+    sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
+  }
 
   model_driver_ = std::make_shared<ModelDriver>(request_queue_, schedule_output_pool_, sampling_output_pool_, context_);
 }
@@ -121,9 +123,13 @@ Status InferenceEngine::Initialize() {
 
   // Build data communications between executors.
   if (!context_->global->IsStandalone()) {
-    KLLM_LOG_INFO << "InferenceEngine start connect data channels..";
+    KLLM_LOG_INFO << "InferenceEngine start connect data channels.";
     STATUS_CHECK_RETURN(model_driver_->ConnectDataChannels(distributed_control_coordinator_));
     KLLM_LOG_INFO << "InferenceEngine connect data channels finished.";
+
+    KLLM_LOG_INFO << "InferenceEngine start connect result reporter channel.";
+    STATUS_CHECK_RETURN(model_driver_->InitializeResultReporter(distributed_control_coordinator_));
+    KLLM_LOG_INFO << "InferenceEngine connect result reporter channel finished.";
   }
 
   // Load weight.

@@ -41,22 +41,30 @@ ControlChannel::ControlChannel(PacketCreationFunc packet_creation_fn,
   if (!context_->global->IsStandalone()) {
     raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
 
-    schedule_output_pool_ = schedule_output_pool;
-    sampling_output_pool_ = sampling_output_pool;
-
     // Start assisant threads.
     heartbeat_thread_ = std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessHeartbeatLoop, this));
-    send_schedule_output_thread_ =
-        std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendScheduleOutputLoop, this));
-    send_sampling_output_thread_ =
-        std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendSamplingOutputLoop, this));
+
+    schedule_output_pool_ = schedule_output_pool;
+    if (schedule_output_pool_) {
+      send_schedule_output_thread_ =
+          std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendScheduleOutputLoop, this));
+    }
+
+    sampling_output_pool_ = sampling_output_pool;
+    if (sampling_output_pool_) {
+      send_sampling_output_thread_ =
+          std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessSendSamplingOutputLoop, this));
+    }
   }
 }
 
 ControlChannel::~ControlChannel() {
   if (!context_->global->IsStandalone()) {
     terminated_ = true;
-    schedule_output_pool_->Stop();
+
+    if (schedule_output_pool_) {
+      schedule_output_pool_->Stop();
+    }
 
     if (heartbeat_thread_) {
       heartbeat_thread_->join();
@@ -65,6 +73,7 @@ ControlChannel::~ControlChannel() {
     if (send_schedule_output_thread_) {
       send_schedule_output_thread_->join();
     }
+
     if (send_sampling_output_thread_) {
       send_sampling_output_thread_->join();
     }
@@ -228,6 +237,37 @@ Status ControlChannel::ProcessAddNodeRequest(NodeInfo* node_info, Packet* req_pa
 }
 
 Status ControlChannel::ProcessAddNodeResponse(NodeInfo* node_info, Packet* rsp_packet) {
+  free(rsp_packet);
+  return Status();
+}
+
+Status ControlChannel::ProcessAddReporterRequest(NodeInfo* node_info, Packet* req_packet) {
+  Packet* rsp_packet = GetPacketObject(PacketType::CONTROL_RSP_ADD_REPORTER, 0);
+  if (rsp_packet == nullptr) {
+    throw std::runtime_error("ControlChannel::ProcessAddReporterRequest allocate memory error.");
+  }
+
+  Status status = raw_socket_->Send(*node_info, rsp_packet);
+  free(rsp_packet);
+
+  if (!status.OK()) {
+    KLLM_LOG_ERROR << "ControlChannel process the add reporter reqeust error, send packet failed, info:"
+                   << status.GetMessage();
+  }
+
+  std::unique_lock<std::mutex> lock(mutex_);
+  reporter_initialized_ = true;
+  reporter_cv_.notify_all();
+
+  free(req_packet);
+  return status;
+}
+
+Status ControlChannel::ProcessAddReporterResponse(NodeInfo* node_info, Packet* rsp_packet) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  reporter_initialized_ = true;
+  reporter_cv_.notify_all();
+
   free(rsp_packet);
   return Status();
 }
@@ -452,6 +492,10 @@ Status ControlChannel::ProcessBlockNumResponse(NodeInfo* node_info, Packet* rsp_
 }
 
 Status ControlChannel::ProcessScheduleRequest(NodeInfo* node_info, Packet* req_packet) {
+  if (schedule_output_pool_ == nullptr) {
+    throw std::runtime_error("ProcessScheduleRequest error, the schedule_output_pool is nullptr.");
+  }
+
   ScheduleOutput* schedule_output = schedule_output_pool_->GetScheduleOutput();
   if (schedule_output == nullptr) {
     return Status(RET_SERVICE_TERMINATED);
@@ -470,6 +514,10 @@ Status ControlChannel::ProcessScheduleResponse(NodeInfo* node_info, Packet* rsp_
 }
 
 Status ControlChannel::ProcessSamplingOutputRequest(NodeInfo* node_info, Packet* req_packet) {
+  if (sampling_output_pool_ == nullptr) {
+    throw std::runtime_error("ProcessSamplingOutputRequest error, the sampling_output_pool is nullptr.");
+  }
+
   SamplingOutput* sampling_output = sampling_output_pool_->GetSamplingOutput();
   if (sampling_output == nullptr) {
     return Status(RET_SERVICE_TERMINATED);
@@ -923,6 +971,44 @@ Status ControlChannel::SynchronizeCacheBlockNum(const std::vector<size_t>& block
   return Status();
 }
 
+Status ControlChannel::InitializeResultReporter() {
+  if (context_->global->IsDistributedMaster()) {
+    // For master, wait util reporter connected.
+    std::unique_lock<std::mutex> lock(mutex_);
+    reporter_cv_.wait(lock, [this]() -> bool { return reporter_initialized_; });
+  } else if (context_->global->IsDistributedResultReporter() && !context_->global->IsEngine()) {
+    // For reporter, connect to master and wait until response arrived.
+    Status status = Connect();
+    if (!status.OK()) {
+      throw std::runtime_error("ControlChannel::InitializeResultReporter connect master error.");
+    }
+
+    Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_ADD_REPORTER, 0);
+    if (req_packet == nullptr) {
+      throw std::runtime_error("ControlChannel::InitializeResultReporter allocate memory error.");
+    }
+
+    AddReporterRequest* add_reporter_req = reinterpret_cast<AddReporterRequest*>(req_packet->body);
+    add_reporter_req->node_rank = context_->global->GetWorldSize();
+
+    KLLM_LOG_INFO << "ControlChannel add reporter " << add_reporter_req->node_rank;
+    status = raw_socket_->Send({master_host_, master_port_}, req_packet);
+    free(req_packet);
+
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "ControlChannel add reporter error, send packet failed, info:" << status.GetMessage();
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    reporter_cv_.wait(lock, [this]() -> bool { return reporter_initialized_; });
+
+    return status;
+  }
+
+  // For any other node, return directly.
+  return Status();
+}
+
 Status ControlChannel::ShutdownCluster() {
   // Only master can call shutdown.
   if (node_rank_ == 0) {
@@ -960,6 +1046,9 @@ Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packe
   switch (packet->type) {
     case PacketType::CONTROL_REQ_ADD_NODE: {
       return ProcessAddNodeRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_REQ_ADD_REPORTER: {
+      return ProcessAddReporterRequest(node_info, packet);
     }
     case PacketType::CONTROL_REQ_TCP_DATA: {
       return ProcessTcpDataRequest(node_info, packet);
@@ -1009,6 +1098,9 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
   switch (packet->type) {
     case PacketType::CONTROL_RSP_ADD_NODE: {
       return ProcessAddNodeResponse(node_info, packet);
+    }
+    case PacketType::CONTROL_RSP_ADD_REPORTER: {
+      return ProcessAddReporterResponse(node_info, packet);
     }
     case PacketType::CONTROL_RSP_TCP_DATA: {
       return ProcessTcpDataResponse(node_info, packet);

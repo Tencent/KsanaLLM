@@ -4,6 +4,7 @@
 #pragma once
 
 #include "distributed/control_message.h"
+#include "distributed/distributed_control_coordinator.h"
 #include "distributed/distributed_data_coordinator.h"
 #include "ipc/ipc_func_proxy.h"
 #include "ipc/ipc_func_types.h"
@@ -32,10 +33,15 @@ class IpcFuncWrapper {
   void SetTcpDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
   Status ListenTcpDataChannel(std::vector<HostPort>& executor_host_ports);
   Status ConnectTcpDataChannel(const std::vector<HostPort>& executor_downstream_host_ports);
+
 #ifdef ENABLE_CUDA
   void SetNcclDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
   Status ConnectNcclDataChannel(ncclUniqueId nccl_unique_id);
 #endif
+
+  void SetReporterDistributedControlCoordinator(
+      std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
+  Status ConnectResultReporterChannel();
 
   // Engine to executor, blocking.
   Status BroadcastLoadWeight();
