@@ -9,7 +9,7 @@
 
 #include "configure/schedule_config_parser.h"
 #include "device/device_utils.h"
-#include "ipc/ipc_process_watchdog.h"
+#include "ipc/core/ipc_process_watchdog.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
@@ -72,7 +72,7 @@ Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config) {
   MonitorChildren();
 
   // Wait until all ipc executors are ready.
-  ipc_func_wrapper_->WaitAllIpcExecutorsReady();
+  ipc_func_wrapper_->WaitAllExecutorsReady();
 
   // Start engine service.
   inference_service_ = std::make_shared<InferenceService>(endpoint_config_, env_, context_);
@@ -94,7 +94,7 @@ Status InferenceSupervisor::InitExecutor() {
   inference_executor_->Start();
 
   // Mark current executor as ready.
-  ipc_func_wrapper_->AddIpcExcutorToEngine();
+  ipc_func_wrapper_->AddExcutor();
 
   // Never return.
   inference_executor_->BlockingForever();

@@ -5,7 +5,7 @@
 #include "runtime/sampling_output.h"
 
 #include "distributed/packet_util.h"
-#include "ipc/ipc_func_serialization.h"
+#include "ipc/core/ipc_func_serialization.h"
 
 namespace ksana_llm {
 
@@ -40,29 +40,26 @@ size_t SamplingOutputParser::GetSerializedSize(const SamplingOutput* sampling_ou
   return 64 * 1024 * 1024;
 }
 
-SamplingOutput* SamplingOutputPool::GetSamplingOutput() {
-  if (sampling_output_free_buffers_.Empty()) {
+SamplingOutput* SamplingOutputPool::GetFreeSamplingOutput() {
+  if (free_queue_.Empty()) {
     SamplingOutput* sampling_output = new SamplingOutput();
     return sampling_output;
   }
 
-  return sampling_output_free_buffers_.Get();
+  return free_queue_.Get();
 }
 
 Status SamplingOutputPool::FreeSamplingOutput(SamplingOutput* sampling_output) {
-  sampling_output_free_buffers_.Put(sampling_output);
+  free_queue_.Put(sampling_output);
 
   return Status();
 }
 
-Status SamplingOutputPool::PutToRecvQueue(SamplingOutput* sampling_output) {
-  sampling_output_recv_buffers_.Put(sampling_output);
-  return Status();
-}
+void SamplingOutputPool::PutRecvSamplingOutput(SamplingOutput* sampling_output) { recv_queue_.Put(sampling_output); }
 
-SamplingOutput* SamplingOutputPool::GetFromRecvQueue() { return sampling_output_recv_buffers_.Get(); }
+SamplingOutput* SamplingOutputPool::GetRecvSamplingOutput() { return recv_queue_.Get(); }
 
-Status SamplingOutputPool::PutToSendQueue(SamplingOutput* sampling_output) {
+void SamplingOutputPool::PutSendSamplingOutput(SamplingOutput* sampling_output) {
   size_t sampling_output_size = SamplingOutputParser::GetSerializedSize(sampling_output);
 
   Packet* packet = GetRawPacket(sampling_output_size);
@@ -75,16 +72,15 @@ Status SamplingOutputPool::PutToSendQueue(SamplingOutput* sampling_output) {
   SamplingOutputParser::SerializeSamplingOutput(sampling_output, packet->body, &serialized_bytes);
   packet->size = serialized_bytes;
 
-  sampling_output_send_buffers_.Put(packet);
-  return Status();
+  serialized_send_queue_.Put(packet);
 }
 
-Packet* SamplingOutputPool::GetFromSendQueue() { return sampling_output_send_buffers_.Get(); }
+Packet* SamplingOutputPool::GetSendSerializedPacket() { return serialized_send_queue_.Get(); }
 
 Status SamplingOutputPool::Stop() {
-  sampling_output_free_buffers_.Stop();
-  sampling_output_send_buffers_.Stop();
-  sampling_output_recv_buffers_.Stop();
+  free_queue_.Stop();
+  serialized_send_queue_.Stop();
+  recv_queue_.Stop();
 
   return Status();
 }

@@ -4,7 +4,7 @@
 #include "runtime/schedule_output.h"
 
 #include "distributed/packet_util.h"
-#include "ipc/ipc_func_serialization.h"
+#include "ipc/core/ipc_func_serialization.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
@@ -535,30 +535,23 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   return Status();
 }
 
-ScheduleOutput* ScheduleOutputPool::GetScheduleOutput() {
-  if (schedule_output_free_buffers_.Empty()) {
+ScheduleOutput* ScheduleOutputPool::GetFreeScheduleOutput() {
+  if (free_queue_.Empty()) {
     ScheduleOutput* schedule_output = new ScheduleOutput();
     return schedule_output;
   }
 
-  return schedule_output_free_buffers_.Get();
+  return free_queue_.Get();
 }
 
 Status ScheduleOutputPool::FreeScheduleOutput(ScheduleOutput* schedule_output) {
   schedule_output->Clear();
-  schedule_output_free_buffers_.Put(schedule_output);
+  free_queue_.Put(schedule_output);
 
   return Status();
 }
 
-Status ScheduleOutputPool::PutToRecvQueue(ScheduleOutput* schedule_output) {
-  schedule_output_recv_buffers_.Put(schedule_output);
-  return Status();
-}
-
-ScheduleOutput* ScheduleOutputPool::GetFromRecvQueue() { return schedule_output_recv_buffers_.Get(); }
-
-Status ScheduleOutputPool::PutToSendQueue(ScheduleOutput* schedule_output) {
+void ScheduleOutputPool::PutSendScheduleOutput(ScheduleOutput* schedule_output) {
   size_t schedule_output_size = ScheduleOutputParser::GetSerializedSize(schedule_output);
 
   Packet* packet = GetRawPacket(schedule_output_size);
@@ -571,16 +564,20 @@ Status ScheduleOutputPool::PutToSendQueue(ScheduleOutput* schedule_output) {
   ScheduleOutputParser::SerializeScheduleOutput(schedule_output, packet->body, &serialized_bytes);
   packet->size = serialized_bytes;
 
-  schedule_output_send_buffers_.Put(packet);
-  return Status();
+  serialized_send_queue_.Put(packet);
 }
 
-Packet* ScheduleOutputPool::GetFromSendQueue() { return schedule_output_send_buffers_.Get(); }
+Packet* ScheduleOutputPool::GetSendSerializedPacket() { return serialized_send_queue_.Get(); }
+
+void ScheduleOutputPool::PutRecvSerializedPacket(Packet* packet) { serialized_recv_queue_.Put(packet); }
+
+Packet* ScheduleOutputPool::GetRecvSerializedPacket() { return serialized_recv_queue_.Get(); }
 
 Status ScheduleOutputPool::Stop() {
-  schedule_output_free_buffers_.Stop();
-  schedule_output_send_buffers_.Stop();
-  schedule_output_recv_buffers_.Stop();
+  free_queue_.Stop();
+
+  serialized_send_queue_.Stop();
+  serialized_recv_queue_.Stop();
 
   return Status();
 }

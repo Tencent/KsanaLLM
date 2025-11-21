@@ -26,12 +26,12 @@ void ModelDriver::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wra
 
 Status ModelDriver::InitDeviceCommuniction() { return ipc_func_wrapper_->InitDeviceCommuniction(); }
 
-Status ModelDriver::LoadWeight() { return ipc_func_wrapper_->BroadcastLoadWeight(); }
+Status ModelDriver::LoadWeight() { return ipc_func_wrapper_->LoadWeight(); }
 
-Status ModelDriver::LoadModel() { return ipc_func_wrapper_->BroadcastLoadModel(); }
+Status ModelDriver::LoadModel() { return ipc_func_wrapper_->LoadModel(); }
 
 Status ModelDriver::ResetPipelineConfig(const PipelineConfig& pipeline_config) {
-  return ipc_func_wrapper_->BroadcastResetPipelineConfig(pipeline_config);
+  return ipc_func_wrapper_->ResetPipelineConfig(pipeline_config);
 }
 
 Status ModelDriver::ConnectDataChannels(
@@ -91,10 +91,10 @@ Status ModelDriver::InitializeResultReporter(
 }
 
 Status ModelDriver::CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config) {
-  return ipc_func_wrapper_->BroadcastCreateBlockAllocatorManager(block_allocator_manager_config);
+  return ipc_func_wrapper_->CreateBlockAllocatorManager(block_allocator_manager_config);
 }
 
-Status ModelDriver::CreateExecutorRuntime() { return ipc_func_wrapper_->BroadcastCreateExecutorRuntime(); }
+Status ModelDriver::CreateExecutorRuntime() { return ipc_func_wrapper_->CreateExecutorRuntime(); }
 
 void ModelDriver::SetBatchScheduler(std::shared_ptr<BatchScheduler> batch_scheduler) {
   if (!batch_scheduler) {
@@ -174,7 +174,6 @@ Status ModelDriver::HandleRequestRecv() {
 
     std::shared_ptr<Request> req = req_pair.second;
     if (req) {
-      KLLM_LOG_INFO << "ModelDriver::HandleRequestRecv, enqueue req to batch scheduler.";
       batch_scheduler_->Enqueue(req);
     }
   }
@@ -194,13 +193,9 @@ Status ModelDriver::HandleSchedule() {
     schedule_output->multi_batch_id = 0;
 
     if (schedule_output) {
-      KLLM_LOG_INFO << "ModelDriver::HandleSchedule, put schedule_output to executors, running_queue:"
-                    << schedule_output->running_reqs.size() << ", multi_batch_id:" << schedule_output->multi_batch_id;
       schedule_output_queue_->Put(schedule_output);
-
       if (context_->global->IsDistributedMaster()) {
-        KLLM_LOG_INFO << "ModelDriver::HandleSchedule, send schedule_output to workers.";
-        schedule_output_pool_->PutToSendQueue(schedule_output.get());
+        schedule_output_pool_->PutSendScheduleOutput(schedule_output.get());
       }
     }
   }
@@ -215,9 +210,7 @@ Status ModelDriver::HandleScheduleOutputSend() {
       break;
     }
 
-    KLLM_LOG_INFO << "ModelDriver::HandleScheduleOutputSend, broadcast schedule_output to executors, multi_batch_id:"
-                  << schedule_output->multi_batch_id;
-    ipc_func_wrapper_->BroadcastScheduleOutput(schedule_output);
+    ipc_func_wrapper_->DispatchScheduleOutput(schedule_output);
   }
   return Status();
 }
@@ -238,7 +231,6 @@ Status ModelDriver::HandleScheduleUpdate() {
     }
 
     if (!context_->global->IsDistributedWorker()) {
-      KLLM_LOG_INFO << "ModelRunner::HandleScheduleUpdate, update sampling output from executors.";
       batch_scheduler_->UpdateSamplingOutput(sampling_output);
     }
   }
@@ -251,19 +243,16 @@ Status ModelDriver::HandleDistributedScheduleOutput() {
   }
 
   while (!terminated_.load()) {
-    KLLM_LOG_MAIN << "Wait schedule_output from master node.";
-    ScheduleOutput* schedule_output = schedule_output_pool_->GetFromRecvQueue();
-    if (!schedule_output) {
+    Packet* serialized_packet = schedule_output_pool_->GetRecvSerializedPacket();
+    if (!serialized_packet) {
       KLLM_LOG_INFO << "HandleDistributedScheduleOutput stopped.";
       break;
     }
 
-    auto nop_deleter = [](ScheduleOutput* p) {};
-    std::shared_ptr<ScheduleOutput> shared_schedule_output(schedule_output, nop_deleter);
+    ipc_func_wrapper_->DispatchScheduleOutput(serialized_packet);
 
-    KLLM_LOG_INFO << "ModelDriver::HandleDistributedScheduleOutput, put schedule_output to executors, running_queue:"
-                  << schedule_output->executor_running_reqs.size();
-    schedule_output_queue_->Put(shared_schedule_output);
+    // DO NOT forget this.
+    free(serialized_packet);
   }
 
   return Status();
@@ -275,8 +264,7 @@ Status ModelDriver::HandleDistributedSamplingOutput() {
   }
 
   while (!terminated_.load()) {
-    KLLM_LOG_MAIN << "Wait sampling_output from tail node.";
-    SamplingOutput* sampling_output = sampling_output_pool_->GetFromRecvQueue();
+    SamplingOutput* sampling_output = sampling_output_pool_->GetRecvSamplingOutput();
     if (!sampling_output) {
       KLLM_LOG_INFO << "HandleDistributedSamplingOutput stopped.";
       break;
@@ -284,8 +272,6 @@ Status ModelDriver::HandleDistributedSamplingOutput() {
 
     auto nop_deleter = [](SamplingOutput* p) {};
     std::shared_ptr<SamplingOutput> shared_sampling_output(sampling_output, nop_deleter);
-
-    KLLM_LOG_INFO << "ModelDriver::HandleDistributedSamplingOutput, put sampling_output to schedule update queue.";
     sampling_output_queue_->Put(shared_sampling_output);
   }
 

@@ -19,7 +19,7 @@ struct BatchState {
                       std::shared_ptr<ScheduleOutputPool> schedule_output_pool)
       : multi_batch_id_(multi_batch_id), batch_scheduler_config_(batch_scheduler_config) {
     schedule_output_pool_ = schedule_output_pool;
-    schedule_output = schedule_output_pool_->GetScheduleOutput();
+    schedule_output = schedule_output_pool_->GetFreeScheduleOutput();
 
     schedule_output->running_reqs.reserve(batch_scheduler_config_.max_batch_size);
   }

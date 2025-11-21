@@ -203,7 +203,7 @@ Status ModelRunner::HandleResultReportProcess() {
     if (context_->global->IsStandalone()) {
       ipc_func_wrapper_->ReportSamplingOutput(sampling_output);
     } else if (context_->global->IsDistributedResultReporter()) {
-      sampling_output_pool_->PutToSendQueue(sampling_output.get());
+      sampling_output_pool_->PutSendSamplingOutput(sampling_output.get());
     }
   }
   return Status();

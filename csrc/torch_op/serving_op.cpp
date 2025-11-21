@@ -60,27 +60,15 @@ ServingOp::~ServingOp() {
   SetServiceLifetimeManager(nullptr);
 }
 
-void ServingOp::InitIpc() {
-  KLLM_LOG_INFO << "ServingOp::InitIpc, initialize ipc resource, is_engine:" << is_engine_
-                << ", executor_id:" << executor_id_;
-  inference_supervisor_->InitIpc();
-  KLLM_LOG_INFO << "Initialize ipc resource finished.";
-}
+void ServingOp::InitIpc() { inference_supervisor_->InitIpc(); }
 
-void ServingOp::InitServing() {
-  KLLM_LOG_INFO << "ServingOp::InitServing, pid:" << getpid() << ", config file: " << config_file_;
-
-  STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_));
-}
+void ServingOp::InitServing() { STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_)); }
 
 void ServingOp::StartExecutor() {
   int device_id;
   int device_num;
   GetDevice(&device_id);
   GetDeviceCount(&device_num);
-  KLLM_LOG_INFO << "ServingOp::StartExecutor, pid:" << getpid() << ", config file: " << config_file_
-                << ", executor id: " << executor_id_ << ", device num: " << device_num
-                << ", current device: " << device_id;
 
   STATUS_CHECK_FAILURE(inference_supervisor_->InitExecutor());
 }
@@ -88,7 +76,6 @@ void ServingOp::StartExecutor() {
 Status ServingOp::Generate(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                            const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,
                            ksana_llm::KsanaPythonOutput &ksana_python_output) {
-  KLLM_LOG_DEBUG << "ServingOp::Generate invoked.";
   STATUS_CHECK_AND_REPORT(
       inference_supervisor_->GetService()->Handle(ksana_python_input, req_ctx, ksana_python_output));
 }
@@ -96,7 +83,6 @@ Status ServingOp::Generate(const std::shared_ptr<KsanaPythonInput> &ksana_python
 Status ServingOp::GenerateStreaming(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                                     const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,
                                     std::shared_ptr<StreamingIterator> &streaming_iterator) {
-  KLLM_LOG_DEBUG << "ServingOp::GenerateStreaming invoked.";
   STATUS_CHECK_AND_REPORT(
       inference_supervisor_->GetService()->HandleStreaming(ksana_python_input, req_ctx, streaming_iterator));
 }
@@ -104,7 +90,6 @@ Status ServingOp::GenerateStreaming(const std::shared_ptr<KsanaPythonInput> &ksa
 Status ServingOp::Forward(const std::string &request_bytes,
                           const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,
                           std::string &response_bytes) {
-  KLLM_LOG_DEBUG << "ServingOp::Forward invoked.";
   STATUS_CHECK_AND_REPORT(inference_supervisor_->GetService()->HandleForward(request_bytes, req_ctx, response_bytes));
 }
 

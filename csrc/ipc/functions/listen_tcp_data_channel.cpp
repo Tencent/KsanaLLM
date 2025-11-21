@@ -4,7 +4,7 @@
 
 #include "ipc/functions/listen_tcp_data_channel.h"
 
-#include "ipc/ipc_func_serialization.h"
+#include "ipc/core/ipc_func_serialization.h"
 #include "utils/logger.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
@@ -42,7 +42,6 @@ Status ListenTcpDataChannelCallable::Call(const IpcRequest* request, IpcResponse
   uint16_t port;
   std::string host;
   distributed_data_coordinator_->Listen(host, port);
-  KLLM_LOG_INFO << "ListenTcpDataChannelCallable listen data on " << host << ":" << port;
 
   ListenTcpDataChannelResponse* rsp = reinterpret_cast<ListenTcpDataChannelResponse*>(response);
   rsp->executor_host_port.port = port;
@@ -54,14 +53,13 @@ Status ListenTcpDataChannelCallable::Call(const IpcRequest* request, IpcResponse
 Status ListenTcpDataChannelCallback::Call(const IpcResponse* response, IpcContext* context) {
   const ListenTcpDataChannelResponse* rsp = reinterpret_cast<const ListenTcpDataChannelResponse*>(response);
   if (!rsp->status.OK()) {
-    KLLM_LOG_ERROR << "Listen tcp data channel failed, info: " << rsp->status.GetMessage();
+    KLLM_LOG_ERROR << "Listen tcp data channel error: " << rsp->status.GetMessage();
     status = rsp->status;
   }
 
   int executor_id = context->to_rank;
   if (executor_host_ports.size() <= executor_id) {
-    KLLM_LOG_ERROR << "Listen tcp data channel error, wrong executor id: " << executor_id;
-    status = Status(RET_RUNTIME_FAILED, fmt::format("Wrong executor_id {}.", executor_id));
+    status = Status(RET_RUNTIME_FAILED, fmt::format("Invalid executor_id {}.", executor_id));
   } else {
     executor_host_ports[executor_id] = rsp->executor_host_port;
   }

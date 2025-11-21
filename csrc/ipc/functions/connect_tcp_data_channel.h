@@ -5,8 +5,8 @@
 
 #include "configure/environment.h"
 #include "distributed/distributed_data_coordinator.h"
-#include "ipc/ipc_func_types.h"
-#include "ipc/ipc_func_utils.h"
+#include "ipc/core/ipc_func_types.h"
+#include "ipc/core/ipc_func_utils.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {

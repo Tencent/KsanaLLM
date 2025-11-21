@@ -145,14 +145,8 @@ Status ModelInstance::Forward(size_t multi_batch_id, std::shared_ptr<BaseWeight>
   return model_instance_->Forward(multi_batch_id, weight, forward_reqs, hidden_unit, run_mode);
 }
 
-Status ModelInstance::AllocResources(size_t multi_batch_id) {
-  std::vector<Status> results;
-  return model_instance_->AllocResources(multi_batch_id);
-}
+Status ModelInstance::AllocResources(size_t multi_batch_id) { return model_instance_->AllocResources(multi_batch_id); }
 
-Status ModelInstance::FreeResources(size_t multi_batch_id) {
-  std::vector<Status> results;
-  return model_instance_->FreeResources(multi_batch_id);
-}
+Status ModelInstance::FreeResources(size_t multi_batch_id) { return model_instance_->FreeResources(multi_batch_id); }
 
 }  // namespace ksana_llm

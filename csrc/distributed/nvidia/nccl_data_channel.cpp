@@ -15,38 +15,9 @@
 
 namespace ksana_llm {
 
-NcclDataChannel::NcclDataChannel(std::shared_ptr<Context> context) {
-  context_ = context;
+NcclDataChannel::NcclDataChannel(std::shared_ptr<Context> context) { context_ = context; }
 
-  // keep send and recv in order to have better performance.
-  if (!context_->global->IsDistributedWorker()) {
-    KLLM_LOG_INFO << "init for master";
-    last_recv_done_waiter_ = std::unique_ptr<Waiter>(new Waiter(0));
-  } else {
-    KLLM_LOG_INFO << "init for worker";
-    last_recv_done_waiter_ = std::unique_ptr<Waiter>(new Waiter(1));
-  }
-
-  KLLM_LOG_COMMUNICATION << "NcclDataChannel() succeed \n";
-}
-
-NcclDataChannel::~NcclDataChannel() {
-  terminated_ = true;
-  last_recv_done_waiter_->Stop();
-  for (auto& multi_events : recved_events_) {
-    for (auto& event : multi_events) {
-      EventDestroy(event);
-    }
-  }
-
-  if (send_thread_) {
-    send_thread_->join();
-  }
-
-  if (recv_thread_) {
-    recv_thread_->join();
-  }
-}
+NcclDataChannel::~NcclDataChannel() { terminated_ = true; }
 
 Status NcclDataChannel::InitializeNcclCluster(ncclUniqueId nccl_unique_id) {
   nccl_unique_id_ = nccl_unique_id;

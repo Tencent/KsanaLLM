@@ -4,7 +4,7 @@
 
 #include "ipc/functions/connect_tcp_data_channel.h"
 
-#include "ipc/ipc_func_serialization.h"
+#include "ipc/core/ipc_func_serialization.h"
 #include "utils/logger.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
@@ -47,7 +47,6 @@ Status ConnectTcpDataChannelCallable::Call(const IpcRequest* request, IpcRespons
 
   HostPort host_port = real_req->executor_downstream_host_port;
 
-  KLLM_LOG_INFO << "Connect to " << host_port.host << ":" << host_port.port;
   STATUS_CHECK_RETURN(real_rsp->status = distributed_data_coordinator_->Connect(host_port.host, host_port.port));
 
   return Status();
@@ -56,7 +55,7 @@ Status ConnectTcpDataChannelCallable::Call(const IpcRequest* request, IpcRespons
 Status ConnectTcpDataChannelCallback::Call(const IpcResponse* response, IpcContext* context) {
   const ConnectTcpDataChannelResponse* rsp = reinterpret_cast<const ConnectTcpDataChannelResponse*>(response);
   if (!rsp->status.OK()) {
-    KLLM_LOG_ERROR << "Connect tcp data channel failed, info: " << rsp->status.GetMessage();
+    KLLM_LOG_ERROR << "Connect tcp data channel error: " << rsp->status.GetMessage();
     status = rsp->status;
   }
   Notify();

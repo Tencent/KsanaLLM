@@ -39,31 +39,28 @@ class SamplingOutputParser {
 class SamplingOutputPool {
  public:
   // Get a schedule output object.
-  SamplingOutput* GetSamplingOutput();
+  SamplingOutput* GetFreeSamplingOutput();
 
   // Free the schedule output to object pool.
   Status FreeSamplingOutput(SamplingOutput* sampling_output);
 
   // Put to and get from received buffer.
-  Status PutToRecvQueue(SamplingOutput* sampling_output);
-  SamplingOutput* GetFromRecvQueue();
+  void PutRecvSamplingOutput(SamplingOutput* sampling_output);
+  SamplingOutput* GetRecvSamplingOutput();
 
   // Put to and get from send buffer.
-  Status PutToSendQueue(SamplingOutput* sampling_output);
-  Packet* GetFromSendQueue();
+  void PutSendSamplingOutput(SamplingOutput* sampling_output);
+  Packet* GetSendSerializedPacket();
 
   // All blocked queue will be returned immediately.
   Status Stop();
 
  private:
-  // all free buffer objects.
-  BlockingQueue<SamplingOutput*> sampling_output_free_buffers_;
+  BlockingQueue<SamplingOutput*> free_queue_;
+  BlockingQueue<SamplingOutput*> recv_queue_;
 
   // Send buffer.
-  BlockingQueue<Packet*> sampling_output_send_buffers_;
-
-  // Recv buffer.
-  BlockingQueue<SamplingOutput*> sampling_output_recv_buffers_;
+  BlockingQueue<Packet*> serialized_send_queue_;
 };
 
 }  // namespace ksana_llm

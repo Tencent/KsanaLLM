@@ -6,9 +6,9 @@
 #include "distributed/control_message.h"
 #include "distributed/distributed_control_coordinator.h"
 #include "distributed/distributed_data_coordinator.h"
-#include "ipc/ipc_func_proxy.h"
-#include "ipc/ipc_func_types.h"
-#include "runtime/executor_runtime.h"
+#include "executor/executor_runtime.h"
+#include "ipc/core/ipc_func_proxy.h"
+#include "ipc/core/ipc_func_types.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "utils/status.h"
@@ -22,12 +22,12 @@ class IpcFuncWrapper {
   ~IpcFuncWrapper();
 
   // Engine to executors.
-  Status SetContext(std::shared_ptr<Context> context);
+  Status SetDeviceCommunictionContext(std::shared_ptr<Context> context);
   Status InitDeviceCommuniction();
 
   // Engine to executors.
-  Status SetEnvironment(std::shared_ptr<Environment> env);
-  Status BroadcastResetPipelineConfig(const PipelineConfig& pipeline_config);
+  Status SetPipelineConfigEnvironment(std::shared_ptr<Environment> env);
+  Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
 
   // Engine to executors.
   void SetTcpDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
@@ -44,37 +44,38 @@ class IpcFuncWrapper {
   Status ConnectResultReporterChannel();
 
   // Engine to executor, blocking.
-  Status BroadcastLoadWeight();
   Status SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight);
+  Status LoadWeight();
 
   // Engine to executor, blocking.
-  Status BroadcastLoadModel();
   Status SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
+  Status LoadModel();
 
   // Engine to executor, blocking.
-  Status BroadcastCreateBlockAllocatorManager(const BlockAllocatorManagerConfig& block_allocator_manager_config);
   Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  Status CreateBlockAllocatorManager(const BlockAllocatorManagerConfig& block_allocator_manager_config);
 
   // Engine to executor, blocking.
-  Status BroadcastCreateExecutorRuntime();
   Status SetExecutorRuntime(std::shared_ptr<ExecutorRuntime> executor_runtime);
+  Status CreateExecutorRuntime();
 
   // Engine to executor.
-  Status BroadcastScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output);
   Status SetScheduleOutputRecvQueue(
       std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue);
+  Status DispatchScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output);
+  Status DispatchScheduleOutput(Packet* serialized_packet);
 
   // Executor to engine.
-  Status ReportSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output);
   Status SetSamplingOutputRecvQueue(
       std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue);
+  Status ReportSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output);
 
  public:
   // Wait until all ipc executors are ready.
-  Status WaitAllIpcExecutorsReady();
+  Status WaitAllExecutorsReady();
 
   // Report current executor to engine.
-  Status AddIpcExcutorToEngine();
+  Status AddExcutor();
 
  private:
   void SetIpcFunctions();

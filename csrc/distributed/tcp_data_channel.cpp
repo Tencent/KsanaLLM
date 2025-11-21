@@ -54,11 +54,11 @@ Status TcpDataChannel::Listen(std::string& node_host, uint16_t& node_port) {
   }
 
   // Listen data port.
-  KLLM_LOG_INFO << "TcpDataChannel Listen on " << data_host_ << ":" << data_port_;
   auto listen_fn = [this](NodeInfo* node_info, Packet* packet) -> Status {
     return HandleServerPacket(node_info, packet);
   };
 
+  KLLM_LOG_INFO << "TcpDataChannel Listen on " << data_host_ << ":" << data_port_;
   status = server_raw_socket_->Listen(data_host_, data_port_, listen_fn);
   if (!status.OK()) {
     KLLM_LOG_ERROR << "Listen data channel error:" << status.GetMessage();

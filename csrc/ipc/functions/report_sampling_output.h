@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-#include "ipc/ipc_func_types.h"
+#include "ipc/core/ipc_func_types.h"
 #include "runtime/sampling_output.h"
 #include "utils/blocking_queue.h"
 

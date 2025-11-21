@@ -132,7 +132,7 @@ Status ControlChannel::ProcessHeartbeatLoop() {
 
 Status ControlChannel::ProcessSendScheduleOutputLoop() {
   while (!terminated_) {
-    Packet* packet = schedule_output_pool_->GetFromSendQueue();
+    Packet* packet = schedule_output_pool_->GetSendSerializedPacket();
     if (!packet) {
       KLLM_LOG_WARNING << "ProcessSendScheduleLoop empty packet from send queue, break..";
       break;
@@ -155,7 +155,7 @@ Status ControlChannel::ProcessSendScheduleOutputLoop() {
 
 Status ControlChannel::ProcessSendSamplingOutputLoop() {
   while (!terminated_) {
-    Packet* packet = sampling_output_pool_->GetFromSendQueue();
+    Packet* packet = sampling_output_pool_->GetSendSerializedPacket();
     if (!packet) {
       KLLM_LOG_WARNING << "ProcessSendSamplingOutputLoop empty packet from send queue, break..";
       break;
@@ -496,15 +496,9 @@ Status ControlChannel::ProcessScheduleRequest(NodeInfo* node_info, Packet* req_p
     throw std::runtime_error("ProcessScheduleRequest error, the schedule_output_pool is nullptr.");
   }
 
-  ScheduleOutput* schedule_output = schedule_output_pool_->GetScheduleOutput();
-  if (schedule_output == nullptr) {
-    return Status(RET_SERVICE_TERMINATED);
-  }
+  // DO NOT free packet, the following module will do that.
+  schedule_output_pool_->PutRecvSerializedPacket(req_packet);
 
-  ScheduleOutputParser::DeserializeScheduleOutput(reinterpret_cast<void*>(req_packet->body), schedule_output);
-  schedule_output_pool_->PutToRecvQueue(schedule_output);
-
-  free(req_packet);
   return Status();
 }
 
@@ -518,13 +512,13 @@ Status ControlChannel::ProcessSamplingOutputRequest(NodeInfo* node_info, Packet*
     throw std::runtime_error("ProcessSamplingOutputRequest error, the sampling_output_pool is nullptr.");
   }
 
-  SamplingOutput* sampling_output = sampling_output_pool_->GetSamplingOutput();
+  SamplingOutput* sampling_output = sampling_output_pool_->GetFreeSamplingOutput();
   if (sampling_output == nullptr) {
     return Status(RET_SERVICE_TERMINATED);
   }
 
   SamplingOutputParser::DeserializeSamplingOutput(reinterpret_cast<void*>(req_packet->body), sampling_output);
-  sampling_output_pool_->PutToRecvQueue(sampling_output);
+  sampling_output_pool_->PutRecvSamplingOutput(sampling_output);
 
   free(req_packet);
   return Status();

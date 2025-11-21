@@ -327,7 +327,7 @@ TEST_F(ScheduleOutputTest, ScheduleOutputPool) {
   InitializeScheduleOutputPool();
 
   // Get a new output.
-  ScheduleOutput* schedule_output = GetScheduleOutputPool()->GetScheduleOutput();
+  ScheduleOutput* schedule_output = GetScheduleOutputPool()->GetFreeScheduleOutput();
   EXPECT_TRUE(schedule_output != nullptr);
 
   // Set some value.
@@ -349,7 +349,7 @@ TEST_F(ScheduleOutputTest, ScheduleOutputPool) {
 
   // Free to pool.
   GetScheduleOutputPool()->FreeScheduleOutput(new_schedule_output);
-  ScheduleOutput* free_schedule_output = GetScheduleOutputPool()->GetScheduleOutput();
+  ScheduleOutput* free_schedule_output = GetScheduleOutputPool()->GetFreeScheduleOutput();
   EXPECT_EQ(schedule_output->multi_batch_id, free_schedule_output->multi_batch_id);
 
   DestroyScheduleOutputPool();

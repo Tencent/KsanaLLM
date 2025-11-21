@@ -11,7 +11,6 @@
 #include "distributed/distributed_control_coordinator.h"
 #include "distributed/distributed_data_coordinator.h"
 #include "executor/model_runner.h"
-#include "ipc/ipc_func_utils.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_instance.h"

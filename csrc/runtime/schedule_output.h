@@ -3,11 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include "device/device_types.h"
 #include "distributed/raw_packet.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_request.h"
 #include "utils/blocking_queue.h"
-#include "device/device_types.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -92,31 +92,30 @@ class ScheduleOutputParser {
 class ScheduleOutputPool {
  public:
   // Get a schedule output object.
-  ScheduleOutput* GetScheduleOutput();
+  ScheduleOutput* GetFreeScheduleOutput();
 
   // Free the schedule output to object pool.
   Status FreeScheduleOutput(ScheduleOutput* schedule_output);
 
-  // Put to and get from received buffer.
-  Status PutToRecvQueue(ScheduleOutput* schedule_output);
-  ScheduleOutput* GetFromRecvQueue();
+  // Put and get send buffer.
+  void PutSendScheduleOutput(ScheduleOutput* schedule_output);
+  Packet* GetSendSerializedPacket();
 
-  // Put to and get from send buffer.
-  Status PutToSendQueue(ScheduleOutput* schedule_output);
-  Packet* GetFromSendQueue();
+  // Put and get serialized packet.
+  void PutRecvSerializedPacket(Packet* packet);
+  Packet* GetRecvSerializedPacket();
 
   // All blocked queue will be returned immediately.
   Status Stop();
 
  private:
-  // all free buffer objects.
-  BlockingQueue<ScheduleOutput*> schedule_output_free_buffers_;
+  BlockingQueue<ScheduleOutput*> free_queue_;
 
-  // Send buffer.
-  BlockingQueue<Packet*> schedule_output_send_buffers_;
+  // The serialized packet that ready to send.
+  BlockingQueue<Packet*> serialized_send_queue_;
 
-  // Recv buffer.
-  BlockingQueue<ScheduleOutput*> schedule_output_recv_buffers_;
+  // The serialized packet from master node.
+  BlockingQueue<Packet*> serialized_recv_queue_;
 };
 
 }  // namespace ksana_llm

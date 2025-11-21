@@ -9,7 +9,6 @@
 
 #include "configure/context.h"
 #include "configure/environment.h"
-#include "kernels/cast.h"
 #include "model_loader/config_parser/model_config_parser.h"
 #include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/base/base_model.h"

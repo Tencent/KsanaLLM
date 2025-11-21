@@ -5,9 +5,9 @@
 
 #include <thread>
 
+#include "configure/context.h"
 #include "runtime/hidden_unit_buffer.h"
 #include "utils/blocking_queue.h"
-#include "configure/context.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
@@ -43,24 +43,12 @@ class NcclDataChannel {
   DistributedCommunicationType comm_type_ = DistributedCommunicationType::DEFAULT;
 #endif
 
-  // [multi_batch_id, device_id]
-  std::vector<std::vector<Event>> recved_events_;
-
   // The upstream and downstream device ranks.
   std::vector<int> upstream_dev_ranks_;
   std::vector<int> downstream_dev_ranks_;
 
   // The context.
   std::shared_ptr<Context> context_ = nullptr;
-
-  // Receive data buffer from remote.
-  std::unique_ptr<std::thread> recv_thread_ = nullptr;
-
-  // Send data buffers to remote.
-  std::unique_ptr<std::thread> send_thread_ = nullptr;
-
-  // keep send recv in order
-  std::unique_ptr<Waiter> last_recv_done_waiter_ = nullptr;
 
   // Whether channel is terminated.
   bool terminated_ = false;

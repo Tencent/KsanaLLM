@@ -4,7 +4,7 @@
 
 #include "ipc/functions/report_sampling_output.h"
 
-#include "ipc/ipc_func_serialization.h"
+#include "ipc/core/ipc_func_serialization.h"
 
 namespace ksana_llm {
 
