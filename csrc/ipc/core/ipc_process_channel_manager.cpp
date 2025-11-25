@@ -15,6 +15,14 @@
 namespace ksana_llm {
 
 IpcProcessChannelManager::IpcProcessChannelManager(size_t executor_num, int executor_id, bool is_engine) {
+  if (executor_num == 0 || executor_num >= 64) {
+    KLLM_THROW(fmt::format("Invalid executor_num: {}, must be in range [1, 63]", executor_num));
+  }
+
+  if (!is_engine && (executor_id < 0 || executor_id >= executor_num)) {
+    KLLM_THROW(fmt::format("Invalid executor_id: {}, must be in range [0, {})", executor_id, executor_num));
+  }
+
   is_engine_ = is_engine;
   executor_id_ = executor_id;
   executor_num_ = executor_num;
@@ -30,9 +38,26 @@ IpcProcessChannelManager::IpcProcessChannelManager(size_t executor_num, int exec
 }
 
 IpcProcessChannelManager::~IpcProcessChannelManager() {
-  munmap(shm_ptr_, bytes_);
+  // Must destruct channels first, it's meta_ptr will be invalid after shm_fd_ is closed.
+  engine2executor_channels_.clear();
+  executor2engine_channels_.clear();
+  broadcast_channel_.reset();
+
+  if (shm_ptr_ != nullptr) {
+    if (munmap(shm_ptr_, bytes_) == -1) {
+      KLLM_LOG_ERROR << "~IpcProcessChannelManager error, munmap failed.";
+    }
+    shm_ptr_ = nullptr;
+  }
+
   UnlinkIpcResource();
-  close(shm_fd_);
+
+  if (shm_fd_ >= 0) {
+    if (close(shm_fd_) == -1) {
+      KLLM_LOG_ERROR << "~IpcProcessChannelManager error, close shm_fd failed.";
+    }
+    shm_fd_ = -1;
+  }
 }
 
 void IpcProcessChannelManager::UnlinkIpcResource() {
@@ -43,9 +68,24 @@ void IpcProcessChannelManager::UnlinkIpcResource() {
 }
 
 void IpcProcessChannelManager::Initialize() {
-  InitializeIpcMemory();
-  InitializeIpcPtrs();
-  InitializeIpcChannels();
+  try {
+    InitializeIpcMemory();
+    InitializeIpcPtrs();
+    InitializeIpcChannels();
+  } catch (...) {
+    if (shm_ptr_ != nullptr) {
+      munmap(shm_ptr_, bytes_);
+      shm_ptr_ = nullptr;
+    }
+    if (shm_fd_ >= 0) {
+      close(shm_fd_);
+      shm_fd_ = -1;
+    }
+    if (is_engine_) {
+      shm_unlink(shared_memory_name_.c_str());
+    }
+    throw;
+  }
 }
 
 size_t IpcProcessChannelManager::GetIpcBufferSize() const {
@@ -83,8 +123,8 @@ void IpcProcessChannelManager::InitializeIpcMemory() {
     KLLM_THROW("Create shared memory failed, mmap error.");
   }
 
-  KLLM_LOG_INFO << "Get shared memory " << shared_memory_name_ << "(" << bytes_ << " bytes) with addr: " << shm_ptr_
-                << ", pid: " << getpid();
+  KLLM_LOG_INFO << "Get shared memory " << shared_memory_name_ << "(" << bytes_
+                << " bytes) with addr: " << reinterpret_cast<void*>(shm_ptr_) << ", pid: " << getpid();
 }
 
 void IpcProcessChannelManager::InitializeIpcPtrs() {
@@ -148,10 +188,26 @@ void IpcProcessChannelManager::InitializeIpcChannels() {
 }
 
 std::shared_ptr<IpcProcessChannel>& IpcProcessChannelManager::GetEngine2ExecutorChannel(int device_id) {
+  if (device_id < 0 || device_id >= executor_num_) {
+    KLLM_THROW(fmt::format("Invalid device_id: {}, executor_num: {}", device_id, executor_num_));
+  }
+
+  if (!engine2executor_channels_[device_id]) {
+    KLLM_THROW(fmt::format("Channel for device {} is not initialized", device_id));
+  }
+
   return engine2executor_channels_[device_id];
 }
 
 std::shared_ptr<IpcProcessChannel>& IpcProcessChannelManager::GetExecutor2EngineChannel(int device_id) {
+  if (device_id < 0 || device_id >= executor_num_) {
+    KLLM_THROW(fmt::format("Invalid device_id: {}, executor_num: {}", device_id, executor_num_));
+  }
+
+  if (!executor2engine_channels_[device_id]) {
+    KLLM_THROW(fmt::format("Channel for device {} is not initialized", device_id));
+  }
+
   return executor2engine_channels_[device_id];
 }
 

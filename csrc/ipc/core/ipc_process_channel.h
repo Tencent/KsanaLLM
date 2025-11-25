@@ -4,18 +4,15 @@
 #pragma once
 
 #include <pthread.h>
-#include <condition_variable>
-#include <mutex>
 
 #include <atomic>
 
 #include "ipc/core/ipc_func_types.h"
-#include "utils/logger.h"
 
 namespace ksana_llm {
 
 // A process channel, used to do some synchronize between processes.
-class IpcProcessChannel {
+class alignas(64) IpcProcessChannel {
  public:
   struct SharedData {
     pthread_mutex_t mutex;
@@ -25,10 +22,10 @@ class IpcProcessChannel {
     pthread_cond_t write_cond;
 
     // The item number in channel now.
-    int used_slot_num = 1;
+    int used_slot_num = 0;
 
     // Whether the channel should stopped.
-    std::atomic<bool> stopped;
+    volatile bool stopped = false;
 
     // Process number waiting for read/write.
     int read_waiting_num = 0;
@@ -46,8 +43,7 @@ class IpcProcessChannel {
  public:
   IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_t executor_num, int executor_id, bool is_broadcast,
                     bool is_engine);
-
-  ~IpcProcessChannel() {}
+  ~IpcProcessChannel();
 
   // Wait until the channel is writable, return false if channel stopped.
   bool WaitWritableAndLock();

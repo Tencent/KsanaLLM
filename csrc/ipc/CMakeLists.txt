@@ -13,12 +13,9 @@ message(STATUS "ipc_SRCS: ${ipc_SRCS}")
 add_library(ipc STATIC ${ipc_SRCS})
 
 # for test
-# file(GLOB_RECURSE ipc_func_test_SRCS
-#   ${PROJECT_SOURCE_DIR}/csrc/ipc/core/ipc_func_proxy_test.cpp)
-# message(STATUS "ipc_func_test_SRCS: ${ipc_func_test_SRCS}")
-# cpp_test(ipc_func_test SRCS ${ipc_func_test_SRCS} DEPS ipc)
-# 
-# file(GLOB_RECURSE ipc_watchdog_test_SRCS
-#   ${PROJECT_SOURCE_DIR}/csrc/ipc/core/ipc_process_watchdog_test.cpp)
-# message(STATUS "ipc_watchdog_test_SRCS: ${ipc_watchdog_test_SRCS}")
-# cpp_test(ipc_watchdog_test SRCS ${ipc_watchdog_test_SRCS} DEPS ipc)
+file(GLOB_RECURSE ipc_test_SRCS
+  ${PROJECT_SOURCE_DIR}/csrc/ipc/core/*test.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/ipc/functions/*test.cpp
+  ${PROJECT_SOURCE_DIR}/tests/test.cpp)
+message(STATUS "ipc_test_SRCS: ${ipc_test_SRCS}")
+cpp_test(ipc_test SRCS ${ipc_test_SRCS} DEPS runtime utils ipc)

@@ -19,7 +19,8 @@ namespace ksana_llm {
 
 class IpcFuncProxy {
  public:
-  IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id);
+  IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device = true);
+  ~IpcFuncProxy();
 
   // Unlink shared memory after all executors attached.
   void UnlinkIpcResource();
@@ -126,6 +127,9 @@ class IpcFuncProxy {
   // Whether the ipc function should be stopped.
   bool stopped_ = false;
 
+  // For test only, whether initialize device context.
+  bool initialize_device_ = true;
+
   // The parser objects of all ipc functions.
   std::unordered_map<int, std::vector<IpcFuncInfo>> ipc_func_infos_;
   std::unordered_map<int, IpcFuncInfo> ipc_shared_func_infos_;
@@ -140,7 +144,7 @@ class IpcFuncProxy {
   std::unique_ptr<std::thread> ipc_broadcast_exec_thread_ = nullptr;
 
   // For thread-safe if broadcast response.
-  std::mutex share_mutext_;
+  std::mutex share_mutex_;
 
   // exec seq id to notifier.
   std::unordered_map<size_t, std::shared_ptr<IpcNotifier>> ipc_notifiers_;

@@ -2,6 +2,7 @@
 #
 # ==============================================================================
 
+import os
 import torch
 import torch.multiprocessing as mp
 
@@ -10,11 +11,11 @@ from ksana_llm import KsanaService
 from ksana_llm import KsanaExecutor
 
 
-def start_executor(rank, engine_args: EngineArgs):
+def start_executor(i, engine_args: EngineArgs, rank_id: int):
     """ Start executor processes.
     """
-    torch.cuda.set_device(rank)
-    executor = KsanaExecutor(engine_args, rank)
+    torch.cuda.set_device(rank_id)
+    executor = KsanaExecutor(engine_args, rank_id)
     executor.init_ipc()
     executor.start()
 
@@ -28,18 +29,24 @@ if __name__ == '__main__':
     mp.set_start_method('spawn')
     num_gpus = torch.cuda.device_count()
 
-    processes = mp.spawn(
-        start_executor,
-        nprocs=num_gpus,
-        args=(
-            engine_args,
-        ),
-        join=False)
+    processes_list = []
+    for rank_id in range(num_gpus):
+        os.environ['KSANA_EXECUTOR_ID'] = str(rank_id)
+        processes_list.append(
+            mp.spawn(
+                start_executor,
+                nprocs=1,
+                args=(
+                    engine_args,
+                    rank_id
+                ),
+                join=False))
 
     # Start service process.
     service.start()
 
     # Wait child processes.
-    for p in processes:
-        p.join
+    for processes in processes_list:
+        for p in processes:
+            p.join
     print("Ksana serving finished.", flush=True)

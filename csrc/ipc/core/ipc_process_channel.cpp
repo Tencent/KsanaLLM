@@ -6,6 +6,8 @@
 
 #include <pthread.h>
 
+#include "utils/logger.h"
+
 namespace ksana_llm {
 
 IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_t executor_num, int executor_id,
@@ -13,6 +15,7 @@ IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_
   meta_ptr_ = reinterpret_cast<SharedData*>(meta_ptr);
   data_ptr_ = data_ptr;
 
+  is_engine_ = is_engine;
   executor_id_ = executor_id;
   executor_num_ = executor_num;
   is_broadcast_ = is_broadcast;
@@ -21,24 +24,20 @@ IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_
     throw std::runtime_error(fmt::format("Support at most 64 executors, got {}.", executor_num_));
   }
 
-  is_engine_ = is_engine;
+  if (!is_engine_ && (executor_id_ < 0 || executor_id_ >= executor_num_)) {
+    throw std::runtime_error(fmt::format("Invalid executor_id: {}", executor_id_));
+  }
+
   if (is_broadcast_) {
-    broadcast_checkall_flag_ = pow(2, executor_num_) - 1;
+    broadcast_checkall_flag_ = (1ULL << executor_num_) - 1;
     if (!is_engine_) {
-      broadcast_executor_flag_ = pow(2, executor_id_);
+      broadcast_executor_flag_ = (1ULL << executor_id_);
     }
   }
 
   if (is_engine_) {
     // Inplace construction.
     new (meta_ptr_) SharedData();
-    meta_ptr_->used_slot_num = 0;
-    meta_ptr_->stopped.store(false, std::memory_order_relaxed);
-    meta_ptr_->read_waiting_num = 0;
-    meta_ptr_->write_waiting_num = 0;
-    meta_ptr_->broadcast_flag = 0;
-    meta_ptr_->read_offset = 0;
-    meta_ptr_->write_offset = 0;
 
     // ipc mutex.
     pthread_mutexattr_t mutex_attr;
@@ -70,15 +69,26 @@ IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_
   }
 }
 
+IpcProcessChannel::~IpcProcessChannel() {
+  if (is_engine_ && meta_ptr_) {
+    pthread_mutex_destroy(&meta_ptr_->mutex);
+    pthread_rwlock_destroy(&meta_ptr_->rwlock);
+    pthread_cond_destroy(&meta_ptr_->read_cond);
+    pthread_cond_destroy(&meta_ptr_->write_cond);
+  }
+}
+
 bool IpcProcessChannel::WaitWritableAndLock() {
   Lock();
 
+  // If in broadcast mode, wait util all executor finish reading.
   meta_ptr_->write_waiting_num++;
-  while (meta_ptr_->used_slot_num >= CHANNEL_SLOT_NUM && !meta_ptr_->stopped.load(std::memory_order_relaxed)) {
+  while ((meta_ptr_->used_slot_num >= CHANNEL_SLOT_NUM || (is_broadcast_ && meta_ptr_->broadcast_flag != 0)) &&
+         !meta_ptr_->stopped) {
     pthread_cond_wait(&meta_ptr_->write_cond, &meta_ptr_->mutex);
   }
 
-  if (meta_ptr_->stopped.load(std::memory_order_acquire)) {
+  if (meta_ptr_->stopped) {
     Unlock();
     return false;
   }
@@ -96,11 +106,11 @@ bool IpcProcessChannel::WaitReadableAndLock() {
   meta_ptr_->read_waiting_num++;
   while ((meta_ptr_->used_slot_num <= 0 ||
           (is_broadcast_ && (meta_ptr_->broadcast_flag & broadcast_executor_flag_) != 0)) &&
-         !meta_ptr_->stopped.load(std::memory_order_relaxed)) {
+         !meta_ptr_->stopped) {
     pthread_cond_wait(&meta_ptr_->read_cond, &meta_ptr_->mutex);
   }
 
-  if (meta_ptr_->stopped.load(std::memory_order_acquire)) {
+  if (meta_ptr_->stopped) {
     meta_ptr_->read_waiting_num--;
     Unlock();
     return false;
@@ -117,7 +127,7 @@ bool IpcProcessChannel::WriteAndUnlock() {
   Lock();
 
   // The caller must hold the lock
-  if (meta_ptr_->stopped.load(std::memory_order_relaxed)) {
+  if (meta_ptr_->stopped) {
     meta_ptr_->write_waiting_num--;
     Unlock();
     pthread_rwlock_unlock(&meta_ptr_->rwlock);
@@ -150,7 +160,7 @@ bool IpcProcessChannel::ReadAndUnlock() {
   Lock();
 
   // The caller must hold the lock
-  if (meta_ptr_->stopped.load(std::memory_order_relaxed)) {
+  if (meta_ptr_->stopped) {
     meta_ptr_->read_waiting_num--;
     Unlock();
     pthread_rwlock_unlock(&meta_ptr_->rwlock);

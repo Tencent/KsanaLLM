@@ -11,8 +11,9 @@
 
 namespace ksana_llm {
 
-IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id) {
+IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device) {
   executor_num_ = executor_num;
+  initialize_device_ = initialize_device;
   ipc_channel_manager_ = std::make_shared<IpcProcessChannelManager>(executor_num_, executor_id, is_engine);
 
   if (is_engine) {
@@ -23,6 +24,8 @@ IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id)
 
   Initialize();
 }
+
+IpcFuncProxy::~IpcFuncProxy() { Destroy(); }
 
 void IpcFuncProxy::UnlinkIpcResource() { ipc_channel_manager_->UnlinkIpcResource(); }
 
@@ -61,14 +64,21 @@ void IpcFuncProxy::Destroy() {
 
   if (ipc_role_ == IpcRole::IPC_ROLE_ENGINE) {
     for (size_t executor_id = 0; executor_id < ipc_executor_num_; ++executor_id) {
-      ipc_exec_threads_[executor_id]->join();
-
       ipc_channel_manager_->GetEngine2ExecutorChannel(executor_id)->Stop();
       ipc_channel_manager_->GetExecutor2EngineChannel(executor_id)->Stop();
+
+      if (ipc_exec_threads_[executor_id]->joinable()) {
+        ipc_exec_threads_[executor_id]->join();
+      }
     }
   } else {
-    ipc_broadcast_exec_thread_->join();
-    ipc_exec_threads_[ipc_executor_id_]->join();
+    if (ipc_broadcast_exec_thread_->joinable()) {
+      ipc_broadcast_exec_thread_->join();
+    }
+
+    if (ipc_exec_threads_[ipc_executor_id_]->joinable()) {
+      ipc_exec_threads_[ipc_executor_id_]->join();
+    }
 
     ipc_channel_manager_->GetEngine2ExecutorChannel(ipc_executor_id_)->Stop();
     ipc_channel_manager_->GetExecutor2EngineChannel(ipc_executor_id_)->Stop();
@@ -187,7 +197,9 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
 Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProcessChannel> ipc_channel) {
   int current_rank = 0;
   if (ipc_role_ == IpcRole::IPC_ROLE_EXECUTOR) {
-    SetDevice(ipc_executor_id_);
+    if (initialize_device_) {
+      SetDevice(ipc_executor_id_);
+    }
     current_rank = ipc_executor_id_;
   }
 
@@ -208,7 +220,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
       IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(context_ptr->func_id, func_info_id);
 
       if (context_ptr->share_callable) {
-        share_mutext_.lock();
+        share_mutex_.lock();
       }
 
       // This will change ipc_func_info.request state, so it is not thread-safe.
@@ -218,7 +230,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
       ipc_func_info.callable->Call(ipc_func_info.request.get(), ipc_func_info.response.get(), context_ptr);
 
       if (context_ptr->share_callable) {
-        share_mutext_.unlock();
+        share_mutex_.unlock();
       }
 
       // Send response only if not in oneway invocation.
@@ -232,7 +244,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
       // async mode, callback.
       if (context_ptr->is_async) {
         if (context_ptr->share_callback) {
-          share_mutext_.lock();
+          share_mutex_.lock();
         }
 
         ipc_func_info.response->Deserialize(data_ptr);
@@ -241,7 +253,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
         ipc_func_info.callback->Call(ipc_func_info.response.get(), context_ptr);
 
         if (context_ptr->share_callback) {
-          share_mutext_.unlock();
+          share_mutex_.unlock();
         }
 
       } else {

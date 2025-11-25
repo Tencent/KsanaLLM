@@ -26,7 +26,11 @@ class IpcWaiter {
   }
 
   // Notify the waiter.
-  void Notify() { waiter->Notify(); }
+  void Notify() {
+    if (waiter) {
+      waiter->Notify();
+    }
+  }
 
   // Wait all executor finished.
   std::shared_ptr<Waiter> waiter = nullptr;
