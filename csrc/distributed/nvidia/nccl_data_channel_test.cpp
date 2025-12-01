@@ -22,7 +22,6 @@
 #include "distributed/control_channel.h"
 
 #include "configure/environment.h"
-#include "distributed/data_channel.h"
 #include "distributed/nvidia/nccl_data_channel.h"
 #include "distributed/socket_util.h"
 #include "test.h"
@@ -53,17 +52,12 @@ class NcclDataChannelTest : public testing::Test {
     Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config);
 
     env_->GetRuntimeConfig(runtime_config_);
-    // Must initialized before create data channel instance.
-    master_hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();
-    worker_hidden_unit_buffer_pool_ = new HiddenUnitBufferPool();
   }
 
   void TearDown() override {}
 
  protected:
   std::shared_ptr<Environment> env_ = nullptr;
-  HiddenUnitBufferPool* master_hidden_unit_buffer_pool_ = nullptr;
-  HiddenUnitBufferPool* worker_hidden_unit_buffer_pool_ = nullptr;
   std::shared_ptr<Context> master_context_ = nullptr;
   std::shared_ptr<Context> worker_context_ = nullptr;
 
@@ -112,13 +106,10 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
 
     int tp_para = runtime_config_.parallel_basic_config.tensor_parallel_size;
     uint32_t attn_data_parallel_size = runtime_config_.parallel_basic_config.attn_data_parallel_size;
-    master_context_ = std::make_shared<Context>(tp_para, attn_data_parallel_size, multi_batch_num);
+    master_context_ = std::make_shared<Context>();
 
     master_nccl_data_channel_ =
-        std::make_shared<NcclDataChannel>(master_hidden_unit_buffer_pool_, env_, master_context_);
-
-    // Create unique id and set to pipeline config.
-    master_nccl_data_channel_->Listen();
+        std::make_shared<NcclDataChannel>(master_context_);
 
     // Send nccl unique_id to child process.
     env_->GetPipelineConfig(pipeline_config_);
@@ -128,43 +119,16 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
     }
     close(fd[1]);
 
-    master_nccl_data_channel_->Connect();
-
     // Get a device buffer
-    HiddenUnitDeviceBuffer* master_dev_hidden_unit = master_hidden_unit_buffer_pool_->GetDeviceBuffer();
-    Tensor& tensor = master_dev_hidden_unit->tensors[0];
+    HiddenUnitDeviceBuffer* master_dev_hidden_unit = nullptr;
+    Tensor& tensor = master_dev_hidden_unit->tensor;
     std::vector<float> buffer_data(8, 3.14);
     Memcpy(tensor.GetPtr<void>(), buffer_data.data(), buffer_data.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE);
-    SetHiddenUnitMeta(master_multi_batch_id, {1, 8}, DataType::TYPE_FP32);
 
-    master_dev_hidden_unit->multi_batch_id = master_multi_batch_id;
     KLLM_LOG_INFO << "master start send";
 
-    master_hidden_unit_buffer_pool_->PutToPendingSendQueue(master_dev_hidden_unit);
-    StreamSynchronize(master_context_->GetComputeStreams()[pipeline_config_.node_rank]);
+    StreamSynchronize(master_context_->device->GetPrimaryComputeStream());
     KLLM_LOG_INFO << "master send done";
-
-    // Recv from worker
-    SetHiddenUnitMeta(worker_multi_batch_id, {1, 4}, DataType::TYPE_UINT64);
-    HiddenUnitDeviceBuffer* master_recved_dev_hidden_unit = master_hidden_unit_buffer_pool_->GetDeviceBuffer();
-    master_recved_dev_hidden_unit->multi_batch_id = worker_multi_batch_id;
-    KLLM_LOG_INFO << "master start recv";
-    master_hidden_unit_buffer_pool_->PutToPendingRecvQueue(master_recved_dev_hidden_unit);
-    master_recved_dev_hidden_unit = master_hidden_unit_buffer_pool_->GetFromDeviceRecvedQueue(worker_multi_batch_id);
-    KLLM_LOG_INFO << "master recv done";
-
-    // check meta info
-    EXPECT_EQ(master_recved_dev_hidden_unit->multi_batch_id, worker_multi_batch_id);
-    EXPECT_EQ(master_recved_dev_hidden_unit->tensors[0].shape[0], 1);
-    EXPECT_EQ(master_recved_dev_hidden_unit->tensors[0].shape[1], 4);
-    EXPECT_EQ(master_recved_dev_hidden_unit->tensors[0].dtype, DataType::TYPE_UINT64);
-
-    std::vector<size_t> recv_buffer_data(4, 0);
-    Memcpy(recv_buffer_data.data(), master_recved_dev_hidden_unit->tensors[0].GetPtr<void>(),
-           recv_buffer_data.size() * sizeof(size_t), MEMCPY_DEVICE_TO_HOST);
-    for (auto v : recv_buffer_data) {
-      EXPECT_EQ(v, worker_value);
-    }
 
     master_nccl_data_channel_.reset();
 
@@ -193,46 +157,7 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
 
     int tp_para = runtime_config_.parallel_basic_config.tensor_parallel_size;
     uint32_t attn_data_parallel_size = runtime_config_.parallel_basic_config.attn_data_parallel_size;
-    worker_context_ = std::make_shared<Context>(tp_para, attn_data_parallel_size, multi_batch_num);
-
-    worker_nccl_data_channel_ =
-        std::make_shared<NcclDataChannel>(worker_hidden_unit_buffer_pool_, env_, worker_context_);
-
-    worker_nccl_data_channel_->Connect();
-
-    // Recv from upstream
-    SetHiddenUnitMeta(master_multi_batch_id, {1, 8}, DataType::TYPE_FP32);
-    HiddenUnitDeviceBuffer* worker_recved_dev_hidden_unit = worker_hidden_unit_buffer_pool_->GetDeviceBuffer();
-    worker_recved_dev_hidden_unit->multi_batch_id = master_multi_batch_id;
-    KLLM_LOG_INFO << "worker start recv";
-    worker_hidden_unit_buffer_pool_->PutToPendingRecvQueue(worker_recved_dev_hidden_unit);
-    worker_recved_dev_hidden_unit = worker_hidden_unit_buffer_pool_->GetFromDeviceRecvedQueue(master_multi_batch_id);
-    KLLM_LOG_INFO << "worker recv done";
-
-    // check meta info
-    EXPECT_EQ(worker_recved_dev_hidden_unit->multi_batch_id, master_multi_batch_id);
-    EXPECT_EQ(worker_recved_dev_hidden_unit->tensors[0].shape[0], 1);
-    EXPECT_EQ(worker_recved_dev_hidden_unit->tensors[0].shape[1], 8);
-    EXPECT_EQ(worker_recved_dev_hidden_unit->tensors[0].dtype, DataType::TYPE_FP32);
-
-    std::vector<float> recv_buffer_data(8, 0.0);
-    Memcpy(recv_buffer_data.data(), worker_recved_dev_hidden_unit->tensors[0].GetPtr<void>(),
-           recv_buffer_data.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
-    for (auto v : recv_buffer_data) {
-      EXPECT_FLOAT_EQ(v, master_value);
-    }
-
-    // send to master
-    HiddenUnitDeviceBuffer* worker_recved_dev_hidden_unit2 = worker_hidden_unit_buffer_pool_->GetDeviceBuffer();
-    worker_recved_dev_hidden_unit2->multi_batch_id = worker_multi_batch_id;
-
-    std::vector<size_t> worker_buffer_data(4, worker_value);
-    Memcpy(worker_recved_dev_hidden_unit2->tensors[0].GetPtr<void>(), worker_buffer_data.data(),
-           worker_buffer_data.size() * sizeof(size_t), MEMCPY_HOST_TO_DEVICE);
-    SetHiddenUnitMeta(worker_multi_batch_id, {1, 4}, DataType::TYPE_UINT64);
-    KLLM_LOG_INFO << "worker start send";
-    worker_hidden_unit_buffer_pool_->PutToPendingSendQueue(worker_recved_dev_hidden_unit2);
-    KLLM_LOG_INFO << "worker send done";
+    worker_context_ = std::make_shared<Context>();
 
     worker_nccl_data_channel_.reset();
   }

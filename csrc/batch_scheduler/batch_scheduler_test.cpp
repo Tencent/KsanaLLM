@@ -185,12 +185,9 @@ TEST_F(BatchSchedulerTest, AsyncBuild) {
   int tp_num = 1;
   int ep_world_size = 2;
   CommonSetUp(dp_num, tp_num, ep_world_size);
-  std::shared_ptr<Context> context = std::make_shared<Context>(1, 1, 2);
-  auto llm_runtime = std::make_shared<LlmRuntime>(batch_scheduler_config_, runtime_config_, context);
-  std::shared_ptr<MultiBatchController> multi_batch_controller = std::make_shared<MultiBatchController>(2);
+  std::shared_ptr<Context> context = std::make_shared<Context>();
 
   BatchScheduler* batch_scheduler = static_cast<BatchScheduler*>(batch_scheduler_);
-  batch_scheduler->SetLlmRuntime(llm_runtime);
 
   batch_scheduler->batch_scheduler_config_.enable_async = true;
   EXPECT_EQ(batch_scheduler->GetMockRequest().size(), 1);

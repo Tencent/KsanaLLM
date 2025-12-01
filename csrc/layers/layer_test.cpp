@@ -86,7 +86,7 @@ class LayerTest : public testing::Test {
     runtime_config.inter_data_type = model_config.weight_data_type;
 
     Singleton<Environment>::GetInstance()->SetBlockManagerConfig(block_manager_config);
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
   }
 
   // 在每个测试用例执行之后调用的函数
@@ -110,7 +110,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
 #endif
 
 #ifdef ENABLE_CUDA
-  std::shared_ptr<Context> context = std::make_shared<Context>(1, 1, 1);
+  std::shared_ptr<Context> context = std::make_shared<Context>();
   FlashAttentionLayer flash_attention_layer;
   QuantMode quant_mode = QUANT_NONE;
   int head_num = 32;
@@ -340,24 +340,24 @@ TEST_F(LayerTest, AddLayerTest) {
     input_host[i] = static_cast<dtype>(random_range(eng));
   }
   MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
   for (size_t i = 0; i < bias_a.GetElementNumber(); ++i) {
     bias_a_host[i] = static_cast<dtype>(random_range(eng));
   }
   MemcpyAsync(bias_a.GetPtr<void>(), bias_a_host.data(), bias_a.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
   for (size_t i = 0; i < bias_b.GetElementNumber(); ++i) {
     bias_b_host[i] = static_cast<dtype>(random_range(eng));
   }
   MemcpyAsync(bias_b.GetPtr<void>(), bias_b_host.data(), bias_b.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   // 测试相同shape
   AddLayer add_layer = AddLayer();
   add_layer.Init({}, runtime_config, context_, kDeviceRank);
   add_layer.Forward({input, bias_a}, output);
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // 验证结果
   std::vector<dtype> output_host(output[0].GetElementNumber());
   Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
@@ -367,7 +367,7 @@ TEST_F(LayerTest, AddLayerTest) {
 
   // 测试broadcast shape
   add_layer.Forward({input, bias_b}, output);
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   // 验证结果
   Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
   const size_t bias_b_elements = bias_b.GetElementNumber();
@@ -422,20 +422,20 @@ TEST_F(LayerTest, AssembleAcceptedTokensHiddenTest) {
     input_host[i] = static_cast<dtype>(random_range(eng));
   }
   MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
   MemcpyAsync(accepted_tokens_idx.GetPtr<void>(), accepted_tokens_idx_host.data(), accepted_tokens_idx.GetTotalBytes(),
-              MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[kDeviceRank]);
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   AssembleTokensHiddenLayer test_layer = AssembleTokensHiddenLayer();
   test_layer.Init({}, runtime_config, context_, kDeviceRank);
   test_layer.Forward({input, accepted_tokens_idx}, output);
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 验证结果
   std::vector<dtype> output_host(output[0].GetElementNumber());
   Memcpy(output_host.data(), output[0].GetPtr<void>(), output[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
   for (int sample_idx = 0; sample_idx < batch_size; ++sample_idx) {
     size_t accepted_num = accepted_tokens_num_host[sample_idx];
     for (size_t h = 0; h < hidden_size * accepted_num; ++h) {
@@ -472,7 +472,7 @@ torch::Tensor GetRefGptq(torch::Tensor a, torch::Tensor pack_b, torch::Tensor b_
 TEST_F(LayerTest, MacheteMatMulLayerTest) {
 #ifdef ENABLE_CUDA
 
-  if (context_->ext->GetComputeCapacity() != 90) {
+  if (context_->device->ext->GetComputeCapacity() != 90) {
     return;
   }
 
@@ -526,23 +526,23 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
       input_activation_host[i] = static_cast<dtype>(random_range(eng));
     }
     MemcpyAsync(input_activation.GetPtr<void>(), input_activation_host.data(), input_activation.GetTotalBytes(),
-                MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[kDeviceRank]);
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     std::vector<dtype> scales_host(scales.GetElementNumber());
     for (size_t i = 0; i < scales.GetElementNumber(); ++i) {
       scales_host[i] = static_cast<dtype>(random_range(eng));
     }
     MemcpyAsync(scales.GetPtr<void>(), scales_host.data(), scales.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[kDeviceRank]);
+                context_->device->GetMemoryManageStream());
 
     std::vector<int32_t> weight_host(weight.GetElementNumber());
     for (size_t i = 0; i < weight.GetElementNumber(); ++i) {
       weight_host[i] = static_cast<int32_t>(1000 * random_range(eng));
     }
     MemcpyAsync(weight.GetPtr<void>(), weight_host.data(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[kDeviceRank]);
+                context_->device->GetMemoryManageStream());
 
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 
   // 权重预处理
@@ -550,12 +550,12 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   Tensor weightPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
   llm_kernels::nvidia::InvokePermute<2ul, sizeof(int32_t)>(weight.GetPtr<void>(), weightT.GetPtr<void>(),
                                                            {max_k / pack_factor, max_n}, {1, 0},
-                                                           context_->GetComputeStreams()[kDeviceRank].Get());
+                                                           context_->device->GetPrimaryComputeStream().Get());
   llm_kernels::nvidia::machete::machete_prepack_weight(
       weightT.GetPtr<void>(), {max_k / pack_factor, max_n}, weightPrePack.GetPtr<void>(),
       llm_kernels::nvidia::vllm_dtype::kHalf, llm_kernels::nvidia::vllm_dtype::kU4B8,
-      llm_kernels::nvidia::vllm_dtype::kHalf, context_->GetComputeStreams()[kDeviceRank].Get());
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+      llm_kernels::nvidia::vllm_dtype::kHalf, context_->device->GetPrimaryComputeStream().Get());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 绑定scale
   weightPrePack.scales = &scales;
@@ -564,13 +564,13 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
   int64_t default_duration = 0;
   {
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto begin_time = std::chrono::high_resolution_clock::now();
     std::vector<Tensor> output_tensors = {output0};
     for (size_t it = 0; it < 100; it++) {
       machete_matmul_layer.Forward({input_activation, weightPrePack}, output_tensors);
     }
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto end_time = std::chrono::high_resolution_clock::now();
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
@@ -582,13 +582,13 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
   int64_t best_duration = 0;
   {
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto begin_time = std::chrono::high_resolution_clock::now();
     std::vector<Tensor> output_tensors = {output1};
     for (size_t it = 0; it < 100; it++) {
       machete_matmul_layer.Forward({input_activation, weightPrePack}, output_tensors);
     }
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto end_time = std::chrono::high_resolution_clock::now();
     best_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
@@ -623,7 +623,7 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   Memcpy(ref_host.data(), ref.data_ptr(), ref_host.size() * sizeof(dtype), MEMCPY_DEVICE_TO_HOST);
   Memcpy(output0_host.data(), output0.GetPtr<void>(), output0_host.size() * sizeof(dtype), MEMCPY_DEVICE_TO_HOST);
   Memcpy(output1_host.data(), output1.GetPtr<void>(), output1_host.size() * sizeof(dtype), MEMCPY_DEVICE_TO_HOST);
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
   for (size_t idx = 0; idx < m * max_n; idx++) {
     EXPECT_NEAR(ref_host[idx], output0_host[idx], 1.0);  // 算出来的结果数量级较大，不能用EXPECT_FLOAT_EQ完全比较
     EXPECT_NEAR(ref_host[idx], output1_host[idx], 1.0);
@@ -678,13 +678,13 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   // 执行默认矩阵计算
   int64_t default_duration = 0;
   {
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto begin_time = std::chrono::high_resolution_clock::now();
     std::vector<Tensor> output_tensors = {output0};
     for (size_t it = 0; it < 100; it++) {
       cutlass_matmul_layer.Forward({input_activation, weight}, output_tensors);
     }
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto end_time = std::chrono::high_resolution_clock::now();
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
@@ -695,13 +695,13 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   // 执行最优矩阵计算
   int64_t best_duration = 0;
   {
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto begin_time = std::chrono::high_resolution_clock::now();
     std::vector<Tensor> output_tensors = {output1};
     for (size_t it = 0; it < 100; it++) {
       cutlass_matmul_layer.Forward({input_activation, weight}, output_tensors);
     }
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto end_time = std::chrono::high_resolution_clock::now();
     best_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
@@ -722,7 +722,7 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   std::vector<dtype> output1_host(output1.GetElementNumber());
   Memcpy(output0_host.data(), output0.GetPtr<void>(), output0.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
   Memcpy(output1_host.data(), output1.GetPtr<void>(), output1.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
   for (size_t idx = 0; idx < m * max_n; idx++) {
     EXPECT_FLOAT_EQ(output0_host[idx], output1_host[idx]);
   }
@@ -780,38 +780,39 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
       input_activation_host[i] = static_cast<dtype>(random_range(eng));
     }
     MemcpyAsync(input_activation.GetPtr<void>(), input_activation_host.data(), input_activation.GetTotalBytes(),
-                MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[kDeviceRank]);
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
 
     std::vector<dtype> scales_host(scales.GetElementNumber());
     for (size_t i = 0; i < scales.GetElementNumber(); ++i) {
       scales_host[i] = static_cast<dtype>(random_range(eng));
     }
     MemcpyAsync(scales.GetPtr<void>(), scales_host.data(), scales.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[kDeviceRank]);
+                context_->device->GetMemoryManageStream());
 
     std::vector<int32_t> weight_host(weight.GetElementNumber());
     for (size_t i = 0; i < weight.GetElementNumber(); ++i) {
       weight_host[i] = static_cast<int32_t>(1000 * random_range(eng));
     }
     MemcpyAsync(weight.GetPtr<void>(), weight_host.data(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[kDeviceRank]);
+                context_->device->GetMemoryManageStream());
 
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 
   // 权重预处理
   std::vector<int64_t> repack_shape = GetMarlinGptqRepackMeta(max_k, max_n, bits);
   Tensor weightPrePack =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {repack_shape[0], repack_shape[1]}, kDeviceRank);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+             {static_cast<unsigned long>(repack_shape[0]), static_cast<unsigned long>(repack_shape[1])}, kDeviceRank);
   InvokeMarlinGptqRepack(weight.GetPtr<void>(), nullptr, weightPrePack.GetPtr<void>(), 1, max_k, max_n, bits, false,
-                         kDeviceRank, context_->GetComputeStreams()[kDeviceRank].Get());
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+                         kDeviceRank, context_->device->GetPrimaryComputeStream().Get());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // scale预处理
   Tensor scalesPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
-  InvokeMarlinPermuteScales<device_type>(context_->GetComputeStreams()[kDeviceRank].Get(), scales.GetPtr<void>(),
+  InvokeMarlinPermuteScales<device_type>(context_->device->GetPrimaryComputeStream().Get(), scales.GetPtr<void>(),
                                          scalesPrePack.GetPtr<void>(), max_k, max_n, groupsize);
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 绑定scale
   weightPrePack.scales = &scalesPrePack;
@@ -820,13 +821,13 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
   Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
   int64_t default_duration = 0;
   {
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto begin_time = std::chrono::high_resolution_clock::now();
     std::vector<Tensor> output_tensors = {output};
     for (size_t it = 0; it < 100; it++) {
       marlin_matmul_layer.Forward({input_activation, weightPrePack}, output_tensors);
     }
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     auto end_time = std::chrono::high_resolution_clock::now();
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
@@ -854,7 +855,7 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
   std::vector<dtype> output_host(m * max_n);
   Memcpy(ref_host.data(), ref.data_ptr(), ref_host.size() * sizeof(dtype), MEMCPY_DEVICE_TO_HOST);
   Memcpy(output_host.data(), output.GetPtr<void>(), output_host.size() * sizeof(dtype), MEMCPY_DEVICE_TO_HOST);
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
   for (size_t idx = 0; idx < m * max_n; idx++) {
     EXPECT_NEAR(ref_host[idx], output_host[idx], 1.0);  // 算出来的结果数量级较大，不能用EXPECT_FLOAT_EQ完全比较
   }
@@ -893,19 +894,19 @@ TEST_F(LayerTest, BatchedMatMulLayerTest) {
     input_a_host[i] = static_cast<dtype>(random_range(eng));
   }
   MemcpyAsync(input_a.GetPtr<void>(), input_a_host.data(), input_a.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
 
   for (size_t i = 0; i < input_b.GetElementNumber(); ++i) {
     input_b_host[i] = static_cast<dtype>(random_range(eng));
   }
   MemcpyAsync(input_b.GetPtr<void>(), input_b_host.data(), input_b.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
 
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   std::vector<Tensor> output_tensors = {output};
   EXPECT_TRUE(batched_matmul_layer.Forward({input_a, input_b}, output_tensors).OK());
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 验证输出形状
   EXPECT_EQ(output.shape.size(), 3);
@@ -929,7 +930,7 @@ TEST_F(LayerTest, BatchedMatMulLayerTest) {
                  &beta, c_ptr, CUDA_R_16F, n, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
   }
 
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 比较结果
   std::vector<dtype> output_host(output.GetElementNumber());
@@ -949,7 +950,7 @@ TEST_F(LayerTest, BatchedMatMulLayerTest) {
 
 TEST_F(LayerTest, MacheteSearchStatusTest) {
 #ifdef ENABLE_CUDA
-  if (context_->ext->GetComputeCapacity() != 90) {
+  if (context_->device->ext->GetComputeCapacity() != 90) {
     return;
   }
   constexpr int kDeviceRank = 0;
@@ -1096,7 +1097,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
 TEST_F(LayerTest, Fp8MoeLayerTest) {
 #ifdef ENABLE_CUDA
 #  ifdef ENABLE_FP8
-  if (!context_->IsGemmFp8Supported()) {
+  if (!context_->global->IsGemmFp8Supported()) {
     return;
   }
   constexpr int kDeviceRank = 0;
@@ -1150,7 +1151,8 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
 
   // initialize input and weight tensor
   std::vector<Tensor> inputs(4);
-  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_hidden_size}, kDeviceRank);
+  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                     {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
   inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {expert_num, expert_num}, kDeviceRank);
   inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
                      {expert_num, expert_inter_size * 2, expert_hidden_size}, kDeviceRank);
@@ -1192,7 +1194,8 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
 
   // initialize output tensor
   std::vector<Tensor> outputs(1);
-  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_hidden_size}, kDeviceRank);
+  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                      {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
 
   // run moe_layer
   Fp8MoeLayer moe_layer = Fp8MoeLayer();
@@ -1204,7 +1207,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   moe_layer.Preprocess(model_config, runtime_config);
   EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
 
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // check output
   // output is a repetition of 0.1768
@@ -1271,8 +1274,10 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
 
   // initialize input and weight tensor
   std::vector<Tensor> inputs(4);
-  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_hidden_size}, kDeviceRank);
-  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_num}, kDeviceRank);
+  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                     {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
+  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_num},
+                     kDeviceRank);
   inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                      {expert_num, expert_hidden_size / 16, 2 * expert_inter_size * (num_bits / 2)}, kDeviceRank);
   inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -1307,7 +1312,8 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
 
   // initialize output tensor
   std::vector<Tensor> outputs(1);
-  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, expert_hidden_size}, kDeviceRank);
+  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+                      {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
 
   // run moe_layer
   MarlinMoeLayer moe_layer = MarlinMoeLayer();
@@ -1319,7 +1325,7 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
   moe_layer.Preprocess(model_config, runtime_config);
   EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
 
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // check output
   // output is a repetition of: [10.984, 10.984, 10.984, 10.984, 10.984, 10.984, 10.984, 10.984,
@@ -1328,7 +1334,7 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
                                           {std::vector<int64_t>(outputs[0].shape.begin(), outputs[0].shape.end())},
                                           options.dtype(GetTorchTypeFromDataType(outputs[0].dtype)))
                              .cpu()
-                             .view({outputs[0].shape[0] * outputs[0].shape[1] / 16, 2, 8})
+                             .view({static_cast<long>(outputs[0].shape[0] * outputs[0].shape[1] / 16), 2, 8})
                              .permute({1, 0, 2});
   EXPECT_TRUE(torch::all(torch::eq(tensor[0], 10.984)).item<bool>());
   EXPECT_TRUE(torch::all(torch::eq(tensor[1], 14.1)).item<bool>());
@@ -1374,7 +1380,7 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
     }
   }
   MemcpyAsync(gating_output.GetPtr<void>(), gating_host.data(), gating_output.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
 
   // 准备输出张量
   Tensor topk_weights, topk_ids;
@@ -1386,11 +1392,11 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
   std::vector<Tensor> input_tensors = {gating_output};
   std::vector<Tensor> output_tensors = {topk_weights, topk_ids};
 
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   // 测试前向传播
   EXPECT_TRUE(grouped_topk_layer.Forward(input_tensors, output_tensors).OK());
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // 验证输出
   std::vector<float> weights_host(num_tokens * topk);
@@ -1460,22 +1466,22 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
     e_bias_host[i] = 0.1f * i;  // 简单的偏置值
   }
   MemcpyAsync(e_bias.GetPtr<void>(), e_bias_host.data(), e_bias.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context_->GetMemoryManageStreams()[kDeviceRank]);
+              context_->device->GetMemoryManageStream());
 
   std::vector<Tensor> input_tensors_with_bias = {gating_output, e_bias};
   std::vector<Tensor> output_tensors_with_bias = {topk_weights, topk_ids};
 
-  StreamSynchronize(context_->GetMemoryManageStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   // 测试带偏置的前向传播
   EXPECT_TRUE(grouped_topk_layer_with_bias.Forward(input_tensors_with_bias, output_tensors_with_bias).OK());
-  StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
 #endif
 }
 
 TEST_F(LayerTest, MoeLayerTest) {
 #ifdef ENABLE_CUDA
-  if (context_->ext->GetComputeCapacity() != 90) {
+  if (context_->device->ext->GetComputeCapacity() != 90) {
     return;
   }
   constexpr int kDeviceRank = 0;
@@ -1701,10 +1707,12 @@ TEST_F(LayerTest, MoeLayerTest) {
     torch::Tensor w2_scales = torch::stack(all_w2_scales).to(torch::kBFloat16).view(GetTorchDataType<dtype>());
     auto w2_s_shape = w2_scales.sizes();
     torch::Tensor w2_scales_interleaved =
-        w2_scales.reshape({w2_s_shape[0], w2_s_shape[1], w2_s_shape[2] / interleave[1], interleave[1]});
+        w2_scales.reshape({w2_s_shape[0], w2_s_shape[1], static_cast<long>(w2_s_shape[2] / interleave[1]),
+                           static_cast<long>(interleave[1])});
     w2_scales_interleaved = w2_scales_interleaved.permute({0, 2, 1, 3});
     w2_scales_interleaved =
-        w2_scales_interleaved.reshape({w2_s_shape[0], w2_s_shape[2] / interleave[1], w2_s_shape[1] * interleave[1]});
+        w2_scales_interleaved.reshape({w2_s_shape[0], static_cast<long>(w2_s_shape[2] / interleave[1]),
+                                       static_cast<long>(w2_s_shape[1] * interleave[1])});
     fc2_weight_scale.copy_(w2_scales_interleaved.contiguous());
     // 步骤6
     std::vector<torch::Tensor> all_w1_scales;
@@ -1719,10 +1727,12 @@ TEST_F(LayerTest, MoeLayerTest) {
     torch::Tensor w1_w3_scales = all_w1_w3_scales.to(torch::kBFloat16).view(GetTorchDataType<dtype>());
     auto w1_w3_s_shape = w1_w3_scales.sizes();
     torch::Tensor w1_w3_scales_interleaved =
-        w1_w3_scales.reshape({w1_w3_s_shape[0], w1_w3_s_shape[1], w1_w3_s_shape[2] / interleave[0], interleave[0]});
+        w1_w3_scales.reshape({w1_w3_s_shape[0], w1_w3_s_shape[1], static_cast<long>(w1_w3_s_shape[2] / interleave[0]),
+                              static_cast<long>(interleave[0])});
     w1_w3_scales_interleaved = w1_w3_scales_interleaved.permute({0, 2, 1, 3});
-    w1_w3_scales_interleaved = w1_w3_scales_interleaved.reshape(
-        {w1_w3_s_shape[0], w1_w3_s_shape[2] / interleave[0], w1_w3_s_shape[1] * interleave[0]});
+    w1_w3_scales_interleaved =
+        w1_w3_scales_interleaved.reshape({w1_w3_s_shape[0], static_cast<long>(w1_w3_s_shape[2] / interleave[0]),
+                                          static_cast<long>(w1_w3_s_shape[1] * interleave[0])});
     fc13_weight_scale.copy_(w1_w3_scales_interleaved.contiguous());
     // 创建 cutlass moe layer
     CutlassMoeLayer cutlass_moe_layer = CutlassMoeLayer();
@@ -1785,7 +1795,7 @@ TEST_F(LayerTest, MoeLayerTest) {
                         kDeviceRank, cutlass_output.data_ptr());
     // 推理
     EXPECT_TRUE(cutlass_moe_layer.Forward(inputs, outputs).OK());
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
   }
 
   {
@@ -1865,7 +1875,7 @@ TEST_F(LayerTest, MoeLayerTest) {
                         kDeviceRank, triton_output.data_ptr());
     // 推理
     EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     unsetenv("EXPERIMENTAL_INT4_FP8_MOE");
   }
 
@@ -1896,7 +1906,7 @@ TEST_F(LayerTest, MoeLayerTest) {
                         topk_ids.data_ptr());
     // 推理
     EXPECT_TRUE(grouped_topk_layer.Forward(inputs, outputs).OK());
-    StreamSynchronize(context_->GetComputeStreams()[kDeviceRank]);
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
     // 计算参考结果
     torch::Tensor selected_experts = topk_ids.clone();
     torch::Tensor final_scales = topk_weights.clone();
@@ -1950,7 +1960,7 @@ TEST_F(LayerTest, MoeLayerTest) {
 
 TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
 #ifdef ENABLE_CUDA
-  if (context_->ext->GetComputeCapacity() != 90) {
+  if (context_->device->ext->GetComputeCapacity() != 90) {
     return;
   }
   constexpr int kDeviceRank = 0;

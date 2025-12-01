@@ -20,6 +20,7 @@
 #include "models/qwen2_moe/qwen2_moe_model.h"
 #include "models/qwen3_moe/qwen3_moe_model.h"
 #include "samplers/sampler.h"
+#include "tests/test.h"
 #include "utils/calc_intvec_hash.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
@@ -27,7 +28,6 @@
 #include "utils/search_path.h"
 #include "utils/singleton.h"
 #include "utils/string_utils.h"
-#include "tests/test.h"
 
 #include "models/base/fake_weight_for_test.h"
 #include "models/common/model_test_helper.h"
@@ -108,7 +108,7 @@ class FakeTinyWeightTest : public testing::Test {
   void SetUp() override {
     DeviceMemoryPool::Disable();
 
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -150,7 +150,7 @@ class FakeTinyWeightTest : public testing::Test {
     cache_manager_config.enable_prefix_caching = true;
 
     memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_,
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
                                                   block_allocator_creation_fn_);
     block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
     cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
@@ -192,7 +192,7 @@ class FakeTinyWeightTest : public testing::Test {
                                  const TestThresholds &thresholds) {
     SetDevice(rank_);
 #ifdef ENABLE_FP8
-    if (model_config.quant_config.method == QUANT_FP8_E4M3 && !context_->IsGemmFp8Supported()) {
+    if (model_config.quant_config.method == QUANT_FP8_E4M3 && !context_->global->IsGemmFp8Supported()) {
       std::cout
           << "model_config.quant_config.method == QUANT_FP8_E4M3 but Cublas is insufficient to support FP8, skip test."
           << std::endl;
@@ -236,12 +236,12 @@ class FakeTinyWeightTest : public testing::Test {
                    << Vector2Str(prefill_hidden_stat);
 
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
-    EventRecord(start, context_->GetComputeStreams()[rank_]);
+    EventRecord(start, context_->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
       fake_model->Forward(multi_forward_reqs);
     }
 
-    EventRecord(stop, context_->GetComputeStreams()[rank_]);
+    EventRecord(stop, context_->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     KLLM_LOG_DEBUG << log_prefix << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds
@@ -277,11 +277,11 @@ class FakeTinyWeightTest : public testing::Test {
                    << ", dist to baseline=" << dist << ", data= \n"
                    << Vector2Str(decode_hidden_stat);
 
-    EventRecord(start, context_->GetComputeStreams()[rank_]);
+    EventRecord(start, context_->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
       fake_model->Forward(multi_forward_reqs);
     }
-    EventRecord(stop, context_->GetComputeStreams()[rank_]);
+    EventRecord(stop, context_->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     KLLM_LOG_DEBUG << log_prefix << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds
@@ -297,7 +297,7 @@ class FakeTinyWeightTest : public testing::Test {
     llama.reset();
     llama_weight.reset();
 
-    StreamSynchronize(context_->GetMemoryManageStreams()[rank_]);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
     EventDestroy(stop);
     EventDestroy(start);
     DeviceSynchronize();

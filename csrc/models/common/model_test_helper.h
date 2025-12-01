@@ -12,7 +12,7 @@
 #include "layers/cast_layer.h"
 #include "models/base/fake_weight_for_test.h"
 #include "models/common/model_interface.h"
-#include "runtime/llm_runtime.h"
+
 namespace ksana_llm {
 
 template <typename T>
@@ -57,7 +57,7 @@ class FakeModel {
     if (model_config.type == "qwen2_vl") {
       mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3}, rank_);
       MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config.rope_scaling_factor_config.mrope_section.data(),
-                  3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[rank_]);
+                  3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     }
     model_creation_config.Init(model_config, runtime_config, buffers_.cos_sin_cache_tensor_,
                                model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,
@@ -115,14 +115,14 @@ class FakeModel {
   Status LookupEmbedding() {
     std::vector<int> input_ids_cpu;
     std::vector<float> residual_buffer_vector;
-    Tensor& input_ids = forwarding_context_.model_input_->input_ids;
+    Tensor& input_ids = forwarding_context_.GetModelInput()->input_ids;
     size_t input_ids_num = input_ids.GetElementNumber();
     KLLM_LOG_INFO << "input_ids_num " << input_ids_num;
 
     // Fetch input ids from device
     input_ids_cpu.resize(input_ids_num);
     MemcpyAsync(input_ids_cpu.data(), input_ids.GetPtr<void>(), input_ids_cpu.size() * sizeof(int),
-                MEMCPY_DEVICE_TO_HOST, context_->GetD2HStreams()[rank_]);
+                MEMCPY_DEVICE_TO_HOST, context_->device->GetD2HStream());
     DeviceSynchronize();
 
     FakeEmbeddingResults(input_ids_cpu, residual_buffer_vector, head_num_, size_per_head_);
@@ -210,7 +210,6 @@ class ForwardRequestBuilderForTest {
 
     infer_reqs_[req_id] = infer_req;
     std::vector<float*> logits_buf;  // TODO(robertyuan): this buffer seems useless, but it refs to model_instance
-    LlmRuntime::BuildForwardRequestFromInferRequest(forward_req, infer_req, layer_num_, logits_buf);
   }
 
  private:

@@ -23,7 +23,7 @@
 #include "gtest/gtest.h"
 #include "connector/router_client/router_client.h"
 #ifdef ENABLE_CUDA
-#  include "utils/nvidia/nccl_utils.h"
+#  include "device/nvidia/nccl_utils.h"
 #endif
 namespace ksana_llm {
 

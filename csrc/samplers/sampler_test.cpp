@@ -23,7 +23,7 @@ class SamplerTest : public testing::Test {
 
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -89,8 +89,8 @@ class SamplerTest : public testing::Test {
                              vocab_size_ * max_batch_size_));
     }
     MemcpyAsync(logits_buf_, logits_buf_cpu.data(), logits_buf_cpu.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
-                context_->GetH2DStreams()[device_id_]);
-    StreamSynchronize(context_->GetH2DStreams()[device_id_]);
+                context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetH2DStream());
   }
 
   void SetupNoRepeatInputs() {
@@ -144,13 +144,13 @@ TEST_F(SamplerTest, DecoderNoRepeatNgramProcessorTest) {
   // Test decoder_no_repeat_ngram_size = 1
   sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_, last_step_token_num_,
-                                          context_->GetComputeStreams()[device_id_]);
+                                          context_->device->GetPrimaryComputeStream());
   VerifyNoRepeatNgrams({0, 0});
 
   output_tokens_.push_back(6);
   sampler_->DecoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_, last_step_token_num_,
-                                          context_->GetComputeStreams()[device_id_]);
+                                          context_->device->GetPrimaryComputeStream());
   VerifyNoRepeatNgrams({0, -std::numeric_limits<float>::infinity()});
 }
 
@@ -164,19 +164,19 @@ TEST_F(SamplerTest, NoRepeatNgramProcessorTest) {
   // Test encoder_no_repeat_ngram_size = 1
   sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
-                                          context_->GetComputeStreams()[device_id_]);
+                                          context_->device->GetPrimaryComputeStream());
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
 
   output_tokens_.push_back(6);
   sampler_->EncoderNoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                           &output_tokens_, &ngram_dict_, vocab_size_,
-                                          context_->GetComputeStreams()[device_id_]);
+                                          context_->device->GetPrimaryComputeStream());
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), 0});
 
   // Test no_repeat_ngram_size = 1
   sampler_->NoRepeatNgramProcessor(reinterpret_cast<float *>(logits_buf_), ngram_size_, input_token_size,
                                    &output_tokens_, &ngram_dict_, vocab_size_, last_step_token_num_,
-                                   context_->GetComputeStreams()[device_id_]);
+                                   context_->device->GetPrimaryComputeStream());
   VerifyNoRepeatNgrams({-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()});
 }
 
@@ -192,7 +192,7 @@ TEST_F(SamplerTest, ArgMaxSamplerTest) {
   SetLogitsBuf(logits_buf_cpu);
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id_]);
+  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
   EXPECT_EQ(6, (*sample_req.sampling_result_tokens).back());
 }
@@ -217,7 +217,7 @@ TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
   SetLogitsBuf(logits_buf_cpu);
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id_]);
+  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
   EXPECT_EQ(3, (*sample_req.sampling_result_tokens).back());
 }
@@ -233,7 +233,7 @@ TEST_F(SamplerTest, TemperatureAutoVerifyTest) {
   float *device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;
   sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
-                                            context_->GetComputeStreams()[device_id_]);
+                                            context_->device->GetPrimaryComputeStream());
 
   std::vector<float> temperature_cpu = sampler_->GetHostTemperatures();
   EXPECT_NEAR(1.0f, temperature_cpu[0], 1e-6);
@@ -271,7 +271,7 @@ TEST_F(SamplerTest, LogitsTargetGatherAllTest) {
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
   // 执行 Sampling
-  sampler_->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id_]);
+  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
 
   // 注意：对于 GATHER_ALL 模式，CopyProbsOutputToRequests 方法会跳过将结果复制到 response 中
   // 因此我们不期望在 response 中找到 "logits" 数据
@@ -294,7 +294,7 @@ TEST_F(SamplerTest, LogprobsSamplerTest) {
   sampling_config_.logprobs_num = 2;
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id_]);
+  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, sample_req.logprobs->size());
 
   // logprobs is not supported in ACL.
@@ -325,7 +325,7 @@ TEST_F(SamplerTest, MTPSampleTest) {
 
   // For Repetition Penalty
   sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
-                                            context_->GetComputeStreams()[device_id_]);
+                                            context_->device->GetPrimaryComputeStream());
   std::vector<float> inv_repetition_penalties = sampler_->GetInvRepeatPenalty();
   for (int token_id : token_ids_) {
     EXPECT_NEAR(2.0f, inv_repetition_penalties[token_id], 1e-6);
@@ -336,7 +336,7 @@ TEST_F(SamplerTest, MTPSampleTest) {
   sample_reqs[0].forwarding_tokens->push_back(6);
   sample_reqs[0].forwarding_tokens->push_back(7);
   sampler_->PrepareDeviceLogitsAndParameter(sample_reqs, sampling_device_parameter, device_logits,
-                                            context_->GetComputeStreams()[device_id_]);
+                                            context_->device->GetPrimaryComputeStream());
   std::vector<float> norepeat_ngrams = sampler_->GetNorepeatNgrams();
   for (int token_id : forward_token_ids_) {
     EXPECT_EQ(-std::numeric_limits<float>::infinity(), norepeat_ngrams[token_id]);
@@ -359,7 +359,7 @@ TEST_F(SamplerTest, ApplyGrammarMaskDisabledTest) {
   // Test with no grammar matcher (should return early due to enable_xgrammar=false)
   sample_reqs[0].grammar_matcher = nullptr;
   sampler_->ApplyGrammarMask(sample_reqs, device_logits, sampling_device_parameter,
-                             context_->GetComputeStreams()[device_id_]);
+                             context_->device->GetPrimaryComputeStream());
 
   EXPECT_TRUE(true);  // Test passes if no exception is thrown
 #else
@@ -388,12 +388,12 @@ TEST_F(SamplerTest, ApplyGrammarMaskEnabledTest) {
   // Test with no grammar matcher (should return early due to empty grammar_req_indices)
   sample_reqs[0].grammar_matcher = nullptr;
   grammar_sampler->ApplyGrammarMask(sample_reqs, device_logits, sampling_device_parameter,
-                                    context_->GetComputeStreams()[device_id_]);
+                                    context_->device->GetPrimaryComputeStream());
 
   // Test with MTP (should be skipped even if grammar matcher exists)
   sample_reqs[0].sampling_token_num = 2;
   grammar_sampler->ApplyGrammarMask(sample_reqs, device_logits, sampling_device_parameter,
-                                    context_->GetComputeStreams()[device_id_]);
+                                    context_->device->GetPrimaryComputeStream());
 
   EXPECT_TRUE(true);  // Test passes if no exception is thrown
 #else
@@ -436,14 +436,14 @@ TEST_F(SamplerTest, ApplyTokenBitmaskTest) {
   void *device_bitmask;
   Malloc(&device_bitmask, bitmask_elements * sizeof(int32_t));
   MemcpyAsync(device_bitmask, bitmask_cpu.data(), bitmask_elements * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
-              context_->GetH2DStreams()[device_id_]);
+              context_->device->GetH2DStream());
 
   // Test ApplyTokenBitmaskSelective
   std::vector<size_t> logits_offsets = {0};
   sampler_->ApplyTokenBitmaskSelective(reinterpret_cast<float *>(logits_buf_), device_bitmask, vocab_size_,
-                                       logits_offsets, context_->GetComputeStreams()[device_id_]);
+                                       logits_offsets, context_->device->GetPrimaryComputeStream());
 
-  StreamSynchronize(context_->GetComputeStreams()[device_id_]);
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
   Free(device_bitmask);
   EXPECT_TRUE(true);  // Test passes if no exception is thrown
 #else

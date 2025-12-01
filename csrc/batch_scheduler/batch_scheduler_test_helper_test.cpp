@@ -319,8 +319,6 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
 
   virtual void Stop() override {}
 
-  virtual void SetLlmRuntime(std::shared_ptr<LlmRuntime> llm_runtime) override {}
-
   virtual void Start() override {}
 
   std::future<ScheduleTaskPtr> SubmitSchedulingTask(size_t multi_batch_id) override {

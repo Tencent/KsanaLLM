@@ -6,10 +6,10 @@
 #include <numeric>
 
 #include "device/device_types.h"
-#include "utils/singleton.h"
 #include "tensor.h"
 #include "tensor_test_helper.h"
 #include "test.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -34,8 +34,7 @@ TEST(TensorTest, CommonTest) {
   constexpr size_t tensor_parallel_size = 1;
   constexpr int attn_data_parallel_size = 1;
   constexpr int multi_batch_num = 1;
-  std::shared_ptr<Context> context =
-      std::make_shared<Context>(tensor_parallel_size, attn_data_parallel_size, multi_batch_num);
+  std::shared_ptr<Context> context = std::make_shared<Context>();
   constexpr size_t ELEM_NUM = 16;
   constexpr int RANK = 0;
 
@@ -61,17 +60,17 @@ TEST(TensorTest, CommonTest) {
 
   tensor_with_block_id_on_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {ELEM_NUM}, RANK);
   MemcpyAsync(tensor_with_block_id_on_dev.GetPtr<int32_t>(), src_data.data(),
-              tensor_with_block_id_on_dev.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, context->GetH2DStreams()[RANK]);
-  StreamSynchronize(context->GetH2DStreams()[RANK]);
+              tensor_with_block_id_on_dev.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE, context->device->GetH2DStream());
+  StreamSynchronize(context->device->GetH2DStream());
   tensor_with_refer_ptr_on_dev = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {ELEM_NUM}, RANK,
                                         tensor_with_block_id_on_dev.GetPtr<int32_t>());
   MemcpyAsync(tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(), tensor_with_block_id_on_dev.GetPtr<int32_t>(),
-              tensor_with_refer_ptr_on_dev.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context->GetD2DStreams()[RANK]);
-  StreamSynchronize(context->GetD2DStreams()[RANK]);
+              tensor_with_refer_ptr_on_dev.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, context->device->GetD2DStream());
+  StreamSynchronize(context->device->GetD2DStream());
   output_data = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {ELEM_NUM}, RANK);
   MemcpyAsync(output_data.GetPtr<int32_t>(), tensor_with_refer_ptr_on_dev.GetPtr<int32_t>(),
-              tensor_with_refer_ptr_on_dev.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, context->GetD2HStreams()[RANK]);
-  StreamSynchronize(context->GetD2HStreams()[RANK]);
+              tensor_with_refer_ptr_on_dev.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST, context->device->GetD2HStream());
+  StreamSynchronize(context->device->GetD2HStream());
   for (size_t src_idx = 0; src_idx < src_data.size(); ++src_idx) {
     EXPECT_EQ(output_data.GetPtr<int32_t>()[src_idx], src_data[src_idx]);
   }
@@ -84,9 +83,9 @@ TEST(TensorTest, CommonTest) {
   // for serialization Save/Load from npy file
   std::vector<int32_t> data = {1, 2, 3, 4};
   MemcpyAsync(tensor_on_device.GetPtr<int32_t>(), data.data(), tensor_on_device.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-              context->GetD2HStreams()[RANK]);
+              context->device->GetD2HStream());
 
-  StreamSynchronize(context->GetD2HStreams()[RANK]);
+  StreamSynchronize(context->device->GetD2HStream());
 
   tensor_on_device.SaveToNpyFile(file_path);
 

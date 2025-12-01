@@ -39,9 +39,9 @@ class PrefixCacheManagerTest : public testing::Test {
       return std::make_shared<FakedBlockAllocator>(location, block_num, block_size, rank, memory_allocator, context);
     };
 
-    context_ = std::make_shared<Context>(tensor_para_size, attn_data_parallel_size, 1);
+    context_ = std::make_shared<Context>();
     memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_,
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
                                                   block_allocator_creation_fn_);
 
     cache_manager_config.block_token_num = 16;

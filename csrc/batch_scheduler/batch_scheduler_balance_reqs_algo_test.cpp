@@ -19,7 +19,7 @@ class TestBatchScheduler : public BatchScheduler {
  public:
   TestBatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
                      std::vector<std::shared_ptr<ModelInstance>> req_group)
-      : BatchScheduler(batch_scheduler_config, runtime_config, req_group) {}
+      : BatchScheduler(batch_scheduler_config, runtime_config, nullptr, nullptr) {}
 
   void AddToWaitingReqs(std::vector<std::shared_ptr<InferRequest>>& requests) {
     std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);

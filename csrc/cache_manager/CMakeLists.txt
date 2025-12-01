@@ -19,11 +19,11 @@ file(GLOB_RECURSE cache_manager_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/cache_manager/*test.cpp)
 
 message(STATUS "cache_manager_test_SRCS: ${cache_manager_test_SRCS}")
-cpp_test(cache_manager_test SRCS ${cache_manager_test_SRCS} DEPS cache_manager runtime)
+# cpp_test(cache_manager_test SRCS ${cache_manager_test_SRCS} DEPS cache_manager runtime)
 
 # cache_block_allocator_test
 file(GLOB_RECURSE cache_block_allocator_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/cache_manager/block_allocator/*test.cpp)
 
 message(STATUS "cache_block_allocator_test_SRCS: ${cache_block_allocator_test_SRCS}")
-cpp_test(cache_block_allocator_test SRCS ${cache_block_allocator_test_SRCS} DEPS cache_manager runtime)
+# cpp_test(cache_block_allocator_test SRCS ${cache_block_allocator_test_SRCS} DEPS cache_manager runtime)

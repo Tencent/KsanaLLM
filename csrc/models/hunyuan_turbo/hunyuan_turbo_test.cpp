@@ -8,6 +8,7 @@
 
 #include "cache_manager/prefix_cache_manager.h"
 #include "device/device_types.h"
+#include "models/base/base_model.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_model.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_weight.h"
 #include "samplers/sampler.h"
@@ -27,7 +28,7 @@ using namespace ksana_llm;
 class HunyuanTurboTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
     // read config.json,
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -58,7 +59,7 @@ class HunyuanTurboTest : public testing::Test {
     block_allocator_manager_config[1] = group_1_config;
 
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
     block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
 
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
@@ -115,7 +116,7 @@ class HunyuanTurboTest : public testing::Test {
 
       GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
       hunyuan_turbo_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-      StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
+      StreamSynchronize(context_->device->GetMemoryManageStream());
     }
     hunyuan_turbo_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<HunyuanTurboModel> hunyuan_turbo =
@@ -167,13 +168,13 @@ class HunyuanTurboTest : public testing::Test {
     decode_forward.infer_stage = InferStage::STATE_DECODE;
     decode_forward.kv_cached_token_num = decode_forward.forwarding_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {forward, decode_forward};
-    EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, nullptr, RunMode::kMain).OK());
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
-    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    EventRecord(start, context_->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, multi_forward_reqs, false);
+      hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
-    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventRecord(stop, context_->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -219,7 +220,7 @@ class HunyuanTurboTest : public testing::Test {
 
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context_);
-    sampler->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id]);
+    sampler->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
     EXPECT_EQ(311, generated_tokens0[0]);
     EXPECT_EQ(311, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
@@ -231,8 +232,8 @@ class HunyuanTurboTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     // Decode
-    EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, false).OK());
-    sampler->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    sampler->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
     EXPECT_EQ(279, generated_tokens0[0]);
     EXPECT_EQ(279, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
@@ -244,8 +245,8 @@ class HunyuanTurboTest : public testing::Test {
     }
 
 #ifdef ENABLE_CUDA
-    EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, false).OK());
-    sampler->Sampling(0, sample_reqs, context_->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    sampler->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
     EXPECT_EQ(4113, generated_tokens0[0]);
     EXPECT_EQ(4113, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).push_back(generated_tokens0[0]);
@@ -253,15 +254,15 @@ class HunyuanTurboTest : public testing::Test {
     generated_tokens0.clear();
     generated_tokens1.clear();
 #endif
-    EventRecord(start, context_->GetComputeStreams()[device_id]);
+    EventRecord(start, context_->device->GetPrimaryComputeStream());
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, multi_forward_reqs, false);
+      hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
-    EventRecord(stop, context_->GetComputeStreams()[device_id]);
+    EventRecord(stop, context_->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -269,7 +270,7 @@ class HunyuanTurboTest : public testing::Test {
     hunyuan_turbo.reset();
     hunyuan_turbo_weight.reset();
 
-    StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
     EventDestroy(stop);
     EventDestroy(start);
     DeviceSynchronize();

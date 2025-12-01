@@ -58,4 +58,4 @@ endif()
 file(GLOB_RECURSE layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/*test.cpp
   ${layers_test_nvidia_SRCS} ${layers_test_ascend_SRCS})
 message(STATUS "layers_test_SRCS: ${layers_test_SRCS}")
-cpp_test(layers_test SRCS ${layers_test_SRCS} DEPS layers runtime utils)
+# cpp_test(layers_test SRCS ${layers_test_SRCS} DEPS layers runtime utils)

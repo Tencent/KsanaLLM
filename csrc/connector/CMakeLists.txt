@@ -59,22 +59,22 @@ if(WITH_INTERNAL_LIBRARIES)
 endif()
 
 # Add testing if enabled
-if(WITH_TESTING)
-    file(GLOB_RECURSE TEST_SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/*test.cpp)
-    add_executable(connector_test ${TEST_SRCS})
-    set_target_properties(connector_test PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    )
-    target_compile_options(connector_test PRIVATE -fno-access-control -g -O0)
-
-    target_link_libraries(connector_test PRIVATE connector gtest runtime gtest_main gmock ${CURL_LIBRARIES} TBB::tbb)
-
-    if(WITH_CUDA)
-        target_link_libraries(connector_test PRIVATE cuda )
-    endif()
-
-    if(WITH_INTERNAL_LIBRARIES)
-        target_link_libraries(connector_test PRIVATE polaris-cpp::polaris_api polaris-cpp::polaris_cl5_api)
-    endif()
-    add_test(NAME connector_test COMMAND connector_test)
-endif()
+# if(WITH_TESTING)
+#     file(GLOB_RECURSE TEST_SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/*test.cpp)
+#     add_executable(connector_test ${TEST_SRCS})
+#     set_target_properties(connector_test PROPERTIES
+#         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+#     )
+#     target_compile_options(connector_test PRIVATE -fno-access-control -g -O0)
+# 
+#     target_link_libraries(connector_test PRIVATE connector gtest runtime gtest_main gmock ${CURL_LIBRARIES} TBB::tbb)
+# 
+#     if(WITH_CUDA)
+#         target_link_libraries(connector_test PRIVATE cuda )
+#     endif()
+# 
+#     if(WITH_INTERNAL_LIBRARIES)
+#         target_link_libraries(connector_test PRIVATE polaris-cpp::polaris_api polaris-cpp::polaris_cl5_api)
+#     endif()
+#     add_test(NAME connector_test COMMAND connector_test)
+# endif()

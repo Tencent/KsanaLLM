@@ -20,6 +20,10 @@ using namespace ksana_llm;
 
 class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
  public:
+  ContinuousBatchingStrategyTest(const BatchSchedulerConfig &batch_scheduler_config,
+                                 const RuntimeConfig &runtime_config, std::shared_ptr<Environment> env)
+      : ContinuousBatchingStrategy(batch_scheduler_config, runtime_config, env) {}
+
   using ContinuousBatchingStrategy::AddTransferMeta;
   using ContinuousBatchingStrategy::ContinuousBatchingStrategy;
   using ContinuousBatchingStrategy::ProcessDecodeTransferQueue;
@@ -38,7 +42,6 @@ class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
 class ContinuousBatchingTest : public testing::Test {
  protected:
   ContinuousBatchingTest() {
-    InitializeScheduleOutputPool();
     constexpr int kTpNum = 2;
     constexpr int kAttnDpNum = 2;
     constexpr int kMultiBatchNum = 1;
@@ -62,9 +65,9 @@ class ContinuousBatchingTest : public testing::Test {
       runtime_config.enable_mtp_module = true;
     }
     continuous_batching_strategy_ =
-        std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, runtime_config);
+        std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, runtime_config, nullptr);
     size_t multi_batch_id = 0;
-    continuous_batching_strategy_->SetBatchState(std::make_shared<BatchState>(multi_batch_id, batch_scheduler_config));
+    continuous_batching_strategy_->SetBatchState(std::make_shared<BatchState>(0, batch_scheduler_config, nullptr));
 
     BlockAllocatorGroupConfig group_1_config;
     group_1_config.devices = {0, 1};
@@ -75,9 +78,9 @@ class ContinuousBatchingTest : public testing::Test {
     BlockAllocatorManagerConfig block_allocator_manager_config;
     block_allocator_manager_config[1] = group_1_config;
 
-    std::shared_ptr<Context> context = std::make_shared<Context>(kTpNum, kAttnDpNum, kMultiBatchNum);
+    std::shared_ptr<Context> context = std::make_shared<Context>();
     std::shared_ptr<MemoryAllocator> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context);
 
     std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
         block_allocator_manager.GetBlockAllocatorGroup(1);
@@ -93,7 +96,6 @@ class ContinuousBatchingTest : public testing::Test {
   }
 
   ~ContinuousBatchingTest() {
-    DestroyScheduleOutputPool();
     TransferEngine::GetInstance()->CleanupTransferMeta(123);
     const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();

@@ -11,7 +11,6 @@
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "models/base/model_weight.h"
 #include "modules/attention/multihead_latent_attention.h"
-#include "runtime/llm_runtime.h"
 #include "samplers/sampler.h"
 #include "tests/test.h"
 #include "utils/absorb_weights_type.h"
@@ -52,44 +51,44 @@ Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_ra
 #ifdef ENABLE_CUDA
   if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
-                               &(context_->GetMemoryManageStreams()[dev_rank]));
+                               &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToHalf(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float16>(),
-        context_->GetMemoryManageStreams()[dev_rank].Get()));
+        context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
-                               &(context_->GetMemoryManageStreams()[dev_rank]));
+                               &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToBFloat16(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<bfloat16>(),
-        context_->GetMemoryManageStreams()[dev_rank].Get()));
+        context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
-                               &(context_->GetMemoryManageStreams()[dev_rank]));
+                               &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToFloat(input_tensor.GetPtr<float16>(),
                                                            input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
-                                                           context_->GetMemoryManageStreams()[dev_rank].Get()));
+                                                           context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
-                               &(context_->GetMemoryManageStreams()[dev_rank]));
+                               &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToFloat(
         input_tensor.GetPtr<bfloat16>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
-        context_->GetMemoryManageStreams()[dev_rank].Get()));
+        context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP16) {
     input_tensor.dtype = new_dtype;
     // Inplace cast
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToHalf(input_tensor.GetPtr<void>(),
                                                               input_tensor.GetElementNumber(),
-                                                              context_->GetMemoryManageStreams()[dev_rank].Get()));
+                                                              context_->device->GetMemoryManageStream().Get()));
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_BF16) {
     input_tensor.dtype = new_dtype;
     // Inplace cast
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToBFloat16(input_tensor.GetPtr<void>(),
                                                               input_tensor.GetElementNumber(),
-                                                              context_->GetMemoryManageStreams()[dev_rank].Get()));
+                                                              context_->device->GetMemoryManageStream().Get()));
   } else {
     KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
   }
@@ -107,12 +106,12 @@ void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector, std::s
   }
 
   Tensor fp32_cast = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, tensor.shape, device_rank, nullptr,
-                            &(context->GetMemoryManageStreams()[device_rank]));
+                            &(context->device->GetMemoryManageStream()));
   MemcpyAsync(fp32_cast.GetPtr<void>(), f_vector.data(), f_vector.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
-              context->GetMemoryManageStreams()[device_rank]);
+              context->device->GetMemoryManageStream());
   CastDeviceTensorType(fp32_cast, tensor.dtype, device_rank, context);
   MemcpyAsync(tensor.GetPtr<void>(), fp32_cast.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
-              context->GetMemoryManageStreams()[device_rank]);
+              context->device->GetMemoryManageStream());
 }
 
 template <typename T>
@@ -158,11 +157,6 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
   Status CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                          const bool is_multi_token_forward, const std::vector<ForwardRequest>& forward_reqs) {
     forwarding_context_->model_input_->ParseFromRequests(forward_reqs);
-
-    // Set shape and type of hidden unit.
-    SetHiddenUnitMeta(forwarding_context_->multi_batch_id_,
-                      {forwarding_context_->model_input_->input_ids.shape[0], model_config_.hidden_units},
-                      model_config_.weight_data_type);
 
     // create forward shape tensor
     forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {
@@ -274,14 +268,14 @@ class TestWeight : public BaseWeight {
     DataType weight_type = GetKsanaDataType<T>();
     for (auto& [tensor_name, shape] : add_tensor_map) {
       weights_map_[tensor_name] = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, shape, device_id,
-                                         nullptr, &(context_->GetMemoryManageStreams()[device_id]));
+                                         nullptr, &(context_->device->GetMemoryManageStream()));
       Tensor& tensor = weights_map_.at(tensor_name);
       std::vector<float> input_data(tensor.GetElementNumber());
       for (size_t i = 0; i < input_data.size(); i++) {
         input_data[i] = 1.0f / (i % 97 * 0.1f + 1.0f) * pow(-1, (i % 7));
       }
       MemcpyAsync(tensor.template GetPtr<void>(), reinterpret_cast<void*>(input_data.data()), tensor.GetTotalBytes(),
-                  MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[device_id]);
+                  MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
       CastDeviceTensorType(tensor, weight_type, device_id, context_);
     }
   }
@@ -308,7 +302,7 @@ class MlaTest : public testing::Test {
       SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
     }
 
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -353,7 +347,7 @@ class MlaTest : public testing::Test {
     block_allocator_manager_config[1] = group_1_config;
 
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
     block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
 
     CacheManagerConfig cache_manager_config;
@@ -420,8 +414,6 @@ class MlaTest : public testing::Test {
     // for rank_0
     forward.atb_kv_cache_base_blk_ids.clear();
     forward.atb_kv_cache_base_blk_ids.resize(1);
-    LlmRuntime::BuildFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward.atb_kv_cache_base_blk_ids,
-                                       cache_manager);
 #endif
     test_mla_model->CommonAttention(0, bs1, true, {forward});
     forward.forwarding_tokens->push_back(321);

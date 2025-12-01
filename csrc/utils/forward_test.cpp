@@ -6,17 +6,17 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "device/device_types.h"
 #include "models/common/model_test_helper.h"
 #include "models/llama/llama_model.h"
 #include "samplers/sampler.h"
+#include "tests/test.h"
 #include "utils/calc_intvec_hash.h"
-#include "device/device_types.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
-#include "tests/test.h"
 
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/pytorch_file_tensor_loader.h"
@@ -48,7 +48,7 @@ class ForwardTest : public testing::Test {
   void SetUp() override {
     DeviceMemoryPool::Disable();
 
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
     // 解析 config.json，初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -84,7 +84,7 @@ class ForwardTest : public testing::Test {
     cache_manager_config.enable_prefix_caching = false;
 
     memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_,
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
                                                   block_allocator_creation_fn_);
     block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
     cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
@@ -125,7 +125,7 @@ class ForwardTest : public testing::Test {
       GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
 
       llama_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-      StreamSynchronize(context_->GetMemoryManageStreams()[device_id]);
+      StreamSynchronize(context_->device->GetMemoryManageStream());
     }
     llama_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<LlamaModel> llama =
@@ -173,7 +173,7 @@ class ForwardTest : public testing::Test {
 
     // 执行 Forward
     std::vector<ForwardRequest> forward_reqs = {forward};
-    Status status = llama->Forward(multi_batch_id, llama_weight, forward_reqs, false);
+    Status status = llama->Forward(multi_batch_id, llama_weight, forward_reqs, nullptr, RunMode::kMain);
     EXPECT_TRUE(status.OK()) << "Forward failed: " << status.GetMessage();
 
     // 输出 ForwardRequest 的 response
@@ -293,7 +293,7 @@ class ForwardTest : public testing::Test {
 
     // 执行 Forward
     std::vector<ForwardRequest> forward_reqs = {forward};
-    Status status = llama->Forward(multi_batch_id, llama_weight, forward_reqs, false);
+    Status status = llama->Forward(multi_batch_id, llama_weight, forward_reqs, nullptr, RunMode::kMain);
     EXPECT_TRUE(status.OK()) << "Forward failed: " << status.GetMessage();
 
     // 输出 ForwardRequest 的 response

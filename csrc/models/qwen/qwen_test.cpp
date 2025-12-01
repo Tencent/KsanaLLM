@@ -8,7 +8,6 @@
 #include "cache_manager/prefix_cache_manager.h"
 #include "models/qwen/qwen_model.h"
 #include "runtime/layer_progress_tracker.h"
-#include "runtime/llm_runtime.h"
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "utils/dynamic_memory_pool.h"
@@ -34,7 +33,7 @@ class QwenTest : public testing::Test {
     std::string model_path = "/model/qwen1.5-hf/0.5B-Chat";
     std::string yaml_path = "../../../../examples/llama7b/ksana_llm.yaml";
     SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
-    context = std::make_shared<Context>(1, 1, 1);
+    context = std::make_shared<Context>();
     expected_tokens = {{13790, 397}};
 
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
@@ -77,7 +76,7 @@ class QwenTest : public testing::Test {
     block_allocator_manager_config[1] = group_1_config;
 
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context);
     block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
 
     CacheManagerConfig cache_manager_config;
@@ -120,7 +119,7 @@ class QwenTest : public testing::Test {
     std::unique_ptr<WeightInstance> weight_instance =
         std::make_unique<WeightInstance>(model_config, runtime_config, context);
     weight_instance->Load();
-    std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight(/*rank*/ 0);
+    std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight(/*rank*/);
     std::shared_ptr<QwenModel> qwen =
         std::make_shared<QwenModel>(model_config, runtime_config, device_id, context, qwen_weight);
     qwen->AllocResources(multi_batch_id);
@@ -164,8 +163,6 @@ class QwenTest : public testing::Test {
     forward.kv_cache_ptrs.resize(1);  // rank num = 1
     block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 
-    LlmRuntime::BuildFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward.atb_kv_cache_base_blk_ids,
-                                       cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward.kv_cache_ptrs[0][block_idx], 0, runtime_config.attn_backend_config.block_size);
       KLLM_LOG_DEBUG << fmt::format(
@@ -185,19 +182,19 @@ class QwenTest : public testing::Test {
     Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback([&](int device_id, int layer_index) {
       KLLM_LOG_INFO << "LayerProgressTracker : device_id: " << device_id << " , layer_index: " << layer_index;
     });
-    EXPECT_TRUE(qwen->Forward(multi_batch_id, qwen_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(qwen->Forward(multi_batch_id, qwen_weight, forward_reqs, nullptr, RunMode::kMain).OK());
     Singleton<LayerProgressTracker>::GetInstance()->Cleanup();
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     // warmup
     for (int i = 0; i < rounds; ++i) {
-      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, false);
+      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
     // test performance
-    EventRecord(start, context->GetComputeStreams()[device_id]);
+    EventRecord(start, context->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, false);
+      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
-    EventRecord(stop, context->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -240,7 +237,7 @@ class QwenTest : public testing::Test {
 
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
-    sampler->Sampling(0, sample_reqs, context->GetComputeStreams()[device_id]);
+    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -261,8 +258,8 @@ class QwenTest : public testing::Test {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
-    EXPECT_TRUE(qwen->Forward(multi_batch_id, qwen_weight, forward_reqs, false).OK());
-    sampler->Sampling(0, sample_reqs, context->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(qwen->Forward(multi_batch_id, qwen_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -283,15 +280,15 @@ class QwenTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
 
-    EventRecord(start, context->GetComputeStreams()[device_id]);
+    EventRecord(start, context->device->GetPrimaryComputeStream());
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, false);
+      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
-    EventRecord(stop, context->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -300,7 +297,7 @@ class QwenTest : public testing::Test {
     qwen.reset();
     qwen_weight.reset();
 
-    StreamSynchronize(context->GetMemoryManageStreams()[device_id]);
+    StreamSynchronize(context->device->GetMemoryManageStream());
     EventDestroy(stop);
     EventDestroy(start);
     DeviceSynchronize();

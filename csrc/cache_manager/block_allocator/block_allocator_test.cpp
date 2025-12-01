@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "cache_manager/block_allocator/block_allocator.h"
+#include "cache_manager/block_allocator/engine_block_allocator.h"
 
 #include <gtest/gtest.h>
 
@@ -16,7 +16,7 @@ using namespace ksana_llm;
 class BlockAllocatorTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(device_num_, attn_dp_worker_num_, multi_batch_num_);
+    context_ = std::make_shared<Context>();
     memory_allocator_ = std::make_shared<MemoryAllocator>();
   }
 
@@ -37,8 +37,7 @@ TEST_F(BlockAllocatorTest, TestBlockAllocator) {
   for (MemoryLocation location : {MemoryLocation::LOCATION_HOST, MemoryLocation::LOCATION_DEVICE}) {
     size_t block_num = 20;
     size_t block_size = 1024 * 1024;
-    block_allocator_ =
-        std::make_shared<BlockAllocator>(location, block_num, block_size, 0, memory_allocator_, context_);
+    block_allocator_ = std::make_shared<EngineBlockAllocator>(block_num);
     block_allocator_->PreAllocateBlocks();
 
     // Check block number.
@@ -105,7 +104,7 @@ TEST_F(BlockAllocatorTest, TestBlockAllocatorManager) {
   block_allocator_manager_config[1] = group_1_config;
   block_allocator_manager_config[2] = group_2_config;
 
-  BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context_);
+  BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
 
   // Get host allocator
   std::shared_ptr<BlockAllocatorInterface> host_allocator_1 =

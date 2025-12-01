@@ -28,7 +28,6 @@ class BatchSchedulerTest : public testing::Test {
 
     // Init BatchSchedulerEnvironmentSimulator and BatchScheduler
     InitDefaultConfig();
-    InitializeScheduleOutputPool();
 
     block_allocator_group = std::make_shared<FakedBlockAllocatorGroup>(block_manager_config_, tp_num);
 
@@ -38,7 +37,7 @@ class BatchSchedulerTest : public testing::Test {
     int pp_batch_num = 1;
     std::string config_file = GetTestConfigFile();
     Singleton<Environment>::GetInstance()->ParseConfig(config_file);
-    std::shared_ptr<Context> context = std::make_shared<Context>(1, 1, pp_batch_num);
+    std::shared_ptr<Context> context = std::make_shared<Context>();
 
     // Create ModelInstance
     ModelConfig model_config;
@@ -60,7 +59,7 @@ class BatchSchedulerTest : public testing::Test {
     ep_config.expert_world_size = ep_world_size_;
     Singleton<Environment>::GetInstance()->SetExpertParallelConfig(ep_config);
 
-    batch_scheduler_ = new BatchScheduler(batch_scheduler_config_, runtime_config_, model_instances);
+    batch_scheduler_ = new BatchScheduler(batch_scheduler_config_, runtime_config_, nullptr, nullptr);
 
     cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
     cache_manager->InitializeCachedBlocks();
@@ -70,7 +69,6 @@ class BatchSchedulerTest : public testing::Test {
   void TearDown() override {
     delete batch_scheduler_;
     delete env_simulator_;
-    DestroyScheduleOutputPool();
   }
 
  protected:

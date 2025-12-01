@@ -10,7 +10,6 @@
 #include "device/device_utils.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
 #include "runtime/layer_progress_tracker.h"
-#include "runtime/llm_runtime.h"
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
@@ -48,7 +47,7 @@ class DeepSeekV3DPTest : public testing::Test {
   void InitEnv() {
     std::string model_path = "/model/DeepSeek-R1-17832-fix-mtp";
     std::string yaml_path = "../../../../examples/deepseekv2/ksana_llm_deepseek_v2_tp2_dp2.yaml";
-    context = std::make_shared<Context>(2, 2, 1);
+    context = std::make_shared<Context>();
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -92,7 +91,7 @@ class DeepSeekV3DPTest : public testing::Test {
     }
 
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_configs, memory_allocator_, context);
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_configs, memory_allocator_, context);
 
     for (int dp_rank : {0, 1}) {
       std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
@@ -114,7 +113,7 @@ class DeepSeekV3DPTest : public testing::Test {
       std::unique_ptr<WeightInstance> weight_instance =
           std::make_unique<WeightInstance>(model_config, runtime_config, context);
       weight_instance->Load();
-      std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight(device_id);
+      std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
       std::shared_ptr<DeepSeekV3Model> deepseek_v3 =
           std::make_shared<DeepSeekV3Model>(model_config, runtime_config, device_id, context, deepseek_v3_weight);
       deepseek_v3->AllocResources(multi_batch_id);
@@ -151,8 +150,6 @@ class DeepSeekV3DPTest : public testing::Test {
     forward.kv_cache_ptrs.resize(1);  // device num in dp group.
     block_allocator_groups[dp_group_id]->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 
-    LlmRuntime::BuildFlatKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
-                                       forward.atb_kv_cache_base_blk_ids, cache_managers[dp_group_id]);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward.kv_cache_ptrs[0][block_idx], 0, runtime_config.attn_backend_config.block_size);
     }
@@ -197,9 +194,10 @@ class DeepSeekV3DPTest : public testing::Test {
     for (int device_id : {0, 1}) {
       forward_threads.emplace_back([&, this, device_id]() {
         SetDevice(device_id);
-        EXPECT_TRUE(deepseek_v3_dps[device_id]
-                        ->Forward(multi_batch_id, deepseek_v3_weight_dps[device_id], forward_reqs, false)
-                        .OK());
+        EXPECT_TRUE(
+            deepseek_v3_dps[device_id]
+                ->Forward(multi_batch_id, deepseek_v3_weight_dps[device_id], forward_reqs, nullptr, RunMode::kMain)
+                .OK());
       });
     }
     for (auto &thread : forward_threads) {

@@ -37,7 +37,7 @@ class QuantWeightLoadTest : public testing::Test {
     model_config_.mla_config.v_head_dim = 128;
     model_config_.head_num = runtime_config_.parallel_basic_config.tensor_parallel_size * 2;
     runtime_config_.inter_data_type = model_config_.weight_data_type;
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
 
     PipelineConfig pipeline_config;
     pipeline_config.lower_layer_idx = 0;

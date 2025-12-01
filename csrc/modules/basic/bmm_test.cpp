@@ -8,7 +8,6 @@
 
 #include "models/common/common_weight.h"
 #include "modules/basic/bmm.h"
-#include "runtime/llm_runtime.h"
 
 #include "configure/context.h"
 #include "configure/environment.h"
@@ -121,12 +120,10 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
 
   RuntimeConfig runtime_config;
   runtime_config.inter_data_type = GetKsanaDataType<T>();
-  ;
   runtime_config.inter_data_type = GetKsanaDataType<T>();
-  ;
 
   int rank = 0;
-  auto ctx = std::make_shared<Context>(1, 1, 1);
+  auto ctx = std::make_shared<Context>();
 
   // weight
   size_t elem_count1 = heads * qk_nope_dim * kv_lora_rank;
@@ -223,7 +220,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
 TEST(BmmInitTest, half_type) {
   std::string test_type = "half_type";
   size_t heads = 4, qk_nope_dim = 4, kv_lora_rank = 2, tokens = 8;
-  TestBmmWithType<half>(heads, qk_nope_dim, kv_lora_rank, tokens, test_type);
+ TestBmmWithType<half>(heads, qk_nope_dim, kv_lora_rank, tokens, test_type);
 }
 
 // float test

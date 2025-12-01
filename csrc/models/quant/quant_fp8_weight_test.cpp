@@ -7,9 +7,9 @@
 #include <filesystem>
 
 #include "models/quant/quant_weight.h"
+#include "test.h"
 #include "utils/absorb_weights_type.h"
 #include "utils/singleton.h"
-#include "test.h"
 
 using namespace ksana_llm;
 
@@ -17,7 +17,7 @@ using namespace ksana_llm;
 class QuantWeightTest : public testing::Test {
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>(1, 1, 1);
+    context_ = std::make_shared<Context>();
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
@@ -46,14 +46,14 @@ class QuantWeightTest : public testing::Test {
     __nv_fp8_e4m3 fp8_value = __nv_fp8_e4m3(value);
     std::vector<__nv_fp8_e4m3> fp8_data(tensor.GetElementNumber(), fp8_value);
     MemcpyAsync(tensor.GetPtr<void>(), fp8_data.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[device_rank]);
+                context_->device->GetMemoryManageStream());
   }
 
   void AddFp8ScaleTensor(std::string tensor_name, float value) {
     std::vector<size_t> scale_shape = {1};
     tensor_manager->AddWeightTensor(tensor_name, scale_shape, TYPE_FP32);
     MemcpyAsync(weights_map[tensor_name].GetPtr<void>(), &value, sizeof(float), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[device_rank]);
+                context_->device->GetMemoryManageStream());
   }
   // Passing different values into the tensor.
   void AddFp8BlockWiseWeightTensor(std::string tensor_name, std::vector<size_t>& shape, float value1, float value2) {
@@ -62,11 +62,11 @@ class QuantWeightTest : public testing::Test {
     __nv_fp8_e4m3 fp8_value1 = __nv_fp8_e4m3(value1);
     std::vector<__nv_fp8_e4m3> fp8_data1((tensor.GetElementNumber() / 4 * 3), fp8_value1);
     MemcpyAsync(tensor.GetPtr<void>(), fp8_data1.data(), (tensor.GetTotalBytes() / 4 * 3), MEMCPY_HOST_TO_DEVICE,
-                context_->GetMemoryManageStreams()[device_rank]);
+                context_->device->GetMemoryManageStream());
     __nv_fp8_e4m3 fp8_value2 = __nv_fp8_e4m3(value2);
     std::vector<__nv_fp8_e4m3> fp8_data2((tensor.GetElementNumber() / 4), fp8_value2);
     MemcpyAsync(tensor.GetPtr<void>() + (tensor.GetTotalBytes() / 4 * 3), fp8_data2.data(), tensor.GetTotalBytes() / 4,
-                MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[device_rank]);
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
 
   void AddFp8BlockWiseScaleTensor(std::string tensor_name, std::vector<size_t>& scale_shape, float value) {
@@ -74,7 +74,7 @@ class QuantWeightTest : public testing::Test {
     Tensor& tensor = weights_map[tensor_name];
     std::vector<float> fp32_data(tensor.GetElementNumber(), value);
     MemcpyAsync(weights_map[tensor_name].GetPtr<void>(), fp32_data.data(), tensor.GetTotalBytes(),
-                MEMCPY_HOST_TO_DEVICE, context_->GetMemoryManageStreams()[device_rank]);
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
 
   std::vector<float> CopyFp8InputScales(std::string tensor_name) {
@@ -82,8 +82,8 @@ class QuantWeightTest : public testing::Test {
     size_t n = tensor.input_scales->shape[0];
     std::vector<float> input_scales(n);
     MemcpyAsync(input_scales.data(), tensor.input_scales->GetPtr<void>(), n * sizeof(float), MEMCPY_DEVICE_TO_HOST,
-                context_->GetMemoryManageStreams()[device_rank]);
-    StreamSynchronize(context_->GetMemoryManageStreams()[device_rank]);
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
     return input_scales;
   }
 
@@ -92,8 +92,8 @@ class QuantWeightTest : public testing::Test {
     size_t n = tensor.weight_scales->shape[0];
     std::vector<float> weight_scales(n);
     MemcpyAsync(weight_scales.data(), tensor.weight_scales->GetPtr<void>(), n * sizeof(float), MEMCPY_DEVICE_TO_HOST,
-                context_->GetMemoryManageStreams()[device_rank]);
-    StreamSynchronize(context_->GetMemoryManageStreams()[device_rank]);
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
     return weight_scales;
   }
 
@@ -102,8 +102,8 @@ class QuantWeightTest : public testing::Test {
     Tensor& tensor = weights_map[tensor_name];
     std::vector<half> fp16_weight(tensor.GetElementNumber());
     MemcpyAsync(fp16_weight.data(), tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
-                context_->GetMemoryManageStreams()[device_rank]);
-    StreamSynchronize(context_->GetMemoryManageStreams()[device_rank]);
+                context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
     return fp16_weight;
   }
 
@@ -173,7 +173,7 @@ TEST_F(QuantWeightTest, BindFp8E4m3ScaleOfMoeWeight) {
     }
   }
 
-  StreamSynchronize(context_->GetMemoryManageStreams()[device_rank]);
+  StreamSynchronize(context_->device->GetMemoryManageStream());
 
   QuantWeight<half> quant_weight =
       QuantWeight<half>(model_config, runtime_config, device_rank, context_, weights_map, weights_data_type_map);

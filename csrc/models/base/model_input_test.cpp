@@ -25,7 +25,7 @@ class ModelInputTest : public testing::Test {
  protected:
   void SetUp() override {
     int rank = 0;
-    auto context = std::make_shared<Context>(1, 1, 1);
+    auto context = std::make_shared<Context>();
 
     // Parse the yaml config file.
     const auto& env = Singleton<Environment>::GetInstance();
@@ -290,7 +290,7 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   std::vector<int> input_lengths = {0, 20, 30, 40, 50};
   MemcpyAsync(model_input->page_single_input.input_length.GetPtr<void>(), input_lengths.data(),
               input_lengths.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-              model_input->context_->GetH2DStreams()[model_input->rank_]);
+              model_input->context_->device->GetH2DStream());
 
   // 执行PrepareFlashMla
   model_input->PrepareFlashMla(model_input->page_single_input);
@@ -302,10 +302,10 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
     int num_splits_cpu;
 
     MemcpyAsync(&num_splits_cpu, model_input->page_single_input.num_splits.GetPtr<void>(), sizeof(int),
-                MEMCPY_DEVICE_TO_HOST, model_input->context_->GetH2DStreams()[model_input->rank_]);
+                MEMCPY_DEVICE_TO_HOST, model_input->context_->device->GetH2DStream());
 
     // 同步流以确保复制完成
-    StreamSynchronize(model_input->context_->GetH2DStreams()[model_input->rank_]);
+    StreamSynchronize(model_input->context_->device->GetH2DStream());
     EXPECT_EQ(num_splits_cpu, 0);
   }
 }

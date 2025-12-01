@@ -16,10 +16,9 @@ class PPMultibatchWorkloadBalancerTest : public testing::Test {
   void SetUp() override {
     setenv("KLLM_LOG_LEVEL", "SCHEDULER", 1);
     InitLoguru();
-    InitializeScheduleOutputPool();
   }
 
-  void TearDown() override { DestroyScheduleOutputPool(); }
+  void TearDown() override {}
 };
 
 TEST_F(PPMultibatchWorkloadBalancerTest, ReqWbTest) {
@@ -31,7 +30,7 @@ TEST_F(PPMultibatchWorkloadBalancerTest, ReqWbTest) {
 
   std::vector<std::shared_ptr<BatchState>> batch_states;
   for (size_t i = 0; i < pp_max_batch_num; i++) {
-    batch_states.push_back(std::make_shared<BatchState>(i, batch_scheduler_config));
+    batch_states.push_back(std::make_shared<BatchState>(i, batch_scheduler_config, nullptr));
   }
 
   // waiting_reqs.size=1, batch 0 has 1 running reqs, batch 1 has 9 running reqs and 2 waiting reqs

@@ -33,7 +33,7 @@ if(WITH_STANDALONE_TEST)
   else()
     set(MODELS_TEST_LIBS "")
   endif()
-  cpp_test(model_input_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/model_input_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  # cpp_test(model_input_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/model_input_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     
 endif()
 

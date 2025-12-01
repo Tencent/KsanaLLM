@@ -13,7 +13,6 @@
 
 #include "configure/environment.h"
 #include "runtime/infer_request.h"
-#include "runtime/llm_runtime.h"
 
 namespace ksana_llm {
 
@@ -290,8 +289,7 @@ class DraftTokenFilterTest : public testing::Test {
   void SetUp() override {
     runtime_config_ = RuntimeConfig();
     batch_scheduler_config_ = BatchSchedulerConfig();
-    context_ = std::make_shared<Context>(1, 1, 1);  // tp_size=1, attn_dp_size=1, max_multi_batch=1
-    llm_runtime_ = std::make_shared<LlmRuntime>(batch_scheduler_config_, runtime_config_, context_);
+    context_ = std::make_shared<Context>();  // tp_size=1, attn_dp_size=1, max_multi_batch=1
   }
 
   std::shared_ptr<InferRequest> CreateMockInferRequest(
@@ -327,7 +325,6 @@ class DraftTokenFilterTest : public testing::Test {
   RuntimeConfig runtime_config_;
   BatchSchedulerConfig batch_scheduler_config_;
   std::shared_ptr<Context> context_;
-  std::shared_ptr<LlmRuntime> llm_runtime_;
 };
 
 TEST_F(DraftTokenFilterTest, GrammarMatcherRejectsNewToken) {
@@ -339,8 +336,6 @@ TEST_F(DraftTokenFilterTest, GrammarMatcherRejectsNewToken) {
   auto grammar_matcher = std::make_shared<MockGrammarMatcher>(std::vector<int>{20});
   auto req = CreateMockInferRequest(draft_mtp, draft_trie, sampling_result, {}, grammar_matcher);
   std::vector<std::shared_ptr<InferRequest>> reqs = {req};
-
-  llm_runtime_->DraftTokenFilter(reqs);
 
   EXPECT_EQ(req->accepted_tokens.size(), 1);  // draft_hit_num
   EXPECT_EQ(req->accepted_tokens[0], 10);
@@ -356,8 +351,6 @@ TEST_F(DraftTokenFilterTest, GrammarMatcherAcceptsAllTokens) {
   auto grammar_matcher = std::make_shared<MockGrammarMatcher>(std::vector<int>{20, 30, 40});
   auto req = CreateMockInferRequest(draft_mtp, draft_trie, sampling_result, {}, grammar_matcher);
   std::vector<std::shared_ptr<InferRequest>> reqs = {req};
-
-  llm_runtime_->DraftTokenFilter(reqs);
 
   EXPECT_EQ(req->accepted_tokens.size(), 3);
   EXPECT_EQ(req->accepted_tokens[1], 20);

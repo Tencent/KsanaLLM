@@ -8,9 +8,9 @@
 #include "cache_manager/prefix_cache_manager.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
 #include "runtime/layer_progress_tracker.h"
-#include "runtime/llm_runtime.h"
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
+#include "test.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/grammar_backend.h"
@@ -19,7 +19,6 @@
 #include "utils/search_path.h"
 #include "utils/singleton.h"
 #include "utils/tokenizer.h"
-#include "test.h"
 
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/pytorch_file_tensor_loader.h"
@@ -37,7 +36,7 @@ class DeepSeekV3Test : public testing::Test {
     std::string model_path = "/model/DeepSeek-R1-17832-fix-mtp";
     std::string yaml_path = "../../../../examples/llama7b/ksana_llm.yaml";
     SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
-    context = std::make_shared<Context>(1, 1, 1);
+    context = std::make_shared<Context>();
 
     // Skip int4 output token check cause it's not stable.
     if (test_name.find("ForwardGPTQInt4Test") != std::string::npos) {
@@ -95,7 +94,7 @@ class DeepSeekV3Test : public testing::Test {
     block_allocator_manager_config[1] = group_1_config;
 
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context);
     block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
 
     CacheManagerConfig cache_manager_config;
@@ -141,7 +140,7 @@ class DeepSeekV3Test : public testing::Test {
     std::unique_ptr<WeightInstance> weight_instance =
         std::make_unique<WeightInstance>(model_config, runtime_config, context);
     weight_instance->Load();
-    std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight(/*rank*/ 0);
+    std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
     std::shared_ptr<DeepSeekV3Model> deepseek_v3 =
         std::make_shared<DeepSeekV3Model>(model_config, runtime_config, device_id, context, deepseek_v3_weight);
     deepseek_v3->AllocResources(multi_batch_id);
@@ -185,8 +184,6 @@ class DeepSeekV3Test : public testing::Test {
     forward.kv_cache_ptrs.resize(1);  // rank num = 1
     block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 
-    LlmRuntime::BuildFlatKVCacheBlkIds(model_config.num_layer + model_config.num_nextn_predict_layers, {block_ids},
-                                       forward.atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward.kv_cache_ptrs[0][block_idx], 0, runtime_config.attn_backend_config.block_size);
       KLLM_LOG_DEBUG << fmt::format(
@@ -207,19 +204,19 @@ class DeepSeekV3Test : public testing::Test {
     Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback([&](int device_id, int layer_index) {
       KLLM_LOG_INFO << "LayerProgressTracker : device_id: " << device_id << " , layer_index: " << layer_index;
     });
-    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, false).OK());
+    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kMain).OK());
     Singleton<LayerProgressTracker>::GetInstance()->Cleanup();
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     // warmup
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, false);
+      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
     // test performance
-    EventRecord(start, context->GetComputeStreams()[device_id]);
+    EventRecord(start, context->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, false);
+      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
-    EventRecord(stop, context->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -262,7 +259,7 @@ class DeepSeekV3Test : public testing::Test {
 
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
-    sampler->Sampling(0, sample_reqs, context->GetComputeStreams()[device_id]);
+    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -283,8 +280,8 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
-    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, false).OK());
-    sampler->Sampling(0, sample_reqs, context->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -305,15 +302,15 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
 
-    EventRecord(start, context->GetComputeStreams()[device_id]);
+    EventRecord(start, context->device->GetPrimaryComputeStream());
     for (auto &forward_req : multi_forward_reqs) {
       forward_req.infer_stage = InferStage::STATE_DECODE;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, false);
+      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
-    EventRecord(stop, context->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "Decode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -324,8 +321,8 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.infer_stage = InferStage::STAGE_CONTEXT;
       forward_req.kv_cached_token_num = 0;
     }
-    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, false, RunMode::kNextN).OK());
-    sampler->Sampling(0, sample_reqs, context->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kNextN).OK());
+    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -341,11 +338,11 @@ class DeepSeekV3Test : public testing::Test {
     generated_tokens0.clear();
     generated_tokens1.clear();
 
-    EventRecord(start, context->GetComputeStreams()[device_id]);
+    EventRecord(start, context->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, false, RunMode::kNextN);
+      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kNextN);
     }
-    EventRecord(stop, context->GetComputeStreams()[device_id]);
+    EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "prefill mtp milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
@@ -380,16 +377,16 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
 
-    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, false).OK());
-    sampler->Sampling(0, grammar_sample_reqs, context->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    sampler->Sampling(0, grammar_sample_reqs, context->device->GetPrimaryComputeStream());
     int grammar_token = generated_tokens0[0];
 
     generated_tokens0.clear();
 
     SamplingRequest no_grammar_sample_req = sample_req;
     grammar_sample_reqs = {no_grammar_sample_req};
-    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, false).OK());
-    sampler->Sampling(0, grammar_sample_reqs, context->GetComputeStreams()[device_id]);
+    EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    sampler->Sampling(0, grammar_sample_reqs, context->device->GetPrimaryComputeStream());
     int no_grammar_token = generated_tokens0[0];
 
     EXPECT_NE(grammar_token, no_grammar_token);
@@ -400,7 +397,7 @@ class DeepSeekV3Test : public testing::Test {
     deepseek_v3.reset();
     deepseek_v3_weight.reset();
 
-    StreamSynchronize(context->GetMemoryManageStreams()[device_id]);
+    StreamSynchronize(context->device->GetMemoryManageStream());
     EventDestroy(stop);
     EventDestroy(start);
     DeviceSynchronize();
