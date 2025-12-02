@@ -7,8 +7,40 @@
 
 #include "runtime/sampling_request.h"
 #include "runtime/schedule_output.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
+class GenerationResult {
+ public:
+  std::vector<int> accepted_tokens;
+  std::vector<int> generated_tokens;
+  std::vector<int> draft_tokens;
+  void SerializeToVector(std::vector<int>& encoded_tokens) const {
+    encoded_tokens.clear();
+    encoded_tokens.push_back(accepted_tokens.size());
+    encoded_tokens.insert(encoded_tokens.end(), accepted_tokens.begin(), accepted_tokens.end());
+    encoded_tokens.push_back(generated_tokens.size());
+    encoded_tokens.insert(encoded_tokens.end(), generated_tokens.begin(), generated_tokens.end());
+    encoded_tokens.push_back(draft_tokens.size());
+    encoded_tokens.insert(encoded_tokens.end(), draft_tokens.begin(), draft_tokens.end());
+  }
+
+  void DeserializeFromVector(const std::vector<int>& encoded_tokens) {
+    size_t idx = 0;
+    size_t accepted_size = encoded_tokens[idx++];
+    accepted_tokens.resize(accepted_size);
+    std::copy(encoded_tokens.begin() + idx, encoded_tokens.begin() + idx + accepted_size, accepted_tokens.begin());
+    idx += accepted_size;
+    size_t generated_size = encoded_tokens[idx++];
+    generated_tokens.resize(generated_size);
+    std::copy(encoded_tokens.begin() + idx, encoded_tokens.begin() + idx + generated_size, generated_tokens.begin());
+    idx += generated_size;
+    size_t draft_size = encoded_tokens[idx++];
+    draft_tokens.resize(draft_size);
+    std::copy(encoded_tokens.begin() + idx, encoded_tokens.begin() + idx + draft_size, draft_tokens.begin());
+    KLLM_CHECK((accepted_size + generated_size + draft_size + 3) == encoded_tokens.size());
+  }
+};
 
 class SamplingOutput {
  public:

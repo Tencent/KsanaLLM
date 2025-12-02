@@ -167,6 +167,24 @@ Status ModelRunner::HandleExecute() {
   return Status();
 }
 
+// TODO(robertyuan): Replace with GenerationController.
+void BuildGenerationResultFromSamplingResults(std::shared_ptr<SamplingOutput> sampling_output,
+                                              std::unordered_map<int64_t, GenerationResult>& generation_results) {
+  generation_results.clear();
+  for (auto& [req_id, tokens] : sampling_output->sampling_result) {
+    // TODO(robertyuan): add accepted_tokens and draft_tokens.
+    generation_results[req_id].generated_tokens = tokens;
+  }
+}
+
+// TODO(robertyuan): Change serializing struct from SamplingOutput to GenerationResult.
+void SerializeGenerationResultToSamplingResult(const std::unordered_map<int64_t, GenerationResult>& generation_results,
+                                               std::shared_ptr<SamplingOutput> sampling_output) {
+  for (auto& [req_id, result] : generation_results) {
+    result.SerializeToVector(sampling_output->sampling_result[req_id]);
+  }
+}
+
 Status ModelRunner::HandlePostprocess() {
   SetDevice(context_->device->GetDeviceId());
 
@@ -179,6 +197,17 @@ Status ModelRunner::HandlePostprocess() {
 
     std::shared_ptr<SamplingOutput> sampling_output = std::make_shared<SamplingOutput>();
     executor_runtime_->Sampling(model_output, sampling_output);
+
+    sampling_output->sampling_result.clear();
+    sampling_output->sampling_result.reserve(sampling_output->sampling_reqs.size());
+    for (const auto& sampling_req : sampling_output->sampling_reqs) {
+      int64_t req_id = sampling_req.req_id;
+      sampling_output->sampling_result[req_id] = *sampling_req.sampling_result_tokens; 
+    }
+
+    std::unordered_map<int64_t, GenerationResult> generation_results;
+    BuildGenerationResultFromSamplingResults(sampling_output, generation_results);
+    SerializeGenerationResultToSamplingResult(generation_results, sampling_output);
 
     sampling_output_queue_->Put(sampling_output);
   }

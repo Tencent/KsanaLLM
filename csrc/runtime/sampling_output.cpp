@@ -11,20 +11,7 @@ namespace ksana_llm {
 
 Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampling_output, void* ptr, size_t* bytes) {
   SerializeInit(*bytes);
-
-  if (sampling_output->sampling_reqs.size() > 0) {
-    std::unordered_map<int64_t, std::vector<int>> result;
-    for (const auto& sampling_req : sampling_output->sampling_reqs) {
-      int64_t req_id = sampling_req.req_id;
-      std::vector<int> sampling_result_tokens = *sampling_req.sampling_result_tokens;
-      result[req_id] = sampling_result_tokens;
-    }
-
-    SerializeKeyToVector<int64_t, int>(result, ptr, *bytes);
-  } else if (sampling_output->sampling_result.size() > 0) {
-    SerializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, *bytes);
-  }
-
+  SerializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, *bytes);
   return Status();
 }
 

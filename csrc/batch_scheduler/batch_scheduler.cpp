@@ -255,7 +255,9 @@ Status BatchScheduler::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> samp
   for (size_t dp_idx = 0; dp_idx < batch_states_.size(); ++dp_idx) {
     for (auto& req : batch_states_[dp_idx][0]->schedule_output->running_reqs) {
       if (sampling_output->sampling_result.find(req->req_id) != sampling_output->sampling_result.end()) {
-        req->generated_token = sampling_output->sampling_result[req->req_id].front();
+        GenerationResult gen_result;
+        gen_result.DeserializeFromVector(sampling_output->sampling_result[req->req_id]);
+        req->generated_token = gen_result.generated_tokens.front();
       }
     }
   }
