@@ -28,7 +28,6 @@ KsanaLLM is a high performance and easy-to-use engine for LLM inference and serv
 
 - Support NVIDIA GPUs and Huawei Ascend NPU
 
-
 **KsanaLLM seamlessly supports many Hugging Face models, including the below models that have been verified:**
 
 - LLaMA 7B/13B & LLaMA-2 7B/13B & LLaMA3 8B/70B
