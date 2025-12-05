@@ -5,7 +5,6 @@
 
 #include <chrono>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "batch_scheduler/batch_scheduler_balance_reqs_algo.h"
@@ -16,15 +15,12 @@
 #include "batch_scheduler/strategy/strategy_factory.h"
 #include "batch_scheduler/workload_balance/pp_multibatch_balancer.h"
 #include "runtime/infer_request.h"
-#include "runtime/sampling_output.h"
 
 #include "cache_manager/cache_manager_interface.h"
 
-#include "configure/context.h"
-#include "configure/environment.h"
 #include "runtime/threadpool.h"
-#include "utils/grammar_backend.h"
-#include "utils/scheduleoutput_process.h"
+#include "configure/environment.h"
+#include "batch_scheduler/schedule_output_process.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -32,18 +28,16 @@ namespace ksana_llm {
 class BatchScheduler : public BatchSchedulerInterface {
  public:
   BatchScheduler(const BatchSchedulerConfig &batch_scheduler_config, const RuntimeConfig &runtime_config,
-                 std::shared_ptr<ScheduleOutputPool> schedule_output_pool, std::shared_ptr<Environment> env);
+                 std::shared_ptr<ScheduleOutputPool> schedule_output_pool);
   ~BatchScheduler();
 
   // Get the next infer reqs that ready to run.
   std::shared_ptr<ScheduleOutputGroup> Schedule(size_t multi_batch_id) override;
 
-  // Enqueue a request to waiting queue.
-  Status Enqueue(std::shared_ptr<Request> &req);
+  bool TryToLaunchPlannedScheduleOutput(size_t multi_batch_id, ScheduleOutput &planned_schedule_output,
+                                        std::vector<std::shared_ptr<InferRequest>> &stopped_reqs) override;
 
-  Status UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output);
-
-  std::shared_ptr<ScheduleOutput> Schedule();
+  void UpdateWithGenerationResult(size_t multi_batch_id, const GenerationOutputGroup &generation_output) override;
 
   // Add infer request to waiting list.
   Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>> &infer_request_group) override;
@@ -58,24 +52,9 @@ class BatchScheduler : public BatchSchedulerInterface {
 
   void WaitUntilHaveReqs(size_t multi_batch_id) override;
 
-  // Start the batch_scheduler.
-  void Start() override;
-
-  // Stop the batch_scheduler.
-  void Stop() override;
-
-  // submit the shceduler task
-  std::future<ScheduleTaskPtr> SubmitSchedulingTask(size_t multi_batch_id) override;
-
-  // scheduler worker thread
-  void SchedulingWorkerLoop();
-
-  void ProcessSchedulingTask(ScheTask &task);
-
-  // Register grammar backend for structured output
-  void RegisterGrammar(std::shared_ptr<GrammarBackend> grammar_backend);
-
   std::vector<std::shared_ptr<InferRequest>> GetMockRequest() { return mock_request_group_; }
+
+  void Stop() override;
 
  private:
   // Add infer requests to waiting buffer queue, and reject requests if the queue is full.
@@ -90,16 +69,13 @@ class BatchScheduler : public BatchSchedulerInterface {
 
   void BalancePPMultiBatchReqs(size_t multi_batch_id);
 
-  void ReportBatchState(std::shared_ptr<BatchState> batch_state);
+  void ReportBatchState(std::shared_ptr<BatchState> batch_state, std::string dp_idx_str);
 
   Status CreateMockReq(const RuntimeConfig &runtime_config,
                        std::vector<std::shared_ptr<InferRequest>> &infer_request_group);
 
   // report the state of all instance
   void ReportTotalState();
-
-  // grammar compilation
-  void ProcessGrammarCompilation(std::shared_ptr<InferRequest> req);
 
   // ADP Balance related methods
   void BalanceADPRequests(size_t multi_batch_id);
@@ -112,18 +88,14 @@ class BatchScheduler : public BatchSchedulerInterface {
   size_t GetCurrentPrefillAccumulationMaxTimeMs();
 
  private:
-  std::shared_ptr<Environment> env_ = nullptr;
-
   // The config of batch scheduler.
   BatchSchedulerConfig batch_scheduler_config_;
 
-  ModelConfig model_config_;
-  RuntimeConfig runtime_config_;
-
   size_t dp_num_;
   size_t pp_batch_num_;
+  bool always_return_launchable_req_ = false;  // Always return launchable request when expert parallel world size>1
 
-  // object pool of schedule output buffer.
+    // object pool of schedule output buffer.
   std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
 
   // The thread pool of batch scheduler.
@@ -153,27 +125,15 @@ class BatchScheduler : public BatchSchedulerInterface {
   // group of all strategy schedule outputs
   std::shared_ptr<ScheduleOutputGroup> schedule_output_group_;
 
-  std::mutex schedule_mutex_;
-
-  // Make sure Schedule() is blocked until the UpdateSamplingOutput() invoked.
-  std::shared_ptr<Waiter> waiter_ = nullptr;
-
   bool terminating_ = false;
   std::vector<std::shared_ptr<InferRequest>> mock_request_group_;
 
   // To avoid variables destruction， while mock req will reference KsanaPythonInput and Request.
   std::shared_ptr<Request> alias_mock_request_;
   std::shared_ptr<KsanaPythonInput> alias_python_input_;
-  // The grammar backend for structured output.
-  std::shared_ptr<GrammarBackend> grammar_backend_ = nullptr;
 
   std::shared_ptr<SchedulerSharedCounter> scheduler_shared_counter_ = nullptr;
   std::shared_ptr<SchedulerTickTok> scheduler_ticktok_ = nullptr;
-
-  // The scheduler threads.
-  std::vector<std::unique_ptr<std::thread>> sched_threads_;
-
-  BlockingQueue<ScheTask> task_queue_;
 
   // ADP Balance related members
   size_t adp_balance_waiting_iters_ = 0;

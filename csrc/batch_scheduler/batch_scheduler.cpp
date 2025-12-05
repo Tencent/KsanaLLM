@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "configure/context.h"
+#include "batch_scheduler/strategy/continuous_batching.h"
 #include "profiler/reporter.h"
 #include "profiler/sched_event_tracer.h"
 #include "runtime/infer_request.h"
@@ -28,19 +28,14 @@
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
-#include "utils/waiter.h"
 
 namespace ksana_llm {
 
 BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
-                               std::shared_ptr<ScheduleOutputPool> schedule_output_pool,
-                               std::shared_ptr<Environment> env)
+                               std::shared_ptr<ScheduleOutputPool> schedule_output_pool)
     : batch_scheduler_config_(batch_scheduler_config),
-      dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size) {
-  env_ = env;
-  runtime_config_ = runtime_config;
-  schedule_output_pool_ = schedule_output_pool;
-
+      dp_num_(runtime_config.parallel_basic_config.attn_data_parallel_size),
+      schedule_output_pool_(schedule_output_pool) {
   // Config validation.
   KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_step_token_num >= batch_scheduler_config_.max_token_len,
                        FormatStr("The max_step_token_num must larger or equal than max_token_len, %d vs %d.",
@@ -69,8 +64,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
   dp_waiting_reqs_.resize(dp_num_);
 
   for (int i = 0; i < dp_num_; i++) {
-    schedule_strategies_[i] =
-        ScheduleStrategyFactory::CreateScheduleStrategy(batch_scheduler_config_, runtime_config, env_);
+    schedule_strategies_[i] = ScheduleStrategyFactory::CreateScheduleStrategy(batch_scheduler_config_, runtime_config);
     schedule_strategies_[i]->SetSharedCounter(scheduler_shared_counter_);
     schedule_strategies_[i]->SetSchedulerTickTok(scheduler_ticktok_);
     schedule_strategies_[i]->SetDataParaGroupId(i);
@@ -81,11 +75,9 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
     }
     dp_waiting_reqs_[i].reserve(batch_scheduler_config_.max_waiting_queue_len);
   }
-  // Need different req for every batch?
-  ExpertParallelConfig ep_config;
-  env_->GetExpertParallelConfig(ep_config);
 
-  if (ep_config.expert_world_size > 1) {
+  // Create mock request to make sure there are always launchable requests.
+  if (always_return_launchable_req_) {
     CreateMockReq(runtime_config, mock_request_group_);
     if (mock_request_group_.size() >= 1) {
       for (int i = 0; i < pp_batch_num_; i++) {
@@ -100,18 +92,15 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
     }
   }
 
-  STATUS_CHECK_FAILURE(env_->GetModelConfig(model_config_));
-
   // Initialize QPS tracking
   last_qps_update_time_ = std::chrono::steady_clock::now();
   request_count_window_ = 0;
   current_qps_ = 0.0;
 }
 
-BatchScheduler::~BatchScheduler() {
-  Stop();
-  threadpool_->Stop();
-}
+BatchScheduler::~BatchScheduler() { threadpool_->Stop(); }
+
+void BatchScheduler::Stop() { terminating_ = true; }
 
 void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int dp_idx) {
   KLLM_CHECK_WITH_INFO(dp_idx < dp_num_, FormatStr("dp_idx %d is out of range, dp_num_ %zu.", dp_idx, dp_num_));
@@ -121,195 +110,6 @@ void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cach
 std::shared_ptr<CacheManagerInterface>& BatchScheduler::GetCacheManager(int dp_idx) {
   KLLM_CHECK_WITH_INFO(dp_idx < dp_num_, FormatStr("dp_idx %d is out of range, dp_num_ %zu.", dp_idx, dp_num_));
   return schedule_strategies_[dp_idx]->GetCacheManager();
-}
-
-Status BatchScheduler::Enqueue(std::shared_ptr<Request>& req) {
-  KLLM_LOG_DEBUG << "BatchScheduler::Enqueue enqueue req id " << req->req_id;
-  KLLM_LOG_DEBUG << "req id:" << req->req_id << ", input_tokens:" << Vector2Str(req->input_tokens);
-
-  // Update `stop_token_ids` based on the config of the requested model.
-  std::vector<int>& stop_token_ids = req->sampling_config.stop_token_ids;
-  if (req->sampling_config.ignore_eos) {  // Ignore any end ids.
-    stop_token_ids.clear();
-  } else {  // Supplement the end ids in model config or generation config.
-    for (int end_id : model_config_.end_ids) {
-      if (std::find(stop_token_ids.begin(), stop_token_ids.end(), end_id) == stop_token_ids.end()) {
-        stop_token_ids.push_back(end_id);
-      }
-    }
-  }
-
-  std::vector<std::shared_ptr<InferRequest>> infer_request_group;
-  for (size_t i = 0; i < req->output_group.size(); i++) {
-    std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
-    infer_request_group.push_back(infer_req);
-    infer_req->kv_cache_blocks.resize(runtime_config_.parallel_basic_config.attn_tensor_parallel_size);
-    infer_req->block_token_num = runtime_config_.attn_backend_config.block_token_num;
-    infer_req->infer_stage = InferStage::STAGE_CONTEXT;
-    infer_req->step = 0;
-    infer_req->kv_cached_token_num = 0;
-  }
-
-  for (auto& infer_req : infer_request_group) {
-    infer_req->SetReqGroup(infer_request_group);
-  }
-
-  Status enqueue_status = AddInferRequest(infer_request_group);
-  if (enqueue_status.OK()) {
-    KLLM_LOG_DEBUG << "batch scheduler: added req id " << req->req_id << " and "
-                   << infer_request_group[0]->input_tokens.size() << " input tokens";
-  } else {
-    KLLM_LOG_ERROR << "batch scheduler: add req id " << req->req_id << " and "
-                   << infer_request_group[0]->input_tokens.size()
-                   << " input tokens failed, message: " << enqueue_status.ToString();
-    if (req->sampling_config.num_beams > 1) {
-      for (auto& infer_req : infer_request_group) {
-        infer_req->ClearReqGroup();
-      }
-    }
-  }
-
-  return enqueue_status;
-}
-
-ScheduleOutput MergeScheduleOutputGroup(std::shared_ptr<ScheduleOutputGroup>& schedule_output_group) {
-  ScheduleOutput merged_schedule_output;
-  if (schedule_output_group->outputs.size() == 1) {
-    merged_schedule_output = *(schedule_output_group->outputs.at(0));
-    merged_schedule_output.multi_batch_id = schedule_output_group->schedule_id;
-  } else if (schedule_output_group->outputs.size() == 0) {
-    return merged_schedule_output;
-  } else {
-    // NOTE(karlluo): merge all schedule group outputs into one schedule output instance
-    merged_schedule_output.multi_batch_id = schedule_output_group->schedule_id;
-
-    // schedule_output_group->outputs.size() equal to the number of attention data parallelism size
-    merged_schedule_output.finish_req_ids.resize(schedule_output_group->outputs.size());
-    merged_schedule_output.merged_swapout_req_ids.resize(schedule_output_group->outputs.size());
-    merged_schedule_output.merged_swapin_req_ids.resize(schedule_output_group->outputs.size());
-    merged_schedule_output.swapout_req_block_ids.resize(schedule_output_group->outputs.size());
-    merged_schedule_output.swapin_req_block_ids.resize(schedule_output_group->outputs.size());
-
-    // NOTE(karlluo): calculate reserve vector space
-    size_t running_reqs_reserve_size = 0;
-    size_t worker_running_reqs_reserve_size = 0;
-    for (size_t attn_dp_idx = 0; attn_dp_idx < schedule_output_group->outputs.size(); ++attn_dp_idx) {
-      ScheduleOutput* schedule_output = schedule_output_group->outputs.at(attn_dp_idx);
-      if (schedule_output == nullptr) {
-        continue;
-      }
-
-      if (schedule_output->finish_req_ids.size() >= 1) {
-        merged_schedule_output.finish_req_ids[attn_dp_idx] = schedule_output->finish_req_ids[0];
-      }
-      if (schedule_output->merged_swapout_req_ids.size() >= 1) {
-        merged_schedule_output.merged_swapout_req_ids[attn_dp_idx] = schedule_output->merged_swapout_req_ids[0];
-      }
-      if (schedule_output->merged_swapin_req_ids.size() >= 1) {
-        merged_schedule_output.merged_swapin_req_ids[attn_dp_idx] = schedule_output->merged_swapin_req_ids[0];
-      }
-      if (schedule_output->swapout_req_block_ids.size() >= 1) {
-        merged_schedule_output.swapout_req_block_ids[attn_dp_idx] = schedule_output->swapout_req_block_ids[0];
-      }
-      if (schedule_output->swapin_req_block_ids.size() >= 1) {
-        merged_schedule_output.swapin_req_block_ids[attn_dp_idx] = schedule_output->swapin_req_block_ids[0];
-      }
-
-      running_reqs_reserve_size += schedule_output->running_reqs.size();
-      worker_running_reqs_reserve_size += schedule_output->executor_running_reqs.size();
-    }
-
-    merged_schedule_output.running_reqs.reserve(running_reqs_reserve_size);
-    merged_schedule_output.executor_running_reqs.reserve(worker_running_reqs_reserve_size);
-
-    for (size_t attn_dp_idx = 0; attn_dp_idx < schedule_output_group->outputs.size(); ++attn_dp_idx) {
-      ScheduleOutput* schedule_output = schedule_output_group->outputs.at(attn_dp_idx);
-      if (schedule_output == nullptr) {
-        continue;
-      }
-
-      for (auto req = schedule_output->running_reqs.begin(); req != schedule_output->running_reqs.end(); ++req) {
-        (*req)->attn_dp_group_id = attn_dp_idx;
-      }
-      for (auto req = schedule_output->executor_running_reqs.begin();
-           req != schedule_output->executor_running_reqs.end(); ++req) {
-        (*req)->attn_dp_group_id = attn_dp_idx;
-      }
-
-      merged_schedule_output.running_reqs.insert(merged_schedule_output.running_reqs.end(),
-                                                 schedule_output->running_reqs.begin(),
-                                                 schedule_output->running_reqs.end());
-      merged_schedule_output.executor_running_reqs.insert(merged_schedule_output.executor_running_reqs.end(),
-                                                          schedule_output->executor_running_reqs.begin(),
-                                                          schedule_output->executor_running_reqs.end());
-    }
-  }
-
-  return merged_schedule_output;
-}
-
-Status BatchScheduler::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output) {
-  KLLM_LOG_INFO << "BatchScheduler::UpdateSamplingOutput invoked.";
-
-  // update schedule state of every dp group.
-  for (size_t dp_idx = 0; dp_idx < batch_states_.size(); ++dp_idx) {
-    for (auto& req : batch_states_[dp_idx][0]->schedule_output->running_reqs) {
-      if (sampling_output->sampling_result.find(req->req_id) != sampling_output->sampling_result.end()) {
-        GenerationResult gen_result;
-        gen_result.DeserializeFromVector(sampling_output->sampling_result[req->req_id]);
-        req->generated_token = gen_result.generated_tokens.front();
-      }
-    }
-  }
-
-  // notify schedule.
-  if (waiter_) {
-    KLLM_LOG_INFO << "BatchScheduler::UpdateSamplingOutput notify Schedule(), waiter:" << waiter_.get()
-                  << ", wait_num:" << waiter_->Cnt();
-    waiter_->Notify();
-  }
-
-  return Status();
-}
-
-std::shared_ptr<ScheduleOutput> BatchScheduler::Schedule() {
-  KLLM_LOG_INFO << "BatchScheduler::Schedule() invoked.";
-
-  // Wait update.
-  if (!waiter_) {
-    KLLM_LOG_INFO << "BatchScheduler::Schedule() create waiter.";
-    waiter_ = std::make_shared<Waiter>(1);
-    KLLM_LOG_INFO << "BatchScheduler::Schedule() first schedule, skip waiter:" << waiter_.get()
-                  << ", wait_num:" << waiter_->Cnt();
-  } else {
-    waiter_->Reset(1);
-    KLLM_LOG_INFO << "BatchScheduler::Schedule() start wait, waiter:" << waiter_.get()
-                  << ", wait_num:" << waiter_->Cnt();
-    waiter_->Wait();
-    KLLM_LOG_INFO << "BatchScheduler::Schedule() wait succ, waiter:" << waiter_.get()
-                  << ", wait_num:" << waiter_->Cnt();
-  }
-
-  std::shared_ptr<ScheduleOutput> schedule_output = nullptr;
-  while (true) {
-    int multi_batch_id = 0;
-    std::shared_ptr<ScheduleOutputGroup> schedule_output_group = Schedule(multi_batch_id);
-    KLLM_LOG_INFO << "BatchScheduler::Schedule() schedule_output_group.size:" << schedule_output_group->outputs.size()
-                  << ", multi_batch_id:" << schedule_output_group->schedule_id;
-
-    schedule_output = std::make_shared<ScheduleOutput>(MergeScheduleOutputGroup(schedule_output_group));
-    if (schedule_output_group->RunningSize() == 0) {
-      if (IsIdle(multi_batch_id)) {
-        WaitUntilHaveReqs(multi_batch_id);
-      } else {
-        KLLM_LOG_DEBUG << "multi_batch_id=" << multi_batch_id << " not idle, sleep 100ms";
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-      continue;
-    }
-    break;
-  }
-  return schedule_output;
 }
 
 Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
@@ -331,148 +131,43 @@ Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>
     return finish_status;
   }
 
-  // Process grammar compilation for structured output
-  for (auto& req : infer_request_group) {
-    if (req->sampling_config.enable_structured_output && !req->sampling_config.json_schema.empty()) {
-      ProcessGrammarCompilation(req);
-    }
-  }
-
   UpdateQPS(infer_request_group.size());  // 更新QPS统计，传入实际请求数量
   return EnqueueWaitingBufferQueue(infer_request_group);
 }
 
 bool BatchScheduler::IsIdle(size_t multi_batch_id) {
-  bool waiting_buffer_emtpy = false;
   {
     std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
-    waiting_buffer_emtpy = waiting_reqs_.empty();
+    if (!waiting_reqs_.empty()) {
+      return false;
+    }
   }
 
-  bool batch_state_queue_empty = true;
   for (auto& dp_batch_states : batch_states_) {
     auto& batch_state = dp_batch_states[multi_batch_id];
     std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
-    batch_state_queue_empty = batch_state_queue_empty && batch_state->swapped_queue.empty() &&
-                              batch_state->waiting_queue.empty() && batch_state->transfer_queue.empty();
+    bool batch_state_queue_empty = batch_state->decoding_queue.empty() && batch_state->waiting_queue.empty() &&
+                                   batch_state->transfer_queue.empty();
+
+    bool have_free_block = batch_state->async_recomputed_reqs.size() == 0;
+    // have request and have space
+    if ((!batch_state_queue_empty) && have_free_block) {
+      return false;
+    }
   }
 
-  return (waiting_buffer_emtpy && batch_state_queue_empty);
+  return true;
 }
 
 void BatchScheduler::WaitUntilHaveReqs(size_t multi_batch_id) {
   while (IsIdle(multi_batch_id) && !terminating_) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ReportTotalState();
     {
       std::lock_guard<std::mutex> guard(schedule_mutex_);
-      // Update requests in swapin/swapout pending queue
       for (size_t i = 0; i < dp_num_; i++) {
-        auto batch_state = batch_states_[i][multi_batch_id];
-        if (batch_state->swapin_pending_requests_.empty() && batch_state->swapout_pending_requests_.empty()) {
-          continue;
-        }
-        schedule_strategies_[i]->SetBatchState(batch_state);
-        schedule_strategies_[i]->UpdateSwapPendingRequests();
-      }
-      ReportTotalState();
-    }
-  }
-}
-
-std::future<ScheduleTaskPtr> BatchScheduler::SubmitSchedulingTask(size_t multi_batch_id) {
-  std::promise<ScheduleTaskPtr> promise;
-  std::future<ScheduleTaskPtr> future = promise.get_future();
-  // async get schedule_output
-  ScheTask task;
-  task.multi_batch_id = multi_batch_id;
-  task.promise = std::move(promise);
-  task_queue_.Put(std::move(task));
-  return future;
-}
-
-void BatchScheduler::SchedulingWorkerLoop() {
-  while (!terminating_) {
-    ScheTask task;
-    task = task_queue_.Get();
-    ProcessSchedulingTask(task);
-  }
-}
-
-void BatchScheduler::ProcessSchedulingTask(ScheTask& task) {
-  bool find = false;
-  size_t multi_batch_id = task.multi_batch_id;
-  while (!find && !terminating_) {
-    std::shared_ptr<ScheduleOutputGroup> schedule_output_group = Schedule(multi_batch_id);
-
-    auto schedule_output = std::make_shared<ScheduleOutput>();
-    MergeScheduleOutputGroup(schedule_output_group, *schedule_output.get());
-
-    if (schedule_output_group->RunningSize() == 0) {
-      if (IsIdle(multi_batch_id) && !terminating_) {
-        WaitUntilHaveReqs(multi_batch_id);
-      } else {
-        KLLM_LOG_DEBUG << "multi_batch_id=" << multi_batch_id << " not idle, sleep 100ms";
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-      continue;
-    } else {
-      find = true;
-      RecordRequestSchedEventsWithStartTime(schedule_output->running_reqs, 0, multi_batch_id, 0, "Schedule",
-                                            ProfileTimer::GetCurrentTimeInNs());
-
-      schedule_output->multi_batch_id = multi_batch_id;
-
-      // async build
-      std::shared_ptr<std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>>
-          grouped_reqs = std::make_shared<
-              std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>>>();
-
-      std::shared_ptr<std::vector<SamplingRequest>> origin_sampling_reqs =
-          std::make_shared<std::vector<SamplingRequest>>();
-
-      // copy forward_request and sampling_request to avoid async append
-      for (auto& [model_inst, stage_vec_reqs] : *grouped_reqs) {
-        for (auto& [stage, vec_req] : stage_vec_reqs) {
-          for (auto& req : vec_req) {
-            DeepCopyForwardRequest(req);
-          }
-        }
-      }
-      for (auto& req : *origin_sampling_reqs) {
-        DeepCopySamplingRequest(req);
-      }
-
-      size_t tokens = 0;
-      for (size_t i = 0; i < schedule_output->running_reqs.size(); ++i) {
-        tokens += schedule_output->running_reqs[i]->forwarding_tokens.size() -
-                  schedule_output->running_reqs[i]->kv_cached_token_num;
-      }
-      schedule_output->hidden_token_num = tokens;
-      task.promise.set_value({schedule_output, {grouped_reqs, origin_sampling_reqs}});
-    }
-  }
-  if (terminating_) {
-    task.promise.set_value({nullptr, {nullptr, nullptr}});
-  }
-}
-
-void BatchScheduler::Start() {
-  if (batch_scheduler_config_.enable_async) {
-    sched_threads_.resize(batch_scheduler_config_.max_pp_batch_num);
-    for (size_t multi_batch_id = 0; multi_batch_id < batch_scheduler_config_.max_pp_batch_num; ++multi_batch_id) {
-      sched_threads_.push_back(
-          std::unique_ptr<std::thread>(new std::thread(&BatchScheduler::SchedulingWorkerLoop, this)));
-    }
-  }
-}
-
-void BatchScheduler::Stop() {
-  terminating_ = true;
-  task_queue_.Stop();
-  if (batch_scheduler_config_.enable_async) {
-    for (auto& thread : sched_threads_) {
-      if (thread && thread->joinable()) {
-        thread->join();
+        schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
+        schedule_strategies_[i]->UpdateAsyncState();
       }
     }
   }
@@ -498,7 +193,8 @@ Status BatchScheduler::EnqueueWaitingBufferQueue(std::vector<std::shared_ptr<Inf
   }
 
   for (const auto& infer_request : infer_request_group) {
-    KLLM_LOG_DEBUG << "EnqueueWaitingBufferQueue enqueue waiting buffer queue, req " << infer_request->req_id;
+    infer_request->output_tokens = infer_request->input_tokens;
+    infer_request->ResetPrefillingTokens();
     waiting_reqs_.push_back(infer_request);
   }
   return Status();
@@ -560,7 +256,6 @@ void BatchScheduler::BalanceWaitingReqs() {
     dp_waiting_reqs.clear();
 
     size_t running_size = 0;
-    size_t swapped_size = 0;
     size_t waiting_size = 0;
     for (int j = 0; j < pp_batch_num_; j++) {
       auto& batch_state = batch_states_[i][j];
@@ -568,11 +263,10 @@ void BatchScheduler::BalanceWaitingReqs() {
 
       // Note(TJ): 最好可以使用每个req的tokens总和
       running_size += batch_state->schedule_output->running_reqs.size();
-      swapped_size += batch_state->swapped_queue.size();
       waiting_size += batch_state->waiting_queue.size();
     }
     // 计算负载，根据优先级分配不同权重，数值越低，权重越低
-    workload[i] = running_size * 0.7f + waiting_size + swapped_size * 1.6f;
+    workload[i] = running_size * 0.7f + waiting_size;
   }
 
   balance_reqs_algo_->BalanceReqs(workload, waiting_reqs_with_index, dp_waiting_reqs_);
@@ -586,38 +280,85 @@ void BatchScheduler::BalancePPMultiBatchReqs(size_t multi_batch_id) {
   }
 }
 
-void BatchScheduler::ReportBatchState(std::shared_ptr<BatchState> batch_state) {
+void BatchScheduler::ReportBatchState(std::shared_ptr<BatchState> batch_state, std::string dp_idx_str) {
   size_t batch_size = batch_state->schedule_output->running_reqs.size();
+  REPORT_METRIC("batch_scheduler_batch_size_" + dp_idx_str, batch_size);
+  REPORT_METRIC("batch_scheduler_waiting_size_" + dp_idx_str, batch_state->waiting_queue.size());
   REPORT_METRIC("batch_scheduler_batch_size", batch_size);
   REPORT_METRIC("batch_scheduler_waiting_size", batch_state->waiting_queue.size());
-  REPORT_METRIC("batch_scheduler_swapped_size", batch_state->swapped_queue.size());
 
   if (batch_size > 0) {
     size_t token_num = 0;
-    const auto current_time = ProfileTimer::GetCurrentTimeInMs();
+    size_t step_token_num = 0;
+    const auto current_time = ProfileTimer::GetCurrentTimeInUs();
     for (const auto& req : batch_state->schedule_output->running_reqs) {
       token_num += req->forwarding_tokens.size();
+      step_token_num += req->forwarding_tokens.size() - req->prefix_cache_len;
       if (req->kv_cached_token_num == 0) {
-        REPORT_METRIC("batch_manager_schedule_ms", current_time - req->timestamp_in_ms);
+        REPORT_METRIC("batch_manager_schedule_us", current_time - req->timestamp_in_us);
       }
     }
     REPORT_METRIC("num_tokens_to_schedule", token_num);
+    REPORT_METRIC("step_tokens_to_schedule", step_token_num);
+  }
+}
+
+bool BatchScheduler::TryToLaunchPlannedScheduleOutput(size_t multi_batch_id, ScheduleOutput& planned_schedule_output,
+                                                      std::vector<std::shared_ptr<InferRequest>>& stopped_reqs) {
+  stopped_reqs.clear();
+  std::lock_guard<std::mutex> guard(schedule_mutex_);
+  if (!planned_schedule_output.IsLaunchable()) {
+    return false;
+  }
+
+  stopped_reqs.reserve(planned_schedule_output.running_reqs.size());
+  // Remove finished requests in async mode
+  for (auto it = planned_schedule_output.running_reqs.begin(); it != planned_schedule_output.running_reqs.end();) {
+    auto req = *it;
+    KLLM_LOG_SCHEDULER << req->ScheduleStateToStr();
+    if (req->IsStopped()) {
+      RemoveRequestFromQueue(planned_schedule_output.running_reqs, req);
+      stopped_reqs.push_back(req);
+      KLLM_LOG_SCHEDULER << "Drop finished req=" << req->req_id;
+    } else {
+      ++it;
+    }
+  }
+
+  if (planned_schedule_output.running_reqs.empty()) {
+    return true;
+  }
+
+  std::vector<ScheduleOutput*> outputs;
+  for (size_t i = 0; i < dp_num_; ++i) {
+    outputs.push_back(batch_states_[i][multi_batch_id]->schedule_output);
+  }
+  MergeScheduleInfoForWorkers(outputs, planned_schedule_output);
+
+  // Launch running_reqs in schedule output
+  KLLM_CHECK(planned_schedule_output.IsLaunchable());
+  planned_schedule_output.LaunchScheduleOutput();
+  return true;
+}
+
+void BatchScheduler::UpdateWithGenerationResult(size_t multi_batch_id, const GenerationOutputGroup& generation_output) {
+  std::lock_guard<std::mutex> guard(schedule_mutex_);
+  uint64_t schedule_time_in_ms = GetCurrentTimeInMs();
+  // Update running requests before workload balance
+  for (size_t i = 0; i < dp_num_; i++) {
+    schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
+    batch_states_[i][multi_batch_id]->schedule_time_in_ms = schedule_time_in_ms;
+    schedule_strategies_[i]->UpdateRunningRequests(generation_output.reqs[i]);
   }
 }
 
 std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch_id) {
-  KLLM_LOG_INFO << "BatchScheduler::Schedule(multi_batch_id) invoked.";
-
   PROFILE_EVENT_SCOPE(Schedule_, fmt::format("Schedule_{}", multi_batch_id));
   std::lock_guard<std::mutex> guard(schedule_mutex_);
 
-  KLLM_LOG_DEBUG << "Try scheduler multi_batch_id=" << multi_batch_id << ", waiting_reqs_size:" << waiting_reqs_.size();
+  KLLM_LOG_SCHEDULER << "Try scheduler multi_batch_id=" << multi_batch_id
+                     << ", waiting_reqs_size:" << waiting_reqs_.size();
   Singleton<LayerProgressTracker>::GetInstance()->ResetState();
-  // Update running requests before workload balance
-  for (size_t i = 0; i < dp_num_; i++) {
-    schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
-    schedule_strategies_[i]->UpdateRunningRequests();
-  }
 
   // ADP Balance: Apply balance strategy before normal balance
   if (batch_scheduler_config_.attention_dp_lb_config.enable_balance && dp_num_ > 1) {
@@ -630,8 +371,10 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
 
   std::vector<std::future<void>> futures;
   for (size_t i = 0; i < dp_num_; i++) {
-    futures.push_back(
-        threadpool_->Submit([this, i, multi_batch_id] { schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]); }));
+    futures.push_back(threadpool_->Submit([this, i, multi_batch_id] {
+      schedule_strategies_[i]->SetBatchState(batch_states_[i][multi_batch_id]);
+      schedule_strategies_[i]->Schedule(dp_waiting_reqs_[i]);
+    }));
   }
 
   for (auto& future : futures) {
@@ -643,19 +386,14 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   size_t total_dp_waiting_queue_size = 0;
   for (size_t i = 0; i < dp_num_; i++) {
     auto& batch_state = batch_states_[i][multi_batch_id];
-    ReportBatchState(batch_state);
+    ReportBatchState(batch_state, std::to_string(i));
     schedule_output_group_->outputs[i] = batch_state->schedule_output;
     total_running_size += batch_state->schedule_output->running_reqs.size();
     total_waiting_size_in_batch_states += batch_state->waiting_queue.size();
     total_dp_waiting_queue_size += dp_waiting_reqs_[i].size();
   }
 
-  // Add mock req when total_running_size == 0.
-  ExpertParallelConfig ep_config;
-  env_->GetExpertParallelConfig(ep_config);
-  KLLM_LOG_DEBUG << "expert_world_size: " << ep_config.expert_world_size
-                 << ", total_running_size: " << total_running_size;
-  if (ep_config.expert_world_size > 1 && total_running_size == 0) {
+  if (always_return_launchable_req_ && total_running_size == 0) {
     for (size_t i = 0; i < dp_num_; i++) {
       auto& batch_state = batch_states_[i][multi_batch_id];
       if (!batch_state->mock_queue.empty()) {
@@ -679,19 +417,40 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   return schedule_output_group_;
 }
 
+// Logger with fixed time intervals
+class IntervalLogger {
+ public:
+  explicit IntervalLogger(const uint64_t interval_ms)  : interval_ms_(interval_ms), last_time_ms_(GetCurrentTimeInMs()) {}
+
+  // Whether logging should be performed at the current time
+  bool ShouldLog() {
+  const uint64_t current_time_ms = GetCurrentTimeInMs();
+  if (current_time_ms - last_time_ms_ < interval_ms_) {
+    return false;
+  }
+  last_time_ms_ = current_time_ms;
+  return true;
+}
+
+ private:
+  // Time interval between logs in milliseconds
+  const uint64_t interval_ms_;
+  // Timestamp of the last log in milliseconds since epoch
+  uint64_t last_time_ms_;
+};
+
 void BatchScheduler::ReportTotalState() {
-  static time_t last_report_time_ms = ProfileTimer::GetCurrentTimeInMs();
-  time_t current_time_ms = ProfileTimer::GetCurrentTimeInMs();
   // Report every 10 seconds.
   constexpr size_t kReportIntervalMs = 10000;
-  if ((current_time_ms - last_report_time_ms) < kReportIntervalMs) {
+  static IntervalLogger interval_logger(kReportIntervalMs);
+  if (!interval_logger.ShouldLog()) {
     return;
   }
-  last_report_time_ms = current_time_ms;
 
   size_t total_running_size = 0;
+  size_t total_decoding_size = 0;
   size_t total_waiting_size = 0;
-  size_t total_swapped_size = 0;
+  size_t total_transfer_size = 0;
   {
     std::lock_guard<std::mutex> guard(waiting_reqs_mutex_);
     total_waiting_size = waiting_reqs_.size();
@@ -702,8 +461,9 @@ void BatchScheduler::ReportTotalState() {
         auto& batch_state = batch_states[multi_batch_id];
         std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
         total_running_size += batch_state->schedule_output->running_reqs.size();
+        total_decoding_size += batch_state->decoding_queue.size();
         total_waiting_size += batch_state->waiting_queue.size();
-        total_swapped_size += batch_state->swapped_queue.size();
+        total_transfer_size += batch_state->transfer_queue.size();
       }
     }
   }
@@ -717,83 +477,15 @@ void BatchScheduler::ReportTotalState() {
     total_free_blocks_num += cache_manager->GetUsableBlockNumber();
   }
   size_t total_block_num = total_used_blocks_num + total_free_blocks_num;
-  KLLM_LOG_INFO << " running_req_num=" << total_running_size << ", waiting_req_num=" << total_waiting_size
-                << ", swapped_req_num=" << total_swapped_size << ", total_block_num=" << total_block_num
+  KLLM_LOG_INFO << "running_req_num=" << total_running_size << ", decoding_req_num=" << total_decoding_size
+                << ", waiting_req_num=" << total_waiting_size << ", transfer_req_num=" << total_transfer_size
                 << ", free_block_num=" << total_free_blocks_num
-                << ", block_utils=" << (total_used_blocks_num * 100 / total_block_num) << "%";
-}
-
-void BatchScheduler::RegisterGrammar(std::shared_ptr<GrammarBackend> grammar_backend) {
-  grammar_backend_ = grammar_backend;
-  KLLM_LOG_INFO << "Grammar backend registered successfully";
-}
-
-void BatchScheduler::ProcessGrammarCompilation(std::shared_ptr<InferRequest> req) {
-  if (!grammar_backend_) {
-    KLLM_LOG_WARNING << "Grammar backend not available, skipping grammar compilation for request " << req->req_id;
-    return;
-  }
-
-  try {
-    auto compiled_grammar = grammar_backend_->CompileJSONSchema(req->sampling_config.json_schema);
-
-    // Create grammar matcher
-    req->grammar_matcher = grammar_backend_->CreateMatcher(compiled_grammar);
-
-    KLLM_LOG_DEBUG << "Grammar compiled successfully for request " << req->req_id;
-  } catch (const std::exception& e) {
-    KLLM_LOG_WARNING << "Failed to compile grammar for request " << req->req_id << ": " << e.what();
-    req->grammar_matcher = nullptr;
-  }
+                << ", block_utils=" << (total_used_blocks_num * 100 / total_block_num) << "% (" << total_used_blocks_num
+                << "/" << total_block_num << ")";
 }
 
 Status BatchScheduler::CreateMockReq(const RuntimeConfig& runtime_config,
                                      std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
-  // To avoid Mock requests being categorized as SingleTokenForward requests, we calculate the Mock request total
-  // length as: Mock total length = MTP token count + SingleToken length + 1 (additional token)
-  size_t mock_req_length = (runtime_config.enable_mtp_module ? 1 : 0) + 1 + 1;
-  auto mock_req_input = std::make_shared<KsanaPythonInput>();
-  alias_python_input_ = mock_req_input;
-  std::vector<int> input_tokens(mock_req_length, 0);
-  for (int i = 0; i < mock_req_length; ++i) {
-    input_tokens[i] = (i + 1) % 100;  // Fill with some dummy tokens.
-  }
-
-  mock_req_input->input_tokens = input_tokens;
-  // Only do one token prefill.
-  mock_req_input->sampling_config.max_new_tokens = 1;
-  mock_req_input->sampling_config.ignore_eos = true;
-  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
-  auto mock_req = std::make_shared<Request>(mock_req_input, req_ctx);
-  alias_mock_request_ = mock_req;
-
-  mock_req->waiter = std::make_shared<Waiter>(1);
-  KLLM_LOG_DEBUG << "mock_req req_id " << mock_req->req_id << ", input_tokens_num " << mock_req->input_tokens.size()
-                 << ", output_tokens addr " << mock_req->output_tokens.data();
-
-  // mock_req->output_group.size() == 1.
-  for (size_t i = 0; i < mock_req->output_group.size(); i++) {
-    std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(mock_req, i);
-    infer_request_group.push_back(infer_req);
-    RuntimeConfig runtime_config;
-    env_->GetRuntimeConfig(runtime_config);
-    infer_req->kv_cache_blocks.resize(runtime_config.parallel_basic_config.attn_tensor_parallel_size);
-    CacheManagerConfig cache_manager_config;
-    env_->GetCacheManagerConfig(cache_manager_config);
-    infer_req->block_token_num = cache_manager_config.block_token_num;
-    infer_req->infer_stage = InferStage::STAGE_CONTEXT;
-    infer_req->step = 0;
-    infer_req->kv_cached_token_num = 0;
-    infer_req->req_id = mock_req->req_id;
-    infer_req->is_mock_req = true;
-  }
-
-  for (auto& infer_req : infer_request_group) {
-    infer_req->SetReqGroup(infer_request_group);
-    KLLM_LOG_DEBUG << "InferRequest output_tokens_num " << infer_req->output_tokens.size() << ", Addr " << infer_req
-                   << ", output_tokens addr " << infer_req->output_tokens.data();
-  }
-
   return Status();
 }
 

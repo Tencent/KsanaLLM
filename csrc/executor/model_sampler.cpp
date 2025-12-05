@@ -56,6 +56,7 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
 
 Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
                               std::shared_ptr<SamplingOutput> sampling_output) {
+  sampling_output->schedule_id = model_output->schedule_output->schedule_id;
   sampling_output->multi_batch_id = model_output->multi_batch_id;
   sampling_output->schedule_output = model_output->schedule_output;
 

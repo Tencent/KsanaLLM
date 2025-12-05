@@ -96,16 +96,18 @@ Status ModelDriver::CreateBlockManager(const BlockAllocatorManagerConfig& block_
 
 Status ModelDriver::CreateExecutorRuntime() { return ipc_func_wrapper_->CreateExecutorRuntime(); }
 
-void ModelDriver::SetBatchScheduler(std::shared_ptr<BatchScheduler> batch_scheduler) {
-  if (!batch_scheduler) {
+void ModelDriver::SetScheduleProcessor(std::shared_ptr<ScheduleProcessorInterface> schedule_processor) {
+  if (!schedule_processor) {
     KLLM_THROW("SetBatchScheduler error, nullptr found.");
   }
-  batch_scheduler_ = batch_scheduler;
+  schedule_processor_ = schedule_processor;
 }
 
 Status ModelDriver::Start() {
+
   if (!context_->global->IsDistributedWorker()) {
     request_recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleRequestRecv, this));
+    schedule_processor_->Start();
     schedule_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleSchedule, this));
   }
 
@@ -132,6 +134,8 @@ Status ModelDriver::Start() {
 Status ModelDriver::Stop() {
   terminated_.store(true);
 
+  schedule_processor_->Stop();
+
   schedule_output_queue_->Stop();
 
   if (sampling_output_queue_) {
@@ -157,6 +161,55 @@ Status ModelDriver::Stop() {
   return Status();
 }
 
+Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
+  KLLM_LOG_DEBUG << "BatchScheduler::Enqueue enqueue req id " << req->req_id;
+  KLLM_LOG_DEBUG << "req id:" << req->req_id << ", input_tokens:" << Vector2Str(req->input_tokens);
+
+  // Update `stop_token_ids` based on the config of the requested model.
+  std::vector<int>& stop_token_ids = req->sampling_config.stop_token_ids;
+  if (req->sampling_config.ignore_eos) {  // Ignore any end ids.
+    stop_token_ids.clear();
+  } else {  // Supplement the end ids in model config or generation config.
+    for (int end_id : model_config_.end_ids) {
+      if (std::find(stop_token_ids.begin(), stop_token_ids.end(), end_id) == stop_token_ids.end()) {
+        stop_token_ids.push_back(end_id);
+      }
+    }
+  }
+
+  std::vector<std::shared_ptr<InferRequest>> infer_request_group;
+  for (size_t i = 0; i < req->output_group.size(); i++) {
+    std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
+    infer_request_group.push_back(infer_req);
+    infer_req->kv_cache_blocks.resize(runtime_config_.parallel_basic_config.attn_tensor_parallel_size);
+    infer_req->block_token_num = runtime_config_.attn_backend_config.block_token_num;
+    infer_req->infer_stage = InferStage::STAGE_CONTEXT;
+    infer_req->step = 0;
+    infer_req->kv_cached_token_num = 0;
+  }
+
+  for (auto& infer_req : infer_request_group) {
+    infer_req->SetReqGroup(infer_request_group);
+  }
+
+  Status enqueue_status = schedule_processor_->AddInferRequest(infer_request_group);
+  if (enqueue_status.OK()) {
+    KLLM_LOG_DEBUG << "batch scheduler: added req id " << req->req_id << " and "
+                   << infer_request_group[0]->input_tokens.size() << " input tokens";
+  } else {
+    KLLM_LOG_ERROR << "batch scheduler: add req id " << req->req_id << " and "
+                   << infer_request_group[0]->input_tokens.size()
+                   << " input tokens failed, message: " << enqueue_status.ToString();
+    if (req->sampling_config.num_beams > 1) {
+      for (auto& infer_req : infer_request_group) {
+        infer_req->ClearReqGroup();
+      }
+    }
+  }
+
+  return enqueue_status;
+}
+
 Status ModelDriver::HandleRequestRecv() {
   while (!terminated_.load()) {
     std::pair<Status, std::shared_ptr<Request>> req_pair;
@@ -174,7 +227,7 @@ Status ModelDriver::HandleRequestRecv() {
 
     std::shared_ptr<Request> req = req_pair.second;
     if (req) {
-      batch_scheduler_->Enqueue(req);
+      Enqueue(req);
     }
   }
   return Status();
@@ -183,7 +236,8 @@ Status ModelDriver::HandleRequestRecv() {
 Status ModelDriver::HandleSchedule() {
   while (!terminated_.load()) {
     // The scheduler should be blocked if no requests.
-    std::shared_ptr<ScheduleOutput> schedule_output = batch_scheduler_->Schedule();
+    std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult(0); 
+    std::shared_ptr<ScheduleOutput> schedule_output = schedule_result->schedule_output;
     if (!schedule_output) {
       KLLM_LOG_INFO << "HandleSchedule stopped.";
       break;
@@ -193,6 +247,10 @@ Status ModelDriver::HandleSchedule() {
     schedule_output->multi_batch_id = 0;
 
     if (schedule_output) {
+      {
+        std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
+        schedule_result_map_[schedule_output->schedule_id] = schedule_result;
+      }
       schedule_output_queue_->Put(schedule_output);
       if (context_->global->IsDistributedMaster()) {
         schedule_output_pool_->PutSendScheduleOutput(schedule_output.get());
@@ -215,6 +273,32 @@ Status ModelDriver::HandleScheduleOutputSend() {
   return Status();
 }
 
+void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output) {
+  std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
+  size_t schedule_id = sampling_output->schedule_id;
+  auto it = schedule_result_map_.find(schedule_id);
+  if (it == schedule_result_map_.end()) {
+    KLLM_LOG_FATAL << "UpdateSamplingOutput error, schedule_id " << schedule_id << " not found.";
+    return;
+  }
+
+  std::shared_ptr<ScheduleResult> schedule_result = it->second;
+  // update schedule state of every dp group.
+  for(auto & result_it: sampling_output->sampling_result) {
+    auto req_it = schedule_result->running_reqs.find(result_it.first);
+    if (req_it != schedule_result->running_reqs.end()) {
+      GenerationResult gen_result;
+      gen_result.DeserializeFromVector(result_it.second);
+      auto req = req_it->second;
+      req->generated_tokens = gen_result.generated_tokens;
+      req->accepted_tokens = gen_result.accepted_tokens;
+      req->draft_tokens.mtp = gen_result.draft_tokens;
+    }
+  }
+  schedule_processor_->UpdateWithGenerationResult(schedule_id, schedule_result->generation_output_group);
+  schedule_result_map_.erase(it);
+}
+
 Status ModelDriver::HandleScheduleUpdate() {
   // set attributes of recv function.
   ipc_func_wrapper_->SetSamplingOutputRecvQueue(sampling_output_queue_);
@@ -231,7 +315,7 @@ Status ModelDriver::HandleScheduleUpdate() {
     }
 
     if (!context_->global->IsDistributedWorker()) {
-      batch_scheduler_->UpdateSamplingOutput(sampling_output);
+      UpdateSamplingOutput(sampling_output);
     }
   }
   return Status();

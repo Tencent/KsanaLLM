@@ -89,9 +89,6 @@ struct ForwardRequest {
   // flexibly between different memory regions.
   std::vector<FlexibleCachedCopyTask>* flexible_cached_copy_tasks = nullptr;
 
-  // The flag for tagging request prefix cache usage
-  bool is_use_prefix_cache = false;
-
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 

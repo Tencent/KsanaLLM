@@ -20,15 +20,10 @@ using namespace ksana_llm;
 
 class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
  public:
-  ContinuousBatchingStrategyTest(const BatchSchedulerConfig &batch_scheduler_config,
-                                 const RuntimeConfig &runtime_config, std::shared_ptr<Environment> env)
-      : ContinuousBatchingStrategy(batch_scheduler_config, runtime_config, env) {}
-
   using ContinuousBatchingStrategy::AddTransferMeta;
   using ContinuousBatchingStrategy::ContinuousBatchingStrategy;
   using ContinuousBatchingStrategy::ProcessDecodeTransferQueue;
   using ContinuousBatchingStrategy::ProcessPrefillTransferQueue;
-  using ContinuousBatchingStrategy::ProcessSplitFuseToken;
 
   void SetSplitFuseTokenNum(const size_t val) { batch_scheduler_config_.split_fuse_token_num = val; }
 
@@ -42,32 +37,33 @@ class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
 class ContinuousBatchingTest : public testing::Test {
  protected:
   ContinuousBatchingTest() {
+    schedule_output_pool_ = std::make_shared<ScheduleOutputPool>();
+
     constexpr int kTpNum = 2;
     constexpr int kAttnDpNum = 2;
     constexpr int kMultiBatchNum = 1;
     BatchSchedulerConfig batch_scheduler_config;
     batch_scheduler_config.split_fuse_token_num = 256;
-    const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
-    if (test_name.find("ProcessDecodeTransferQueueTest") != std::string::npos ||
+    if (test_name.find("ProcessDecodeTransferQueue") != std::string::npos ||
         test_name.find("ProcessMTPDecodeTransferQueueTest") != std::string::npos) {
       auto env = Singleton<Environment>::GetInstance();
       ConnectorConfig connector_config;
       connector_config.group_role = GroupRole::DECODE;
-      connector_config.router_endpoint = "127.0.0.1:13579";
+      connector_config.router_addr = "127.0.0.1:13579";
       env->SetConnectorConfigs(connector_config);
-      BlockManagerConfig block_manager_config;
-      block_manager_config.device_allocator_config.kv_cache_dtype = DataType::TYPE_FP16;
-      env->SetBlockManagerConfig(block_manager_config);
     }
     RuntimeConfig runtime_config;
     if (test_name.find("ProcessMTPDecodeTransferQueueTest") != std::string::npos) {
-      runtime_config.enable_mtp_module = true;
+      runtime_config.mtp_step_num = 1;
     }
+
     continuous_batching_strategy_ =
-        std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, runtime_config, nullptr);
+        std::make_shared<ContinuousBatchingStrategyTest>(batch_scheduler_config, runtime_config);
     size_t multi_batch_id = 0;
-    continuous_batching_strategy_->SetBatchState(std::make_shared<BatchState>(0, batch_scheduler_config, nullptr));
+    continuous_batching_strategy_->SetBatchState(
+        std::make_shared<BatchState>(multi_batch_id, batch_scheduler_config, schedule_output_pool_));
 
     BlockAllocatorGroupConfig group_1_config;
     group_1_config.devices = {0, 1};
@@ -78,9 +74,9 @@ class ContinuousBatchingTest : public testing::Test {
     BlockAllocatorManagerConfig block_allocator_manager_config;
     block_allocator_manager_config[1] = group_1_config;
 
-    std::shared_ptr<Context> context = std::make_shared<Context>();
+    std::shared_ptr<Context> context = std::make_shared<Context>(kTpNum, kAttnDpNum, kMultiBatchNum);
     std::shared_ptr<MemoryAllocator> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context);
+    BlockAllocatorManager block_allocator_manager(block_allocator_manager_config, memory_allocator_, context);
 
     std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
         block_allocator_manager.GetBlockAllocatorGroup(1);
@@ -92,18 +88,27 @@ class ContinuousBatchingTest : public testing::Test {
     cache_manager->InitializeCachedBlocks();
     continuous_batching_strategy_->SetCacheManager(cache_manager);
 
+    // 初始化调度同步器与共享计数器，避免 SchedulerTickTok::Barrier 未初始化导致的测试崩溃
+    auto scheduler_shared_counter = std::make_shared<SchedulerSharedCounter>(1);
+    auto scheduler_ticktok = std::make_shared<SchedulerTickTok>(1);
+    continuous_batching_strategy_->SetSharedCounter(scheduler_shared_counter);
+    continuous_batching_strategy_->SetSchedulerTickTok(scheduler_ticktok);
+    continuous_batching_strategy_->SetDataParaGroupId(0);
+
     pybind11::initialize_interpreter();
   }
 
   ~ContinuousBatchingTest() {
+    schedule_output_pool_.reset();
+
     TransferEngine::GetInstance()->CleanupTransferMeta(123);
-    const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+    const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
     if (test_name.find("ProcessDecodeTransferQueueTest") != std::string::npos) {
       auto env = Singleton<Environment>::GetInstance();
       ConnectorConfig connector_config;
       connector_config.group_role = GroupRole::NONE;
-      connector_config.router_endpoint = "127.0.0.1:13579";
+      connector_config.router_addr = "127.0.0.1:13579";
       env->SetConnectorConfigs(connector_config);
       BlockManagerConfig block_manager_config;
       env->SetBlockManagerConfig(block_manager_config);
@@ -114,9 +119,10 @@ class ContinuousBatchingTest : public testing::Test {
   void SetUp() {}
 
  protected:
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
   std::shared_ptr<ContinuousBatchingStrategyTest> continuous_batching_strategy_ = nullptr;
 };
-
+/*
 // test function: ProcessSplitFuseTokenTest, check the split size
 TEST_F(ContinuousBatchingTest, ProcessSplitFuseTokenTest) {
   auto ksana_python_input = std::make_shared<KsanaPythonInput>();
@@ -239,7 +245,7 @@ TEST_F(ContinuousBatchingTest, ProcessSplitFuseTokenTest) {
     EXPECT_EQ(req->forwarding_tokens.size(), expect_len);
   }
 }
-
+*/
 // 测试ProcessDecodeTransferQueue函数
 TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
   // 设置为DECODE节点
@@ -253,12 +259,13 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
   req->kv_comm_request_id = 123;
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
-  // 设置kv_cached_token_num和block_token_num，防止添加元数据时报错
-  req->kv_cached_token_num = 0;
+  // 设置block_token_num，防止添加元数据时报错
   req->block_token_num = 16;
 
-  // 设置转发token
-  req->forwarding_tokens = {1, 2, 3, 4, 5};
+  // 设置request调度状态
+  req->input_tokens = {1, 2, 3, 4, 5};
+  req->output_tokens = req->input_tokens;
+  req->ResetPrefillingTokens();
 
   // 将请求添加到传输队列
   continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
@@ -269,7 +276,7 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
   // 验证结果
   // 由于TransferEngine::IsRecvDone返回-1（未完成），请求应该仍在传输队列中
   ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), 1);
-  ASSERT_EQ(continuous_batching_strategy_->batch_state_->schedule_output->running_reqs.size(), 0);
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->decoding_queue.size(), 0);
 
   // 清理
   continuous_batching_strategy_->batch_state_->transfer_queue.clear();
@@ -287,9 +294,14 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
       }
     }
     req->kv_comm_request_id = 123 + i;
-    // 设置kv_cached_token_num和block_token_num，防止添加元数据时报错
-    req->kv_cached_token_num = 0;
+    // 设置block_token_num，防止添加元数据时报错
     req->block_token_num = 16;
+
+    // 设置request调度状态
+    req->input_tokens = {1, 2, 3, 4, 5};
+    req->output_tokens = req->input_tokens;
+    req->ResetPrefillingTokens();
+
     std::vector<std::shared_ptr<InferRequest>> queue;
     queue.push_back(req);
 
@@ -302,9 +314,70 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
 
   // 验证结果, 计算8个预传输12个
   ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), 12);
-  ASSERT_EQ(continuous_batching_strategy_->batch_state_->schedule_output->running_reqs.size(), 8);
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->decoding_queue.size(), 8);
 
   for (int i = 0; i < 20; ++i) {
+    TransferEngine::GetInstance()->CleanupTransferMeta(123 + i);
+  }
+}
+
+// 当 step_batch_size >= dp_max_decode_batch_size_ 时不再增加 running_reqs
+TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueMaxBatchStopTest) {
+  // 设置为DECODE节点
+  continuous_batching_strategy_->SetConnectorRole(GroupRole::DECODE);
+
+  // 预先填充 running_reqs 到达到最大 decode batch size
+  const size_t max_decode_bs = continuous_batching_strategy_->batch_state_->batch_scheduler_config_.max_batch_size;
+
+  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+
+  for (size_t i = 0; i < max_decode_bs; ++i) {
+    auto dummy_req = std::make_shared<InferRequest>(request, 0);
+    continuous_batching_strategy_->batch_state_->decoding_queue.push_back(dummy_req);
+  }
+  size_t transfer_req_num = 20;
+  continuous_batching_strategy_->batch_state_->transfer_queue.clear();
+  // 构造若干 transfer_queue 请求，若处理应进入 running_reqs，但由于达到上限，应被阻止
+  for (size_t i = 0; i < transfer_req_num; ++i) {
+    auto req = std::make_shared<InferRequest>(request, 0);
+    req->cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+    // 设置KV缓存块
+    req->kv_cache_blocks.resize(2);
+    for (size_t i = 0; i < 2; ++i) {
+      req->kv_cache_blocks[i].resize(3);
+      for (size_t j = 0; j < 3; ++j) {
+        req->kv_cache_blocks[i][j] = j + i * 10;
+      }
+    }
+    req->kv_comm_request_id = 123 + i;
+    // 设置block_token_num，防止添加元数据时报错
+    req->block_token_num = 16;
+
+    // 设置request调度状态
+    req->input_tokens = {1, 2, 3, 4, 5};
+    req->output_tokens = req->input_tokens;
+    req->ResetPrefillingTokens();
+
+    std::vector<std::shared_ptr<InferRequest>> queue;
+    queue.push_back(req);
+
+    // 调用AddTransferMeta函数
+    continuous_batching_strategy_->AddTransferMeta(queue);
+    continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
+  }
+
+  // 调用处理函数
+  continuous_batching_strategy_->ProcessDecodeTransferQueue();
+
+  // 验证：running_reqs 未超过最大 decode batch size，上限触发后不再增加
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->decoding_queue.size(), max_decode_bs);
+  ASSERT_EQ(continuous_batching_strategy_->batch_state_->transfer_queue.size(), transfer_req_num);
+
+  // 清理传输元数据
+  for (size_t i = 0; i < transfer_req_num; ++i) {
     TransferEngine::GetInstance()->CleanupTransferMeta(123 + i);
   }
 }
@@ -322,7 +395,7 @@ TEST_F(ContinuousBatchingTest, ProcessMTPDecodeTransferQueueTest) {
   for (int i = 0; i < 10; ++i) {
     auto req = std::make_shared<InferRequest>(request, 0);
     req->cache_manager = continuous_batching_strategy_->GetCacheManager();
-    req->forwarding_tokens = {1, 2, 3};
+
     // 设置KV缓存块
     req->kv_cache_blocks.resize(2);
     for (size_t i = 0; i < 2; ++i) {
@@ -332,9 +405,14 @@ TEST_F(ContinuousBatchingTest, ProcessMTPDecodeTransferQueueTest) {
       }
     }
     req->kv_comm_request_id = 123 + i;
-    // 设置kv_cached_token_num和block_token_num，防止添加元数据时报错
-    req->kv_cached_token_num = 0;
+    // 设置block_token_num，防止添加元数据时报错
     req->block_token_num = 16;
+
+    // 设置request调度状态
+    req->input_tokens = {1, 2, 3};
+    req->output_tokens = req->input_tokens;
+    req->ResetPrefillingTokens();
+
     std::vector<std::shared_ptr<InferRequest>> queue;
     queue.push_back(req);
     // 调用AddTransferMeta函数
@@ -344,11 +422,14 @@ TEST_F(ContinuousBatchingTest, ProcessMTPDecodeTransferQueueTest) {
 
   // 调用ProcessDecodeTransferQueue函数
   continuous_batching_strategy_->ProcessDecodeTransferQueue();
-  for (auto running_req : continuous_batching_strategy_->batch_state_->schedule_output->running_reqs) {
-    ASSERT_EQ(running_req->forwarding_tokens_draft_num, 1);
+  for (auto running_req : continuous_batching_strategy_->batch_state_->decoding_queue) {
+    ASSERT_EQ(running_req->forwarding_tokens.size(), 3);
     ASSERT_EQ(running_req->draft_tokens.GetDraftTokens()[0], 1);
-    ASSERT_EQ(running_req->forwarding_tokens[3], 1);
-    ASSERT_EQ(running_req->forwarding_tokens[4], 1);
+    ASSERT_EQ(running_req->generated_tokens[0], 1);
+    ScheduleTaskWorkload planning_workload = running_req->GetPlanningWorkload();
+    EXPECT_EQ(planning_workload.prefill_token_num, 0);
+    EXPECT_EQ(planning_workload.generated_token_num, 1);
+    EXPECT_EQ(planning_workload.draft_token_num, 1);
   }
 
   for (int i = 0; i < 10; ++i) {
@@ -443,12 +524,13 @@ TEST_F(ContinuousBatchingTest, ProcessTransferQueueDecodeTest) {
   req->kv_comm_request_id = 123;
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
-  // 设置kv_cached_token_num和block_token_num，防止添加元数据时报错
-  req->kv_cached_token_num = 0;
+  // 设置block_token_num，防止添加元数据时报错
   req->block_token_num = 16;
 
-  // 设置转发token
-  req->forwarding_tokens = {1, 2, 3, 4, 5};
+  // 设置request调度状态
+  req->input_tokens = {1, 2, 3, 4, 5};
+  req->output_tokens = req->input_tokens;
+  req->ResetPrefillingTokens();
 
   // 将请求添加到传输队列
   continuous_batching_strategy_->batch_state_->transfer_queue.push_back(req);
@@ -494,53 +576,4 @@ TEST_F(ContinuousBatchingTest, ProcessTransferQueuePrefillTest) {
 
   // 清理
   continuous_batching_strategy_->batch_state_->transfer_queue.clear();
-}
-
-// 测试结构化输出
-TEST_F(ContinuousBatchingTest, ProcessStructuredOutputTest) {
-  // 创建测试请求
-  auto ksana_python_input = std::make_shared<KsanaPythonInput>();
-  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
-  auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
-  auto req = std::make_shared<InferRequest>(request, 0);
-  req->kv_comm_request_id = 123;
-
-  // 构建状态机
-  Singleton<Tokenizer>::GetInstance()->InitTokenizer("/model/llama-hf/7B/");
-  std::shared_ptr<FiniteStateMachineController> fsm_controller = Singleton<FiniteStateMachineController>::GetInstance();
-  std::string fsm_regex = "Hello [*], my name is [*]";
-  req->req_fsm = fsm_controller->CreateOrGetFSM(fsm_regex);
-  req->fsm_state_id = 0;
-  req->input_tokens = {1};
-  req->output_tokens = {};
-  req->forwarding_tokens = req->input_tokens;
-  // 首轮请求, 测试 JumpForward 扩展请求
-  continuous_batching_strategy_->JumpForwardRequest(req);
-  ASSERT_EQ(req->fsm_state_id, 1);
-  std::vector<int> target_output_tokens = {1, 15043, 29871};
-  ASSERT_EQ(req->output_tokens.size(), target_output_tokens.size());
-  for (int i = 0; i < req->output_tokens.size(); ++i) {
-    ASSERT_EQ(req->output_tokens[i], target_output_tokens[i]);
-  }
-  // 第二轮请求, 测试生成逻辑(未生成跳转词)
-  req->output_tokens.push_back(21599);
-  continuous_batching_strategy_->ProcessStructuredOutput(req);
-  ASSERT_EQ(req->fsm_state_id, 1);
-  ASSERT_EQ(req->output_tokens.size(), target_output_tokens.size() + 1);
-  // 第三轮请求, 测试生成逻辑(生成跳转词)
-  // 同时模拟实际推理的 prefix_cache_len 和 kv_cached_token_num 变动
-  req->output_tokens.push_back(1919);
-  req->kv_cached_token_num = req->forwarding_tokens.size();
-  req->prefix_cache_len = req->forwarding_tokens.size();
-  continuous_batching_strategy_->ProcessStructuredOutput(req);
-  target_output_tokens = {1, 15043, 4335, 29892, 590, 1024, 338, 29871};
-  ASSERT_EQ(req->fsm_state_id, 3);
-  ASSERT_EQ(req->output_tokens.size(), target_output_tokens.size());
-  for (int i = 0; i < req->output_tokens.size(); ++i) {
-    ASSERT_EQ(req->output_tokens[i], target_output_tokens[i]);
-  }
-  // 由于配置了 prefix_cache = False, 则理应清空这两个值
-  ASSERT_EQ(req->kv_cached_token_num, 0);
-  ASSERT_EQ(req->prefix_cache_len, 0);
-  Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();
 }

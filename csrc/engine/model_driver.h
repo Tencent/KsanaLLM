@@ -6,7 +6,7 @@
 #include <atomic>
 #include <thread>
 
-#include "batch_scheduler/batch_scheduler.h"
+#include "batch_scheduler/schedule_processor_interface.h"
 #include "distributed/distributed_control_coordinator.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/sampling_output.h"
@@ -37,6 +37,9 @@ class ModelDriver {
   // Reset pipeline config on executor process.
   Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
 
+  // TODO(robertyuan): temp function, remove later
+  void SetModelConfigAndRuntimeConfig(const ModelConfig& model_config, const RuntimeConfig& runtime_config){ model_config_ = model_config; runtime_config_=runtime_config; }
+
   // Build data communications between executors.
   Status ConnectDataChannels(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
 
@@ -55,9 +58,11 @@ class ModelDriver {
   // Stop driver, all thread must exit gracefully.
   Status Stop();
 
-  void SetBatchScheduler(std::shared_ptr<BatchScheduler> batch_scheduler);
+  void SetScheduleProcessor(std::shared_ptr<ScheduleProcessorInterface> schedule_processor);
 
  private:
+  Status Enqueue(std::shared_ptr<Request>& req);
+  void UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output);
   Status HandleRequestRecv();
   Status HandleSchedule();
   Status HandleScheduleOutputSend();
@@ -77,8 +82,11 @@ class ModelDriver {
   // The ipc func wrapper, used to invoke functions between processes.
   std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_ = nullptr;
 
-  // The batch scheduler for the whole inference.
-  std::shared_ptr<BatchScheduler> batch_scheduler_ = nullptr;
+  std::shared_ptr<ScheduleProcessorInterface> schedule_processor_ = nullptr;
+
+  // <schedule_id, ScheduleResult>
+  std::unordered_map<size_t, std::shared_ptr<ScheduleResult>> schedule_result_map_;
+  std::mutex schedule_result_map_mutex_;
 
   // object pool of schedule and sampling output buffer.
   std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
@@ -103,6 +111,9 @@ class ModelDriver {
   std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;
 
   std::atomic<bool> terminated_ = false;
+
+  ModelConfig model_config_;
+  RuntimeConfig runtime_config_;
 };
 
 }  // namespace ksana_llm

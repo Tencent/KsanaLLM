@@ -129,7 +129,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   // Check request state.
   EXPECT_EQ(cache_manager->cached_requests_.size(), 1);
   EXPECT_EQ(cache_manager->cached_requests_[req_id]->shared_block_num, shared_block_num);
-  EXPECT_EQ(cache_manager->cached_requests_[req_id]->req_state, RequestState::REQUEST_STATE_WAITING);
+  EXPECT_EQ(cache_manager->cached_requests_[req_id]->req_state, RequestState::kWaiting);
   EXPECT_EQ(cache_manager->cached_requests_[req_id]->cached_blocks.size(), shared_block_num);
 
   // No shared block, all unqiue block.
@@ -671,7 +671,7 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   status = cache_manager->UpdateRequestTokens(invalid_id, output_token_ids, 0, req_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
-  status = cache_manager->UpdateCachedRequestState(invalid_id, RequestState::REQUEST_STATE_WAITING);
+  status = cache_manager->UpdateCachedRequestState(invalid_id, RequestState::kWaiting);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   status = cache_manager->GetRequestFreeableBlockNum(invalid_id, unique_block_num);

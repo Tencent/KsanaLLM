@@ -47,7 +47,7 @@ target_include_directories(connector
         ${CPPZMQ_INCLUDE_DIR}
 )
 
-target_link_libraries(connector PRIVATE utils cppzmq libzmq TBB::tbb ${CURL_LIBRARIES})
+target_link_libraries(connector PRIVATE utils cppzmq libzmq device TBB::tbb ${CURL_LIBRARIES})
 
 if(WITH_CUDA)
     target_link_libraries(connector PRIVATE ${NCCL_LIBRARIES})

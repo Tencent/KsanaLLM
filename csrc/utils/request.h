@@ -245,9 +245,6 @@ class Request {
   // Whether the request contains stop strings
   bool has_stop_strings = false;
 
-  // The FiniteStateMachine when using structured output optimization.
-  std::shared_ptr<FiniteStateMachine> req_fsm;
-
   // grammar matcher
   std::shared_ptr<GrammarMatcherWrapper> grammar_matcher = nullptr;
 

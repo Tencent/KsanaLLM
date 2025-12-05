@@ -4,8 +4,9 @@
 #pragma once
 
 enum RequestState {
-  REQUEST_STATE_WAITING,
-  REQUEST_STATE_RUNNING,
-  REQUEST_STATE_SWAPPED,
-  REQUEST_STATE_FINISHED,
+  kWaiting,
+  kRunning,
+  kSwapped,
+  kFinished,
+  kTransfer,
 };

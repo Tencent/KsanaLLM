@@ -4,6 +4,7 @@
 #pragma once
 
 #include "batch_scheduler/strategy/base_strategy.h"
+#include "runtime/request_state.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -12,16 +13,16 @@ namespace ksana_llm {
 class ContinuousBatchingStrategy : public BaseScheduleStrategy {
  public:
   explicit ContinuousBatchingStrategy(const BatchSchedulerConfig &batch_scheduler_config,
-                                      const RuntimeConfig &runtime_config, std::shared_ptr<Environment> env);
+                                      const RuntimeConfig &runtime_config);
 
   virtual ~ContinuousBatchingStrategy() {}
 
   // Update cache manager, process finished and timeout requests.
-  virtual void UpdateRunningRequests() override;
+  virtual void UpdateRunningRequests(const std::vector<std::shared_ptr<InferRequest>> &running_reqs) override;
 
   virtual void Schedule(std::vector<std::shared_ptr<InferRequest>> &waiting_reqs) override;
 
-  virtual void UpdateSwapPendingRequests() override;
+  virtual void UpdateAsyncState() override;
 
  private:
   // True if request timeout.
@@ -30,69 +31,52 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // True if request finished, that is, arrive max output len or encounter eos.
   inline bool CheckRequestFinish(const std::shared_ptr<InferRequest> req);
 
-  // When the request is in a non-generation state, perform a jump-forward using a constant string.
-  void JumpForwardRequest(std::shared_ptr<InferRequest> req);
-
-  // When the request is in a generation state, determine if it can transition to the next state and perform a
-  // jump-forward.
-  void ProcessStructuredOutput(std::shared_ptr<InferRequest> req);
-
   // Determine the number of draft_tokens to generate in the current step based on the scheduling status.
   void DetermineDraftNum(std::shared_ptr<InferRequest> req);
 
-  // Expand structured output with a constant string (dependent on the execution of Retokenizationr by Tokenizer).
-  void ExtendTokensWithRetokenization(std::shared_ptr<InferRequest> req);
+  // In asynchronous mode, inflighting request may be in other queues.
+  void RemoveRequestFromBatchState(const std::shared_ptr<InferRequest> &req);
 
-  // Expand structured output with a constant string (independent of Retokenizationr execution by Tokenizer).
-  void ExtendTokensWithoutRetokenization(std::shared_ptr<InferRequest> req);
+  void EstimateRequestPlanningWorkload(const std::shared_ptr<InferRequest> &req);
 
   // Reset the req and cache status, destroy swap or finish req
   // If terminated is true, the request is terminated, and will notify to stop this request.
   // If is_swap_req is true, the request is a swap request, otherwise it is a normal request.
-  void ResetRequest(std::shared_ptr<InferRequest> req, Status req_status, bool is_swap_req, bool terminated);
+  void ResetRequest(std::shared_ptr<InferRequest> req, Status ret_status, bool terminated);
 
   // Destroy the request and add it to the begining of waiting queue to recompute.
-  std::vector<std::shared_ptr<InferRequest>>::iterator RecomputeRequest(
-      std::vector<std::shared_ptr<InferRequest>>::iterator &it, bool is_swap_req = false);
+  void RecomputeRequest(std::shared_ptr<InferRequest> req);
+  void SyncRecomputeRequest(std::shared_ptr<InferRequest> req);
+  Status RecomputeMockRequest(std::shared_ptr<InferRequest> &req);
+  bool ProcessAsyncRecomputeRequest(const std::shared_ptr<InferRequest> &req);
 
-  Status RecomputeMockRequest(std::shared_ptr<InferRequest> &req, bool is_swap_req);
+  void SwapoutRequest(std::shared_ptr<InferRequest> req);
+  void SyncSwapoutRequest(std::shared_ptr<InferRequest> req);
 
   // Set the finish status of the request to finished, timeout or aborted.
-  void StopRequest(std::shared_ptr<InferRequest> req, Status req_status, bool is_swap_req);
+  void StopRequest(std::shared_ptr<InferRequest> req, Status ret_status, RequestState req_state);
+  void SyncStopRequest(std::shared_ptr<InferRequest> req, Status ret_status, RequestState req_state);
 
-  void AsyncStopRequest(std::shared_ptr<InferRequest> req, Status req_status, bool is_swap_req);
+  void RecoverAsyncRecomputedRequests();
+  bool ProcessAsyncStoppedRequest(std::shared_ptr<InferRequest> &req);
+  void RecoverAsyncSwapoutRequests();
+  bool ProcessAsyncSwapoutRequest(const std::shared_ptr<InferRequest> &req);
 
-  void AsyncDestroyFinishedRequest();
-
-  // Check the running queue to determine whether it exceeds the max_step_token_num.
-  // return [step_token_with_kv_cache, step_token_without_kv_cache]
-  std::pair<size_t, size_t> CheckRunningQueueStepTokens();
-
-  // Calculate how many blocks to be allocated.
-  size_t GetRunningRequestsBlockNeed();
-
-  // Try to allocate request blocks. If failed, try the allocation again after all swapout finished.
-  Status AllocateRequestBlocksWithRetry(std::shared_ptr<InferRequest> req, size_t &total_needed_block_num,
-                                        size_t &step_block_num, bool &allocate_block_succ, bool &skip_swapout_check);
-
-  /**
-   * Processes a request to determine the appropriate number of tokens to split or fuse based on the current
-   * batching strategy configuration. This function adjusts the number of output tokens in the request to match
-   * the calculated split or fuse token count, and updates the shared and unique block counts accordingly.
-   *
-   * The function aims to optimize the processing of requests by dynamically adjusting the number of tokens
-   * to be processed together, based on the configured thresholds and the current state of the request and
-   * batch scheduler.
-   */
-  bool ProcessSplitFuseToken(std::shared_ptr<InferRequest> req, size_t &shared_block_num, size_t &unique_block_num,
-                             size_t &shared_token_num, const size_t step_token_without_kv_cache_num,
-                             const size_t decode_request_num);
+  // Check the running queue to determine whether it exceeds the
+  // max_step_token_num. return [step_token_with_kv_cache,
+  // step_token_without_kv_cache]
+  std::pair<size_t, size_t> CheckRunningQueueStepTokens(const std::vector<std::shared_ptr<InferRequest>> &checking_reqs,
+                                                        std::vector<std::shared_ptr<InferRequest>> &passed_reqs);
 
   // Schedule the running/swapped/waiting queue.
-  void ProcessRunningQueue();
+  void ProcessDecodingQueue();
   void ProcessSwappedQueue();
   void ProcessWaitingQueue();
   void ProcessTransferQueue();
+
+  Status MergePendingSwapinRequests(bool blocking, bool early_stop);
+  Status MergePendingSwapoutRequests(bool blocking, bool early_stop);
+
   /**
    * @brief 处理prefill节点的传输队列
    *
@@ -120,16 +104,9 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   void AddTransferMeta(std::vector<std::shared_ptr<InferRequest>> &queue);
 
  private:
-  std::shared_ptr<Environment> env_ = nullptr;
+  size_t GetMaxRequiredTokenNum(const size_t token_num) const;
 
-  // Wait pending swap out/in requests done, and merge these requests.
-  // If blocking is false, the function will return immediately even no request finished.
-  // If early_stop is false, the function return until all requests finished.
-  Status MergePendingSwapinRequests(bool blocking, bool early_stop);
-  Status MergePendingSwapoutRequests(bool blocking, bool early_stop);
-
-  // input_ids <= decode_token_num_threshold_ will regard as decode (use page attention), default is 1
-  size_t decode_token_num_threshold_ = 1;
+  void ReportRequestProgressInfo(const std::shared_ptr<InferRequest> req);
 
   friend class ContinuousBatchingStrategyTest;  // for test
   ConnectorConfig connector_config_;
@@ -146,11 +123,10 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   size_t dp_max_decode_batch_size_;
   size_t dp_max_logits_num_;
 
-  // Current active dp group id, only ranks where (active_dp_group_id % world_size == rank % world_size)
-  // will be scheduled
+  // Current active dp group id, only ranks where (active_dp_group_id %
+  // world_size
+  // == rank % world_size) will be scheduled
   size_t active_dp_group_id_ = 0;
-
-  std::vector<int64_t> cached_destroyed_ids_;
 };
 
 }  // namespace ksana_llm

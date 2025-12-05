@@ -66,12 +66,6 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
       logits_custom_length += (r - l + 1);
     }
   }
-  if (!ksana_python_input->structured_output_regex.empty()) {
-    std::string& output_structure = ksana_python_input->structured_output_regex;
-    std::shared_ptr<FiniteStateMachineController> fsm_controller =
-        Singleton<FiniteStateMachineController>::GetInstance();
-    req_fsm = fsm_controller->CreateOrGetFSM(output_structure);
-  }
 
   kv_comm_request_id = 0;
   kv_comm_group_key = "";

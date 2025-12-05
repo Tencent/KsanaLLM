@@ -107,10 +107,11 @@ size_t PrefixCacheManager::GetRequestStepBlockNumberForOneNextToken(int64_t req_
 }
 
 Status PrefixCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std::vector<int>& input_token_ids,
-                                                       size_t& shared_block_num, size_t& unique_block_num,
-                                                       size_t& shared_token_num) {
+                                                       size_t check_token_num, size_t& shared_block_num,
+                                                       size_t& unique_block_num, size_t& shared_token_num) {
   auto it = cached_requests_.find(req_id);
   PrefixCachedRequest* request = (it == cached_requests_.end()) ? CreateCachedRequest(req_id) : it->second.get();
+  KLLM_CHECK(input_token_ids.size() >= check_token_num);
 
   // Check whether existed blocks is still valid.
   if (!request->cached_blocks.empty()) {
@@ -133,8 +134,7 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std
 
   // Research from last block, because new matched block maybe generated yet.
   PrefixCachedBlock* cur_block = request->cached_blocks.empty() ? root_cached_block_ : request->cached_blocks.back();
-  for (size_t i = request->cached_blocks.size(); i < input_token_ids.size() / cache_manager_config_.block_token_num;
-       ++i) {
+  for (size_t i = request->cached_blocks.size(); i < check_token_num / cache_manager_config_.block_token_num; ++i) {
     cur_block = FindChildCacheBlock(cur_block, input_token_ids.data() + (i * cache_manager_config_.block_token_num),
                                     cache_manager_config_.block_token_num);
     if (cur_block != nullptr) {
@@ -146,9 +146,8 @@ Status PrefixCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std
   }
 
   shared_block_num = request->cached_blocks.size();
-  unique_block_num =
-      (input_token_ids.size() + cache_manager_config_.block_token_num) / cache_manager_config_.block_token_num -
-      shared_block_num;
+  unique_block_num = (check_token_num + cache_manager_config_.block_token_num) / cache_manager_config_.block_token_num -
+                     shared_block_num;
   shared_token_num = shared_block_num * cache_manager_config_.block_token_num;
   request->shared_block_num = shared_block_num;
 
@@ -301,6 +300,10 @@ void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<i
             continue;
           }
           if (!cached_block->parent->inactive_requests.empty()) {
+            continue;
+          }
+          // skip if the parent is root block
+          if (cached_block->parent->token_ids.empty()) {
             continue;
           }
           for (; start_idx < block_token_num; start_idx++) {
@@ -480,10 +483,10 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   }
 
   // The matched prefix blocks could not be free for waiting request.
-  std::vector<PrefixCachedBlock*> reserved_blocks = (cached_request->req_state == RequestState::REQUEST_STATE_WAITING ||
-                                                     cached_request->req_state == RequestState::REQUEST_STATE_RUNNING)
-                                                        ? cached_request->cached_blocks
-                                                        : std::vector<PrefixCachedBlock*>();
+  std::vector<PrefixCachedBlock*> reserved_blocks =
+      (cached_request->req_state == RequestState::kWaiting || cached_request->req_state == RequestState::kRunning)
+          ? cached_request->cached_blocks
+          : std::vector<PrefixCachedBlock*>();
 
   // Reuse some unreferenced blocks.
   size_t free_block_num = 0;
@@ -496,7 +499,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   // I donot want to check req block size here, because caller should guard this.
   const size_t req_block_num = req_block_ids[0].size();
   if (req_block_num == 0) {
-    cached_request->req_state = RequestState::REQUEST_STATE_RUNNING;
+    cached_request->req_state = RequestState::kRunning;
   }
 
   // The prefix cache may be invalid. Refer to cached_request for the authoritative data and clean up the invalid parts.
@@ -539,38 +542,28 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
 }
 
 void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
-  auto it = cached_requests_.find(req_id);
+  const auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     KLLM_LOG_ERROR << "DestroyFinishedRequest req " << req_id << " not exists.";
     return;
   }
 
-  PrefixCachedRequest* cached_request = it->second.get();
-
+  PrefixCachedRequest& cached_request = *it->second.get();
   // If not waiting, remove request from associated cache blocks.
-  if (cached_request->req_state != RequestState::REQUEST_STATE_WAITING) {
-    for (size_t i = 0; i < cached_request->cached_blocks.size(); ++i) {
-      PrefixCachedBlock* cached_block = cached_request->cached_blocks[i];
-
+  if (cached_request.req_state != RequestState::kWaiting) {
+    for (const auto cached_block : cached_request.cached_blocks) {
       // Move unfilled block to free list if existed.
       if (!cached_block->is_shareable) {
         ResetCachedBlock(cached_block);
         free_cached_blocks_.push(cached_block);
-        cached_request->cached_blocks.pop_back();
         continue;
       }
 
-      std::unordered_map<int, std::pair<int, PrefixCachedRequest*>>* request_ptr = nullptr;
-      if (cached_request->req_state == RequestState::REQUEST_STATE_RUNNING ||
-          cached_request->req_state == RequestState::REQUEST_STATE_FINISHED) {
-        request_ptr = &cached_block->active_requests;
-      } else {
-        request_ptr = &cached_block->inactive_requests;
-      }
-
-      if (request_ptr->find(cached_request->req_id) != request_ptr->end()) {
-        request_ptr->erase(cached_request->req_id);
-      }
+      auto& request =
+          (cached_request.req_state == RequestState::kRunning || cached_request.req_state == RequestState::kFinished)
+              ? cached_block->active_requests
+              : cached_block->inactive_requests;
+      request.erase(cached_request.req_id);
 
       // Make reusable if no request left.
       if (cached_block->active_requests.empty() && cached_block->inactive_requests.empty()) {
@@ -580,7 +573,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
   }
 
   // Remove blocks from request.
-  cached_request->cached_blocks.erase(cached_request->cached_blocks.begin(), cached_request->cached_blocks.end());
+  cached_request.cached_blocks.clear();
   cached_requests_.erase(it);
   KLLM_LOG_DEBUG << "DestroyFinishedRequest req " << req_id << " removed from cached requests.";
 }
@@ -605,7 +598,7 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
 
 Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
                                                    PrefixCachedBlock* cached_block,
-                                                   std::vector<std::vector<int>>& req_block_ids) {
+                                                   std::vector<std::vector<int>>& req_block_ids, bool& block_merged) {
   PrefixCachedBlock* shadow_parent =
       (block_index == 0) ? root_cached_block_ : cached_request->cached_blocks[block_index - 1];
 
@@ -617,6 +610,7 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
     // Reset it and move to free list.
     ResetCachedBlock(cached_block);
     free_cached_blocks_.push(cached_block);
+    block_merged = true;
     return Status();
   }
 
@@ -697,7 +691,7 @@ Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_r
 
 Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
                                                size_t shareable_kvcache_token_num,
-                                               std::vector<std::vector<int>>& req_block_ids) {
+                                               std::vector<std::vector<int>>& req_block_ids, bool& block_merged) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Update request token error, req %d is not found.", req_id));
@@ -712,7 +706,7 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
   }
 
   // Return if block is not full.
-  size_t filled_block_num = shareable_kvcache_token_num / cache_manager_config_.block_token_num;
+  const size_t filled_block_num = shareable_kvcache_token_num / cache_manager_config_.block_token_num;
   if (filled_block_num <= cached_request->shared_block_num) {
     return Status();
   }
@@ -731,7 +725,7 @@ Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector
            cache_manager_config_.block_token_num * sizeof(int));
 
     // Append new filled block to tree.
-    AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids);
+    AppendFilledCachedBlock(cached_request, i, cached_request->cached_blocks[i], req_block_ids, block_merged);
   }
   cached_request->shared_block_num = filled_block_num;
 
@@ -745,8 +739,8 @@ Status PrefixCacheManager::UpdateCachedRequestState(int64_t req_id, RequestState
   }
 
   // Only swap out/in should call this.
-  if (req_state == RequestState::REQUEST_STATE_RUNNING) {
-    if (it->second->req_state == RequestState::REQUEST_STATE_SWAPPED) {
+  if (req_state == RequestState::kRunning) {
+    if (it->second->req_state == RequestState::kSwapped) {
       it->second->req_state = req_state;
       for (PrefixCachedBlock* cb : it->second->cached_blocks) {
         // For shareable block, update request state from inactive to active.
@@ -760,8 +754,8 @@ Status PrefixCacheManager::UpdateCachedRequestState(int64_t req_id, RequestState
   }
 
   // Remove request from all blocks before swapped.
-  if (req_state == RequestState::REQUEST_STATE_SWAPPED) {
-    if (it->second->req_state == RequestState::REQUEST_STATE_RUNNING) {
+  if (req_state == RequestState::kSwapped) {
+    if (it->second->req_state == RequestState::kRunning) {
       it->second->req_state = req_state;
       for (PrefixCachedBlock* cb : it->second->cached_blocks) {
         // For shareable block, update request state from active to inactive.
@@ -877,7 +871,7 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   }
 
   // Update request state from all associated blocks.
-  UpdateCachedRequestState(req_id, RequestState::REQUEST_STATE_SWAPPED);
+  UpdateCachedRequestState(req_id, RequestState::kSwapped);
 
   for (PrefixCachedBlock* cb : dev_swapout_blocks) {
     // If block is already filled, remove from parent's children list
@@ -1060,7 +1054,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
   }
 
   // Update to running state.
-  UpdateCachedRequestState(req_id, RequestState::REQUEST_STATE_RUNNING);
+  UpdateCachedRequestState(req_id, RequestState::kRunning);
 
   return Status();
 }

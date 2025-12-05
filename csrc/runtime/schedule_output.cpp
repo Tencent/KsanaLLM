@@ -162,8 +162,8 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     // forwarding_tokens_draft_num
     SerializePod<int64_t>(req->forwarding_tokens_draft_num, ptr, offset);
 
-    // generated_token
-    SerializePod<int>(req->generated_token, ptr, offset);
+    // generated_tokens
+    SerializeVector<int>(req->generated_tokens, ptr, offset);
 
     // logprobs, not supported
 
@@ -201,9 +201,6 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     // kv_cached_token_num
     SerializePod<int>(req->kv_cached_token_num, ptr, offset);
 
-    // mtp_kv_cached_token_num
-    SerializePod<int>(req->mtp_kv_cached_token_num, ptr, offset);
-
     // kv_cache_blocks
     SerializeVectorOfVector<int>(req->kv_cache_blocks, ptr, offset);
 
@@ -215,9 +212,6 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
 
     // swap_pending
     SerializePod<bool>(req->swap_pending, ptr, offset);
-
-    // is_use_prefix_cache
-    SerializePod<bool>(req->is_use_prefix_cache, ptr, offset);
 
     // prefix_cache_len
     SerializePod<int>(req->prefix_cache_len, ptr, offset);
@@ -234,11 +228,6 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
 
     // incremental_decoded_str
     SerializeString(req->incremental_decoded_str, ptr, offset);
-
-    // req_fsm, not supported.
-
-    // fsm_state_id
-    SerializePod<size_t>(req->fsm_state_id, ptr, offset);
   }
 
   return Status();
@@ -286,8 +275,8 @@ static Status SerializeExecutorInferRequests(const std::vector<std::shared_ptr<E
     // forwarding_tokens_draft_num
     SerializePod<int64_t>(req->forwarding_tokens_draft_num, ptr, offset);
 
-    // generated_token
-    SerializePod<int>(req->generated_token, ptr, offset);
+    // generated_tokens
+    SerializeVector<int>(req->generated_tokens, ptr, offset);
 
     // logprobs, not supported
 
@@ -325,9 +314,6 @@ static Status SerializeExecutorInferRequests(const std::vector<std::shared_ptr<E
     // kv_cached_token_num
     SerializePod<int>(req->kv_cached_token_num, ptr, offset);
 
-    // mtp_kv_cached_token_num
-    SerializePod<int>(req->mtp_kv_cached_token_num, ptr, offset);
-
     // kv_cache_blocks
     SerializeVectorOfVector<int>(req->kv_cache_blocks, ptr, offset);
 
@@ -339,9 +325,6 @@ static Status SerializeExecutorInferRequests(const std::vector<std::shared_ptr<E
 
     // swap_pending
     SerializePod<bool>(req->swap_pending, ptr, offset);
-
-    // is_use_prefix_cache
-    SerializePod<bool>(req->is_use_prefix_cache, ptr, offset);
 
     // prefix_cache_len
     SerializePod<int>(req->prefix_cache_len, ptr, offset);
@@ -358,11 +341,6 @@ static Status SerializeExecutorInferRequests(const std::vector<std::shared_ptr<E
 
     // incremental_decoded_str
     SerializeString(req->incremental_decoded_str, ptr, offset);
-
-    // req_fsm, not supported.
-
-    // fsm_state_id
-    SerializePod<size_t>(req->fsm_state_id, ptr, offset);
   }
 
   return Status();
@@ -412,8 +390,8 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // forwarding_tokens_draft_num
     req->forwarding_tokens_draft_num = DeserializePod<int64_t>(ptr, offset);
 
-    // generated_token
-    req->generated_token = DeserializePod<int>(ptr, offset);
+    // generated_tokens
+    DeserializeVector<int>(req->generated_tokens, ptr, offset);
 
     // logprobs, not supported
 
@@ -451,9 +429,6 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // kv_cached_token_num
     req->kv_cached_token_num = DeserializePod<int>(ptr, offset);
 
-    // mtp_kv_cached_token_num
-    req->mtp_kv_cached_token_num = DeserializePod<int>(ptr, offset);
-
     // kv_cache_blocks
     DeserializeVectorOfVector<int>(req->kv_cache_blocks, ptr, offset);
 
@@ -465,9 +440,6 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // swap_pending
     req->swap_pending = DeserializePod<bool>(ptr, offset);
-
-    // is_use_prefix_cache
-    req->is_use_prefix_cache = DeserializePod<bool>(ptr, offset);
 
     // prefix_cache_len
     req->prefix_cache_len = DeserializePod<int>(ptr, offset);
@@ -485,11 +457,6 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // incremental_decoded_str
     req->incremental_decoded_str = DeserializeString(ptr, offset);
 
-    // req_fsm, not supported.
-
-    // fsm_state_id
-    req->fsm_state_id = DeserializePod<size_t>(ptr, offset);
-
     infer_reqs.push_back(req);
   }
 
@@ -503,6 +470,9 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
 
 Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
   SerializeInit(*bytes);
+
+  // schedule_id
+  SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
 
   // multi_batch_id
   SerializePod<size_t>(schedule_output->multi_batch_id, ptr, *bytes);
@@ -522,6 +492,9 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
 
 Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, ScheduleOutput* schedule_output) {
   size_t offset = 0;
+
+  // schedule_id
+  schedule_output->schedule_id = DeserializePod<size_t>(ptr, offset);
 
   // multi_batch_id
   schedule_output->multi_batch_id = DeserializePod<size_t>(ptr, offset);

@@ -339,7 +339,7 @@ TEST_F(DraftTokenFilterTest, GrammarMatcherRejectsNewToken) {
 
   EXPECT_EQ(req->accepted_tokens.size(), 1);  // draft_hit_num
   EXPECT_EQ(req->accepted_tokens[0], 10);
-  EXPECT_EQ(req->generated_token, 20);
+  EXPECT_EQ(req->generated_tokens, {20});
 }
 
 TEST_F(DraftTokenFilterTest, GrammarMatcherAcceptsAllTokens) {
@@ -355,6 +355,6 @@ TEST_F(DraftTokenFilterTest, GrammarMatcherAcceptsAllTokens) {
   EXPECT_EQ(req->accepted_tokens.size(), 3);
   EXPECT_EQ(req->accepted_tokens[1], 20);
   EXPECT_EQ(req->accepted_tokens[2], 30);
-  EXPECT_EQ(req->generated_token, 40);
+  EXPECT_EQ(req->generated_tokens, {40});
 }
 }  // namespace ksana_llm

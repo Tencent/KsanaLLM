@@ -44,6 +44,8 @@ class GenerationResult {
 
 class SamplingOutput {
  public:
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
+
   // The default batch_id, should remote later.
   int multi_batch_id = 0;
 

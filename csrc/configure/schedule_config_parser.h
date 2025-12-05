@@ -108,6 +108,7 @@ struct BatchSchedulerConfig {
 
   bool enable_speculative_decoding = false;
   bool enable_mtp_module = false;
+  size_t mtp_step_num = 0;
   bool enable_async = false;
 
   bool enable_xgrammar = false;
@@ -335,6 +336,7 @@ struct RuntimeConfig {
   size_t max_step_token_num;  //  The max token number of step
 
   bool enable_mtp_module = false;
+  size_t mtp_step_num = 0;
   bool enable_speculative_decoding = false;
   bool enable_async = false;
   // DataType kv_cache_dtype;

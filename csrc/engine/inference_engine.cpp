@@ -8,6 +8,8 @@
 #include <memory>
 #include <thread>
 
+#include "batch_scheduler/batch_scheduler.h"
+#include "batch_scheduler/schedule_processor.h"
 #include "cache_manager/cache_manager_factory.h"
 #include "configure/environment.h"
 #include "engine/model_driver.h"
@@ -219,13 +221,18 @@ Status InferenceEngine::Initialize() {
   // Create batch scheduler.
   if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
-    batch_scheduler_ =
-        std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_, env_);
+    batch_scheduler_config.enable_async = true; // force async mode
+    std::shared_ptr<BatchSchedulerInterface> batch_scheduler_ =
+        std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
 
     for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
       batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
     }
-    model_driver_->SetBatchScheduler(batch_scheduler_);
+    schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config.enable_async,
+                                                              batch_scheduler_config.max_pp_batch_num);
+    schedule_processor_->Initialize(batch_scheduler_);
+    model_driver_->SetModelConfigAndRuntimeConfig(model_config, runtime_config);
+    model_driver_->SetScheduleProcessor(schedule_processor_);
   }
 
   if (env_->IsReportVersion()) {
@@ -348,7 +355,7 @@ Status InferenceEngine::Stop() {
 
   // Clear batch scheduler
   KLLM_LOG_INFO << "Destroy batch scheduler.";
-  batch_scheduler_.reset();
+  // batch_scheduler_.reset();
 
   if (env_->IsReportVersion()) {
     KLLM_LOG_INFO << "Stop version reporter.";

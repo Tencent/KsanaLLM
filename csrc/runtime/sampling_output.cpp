@@ -11,12 +11,19 @@ namespace ksana_llm {
 
 Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampling_output, void* ptr, size_t* bytes) {
   SerializeInit(*bytes);
+  // schedule_id
+  SerializePod<size_t>(sampling_output->schedule_id, ptr, *bytes);
+
   SerializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, *bytes);
   return Status();
 }
 
 Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, SamplingOutput* sampling_output) {
   size_t offset = 0;
+
+  // schedule_id
+  sampling_output->schedule_id = DeserializePod<size_t>(ptr, offset);
+
   sampling_output->sampling_result.clear();
   DeserializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, offset);
   return Status();

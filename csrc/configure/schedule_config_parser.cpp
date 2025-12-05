@@ -267,8 +267,23 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, ModelC
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.split_fuse_token_num", 0);
   batch_scheduler_config_.enable_speculative_decoding = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_speculative_decoding", false);
-  batch_scheduler_config_.enable_mtp_module =
+  batch_scheduler_config_.mtp_step_num =
+      yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.mtp_step_num", 0);
+
+  // TODO(lijiajieli): compatible for enable_mtp_module, will be deleted around 2025.11
+  const bool enable_mtp_module =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_mtp_module", false);
+  if (enable_mtp_module && batch_scheduler_config_.mtp_step_num == 0) {
+    batch_scheduler_config_.mtp_step_num = 1;
+  }
+  if (model_config.num_nextn_predict_layers == 0 && batch_scheduler_config_.mtp_step_num != 0) {
+    batch_scheduler_config_.mtp_step_num = 0;
+    KLLM_LOG_WARNING << "There is no MTP layer in the model, mtp_step_num will be set to 0.";
+  }
+  KLLM_LOG_INFO << "mtp_step_num: " << batch_scheduler_config_.mtp_step_num
+                << ", model MTP layer: " << model_config.num_nextn_predict_layers;
+
+
   batch_scheduler_config_.enable_xgrammar =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_xgrammar", false);
   batch_scheduler_config_.enable_async =

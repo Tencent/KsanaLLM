@@ -49,8 +49,8 @@ class InferenceEngine {
   // Manage all engine threads and queues.
   std::shared_ptr<ModelDriver> model_driver_ = nullptr;
 
-  // The batch scheduler used for inference engine.
-  std::shared_ptr<BatchScheduler> batch_scheduler_ = nullptr;
+  // The scheduler used for inference engine.
+  std::shared_ptr<ScheduleProcessorInterface> schedule_processor_ = nullptr;
 
   // object pool of schedule and sampling output buffer.
   std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;

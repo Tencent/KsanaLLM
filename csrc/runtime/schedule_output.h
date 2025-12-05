@@ -15,7 +15,7 @@ namespace ksana_llm {
 // The scheduler output of every step.
 struct ScheduleOutput {
   // Make it empty again, but keep runing reqs, called only on master node.
-  void Reset() {
+  void ResetDataForWorkers() {
     finish_req_ids.clear();
     merged_swapout_req_ids.clear();
     merged_swapin_req_ids.clear();
@@ -23,12 +23,48 @@ struct ScheduleOutput {
     swapin_req_block_ids.clear();
   }
 
+  bool IsLaunchable() {
+    for (auto req : running_reqs) {
+      if (req->IsStopped()) {
+        continue;
+      }
+      if (req->HasInflightTask()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void SetPlanningTask() {
+    for (auto req : running_reqs) {
+      req->SetPlanningTask();
+    }
+  }
+
+  // Try to launch schedule output if all running reqs do not have infight task.
+  void LaunchScheduleOutput() {
+    if (!IsLaunchable()) {
+      return;
+    }
+    for (const auto& req : running_reqs) {
+      if (req->IsStopped()) continue;  // request may be finished in async mode.
+      req->LaunchPlanningTask();
+    }
+  }
+
   // Make it empty again, called only on worker node.
   void Clear() {
-    Reset();
+    ResetDataForWorkers();
     running_reqs.clear();
     executor_running_reqs.clear();
   }
+
+  void ClearRunningReqs() {
+    running_reqs.clear();
+    executor_running_reqs.clear();
+  }
+
+  size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
   // The unique id for one schedule step.
   size_t multi_batch_id = DEFAULT_MULTI_BATCH_ID;
@@ -117,5 +153,36 @@ class ScheduleOutputPool {
   // The serialized packet from master node.
   BlockingQueue<Packet*> serialized_recv_queue_;
 };
+
+
+struct GenerationOutputGroup {
+  std::vector<std::vector<std::shared_ptr<InferRequest>>> reqs;
+
+  void Reset() {
+    reqs.clear();
+  }
+
+  void BuildFromScheduleOutputGroup(const ScheduleOutputGroup &schedule_output_group) {
+    reqs.resize(schedule_output_group.outputs.size());
+    for (size_t i = 0; i < schedule_output_group.outputs.size(); ++i) {
+      auto &output = schedule_output_group.outputs[i];
+      if (output == nullptr) {
+        continue;
+      }
+      reqs[i] = output->running_reqs;
+    }
+  }
+};
+
+
+inline bool RemoveRequestFromQueue(std::vector<std::shared_ptr<InferRequest>>& req_queue,
+                                   const std::shared_ptr<InferRequest>& req) {
+  auto it = std::find(req_queue.begin(), req_queue.end(), req);
+  if (it != req_queue.end()) {
+    req_queue.erase(it);
+    return true;
+  }
+  return false;
+}
 
 }  // namespace ksana_llm

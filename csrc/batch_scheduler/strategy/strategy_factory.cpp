@@ -9,11 +9,10 @@
 namespace ksana_llm {
 
 std::shared_ptr<BaseScheduleStrategy> ScheduleStrategyFactory::CreateScheduleStrategy(
-    const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
-    std::shared_ptr<Environment> env) {
+    const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config) {
   if (batch_scheduler_config.schedule_strategy == ScheduleStrategy::CONTINUOUS_BATCHING) {
     KLLM_LOG_DEBUG << "Continuous-batching scheduler created.";
-    return std::make_shared<ContinuousBatchingStrategy>(batch_scheduler_config, runtime_config, env);
+    return std::make_shared<ContinuousBatchingStrategy>(batch_scheduler_config, runtime_config);
   }
   return nullptr;
 }

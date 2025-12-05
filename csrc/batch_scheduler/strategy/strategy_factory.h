@@ -11,8 +11,7 @@ class ScheduleStrategyFactory {
  public:
   // Create a scheduler strategy.
   static std::shared_ptr<BaseScheduleStrategy> CreateScheduleStrategy(
-      const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config,
-      std::shared_ptr<Environment> env);
+      const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config);
 };
 
 }  // namespace ksana_llm
