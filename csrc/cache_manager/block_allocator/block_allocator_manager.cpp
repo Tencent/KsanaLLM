@@ -145,6 +145,10 @@ Status BlockAllocatorGroup::SwapOut(int index, int host_block_id, int device_blo
   return Status();
 }
 
+const BlockAllocatorGroupConfig& BlockAllocatorGroup::GetBlockAllocatorGroupConfig() const {
+  return block_allocator_group_config_;
+}
+
 BlockAllocatorManager::BlockAllocatorManager(bool is_engine, std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
                                              std::shared_ptr<Context> context,
                                              BlockAllocatorCreationFunc block_allocator_creation_fn,

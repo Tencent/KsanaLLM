@@ -48,6 +48,8 @@ class BlockAllocatorGroupInterface {
 
   virtual Status SwapIn(int index, int device_block_id, int host_block_id) = 0;
   virtual Status SwapOut(int index, int host_block_id, int device_block_id) = 0;
+
+  virtual const BlockAllocatorGroupConfig& GetBlockAllocatorGroupConfig() const = 0;
 };
 
 // Function used to create block allocator group, for testing.
@@ -72,6 +74,8 @@ class BlockAllocatorGroup : public BlockAllocatorGroupInterface {
 
   virtual Status SwapIn(int index, int device_block_id, int host_block_id) override;
   virtual Status SwapOut(int index, int host_block_id, int device_block_id) override;
+
+  virtual const BlockAllocatorGroupConfig& GetBlockAllocatorGroupConfig() const override;
 
  private:
   void Initialize();

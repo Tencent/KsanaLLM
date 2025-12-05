@@ -6,9 +6,9 @@
 #include <sstream>
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
+#include "device/device_types.h"
 #include "runtime/infer_request.h"
 #include "test.h"
-#include "device/device_types.h"
 #include "utils/memory_allocator_interface.h"
 
 namespace ksana_llm {
@@ -321,6 +321,10 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
     return Status();
   }
 
+  virtual const BlockAllocatorGroupConfig& GetBlockAllocatorGroupConfig() const override {
+    return block_allocator_group_config_;
+  }
+
   const BlockManagerConfig& GetBlockManagerConfig() const { return block_manager_config_; }
 
  public:
@@ -430,6 +434,7 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
   }
 
   BlockManagerConfig block_manager_config_;
+  BlockAllocatorGroupConfig block_allocator_group_config_;
 
   int block_token_num_;
   int host_block_num_;

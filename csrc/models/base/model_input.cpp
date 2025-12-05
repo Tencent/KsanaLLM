@@ -573,24 +573,27 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = forward_reqs.front().block_allocator_manager;
   std::shared_ptr<BlockAllocatorInterface> device_allocator = block_allocator_manager->GetDeviceBlockAllocator(rank_);
 
+  const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_);
+  size_t device_block_num = block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num;
+
   // NOTE(karlluo): block manager will change the block number in
   // ResetPreAllocatedBlocks, block_managr's allocator's blocks_num is difference from the allocator's member config, so
   // we need get it from allocator instance.
-  size_t total_block_num = Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * 2 * layer_num_on_node_;
+  size_t total_block_num = device_block_num * 2 * layer_num_on_node_;
   if (total_block_num != k_cache_blocks_base.shape[0]) {
     void* cur_rank_block_base_ptr = device_allocator->GetBlocksBasePtr();
     void* k_cache_base_ptr = cur_rank_block_base_ptr;
     void* v_cache_base_ptr = cur_rank_block_base_ptr + (block_size_ / 2);
-    k_cache_blocks_base = Tensor(
-        MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-        {Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * 2 * layer_num_on_node_,
-         runtime_config_.attn_backend_config.block_token_num, model_config_.head_num, model_config_.size_per_head},
-        rank_, k_cache_base_ptr);
-    v_cache_blocks_base = Tensor(
-        MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-        {Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * 2 * layer_num_on_node_,
-         runtime_config_.attn_backend_config.block_token_num, model_config_.head_num, model_config_.size_per_head},
-        rank_, v_cache_base_ptr);
+    k_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {device_block_num * 2 * layer_num_on_node_, runtime_config_.attn_backend_config.block_token_num,
+                model_config_.head_num, model_config_.size_per_head},
+               rank_, k_cache_base_ptr);
+    v_cache_blocks_base =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+               {device_block_num * 2 * layer_num_on_node_, runtime_config_.attn_backend_config.block_token_num,
+                model_config_.head_num, model_config_.size_per_head},
+               rank_, v_cache_base_ptr);
   }
 
   uint32_t batch_size = forward_reqs.size();
@@ -958,14 +961,16 @@ void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
   // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
   // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
   const auto block_allocator_manager = reqs.front()->block_allocator_manager;
-  const auto device_allocator =
-      block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_)->GetDeviceBlockAllocator(attn_dp_rank_id_);
+  const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_);
+  const auto device_allocator = block_allocator_group->GetDeviceBlockAllocator(attn_dp_rank_id_);
+  size_t device_block_num = block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num;
+
   void* const k_cache_base_ptr = device_allocator->GetBlocksBasePtr() + k_offset_in_block_layer;
   void* const v_cache_base_ptr = device_allocator->GetBlocksBasePtr() + v_offset_in_block_layer;
 
   // first num is kv_cache_block_num, after store ptrs
   int64_t* const kv_cache_block_num = info.layer_kv_cache_ptr.GetPtr<int64_t>();
-  *kv_cache_block_num = Singleton<Environment>::GetInstance()->GetTotalDeviceBlockNum() * layer_num_on_node_ * 2;
+  *kv_cache_block_num = device_block_num * layer_num_on_node_ * 2;
 
   const int block_size_per_layer = block_size_ / layer_num_on_node_;
   void** layer_kv_cache_ptr = reinterpret_cast<void**>(info.layer_kv_cache_ptr.GetPtr<int64_t>() + 1);

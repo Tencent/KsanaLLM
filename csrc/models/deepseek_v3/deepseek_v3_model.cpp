@@ -6,19 +6,18 @@
 
 #include <vector>
 
+#include "device/common_device.h"
+#include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "profiler/profile_event.h"
 #include "profiler/sched_event_tracer.h"
 #include "utils/barrier.h"
-#include "device/common_device.h"
-#include "device/device_utils.h"
 
 namespace ksana_llm {
 
 // 用于MLA层张量并行处理的同步屏障
-// static Barrier g_mla_tensor_parallel_barrier;
 DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, LayerCreationContext& creation_context,
                                                ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
                                                TensorBuffer* moe_buffer)
@@ -35,7 +34,6 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
     moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;
   }
 
-  // g_mla_tensor_parallel_barrier.Init(creation_context.runtime_config.parallel_basic_config.tensor_parallel_size);
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
   pre_attention_add_norm_ = std::make_shared<AddNorm>(
@@ -95,7 +93,6 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward, forwarding_context);
   mla_->ReleaseBuffers();
 
-  // g_mla_tensor_parallel_barrier.arrive_and_wait();
   // Mla all reduce
   if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {
     std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
@@ -160,7 +157,6 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   if (need_add_residual_after_mlp) {
     STATUS_CHECK_RETURN(add_->Forward(hidden_buffer_tensors_0[0], residual_buffer[0], residual_buffer));
   }
-
   return Status();
 }
 
