@@ -242,7 +242,10 @@ void InferRequest::UpdateAfterInflightTaskFinished() {
   if (inflight_task_.workload.prefill_token_num > 0 &&
       (inflight_task_.workload.prefill_token_num + inflight_task_.workload.prefill_start_offset <
        prefilling_tokens_.size())) {
-    assert(generated_tokens.size() == 0);
+    if(generated_tokens.size() != 0){
+      KLLM_LOG_SCHEDULER << ScheduleStateToStr();
+    }
+
     draft_tokens.clear();
   }
   // generated token and draft token are new workload to be processed
