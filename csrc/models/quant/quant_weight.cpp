@@ -37,7 +37,6 @@
 
 #include "kernels/cast.h"
 #include "kernels/permute.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/optional_file.h"

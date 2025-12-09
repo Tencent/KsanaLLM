@@ -14,7 +14,6 @@
 #include "kernels/permute.h"
 #include "models/new_deepseek_v3/new_deepseek_v3_config.h"
 #include "models/quant/machete_utils.h"
-#include "utils/absorb_weights_type.h"
 
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"

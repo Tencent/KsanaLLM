@@ -14,20 +14,14 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
     : layer_idx_(layer_idx),
       tensor_parallel_size_(creation_context.runtime_config.parallel_basic_config.tensor_parallel_size),
       mla_buffers_(mla_buffers) {
-  auto& attn_config = model_creation_config.attn_config;
-  absorb_type_ = GetAbsorbWeightsType();
   if (creation_context.runtime_config.enable_o_proj_out_of_dp) {
     // TODO(rockcao): support `o_proj_out_of_dp_` again
     o_proj_out_of_dp_ = true;
     KLLM_LOG_DEBUG << "Enable o_proj_out_of_dp";
   }
-  if (absorb_type_ == AbsorbWeightsType::kAbsorbDisabled || absorb_type_ == AbsorbWeightsType::kAbsorbTypeBMM) {
-    o_proj_k_dim_ = head_num_per_atp_ * attn_config.model_config.mla_config.v_head_dim;
-  } else {
-    KLLM_THROW("Unsupported absorb type");
-    return;
-  }
 
+  auto& attn_config = model_creation_config.attn_config;
+  o_proj_k_dim_ = head_num_per_atp_ * attn_config.model_config.mla_config.v_head_dim;
   use_q_lora_ = (attn_config.model_config.mla_config.q_lora_rank != 0);
 
   // attn_config.idx is the offset in kv_cache list.
@@ -41,8 +35,7 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
   }
 
   flash_mla_attention_layers_ = std::make_shared<FlashMlaAttention>(layer_idx, is_neox, creation_context, attn_config);
-  paged_mla_attention_layers_ =
-      std::make_shared<PagedMlaAttention>(layer_idx, is_neox, absorb_type_, creation_context, attn_config);
+  paged_mla_attention_layers_ = std::make_shared<PagedMlaAttention>(layer_idx, is_neox, creation_context, attn_config);
 
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   kv_a_layernorms_ =
@@ -75,18 +68,10 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
 
   split_ = std::make_shared<Split>(creation_context);
 
-  if (absorb_type_ == AbsorbWeightsType::kAbsorbTypeBMM) {
-    attn_o_proj_ = std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.weight", creation_context,
-                                            linear_group_quant_backend);
-    attn_w_uk_t_bmm_ =
-        std::make_shared<Bmm>(layer_prefix + ".self_attn.w_uk_t.weight", creation_context, linear_group_quant_backend);
-  } else if (absorb_type_ == AbsorbWeightsType::kAbsorbDisabled) {
-    attn_o_proj_ = std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.weight", creation_context,
-                                            linear_group_quant_backend);
-  } else {
-    KLLM_THROW(fmt::format("Unsupported absorb type {}", absorb_type_));
-    return;
-  }
+  attn_o_proj_ =
+      std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.weight", creation_context, linear_group_quant_backend);
+  attn_w_uk_t_bmm_ =
+      std::make_shared<Bmm>(layer_prefix + ".self_attn.w_uk_t.weight", creation_context, linear_group_quant_backend);
 
   if (o_proj_out_of_dp_) {
     mem_adjuster_ = std::make_shared<MemAdjuster>(creation_context);
@@ -267,7 +252,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
   }
 
   Tensor decode_q_nope = q_buffer_tensors[0].GetView({dp_decode_tokens, head_num_per_atp_ * qk_nope_head_dim_});
-  if (dp_decode_tokens > 0 && absorb_type_ == AbsorbWeightsType::kAbsorbTypeBMM) {
+  if (dp_decode_tokens > 0) {
     PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "decode_tokens attn_w_uk_t_bmm", rank);
     decode_q_nope.shape = {dp_decode_tokens, head_num_per_atp_, qk_nope_head_dim_};
     std::vector<Tensor> decode_q_absorb_wuk = {decode_q_nope};
@@ -416,7 +401,6 @@ Status MultiHeadLatentAttention::PagedAttentionForward(std::vector<Tensor>& outp
                                                        ForwardingContext& forwarding_context) {
   PROFILE_EVENT_SCOPE(PagedAttentionForward, "PagedAttentionForward", forwarding_context.GetCurrentRank());
   {
-    CREATE_BUFFER_SCOPE(kv_cache_buffer_tensors, forwarding_context.GetForwardingBuffers()->kv_cache_buffer);
     // Process page_dual and page_single sequentially
     // Page_dual is placed before page_single, since requests are sorted by token_num in descending order
     size_t skip_tokens = 0;
@@ -435,7 +419,7 @@ Status MultiHeadLatentAttention::PagedAttentionForward(std::vector<Tensor>& outp
         Tensor current_k_rope_buffer_tensor = k_rope_buffer_tensor.GetView(
             {current_tokens, k_rope_buffer_tensor.shape[1]}, skip_tokens * k_rope_buffer_tensor.shape[1]);
         STATUS_CHECK_RETURN(paged_mla_attention_layers_->Forward(
-            current_output_tensors, *page_input, hidden_buffer_tensors_1, kv_cache_buffer_tensors[0],
+            current_output_tensors, *page_input, hidden_buffer_tensors_1,
             forwarding_context.GetAttentionForwardContext(), workspace_buffer[0], current_decode_q_buffer_tensor,
             current_q_rope_buffer_tensor, current_kv_buffer_tensor, current_k_rope_buffer_tensor));
         skip_tokens += current_tokens;

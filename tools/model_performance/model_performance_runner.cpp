@@ -104,7 +104,7 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path, const Perf
 
   BlockAllocatorManagerConfig block_allocator_manager_config;
   attn_dp_worker_num_ = runtime_config_.parallel_basic_config.attn_data_parallel_size;
-  for (int dp_id = 0; dp_id < static_cast<uint32_t>(attn_dp_worker_num_); ++dp_id) {
+  for (uint32_t dp_id = 0; dp_id < attn_dp_worker_num_; ++dp_id) {
     BlockAllocatorGroupConfig dp_group_config;
     dp_group_config.devices = env->GetDataParaGroupDevices(dp_id);
     dp_group_config.device_block_num = env->GetTotalDeviceBlockNum();
@@ -114,7 +114,7 @@ void ModelPerformanceRunner::InitEnvs(const std::string& config_path, const Perf
   }
   std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
   BlockAllocatorManager block_allocator_manager(false, block_allocator_manager_config, memory_allocator_, context_);
-  for (int dp_id = 0; dp_id < attn_dp_worker_num_; ++dp_id) {
+  for (uint32_t dp_id = 0; dp_id < attn_dp_worker_num_; ++dp_id) {
     std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
         block_allocator_manager.GetBlockAllocatorGroup(dp_id);
     cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group));

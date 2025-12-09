@@ -16,7 +16,6 @@
 #include "models/base/model_format.h"
 #include "models/qwen/new_qwen_config.h"
 #include "models/qwen/new_qwen_weight_loader.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"

@@ -688,7 +688,7 @@ std::map<int, std::pair<int, int>> ControlChannel::GenerateLayerDistribution(int
   quotient = num_layer_left / remaining_worker_nodes;
   remainder = num_layer_left % remaining_worker_nodes;
 
-  for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+  for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
     int remainder_pad = 0;
     if (remainder > 0) {
       remainder_pad++;
@@ -744,7 +744,7 @@ Status ControlChannel::SynchronizeTcpDataPort(const std::vector<HostPort>& execu
     executor_downstream_host_ports_ = rank_tcp_data_nodes_[1];
 
     // Send to every worker node.
-    for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+    for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
       Packet* req_packet = GetPacketObject(PacketType::CONTROL_RSP_TCP_DATA, 0);
       if (req_packet == nullptr) {
         throw std::runtime_error("ControlChannel::SynchronizeTcpDataPort allocate memory error.");
@@ -783,7 +783,7 @@ Status ControlChannel::SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id) {
     NCCL_CHECK(ncclGetUniqueId(&nccl_unique_id_));
 
     // Send to every worker node.
-    for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+    for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
       Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_NCCL_DATA, 0);
       if (req_packet == nullptr) {
         throw std::runtime_error("ControlChannel::SynchronizeNodeLayers allocate memory error.");
@@ -845,7 +845,7 @@ Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_n
                 << node_layer_indexes_[2] << "].";
 
   // Send to every worker node.
-  for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+  for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
     Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
     if (req_packet == nullptr) {
       throw std::runtime_error("ControlChannel::SynchronizeNodeLayers allocate memory error.");
@@ -1006,7 +1006,7 @@ Status ControlChannel::InitializeResultReporter() {
 Status ControlChannel::ShutdownCluster() {
   // Only master can call shutdown.
   if (node_rank_ == 0) {
-    for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
+    for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
       Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_SHUTDOWN, 0);
       if (req_packet == nullptr) {
         throw std::runtime_error("ControlChannel::ShutdownCluster allocate memory error.");

@@ -47,7 +47,6 @@
 #include "kernels/cast.h"
 
 #include "device/nvidia/cuda_utils.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
 #include "utils/search_status.h"
 

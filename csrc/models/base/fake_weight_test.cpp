@@ -8,7 +8,6 @@
 #include "device/device_types.h"
 #include "models/base/fake_weight_for_test.h"
 #include "models/common/common_config.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/tensor_test_helper.h"
 
 #include "tests/test.h"
@@ -49,11 +48,8 @@ TEST_F(FakeWeightTest, FakeWeightBasic) {
 
 TEST_F(FakeWeightTest, GetCacheFolder) {
   FakeWeight fake_weight(rank_);
-  auto bak = GetAbsorbWeightsType();
-  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
   std::string cache_folder = fake_weight.GetCacheFolder();
-  SetAbsorbWeightsType(bak);
-  EXPECT_TRUE(cache_folder.find("absorb_2") != std::string::npos);
+  EXPECT_TRUE(cache_folder.find("cached_model_") != std::string::npos);
 }
 
 bool IsVectorSame(const std::vector<size_t>& a, const std::vector<size_t>& b) {

@@ -6,7 +6,6 @@
 #include "configure/environment.h"
 #include "models/common/common_model.h"
 #include "models/common/common_weight.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/status.h"
 #include "utils/utils.h"
 
@@ -98,8 +97,6 @@ class MultiHeadLatentAttention {
   inline static size_t kv_lora_rank_ = 0;
   inline static size_t q_lora_rank_ = 0;
   inline static size_t head_num_per_atp_ = 0;
-
-  AbsorbWeightsType absorb_type_ = AbsorbWeightsType::kAbsorbDisabled;
 };
 
 }  // namespace ksana_llm

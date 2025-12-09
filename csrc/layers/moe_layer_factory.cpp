@@ -168,7 +168,7 @@ std::shared_ptr<BaseLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_ptr<B
     }
   }
 
-  if (!use_vllm_moe && (model_config_.quant_config.method == QUANT_GPTQ && model_config_.quant_config.bits == 4) ||
+  if ((!use_vllm_moe && model_config_.quant_config.method == QUANT_GPTQ && model_config_.quant_config.bits == 4) ||
       enable_moe_int4) {
     return CreateLayer(TYPE_I4_GROUP, input_type, output_type, moe_matmul_param, MOE_QUANT_GPTQ, MARLIN_BACKEND);
   }

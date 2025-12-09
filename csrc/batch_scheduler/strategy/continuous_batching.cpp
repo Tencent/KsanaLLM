@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "batch_scheduler/strategy/continuous_batching.h"
+
 #include <cmath>
 #include <memory>
 

@@ -8,8 +8,7 @@
 
 namespace ksana_llm {
 
-PagedMlaAttention::PagedMlaAttention(const size_t layer_idx, bool is_neox, AbsorbWeightsType absorb_type,
-                                     const LayerCreationContext& creation_context,
+PagedMlaAttention::PagedMlaAttention(const size_t layer_idx, bool is_neox, const LayerCreationContext& creation_context,
                                      const AttentionCreationConfig& attn_config) {
   const uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
   const uint32_t qk_nope_head_dim = attn_config.model_config.mla_config.qk_nope_head_dim;
@@ -66,48 +65,27 @@ PagedMlaAttention::PagedMlaAttention(const size_t layer_idx, bool is_neox, Absor
                                    creation_context.rank);
   paged_mla_attention_layer_->SetWorkSpaceBuffer(creation_context.workspace_mgr->GetWorkspaceBuffer());
 
-  kv_b_nope_proj_weight_ = creation_context.base_weight->GetModelWeights(
-      fmt::format("model.layers.{}.self_attn.kv_b_nope_proj.weight", layer_idx));
-  v_head_proj_weight_ = creation_context.base_weight->GetModelWeights(
-      fmt::format("model.layers.{}.self_attn.v_head_proj.weight", layer_idx));
   attn_o_proj_weight_ =
       creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.o_proj.weight", layer_idx));
-  if (absorb_type == AbsorbWeightsType::kAbsorbTypeBMM) {
-    attn_w_uv_weight_ =
-        creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_uv.weight", layer_idx));
-  }
+  attn_w_uv_weight_ =
+      creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_uv.weight", layer_idx));
 }
 
 Status PagedMlaAttention::Forward(std::vector<Tensor>& output_tensor, const ModelInput::input_info& page_input,
-                                  std::vector<Tensor>& hidden_buffer_tensors_1, Tensor& kv_cache_buffer_tensor,
-                                  const AttentionForwardContext& attn_ctx, Tensor& workspace_buffer,
-                                  Tensor& decode_q_buffer_tensor, Tensor& q_rope_buffer_tensor,
-                                  Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor) {
+                                  std::vector<Tensor>& hidden_buffer_tensors_1, const AttentionForwardContext& attn_ctx,
+                                  Tensor& workspace_buffer, Tensor& decode_q_buffer_tensor,
+                                  Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor,
+                                  Tensor& k_rope_buffer_tensor) {
   Tensor query_layernorm_weight, key_layernorm_weight;  // qk_norm not supported, use dummy tensor
-  STATUS_CHECK_RETURN(paged_mla_attention_layer_->Forward({hidden_buffer_tensors_1[0],
-                                                           page_input.input_length,
-                                                           page_input.kv_list,
-                                                           page_input.kv_cache_offset,
-                                                           page_input.rotary_embedding_pos,
-                                                           page_input.rotary_embedding_mask,
-                                                           kv_cache_buffer_tensor,
-                                                           attn_ctx.forward_shape,
-                                                           workspace_buffer,       /* workspace */
-                                                           query_layernorm_weight, /* for use_qk_norm */
-                                                           key_layernorm_weight,   /* for use_qk_norm */
-                                                           page_input.layer_kv_cache_ptr,
-                                                           page_input.block_table,
-                                                           decode_q_buffer_tensor,
-                                                           q_rope_buffer_tensor,
-                                                           kv_buffer_tensor,
-                                                           k_rope_buffer_tensor,
-                                                           kv_b_nope_proj_weight_,
-                                                           v_head_proj_weight_,
-                                                           attn_o_proj_weight_,
-                                                           page_input.tile_scheduler_metadata,
-                                                           page_input.num_splits,
-                                                           attn_w_uv_weight_},
-                                                          output_tensor));
+  STATUS_CHECK_RETURN(paged_mla_attention_layer_->Forward(
+      {hidden_buffer_tensors_1[0], page_input.input_length, page_input.kv_list, page_input.kv_cache_offset,
+       page_input.rotary_embedding_pos, page_input.rotary_embedding_mask, workspace_buffer, /* workspace */
+       query_layernorm_weight,                                                              /* for use_qk_norm */
+       key_layernorm_weight,                                                                /* for use_qk_norm */
+       page_input.layer_kv_cache_ptr, page_input.block_table, decode_q_buffer_tensor, q_rope_buffer_tensor,
+       kv_buffer_tensor, k_rope_buffer_tensor, attn_o_proj_weight_, page_input.tile_scheduler_metadata,
+       page_input.num_splits, attn_w_uv_weight_},
+      output_tensor));
 
   return Status();
 }

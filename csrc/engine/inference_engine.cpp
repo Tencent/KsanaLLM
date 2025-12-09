@@ -181,7 +181,7 @@ Status InferenceEngine::Initialize() {
 
   KLLM_LOG_INFO << "InferenceEngine create block allocator group.";
   BlockAllocatorManagerConfig block_allocator_manager_config;
-  for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+  for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
     BlockAllocatorGroupConfig dp_group_config;
     dp_group_config.devices = env_->GetDataParaGroupDevices(dp_id);
     dp_group_config.device_block_num = env_->GetTotalDeviceBlockNum();
@@ -200,7 +200,7 @@ Status InferenceEngine::Initialize() {
     STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_manager_config));
 
     KLLM_LOG_INFO << "InferenceEngine create cache manager.";
-    for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+    for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
       std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group =
           block_allocator_manager.GetBlockAllocatorGroup(dp_id);
       cache_managers_.emplace_back(
@@ -225,7 +225,7 @@ Status InferenceEngine::Initialize() {
     std::shared_ptr<BatchSchedulerInterface> batch_scheduler_ =
         std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
 
-    for (int dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+    for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
       batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
     }
     schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config.enable_async,
@@ -257,12 +257,12 @@ Status InferenceEngine::DoWarmupRun() {
   }
   RuntimeConfig runtime_config;
   env_->GetRuntimeConfig(runtime_config);
-  size_t max_warmup_input_length = std::min(runtime_config.max_seq_len, (size_t)2048);
+  int max_warmup_input_length = std::min(static_cast<int>(runtime_config.max_seq_len), 2048);
   if (std::getenv("MAX_WARMUP_INPUT_LENGTH") != nullptr) {
     max_warmup_input_length = std::stoi(std::getenv("MAX_WARMUP_INPUT_LENGTH"));
   }
   std::vector<int> warmup_input_lengths;
-  const size_t warmup_input_length_step = 64;
+  const int warmup_input_length_step = 64;
   for (int i = warmup_input_length_step; i < max_warmup_input_length; i += warmup_input_length_step) {
     warmup_input_lengths.push_back(i);
   }

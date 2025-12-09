@@ -39,10 +39,8 @@ void ModelBuilder::ReorderInferRequests(std::vector<std::shared_ptr<ExecutorInfe
     const size_t a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
     const size_t b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
 
-    const static int decode_threshold_len = IsAbsorbWeightsEnabled() ? 2 : 1;
-
-    const bool is_a_decode = a_token_num <= decode_threshold_len && a->kv_cached_token_num != 0;
-    const bool is_b_decode = b_token_num <= decode_threshold_len && b->kv_cached_token_num != 0;
+    const bool is_a_decode = a_token_num <= GetDecodeTokenNumThreshold() && a->kv_cached_token_num > 0;
+    const bool is_b_decode = b_token_num <= GetDecodeTokenNumThreshold() && b->kv_cached_token_num > 0;
 
     if (is_a_decode == is_b_decode) {
       // Both prefill or decode, sort the infer_reqs list based on a_token_num and b_token_num,
@@ -90,8 +88,8 @@ void ModelBuilder::BuildForwardRequests(size_t multi_batch_id, std::vector<std::
 void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req,
                                                        std::shared_ptr<ExecutorInferRequest>& req_ptr,
                                                        uint32_t layer_num, std::vector<float*> logits_buf) {
-  int attn_dp_group_id = context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
-  int attn_dp_rank_id = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
+  const size_t attn_dp_group_id = context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
+  const size_t attn_dp_rank_id = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
 
   // Skip all kv blocks that not belong to current db group.
   if (attn_dp_group_id == req_ptr->attn_dp_group_id) {

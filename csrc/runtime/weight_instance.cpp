@@ -29,7 +29,6 @@
 #include "models/qwen2_moe/qwen2_moe_weight.h"
 #include "models/qwen3_moe/qwen3_moe_weight.h"
 
-#include "utils/absorb_weights_type.h"
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/pytorch_file_tensor_loader.h"
 #include "utils/safetensors_file_tensor_loader.h"

@@ -315,13 +315,6 @@ TEST_F(LayerTest, AddLayerTest) {
   constexpr int kDeviceRank = 0;
   using dtype = half_float::half;
 
-#  ifdef ENABLE_CUDA
-  using device_type = half;
-#  endif
-#  ifdef ENABLE_ACL
-  using device_type = aclFloat16;
-#  endif
-
   // 初始化tensor
   Tensor input, bias_a, bias_b;
   std::vector<Tensor> output(1);
@@ -1282,7 +1275,7 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
                      {expert_num, expert_hidden_size / 16, 2 * expert_inter_size * (num_bits / 2)}, kDeviceRank);
   inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                      {expert_num, expert_inter_size / 16, expert_hidden_size * (num_bits / 2)}, kDeviceRank);
-  for (int i = 0; i < inputs.size(); ++i) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
     torch::Tensor tensor = torch::from_blob(inputs[i].GetPtr<void>(),
                                             {std::vector<int64_t>(inputs[i].shape.begin(), inputs[i].shape.end())},
                                             options.dtype(GetTorchTypeFromDataType(inputs[i].dtype)));
@@ -1299,7 +1292,7 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
                      {expert_num, expert_hidden_size / group_size, expert_inter_size * 2}, kDeviceRank);
   scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                      {expert_num, expert_inter_size / group_size, expert_hidden_size}, kDeviceRank);
-  for (int i = 0; i < scales.size(); ++i) {
+  for (size_t i = 0; i < scales.size(); ++i) {
     torch::Tensor tensor = torch::from_blob(scales[i].GetPtr<void>(),
                                             {std::vector<int64_t>(scales[i].shape.begin(), scales[i].shape.end())},
                                             options.dtype(GetTorchTypeFromDataType(scales[i].dtype)));

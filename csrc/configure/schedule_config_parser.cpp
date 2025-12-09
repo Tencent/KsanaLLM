@@ -23,7 +23,6 @@
 #include "models/common_moe/moe_config.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/gpt/gpt_config.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/dynamic_memory_counter.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/gguf_file_tensor_loader.h"
@@ -144,12 +143,8 @@ size_t ScheduleConfigParser::GetDeepSeekV3BlockSize(const ModelConfig &model_con
 size_t ScheduleConfigParser::GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
                                                const BlockManagerConfig &block_manager_config) {
   if (model_config.type == "deepseek_v2" || model_config.type == "deepseek_v3") {
-    if (IsAbsorbWeightsEnabled()) {
-      return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
-    }
-    return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
+    return GetDeepSeekV3BlockSize(model_config, pipeline_config, block_manager_config);
   }
-
   return GetCommonBlockSize(model_config, pipeline_config, block_manager_config);
 }
 
@@ -282,7 +277,6 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, ModelC
   }
   KLLM_LOG_INFO << "mtp_step_num: " << batch_scheduler_config_.mtp_step_num
                 << ", model MTP layer: " << model_config.num_nextn_predict_layers;
-
 
   batch_scheduler_config_.enable_xgrammar =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_xgrammar", false);

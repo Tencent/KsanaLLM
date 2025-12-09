@@ -50,7 +50,6 @@
 #include "kernels/cast.h"
 
 #include "device/nvidia/cuda_utils.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
 #include "utils/search_status.h"
 
@@ -1131,7 +1130,8 @@ template <typename T>
 void InvokeSplit(const T* __restrict__ input, const std::vector<T*>& output_ptrs,
                  std::vector<int>& col_offsets,  // [0, col1, col1+col2, ...]
                  int rows, int cols, int num_outputs, cudaStream_t& stream) {
-  if (output_ptrs.size() != num_outputs || col_offsets.size() != num_outputs + 1) {
+  if (output_ptrs.size() != static_cast<size_t>(num_outputs) ||
+      col_offsets.size() != static_cast<size_t>(num_outputs + 1)) {
     KLLM_THROW("Invalid input for InvokeSplit");
   }
   llm_kernels::nvidia::InvokeSplit<T>(input, output_ptrs, col_offsets, rows, cols, num_outputs, stream);

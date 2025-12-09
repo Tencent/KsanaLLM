@@ -32,7 +32,6 @@ class QwenTest : public testing::Test {
     const std::string test_name = test_info->name();
     std::string model_path = "/model/qwen1.5-hf/0.5B-Chat";
     std::string yaml_path = "../../../../examples/llama7b/ksana_llm.yaml";
-    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
     context = std::make_shared<Context>();
     expected_tokens = {{13790, 397}};
 
@@ -88,7 +87,6 @@ class QwenTest : public testing::Test {
   }
 
   void TearDown() override {
-    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
     std::cout << "TearDown" << std::endl;
   }
 

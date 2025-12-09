@@ -25,8 +25,8 @@ class ModelInput {
 
  private:
   // Get the offser of k & v in one layer of the cache block.
-  int GetKoffsetInBlockLayer();
-  int GetVoffsetInBlockLayer();
+  constexpr int GetKoffsetInBlockLayer() const;
+  int GetVoffsetInBlockLayer() const;
 
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs);

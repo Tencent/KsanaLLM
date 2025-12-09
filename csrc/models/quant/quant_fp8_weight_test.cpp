@@ -8,7 +8,6 @@
 
 #include "models/quant/quant_weight.h"
 #include "test.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/singleton.h"
 
 using namespace ksana_llm;

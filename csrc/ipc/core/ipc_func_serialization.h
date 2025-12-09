@@ -127,7 +127,7 @@ void DeserializeVector(std::vector<T>& vec, const void* ptr, size_t& offset) {
   size_t vec_size = DeserializePod<size_t>(ptr, offset);
 
   vec.clear();
-  for (int i = 0; i < vec_size; ++i) {
+  for (size_t i = 0; i < vec_size; ++i) {
     T v = DeserializePod<T>(ptr, offset);
     vec.push_back(v);
   }
@@ -138,7 +138,7 @@ inline void DeserializeVector<std::string>(std::vector<std::string>& vec, const 
   size_t vec_size = DeserializePod<size_t>(ptr, offset);
 
   vec.clear();
-  for (int i = 0; i < vec_size; ++i) {
+  for (size_t i = 0; i < vec_size; ++i) {
     std::string v = DeserializeString(ptr, offset);
     vec.push_back(v);
   }
@@ -161,7 +161,7 @@ template <typename K, typename V>
 void DeserializeKeyToVector(std::unordered_map<K, std::vector<V>>& dict, const void* ptr, size_t& offset) {
   size_t dict_size = DeserializePod<size_t>(ptr, offset);
 
-  for (int i = 0; i < dict_size; ++i) {
+  for (size_t i = 0; i < dict_size; ++i) {
     std::vector<V> vec;
     K key = DeserializePod<K>(ptr, offset);
     DeserializeVector<V>(vec, ptr, offset);
@@ -183,7 +183,7 @@ template <typename T>
 void DeserializeVectorOfVector(std::vector<std::vector<T>>& vecs, const void* ptr, size_t& offset) {
   size_t vec_size = DeserializePod<size_t>(ptr, offset);
 
-  for (int i = 0; i < vec_size; ++i) {
+  for (size_t i = 0; i < vec_size; ++i) {
     std::vector<T> vec;
     DeserializeVector(vec, ptr, offset);
     vecs.push_back(vec);

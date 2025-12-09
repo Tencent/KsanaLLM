@@ -21,7 +21,6 @@
 #include "models/common_moe/moe_config.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/gpt/gpt_config.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/logger.h"

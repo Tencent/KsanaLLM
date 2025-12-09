@@ -10,7 +10,6 @@
 
 #include "cache_manager/cache_manager_interface.h"
 #include "runtime/infer_stage.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/request.h"
 
 namespace ksana_llm {
@@ -155,7 +154,7 @@ struct ForwardRequest {
   ForwardRequestType GetType() const {
     if (const size_t input_ids_len = forwarding_tokens->size() - kv_cached_token_num; input_ids_len == 1) {
       return ForwardRequestType::kPageSingle;
-    } else if (input_ids_len == 2 && kv_cached_token_num > 0 && IsAbsorbWeightsEnabled()) {
+    } else if (input_ids_len == 2 && kv_cached_token_num > 0 && input_ids_len <= GetDecodeTokenNumThreshold()) {
       return ForwardRequestType::kPageDual;
     } else {
       return ForwardRequestType::kFlash;

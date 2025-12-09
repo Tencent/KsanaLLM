@@ -407,33 +407,16 @@ void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forwa
 }
 #endif
 
-int ModelInput::GetKoffsetInBlockLayer() {
-  if (model_config_.mla_config.kv_lora_rank == 0) {
-    // For normal kv.
+constexpr int ModelInput::GetKoffsetInBlockLayer() const { return 0; }
+
+int ModelInput::GetVoffsetInBlockLayer() const {
+  if (model_config_.use_mla) {
+    // For MLA compress-kv.
+    // Merge k&v, k will take all block space, v is useless.
     return 0;
   } else {
-    // For MLA compress-kv.
-    if (IsAbsorbWeightsEnabled()) {
-      // Merge k&v, k will take all block space.
-      return 0;
-    } else {
-      return 0;
-    }
-  }
-}
-
-int ModelInput::GetVoffsetInBlockLayer() {
-  if (model_config_.mla_config.kv_lora_rank == 0) {
     // For normal kv.
     return block_size_ / layer_num_on_node_ / 2;
-  } else {
-    // For MLA compress-kv.
-    if (IsAbsorbWeightsEnabled()) {
-      // Merge k&v, k will take all block space, v is useless.
-      return 0;
-    } else {
-      return block_size_ / layer_num_on_node_ / 2;
-    }
   }
 }
 
@@ -995,7 +978,7 @@ void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
     }
   }
 
-  if (IsAbsorbWeightsEnabled()) {
+  if (model_config_.use_mla) {
     *kv_cache_block_num = *kv_cache_block_num / 2;
     for (auto& i : block_table_host) {
       i = i / 2;

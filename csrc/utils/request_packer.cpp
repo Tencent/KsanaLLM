@@ -45,6 +45,7 @@ Status RequestPacker::Pack(const std::vector<std::shared_ptr<KsanaPythonInput>>&
   }
 }
 
+// Construct a KsanaPythonInput object from a RequestSerial object.
 KsanaPythonInput RequestPacker::GetKsanaPythonInput(const RequestSerial& req) {
   KsanaPythonInput ksana_python_input;
   if (req.input_tokens.empty()) {  // If input tokens are empty, tokenize the prompt.
@@ -103,32 +104,11 @@ void RequestPacker::GetResponseSerials(const std::vector<std::shared_ptr<KsanaPy
 }
 
 Status RequestPacker::UnpackMsgpack(const std::string& request_bytes,
-                                     std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs) {
+                                    std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs) {
   // Return early if `request_bytes` is empty.
   if (request_bytes.empty()) {
     return Status(RET_INVALID_ARGUMENT, "Request content is empty.");
   }
-
-  // Construct a KsanaPythonInput object from a RequestSerial object.
-  auto GetKsanaPythonInput = [this](const RequestSerial& req) -> KsanaPythonInput {
-    KsanaPythonInput ksana_python_input;
-    if (req.input_tokens.empty()) {  // If input tokens are empty, tokenize the prompt.
-      Singleton<Tokenizer>::GetInstance()->Encode(req.prompt, ksana_python_input.input_tokens);
-    } else {
-      ksana_python_input.input_tokens = req.input_tokens;
-    }
-    ksana_python_input.input_refit_embedding.pos = req.input_refit_embedding.pos;
-    ksana_python_input.input_refit_embedding.embeddings = req.input_refit_embedding.embeddings;
-    for (const auto& [target_name, cutoff_layer, token_id, slice_pos, token_reduce_mode] : req.request_target) {
-      ksana_python_input.request_target.emplace(
-          target_name, TargetDescribe{cutoff_layer, token_id, slice_pos, GetTokenReduceMode(token_reduce_mode)});
-    }
-    // Verify the request target and throw an exception if anything is invalid.
-    ksana_python_input.VerifyRequestTarget();
-    // For forward interface.
-    ksana_python_input.sampling_config.max_new_tokens = 1;
-    return ksana_python_input;
-  };
 
   // Try unpack the request bytes and parse into a batch of KsanaPythonInput objects.
   try {
@@ -152,7 +132,7 @@ Status RequestPacker::UnpackMsgpack(const std::string& request_bytes,
 }
 
 Status RequestPacker::UnpackJson(const std::string& request_bytes,
-                                  std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs) {
+                                 std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs) {
   if (request_bytes.empty()) {
     return Status(RET_INVALID_ARGUMENT, "Json Request content is empty.");
   }
@@ -182,8 +162,8 @@ Status RequestPacker::UnpackJson(const std::string& request_bytes,
 }
 
 Status RequestPacker::PackJson(const std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs,
-                                const std::vector<KsanaPythonOutput>& ksana_python_outputs,
-                                const Status& response_status, std::string& response_bytes) {
+                               const std::vector<KsanaPythonOutput>& ksana_python_outputs,
+                               const Status& response_status, std::string& response_bytes) {
   BatchResponseSerial batch_rsp;
   GetResponseSerials(ksana_python_inputs, ksana_python_outputs, response_status, batch_rsp);
 
@@ -194,8 +174,8 @@ Status RequestPacker::PackJson(const std::vector<std::shared_ptr<KsanaPythonInpu
 }
 
 Status RequestPacker::PackMsgpack(const std::vector<std::shared_ptr<KsanaPythonInput>>& ksana_python_inputs,
-                                   const std::vector<KsanaPythonOutput>& ksana_python_outputs,
-                                   const Status& response_status, std::string& response_bytes) {
+                                  const std::vector<KsanaPythonOutput>& ksana_python_outputs,
+                                  const Status& response_status, std::string& response_bytes) {
   // Convert the batch of KsanaPythonOutput objects into BatchResponseSerial objects and pack to response bytes.
   msgpack::sbuffer sbuf;
   BatchResponseSerial batch_rsp;

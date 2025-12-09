@@ -137,7 +137,7 @@ Status NcclDataChannel::SendData(HiddenUnitDeviceBuffer* hidden_unit_dev, const 
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
     ncclGroupStart();
-    for (int dev_id = 0; dev_id < context_->global->GetTensorParallelSize(); ++dev_id) {
+    for (size_t dev_id = 0; dev_id < context_->global->GetTensorParallelSize(); ++dev_id) {
       NCCL_CHECK(ncclSend(tensor.GetPtr<void>(), count, nccl_dtype, downstream_dev_ranks_[dev_id], communicator_,
                           context_->device->GetDistributedSendCommStream().Get()));
     }

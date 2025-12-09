@@ -4,7 +4,6 @@
 
 #include "models/base/forwarding_context.h"
 
-#include "utils/absorb_weights_type.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {
@@ -98,7 +97,7 @@ void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_toke
   // TODO(robertyuan): This buffer is too large
   // TODO(jinxcwu): Move all env to environment
   // Use double-checking to avoid cases where environment variables are configured for non-MLA models.
-  if (IsAbsorbWeightsEnabled() && model_config.use_mla) {
+  if (model_config.use_mla) {
     buffers_shape_map["kv_cache_buffer"] = {0};
   } else {
     buffers_shape_map["kv_cache_buffer"] = {batch_size, (max_seq_len + 511) / 512, head_num_per_tp, size_per_head + 2};

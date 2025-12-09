@@ -8,7 +8,6 @@
 #include <string>
 
 #include "gflags/gflags.h"
-#include "utils/absorb_weights_type.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -922,8 +921,6 @@ TEST_F(EnvironmentTest, InitExpertParaConfig) {
 
 // 测试Environment的GetCacheBlockSize方法
 TEST_F(EnvironmentTest, GetCacheBlockSize) {
-  auto absorb_type = GetAbsorbWeightsType();
-  SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
   // 创建测试用的ModelConfig
   ModelConfig model_config;
   model_config.type = "deepseek_v3";
@@ -948,9 +945,6 @@ TEST_F(EnvironmentTest, GetCacheBlockSize) {
   model_config.weight_data_type = DataType::TYPE_FP16;
   env_.SetModelConfig(model_config);
 
-  // 设置环境变量
-  setenv("ENABLE_COMPRESSED_KV", "1", 1);
-
   // 调用GetCacheBlockSize方法
   auto block_size = env_.GetCacheBlockSize(model_config, pipeline_config, block_manager_config);
 
@@ -964,10 +958,6 @@ TEST_F(EnvironmentTest, GetCacheBlockSize) {
   env_.CalculateBlockNumber();
   env_.GetBlockManagerConfig(block_manager_config);
   EXPECT_GT(block_manager_config.device_allocator_config.blocks_num, 0);
-
-  // 清理环境变量
-  unsetenv("ENABLE_COMPRESSED_KV");
-  SetAbsorbWeightsType(absorb_type);
 }
 
 // 测试Environment的ParseModelQuantConfig方法

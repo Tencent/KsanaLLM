@@ -21,7 +21,7 @@ CommonAttention::CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, 
   }
 
   model_creation_config.attn_config.idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
-  if (layer_idx >= model_creation_config.attn_config.model_config.num_layer) {
+  if (layer_idx >= static_cast<int>(model_creation_config.attn_config.model_config.num_layer)) {
     model_creation_config.attn_config.idx = creation_context.pipeline_config.upper_layer_idx -
                                             creation_context.pipeline_config.lower_layer_idx + layer_idx -
                                             model_creation_config.attn_config.model_config.num_layer + 1;

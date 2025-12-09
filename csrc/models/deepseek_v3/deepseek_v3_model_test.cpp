@@ -35,7 +35,6 @@ class DeepSeekV3Test : public testing::Test {
     const std::string test_name = test_info->name();
     std::string model_path = "/model/DeepSeek-R1-17832-fix-mtp";
     std::string yaml_path = "../../../../examples/llama7b/ksana_llm.yaml";
-    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
     context = std::make_shared<Context>();
 
     // Skip int4 output token check cause it's not stable.
@@ -106,7 +105,6 @@ class DeepSeekV3Test : public testing::Test {
   }
 
   void TearDown() override {
-    SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
     std::cout << "TearDown" << std::endl;
   }
 

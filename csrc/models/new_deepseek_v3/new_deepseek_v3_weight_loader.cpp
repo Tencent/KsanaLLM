@@ -16,7 +16,6 @@
 #include "models/base/model_format.h"
 #include "models/new_deepseek_v3/new_deepseek_v3_config.h"
 #include "models/new_deepseek_v3/new_deepseek_v3_weight_loader.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -480,20 +479,17 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
 
           device_model_weights[v_head_name] = v_head_permute;
 
-          if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM) {
-            // Copy kv_b_nope_proj to w_uk_t
-            Tensor w_uk_t_tensor = kv_b_nope_tensor;
-            w_uk_t_tensor.shape = {head_num_tp, qk_nope_head_dim, kv_b_nope_tensor.shape[1]};
-            std::string w_uk_t_name =
-                kv_b_nope_name.substr(0, kv_b_nope_name.find_first_of('_')) + "_attn.w_uk_t.weight";
-            device_model_weights[w_uk_t_name] = w_uk_t_tensor;
+          // Copy kv_b_nope_proj to w_uk_t
+          Tensor w_uk_t_tensor = kv_b_nope_tensor;
+          w_uk_t_tensor.shape = {head_num_tp, qk_nope_head_dim, kv_b_nope_tensor.shape[1]};
+          std::string w_uk_t_name = kv_b_nope_name.substr(0, kv_b_nope_name.find_first_of('_')) + "_attn.w_uk_t.weight";
+          device_model_weights[w_uk_t_name] = w_uk_t_tensor;
 
-            // Permute vhead_weight_name to w_uv
-            v_head_tensor.shape = {head_num_tp, v_head_dim, v_head_shape[1]};
-            weight_impl_->PermuteWeight(v_head_tensor, {0, 2, 1}, dev_rank);
-            std::string w_uv_name = v_head_name.substr(0, v_head_name.find_first_of('_')) + "_attn.w_uv.weight";
-            device_model_weights[w_uv_name] = v_head_tensor;
-          }
+          // Permute vhead_weight_name to w_uv
+          v_head_tensor.shape = {head_num_tp, v_head_dim, v_head_shape[1]};
+          weight_impl_->PermuteWeight(v_head_tensor, {0, 2, 1}, dev_rank);
+          std::string w_uv_name = v_head_name.substr(0, v_head_name.find_first_of('_')) + "_attn.w_uv.weight";
+          device_model_weights[w_uv_name] = v_head_tensor;
         } else {
           // For fp8 blockwise quant, do not split the weights initially, split them after dequantization later.
           std::vector<size_t> kv_b_proj_shape = {

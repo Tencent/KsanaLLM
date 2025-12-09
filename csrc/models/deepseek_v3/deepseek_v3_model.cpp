@@ -295,7 +295,6 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
                                           creation_context.runtime_config, mla_buffers_);
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
   size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  size_t expert_world_size = creation_context.runtime_config.parallel_basic_config.expert_world_size;
   size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 

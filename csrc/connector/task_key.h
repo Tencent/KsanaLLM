@@ -62,9 +62,9 @@ struct TaskKey {
       : req_id(0),
         block_idx(0),
         layer_idx(0),
-        hash_device_id(0),
         tensor_size(0),
         is_skipped_task(false),
+        hash_device_id(0),
         start_time_us(0) {}
 
   TaskKey(int req, int block, int layer, int hash_device_id, int tsize = 0,

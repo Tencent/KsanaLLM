@@ -13,7 +13,6 @@
 #include "modules/attention/multihead_latent_attention.h"
 #include "samplers/sampler.h"
 #include "tests/test.h"
-#include "utils/absorb_weights_type.h"
 #include "utils/calc_intvec_hash.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
@@ -80,15 +79,13 @@ Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_ra
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP16) {
     input_tensor.dtype = new_dtype;
     // Inplace cast
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToHalf(input_tensor.GetPtr<void>(),
-                                                              input_tensor.GetElementNumber(),
-                                                              context_->device->GetMemoryManageStream().Get()));
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToHalf(
+        input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context_->device->GetMemoryManageStream().Get()));
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_BF16) {
     input_tensor.dtype = new_dtype;
     // Inplace cast
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToBFloat16(input_tensor.GetPtr<void>(),
-                                                              input_tensor.GetElementNumber(),
-                                                              context_->device->GetMemoryManageStream().Get()));
+    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToBFloat16(
+        input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context_->device->GetMemoryManageStream().Get()));
   } else {
     KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
   }
@@ -201,14 +198,10 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     if (is_multi_token_forward) {
       output = {-1977, 2088, -3386, 772.5, 125.75, -575.5};
     } else {
-      if (GetAbsorbWeightsType() == AbsorbWeightsType::kAbsorbTypeBMM) {
-        if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_E4M3) {
-          output = {550, 936.5, 365.75, -46.7188, -75.625, -563.5};
-        } else {
-          output = {559.5, 935.5, 366.25, -55.0312, -76.1875, -564};
-        }
+      if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_E4M3) {
+        output = {550, 936.5, 365.75, -46.7188, -75.625, -563.5};
       } else {
-        output = {595, 399.5, -819.5, 777, -749.5, 1127};
+        output = {559.5, 935.5, 366.25, -55.0312, -76.1875, -564};
       }
     }
 
@@ -298,9 +291,6 @@ class MlaTest : public testing::Test {
 
     const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     test_name = test_info->name();
-    if (test_name.find("ForwardNewAbsorbWithFlashMla") != std::string::npos) {
-      SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbTypeBMM);
-    }
 
     context_ = std::make_shared<Context>();
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
@@ -315,13 +305,12 @@ class MlaTest : public testing::Test {
     env->GetModelConfig(model_config);
 
     BlockManagerConfig block_manager_config;
-    if (test_name.find("ForwardNewAbsorbWithFlashMlaKvFP8Test") != std::string::npos) {
+    if (test_name.find("FlashMlaKvFP8Test") != std::string::npos) {
       env->GetBlockManagerConfig(block_manager_config);
       // kv_cache_dtype must be set before calling env->InitializeBlockManagerConfig()
       block_manager_config.host_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
       block_manager_config.device_allocator_config.kv_cache_dtype = DataType::TYPE_FP8_E4M3;
       env->SetBlockManagerConfig(block_manager_config);
-      KLLM_LOG_INFO << "Exec Test ForwardNewAbsorbWithFlashMlaKvFP8Test";
     }
     env->InitializeBlockManagerConfig();
     env->GetBlockManagerConfig(block_manager_config);
@@ -358,12 +347,7 @@ class MlaTest : public testing::Test {
     cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
   }
 
-  void TearDown() override {
-    loguru::g_stderr_verbosity = origin_stderr_verbosity;
-    if (test_name.find("ForwardNewAbsorbWithFlashMla") != std::string::npos) {
-      SetAbsorbWeightsType(AbsorbWeightsType::kAbsorbDisabled);
-    }
-  }
+  void TearDown() override { loguru::g_stderr_verbosity = origin_stderr_verbosity; }
 
  protected:
   int origin_stderr_verbosity = loguru::Verbosity_MAX;
@@ -444,7 +428,7 @@ bool IsHopperSupported() {
 #endif
 }
 
-TEST_F(MlaTest, ForwardNewAbsorbWithFlashMlaTest) {
+TEST_F(MlaTest, ForwardWithFlashMlaTest) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
@@ -464,28 +448,7 @@ TEST_F(MlaTest, ForwardNewAbsorbWithFlashMlaTest) {
   return;
 }
 
-TEST_F(MlaTest, ForwardTest) {
-#ifdef ENABLE_TOPS
-  GTEST_SKIP_("ZiXiao not support this test temporary.");
-#endif
-
-  // 运行时检测 GPU 架构，只有在 Hopper 架构时才运行测试
-  if (!IsHopperSupported()) {
-    GTEST_SKIP_("Test requires FA3 support or Hopper architecture (SM >= 9.0)");
-    return;
-  }
-
-  // fp16 forward
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
-  runtime_config.inter_data_type = model_config.weight_data_type;
-  model_config.quant_config.method = QUANT_NONE;
-  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
-  TestMlaForward<float16>();
-  return;
-}
-
-TEST_F(MlaTest, ForwardNewAbsorbWithFlashMlaKvFP8Test) {
+TEST_F(MlaTest, ForwardWithFlashMlaKvFP8Test) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
