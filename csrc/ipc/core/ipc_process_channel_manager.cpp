@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <string>
 
 #include "ipc/core/ipc_func_types.h"
 #include "utils/logger.h"
@@ -33,7 +34,8 @@ IpcProcessChannelManager::IpcProcessChannelManager(size_t executor_num, int exec
     shared_memory_name_ = "/";
     shared_memory_name_ += ksana_ipc_name;
   } else {
-    shared_memory_name_ = SHARED_MEMORY_NAME;
+    pid_t engine_pid = is_engine ? getpid() : getppid();
+    shared_memory_name_ = std::string(SHARED_MEMORY_NAME) + "_" + std::to_string(engine_pid);
   }
 }
 
@@ -105,22 +107,22 @@ void IpcProcessChannelManager::InitializeIpcMemory() {
 
     shm_fd_ = shm_open(shared_memory_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
     if (shm_fd_ == -1) {
-      KLLM_THROW("Create shared memory failed, shmopen error.");
+      KLLM_THROW(fmt::format("Create shared memory {} failed, shmopen error.", shared_memory_name_.c_str()));
     }
 
     if (ftruncate(shm_fd_, bytes_) == -1) {
-      KLLM_THROW("Create shared memory failed, ftruncate error.");
+      KLLM_THROW(fmt::format("Create shared memory {} failed, ftruncate error.", shared_memory_name_.c_str()));
     }
   } else {
     shm_fd_ = shm_open(shared_memory_name_.c_str(), O_RDWR, 0666);
     if (shm_fd_ == -1) {
-      KLLM_THROW("Attach shared memory failed, shmopen error.");
+      KLLM_THROW(fmt::format("Attach shared memory {} failed, shmopen error.", shared_memory_name_.c_str()));
     }
   }
 
   shm_ptr_ = reinterpret_cast<uint8_t*>(mmap(NULL, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0));
   if (shm_ptr_ == MAP_FAILED) {
-    KLLM_THROW("Create shared memory failed, mmap error.");
+    KLLM_THROW(fmt::format("Create shared memory {} failed, mmap error.", shared_memory_name_.c_str()));
   }
 
   KLLM_LOG_INFO << "Get shared memory " << shared_memory_name_ << "(" << bytes_
