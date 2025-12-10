@@ -491,12 +491,12 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
       runtime_config, context_, kDeviceRank);
 
   // 获取工作空间大小并分配
-  size_t workspace_size = machete_matmul_layer.GetWorkSpaceSize();
+  size_t workspace_size = machete_matmul_layer.GetWorkspaceSize();
   std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
   {
     workspace_buffer =
         std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank));
-    machete_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
+    machete_matmul_layer.SetWorkspaceBuffer(workspace_buffer);
   }
 
   // 准备输入张量
@@ -648,12 +648,12 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
       runtime_config, context_, kDeviceRank);
 
   // 获取工作空间大小并分配
-  size_t workspace_size = cutlass_matmul_layer.GetWorkSpaceSize();
+  size_t workspace_size = cutlass_matmul_layer.GetWorkspaceSize();
   std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
   {
     workspace_buffer =
         std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank));
-    cutlass_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
+    cutlass_matmul_layer.SetWorkspaceBuffer(workspace_buffer);
   }
 
   // 准备输入张量
@@ -746,12 +746,12 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
       runtime_config, context_, kDeviceRank);
 
   // 获取工作空间大小并分配
-  size_t workspace_size = marlin_matmul_layer.GetWorkSpaceSize();
+  size_t workspace_size = marlin_matmul_layer.GetWorkspaceSize();
   std::shared_ptr<Tensor> workspace_buffer = std::make_shared<Tensor>();
   {
     workspace_buffer =
         std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank));
-    marlin_matmul_layer.SetWorkSpaceBuffer(workspace_buffer);
+    marlin_matmul_layer.SetWorkspaceBuffer(workspace_buffer);
   }
 
   // 准备输入张量
@@ -969,7 +969,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
                                             {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                             QUANT_GPTQ, MACHETE_BACKEND);
-      layer->SetWorkSpaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkSpaceSize()));
+      layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
       layer->Preprocess(model_config, runtime_config);
     }
   }
@@ -990,7 +990,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
                                                 {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                                 QUANT_GPTQ, MACHETE_BACKEND);
-          layer->SetWorkSpaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkSpaceSize()));
+          layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
           layer->Preprocess(model_config, runtime_config);
         }
       }
@@ -1040,7 +1040,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
                                             {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                             QUANT_GPTQ, CUTLASS_BACKEND);
-      layer->SetWorkSpaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkSpaceSize()));
+      layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
       layer->Preprocess(model_config, runtime_config);
     }
   }
@@ -1061,7 +1061,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
                                                 {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                                 QUANT_GPTQ, CUTLASS_BACKEND);
-          layer->SetWorkSpaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkSpaceSize()));
+          layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
           layer->Preprocess(model_config, runtime_config);
         }
       }
@@ -1193,10 +1193,10 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   // run moe_layer
   Fp8MoeLayer moe_layer = Fp8MoeLayer();
   moe_layer.Init(params, runtime_config, context_, kDeviceRank);
-  size_t workspace_size = moe_layer.GetWorkSpaceSize();
+  size_t workspace_size = moe_layer.GetWorkspaceSize();
   Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {workspace_size}, kDeviceRank);
   std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
-  moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+  moe_layer.SetWorkspaceBuffer(workspace_buffer_ptr);
   moe_layer.Preprocess(model_config, runtime_config);
   EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
 
@@ -1311,10 +1311,10 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
   // run moe_layer
   MarlinMoeLayer moe_layer = MarlinMoeLayer();
   moe_layer.Init(params, runtime_config, context_, kDeviceRank);
-  size_t workspace_size = moe_layer.GetWorkSpaceSize();
+  size_t workspace_size = moe_layer.GetWorkspaceSize();
   Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
   std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
-  moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+  moe_layer.SetWorkspaceBuffer(workspace_buffer_ptr);
   moe_layer.Preprocess(model_config, runtime_config);
   EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
 
@@ -1730,11 +1730,11 @@ TEST_F(LayerTest, MoeLayerTest) {
     // 创建 cutlass moe layer
     CutlassMoeLayer cutlass_moe_layer = CutlassMoeLayer();
     cutlass_moe_layer.Init(params, new_runtime_config, context_, kDeviceRank);
-    size_t workspace_size = cutlass_moe_layer.GetWorkSpaceSize();
+    size_t workspace_size = cutlass_moe_layer.GetWorkspaceSize();
     KLLM_LOG_INFO << fmt::format("CutlassMoeLayer WorkSpaceSize: {}", workspace_size);
     Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
     std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
-    cutlass_moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+    cutlass_moe_layer.SetWorkspaceBuffer(workspace_buffer_ptr);
     cutlass_moe_layer.Preprocess(new_model_config, new_runtime_config);
     // 构建输入 input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     std::vector<Tensor> inputs(4);
@@ -1827,11 +1827,11 @@ TEST_F(LayerTest, MoeLayerTest) {
     setenv("EXPERIMENTAL_INT4_FP8_MOE", "0", 1);
     MoeLayer moe_layer = MoeLayer();
     moe_layer.Init(params, new_runtime_config, context_, kDeviceRank);
-    size_t workspace_size = moe_layer.GetWorkSpaceSize();
+    size_t workspace_size = moe_layer.GetWorkspaceSize();
     KLLM_LOG_INFO << fmt::format("MoeLayer WorkSpaceSize: {}", workspace_size);
     Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
     std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
-    moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+    moe_layer.SetWorkspaceBuffer(workspace_buffer_ptr);
     moe_layer.Preprocess(new_model_config, new_runtime_config);
     // 构建输入 input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     std::vector<Tensor> inputs(4);
@@ -2008,10 +2008,10 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
   {
     CutlassMoeLayer cutlass_moe_layer = CutlassMoeLayer();
     cutlass_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
-    size_t workspace_size = cutlass_moe_layer.GetWorkSpaceSize();
+    size_t workspace_size = cutlass_moe_layer.GetWorkspaceSize();
     Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
     std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
-    cutlass_moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+    cutlass_moe_layer.SetWorkspaceBuffer(workspace_buffer_ptr);
     cutlass_moe_layer.Preprocess(model_config, runtime_config);
   }
 
@@ -2022,10 +2022,10 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
       for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
         CutlassMoeLayer cutlass_moe_layer = CutlassMoeLayer();
         cutlass_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
-        size_t workspace_size = cutlass_moe_layer.GetWorkSpaceSize();
+        size_t workspace_size = cutlass_moe_layer.GetWorkspaceSize();
         Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
         std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
-        cutlass_moe_layer.SetWorkSpaceBuffer(workspace_buffer_ptr);
+        cutlass_moe_layer.SetWorkspaceBuffer(workspace_buffer_ptr);
         cutlass_moe_layer.Preprocess(model_config, runtime_config);
       }
     };

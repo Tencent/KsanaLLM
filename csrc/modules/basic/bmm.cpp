@@ -15,7 +15,7 @@ Bmm::Bmm(const std::string& weight_name, const LayerCreationContext& creation_co
       creation_context.base_weight, "", TYPE_VOID, creation_context.input_type, creation_context.output_type,
       group_quant_backend, {});
 
-  bmm_layer_->SetWorkSpaceBuffer(creation_context.workspace_mgr->GetWorkspace(bmm_layer_->GetWorkSpaceSize()));
+  bmm_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(bmm_layer_->GetWorkspaceSize()));
   bmm_layer_->Preprocess(creation_context.model_config, creation_context.runtime_config);
 
   context_ = creation_context.context;

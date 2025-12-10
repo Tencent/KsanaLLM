@@ -273,6 +273,9 @@ template <typename T>
 void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,
                      cudaStream_t& stream, void* cutlass_buffer = nullptr, size_t cutlass_buffer_size = 0ul);
 
+template <typename T>
+size_t InvokeGetBlockGemmWorkspaceSize(int m, int k, int n);
+
 struct PerTokenGroupQuantFusionParams {
   bool fuse_silu_mul{false};  // apply silu-mul to the input first, the shape of input should be `[m, 2*n]`
 };

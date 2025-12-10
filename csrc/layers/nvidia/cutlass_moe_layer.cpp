@@ -93,7 +93,7 @@ Status CutlassMoeLayer::InitT(const std::vector<std::any>& parameters, const Run
 
 #define TRTLLM_CUTLASS_MOE_CHUNK_SIZE ((size_t)(8 * 1024))
 
-size_t CutlassMoeLayer::GetWorkSpaceSize() {
+size_t CutlassMoeLayer::GetWorkspaceSize() {
   topk_weights_ptr_size = RoundUp(max_token_num_ * expert_topk_ * sizeof(float), 256);
   topk_ids_ptr_size = RoundUp(max_token_num_ * expert_topk_ * sizeof(int32_t), 256);
   kernel_workspace_size = RoundUp(

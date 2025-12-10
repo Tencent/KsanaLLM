@@ -24,7 +24,7 @@ Status MoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConf
   DISPATCH_BY_3_DTYPE(inter_data_type_, InitT, parameters, runtime_config, context, rank);
 }
 
-size_t MoeLayer::GetWorkSpaceSize() { DISPATCH_BY_3_DTYPE(inter_data_type_, GetWorkSpaceSizeT); }
+size_t MoeLayer::GetWorkspaceSize() { DISPATCH_BY_3_DTYPE(inter_data_type_, GetWorkspaceSizeT); }
 
 Status MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
   DISPATCH_BY_3_DTYPE(inter_data_type_, PreprocessT, model_config, runtime_config);
@@ -115,7 +115,7 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
 inline size_t AlignAddress(size_t size) { return (size + 255) & (~255); }
 
 template <typename T>
-size_t MoeLayer::GetWorkSpaceSizeT() {
+size_t MoeLayer::GetWorkspaceSizeT() {
   GetMoeGemmWorkspaceSize<T, T, T>(max_token_num_, expert_num_per_node_, expert_hidden_size_, expert_inter_size_,
                                    expert_topk_, tp_size_, rank_, use_lora_, max_ws_bytes_,
                                    workspace_info_.workspace_sizes);
@@ -155,7 +155,7 @@ size_t MoeLayer::GetWorkSpaceSizeT() {
   return max_ws_bytes_;
 }
 
-Status MoeLayer::SetWorkSpaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) {
+Status MoeLayer::SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) {
   workspace_buffer_ = workspace_buffer;
   scale_probabilities_size_ = max_token_num_ * expert_num_per_node_ * sizeof(float);
   src_to_dest_map_size_ = expert_topk_ * max_token_num_ * sizeof(int);
@@ -193,7 +193,7 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
     e_score_correction_bias_weight_void = input_tensors[4].GetPtr<void>();
   }
 
-  // SetWorkSpaceBuffer只保证空间足够大，不能保证后续地址不发生改变，要写死就只能在Forward中做
+  // SetWorkspaceBuffer只保证空间足够大，不能保证后续地址不发生改变，要写死就只能在Forward中做
   if (set_workspace_buffer_info_) {
     set_workspace_buffer_info_ = false;
 

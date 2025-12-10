@@ -960,6 +960,18 @@ cudaStream_t InvokeSetTorchStream(cudaStream_t& stream, int rank) {
 }
 
 template <typename T>
+size_t InvokeGetBlockGemmWorkspaceSize(int m, int k, int n) {
+  return llm_kernels::nvidia::GetBlockwiseGemmWorkspaceSize<T>(m, k, n);
+}
+
+#define GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(T) \
+  template size_t InvokeGetBlockGemmWorkspaceSize<T>(int m, int k, int n)
+GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(float);
+GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(half);
+GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(__nv_bfloat16);
+#undef GET_BLOCKWISE_GEMM_WORKSPACE_SIZE
+
+template <typename T>
 void InvokeBlockGemm(void* a, float* a_scales, void* b, float* b_scales, void* output, int m, int k, int n,
                      cudaStream_t& stream, void* cutlass_buf, size_t cutlass_buf_size) {
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BlockwiseGemmKernel<T>(a, a_scales, b, b_scales, output, m, k, n, stream,
