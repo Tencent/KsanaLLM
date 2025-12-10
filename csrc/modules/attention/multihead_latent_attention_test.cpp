@@ -4,7 +4,7 @@
 
 #include <torch/torch.h>
 
-#include <stdlib.h>
+#include <cstdlib>
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
@@ -159,11 +159,10 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {
         forwarding_context_->model_input_->multi_token_request_num,
         forwarding_context_->model_input_->multi_token_request_max_tokens,
-        forwarding_context_->model_input_->flash_input.kv_cache_block_num,
+        forwarding_context_->model_input_->context_kv_cache_block_num,
         forwarding_context_->model_input_->single_token_request_num,
         forwarding_context_->model_input_->single_token_request_max_tokens,
-        forwarding_context_->model_input_->page_single_input.kv_cache_block_num +
-            forwarding_context_->model_input_->page_dual_input.kv_cache_block_num,
+        forwarding_context_->model_input_->decode_kv_cache_block_num,
         forwarding_context_->model_input_->dp_max_forwarding_tokens,
         forwarding_context_->model_input_->total_prefix_len,
         forwarding_context_->model_input_->dp_multi_token_request_num,

@@ -252,12 +252,11 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   attn_ctx_.forward_shape.shape = {
       model_input_->multi_token_request_num,          // request num use flash_attention kernel
       model_input_->multi_token_request_max_tokens,   // max request tokens of request that use flash_attention kernel
-      model_input_->flash_input.kv_cache_block_num,   // total kv cache block num that use flash_attention kernel
+      model_input_->context_kv_cache_block_num,       // total kv cache block num that use flash_attention kernel
       model_input_->single_token_request_num,         // request num use page_attention kernel
       model_input_->single_token_request_max_tokens,  // max request tokens of request that use page_attention kernel
-      model_input_->page_single_input.kv_cache_block_num +
-          model_input_->page_dual_input.kv_cache_block_num,  // total kv cache block num that use page_attention kernel
-      model_input_->dp_max_forwarding_tokens,                // used for blocked_prefill
+      model_input_->decode_kv_cache_block_num,        // total kv cache block num that use page_attention kernel
+      model_input_->dp_max_forwarding_tokens,         // used for blocked_prefill
       model_input_->total_prefix_len,
       model_input_->dp_multi_token_request_num,
       model_input_->dp_multi_token_request_max_tokens,
@@ -268,11 +267,10 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   attn_ctx_.forward_shape.shape = {
       std::max(model_input_->multi_token_request_num, model_input_->single_token_request_num),
       std::max(model_input_->multi_token_request_max_tokens, model_input_->single_token_request_max_tokens),
-      model_input_->page_single_input.kv_cache_block_num + model_input_->page_dual_input.kv_cache_block_num +
-          model_input_->flash_input.kv_cache_block_num};
+      model_input_->context_kv_cache_block_num + model_input_->decode_kv_cache_block_num};
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
-  ((Tensor)attn_ctx_.flag_tensor).GetPtr<bool>()[0] = model_input_->use_cache;
+  attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = model_input_->use_cache;
 }
 
 void ForwardingContext::UpdateAfterForward(std::vector<ForwardRequest>& forward_reqs) {

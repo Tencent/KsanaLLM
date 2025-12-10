@@ -279,7 +279,7 @@ void ModelPerformanceRunner::InitInferRequests(const PerfProfileConfig& profile_
         infer_req->input_tokens = input_ids_map_[req_id];
         std::generate(infer_req->input_tokens.begin(), infer_req->input_tokens.end(), [&]() { return dis(gen); });
 
-        if (req_info.forwarding_token_num <= decode_token_num_threshold_) {
+        if (req_info.forwarding_token_num <= GetDecodeTokenNumThreshold()) {
           // Decode request (forwarding_token_num <= threshold)
           infer_req->infer_stage = InferStage::STATE_DECODE;
         } else {

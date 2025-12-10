@@ -198,7 +198,7 @@ class ForwardRequestBuilderForTest {
     // alloc kv cache
     infer_req->kv_cache_blocks.resize(tensor_para_size_);
     int use_block_num = (input_ids.size() + block_token_num_ - 1) / block_token_num_;
-    for (int rank = 0; rank < tensor_para_size_; ++rank) {
+    for (size_t rank = 0; rank < tensor_para_size_; ++rank) {
       // Alloc block without sharing
       // TODO(robertyuan): support prefix caching
       KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
@@ -217,7 +217,7 @@ class ForwardRequestBuilderForTest {
     for (const auto& pair : infer_reqs_) {
       auto& infer_req = pair.second;
       // release blocks
-      for (int rank = 0; rank < tensor_para_size_; ++rank) {
+      for (size_t rank = 0; rank < tensor_para_size_; ++rank) {
         std::vector<int> block_ids;
         SetDevice(rank);
         KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()

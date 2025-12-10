@@ -14,8 +14,8 @@
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #endif
 #include "models/base/model_input.h"
-#include "utils/singleton.h"
 #include "tests/test.h"
+#include "utils/singleton.h"
 
 namespace py = pybind11;
 
@@ -55,6 +55,7 @@ class ModelInputTest : public testing::Test {
     env->GetRuntimeConfig(runtime_config);
 
     // Initialize the model input object.
+    model_config.use_mla = true;
     model_input = std::make_unique<ModelInput>(model_config, runtime_config, rank, context);
 
     // Initialize the random seed with 0.
@@ -267,42 +268,47 @@ TEST_F(ModelInputTest, PrepareUseCacheTest) {
 
 #ifdef ENABLE_CUDA
 TEST_F(ModelInputTest, PrepareFlashMlaTest) {
-  // 测试用例1: 当model_config_.mla_config.kv_lora_rank为0时，PrepareFlashMla应该直接返回
-  model_input->model_config_.mla_config.kv_lora_rank = 0;
+  model_input->page_inputs.clear();
+  auto& page_input = model_input->page_inputs.emplace_back();
+  page_input.q_seq_len = 1;
+  // Init shared_tensors in page_input
+  page_input.input_length = model_input->input_length;
+  model_input->num_splits.shape = {0};
+
+  // 测试用例1: 当model_config_.use_mla为false时，PrepareFlashMla应该直接返回
+  model_input->model_config_.use_mla = false;
   model_input->single_token_request_num = 5;
-  model_input->PrepareFlashMla(model_input->page_single_input);
+  model_input->PrepareFlashMla(page_input);
   // 由于方法直接返回，没有明确的状态变化可以验证，这里我们只是确保方法不会崩溃
 
-  // 测试用例2: 当single_token_request_num为0时，PrepareFlashMla应该直接返回
-  model_input->model_config_.mla_config.kv_lora_rank = 10;
-  model_input->single_token_request_num = 0;
-  model_input->PrepareFlashMla(model_input->page_single_input);
+  // 测试用例2: 当page_input.dp_reqs为空时，PrepareFlashMla应该直接返回
+  model_input->model_config_.use_mla = true;
+  model_input->PrepareFlashMla(page_input);
   // 同样，这里我们只是确保方法不会崩溃
 
   // 测试用例3: 当所有条件满足时，PrepareFlashMla应该执行相应操作
   // 准备测试数据
-  model_input->model_config_.mla_config.kv_lora_rank = 512;
-  model_input->single_token_request_num = 4;
+  model_input->model_config_.use_mla = true;
   model_input->model_config_.head_num = 16;
   model_input->runtime_config_.parallel_basic_config.tensor_parallel_size = 1;
+  page_input.dp_reqs.resize(4);
 
   // 创建输入长度张量
   std::vector<int> input_lengths = {0, 20, 30, 40, 50};
-  MemcpyAsync(model_input->page_single_input.input_length.GetPtr<void>(), input_lengths.data(),
-              input_lengths.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE,
-              model_input->context_->device->GetH2DStream());
+  MemcpyAsync(page_input.input_length.GetPtr<void>(), input_lengths.data(), input_lengths.size() * sizeof(int),
+              MEMCPY_HOST_TO_DEVICE, model_input->context_->device->GetH2DStream());
 
   // 执行PrepareFlashMla
-  model_input->PrepareFlashMla(model_input->page_single_input);
+  model_input->PrepareFlashMla(page_input);
 
   // 从GPU复制数据回CPU并打印
   llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
-  GetNumSmParts(flash_mla_workspace_map, 16, 1, 0, 0);
+  llm_kernels::nvidia::GetNumSmParts(flash_mla_workspace_map, 16, 1, 0);
   if (flash_mla_workspace_map.num_sm_parts > 1) {
     int num_splits_cpu;
 
-    MemcpyAsync(&num_splits_cpu, model_input->page_single_input.num_splits.GetPtr<void>(), sizeof(int),
-                MEMCPY_DEVICE_TO_HOST, model_input->context_->device->GetH2DStream());
+    MemcpyAsync(&num_splits_cpu, page_input.num_splits.GetPtr<void>(), sizeof(int), MEMCPY_DEVICE_TO_HOST,
+                model_input->context_->device->GetH2DStream());
 
     // 同步流以确保复制完成
     StreamSynchronize(model_input->context_->device->GetH2DStream());

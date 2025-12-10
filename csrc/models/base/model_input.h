@@ -54,9 +54,13 @@ class ModelInput {
   size_t batch_size = 0;
   size_t dp_batch_size = 0;
 
-  // The multi-token forwarding request total sequence length.
-  size_t multi_token_request_total_seq_len = 0;
-  size_t dp_multi_token_request_total_seq_len = 0;
+  // Number of dp tokens in context/decode phase
+  size_t dp_context_tokens = 0;
+  size_t dp_decode_tokens = 0;
+
+  // Number of kv cache blocks in context/decode phase
+  size_t context_kv_cache_block_num = 0;
+  size_t decode_kv_cache_block_num = 0;
 
   // Number of requests who are forwarding multi-tokens in this step.
   size_t multi_token_request_num = 0;
@@ -181,6 +185,8 @@ class ModelInput {
   std::vector<void*> kv_cache_ptrs;
   Tensor kv_cache_ptrs_tensor;
 #endif
+  // Record the number of kv cache blocks and the addresses of kv cache lists for each layer
+  Tensor layer_kv_cache_ptr;  // host tensor
 
   size_t dp_max_forwarding_tokens = 0;
 
@@ -215,50 +221,62 @@ class ModelInput {
   // for nextn layer(MTP), record each req's first token index in hidden output
   std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
 
+  // `layer_kv_cache_ptr` only needs to be initialized once
+  bool layer_kv_cache_ptr_initialized_ = false;
+
+  // Tensors shared by all input_infos
+  Tensor input_length;  // only for page, forwarding_tokens.size()
+  Tensor kv_list;
+  Tensor kv_cache_offset;
+  Tensor rotary_embedding_pos;
+  Tensor rotary_embedding_mask;
+  Tensor block_table;
+  std::vector<Tensor> tile_scheduler_metadatas;  // only for flash mla of page
+  Tensor num_splits;                             // only for flash mla of page
+
  public:
   struct input_info {
     input_info() = default;
+    input_info(input_info&&) = default;
+    input_info& operator=(input_info&&) = default;
     // Disable the time-consuming copy
     input_info(const input_info&) = delete;
     input_info& operator=(const input_info&) = delete;
 
-    std::vector<ForwardRequest*> reqs;
     std::vector<ForwardRequest*> dp_reqs;
 
-    Tensor input_length;  // only for page, forwarding_tokens.size()
+    // Tensors in input_info are views of the above shared tensors
+    // Their shape is used to locate the offset of each input_info in the shared tensors
+    Tensor input_length;
     Tensor kv_list;
     Tensor kv_cache_offset;
     Tensor rotary_embedding_pos;
     Tensor rotary_embedding_mask;
-    Tensor layer_kv_cache_ptr;  // host
     Tensor block_table;
     Tensor tile_scheduler_metadata;
     Tensor num_splits;
 
+    size_t q_seq_len = 0;
     size_t total_dp_input_ids_len = 0;
-    size_t kv_cache_block_num = 0;
 
     void Reset() {
-      reqs.clear();
       dp_reqs.clear();
+      q_seq_len = 0;
       total_dp_input_ids_len = 0;
-      kv_cache_block_num = 0;
     }
   };
 
-  input_info flash_input;        // input_ids length is non-specialized, use flash attention
-  input_info page_single_input;  // input_ids length is 1, use page attention
-  input_info page_dual_input;    // input_ids length is 2, use page attention
+  input_info flash_input;               // input_ids length is non-specialized, use flash attention
+  std::vector<input_info> page_inputs;  // input_ids length is fixed (`[1, decode_token_num_threshold]`), use page
+                                        // attention, maintain only `page_input` with non-empty `dp_reqs`
 
-  // Divide the forward requests into three categories: flash, page_single, page_dual
+  // Divide the forward requests into two categories: flash, page (with different lengths)
   void PrepareInputInfo(const std::vector<ForwardRequest>& forward_reqs);
   // Prepare information related to tokens of the current batch of requests
   void PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs);
 
   void PreparePrefill();
-  void PrepareDualDecode();
-  void PrepareSingleDecode();
-  void PrepareMetadata();
+  void PrepareDecode();
 
   // Determine whether to use cache for the current batch of multi token requests
   void PrepareUseCache(input_info& input);

@@ -76,7 +76,7 @@ FlashMlaAttention::FlashMlaAttention(const size_t layer_idx, bool is_neox, const
 }
 
 Status FlashMlaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
-                                  std::shared_ptr<ModelInput>& model_input, std::vector<Tensor>& workspace_buffer,
+                                  const std::shared_ptr<ModelInput>& model_input, std::vector<Tensor>& workspace_buffer,
                                   const AttentionForwardContext& attn_ctx, Tensor& q_nope_rope_tensor,
                                   Tensor& kv_buffer_tensor, Tensor& k_rope_buffer_tensor,
                                   Tensor& prefix_kv_buffer_tensor, std::vector<Tensor>& output_tensors) {
@@ -98,7 +98,7 @@ Status FlashMlaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                                            model_input->dp_src_flexible_token_idx_tensor,
                                                            model_input->dp_flexible_offset_uint64_tensor,
                                                            attn_ctx.forward_shape,
-                                                           model_input->flash_input.layer_kv_cache_ptr,
+                                                           model_input->layer_kv_cache_ptr,
                                                            model_input->flash_input.block_table,
                                                            q_nope_rope_tensor,
                                                            kv_buffer_tensor,

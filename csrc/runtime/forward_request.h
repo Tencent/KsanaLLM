@@ -16,9 +16,8 @@ namespace ksana_llm {
 
 // The classified types of forward requests
 enum class ForwardRequestType : uint8_t {
-  kFlash = 0,       // arbitrary input length, use flash attention
-  kPageSingle = 1,  // input length of 1, use paged attention
-  kPageDual = 2,    // input length of 2, use paged attention
+  kFlash = 0,  // variable input length, use flash attention
+  kPage = 1,   // fixed input length (`[1, decode_token_num_threshold]`), use paged attention
 };
 
 // The information used for forward.
@@ -150,12 +149,17 @@ struct ForwardRequest {
   std::vector<std::vector<int32_t>> atb_kv_cache_base_blk_ids;
 #endif
 
-  // Get the request type, flash for prefill, page_single/page_dual for decode
+  // Actual input length during model forward pass, excluding cached length
+  size_t GetInputIdsLength() const {
+    // Due to flexible cache, during context phase, `prefix_cache_len` of this forward request is increased by
+    // `flexible_cache_len`, potentially exceed `kv_cached_token_num`; so the maximum of the two is taken here
+    return forwarding_tokens->size() - std::max(kv_cached_token_num, prefix_cache_len);
+  }
+
+  // Get the request type, flash for prefill, page for decode
   ForwardRequestType GetType() const {
-    if (const size_t input_ids_len = forwarding_tokens->size() - kv_cached_token_num; input_ids_len == 1) {
-      return ForwardRequestType::kPageSingle;
-    } else if (input_ids_len == 2 && kv_cached_token_num > 0 && input_ids_len <= GetDecodeTokenNumThreshold()) {
-      return ForwardRequestType::kPageDual;
+    if (GetInputIdsLength() <= GetDecodeTokenNumThreshold() && kv_cached_token_num > 0) {
+      return ForwardRequestType::kPage;
     } else {
       return ForwardRequestType::kFlash;
     }

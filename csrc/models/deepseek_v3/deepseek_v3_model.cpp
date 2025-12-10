@@ -104,13 +104,11 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
 
   const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
   const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
-  const size_t dp_context_tokens = forwarding_context.GetModelInput()->flash_input.total_dp_input_ids_len;
-  const size_t dp_decode_tokens = forwarding_context.GetModelInput()->page_single_input.total_dp_input_ids_len +
-                                  forwarding_context.GetModelInput()->page_dual_input.total_dp_input_ids_len;
-  size_t dp_token_size = dp_context_tokens + dp_decode_tokens;
+  const size_t dp_context_tokens = forwarding_context.GetModelInput()->dp_context_tokens;
+  const size_t dp_decode_tokens = forwarding_context.GetModelInput()->dp_decode_tokens;
+  const size_t dp_token_size = std::max(dp_context_tokens + dp_decode_tokens, 1ul);
   const size_t dp_bytes_offset = dp_token_offset * token_hidden_stat_bytes;
   const size_t dp_bytes = dp_token_size * token_hidden_stat_bytes;
-  dp_token_size = dp_token_size > 0 ? dp_token_size : 1;
   KLLM_LOG_DEBUG << fmt::format(
       "rank: {}, dp_group_id: {}, dp_token_offset: {}, dp_context_tokens: {}, dp_decode_tokens: {}, dp_token_size: {}, "
       "dp_bytes_offset: {}, dp_bytes: {}",
@@ -351,10 +349,8 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
     const size_t token_hidden_stat_bytes = residual_buffer[0].GetTotalBytes() / org_token_size;
     const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
     const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
-    const size_t dp_context_tokens = forwarding_context.GetModelInput()->flash_input.total_dp_input_ids_len;
-    const size_t dp_decode_tokens = forwarding_context.GetModelInput()->page_single_input.total_dp_input_ids_len +
-                                    forwarding_context.GetModelInput()->page_dual_input.total_dp_input_ids_len;
-    size_t dp_token_size = dp_context_tokens + dp_decode_tokens;
+    const size_t dp_token_size =
+        forwarding_context.GetModelInput()->dp_context_tokens + forwarding_context.GetModelInput()->dp_decode_tokens;
 
     if (dp_token_offset > 0) {
       MemsetAsync(residual_buffer[0].GetPtr<void>(), 0, dp_token_offset * token_hidden_stat_bytes,

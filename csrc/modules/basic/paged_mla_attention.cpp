@@ -71,7 +71,8 @@ PagedMlaAttention::PagedMlaAttention(const size_t layer_idx, bool is_neox, const
       creation_context.base_weight->GetModelWeights(fmt::format("model.layers.{}.self_attn.w_uv.weight", layer_idx));
 }
 
-Status PagedMlaAttention::Forward(std::vector<Tensor>& output_tensor, const ModelInput::input_info& page_input,
+Status PagedMlaAttention::Forward(std::vector<Tensor>& output_tensor, const std::shared_ptr<ModelInput>& model_input,
+                                  const ModelInput::input_info& page_input,
                                   std::vector<Tensor>& hidden_buffer_tensors_1, const AttentionForwardContext& attn_ctx,
                                   Tensor& workspace_buffer, Tensor& decode_q_buffer_tensor,
                                   Tensor& q_rope_buffer_tensor, Tensor& kv_buffer_tensor,
@@ -82,7 +83,7 @@ Status PagedMlaAttention::Forward(std::vector<Tensor>& output_tensor, const Mode
        page_input.rotary_embedding_pos, page_input.rotary_embedding_mask, workspace_buffer, /* workspace */
        query_layernorm_weight,                                                              /* for use_qk_norm */
        key_layernorm_weight,                                                                /* for use_qk_norm */
-       page_input.layer_kv_cache_ptr, page_input.block_table, decode_q_buffer_tensor, q_rope_buffer_tensor,
+       model_input->layer_kv_cache_ptr, page_input.block_table, decode_q_buffer_tensor, q_rope_buffer_tensor,
        kv_buffer_tensor, k_rope_buffer_tensor, attn_o_proj_weight_, page_input.tile_scheduler_metadata,
        page_input.num_splits, attn_w_uv_weight_},
       output_tensor));

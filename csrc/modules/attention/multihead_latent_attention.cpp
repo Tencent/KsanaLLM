@@ -151,9 +151,8 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
   // When disable attention dp, `dp_token_offset = 0, dp_context_tokens + dp_decode_tokens = total_tokens`
   const size_t dp_group_id = forwarding_context.GetModelInput()->attn_dp_group_id_;
   const int dp_token_offset = forwarding_context.GetModelInput()->attn_dp_group_offsets_[dp_group_id];
-  const size_t dp_context_tokens = forwarding_context.GetModelInput()->flash_input.total_dp_input_ids_len;
-  const size_t dp_decode_tokens = forwarding_context.GetModelInput()->page_single_input.total_dp_input_ids_len +
-                                  forwarding_context.GetModelInput()->page_dual_input.total_dp_input_ids_len;
+  const size_t dp_context_tokens = forwarding_context.GetModelInput()->dp_context_tokens;
+  const size_t dp_decode_tokens = forwarding_context.GetModelInput()->dp_decode_tokens;
   const size_t dp_total_tokens = dp_context_tokens + dp_decode_tokens;
   KLLM_LOG_DEBUG << fmt::format(
       "rank: {}, dp_group_id: {}, dp_token_offset: {}, dp_context_tokens: {}, dp_decode_tokens: {}", rank, dp_group_id,
@@ -401,29 +400,27 @@ Status MultiHeadLatentAttention::PagedAttentionForward(std::vector<Tensor>& outp
                                                        ForwardingContext& forwarding_context) {
   PROFILE_EVENT_SCOPE(PagedAttentionForward, "PagedAttentionForward", forwarding_context.GetCurrentRank());
   {
-    // Process page_dual and page_single sequentially
-    // Page_dual is placed before page_single, since requests are sorted by token_num in descending order
+    // Process each page_input sequentially
+    // Page_inputs are ordered by token_num in descending order, align with the order of forward requests
     size_t skip_tokens = 0;
-    for (const auto page_input : {&forwarding_context.GetModelInput()->page_dual_input,
-                                  &forwarding_context.GetModelInput()->page_single_input}) {
-      if (const size_t current_tokens = page_input->total_dp_input_ids_len; current_tokens > 0) {
-        // Offset tensors by `skip_tokens`
-        Tensor current_decode_q_buffer_tensor = decode_q_buffer_tensor.GetView(
-            {current_tokens, decode_q_buffer_tensor.shape[1]}, skip_tokens * decode_q_buffer_tensor.shape[1]);
-        Tensor current_q_rope_buffer_tensor = q_rope_buffer_tensor.GetView(
-            {current_tokens, q_rope_buffer_tensor.shape[1]}, skip_tokens * q_rope_buffer_tensor.shape[1]);
-        std::vector<Tensor> current_output_tensors = {output_tensors[0].GetView(
-            {current_tokens, output_tensors[0].shape[1]}, skip_tokens * output_tensors[0].shape[1])};
-        Tensor current_kv_buffer_tensor = kv_buffer_tensor.GetView({current_tokens, kv_buffer_tensor.shape[1]},
-                                                                   skip_tokens * kv_buffer_tensor.shape[1]);
-        Tensor current_k_rope_buffer_tensor = k_rope_buffer_tensor.GetView(
-            {current_tokens, k_rope_buffer_tensor.shape[1]}, skip_tokens * k_rope_buffer_tensor.shape[1]);
-        STATUS_CHECK_RETURN(paged_mla_attention_layers_->Forward(
-            current_output_tensors, *page_input, hidden_buffer_tensors_1,
-            forwarding_context.GetAttentionForwardContext(), workspace_buffer[0], current_decode_q_buffer_tensor,
-            current_q_rope_buffer_tensor, current_kv_buffer_tensor, current_k_rope_buffer_tensor));
-        skip_tokens += current_tokens;
-      }
+    for (const auto& page_input : forwarding_context.GetModelInput()->page_inputs) {
+      const size_t current_tokens = page_input.total_dp_input_ids_len;
+      // Offset tensors by `skip_tokens`
+      Tensor current_decode_q_buffer_tensor = decode_q_buffer_tensor.GetView(
+          {current_tokens, decode_q_buffer_tensor.shape[1]}, skip_tokens * decode_q_buffer_tensor.shape[1]);
+      Tensor current_q_rope_buffer_tensor = q_rope_buffer_tensor.GetView(
+          {current_tokens, q_rope_buffer_tensor.shape[1]}, skip_tokens * q_rope_buffer_tensor.shape[1]);
+      std::vector<Tensor> current_output_tensors = {output_tensors[0].GetView(
+          {current_tokens, output_tensors[0].shape[1]}, skip_tokens * output_tensors[0].shape[1])};
+      Tensor current_kv_buffer_tensor = kv_buffer_tensor.GetView({current_tokens, kv_buffer_tensor.shape[1]},
+                                                                 skip_tokens * kv_buffer_tensor.shape[1]);
+      Tensor current_k_rope_buffer_tensor = k_rope_buffer_tensor.GetView(
+          {current_tokens, k_rope_buffer_tensor.shape[1]}, skip_tokens * k_rope_buffer_tensor.shape[1]);
+      STATUS_CHECK_RETURN(paged_mla_attention_layers_->Forward(
+          current_output_tensors, forwarding_context.GetModelInput(), page_input, hidden_buffer_tensors_1,
+          forwarding_context.GetAttentionForwardContext(), workspace_buffer[0], current_decode_q_buffer_tensor,
+          current_q_rope_buffer_tensor, current_kv_buffer_tensor, current_k_rope_buffer_tensor));
+      skip_tokens += current_tokens;
     }
   }
   return Status();
