@@ -427,6 +427,8 @@ class ScheduleConfigParser {
     runtime_config_.attn_backend_config = attn_backend_config;
   }
 
+  void GetKvCacheType(DataType &kv_dtype) { kv_dtype = runtime_config_.attn_backend_config.kv_cache_dtype; }
+
   Status GetExpertParallelConfig(ExpertParallelConfig &expert_parallel_config) const {
     expert_parallel_config = expert_parallel_config_;
     return Status();

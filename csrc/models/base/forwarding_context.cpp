@@ -6,9 +6,13 @@
 
 #include "utils/singleton.h"
 
+#ifdef ENABLE_CUDA
+#  include "kernels/nvidia/flash_attn_cpp_wrapper.h"
+#endif
+
 namespace ksana_llm {
 
-void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_token_num) {
+void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_token_num, const DataType& weight_type) {
   auto env = Singleton<Environment>::GetInstance();
   const size_t tensor_para_size = runtime_config.parallel_basic_config.tensor_parallel_size;
   const size_t head_num = model_config.head_num;
@@ -43,6 +47,8 @@ void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_toke
   size_t max_dim = std::max(std::max(qkv_head_num * size_per_head, hidden_units), inter_size_per_tp * 2);
   size_t shared_buffer_unit_size = std::max(inter_size_per_tp, hidden_units * 2);
 
+  DataType kv_cache_dtype;
+  env->GetKvCacheType(kv_cache_dtype);
   size_t mla_hidden_buffer_size = 0;
   if (model_config.use_mla) {
     size_t mla_max_dim = max_dim;
@@ -57,6 +63,22 @@ void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_toke
     // TODO(rockcao, lijiajieli, qiannanzhou): mla_flash_attn_size is too large, need to be optimized.
     size_t mla_flash_attn_size =
         std::max((qk_nope_head_dim * 2 + qk_rope_head_dim * 1), (v_head_dim + qk_nope_head_dim + qk_rope_head_dim * 3));
+    // For fp8_e4m3 kv cache and FA3 inference, reserve buffer for quantized qkv tensors and scale tensors
+    // hidden_buffer layout: [output] [k_ptr] [quant_k_ptr] [k_descale] [v_descale]
+    // shared_buffer layout: [v_ptr] [quant_v_ptr] [quant_q_ptr]
+    size_t scale_buffer_size = 0;
+#ifdef ENABLE_CUDA
+    if (kv_cache_dtype == TYPE_FP8_E4M3 && IsUsingFA3()) {
+      scale_buffer_size = 2 * (sizeof(float) / GetTypeSize(weight_type));
+      const size_t byte_ratio = GetTypeSize(weight_type) / GetTypeSize(kv_cache_dtype);
+      mla_flash_attn_size =
+          std::max(mla_flash_attn_size, (qk_nope_head_dim * 2 + qk_rope_head_dim * 1 +
+                                         (qk_nope_head_dim + qk_rope_head_dim) / byte_ratio + scale_buffer_size));
+      shared_buffer_unit_size =
+          std::max(shared_buffer_unit_size,
+                   head_num_per_tp * (v_head_dim + (v_head_dim + qk_nope_head_dim + qk_rope_head_dim) / byte_ratio));
+    }
+#endif
     mla_max_dim = std::max(mla_max_dim, head_num_per_tp * mla_flash_attn_size);
 
     // For buffer reuse of MlaPageAtten, see MlaPagedAttention for details.
@@ -113,11 +135,11 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, int rank, const M
   this->use_mtp = use_mtp;
   this->model_config = model_config;
   this->runtime_config = runtime_config;
-  CalculateBuffersShape(runtime_config.max_batch_size, runtime_config.max_step_token_num);
+  const DataType weight_type = model_config.weight_data_type;
+  CalculateBuffersShape(runtime_config.max_batch_size, runtime_config.max_step_token_num, weight_type);
 
   Stream* stream = &(context->device->GetMemoryManageStream());
 
-  const DataType weight_type = model_config.weight_data_type;
   // NOTE(karlluo): all create tensor used dynamic memory pool
   hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", buffers_shape_map["hidden_buffer_0"], weight_type,
                                                    ksana_llm::LOCATION_DEVICE);

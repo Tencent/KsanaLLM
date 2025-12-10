@@ -200,6 +200,7 @@ GET_TORCH_DATA_TYPE(int32_t, torch::kInt32);
 GET_TORCH_DATA_TYPE(float, torch::kFloat32);
 GET_TORCH_DATA_TYPE(half, torch::kFloat16);
 GET_TORCH_DATA_TYPE(__nv_bfloat16, torch::kBFloat16);
+GET_TORCH_DATA_TYPE(uint8_t, torch::kUInt8);
 #undef GET_TORCH_DATA_TYPE
 
 DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type) {

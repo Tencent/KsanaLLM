@@ -195,10 +195,14 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     }
     std::vector<float> output;
     if (is_multi_token_forward) {
-      output = {-1977, 2088, -3386, 772.5, 125.75, -575.5};
+      if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_E4M3) {
+        output = {-1984, 2096, -3392, 784, 117.5, -564};
+      } else {
+        output = {-1977, 2088, -3386, 772.5, 125.75, -575.5};
+      }
     } else {
       if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_E4M3) {
-        output = {550, 936.5, 365.75, -46.7188, -75.625, -563.5};
+        output = {548, 940, 362, -45.75, -75.5, -564};
       } else {
         output = {559.5, 935.5, 366.25, -55.0312, -76.1875, -564};
       }
@@ -457,13 +461,19 @@ TEST_F(MlaTest, ForwardWithFlashMlaKvFP8Test) {
     GTEST_SKIP_("Test requires FA3 support or Hopper architecture (SM >= 9.0)");
     return;
   }
-  // fp16 forward
+  // bf16 forward, FA3 only supports BF16 output for FP8 input
   model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
+  model_config.weight_data_type = TYPE_BF16;
   runtime_config.inter_data_type = model_config.weight_data_type;
   model_config.quant_config.method = QUANT_NONE;
   runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
-  std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
-  TestMlaForward<float16>();
+  std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
+  TestMlaForward<bfloat16>();
+
+  // test kv scales, FA3 requires special scale input
+  model_config.k_scales[0] = 0.5f;
+  model_config.v_scales[0] = 0.5f;
+  std::cout << "Test TYPE_BF16 weight_data_type forward with kv scales." << std::endl;
+  TestMlaForward<bfloat16>();
   return;
 }

@@ -411,6 +411,12 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, ModelC
   }
 
   InitConnectorConfig(yaml_reader);
+  // TODO(zhongzhicao): Support PD + prefix cache + split fuse.
+  if (connector_config_.group_role != GroupRole::NONE && cache_manager_config_.enable_prefix_caching &&
+      batch_scheduler_config_.split_fuse_token_num != 0) {
+    KLLM_LOG_WARNING << "Split-fuse is not supported for PD separation, setting split_fuse_token_num to 0.";
+    batch_scheduler_config_.split_fuse_token_num = 0;
+  }
   return Status();
 }
 
@@ -418,15 +424,17 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
                                          std::string &kv_cache_dtype_str) {
   DataType kv_cache_dtype = model_config.weight_data_type;
 
-  if (runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv && IsPrefixCachingEnabled()) {
+  bool is_deepseek_model = (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2");
+  if (!is_deepseek_model && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
+      IsPrefixCachingEnabled()) {
     if (kv_cache_dtype_str == "fp8_e5m2" || kv_cache_dtype_str == "fp8_e4m3") {
       KLLM_THROW("FlashAttention not support fp8 kv cache");
     }
   } else {
     if (kv_cache_dtype_str == "fp8_e5m2") {
 #ifdef ENABLE_CUDA
-      if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
-        KLLM_LOG_WARNING << "Flash MLA not support fp8_e5m2 KV Cache. Please use fp8_e4m3.";
+      if (is_deepseek_model || model_config.type == "kimi_k2") {
+        KLLM_LOG_WARNING << "MLA not support fp8_e5m2 kv cache. Please use fp8_e4m3.";
       }
 #endif
       kv_cache_dtype = TYPE_FP8_E5M2;
@@ -456,8 +464,8 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
   runtime_config_.attn_backend_config.kv_cache_dtype = block_manager_config_.device_allocator_config.kv_cache_dtype;
 }
 
-void ScheduleConfigParser::InitConnectorConfig(
-    YamlReader &yaml_reader) {  // Parse connector role first to check if we should continue parsing
+void ScheduleConfigParser::InitConnectorConfig(YamlReader &yaml_reader) {
+  // Parse connector role first to check if we should continue parsing
   std::string role_str =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.connector.group_role", "none");
 

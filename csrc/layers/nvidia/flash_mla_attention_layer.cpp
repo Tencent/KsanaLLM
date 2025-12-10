@@ -68,6 +68,10 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
                           int64_t kv_cache_block_num, int max_blocks_per_seq, int max_forwarding_tokens,
                           int total_prefix_tokens, void* seqlens_without_prefix_ptr,
                           void* seqlens_without_prefix_int32_ptr, void* prefix_kv_buffer, QuantMode mm_quant_mode) {
+  if (alibi_slopes.has_value()) {
+    KLLM_THROW("Flash attention 3 不支持 alibi_slopes");
+  }
+
   if (rotary_embedding_cuda.has_value()) {
     rotary_embedding_cuda->SetInput(
         reinterpret_cast<int64_t*>(rotary_embedding_pos), reinterpret_cast<int64_t*>(rotary_embedding_mask),
@@ -91,23 +95,40 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
   void* k_rope_buffer = k_pe_ptr;
   if (total_prefix_tokens > 0) {
     latent_buffer = prefix_kv_buffer;
-    k_rope_buffer = prefix_kv_buffer + total_tokens * kv_lora_rank * sizeof(CACHE_T);
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaGetFromCompressedCache<SCALAR_T, CACHE_T, KV_DTYPE>(
-        k_rope_buffer, latent_buffer, k_list, total_tokens, reinterpret_cast<size_t*>(seqlens_with_prefix_ptr),
-        reinterpret_cast<int*>(block_offsets), block_size, qk_rope_head_dim, kv_lora_rank, stream));
+    k_rope_buffer = prefix_kv_buffer + total_tokens * kv_lora_rank * sizeof(SCALAR_T);
+    if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kAuto) {
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaGetFromCompressedCache<SCALAR_T, CACHE_T, KV_DTYPE>(
+          k_rope_buffer, latent_buffer, k_list, total_tokens, reinterpret_cast<size_t*>(seqlens_with_prefix_ptr),
+          reinterpret_cast<int*>(block_offsets), block_size, qk_rope_head_dim, kv_lora_rank, stream));
+    } else {
+      // If prefix length > 0, we holds a new buffer to store total kv (include prefix and new).
+      // For fp8 kv cache, we dequantize the prefix part from cache block, and copy the new part from existing buffer.
+      // Dequantize and copy the prefix part from cache block.
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaFlashPrefixKVReverseCacheCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
+          reinterpret_cast<SCALAR_T*>(k_rope_buffer), reinterpret_cast<SCALAR_T*>(latent_buffer), k_list,
+          reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(seqlens_with_prefix_ptr),
+          reinterpret_cast<int*>(block_offsets), block_size, total_tokens, qk_rope_head_dim, kv_lora_rank, k_scale,
+          v_scale, stream));
+      // Copy the new (without prefix) part from existing buffer to avoid loss of percision.
+      CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::MlaFlashWithoutPrefixKVCopy<SCALAR_T, CACHE_T, KV_DTYPE>(
+          reinterpret_cast<SCALAR_T*>(k_rope_buffer), reinterpret_cast<SCALAR_T*>(latent_buffer),
+          reinterpret_cast<SCALAR_T*>(k_pe_ptr), reinterpret_cast<SCALAR_T*>(compressed_kv_ptr),
+          reinterpret_cast<size_t*>(prefix_offsets), reinterpret_cast<size_t*>(seqlens_without_prefix_ptr),
+          total_q_tokens, qk_rope_head_dim, kv_lora_rank, stream));
+    }
   }
 
-  constexpr size_t kValueSize = sizeof(SCALAR_T);
-  const size_t k_nope_size = total_tokens * num_heads * qk_nope_head_dim * kValueSize;
-  const size_t v_size = total_tokens * num_heads * v_head_dim * kValueSize;
+  constexpr size_t kScalarSize = sizeof(SCALAR_T);
+  const size_t k_nope_size = total_tokens * num_heads * qk_nope_head_dim * kScalarSize;
+  const size_t v_size = total_tokens * num_heads * v_head_dim * kScalarSize;
 
   // WARNING: output_buffer & mla_workspace size verification is not checked. validation must be added in future.​
   // output_buffer layout: [k_nope] [k_nope+k_rope]
   void* const k_nope_ptr = output_buffer;
-  void* const k_ptr = output_buffer + k_nope_size;
+  void* k_ptr = output_buffer + k_nope_size;
 
   // mla_workspace layout: [value] [k_rope] [vaule_pad_part_size] [value_padded]
-  void* const v_ptr = mla_workspace;
+  void* v_ptr = mla_workspace;
   void* const k_rope_ptr = mla_workspace + v_size;
 
   // calc k_nope by latent_buffer @ kv_b_nope_proj. k_nope: [token_num, head, qk_nope_head_dim]
@@ -173,13 +194,6 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
                            reinterpret_cast<const void*>(v_head_proj_weight), v_ptr, stream, nullptr, nullptr);
   }
 
-  const auto options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
-  torch::Tensor q_tensor =
-      torch::from_blob(q_nope_rope_ptr, {total_q_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
-
-  torch::Tensor k_tensor =
-      torch::from_blob(k_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, options);
-  torch::Tensor v_tensor = torch::from_blob(v_ptr, {total_tokens, num_heads, v_head_dim}, options);
   const size_t kv_outer_dim = total_tokens * num_heads;
   constexpr size_t inner_dim = 1;
 
@@ -188,29 +202,101 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
   Concat<SCALAR_T>(output_buffer, k_rope_ptr, qk_nope_head_dim, qk_rope_head_dim, kv_outer_dim, inner_dim, k_ptr,
                    stream);
 
-  // FA3 handles variable dimensions natively, no padding needed
-
-  // refer to github Dao-AILab/flash-attention csrc/flash_attn/flash_api.cpp#L374
-  // When the flag is set to True and the output is not nullptr, calling the function mha_varlen_fwd
-  // leads to a core dump.
-  c10::optional<at::Tensor> out_tensor =
-      torch::from_blob(output_buffer, {total_q_tokens, num_heads, v_head_dim}, options);
-  if (alibi_slopes.has_value()) {
-    KLLM_THROW("Flash attention 3 不支持 alibi_slopes");
-  }
   // Enables kContextDecodeUseFP8Cache to simulate the effect of KV cache quantization on flash attention,
   // intended for use in testing accuracy outcomes only.
   if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kAuto) {
     if (kContextDecodeUseFP8Cache) {
-      const int stride_size = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
+      const int stride_size_k = num_heads * (qk_nope_head_dim + qk_rope_head_dim);
+      const int stride_size_v = num_heads * v_head_dim;
       CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::ConvertFP8AndBack<SCALAR_T, CACHE_T, KV_DTYPE>(
-          reinterpret_cast<SCALAR_T*>(k_tensor.data_ptr()), k_tensor.size(0), k_tensor.size(1), stride_size, k_scale,
-          stream));
+          reinterpret_cast<SCALAR_T*>(k_ptr), total_tokens, num_heads, stride_size_k, k_scale, stream));
       CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::ConvertFP8AndBack<SCALAR_T, CACHE_T, KV_DTYPE>(
-          reinterpret_cast<SCALAR_T*>(v_tensor.data_ptr()), v_tensor.size(0), v_tensor.size(1), stride_size, v_scale,
-          stream));
+          reinterpret_cast<SCALAR_T*>(v_ptr), total_tokens, num_heads, stride_size_v, v_scale, stream));
     }
   }
+
+  // FA3 handles variable dimensions natively, no padding needed
+  // Initialize torch options of input and output
+  const auto output_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<SCALAR_T>());
+  auto input_options = output_options;
+
+  // Only use FP8 inference for FA3
+  // FA3 is only applicable to Hopper architecture, so it is unnecessary to check the compute capability
+  void* k_scale_ptr = nullptr;
+  void* v_scale_ptr = nullptr;
+  c10::optional<at::Tensor> k_descale = c10::nullopt;
+  c10::optional<at::Tensor> v_descale = c10::nullopt;
+  if (IsUsingFA3()) {
+    if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E5M2) {
+      KLLM_THROW("Flash Attention 3 not support fp8_e5m2 KV Cache. Please use fp8_e4m3.");
+    } else if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8E4M3) {
+      if constexpr (!std::is_same<SCALAR_T, __nv_bfloat16>::value) {
+        KLLM_THROW("Flash Attention 3 only supports BF16 output for FP8 input.");
+      }
+
+      // Quant input tensors to FP8 for E4M3 kv cache type
+      KLLM_LOG_DEBUG << "FP8 kv cache and flash attention 3 enabled, using FP8 inference, quantizing qkv tensor.";
+
+      // output_buffer layout: [output] [k_ptr] [quant_k_ptr]
+      // mla_workspace layout: [v_ptr] [quant_v_ptr] [quant_q_ptr]
+      constexpr size_t kCacheSize = sizeof(CACHE_T);
+      const size_t quant_k_offset =
+          total_tokens * num_heads * (qk_rope_head_dim + qk_nope_head_dim + v_head_dim) * kScalarSize;
+      const size_t quant_v_offset = v_size;
+      const size_t quant_q_offset = quant_v_offset + total_tokens * num_heads * v_head_dim * kCacheSize;
+
+      void* const quant_k_ptr = output_buffer + quant_k_offset;
+      void* const quant_v_ptr = mla_workspace + quant_v_offset;
+      void* const quant_q_ptr = mla_workspace + quant_q_offset;
+
+      const float q_scale = k_scale;
+      // TODO(zhongzhicao): Quantization of K tensor can be fused into Concat
+      llm_kernels::nvidia::ConvertToCacheType<SCALAR_T, CACHE_T, KV_DTYPE>(
+          /*k_src*/ reinterpret_cast<SCALAR_T*>(k_ptr), /*k_dst*/ reinterpret_cast<CACHE_T*>(quant_k_ptr), total_tokens,
+          num_heads, qk_nope_head_dim + qk_rope_head_dim, num_heads * (qk_nope_head_dim + qk_rope_head_dim), k_scale,
+          stream);
+      llm_kernels::nvidia::ConvertToCacheType<SCALAR_T, CACHE_T, KV_DTYPE>(
+          /*v_src*/ reinterpret_cast<SCALAR_T*>(v_ptr), /*v_dst*/ reinterpret_cast<CACHE_T*>(quant_v_ptr), total_tokens,
+          num_heads, v_head_dim, num_heads * v_head_dim, v_scale, stream);
+      llm_kernels::nvidia::ConvertToCacheType<SCALAR_T, CACHE_T, KV_DTYPE>(
+          /*q_src*/ reinterpret_cast<SCALAR_T*>(q_nope_rope_ptr), /*q_dst*/ reinterpret_cast<CACHE_T*>(quant_q_ptr),
+          total_q_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim,
+          num_heads * (qk_nope_head_dim + qk_rope_head_dim), q_scale, stream);
+
+      // Set inpt torch options for FP8
+      input_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(torch::kFloat8_e4m3fn);
+      k_ptr = quant_k_ptr;
+      v_ptr = quant_v_ptr;
+      q_nope_rope_ptr = quant_q_ptr;
+
+      // FA3 requires scale inputs in [batch = 1, num_heads]
+      if (k_scale != 1.0f || v_scale != 1.0f) {
+        KLLM_LOG_DEBUG << "Valid kv scale detected, preparing FA3 scale inputs.";
+        const size_t k_scale_offset =
+            quant_k_offset + total_tokens * num_heads * (qk_rope_head_dim + qk_nope_head_dim) * kCacheSize;
+        const size_t v_scale_offset = k_scale_offset + num_heads * sizeof(float);
+        k_scale_ptr = output_buffer + k_scale_offset;
+        v_scale_ptr = output_buffer + v_scale_offset;
+        llm_kernels::nvidia::InvokeFillKVScaleIntoBuffer(k_scale_ptr, v_scale_ptr, &k_scale, &v_scale, num_heads,
+                                                         stream);
+
+        const auto scale_options = torch::TensorOptions().device(torch::kCUDA, rank).dtype(GetTorchDataType<float>());
+        k_descale = torch::from_blob(k_scale_ptr, {1, num_heads}, scale_options);
+        v_descale = torch::from_blob(v_scale_ptr, {1, num_heads}, scale_options);
+      }
+    }
+  }
+
+  torch::Tensor q_tensor = torch::from_blob(
+      q_nope_rope_ptr, {total_q_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, input_options);
+  torch::Tensor k_tensor =
+      torch::from_blob(k_ptr, {total_tokens, num_heads, qk_nope_head_dim + qk_rope_head_dim}, input_options);
+  torch::Tensor v_tensor = torch::from_blob(v_ptr, {total_tokens, num_heads, v_head_dim}, input_options);
+  // refer to github Dao-AILab/flash-attention csrc/flash_attn/flash_api.cpp#L374
+  // When the flag is set to True and the output is not nullptr, calling the function mha_varlen_fwd
+  // leads to a core dump.
+  c10::optional<at::Tensor> out_tensor =
+      torch::from_blob(output_buffer, {total_q_tokens, num_heads, v_head_dim}, output_options);
 
   c10::optional<at::Tensor> block_table = c10::nullopt;
   c10::optional<at::Tensor> seqused_k = c10::nullopt;
@@ -240,6 +326,9 @@ void MlaAttenVarlenAbsorb(void* output_buffer, void* q_nope_rope_ptr, void* k_pe
     params.softcap = 0.0f;
     params.return_softmax = false;
     params.gen = c10::nullopt;
+    params.q_descale = k_descale;
+    params.k_descale = k_descale;
+    params.v_descale = v_descale;
     mha_output = InvokeMhaVarlenFwd(params);
   }
 }
