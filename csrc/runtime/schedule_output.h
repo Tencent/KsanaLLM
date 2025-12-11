@@ -114,6 +114,9 @@ struct ScheduleOutputGroup {
   }
 };
 
+// Forward declare.
+class BatchSchedulerInterface;
+
 class ScheduleOutputParser {
  public:
   // We just assume the data memory is large enough, and do not check it.
@@ -122,6 +125,12 @@ class ScheduleOutputParser {
 
   // Get the serialized byte of a ScheduleOutput object.
   static size_t GetSerializedSize(const ScheduleOutput* schedule_output);
+
+  // Set batch scheduler.
+  static void SetBatchScheduler(const std::shared_ptr<BatchSchedulerInterface> batch_scheduler);
+
+ private:
+  static std::shared_ptr<BatchSchedulerInterface> batch_scheduler_;
 };
 
 // An object pool for schedule output.
@@ -154,18 +163,15 @@ class ScheduleOutputPool {
   BlockingQueue<Packet*> serialized_recv_queue_;
 };
 
-
 struct GenerationOutputGroup {
   std::vector<std::vector<std::shared_ptr<InferRequest>>> reqs;
 
-  void Reset() {
-    reqs.clear();
-  }
+  void Reset() { reqs.clear(); }
 
-  void BuildFromScheduleOutputGroup(const ScheduleOutputGroup &schedule_output_group) {
+  void BuildFromScheduleOutputGroup(const ScheduleOutputGroup& schedule_output_group) {
     reqs.resize(schedule_output_group.outputs.size());
     for (size_t i = 0; i < schedule_output_group.outputs.size(); ++i) {
-      auto &output = schedule_output_group.outputs[i];
+      auto& output = schedule_output_group.outputs[i];
       if (output == nullptr) {
         continue;
       }
@@ -173,7 +179,6 @@ struct GenerationOutputGroup {
     }
   }
 };
-
 
 inline bool RemoveRequestFromQueue(std::vector<std::shared_ptr<InferRequest>>& req_queue,
                                    const std::shared_ptr<InferRequest>& req) {

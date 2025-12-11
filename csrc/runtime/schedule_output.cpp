@@ -3,12 +3,16 @@
 ==============================================================================*/
 #include "runtime/schedule_output.h"
 
+#include "batch_scheduler/batch_scheduler_interface.h"
 #include "distributed/packet_util.h"
 #include "ipc/core/ipc_func_serialization.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
+
+// The global batch scheduler, used to make mutex of serialization and schedule.
+std::shared_ptr<BatchSchedulerInterface> ScheduleOutputParser::batch_scheduler_ = nullptr;
 
 static Status SerializeSamplingConfig(const SamplingConfig& sampling_config, void* ptr, size_t& offset) {
   // topk
@@ -471,6 +475,10 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
   return 64 * 1024 * 1024;
 }
 
+void ScheduleOutputParser::SetBatchScheduler(const std::shared_ptr<BatchSchedulerInterface> batch_scheduler) {
+  batch_scheduler_ = batch_scheduler;
+}
+
 Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
   SerializeInit(*bytes);
 
@@ -484,11 +492,15 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   SerializePod<bool>(schedule_output->is_sampling, ptr, *bytes);
 
   // running reqs or executor running reqs.
+  // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
+  // And this will cause wrong serialized bytes.
+  batch_scheduler_->Lock();
   if (!schedule_output->running_reqs.empty()) {
     SerializeInferRequests(schedule_output->running_reqs, ptr, *bytes);
   } else if (!schedule_output->executor_running_reqs.empty()) {
     SerializeExecutorInferRequests(schedule_output->executor_running_reqs, ptr, *bytes);
   }
+  batch_scheduler_->Unlock();
 
   return Status();
 }
