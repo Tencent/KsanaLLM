@@ -128,7 +128,6 @@ class HunyuanTurboTest : public testing::Test {
     forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {233, 1203};
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
-    forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_offset = 0;
@@ -163,7 +162,7 @@ class HunyuanTurboTest : public testing::Test {
     decode_forward.cache_manager = cache_manager;
     std::vector<int> decode_ids = input_ids;
     decode_forward.forwarding_tokens = std::make_shared<std::vector<int>>(decode_ids);
-    decode_forward.infer_stage = InferStage::STATE_DECODE;
+    decode_forward.infer_stage = InferStage::kDecode;
     decode_forward.kv_cached_token_num = decode_forward.forwarding_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {forward, decode_forward};
     EXPECT_TRUE(hunyuan_turbo->Forward(schedule_id, hunyuan_turbo_weight, forward_reqs, nullptr, RunMode::kMain).OK());
@@ -226,7 +225,7 @@ class HunyuanTurboTest : public testing::Test {
     generated_tokens0.clear();
     generated_tokens1.clear();
     for (auto &forward_req : forward_reqs) {
-      forward_req.infer_stage = InferStage::STATE_DECODE;
+      forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     // Decode
@@ -254,7 +253,7 @@ class HunyuanTurboTest : public testing::Test {
 #endif
     EventRecord(start, context_->device->GetPrimaryComputeStream());
     for (auto &forward_req : multi_forward_reqs) {
-      forward_req.infer_stage = InferStage::STATE_DECODE;
+      forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {

@@ -166,7 +166,7 @@ std::vector<int> InferRequest::GetKVOccupiedDevices() {
 }
 
 void InferRequest::ResetPrefillingTokens() {
-  infer_stage = InferStage::STAGE_CONTEXT;
+  infer_stage = InferStage::kContext;
   prefilling_tokens_ = output_tokens;
   kv_cached_token_num = 0;
   step = 0;

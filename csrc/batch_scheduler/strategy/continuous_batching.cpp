@@ -352,9 +352,9 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     // TODO(robertyuan): Adjust this after kernel problem fixed.
     size_t req_token_num = not_kv_cached_token_num <= GetDecodeTokenNumThreshold() ? not_kv_cached_token_num
                                                                                    : req->GetPlanningSequenceLen();
-    //if (batch_scheduler_config_.ptp_step_num > 0) {
-      // When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
-      // TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
+    // if (batch_scheduler_config_.ptp_step_num > 0) {
+    //  When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
+    //  TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
     //  req_token_num = not_kv_cached_token_num;
     //}
 
@@ -398,7 +398,7 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     if (req->IsStopped()) {
       continue;
     }
-    req->infer_stage = InferStage::STATE_DECODE;
+    req->infer_stage = InferStage::kDecode;
     req->UpdateAfterInflightTaskFinished();
     req->ResetInflightTask();
     // clear flexible cache copy tasks after context stage is finished
@@ -759,7 +759,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
           // but don't have logits to generate next token, need to recompute the last token to generate next token
           // NOTE: this happens only when request is just received.
 
-          req->infer_stage = InferStage::STATE_DECODE;
+          req->infer_stage = InferStage::kDecode;
           planning_workload.prefill_start_offset = shared_token_num - kStepGenerateTokenNum;
           planning_workload.prefill_token_num = kStepGenerateTokenNum;
           req->SetPlanningWorkload(planning_workload);

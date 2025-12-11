@@ -21,11 +21,9 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
   for (std::shared_ptr<ExecutorInferRequest> req_ptr : reqs) {
     SamplingRequest sampling_req;
     sampling_req.req_id = req_ptr->req_id;
-    sampling_req.step = req_ptr->step;
     sampling_req.logits_custom_length = req_ptr->logits_custom_length;
     sampling_req.input_tokens = std::shared_ptr<std::vector<int>>(req_ptr, &req_ptr->input_tokens);
     sampling_req.forwarding_tokens = &(req_ptr->forwarding_tokens);
-    sampling_req.origin_tokens = &(req_ptr->forwarding_tokens);
     sampling_req.sampling_token_num = req_ptr->sampling_token_num;
     sampling_req.last_step_token_num = req_ptr->last_step_token_num;
     sampling_req.sampling_result_tokens = &(req_ptr->sampling_result_tokens);
@@ -47,7 +45,6 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
           std::max(sampling_req.sampling_config->topk, sampling_req.sampling_config->num_beams);
     }
     sampling_req.ngram_dict = &(req_ptr->ngram_dict);
-    sampling_req.model_config = &(req_ptr->model_instance->GetModelConfig());
     sampling_req.grammar_matcher = req_ptr->grammar_matcher;
     sampling_req.apply_grammar_constraint = apply_grammar_constraint;
     sampling_reqs.push_back(sampling_req);

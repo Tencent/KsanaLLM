@@ -357,9 +357,8 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   const size_t max_logits_num =
       batch_schedule_config_.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
 
-  for (size_t req_index = 0; req_index < sampling_reqs.size(); ++req_index) {
-    const auto& sampling_req = sampling_reqs[req_index];
-    SamplingConfig* sampling_config = sampling_req.sampling_config;
+  for (const auto& sampling_req : sampling_reqs) {
+    SamplingConfig* const sampling_config = sampling_req.sampling_config;
     STATUS_CHECK_RETURN(sampling_config->VerifyArgs());
     sampling_device_parameter.logits_softmax |= sampling_req.logits_custom_length > 0;
     sampling_device_parameter.do_sampling |= sampling_req.logits_custom_length == 0;

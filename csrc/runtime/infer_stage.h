@@ -5,12 +5,9 @@
 
 namespace ksana_llm {
 
-enum InferStage {
-  // The context decode stage.
-  STAGE_CONTEXT,
-
-  // The decode stage.
-  STATE_DECODE,
+enum class InferStage {
+  kContext,
+  kDecode,
 };
 
 }  // namespace ksana_llm

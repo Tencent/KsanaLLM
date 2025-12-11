@@ -3,7 +3,7 @@
 ==============================================================================*/
 #pragma once
 
-enum RequestState {
+enum class RequestState {
   kWaiting,
   kRunning,
   kSwapped,

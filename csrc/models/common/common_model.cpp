@@ -301,7 +301,7 @@ bool CommonModel::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tens
 
 std::vector<Tensor>& CommonModel::GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context) {
 #ifdef ENABLE_ACL
-  if (forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT) {
+  if (forwarding_context.GetModelInput()->infer_stage == InferStage::kContext) {
     return distributed_device_buffer_prefill_;
   } else {
 #endif
@@ -313,7 +313,7 @@ std::vector<Tensor>& CommonModel::GetHiddenUnitBufferTensors(ForwardingContext& 
 
 void CommonModel::SetHiddenUnitBufferTensors(HiddenUnitDeviceBuffer* const hidden_unit) {
 #ifdef ENABLE_ACL
-  if (forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT) {
+  if (forwarding_context.GetModelInput()->infer_stage == InferStage::kContext) {
     distributed_device_buffer_prefill_ = {hidden_unit->prefill_tensor};
   } else {
 #endif

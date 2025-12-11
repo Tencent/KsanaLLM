@@ -158,7 +158,7 @@ void ScheduleConfigParser::Reset() {
   runtime_config_ = {};
 }
 
-Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, ModelConfig &model_config) {
+Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
   // Read global setting.
   runtime_config_.parallel_basic_config.tensor_parallel_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.tensor_para_size", 0);
@@ -830,10 +830,10 @@ bool ScheduleConfigParser::IsPrefixCachingEnabled() { return cache_manager_confi
 size_t ScheduleConfigParser::GetTransferLayerChunkSize() { return batch_scheduler_config_.transfer_layer_chunk_size; }
 
 void ScheduleConfigParser::InitializeExpertParallelConfig() {
-  const char *expert_master_host = std::getenv("EXPERT_MASTER_HOST");
-  const char *expert_master_port = std::getenv("EXPERT_MASTER_PORT");
-  const char *expert_node_rank = std::getenv("EXPERT_NODE_RANK");
-  const char *use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
+  const char *const expert_master_host = std::getenv("EXPERT_MASTER_HOST");
+  const char *const expert_master_port = std::getenv("EXPERT_MASTER_PORT");
+  const char *const expert_node_rank = std::getenv("EXPERT_NODE_RANK");
+  const char *const use_tcp_data_channel = std::getenv("USE_TCP_DATA_CHANNEL");
 
   ExpertParallelConfig expert_parallel_config;
   GetExpertParallelConfig(expert_parallel_config);
@@ -860,7 +860,7 @@ void ScheduleConfigParser::InitializeExpertParallelConfig() {
                 << ", expert_master_port:" << expert_parallel_config.expert_master_port
                 << ", expert_world_size:" << expert_parallel_config.expert_world_size
                 << ", expert_para_size:" << expert_parallel_config.expert_para_size
-                << ", gloal_expert_para_size:" << expert_parallel_config.global_expert_para_size
+                << ", global_expert_para_size:" << expert_parallel_config.global_expert_para_size
                 << ", expert_node_rank:" << expert_parallel_config.expert_node_rank
                 << ", use_tcp: " << expert_parallel_config.use_tcp;
   SetExpertParallelConfig(expert_parallel_config);

@@ -26,7 +26,7 @@ struct ForwardRequest {
   size_t req_id;
 
   // The infer stage, context decode or decode.
-  InferStage infer_stage = InferStage::STAGE_CONTEXT;
+  InferStage infer_stage = InferStage::kContext;
 
   // The decode step, 0 for context decode, and then 1, 2, 3...
   int step = 0;
@@ -44,20 +44,10 @@ struct ForwardRequest {
   // Multimodal rotary position embedding offset, this points to the corresponding member in infer_request.
   int64_t* mrotary_embedding_pos_offset = nullptr;
 
-  // TODO(lijiajieli): This value can be obtained through kv_cached_token_num, but kv_cached_token_num may have errors
-  // in the prefix/flexible case and needs to be optimized.
-  size_t draft_token_num = 0;
-
   // forwarding_tokens contains tokens used in forwarding step. There are two parts:
   // 1. tokens have kv-caches, kv_cached_token_num is the number
   // 2. tokens need to be processed, their kv-caches are generated during computation
   std::shared_ptr<std::vector<int>> forwarding_tokens;
-
-  // Record the address of the infer forward token in the asynchronous process,
-  // to facilitate the quick acquisition of the generation result information after deep copy
-  std::vector<int>* origin_tokens;
-
-  bool is_deepcopy = false;
 
   // Embedding slice used to refit input embedding
   EmbeddingSlice* input_refit_embedding;

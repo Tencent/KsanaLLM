@@ -188,7 +188,7 @@ class ForwardRequestBuilderForTest {
 
     reqs_[req_id] = req;
     std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, 0);
-    infer_req->infer_stage = InferStage::STAGE_CONTEXT;  // This should be no need
+    infer_req->infer_stage = InferStage::kContext;  // This should be no need
     infer_req->cache_manager = cache_manager_;
 
     // Idealy, forward() related to these two variables.

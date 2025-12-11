@@ -262,7 +262,7 @@ class FakeTinyWeightTest : public testing::Test {
     (*forward_reqs[0].forwarding_tokens).push_back(sampling_result_tokens[0]);
     sampling_result_tokens.clear();
     for (auto &forward_req : forward_reqs) {
-      forward_req.infer_stage = InferStage::STATE_DECODE;
+      forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     size_t forwarding_token_num = forward_reqs.size();

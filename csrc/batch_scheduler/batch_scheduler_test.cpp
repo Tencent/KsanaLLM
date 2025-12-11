@@ -272,7 +272,7 @@ TEST_F(BatchSchedulerTest, CreateMockRequest) {
 
   // Verify initial state after MockRequest creation
   EXPECT_EQ(mock_req->kv_cache_blocks.size(), tp_num);
-  EXPECT_EQ(mock_req->infer_stage, InferStage::STAGE_CONTEXT);
+  EXPECT_EQ(mock_req->infer_stage, InferStage::kContext);
   EXPECT_EQ(mock_req->step, 0);
   EXPECT_EQ(mock_req->kv_cached_token_num, 0);
   EXPECT_FALSE(mock_req->finished);

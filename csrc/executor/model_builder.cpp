@@ -6,17 +6,7 @@
 
 namespace ksana_llm {
 
-#ifdef ENABLE_CUDA
-// In a CUDA environment, it's necessary to compute perfill and decode together.
-// Therefore, kGroupStageMap is required to map to a single stage for synchronized processing.
-static std::unordered_map<InferStage, InferStage> kGroupStageMap = {
-    {InferStage::STAGE_CONTEXT, InferStage::STATE_DECODE}, {InferStage::STATE_DECODE, InferStage::STATE_DECODE}};
-#else
-static std::unordered_map<InferStage, InferStage> kGroupStageMap = {
-    {InferStage::STAGE_CONTEXT, InferStage::STAGE_CONTEXT}, {InferStage::STATE_DECODE, InferStage::STATE_DECODE}};
-#endif
-
-ModelBuilder::ModelBuilder(std::shared_ptr<Context> context) { context_ = context; }
+ModelBuilder::ModelBuilder(std::shared_ptr<Context> context) : context_(context) {}
 
 void ModelBuilder::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) { model_instance_ = model_instance; }
 
@@ -25,20 +15,15 @@ void ModelBuilder::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManage
 }
 
 void ModelBuilder::BuildForwardRequests(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
-                                        std::unordered_map<InferStage, std::vector<ForwardRequest>>& grouped_reqs) {
+                                        std::vector<ForwardRequest>& forward_reqs) {
   // maybe async
   for (auto& req_ptr : reqs) {
     req_ptr->block_allocator_manager = block_allocator_manager_;
     req_ptr->model_instance = model_instance_;
     req_ptr->step += 1;
-    InferStage grouped_stage = kGroupStageMap[req_ptr->infer_stage];
-    if (grouped_reqs.find(grouped_stage) == grouped_reqs.end()) {
-      grouped_reqs[grouped_stage] = {};
-    }
 
-    ForwardRequest forward_req;
+    ForwardRequest& forward_req = forward_reqs.emplace_back();
     BuildForwardRequestFromInferRequest(forward_req, req_ptr, model_instance_->GetLayerNum());
-    grouped_reqs[grouped_stage].push_back(forward_req);
   }
 }
 
@@ -63,9 +48,7 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.logits_offset = req_ptr->logits_offset;
   forward_req.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(req_ptr->request_target);
   forward_req.response = &req_ptr->response;
-  forward_req.draft_token_num = req_ptr->draft_tokens.size();
   forward_req.forwarding_tokens = std::shared_ptr<std::vector<int>>(req_ptr, &req_ptr->forwarding_tokens);
-  forward_req.origin_tokens = &(req_ptr->forwarding_tokens);
   forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
   forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
   forward_req.mrotary_embedding_pos_offset = &(req_ptr->mrotary_embedding_pos_offset);
@@ -147,7 +130,7 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
   ReorderInferRequests(model_input->schedule_output->executor_running_reqs);
 
   BuildForwardRequests(model_input->multi_batch_id, model_input->schedule_output->executor_running_reqs,
-                       model_input->grouped_reqs);
+                       model_input->reqs);
   return Status();
 }
 

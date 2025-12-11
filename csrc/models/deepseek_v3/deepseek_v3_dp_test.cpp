@@ -131,7 +131,6 @@ class DeepSeekV3DPTest : public testing::Test {
     forward.cache_manager = cache_managers[dp_group_id];
     forward.attn_dp_group_id = dp_group_id;
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
-    forward.draft_token_num = 0;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_offset = 0;
     std::vector<int> input_refit_pos;
@@ -157,7 +156,7 @@ class DeepSeekV3DPTest : public testing::Test {
   void MakeDecodeForwardRequest(ForwardRequest &forward_req, int new_token) {
     forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size();
     forward_req.forwarding_tokens->push_back(new_token);
-    forward_req.infer_stage = InferStage::STATE_DECODE;
+    forward_req.infer_stage = InferStage::kDecode;
   }
 
   void ExecuteForward(std::vector<ForwardRequest> &forward_reqs) {

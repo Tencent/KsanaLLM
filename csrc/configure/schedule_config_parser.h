@@ -355,7 +355,7 @@ class ScheduleConfigParser {
   ScheduleConfigParser();
 
   // Parse environment from YAML reader.
-  Status ParseScheduleConfig(YamlReader &yaml_reader, ModelConfig &model_config);
+  Status ParseScheduleConfig(YamlReader &yaml_reader, const ModelConfig &model_config);
 
   void Reset();
 

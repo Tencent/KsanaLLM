@@ -282,7 +282,7 @@ TEST_F(BalanceReqsTest, BalanceADPRequestsBasicTest) {
     int expect_output_tokens = 10;
     auto infer_req_group = env_simulator_->InitRequest(req_id, input_token_num, expect_output_tokens, req, {{0, 42}});
     auto infer_req = infer_req_group[0];
-    infer_req->infer_stage = InferStage::STAGE_CONTEXT;
+    infer_req->infer_stage = InferStage::kContext;
     infer_req->step = 0;
     infer_req->kv_cached_token_num = 0;
     infer_req->req_id = req_id;
@@ -334,7 +334,7 @@ TEST_F(BalanceReqsTest, BalanceADPRequestsTimeoutTest) {
     int expect_output_tokens = 10;
     auto infer_req_group = env_simulator_->InitRequest(req_id, input_token_num, expect_output_tokens, req, {{0, 42}});
     auto infer_req = infer_req_group[0];
-    infer_req->infer_stage = InferStage::STAGE_CONTEXT;
+    infer_req->infer_stage = InferStage::kContext;
     infer_req->step = 0;
     infer_req->kv_cached_token_num = 0;
     infer_req->req_id = req_id;

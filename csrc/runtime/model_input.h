@@ -20,9 +20,7 @@ class NewModelInput {
   // The schedule output.
   std::shared_ptr<ScheduleOutput> schedule_output;
 
-  std::unordered_map<InferStage, std::vector<ForwardRequest>> grouped_reqs;
-
- private:
+  std::vector<ForwardRequest> reqs;
 };
 
 }  // namespace ksana_llm

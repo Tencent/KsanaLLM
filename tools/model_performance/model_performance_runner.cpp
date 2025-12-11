@@ -187,15 +187,15 @@ Status ModelPerformanceRunner::RunPerformanceForward(const PerfProfileConfig& pr
   float milliseconds = 0;
   llm_runtime_->ReorderInferRequests<InferRequest>(infer_reqs_);
 
-  std::unordered_map<ModelInstance*, std::unordered_map<InferStage, std::vector<ForwardRequest>>> grouped_reqs;
+  std::vector<ForwardRequest> forward_reqs;
 
-  llm_runtime_->BuildForwardRequests(multi_batch_id_, infer_reqs_, grouped_reqs);
+  llm_runtime_->BuildForwardRequests(multi_batch_id_, infer_reqs_, forward_reqs);
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
   // warmup
   Status warmup_status = Status();
   for (size_t i = 0; i < profile_config.warmup_round; ++i) {
-    warmup_status = llm_runtime_->Forward(multi_batch_id_, infer_reqs_, false, grouped_reqs);
+    warmup_status = llm_runtime_->Forward(multi_batch_id_, infer_reqs_, false, forward_reqs);
   }
 
   // Sleep 100 ms to make nsys results easier to be analyzed
@@ -207,7 +207,7 @@ Status ModelPerformanceRunner::RunPerformanceForward(const PerfProfileConfig& pr
   g_profile_layer_forwarding_round = profile_config.layer_forward_round;
   Status result_status = Status();
   for (size_t i = 0; i < profile_config.profile_round; ++i) {
-    result_status = llm_runtime_->Forward(multi_batch_id_, infer_reqs_, false, grouped_reqs);
+    result_status = llm_runtime_->Forward(multi_batch_id_, infer_reqs_, false, forward_reqs);
     if (!result_status.OK()) {
       KLLM_LOG_ERROR << "Forward error. Msg: " << result_status.GetMessage();
       return result_status;
@@ -281,10 +281,10 @@ void ModelPerformanceRunner::InitInferRequests(const PerfProfileConfig& profile_
 
         if (req_info.forwarding_token_num <= GetDecodeTokenNumThreshold()) {
           // Decode request (forwarding_token_num <= threshold)
-          infer_req->infer_stage = InferStage::STATE_DECODE;
+          infer_req->infer_stage = InferStage::kDecode;
         } else {
           // Prefill request (multi token forwarding)
-          infer_req->infer_stage = InferStage::STAGE_CONTEXT;
+          infer_req->infer_stage = InferStage::kContext;
           infer_req->kv_cached_token_num = req_info.sequence_len - req_info.forwarding_token_num;
         }
         infer_req->prefix_cache_len = req_info.sequence_len - req_info.forwarding_token_num;
@@ -309,7 +309,7 @@ void ModelPerformanceRunner::CheckRequests() const {
                                    batch_scheduler_config.max_batch_size, infer_reqs_.size()));
   size_t step_tokens = std::accumulate(infer_reqs_.begin(), infer_reqs_.end(), size_t{0},
                                        [](size_t acc, std::shared_ptr<InferRequest> req) {
-                                         return acc + (req->infer_stage == InferStage::STAGE_CONTEXT
+                                         return acc + (req->infer_stage == InferStage::kContext
                                                            ? (req->forwarding_tokens.size() - req->kv_cached_token_num)
                                                            : 1);
                                        });

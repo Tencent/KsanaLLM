@@ -104,9 +104,7 @@ class DeepSeekV3Test : public testing::Test {
     cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
   }
 
-  void TearDown() override {
-    std::cout << "TearDown" << std::endl;
-  }
+  void TearDown() override { std::cout << "TearDown" << std::endl; }
 
  protected:
   ModelConfig model_config;
@@ -162,7 +160,6 @@ class DeepSeekV3Test : public testing::Test {
         271,   2056,  768,    12183, 9617,   128804};
     forward.attn_dp_group_id = 0;
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
-    forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
     forward.logits_offset = 0;
@@ -191,7 +188,7 @@ class DeepSeekV3Test : public testing::Test {
     decode_forward.cache_manager = cache_manager;
     std::vector<int> decode_ids = input_ids;
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(decode_ids);
-    decode_forward.infer_stage = InferStage::STATE_DECODE;
+    decode_forward.infer_stage = InferStage::kDecode;
     decode_forward.kv_cached_token_num = decode_forward.forwarding_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {forward, decode_forward};
     Singleton<LayerProgressTracker>::GetInstance()->Initialize(
@@ -273,7 +270,7 @@ class DeepSeekV3Test : public testing::Test {
     generated_tokens0.clear();
     generated_tokens1.clear();
     for (auto &forward_req : forward_reqs) {
-      forward_req.infer_stage = InferStage::STATE_DECODE;
+      forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kMain).OK());
@@ -300,7 +297,7 @@ class DeepSeekV3Test : public testing::Test {
 
     EventRecord(start, context->device->GetPrimaryComputeStream());
     for (auto &forward_req : multi_forward_reqs) {
-      forward_req.infer_stage = InferStage::STATE_DECODE;
+      forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
@@ -314,7 +311,7 @@ class DeepSeekV3Test : public testing::Test {
 
     // MTP
     for (auto &forward_req : multi_forward_reqs) {
-      forward_req.infer_stage = InferStage::STAGE_CONTEXT;
+      forward_req.infer_stage = InferStage::kContext;
       forward_req.kv_cached_token_num = 0;
     }
     EXPECT_TRUE(deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, nullptr, RunMode::kNextN).OK());
@@ -369,7 +366,7 @@ class DeepSeekV3Test : public testing::Test {
     std::vector<SamplingRequest> grammar_sample_reqs = {grammar_sample_req};
 
     for (auto &forward_req : forward_reqs) {
-      forward_req.infer_stage = InferStage::STATE_DECODE;
+      forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
 

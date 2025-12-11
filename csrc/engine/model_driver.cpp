@@ -183,7 +183,7 @@ Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
     infer_request_group.push_back(infer_req);
     infer_req->kv_cache_blocks.resize(runtime_config_.parallel_basic_config.attn_tensor_parallel_size);
     infer_req->block_token_num = runtime_config_.attn_backend_config.block_token_num;
-    infer_req->infer_stage = InferStage::STAGE_CONTEXT;
+    infer_req->infer_stage = InferStage::kContext;
     infer_req->step = 0;
     infer_req->kv_cached_token_num = 0;
   }
