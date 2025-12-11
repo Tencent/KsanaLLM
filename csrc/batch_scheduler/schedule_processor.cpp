@@ -30,6 +30,7 @@ std::shared_ptr<ScheduleResult> ScheduleProcessor::GetNextScheduleResult(size_t 
   if (enable_async_) {
     return sched_result_queue_[multi_batch_id].Get();
   }
+  sync_schedule_mutex_.lock();
   // Sync mode
   std::shared_ptr<ScheduleResult> result = Schedule(multi_batch_id);
   if (terminated_) {
@@ -69,6 +70,8 @@ void ScheduleProcessor::UpdateWithGenerationResult(size_t multi_batch_id,
       // Notify waiting AsyncScheduleThread that the planning result has been consumed
       planning_result_cv_.notify_one();
     }
+  } else {
+    sync_schedule_mutex_.unlock();
   }
 }
 

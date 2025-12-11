@@ -244,8 +244,8 @@ void InferRequest::UpdateAfterInflightTaskFinished() {
        prefilling_tokens_.size())) {
     if(generated_tokens.size() != 0){
       KLLM_LOG_SCHEDULER << ScheduleStateToStr();
+      generated_tokens.clear();
     }
-
     draft_tokens.clear();
   }
   // generated token and draft token are new workload to be processed
@@ -253,8 +253,12 @@ void InferRequest::UpdateAfterInflightTaskFinished() {
   remaining_workload_.draft_token_num = draft_tokens.size();
 
   // Adjust planning workload for scheduling
-  assert(!(remaining_workload_.prefill_token_num > 0 &&
-           (remaining_workload_.generated_token_num > 0 || remaining_workload_.draft_token_num > 0)));
+  if((remaining_workload_.prefill_token_num > 0 &&
+           (remaining_workload_.generated_token_num > 0 || remaining_workload_.draft_token_num > 0))){
+    KLLM_LOG_SCHEDULER << ScheduleStateToStr() ;
+    assert(false);
+  }
+
   planning_workload_.Reset();
   if (remaining_workload_.prefill_token_num > 0) {
     planning_workload_.prefill_token_num = remaining_workload_.prefill_token_num;

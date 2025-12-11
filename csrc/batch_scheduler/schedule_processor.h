@@ -40,6 +40,8 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
 
   const bool enable_async_;
   const size_t max_pp_batch_num_;
+  std::mutex sync_schedule_mutex_;
+
   // To guard planning results.
   std::mutex planning_result_mutex_;
   std::condition_variable planning_result_cv_;

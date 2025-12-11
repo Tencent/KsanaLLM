@@ -221,7 +221,7 @@ Status InferenceEngine::Initialize() {
   // Create batch scheduler.
   if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
-    batch_scheduler_config.enable_async = true;  // force async mode
+
     std::shared_ptr<BatchSchedulerInterface> batch_scheduler_ =
         std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
 
