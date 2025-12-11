@@ -302,20 +302,22 @@ bool CommonModel::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tens
 std::vector<Tensor>& CommonModel::GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context) {
 #ifdef ENABLE_ACL
   if (forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT) {
-    if (distributed_device_buffer_prefill_.empty()) {
-      distributed_device_buffer_prefill_.push_back(current_hidden_unit_->prefill_tensor);
-    } else {
-      distributed_device_buffer_prefill_[0] = current_hidden_unit_->prefill_tensor;
-    }
     return distributed_device_buffer_prefill_;
   } else {
 #endif
-    if (distributed_device_buffer_.empty()) {
-      distributed_device_buffer_.push_back(current_hidden_unit_->tensor);
-    } else {
-      distributed_device_buffer_[0] = current_hidden_unit_->tensor;
-    }
     return distributed_device_buffer_;
+#ifdef ENABLE_ACL
+  }
+#endif
+}
+
+void CommonModel::SetHiddenUnitBufferTensors(HiddenUnitDeviceBuffer* const hidden_unit) {
+#ifdef ENABLE_ACL
+  if (forwarding_context.GetModelInput()->infer_stage == InferStage::STAGE_CONTEXT) {
+    distributed_device_buffer_prefill_ = {hidden_unit->prefill_tensor};
+  } else {
+#endif
+    distributed_device_buffer_ = {hidden_unit->tensor};
 #ifdef ENABLE_ACL
   }
 #endif
@@ -352,14 +354,12 @@ ForwardingContext* CommonModel::GetForwardingContext(size_t multi_batch_id) {
 Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                             std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
                             const RunMode run_mode) {
-  current_hidden_unit_ = hidden_unit;
+  SetHiddenUnitBufferTensors(hidden_unit);
 
   // Get the forwarding context for this multi_batch_id
   time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
   ForwardingContext* forwarding_context = GetForwardingContext(multi_batch_id);
   KLLM_LOG_DEBUG << "start forward multi_batch_id=" << forwarding_context->GetMultiBatchId() << ", rank=" << rank_;
-
-  {}
 
   PROFILE_EVENT_SCOPE(
       CommonModel_Forward,

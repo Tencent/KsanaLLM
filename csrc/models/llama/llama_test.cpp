@@ -158,9 +158,6 @@ class LlamaTest : public testing::Test {
     ForwardRequestBuilderForTest request_builder(model_config, runtime_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
-    // TODO(robertyuan): these settings are used in Sampling, should be removed from ForwardRequest
-    forward.logits_buf.resize(1);
-    forward.logits_buf[0] = llama->GetLogitsPtr(schedule_id);
     forward.sampling_config = &sampling_config;
 
     KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],
@@ -197,7 +194,7 @@ class LlamaTest : public testing::Test {
     sample_req.sampling_result_tokens = &sampling_result_tokens;
     sample_req.logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>(logprobs);
     sample_req.ngram_dict = &ngram_dict;
-    sample_req.logits_buf = forward_reqs[0].logits_buf;
+    sample_req.logits_buf = llama->GetLogitsPtr(schedule_id);
     sample_req.model_config = &model_config;
     sample_req.sampling_config = &sampling_config;
     BatchSchedulerConfig batch_scheduler_config;

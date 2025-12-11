@@ -112,6 +112,7 @@ class CommonModel : public BaseModel {
 
   // Get tensors hidden buffer.
   std::vector<Tensor>& GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context);
+  void SetHiddenUnitBufferTensors(HiddenUnitDeviceBuffer* const hidden_unit);
 
  public:
   using BaseModel::context_;

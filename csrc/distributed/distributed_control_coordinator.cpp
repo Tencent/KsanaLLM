@@ -70,11 +70,10 @@ Status DistributedControlCoordinator::SynchronizeNcclUniqueId(ncclUniqueId& nccl
 }
 #endif
 
-Status DistributedControlCoordinator::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums,
-                                                            bool enable_mtp_module, size_t master_offload_layer_num,
+Status DistributedControlCoordinator::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
+                                                            size_t master_offload_layer_num,
                                                             std::vector<int16_t>& layer_indexes) {
-  return control_channel_->SynchronizeNodeLayers(layer_nums, enable_mtp_module, master_offload_layer_num,
-                                                 layer_indexes);
+  return control_channel_->SynchronizeNodeLayers(layer_nums, mtp_step_num, master_offload_layer_num, layer_indexes);
 }
 
 Status DistributedControlCoordinator::SynchronizeCacheBlockNum(const std::vector<size_t>& block_nums,

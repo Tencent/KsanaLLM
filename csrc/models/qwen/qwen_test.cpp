@@ -45,7 +45,7 @@ class QwenTest : public testing::Test {
     env->ParseConfig(config_path, model_path);
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
-    batch_scheduler_config.enable_mtp_module = false;  // Qwen doesn't use MTP
+    batch_scheduler_config.mtp_step_num = 0;  // Qwen doesn't use MTP
     env->SetBatchSchedulerConfig(batch_scheduler_config);
     env->UpdateModelConfig();
     env->GetModelConfig(model_config);
@@ -144,8 +144,6 @@ class QwenTest : public testing::Test {
     forward.draft_token_num = 0;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
-    forward.logits_buf.resize(1);
-    forward.logits_buf[0] = qwen->GetLogitsPtr(multi_batch_id);
     forward.logits_offset = 0;
     std::vector<int> input_refit_pos;
     std::vector<std::vector<float>> input_refit_embedding;
@@ -213,7 +211,7 @@ class QwenTest : public testing::Test {
     sample_req.sampling_result_tokens = &generated_tokens0;
     sample_req.logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>(logprobs);
     sample_req.ngram_dict = &ngram_dict;
-    sample_req.logits_buf = forward_reqs[0].logits_buf;
+    sample_req.logits_buf = qwen->GetLogitsPtr(multi_batch_id);
     sample_req.model_config = &model_config;
     SamplingConfig sample_config;
     sample_config.num_beams = 1;
@@ -228,7 +226,7 @@ class QwenTest : public testing::Test {
     SamplingRequest decode_sample_req = sample_req;
     decode_sample_req.sampling_result_tokens = &generated_tokens1;
     decode_sample_req.logits_offset = forward_reqs[1].logits_offset;
-    decode_sample_req.logits_buf = forward_reqs[1].logits_buf;
+    decode_sample_req.logits_buf = qwen->GetLogitsPtr(multi_batch_id);
 
     BatchSchedulerConfig batch_scheduler_config;
     Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);

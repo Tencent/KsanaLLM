@@ -12,7 +12,7 @@
 
 namespace ksana_llm {
 
-ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
+ModelRunner::ModelRunner(std::shared_ptr<Context> context) : mtp_step_num_(context->global->GetMtpStepNum()) {
   context_ = context;
 
   schedule_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
@@ -128,8 +128,7 @@ Status ModelRunner::HandlePreprocess() {
     }
 
     std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
-
-    executor_runtime_->BuildModelInput(schedule_output, model_input);
+    executor_runtime_->BuildModelInput(schedule_output, model_input, RunMode::kMain);
 
     model_input_queue_->Put(model_input);
   }
@@ -167,13 +166,68 @@ Status ModelRunner::HandleExecute() {
   return Status();
 }
 
-// TODO(robertyuan): Replace with GenerationController.
-void BuildGenerationResultFromSamplingResults(std::shared_ptr<SamplingOutput> sampling_output,
-                                              std::unordered_map<int64_t, GenerationResult>& generation_results) {
-  generation_results.clear();
-  for (auto& [req_id, tokens] : sampling_output->sampling_result) {
-    // TODO(robertyuan): add accepted_tokens and draft_tokens.
-    generation_results[req_id].generated_tokens = tokens;
+// TODO(lijiajieli, robertyuan): Replace with GenerationController.
+void FilterDraftTokens(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
+  std::vector<std::pair<size_t, size_t>> hit_count;  // hit_num, draft_num
+  for (auto& req : reqs) {
+    req->accepted_tokens.clear();
+    if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
+      KLLM_LOG_ERROR << fmt::format(
+          "req {} sampling_result_tokens.size = {}, mtp_draft_tokens.size = {}, trie_draft_tokens.size = {}",
+          req->req_id, req->sampling_result_tokens.size(), req->draft_tokens.mtp.size(), req->draft_tokens.trie.size());
+      continue;
+    }
+    // Check which tokens are predicted correctly.
+    size_t draft_hit_num = 0;
+    std::vector<int> draft_tokens = req->draft_tokens.GetDraftTokens();
+    for (size_t i = 0; i < draft_tokens.size(); ++i, ++draft_hit_num) {
+      if (req->sampling_result_tokens[i] != draft_tokens[i]) {
+        break;
+      }
+
+      // stop if stop token
+      if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
+                    draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
+        break;
+      }
+    }
+
+    hit_count.resize(std::max(req->draft_tokens.size(), hit_count.size()));
+    for (size_t i = 0; i < req->draft_tokens.size(); ++i) {
+      auto& [hit_num, draft_num] = hit_count[i];
+      ++draft_num;
+      if (i < draft_hit_num) {
+        ++hit_num;
+      }
+    }
+
+    req->accepted_tokens.swap(draft_tokens);
+    req->accepted_tokens.resize(draft_hit_num);
+    // Delete logprobs of tokens that were not accepted.
+    size_t unaccepted_num = req->sampling_result_tokens.size() - kStepGenerateTokenNum - draft_hit_num;
+    for (size_t i = 0; i < unaccepted_num; ++i) {
+      if (!req->logprobs.empty()) req->logprobs.pop_back();
+    }
+
+    // replace generated_token with draft token's next token
+    req->generated_tokens.clear();
+    req->generated_tokens.push_back(req->sampling_result_tokens[draft_hit_num]);
+    req->sampling_result_tokens.clear();
+    // req->draft_tokens.clear();
+  }
+
+  if (hit_count.empty()) {
+    return;
+  }
+
+  // TODO(lijiajieli) IntervalLogger, Log every 10 seconds
+  size_t total_hit_num = 0, total_draft_num = 0;
+  for (size_t i = 0; i < hit_count.size(); ++i) {
+    const auto& [hit_num, draft_num] = hit_count[i];
+    total_hit_num += hit_num;
+    total_draft_num += draft_num;
+    KLLM_LOG_DEBUG << fmt::format("Draft index {} hit rate: {} / {} = {:.3f}%", i, hit_num, draft_num,
+                                  static_cast<double>(hit_num) / static_cast<double>(draft_num) * 100.0);
   }
 }
 
@@ -187,7 +241,6 @@ void SerializeGenerationResultToSamplingResult(const std::unordered_map<int64_t,
 
 Status ModelRunner::HandlePostprocess() {
   SetDevice(context_->device->GetDeviceId());
-
   while (!terminated_.load()) {
     std::shared_ptr<NewModelOutput> model_output = model_output_queue_->Get();
     if (!model_output) {
@@ -198,17 +251,31 @@ Status ModelRunner::HandlePostprocess() {
     std::shared_ptr<SamplingOutput> sampling_output = std::make_shared<SamplingOutput>();
     executor_runtime_->Sampling(model_output, sampling_output);
 
-    sampling_output->sampling_result.clear();
-    sampling_output->sampling_result.reserve(sampling_output->sampling_reqs.size());
-    for (const auto& sampling_req : sampling_output->sampling_reqs) {
-      int64_t req_id = sampling_req.req_id;
-      sampling_output->sampling_result[req_id] = *sampling_req.sampling_result_tokens; 
-    }
+    // Verify draft tokens
+    FilterDraftTokens(model_output->schedule_output->executor_running_reqs);
 
     std::unordered_map<int64_t, GenerationResult> generation_results;
-    BuildGenerationResultFromSamplingResults(sampling_output, generation_results);
-    SerializeGenerationResultToSamplingResult(generation_results, sampling_output);
+    for (auto& req : model_output->schedule_output->executor_running_reqs) {
+      auto& result = generation_results[req->req_id];
+      result.generated_tokens = req->generated_tokens;
+      result.accepted_tokens = req->accepted_tokens;
+    }
 
+    // MTP Forward, only support standalone now
+    if (context_->global->IsStandalone()) {
+      HiddenUnitDeviceBuffer* const hidden_unit = hidden_unit_buffer_pool_->GetBuffer();
+      GetHiddenShape(model_output->schedule_output, hidden_unit->tensor.shape);
+      hidden_unit->tensor.dtype = GetHiddenDataType();
+      executor_runtime_->MtpForward(mtp_step_num_, model_output->schedule_output->executor_running_reqs, hidden_unit,
+                                    model_output->schedule_output);
+      hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
+    }
+
+    for (auto& req : model_output->schedule_output->executor_running_reqs) {
+      generation_results[req->req_id].draft_tokens = req->draft_tokens.GetDraftTokens();
+    }
+
+    SerializeGenerationResultToSamplingResult(generation_results, sampling_output);
     sampling_output_queue_->Put(sampling_output);
   }
   return Status();

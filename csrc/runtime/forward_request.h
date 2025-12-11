@@ -69,8 +69,6 @@ struct ForwardRequest {
   // The result of request_target.
   std::map<std::string, PythonTensor>* response = nullptr;
 
-  // The output logits buf and offset.
-  std::vector<float*> logits_buf;
   size_t logits_offset;
 
   // The accepted hidden states for mtp input

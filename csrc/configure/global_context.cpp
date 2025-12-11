@@ -44,6 +44,12 @@ void GlobalContext::InitDistributedConfig() {
   is_expert_standalone_ = expert_parallel_config_.expert_world_size == 1;
 }
 
+size_t GlobalContext::GetMtpStepNum() const {
+  BatchSchedulerConfig config;
+  env_->GetBatchSchedulerConfig(config);
+  return config.mtp_step_num;
+}
+
 void GlobalContext::SetEngineProcess(bool is_engine) { is_engine_ = is_engine; }
 
 bool GlobalContext::IsEngine() const { return is_engine_; }

@@ -150,7 +150,8 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     // output_tokens
     SerializeVector<int>(req->output_tokens, ptr, offset);
 
-    // draft_tokens, not supported.
+    // draft_tokens
+    SerializeVector<int>(req->draft_tokens.mtp, ptr, offset);
 
     // accepted_hidden_states, not supported.
 
@@ -263,7 +264,8 @@ static Status SerializeExecutorInferRequests(const std::vector<std::shared_ptr<E
     // output_tokens
     SerializeVector<int>(req->output_tokens, ptr, offset);
 
-    // draft_tokens, not supported.
+    // draft_tokens
+    SerializeVector<int>(req->draft_tokens.mtp, ptr, offset);
 
     // accepted_hidden_states, not supported.
 
@@ -378,7 +380,8 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // output_tokens
     DeserializeVector<int>(req->output_tokens, ptr, offset);
 
-    // draft_tokens, not supported.
+    // draft_tokens
+    DeserializeVector<int>(req->draft_tokens.mtp, ptr, offset);
 
     // accepted_hidden_states, not supported.
 

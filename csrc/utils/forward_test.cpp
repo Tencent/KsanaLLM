@@ -156,9 +156,6 @@ class ForwardTest : public testing::Test {
     ForwardRequestBuilderForTest request_builder(model_config, runtime_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
-    // 设置 logits 相关参数
-    forward.logits_buf.resize(1);
-
     // 设置 request_target 参数，使用 GATHER_ALL 模式
     std::map<std::string, ksana_llm::TargetDescribe> request_target;
     ksana_llm::TargetDescribe target_describe;

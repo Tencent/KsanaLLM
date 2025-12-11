@@ -60,12 +60,6 @@ Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
   sampling_output->multi_batch_id = model_output->multi_batch_id;
   sampling_output->schedule_output = model_output->schedule_output;
 
-  // NOTE: Sampling needed only on rank-0.
-  if (context_->device->GetDeviceId() != 0) {
-    KLLM_LOG_INFO << "ModelSampler::Sampling skipped.";
-    return Status();
-  }
-
   BuildSamplingRequest(model_output->multi_batch_id, model_output->schedule_output->executor_running_reqs,
                        sampling_output->sampling_reqs);
 

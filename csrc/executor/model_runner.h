@@ -60,6 +60,8 @@ class ModelRunner {
 
   std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 
+  const size_t mtp_step_num_;
+
  private:
   // Read schedule_output and build model input.
   std::unique_ptr<std::thread> preprocess_thread_ = nullptr;

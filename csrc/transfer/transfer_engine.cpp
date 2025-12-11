@@ -47,7 +47,7 @@ void TransferEngine::Initialize(GroupRole group_role) {
     // 计算派生值
     int common_layer_num = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
     int mtp_layer_num = 0;
-    if (runtime_config.enable_mtp_module) {
+    if (runtime_config.mtp_step_num > 0) {
       mtp_layer_num = pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
     }
     KLLM_LOG_DEBUG << "common_layer_num: " << common_layer_num << ", mtp_layer_num: " << mtp_layer_num;

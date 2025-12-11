@@ -107,7 +107,6 @@ struct BatchSchedulerConfig {
   size_t transfer_layer_chunk_size = 1;
 
   bool enable_speculative_decoding = false;
-  bool enable_mtp_module = false;
   size_t mtp_step_num = 0;
   bool enable_async = false;
 
@@ -335,7 +334,6 @@ struct RuntimeConfig {
   size_t max_seq_len;         // The max token number of a sequence
   size_t max_step_token_num;  //  The max token number of step
 
-  bool enable_mtp_module = false;
   size_t mtp_step_num = 0;
   bool enable_speculative_decoding = false;
   bool enable_async = false;

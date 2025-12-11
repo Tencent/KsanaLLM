@@ -265,12 +265,6 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, ModelC
   batch_scheduler_config_.mtp_step_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.mtp_step_num", 0);
 
-  // TODO(lijiajieli): compatible for enable_mtp_module, will be deleted around 2025.11
-  const bool enable_mtp_module =
-      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_mtp_module", false);
-  if (enable_mtp_module && batch_scheduler_config_.mtp_step_num == 0) {
-    batch_scheduler_config_.mtp_step_num = 1;
-  }
   if (model_config.num_nextn_predict_layers == 0 && batch_scheduler_config_.mtp_step_num != 0) {
     batch_scheduler_config_.mtp_step_num = 0;
     KLLM_LOG_WARNING << "There is no MTP layer in the model, mtp_step_num will be set to 0.";
@@ -302,7 +296,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, ModelC
   KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_pp_batch_num > 0, "max_multi_batch_size should be bigger than 0");
 
   // When MTP is enabled, each request requires calculating 2 tokens while decoding.
-  batch_scheduler_config_.max_decode_tokens_per_req = batch_scheduler_config_.enable_mtp_module ? 2 : 1;
+  batch_scheduler_config_.max_decode_tokens_per_req = batch_scheduler_config_.mtp_step_num > 0 ? 2 : 1;
 
   if (std::getenv("ENABLE_O_PROJ_OUT_OF_DP") != nullptr) {
     KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_tensor_parallel_size == 1,
@@ -613,7 +607,7 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
   runtime_config_.max_batch_size = batch_scheduler_config_.max_batch_size;
   runtime_config_.max_pp_batch_num = batch_scheduler_config_.max_pp_batch_num;
   runtime_config_.max_step_token_num = batch_scheduler_config_.max_step_token_num;
-  runtime_config_.enable_mtp_module = batch_scheduler_config_.enable_mtp_module;
+  runtime_config_.mtp_step_num = batch_scheduler_config_.mtp_step_num;
   runtime_config_.enable_async = batch_scheduler_config_.enable_async;
   runtime_config_.enable_speculative_decoding = batch_scheduler_config_.enable_speculative_decoding;
 
@@ -631,7 +625,7 @@ Status ScheduleConfigParser::InitializeBlockManagerConfig(const ModelConfig &mod
   if (pipeline_config_.lower_layer_idx < 0 || pipeline_config_.upper_layer_idx < 0) {
     pipeline_config_.lower_layer_idx = 0;
     pipeline_config_.upper_layer_idx = model_config.num_layer - 1;
-    if (model_config.num_nextn_predict_layers != 0 && batch_scheduler_config_.enable_mtp_module) {
+    if (model_config.num_nextn_predict_layers != 0 && batch_scheduler_config_.mtp_step_num > 0) {
       pipeline_config_.lower_nextn_layer_idx = model_config.num_layer;
       pipeline_config_.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
     }

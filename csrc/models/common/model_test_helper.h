@@ -209,7 +209,6 @@ class ForwardRequestBuilderForTest {
     }
 
     infer_reqs_[req_id] = infer_req;
-    std::vector<float*> logits_buf;  // TODO(robertyuan): this buffer seems useless, but it refs to model_instance
   }
 
  private:

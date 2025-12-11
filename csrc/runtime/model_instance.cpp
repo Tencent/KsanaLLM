@@ -133,10 +133,8 @@ void ModelInstance::Load() {
   }
 }
 
-std::vector<float*> ModelInstance::GetLogitsPtr(size_t multi_batch_id) {
-  std::vector<float*> results;
-  results.push_back(model_instance_->GetLogitsPtr(multi_batch_id));
-  return results;
+float* ModelInstance::GetLogitsPtr(const size_t multi_batch_id) {
+  return model_instance_->GetLogitsPtr(multi_batch_id);
 }
 
 Status ModelInstance::Forward(size_t multi_batch_id, std::shared_ptr<BaseWeight> weight, InferStage stage,

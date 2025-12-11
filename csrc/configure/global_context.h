@@ -62,6 +62,8 @@ class GlobalContext {
   std::string GetMasterHost() { return master_host_; }
   uint16_t GetMasterPort() { return master_port_; }
 
+  size_t GetMtpStepNum() const;
+
  private:
   // The environments.
   std::shared_ptr<Environment> env_ = nullptr;

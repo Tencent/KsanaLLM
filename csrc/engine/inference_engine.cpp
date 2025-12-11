@@ -87,7 +87,7 @@ Status InferenceEngine::Initialize() {
 
     KLLM_LOG_INFO << "Start to synchronize node layers, master_offload_layer_num:" << master_offload_layer_num;
     std::vector<int16_t> layer_indexes;
-    distributed_control_coordinator_->SynchronizeNodeLayers(layer_nums, runtime_config.enable_mtp_module,
+    distributed_control_coordinator_->SynchronizeNodeLayers(layer_nums, runtime_config.mtp_step_num,
                                                             master_offload_layer_num, layer_indexes);
     pipeline_config.lower_layer_idx = layer_indexes[0];
     pipeline_config.upper_layer_idx = layer_indexes[1];
@@ -104,7 +104,7 @@ Status InferenceEngine::Initialize() {
 
     pipeline_config.lower_layer_idx = 0;
     pipeline_config.upper_layer_idx = model_config.num_layer - 1;
-    if (model_config.num_nextn_predict_layers != 0 && runtime_config.enable_mtp_module) {
+    if (model_config.num_nextn_predict_layers != 0 && runtime_config.mtp_step_num > 0) {
       pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
       pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
     }

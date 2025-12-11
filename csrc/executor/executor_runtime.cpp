@@ -45,8 +45,8 @@ Status ExecutorRuntime::Initialize() {
 }
 
 Status ExecutorRuntime::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output,
-                                        std::shared_ptr<NewModelInput> model_input) {
-  return model_builder_->BuildModelInput(schedule_output, model_input);
+                                        std::shared_ptr<NewModelInput> model_input, const RunMode run_mode) {
+  return model_builder_->BuildModelInput(schedule_output, model_input, run_mode);
 }
 
 Status ExecutorRuntime::Forward(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
@@ -57,6 +57,64 @@ Status ExecutorRuntime::Forward(std::shared_ptr<NewModelInput> model_input, Hidd
 Status ExecutorRuntime::Sampling(std::shared_ptr<NewModelOutput> model_output,
                                  std::shared_ptr<SamplingOutput> sampling_output) {
   return model_sampler_->Sampling(model_output, sampling_output);
+}
+
+Status ExecutorRuntime::MtpForward(const size_t mtp_step_num, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                   HiddenUnitDeviceBuffer* hidden_unit,
+                                   std::shared_ptr<ScheduleOutput> schedule_output) {
+  if (mtp_step_num == 0) {
+    return Status();
+  }
+
+  // update forward request
+  std::unordered_map<decltype(ExecutorInferRequest::req_id), size_t> original_pos;
+  std::unordered_map<decltype(ExecutorInferRequest::req_id), size_t> original_kv;
+  std::unordered_map<decltype(ExecutorInferRequest::req_id), std::vector<int>> original_tokens;
+  original_pos.reserve(reqs.size());
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    auto& infer_req = reqs[i];
+    infer_req->draft_tokens.clear();
+    original_pos[infer_req->req_id] = i;
+    original_kv[infer_req->req_id] = infer_req->kv_cached_token_num;
+    original_tokens[infer_req->req_id] = infer_req->forwarding_tokens;
+    infer_req->forwarding_tokens.resize(infer_req->forwarding_tokens.size() - infer_req->forwarding_tokens_draft_num +
+                                        infer_req->accepted_tokens.size());
+    infer_req->forwarding_tokens.insert(infer_req->forwarding_tokens.end(), infer_req->generated_tokens.begin(),
+                                        infer_req->generated_tokens.end());
+    infer_req->forwarding_tokens.erase(infer_req->forwarding_tokens.begin());
+    infer_req->sampling_token_num = kStepGenerateTokenNum;
+  }
+
+  for (size_t mtp_step = 0; mtp_step < mtp_step_num; ++mtp_step) {
+    KLLM_LOG_DEBUG << "MTP forward step: " << mtp_step;
+    std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
+    BuildModelInput(schedule_output, model_input, RunMode::kNextN);
+    std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
+    model_executor_->Forward(model_input, hidden_unit, model_output);
+    std::shared_ptr<SamplingOutput> sampling_output = std::make_shared<SamplingOutput>();
+    model_sampler_->Sampling(model_output, sampling_output);
+
+    for (auto& infer_req : reqs) {
+      if (context_->device->GetDeviceId() != 0) {
+        continue;
+      }
+      infer_req->draft_tokens.mtp.emplace_back(infer_req->sampling_result_tokens.back());
+      if (mtp_step != mtp_step_num - 1) {
+        infer_req->kv_cached_token_num = infer_req->forwarding_tokens.size();
+        infer_req->prefix_cache_len = infer_req->kv_cached_token_num;
+        infer_req->forwarding_tokens.emplace_back(infer_req->draft_tokens.mtp.back());
+        infer_req->sampling_result_tokens.clear();
+      }
+    }
+  }
+
+  for (auto& req : reqs) {
+    req->forwarding_tokens = original_tokens[req->req_id];
+    req->kv_cached_token_num = original_kv[req->req_id];
+    req->prefix_cache_len = req->kv_cached_token_num;
+  }
+
+  return Status();
 }
 
 }  // namespace ksana_llm

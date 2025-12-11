@@ -50,7 +50,7 @@ class ModelInstance {
   DataType GetWeightDataType() { return model_config_.weight_data_type; }
 
   // Get the base ptr of model's logits buf.
-  std::vector<float*> GetLogitsPtr(size_t multi_batch_id);
+  float* GetLogitsPtr(const size_t multi_batch_id);
 
   const ModelConfig& GetModelConfig() { return model_config_; }
 

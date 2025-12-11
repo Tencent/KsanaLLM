@@ -26,8 +26,8 @@ struct SamplingRequest {
   SamplingConfig* sampling_config = nullptr;
 
   // The logits buf and offset.
-  std::vector<float*> logits_buf;
-  size_t logits_offset;
+  float* logits_buf = nullptr;
+  size_t logits_offset = 0;
 
   std::shared_ptr<std::vector<int>> input_tokens;
 

@@ -47,7 +47,7 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
 
   // vocab mask buffer
   // TODO(ethanyczeng): if(!grammar_backend_)
-  if (batch_schedule_config_.enable_xgrammar && rank_ == 0) {
+  if (batch_schedule_config_.enable_xgrammar) {
     const int bitmask_elements = static_cast<int>(std::ceil(batch_schedule_config_.max_vocab_size / kBitsPerInt));
     const size_t vocab_mask_elements = batch_schedule_config_.max_batch_size * bitmask_elements;
     aligned_memory_queue.Add(device_vocab_mask_, vocab_mask_elements);
@@ -298,7 +298,7 @@ std::function<void()> Sampler::CopyProbsOutput(std::vector<SamplingRequest>& sam
           size_t req_logits_offset = (sampling_reqs[i].logits_offset + probs_index) * vocab_size;
           // Add destination and source pointers for copying.
           dst_ptr_vector.push_back(probs_output[i].data() + probs_index);
-          src_ptr_vector.push_back(sampling_reqs[i].logits_buf[rank_] + req_logits_offset + input_tokens[index + 1]);
+          src_ptr_vector.push_back(sampling_reqs[i].logits_buf + req_logits_offset + input_tokens[index + 1]);
           probs_index++;
         }
       }
@@ -365,7 +365,7 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
     sampling_device_parameter.do_sampling |= sampling_req.logits_custom_length == 0;
     // In cases of logits_custom_length and speculative decoding, a single request may correspond to multiple logits
     sampling_device_parameter.bs += sampling_req.sampling_token_num;
-    float* logits = sampling_req.logits_buf[rank_];
+    float* const logits = sampling_req.logits_buf;
     if (device_logits != logits && device_logits != nullptr) {
       return Status(RET_SEGMENT_FAULT, "sampling for different logits not implemented");
     }
@@ -420,9 +420,6 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
 }
 
 Status Sampler::Sampling(size_t multi_batch_id, std::vector<SamplingRequest>& sampling_reqs, Stream& stream) {
-  if (rank_ != 0) {
-    return Status();
-  }
   PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}_{}", multi_batch_id, rank_), rank_);
   float* device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;

@@ -29,7 +29,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   Status result_status = Status();
   for (auto& [stage, vec_req] : model_input->grouped_reqs) {
     Status status = model_instance_->Forward(model_input->multi_batch_id, model_weight_->GetWeight(), stage, vec_req,
-                                             hidden_unit, RunMode::kMain);
+                                             hidden_unit, model_input->run_mode);
     if (!status.OK()) {
       result_status = status;
     }

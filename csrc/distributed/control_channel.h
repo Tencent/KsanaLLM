@@ -64,7 +64,7 @@ class ControlChannel {
   // If master_offload_layer_num > 0, offload that many layers from master node to other nodes evenly
   // input:  [num_layer, num_nextn_predict_layers]
   // output: [lower_layer_idx, upper_layer_idx, lower_nextn_layer_idx, upper_nextn_layer_idx]
-  Status SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, bool enable_mtp_module,
+  Status SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
                                size_t master_offload_layer_num, std::vector<int16_t>& layer_indexes);
 
   // Synchronize block num.

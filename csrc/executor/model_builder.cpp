@@ -24,70 +24,27 @@ void ModelBuilder::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManage
   block_allocator_manager_ = block_allocator_manager;
 }
 
-void ModelBuilder::ReorderInferRequests(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
-  // Due to the different calculation logic used for multi-token and single-token in the Attention layer,
-  // the requests are first sorted to utilize contiguous space for accelerated inference.
-  // Sort the infer_reqs list based on the number of tokens that need to be calculated for the KV cache.
-  std::sort(reqs.begin(), reqs.end(), [this](const auto& a, const auto& b) {
-    // For dp case, the order is: [group1_prefill, group1_decode, group2_prefill, group2_decode, ...]
-    // NOTE: prefill may appear after decode (if they are in different dp groups)
-    if (a->attn_dp_group_id != b->attn_dp_group_id) {
-      return a->attn_dp_group_id < b->attn_dp_group_id;
-    }
-
-    // For non-dp case, the order is: [prefill, decode]
-    const size_t a_token_num = a->forwarding_tokens.size() - a->kv_cached_token_num;
-    const size_t b_token_num = b->forwarding_tokens.size() - b->kv_cached_token_num;
-
-    const bool is_a_decode = a_token_num <= GetDecodeTokenNumThreshold() && a->kv_cached_token_num > 0;
-    const bool is_b_decode = b_token_num <= GetDecodeTokenNumThreshold() && b->kv_cached_token_num > 0;
-
-    if (is_a_decode == is_b_decode) {
-      // Both prefill or decode, sort the infer_reqs list based on a_token_num and b_token_num,
-      // i.e., the number of tokens that need to be calculated for the KV cache.
-      // NOTE: a_token_num or b_token_num may be zero
-      if (a_token_num != b_token_num) {
-        return a_token_num > b_token_num;
-      }
-      if (a->kv_cached_token_num != b->kv_cached_token_num) {
-        return a->kv_cached_token_num < b->kv_cached_token_num;
-      }
-      return a->req_id < b->req_id;
-    } else {
-      // One is prefill, another is decode, prefill before decode
-      return !is_a_decode;
-    }
-  });
-}
-
 void ModelBuilder::BuildForwardRequests(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                         std::unordered_map<InferStage, std::vector<ForwardRequest>>& grouped_reqs) {
   // maybe async
-  int logits_offset = 0;
   for (auto& req_ptr : reqs) {
     req_ptr->block_allocator_manager = block_allocator_manager_;
     req_ptr->model_instance = model_instance_;
-
     req_ptr->step += 1;
-    req_ptr->logits_offset = logits_offset;
-    logits_offset += req_ptr->sampling_token_num;
-
     InferStage grouped_stage = kGroupStageMap[req_ptr->infer_stage];
-
     if (grouped_reqs.find(grouped_stage) == grouped_reqs.end()) {
       grouped_reqs[grouped_stage] = {};
     }
 
     ForwardRequest forward_req;
-    BuildForwardRequestFromInferRequest(forward_req, req_ptr, model_instance_->GetLayerNum(),
-                                        model_instance_->GetLogitsPtr(multi_batch_id));
+    BuildForwardRequestFromInferRequest(forward_req, req_ptr, model_instance_->GetLayerNum());
     grouped_reqs[grouped_stage].push_back(forward_req);
   }
 }
 
 void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_req,
                                                        std::shared_ptr<ExecutorInferRequest>& req_ptr,
-                                                       uint32_t layer_num, std::vector<float*> logits_buf) {
+                                                       uint32_t layer_num) {
   const size_t attn_dp_group_id = context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
   const size_t attn_dp_rank_id = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
 
@@ -103,7 +60,6 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.logits_custom_length = req_ptr->logits_custom_length;
   forward_req.sampling_token_num = req_ptr->sampling_token_num;
   forward_req.last_step_token_num = req_ptr->last_step_token_num;
-  forward_req.logits_buf = logits_buf;
   forward_req.logits_offset = req_ptr->logits_offset;
   forward_req.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(req_ptr->request_target);
   forward_req.response = &req_ptr->response;
@@ -183,9 +139,10 @@ void ModelBuilder::BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<
 }
 
 Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output,
-                                     std::shared_ptr<NewModelInput> model_input) {
+                                     std::shared_ptr<NewModelInput> model_input, const RunMode run_mode) {
   model_input->schedule_output = schedule_output;
   model_input->multi_batch_id = schedule_output->multi_batch_id;
+  model_input->run_mode = run_mode;
 
   ReorderInferRequests(model_input->schedule_output->executor_running_reqs);
 

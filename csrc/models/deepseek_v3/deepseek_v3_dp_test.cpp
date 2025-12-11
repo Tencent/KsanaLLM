@@ -58,7 +58,7 @@ class DeepSeekV3DPTest : public testing::Test {
     env->ParseConfig(config_path, model_path);
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
-    batch_scheduler_config.enable_mtp_module = true;
+    batch_scheduler_config.mtp_step_num = model_config.num_nextn_predict_layers;
     env->SetBatchSchedulerConfig(batch_scheduler_config);
     env->UpdateModelConfig();
     env->GetModelConfig(model_config);
@@ -133,9 +133,6 @@ class DeepSeekV3DPTest : public testing::Test {
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
     forward.draft_token_num = 0;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
-    forward.logits_buf.resize(2);  // tp 2
-    forward.logits_buf[0] = deepseek_v3_dps[0]->GetLogitsPtr(multi_batch_id);
-    forward.logits_buf[1] = deepseek_v3_dps[1]->GetLogitsPtr(multi_batch_id);
     forward.logits_offset = 0;
     std::vector<int> input_refit_pos;
     std::vector<std::vector<float>> input_refit_embedding;
@@ -161,32 +158,6 @@ class DeepSeekV3DPTest : public testing::Test {
     forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size();
     forward_req.forwarding_tokens->push_back(new_token);
     forward_req.infer_stage = InferStage::STATE_DECODE;
-  }
-
-  SamplingRequest CreateSamplingRequest(ForwardRequest &forward_req,
-                                        std::vector<std::vector<std::pair<int, float>>> &logprobs,
-                                        std::vector<int> &generated_tokens, NgramDict &ngram_dict,
-                                        SamplingConfig &sample_config) {
-    SamplingRequest sample_req;
-    sample_req.req_id = forward_req.req_id;
-    sample_req.input_tokens = forward_req.forwarding_tokens;
-    sample_req.sampling_token_num = 1;
-    sample_req.logits_offset = forward_req.logits_offset;
-    sample_req.sampling_result_tokens = &generated_tokens;
-    sample_req.logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>(logprobs);
-    sample_req.ngram_dict = &ngram_dict;
-    sample_req.logits_buf = forward_req.logits_buf;
-    sample_req.model_config = &model_config;
-    sample_config.num_beams = 1;
-    sample_config.topk = 1;
-    sample_config.topp = 0;
-    sample_config.temperature = 0;
-    sample_config.repetition_penalty = 1;
-    sample_config.no_repeat_ngram_size = 0;
-    sample_config.encoder_no_repeat_ngram_size = 0;
-    sample_req.sampling_config = &sample_config;
-
-    return sample_req;
   }
 
   void ExecuteForward(std::vector<ForwardRequest> &forward_reqs) {

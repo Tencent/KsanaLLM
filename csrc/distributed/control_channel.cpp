@@ -807,7 +807,7 @@ Status ControlChannel::SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id) {
 }
 #endif
 
-Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, bool enable_mtp_module,
+Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
                                              size_t master_offload_layer_num, std::vector<int16_t>& layer_indexes) {
   if (node_rank_ != 0) {
     // for worker node, just wait master's result.
@@ -835,7 +835,7 @@ Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_n
   node_layer_indexes_[1] = layer_distribution[0].second;
 
   // only master node do nextn predict
-  if (num_nextn_predict_layers != 0 && enable_mtp_module) {
+  if (num_nextn_predict_layers != 0 && mtp_step_num > 0) {
     node_layer_indexes_[2] = num_layer;
     node_layer_indexes_[3] = num_layer + num_nextn_predict_layers - 1;
   }
