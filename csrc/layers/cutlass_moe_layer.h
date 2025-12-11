@@ -3,6 +3,7 @@
 #pragma once
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/moe/cutlass_moe/cutlass_moe_wrapper.h"
+#  include "csrc/kernels/nvidia/moe/expert_map/expert_map.h"
 #endif
 #include "csrc/utils/nvidia/workspace.h"
 #include "layers/base_layer.h"
@@ -25,8 +26,17 @@ class CutlassMoeLayer : public BaseLayer {
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
 
  private:
+  inline Status ProcessChunks(const Tensor& input_tensor, Tensor& output_tensor, const size_t total_tokens,
+                              const llm_kernels::nvidia::tensorrt_llm::dev::Tensor& fc1_expert_weights_ktensor,
+                              const llm_kernels::nvidia::tensorrt_llm::dev::Tensor& fc2_expert_weights_ktensor,
+                              const std::vector<llm_kernels::nvidia::tensorrt_llm::dev::Tensor>& quant_scales_ktensors);
+
   // 执行 GroupedTopk 计算的辅助函数
-  Status ExecuteGroupedTopk(const std::vector<Tensor>& input_tensors, int num_tokens);
+  Status ExecuteGroupedTopk(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
+
+  // Used for distributing and gathering topk_ids and hidden_buffer in Expert-Parallel scenarios
+  Status Dispatch(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
+  Status Combine(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);
 
   template <typename T>
   Status InitT(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -61,6 +71,13 @@ class CutlassMoeLayer : public BaseLayer {
   size_t topk_ids_ptr_size;
   void* kernel_workspace_ptr_;
   size_t kernel_workspace_size;
+
+  size_t global_expert_para_size_;
+  size_t global_expert_para_rank_;
+
+  bool using_deepep_;
+
+  std::shared_ptr<llm_kernels::nvidia::moe::ExpertMap> expert_map_;
 
   std::vector<std::vector<int64_t>> config_map_;
 

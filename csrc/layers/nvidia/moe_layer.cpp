@@ -64,9 +64,7 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
   DataType fp8_weight_dtype = std::any_cast<DataType>(parameters[parameter_index++]);
   DataType int_weight_dtype = std::any_cast<DataType>(parameters[parameter_index++]);
   int group_size = std::any_cast<int>(parameters[parameter_index++]);
-
-  global_expert_para_size_ = runtime_config.parallel_basic_config.expert_parallel_size *
-                             runtime_config.parallel_basic_config.expert_world_size;
+  apply_weight_ = std::any_cast<bool>(parameters[parameter_index++]);
 
   // 权重&计算类型处理
   weight_dtype_ = GetDataType<T>();
@@ -79,6 +77,7 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
     compute_dtype_ = use_int4_fp8_moe_compute ? DataType::TYPE_BLOCK_FP8_E4M3 : compute_dtype_;
   }
 
+  // fp8 blockwise处理
   block_shape_.resize(2);
   if (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
     block_shape_ = {128, 128};
@@ -86,7 +85,17 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
     block_shape_ = {0, group_size};
   }
 
-  apply_weight_ = std::any_cast<bool>(parameters[parameter_index++]);
+  // 计算全局ep_size和ep_rank
+  global_expert_para_size_ = runtime_config.parallel_basic_config.expert_parallel_size *
+                             runtime_config.parallel_basic_config.expert_world_size;
+  size_t global_expert_para_rank_ =
+      context_->global->GetExpertParallelExpertNodeRank() * runtime_config.parallel_basic_config.expert_parallel_size +
+      rank_;
+
+  // 多机 + DP + EP 才使用deepep
+  using_deepep_ = runtime_config.parallel_basic_config.expert_world_size > 1 &&
+                  runtime_config.parallel_basic_config.attn_data_parallel_size > 1 &&
+                  runtime_config.parallel_basic_config.expert_parallel_size > 1;
 
   // Initialize GroupedTopkLayer
   grouped_topk_layer_ = std::make_shared<GroupedTopkLayer>();
@@ -96,16 +105,10 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
       use_e_score_correction_bias_};
   grouped_topk_layer_->Init(grouped_topk_params, runtime_config, context, rank);
 
-  // 判断是否在使用DeepEP
-  using_deepep_ = false;
   // 初始化非DeepEP的EP ExpertMap映射
-  if (global_expert_para_size_ > 1 && !using_deepep_) {
-    size_t ep_rank = context_->global->GetExpertParallelExpertNodeRank() *
-                         runtime_config.parallel_basic_config.expert_parallel_size +
-                     rank_;
-    size_t total_expert_num = expert_num_per_node_ * global_expert_para_size_;
-    expert_map_ =
-        std::make_shared<llm_kernels::nvidia::moe::ExpertMap>(global_expert_para_size_, ep_rank, total_expert_num);
+  if (!using_deepep_) {
+    expert_map_ = std::make_shared<llm_kernels::nvidia::moe::ExpertMap>(
+        global_expert_para_size_, global_expert_para_rank_, expert_num_per_node_ * global_expert_para_size_);
   }
   return Status();
 }
@@ -129,11 +132,11 @@ size_t MoeLayer::GetWorkspaceSizeT() {
     intermediate_cache3_size = AlignAddress(m * expert_topk_ * expert_hidden_size_ * sizeof(T));
     intermediate_cache1_and_cache3_size = std::max(intermediate_cache1_size, intermediate_cache3_size);  // 共享
     if (compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
-      if (enable_full_shared_expert_) {
+      if (using_deepep_) {
         // 提前传输fp8量化后的数据，空间大小按照max_token_num_计算
         // TODO(zakwang): 优化空间使用，复用已有的空间
         m = std::max(m, max_token_num_);
-        KLLM_LOG_INFO << fmt::format("enable_full_shared_expert_, m = {}", m);
+        KLLM_LOG_INFO << fmt::format("using_deepep_, m = {}", m);
       }
       a1_q_size = AlignAddress(m * expert_hidden_size_ * sizeof(char));
       a2_q_size = AlignAddress(m * expert_topk_ * expert_inter_size_ * sizeof(char));
@@ -238,7 +241,7 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
       w2_scale = input_tensors[3].scales->GetPtr<void>();
     }
 
-    if (enable_full_shared_expert_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
+    if (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       Tensor workspace_tensor(input_tensors[1].location, TYPE_FP8_E4M3, {num_tokens, hidden_size},
                               input_tensors[1].device_id, workspace_buffer_->GetPtr<void>());
       Tensor a1_q_tensor(input_tensors[1].location, TYPE_FP8_E4M3, {num_tokens, hidden_size},
@@ -252,124 +255,59 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
     // 使用 GroupedTopkLayer 计算 topk
     ExecuteGroupedTopk<T>(input_tensors, output_tensors);
 
-    if (global_expert_para_size_ == 1) {
-      void* hidden_states_ptr = input_tensors[0].GetPtr<void>();
-      if (enable_full_shared_expert_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
-        // 使用fp8的a1_q，hidden_states设置为nullptr
-        hidden_states_ptr = nullptr;
-      }
-      InvokeFusedMoe<T, false>(hidden_states_ptr,                 // hidden_states
-                               input_tensors[2].GetPtr<void>(),   // w1
-                               input_tensors[3].GetPtr<void>(),   // w2
-                               expert_topk_,                      // topk
-                               weight_dtype_,                     // weight_dtype
-                               compute_dtype_,                    // compute_dtype
-                               false,                             // is_marlin
-                               false,                             // use_triton
-                               w1_scale,                          // w1_scale
-                               w2_scale,                          // w2_scale
-                               nullptr,                           // w1_zp
-                               nullptr,                           // w2_zp
-                               a1_q_,                             // a1_q
-                               a2_q_,                             // a2_q
-                               a1_scale_,                         // a1_scale
-                               a2_scale_,                         // a2_scale
-                               block_shape_,                      // block_shape
-                               topk_weights_ptr_,                 // topk_weights_ptr
-                               topk_ids_ptr_,                     // topk_ids_ptr
-                               routed_scaling_factor_,            // routed_scaling_factor
-                               output_tensors[0].GetPtr<void>(),  // output_hidden_states
-                               intermediate_cache1_,              // intermediate_cache1
-                               intermediate_cache2_,              // intermediate_cache2
-                               intermediate_cache3_,              // intermediate_cache3
-                               fused_id_buffer_,                  // buffer_of_ids_in_kernel
-                               num_tokens,                        // num_tokens
-                               expert_num_per_node_,              // num_experts_per_node
-                               expert_hidden_size_,               // hidden_size
-                               expert_inter_size_,                // inter_size
-                               global_expert_para_size_,          // expert_para_size* expert_world_size
-                               dequant_workspace_,                // dequant_workspace
-                               rank_,                             // rank
-                               context_->device->GetPrimaryComputeStream().Get());  // stream
-    } else if (!using_deepep_) {
+    auto AutoInvoke = [&](auto template_param, void* hidden_states_ptr, void* output_hidden_states_ptr,
+                          int num_tokens) {
+      InvokeFusedMoe<T, template_param>(hidden_states_ptr,                // hidden_states
+                                        input_tensors[2].GetPtr<void>(),  // w1
+                                        input_tensors[3].GetPtr<void>(),  // w2
+                                        expert_topk_,                     // topk
+                                        weight_dtype_,                    // weight_dtype
+                                        compute_dtype_,                   // compute_dtype
+                                        false,                            // is_marlin
+                                        false,                            // use_triton
+                                        w1_scale,                         // w1_scale
+                                        w2_scale,                         // w2_scale
+                                        nullptr,                          // w1_zp
+                                        nullptr,                          // w2_zp
+                                        a1_q_,                            // a1_q
+                                        a2_q_,                            // a2_q
+                                        a1_scale_,                        // a1_scale
+                                        a2_scale_,                        // a2_scale
+                                        block_shape_,                     // block_shape
+                                        topk_weights_ptr_,                // topk_weights_ptr
+                                        topk_ids_ptr_,                    // topk_ids_ptr
+                                        routed_scaling_factor_,           // routed_scaling_factor
+                                        output_hidden_states_ptr,         // output_hidden_states
+                                        intermediate_cache1_,             // intermediate_cache1
+                                        intermediate_cache2_,             // intermediate_cache2
+                                        intermediate_cache3_,             // intermediate_cache3
+                                        fused_id_buffer_,                 // buffer_of_ids_in_kernel
+                                        num_tokens,                       // num_tokens
+                                        expert_num_per_node_,             // num_experts_per_node
+                                        expert_hidden_size_,              // hidden_size
+                                        expert_inter_size_,               // inter_size
+                                        global_expert_para_size_,         // expert_para_size * expert_world_size
+                                        dequant_workspace_,               // dequant_workspace
+                                        rank_,                            // rank
+                                        context_->device->GetPrimaryComputeStream().Get());  // stream
+    };
+
+    if (global_expert_para_size_ == 1) {  // 单卡情况
+      AutoInvoke(std::false_type{}, input_tensors[0].GetPtr<void>(), output_tensors[0].GetPtr<void>(), num_tokens);
+    } else if (!using_deepep_) {  // EP但不使用deepep
       expert_map_->InvokeExpertMapInplace(static_cast<int32_t*>(topk_ids_ptr_), num_tokens * expert_topk_,
                                           context_->device->GetPrimaryComputeStream().Get());
-      InvokeFusedMoe<T, true>(input_tensors[0].GetPtr<void>(),   // hidden_states from dispatch
-                              input_tensors[2].GetPtr<void>(),   // w1
-                              input_tensors[3].GetPtr<void>(),   // w2
-                              expert_topk_,                      // topk
-                              weight_dtype_,                     // weight_dtype
-                              compute_dtype_,                    // compute_dtype
-                              false,                             // is_marlin
-                              false,                             // use_triton
-                              w1_scale,                          // w1_scale
-                              w2_scale,                          // w2_scale
-                              nullptr,                           // w1_zp
-                              nullptr,                           // w2_zp
-                              a1_q_,                             // a1_q
-                              a2_q_,                             // a2_q
-                              a1_scale_,                         // a1_scale
-                              a2_scale_,                         // a2_scale
-                              block_shape_,                      // block_shape
-                              topk_weights_ptr_,                 // topk_weights_ptr
-                              topk_ids_ptr_,                     // topk_ids_ptr
-                              routed_scaling_factor_,            // routed_scaling_factor
-                              output_tensors[0].GetPtr<void>(),  // output_hidden_states
-                              intermediate_cache1_,              // intermediate_cache1
-                              intermediate_cache2_,              // intermediate_cache2
-                              intermediate_cache3_,              // intermediate_cache3
-                              fused_id_buffer_,                  // buffer_of_ids_in_kernel
-                              num_tokens,                        // num_tokens
-                              expert_num_per_node_,              // num_experts
-                              expert_hidden_size_,               // hidden_size
-                              expert_inter_size_,                // inter_size
-                              global_expert_para_size_,          // expert_para_size * expert_world_size
-                              dequant_workspace_,                // dequant_workspace
-                              rank_,                             // rank
-                              context_->device->GetPrimaryComputeStream().Get());  // stream
-    } else {
+      AutoInvoke(std::true_type{}, input_tensors[0].GetPtr<void>(), output_tensors[0].GetPtr<void>(), num_tokens);
+    } else {  // EP使用deepep
       const size_t dispatch_num_tokens = output_tensors[1].shape[0];
       if (dispatch_num_tokens > 0) {
         void* hidden_states_ptr = output_tensors[1].GetPtr<void>();
-        if (enable_full_shared_expert_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
+        if (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
           // 使用fp8的a1_q，hidden_states设置为nullptr
           hidden_states_ptr = nullptr;
         }
-        InvokeFusedMoe<T, true>(hidden_states_ptr,                 // hidden_states from dispatch
-                                input_tensors[2].GetPtr<void>(),   // w1
-                                input_tensors[3].GetPtr<void>(),   // w2
-                                expert_topk_,                      // topk
-                                weight_dtype_,                     // weight_dtype
-                                compute_dtype_,                    // compute_dtype
-                                false,                             // is_marlin
-                                false,                             // use_triton
-                                w1_scale,                          // w1_scale
-                                w2_scale,                          // w2_scale
-                                nullptr,                           // w1_zp
-                                nullptr,                           // w2_zp
-                                a1_q_,                             // a1_q
-                                a2_q_,                             // a2_q
-                                a1_scale_,                         // a1_scale
-                                a2_scale_,                         // a2_scale
-                                block_shape_,                      // block_shape
-                                topk_weights_ptr_,                 // topk_weights_ptr
-                                topk_ids_ptr_,                     // topk_ids_ptr
-                                routed_scaling_factor_,            // routed_scaling_factor
-                                output_tensors[1].GetPtr<void>(),  // output_hidden_states
-                                intermediate_cache1_,              // intermediate_cache1
-                                intermediate_cache2_,              // intermediate_cache2
-                                intermediate_cache3_,              // intermediate_cache3
-                                fused_id_buffer_,                  // buffer_of_ids_in_kernel
-                                dispatch_num_tokens,               // num_tokens
-                                expert_num_per_node_,              // num_experts
-                                expert_hidden_size_,               // hidden_size
-                                expert_inter_size_,                // inter_size
-                                global_expert_para_size_,          // expert_para_size * expert_world_size
-                                dequant_workspace_,                // dequant_workspace
-                                rank_,                             // rank
-                                context_->device->GetPrimaryComputeStream().Get());  // stream
+        AutoInvoke(std::true_type{}, hidden_states_ptr, output_tensors[1].GetPtr<void>(), dispatch_num_tokens);
       }
-
       // Combine is an in-place operation
       Combine({output_tensors[1]}, output_tensors);
     }
