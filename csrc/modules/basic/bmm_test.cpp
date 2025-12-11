@@ -1,25 +1,17 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include <stdlib.h>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-
-#include "models/common/common_weight.h"
 #include "modules/basic/bmm.h"
 
 #include "configure/context.h"
 #include "configure/environment.h"
 #include "models/base/fake_weight_for_test.h"
+#include "models/common/common_weight.h"
 #include "tests/test.h"
-#include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/tensor.h"
-// #include <cuda_runtime.h>
 
 using namespace ksana_llm;
-using namespace std;
 
 template <typename T>
 DataType GetKsanaDataType();
@@ -37,7 +29,6 @@ GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
 #undef GET_KSANA_DATA_TYPE
 
 void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector) {
-  DeviceSynchronize();
   int device_rank;
   GetDevice(&device_rank);
 
@@ -69,8 +60,7 @@ void RandomizeInputData(std::vector<float>& input_data1, size_t tokens, size_t h
 template <typename T>
 void BatchedMatmul(const std::vector<T>& input_data, const std::vector<T>& weight, std::vector<T>& output,
                    size_t tokens, size_t heads, size_t qk_nope_dim, size_t kv_lora_rank) {
-  size_t output_size = heads * tokens * kv_lora_rank;
-  assert(output.size() == output_size);
+  assert(output.size() == heads * tokens * kv_lora_rank);
 
   for (size_t h = 0; h < heads; ++h) {             // heads
     for (size_t t = 0; t < tokens; ++t) {          // tokens
@@ -81,7 +71,7 @@ void BatchedMatmul(const std::vector<T>& input_data, const std::vector<T>& weigh
           sum += input_data[t * heads * qk_nope_dim + h * qk_nope_dim + k] *
                  weight[h * qk_nope_dim * kv_lora_rank + k * kv_lora_rank + n];
         }
-        // output[heads, tokens, kv_lora_rank]
+        // output[tokens, heads, kv_lora_rank]
         output[t * heads * kv_lora_rank + h * kv_lora_rank + n] = sum;
       }
     }
@@ -120,7 +110,6 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
 
   RuntimeConfig runtime_config;
   runtime_config.inter_data_type = GetKsanaDataType<T>();
-  runtime_config.inter_data_type = GetKsanaDataType<T>();
 
   int rank = 0;
   auto ctx = std::make_shared<Context>();
@@ -130,11 +119,11 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   size_t byte_size1 = elem_count1 * sizeof(T);
   GTEST_LOG_(INFO) << "typesize: " << sizeof(T);
 
-  // input1,2
+  // input
   size_t elem_count2 = heads * qk_nope_dim * tokens;
   size_t byte_size2 = elem_count2 * sizeof(T);
 
-  // intput3/output
+  // output
   size_t elem_count3 = kv_lora_rank * tokens * heads;
   size_t byte_size3 = elem_count3 * sizeof(T);
 
@@ -148,7 +137,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {heads, qk_nope_dim, kv_lora_rank}, 0,
                     new_buf);
 
-  vector<float> input_data(new_tensor.GetElementNumber());
+  std::vector<float> input_data(new_tensor.GetElementNumber());
   RandomizeInputData(input_data, heads, qk_nope_dim, kv_lora_rank);
   AssignFromVector(new_tensor, input_data);
 
@@ -172,28 +161,18 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   ASSERT_EQ(err, cudaSuccess) << "CUDA memory allocation failed for gpu_buf: " << cudaGetErrorString(err);
   Tensor gpu_tensor(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, qk_nope_dim}, 0, gpu_buf);
   std::vector<float> input_data1(tokens * heads * qk_nope_dim);
-  RandomizeInputData(input_data1, tokens, heads, qk_nope_dim);
+  RandomizeInputData(input_data1, heads, tokens, qk_nope_dim);
   AssignFromVector(gpu_tensor, input_data1);
-  void* gpu_buf1 = nullptr;
-  cudaError_t err1 = cudaMalloc(&gpu_buf1, byte_size2);
-  ASSERT_EQ(err1, cudaSuccess) << "CUDA memory allocation failed for gpu_buf1: " << cudaGetErrorString(err1);
-  Tensor gpu_tensor1(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {heads, tokens, qk_nope_dim}, 0, gpu_buf1);
 
+  // The space used for calculating the output
   void* gpu_buf2 = nullptr;
   cudaError_t err2 = cudaMalloc(&gpu_buf2, byte_size3);
   ASSERT_EQ(err2, cudaSuccess) << "CUDA memory allocation failed for gpu_buf1: " << cudaGetErrorString(err2);
-  Tensor gpu_tensor2(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {heads, tokens, kv_lora_rank}, 0,
+  Tensor gpu_tensor2(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, kv_lora_rank}, 0,
                      gpu_buf2);
 
-  // The space used for calculating the output
-  void* gpu_buf3 = nullptr;
-  cudaError_t err3 = cudaMalloc(&gpu_buf3, byte_size3);
-  ASSERT_EQ(err3, cudaSuccess) << "CUDA memory allocation failed for gpu_buf1: " << cudaGetErrorString(err3);
-  Tensor gpu_tensor3(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, kv_lora_rank}, 0,
-                     gpu_buf3);
-
-  std::vector<Tensor> input_tensors = {gpu_tensor, gpu_tensor1, gpu_tensor2};
-  std::vector<Tensor> output_tensors = {gpu_tensor3};
+  std::vector<Tensor> input_tensors = {gpu_tensor};
+  std::vector<Tensor> output_tensors = {gpu_tensor2};
 
   Status status = my_bmm.Forward(input_tensors, output_tensors);
 
@@ -220,7 +199,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
 TEST(BmmInitTest, half_type) {
   std::string test_type = "half_type";
   size_t heads = 4, qk_nope_dim = 4, kv_lora_rank = 2, tokens = 8;
- TestBmmWithType<half>(heads, qk_nope_dim, kv_lora_rank, tokens, test_type);
+  TestBmmWithType<half>(heads, qk_nope_dim, kv_lora_rank, tokens, test_type);
 }
 
 // float test
@@ -242,13 +221,6 @@ TEST(BmmInitTest, tokens_e1) {
   std::string test_type = "tokens_e1";
   size_t heads = 8, qk_nope_dim = 12, kv_lora_rank = 20, tokens = 1;
   TestBmmWithType<half>(heads, qk_nope_dim, kv_lora_rank, tokens, test_type);
-}
-
-// input_tensors[0].shape[0] == heads_num_per_tp test
-TEST(BmmInitTest, heads_e_tokens) {
-  std::string test_type = "heads_e_tokens";
-  size_t heads = 4, qk_nope_dim = 4, kv_lora_rank = 2, tokens = 4;
-  TestBmmWithType<float>(heads, qk_nope_dim, kv_lora_rank, tokens, test_type);
 }
 
 // find algo

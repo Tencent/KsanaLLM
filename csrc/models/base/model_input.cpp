@@ -284,14 +284,12 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
   dp_context_tokens = 0;
   dp_decode_tokens = 0;
-  total_prefix_len = 0;
   dp_total_prefix_len = 0;
   total_sampling_token_num_ = 0;
   context_kv_cache_block_num = 0;
   decode_kv_cache_block_num = 0;
   for (const auto& req : forward_reqs) {
     if (req.GetType() == ForwardRequestType::kFlash) {
-      total_prefix_len += req.prefix_cache_len;
       if (req.attn_dp_group_id == attn_dp_group_id_) {
         dp_context_tokens += req.GetInputIdsLength();
         dp_total_prefix_len += req.prefix_cache_len;

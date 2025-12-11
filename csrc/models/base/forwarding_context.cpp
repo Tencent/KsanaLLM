@@ -65,7 +65,7 @@ void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_toke
 
     // For buffer reuse of MlaFlashAtten, see MlaAttenVarlen for details.
     // max (q, k, v)
-    size_t mla_flash_attn_size = std::max((qk_nope_head_dim + qk_rope_head_dim), (v_head_dim));
+    size_t mla_flash_attn_size = std::max((qk_nope_head_dim + qk_rope_head_dim), v_head_dim);
     // shared_buffer is also used to store one of q,k,v
     shared_buffer_unit_size = std::max(shared_buffer_unit_size, head_num_per_tp * mla_flash_attn_size);
     mla_max_dim = std::max(mla_max_dim, head_num_per_tp * mla_flash_attn_size);
@@ -74,9 +74,6 @@ void ForwardingBuffers::CalculateBuffersShape(size_t batch_size, size_t max_toke
     size_t mla_page_attn_size = kv_lora_rank * (head_num_per_tp * 2 + 1) + qk_rope_head_dim * (head_num_per_tp + 1);
     mla_page_attn_size = std::max(mla_page_attn_size, head_num_per_tp * mla_flash_attn_size);
     vocab_size_pad = std::max(vocab_size_pad, mla_page_attn_size);
-    if (runtime_config.enable_o_proj_out_of_dp) {
-      shared_buffer_unit_size = std::max(shared_buffer_unit_size, head_num_per_tp * v_head_dim);
-    }
 
     const size_t token_num_per_dp = max_token_num;
     mla_hidden_buffer_size = token_num_per_dp * mla_max_dim;
@@ -152,9 +149,6 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
   buffers_ = std::make_unique<ForwardingBuffers>();
   buffers_->Init(context, rank, model_config, runtime_config, use_mtp, buffer_mgr);
 
-  int head_num = model_config.head_num;
-  int size_per_head = model_config.size_per_head;
-  int hidden_units = size_per_head * head_num;
   size_t max_token_num = runtime_config.max_step_token_num;
   const size_t residual_buffer_size = max_token_num * model_config.hidden_units;
   const DataType weight_type = model_config.weight_data_type;
@@ -265,7 +259,6 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
       model_input_->single_token_request_max_tokens,  // max request tokens of request that use page_attention kernel
       model_input_->decode_kv_cache_block_num,        // total kv cache block num that use page_attention kernel
       model_input_->dp_max_forwarding_tokens,         // used for blocked_prefill
-      model_input_->total_prefix_len,
       model_input_->dp_multi_token_request_num,
       model_input_->dp_multi_token_request_max_tokens,
       model_input_->dp_single_token_request_num,
