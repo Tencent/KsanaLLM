@@ -270,7 +270,6 @@ class Compiler {
     Runtime* cachedRuntime = runtimeCache[path.string()];
     if (cachedRuntime != nullptr) {
       if (kJitDebugging) {
-        // TODO(jinxcwu): 这里原本是TLLM_LOG_INFO
         printf("Using cached JIT runtime %s during build (thread %d)\n", name.c_str(), thread_id);
       }
       return cachedRuntime;

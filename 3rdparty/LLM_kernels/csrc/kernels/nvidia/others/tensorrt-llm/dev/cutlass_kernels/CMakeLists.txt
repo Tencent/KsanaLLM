@@ -1,5 +1,3 @@
-add_definitions(-DENABLE_FP4=ON)
-
 # The Python executable will only be defined if building with Torch support. If
 # not, we need to find it here.
 if(NOT Python3_EXECUTABLE)
@@ -104,6 +102,8 @@ target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_k
 target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE COMPILE_HOPPER_TMA_GROUPED_GEMMS)
 target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL)
 target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE NDEBUG)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE ENABLE_BF16)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE ENABLE_FP4)
 
 # for test
 file(GLOB_RECURSE CUTLASS_KERNEL_MOE_GEMM_TEST_SRCS fused_moe_runner_test.cu)
@@ -112,3 +112,8 @@ cc_test(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_ru
     llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels
     torch c10
     cutlass_c4x)
+if(TARGET llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test)
+    target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test PRIVATE NDEBUG)
+    target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test PRIVATE ENABLE_BF16)
+    target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test PRIVATE ENABLE_FP4)
+endif()

@@ -144,22 +144,22 @@ Status CutlassMoeLayer::Preprocess(const ModelConfig& model_config, const Runtim
     auto get_gemm_best_tactic = [&](int64_t gemm_idx, size_t warmup_iters, size_t profile_iters) -> int64_t {
       // 获取workspace
       size_t profile_workspace_size = cutlass_moe_wrapper_->GetProfileWorkspace(
-          fc1_expert_weights, std::nullopt, fc2_expert_weights, std::nullopt, profile_token, false, false, gemm_idx, -1,
-          true, context_->device->GetPrimaryComputeStream().Get());
+          fc1_expert_weights, std::nullopt, fc2_expert_weights, std::nullopt, profile_token, gemm_idx, -1, true,
+          context_->device->GetPrimaryComputeStream().Get());
       // 开辟workspace
       Tensor profile_workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {profile_workspace_size}, rank_);
       // 设置workspace
       cutlass_moe_wrapper_->SetProfileWorkspace(profile_workspace.GetPtr<void>(), fc1_expert_weights, std::nullopt,
-                                                fc2_expert_weights, std::nullopt, profile_token, false, false, gemm_idx,
-                                                -1, true, context_->device->GetPrimaryComputeStream().Get());
+                                                fc2_expert_weights, std::nullopt, profile_token, gemm_idx, -1, true,
+                                                context_->device->GetPrimaryComputeStream().Get());
       // 获取最优tactic
       int64_t best_tactic = -1;
       float best_tactic_time = std::numeric_limits<float>::max();
-      int64_t tactic_num = cutlass_moe_wrapper_->GetTacticNum();
+      int64_t tactic_num = cutlass_moe_wrapper_->GetTacticNum(gemm_idx);
       for (int64_t tactic = 0; tactic < tactic_num; tactic++) {
         auto kernel = [&]() {
           cutlass_moe_wrapper_->RunGemmProfile(fc1_expert_weights, std::nullopt, fc2_expert_weights, std::nullopt,
-                                               profile_token, false, false, gemm_idx, tactic, false,
+                                               profile_token, gemm_idx, tactic, false,
                                                context_->device->GetPrimaryComputeStream().Get());
         };
         float tactic_time = MeasureCudaExecutionTime(kernel, context_->device->GetPrimaryComputeStream().Get(),

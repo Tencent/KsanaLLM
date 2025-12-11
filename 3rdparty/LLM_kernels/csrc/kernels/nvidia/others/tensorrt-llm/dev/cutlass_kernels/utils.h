@@ -9,7 +9,8 @@
 
 namespace llm_kernels::nvidia::tensorrt_llm::dev {
 
-enum ScalarType { Long, Float8_e4m3fn, QUInt4x2, Int, Float, BFloat16, Half };
+/** ScalarType: 轻量数据类型枚举，用于内部表示（替代 torch::ScalarType），含常用浮点/整型与设备/量化格式。 */
+enum ScalarType { Long, Float8_e4m3fn, QUInt4x2, Int, Float, BFloat16, Half, Byte, Char };
 
 template <typename T>
 inline ScalarType GetScalarType();
@@ -24,6 +25,7 @@ GET_SCALAR_TYPE(__nv_bfloat16, ScalarType::BFloat16);
 GET_SCALAR_TYPE(int32_t, ScalarType::Int);
 #undef GET_SCALAR_TYPE
 
+/** Tensor: 轻量张量描述，包含裸指针、shape 和 dtype；不负责 data 的内存管理。 */
 struct Tensor {
   void* data;
   std::vector<size_t> shape;
