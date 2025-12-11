@@ -16,8 +16,6 @@ class MarlinMoeLayer : public BaseLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
-
   virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
 
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
