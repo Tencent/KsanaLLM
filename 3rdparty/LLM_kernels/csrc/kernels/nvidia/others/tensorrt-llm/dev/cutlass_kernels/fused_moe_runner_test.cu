@@ -243,9 +243,8 @@ class NvidiaCutlassMoeTestSuit : public NvidiaTestSuitBase {
         MemoryType::MEMORY_GPU,
         {model_cfg.expert_size_per_partition, model_cfg.hidden_size, model_cfg.intermediate_size_per_partition / 2},
         false);
-    BufferMeta fc31_act_scale = CreateBuffer<dtype>(MemoryType::MEMORY_GPU, {1, model_cfg.hidden_size}, false);
-    BufferMeta fc2_act_scale =
-        CreateBuffer<dtype>(MemoryType::MEMORY_GPU, {1, model_cfg.intermediate_size_per_partition, 1}, false);
+    BufferMeta fc31_act_scale = CreateBuffer<dtype>(MemoryType::MEMORY_GPU, {1}, false);
+    BufferMeta fc2_act_scale = CreateBuffer<dtype>(MemoryType::MEMORY_GPU, {1}, false);
     BufferMeta fc31_weight_scale = CreateBuffer<dtype>(
         MemoryType::MEMORY_GPU,
         {model_cfg.expert_size_per_partition, model_cfg.hidden_size / (128 * model_cfg.interleave[0]),
@@ -395,12 +394,8 @@ class NvidiaCutlassMoeTestSuit : public NvidiaTestSuitBase {
         {static_cast<int64_t>(model_cfg.expert_size_per_partition), static_cast<int64_t>(model_cfg.hidden_size),
          static_cast<int64_t>(model_cfg.intermediate_size_per_partition / 2)},
         int8_option);
-    torch::Tensor fc31_act_scale =
-        torch::empty({static_cast<int64_t>(1), static_cast<int64_t>(model_cfg.hidden_size)}, dtype_option);
-    torch::Tensor fc2_act_scale =
-        torch::empty({static_cast<int64_t>(1), static_cast<int64_t>(model_cfg.intermediate_size_per_partition),
-                      static_cast<int64_t>(1)},
-                     dtype_option);
+    torch::Tensor fc31_act_scale = torch::empty({static_cast<int64_t>(1)}, dtype_option);
+    torch::Tensor fc2_act_scale = torch::empty({static_cast<int64_t>(1)}, dtype_option);
     torch::Tensor fc31_weight_scale =
         torch::empty({static_cast<int64_t>(model_cfg.expert_size_per_partition),
                       static_cast<int64_t>(model_cfg.hidden_size / (128 * model_cfg.interleave[0])),

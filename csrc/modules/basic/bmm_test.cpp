@@ -149,7 +149,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   BufferManager buffer_mgr;
   buffer_mgr.SetRank(rank);
 
-  GroupQuantBackend backend = NONE_QUANT;
+  LinearComputeBackend backend = DEFAULT_LINEAR_BACKEND;
   LayerCreationContext creation_ctx;
   creation_ctx.Init(bmm_weight, ctx, rank, *pipeline_config, model_config, runtime_config, &buffer_mgr);
 

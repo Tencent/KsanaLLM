@@ -1288,6 +1288,9 @@ __global__ void expandInputRowsKernel(InputActivationsType const* unpermuted_inp
                                                    : TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentMXFPX;
   int64_t const padded_hidden_size = TmaWarpSpecializedGroupedGemmInput::alignToSfDim(hidden_size, min_k_dim_alignment);
 
+  // NOTE(jinxcwu) 遵循act_scale和alpha都只有一个有效值的假设进行优化
+  register const InputActivationsType prequant_scale = prequant_scales[0];
+
   int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
   for (int64_t permuted_row = blockIdx.x; permuted_row < num_valid_tokens; permuted_row += gridDim.x) {
     int64_t const unpermuted_row = permuted_row_to_unpermuted_row[permuted_row];
@@ -1361,12 +1364,7 @@ __global__ void expandInputRowsKernel(InputActivationsType const* unpermuted_inp
                     "Input and output types must be different for AWQ");
       for (int elem_index = start_offset; elem_index < num_elems_in_col; elem_index += stride) {
         auto frag_elems = source_row_ptr[elem_index];
-
-        CUTLASS_PRAGMA_UNROLL
-        for (int e = 0; e < ELEM_PER_THREAD; e++) {
-          frag_elems[e] = frag_elems[e] * prequant_scales[elem_index * ELEM_PER_THREAD + e];
-        }
-
+        frag_elems = frag_elems * prequant_scale;
         dest_row_ptr[elem_index] = arrayConvert<DataElem, OutputElem>(frag_elems);
       }
     } else {
@@ -1900,7 +1898,8 @@ __global__ void doActivationKernel(T* output, GemmOutputType const* gemm_result,
                                    int64_t const* expert_first_token_offset, int num_experts_per_node,
                                    int64_t inter_size, float const* fc2_act_global_scale, bool use_per_expert_act_scale,
                                    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_act_sf_flat,
-                                   ActivationParams activation_params) {
+                                   ActivationParams activation_params,
+                                   GemmOutputType const* prequant_scales = nullptr) {
 #ifdef ENABLE_FP4
   constexpr bool IsNVFP4 = std::is_same_v<T, __nv_fp4_e2m1> &&
                            BlockScalingType == TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4;
@@ -1934,6 +1933,8 @@ __global__ void doActivationKernel(T* output, GemmOutputType const* gemm_result,
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
+  // NOTE(jinxcwu) 遵循act_scale和alpha都只有一个有效值的假设进行优化
+  register const float prequant_scale = prequant_scales ? static_cast<float>(prequant_scales[0]) : 1.0f;
   for (int64_t token = blockIdx.x; token < num_valid_tokens; token += gridDim.x) {
     size_t gemm_result_offset = token * inter_size * gated_size_mul;
     size_t output_offset = token * inter_size;
@@ -2004,7 +2005,7 @@ __global__ void doActivationKernel(T* output, GemmOutputType const* gemm_result,
         }
       }();
 
-      auto post_act_val = gate_act * quant_scale;
+      auto post_act_val = gate_act * prequant_scale;
 
       if constexpr (IsNVFP4 || IsMXFP8) {
         // We use GemmOutputType as the intermediate compute type as that should always be unquantized
@@ -2155,7 +2156,8 @@ void doActivation(T* output, GemmOutputType const* gemm_result, float const* fp8
   config.attrs = attrs;
   cudaLaunchKernelEx(&config, fn, output, gemm_result, fp8_quant, bias, bias_is_broadcast, expert_first_token_offset,
                      num_experts_per_node, inter_size, quant_params.fp4.fc2.act_global_scale, use_per_expert_act_scale,
-                     fc2_act_sf_flat, activation_type);
+                     fc2_act_sf_flat, activation_type,
+                     reinterpret_cast<GemmOutputType const*>(quant_params.groupwise.fc2.act_scales));
 }
 
 // ============================== Lora Add Bias =================================
@@ -2776,7 +2778,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, Enab
     sync_stream_check_cuda_error(stream);
 
     // TODO: when bias_is_broadcast is false, fuse bias to gemm
-    using GatedActOutputType = std::conditional_t<use_w4afp8, BackBoneType, T>;
+    using GatedActOutputType = T;
     bool use_per_expert_act_scale = use_fp4        ? quant_params.fp4.fc2.use_per_expert_act_scale
                                     : use_wfp4afp8 ? quant_params.fp8_mxfp4.fc2.use_per_expert_act_scale
                                     : use_fp8      ? quant_params.fp8.fc2_use_per_expert_act_scale
@@ -3274,16 +3276,13 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, Enab
     sync_stream_check_cuda_error(stream);
   } else {
     bool fused_prologue_result = false;
-    if (!use_w4_groupwise) {
-      // WAR: fusedBuildExpertMapsSortFirstToken kernel will lead to illegal memory access for W4AFP8
-      fused_prologue_result =
-          fusedBuildExpertMapsSortFirstToken(token_selected_experts, permuted_row_to_unpermuted_row_,
-                                             unpermuted_row_to_permuted_row, expert_first_token_offset_, num_rows,
-                                             num_experts_per_node, experts_per_token, start_expert, end_expert, stream);
-    }
-
+    // NOTE(jinxcwu) 经过压测是正常可用的
+    // WAR: fusedBuildExpertMapsSortFirstToken kernel will lead to illegal memory access for W4AFP8
+    fused_prologue_result =
+        fusedBuildExpertMapsSortFirstToken(token_selected_experts, permuted_row_to_unpermuted_row_,
+                                           unpermuted_row_to_permuted_row, expert_first_token_offset_, num_rows,
+                                           num_experts_per_node, experts_per_token, start_expert, end_expert, stream);
     if (!fused_prologue_result) {
-      TLLM_LOG_TRACE("Falling back to unfused prologue");
       threeStepBuildExpertMapsSortFirstToken(token_selected_experts, permuted_token_selected_experts_,
                                              permuted_row_to_unpermuted_row_, unpermuted_row_to_permuted_row,
                                              expert_first_token_offset_, blocked_expert_counts_,
@@ -3333,15 +3332,14 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, Enab
     }
     sync_stream_check_cuda_error(stream);
     Self::gemm1(
-        moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, fc1_result_, glu_inter_result_,
+        moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, reinterpret_cast<T*>(smoothed_act_), glu_inter_result_,
         expert_first_token_offset_, gemm1_tma_ws_input, fc1_expert_weights, fc1_expert_biases, num_valid_tokens_ptr,
         fc1_int_scales, fc1_fp8_dequant, use_wfp4afp8 ? fc2_wfp4afp8_quant_scale : fc2_fp8_quant, fc1_fp4_act_scale_,
         fc2_fp4_act_scale_, quant_params, num_rows, expanded_num_rows, hidden_size, inter_size, num_experts_per_node,
         fc1_activation_type, alpha_scale_ptr_array_fc1_, !use_lora, stream, *gemm1_config_, false, nullptr, nullptr);
     sync_stream_check_cuda_error(stream);
 
-    auto gemm2_input = applyPrequantScale(smoothed_act_, fc1_result_, quant_params.groupwise.fc2.act_scales,
-                                          num_valid_tokens_ptr, expanded_num_rows, inter_size, use_awq, stream);
+    auto gemm2_input = reinterpret_cast<T const*>(smoothed_act_);
     sync_stream_check_cuda_error(stream);
     Self::gemm2(moe_gemm_runner_, blockscale_gemm_runner, gemm2_input, fc2_result_, final_output,
                 expert_first_token_offset_, gemm2_tma_ws_input, fc2_expert_weights, fc2_expert_biases, fc2_int_scales,

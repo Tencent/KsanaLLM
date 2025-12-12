@@ -197,8 +197,7 @@ bool getEnvEnablePDL() {
 
   std::call_once(flag, [&]() {
     if (getSMVersion() >= 90) {
-      // PDL will be enabled by setting the env variables `TRTLLM_ENABLE_PDL` to `1`
-      enablePDL = getBoolEnv("TRTLLM_ENABLE_PDL");
+      enablePDL = true;
     }
   });
   return enablePDL;

@@ -15,7 +15,7 @@ class Linear {
  public:
   // Disable a default constructor
   Linear(const std::string& weight_name, const LayerCreationContext& creation_context,
-         const GroupQuantBackend& group_quant_backend, const bool skip_quant = false);
+         const LinearComputeBackend& linear_compute_backend, const bool skip_quant = false);
 
   ~Linear() = default;
 

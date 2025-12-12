@@ -922,13 +922,10 @@ Status NewDeepSeekV3WeightImpl<T>::PostProcessInt4QuantWeights(
                     context_->device->GetMemoryManageStream());
         device_model_weights.at(experts_weight_name).input_alpha = &(device_model_weights[alpha_name]);
         // 生成act_scale
-        torch::Tensor act_scale_tensor =
-            torch::full({1, new_deepseek_v3_config->hidden_units}, 1 / input_scale_max, float_option)
-                .to(GetTorchDataType<T>());
+        torch::Tensor act_scale_tensor = torch::full({1}, 1 / input_scale_max, float_option).to(GetTorchDataType<T>());
         const std::string act_scale_name = GetReplacedName(experts_weight_name, "weight", "act_scale");
-        device_model_weights[act_scale_name] =
-            Tensor(MemoryLocation::LOCATION_DEVICE, GetDataType<T>(), {1, new_deepseek_v3_config->hidden_units},
-                   dev_rank, nullptr, &(context_->device->GetMemoryManageStream()));
+        device_model_weights[act_scale_name] = Tensor(MemoryLocation::LOCATION_DEVICE, GetDataType<T>(), {1}, dev_rank,
+                                                      nullptr, &(context_->device->GetMemoryManageStream()));
         MemcpyAsync(device_model_weights[act_scale_name].GetPtr<void>(), act_scale_tensor.data_ptr(),
                     act_scale_tensor.numel() * act_scale_tensor.element_size(), MEMCPY_DEVICE_TO_DEVICE,
                     context_->device->GetMemoryManageStream());
@@ -1142,7 +1139,8 @@ Tensor NewDeepSeekV3WeightImpl<T>::DequantGptqWeight(Tensor& qweight, int dev_ra
                             {input_size_per_tp * pack_factor, qweight.shape[1]}, dev_rank, nullptr,
                             &(context_->device->GetMemoryManageStream()));
   }
-  if (new_deepseek_v3_config->quant_config.backend == MACHETE_BACKEND && new_deepseek_v3_config->ContainGptqWeights()) {
+  if (new_deepseek_v3_config->quant_config.backend == MACHETE_LINEAR_BACKEND &&
+      new_deepseek_v3_config->ContainGptqWeights()) {
     size_t m = input_size_per_tp * pack_factor;
     size_t n = qweight.shape[1];
     // 获取 workspace

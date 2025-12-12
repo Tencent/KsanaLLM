@@ -739,7 +739,6 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
   marlin_matmul_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(marlin_matmul_layer.GetWorkspaceSize()));
 
-
   // 准备输入张量
   const size_t m = 96;  // 实际使用的m值，小于max_m
   const size_t bits = 4;
@@ -954,7 +953,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
           matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
                                             {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
-                                            QUANT_GPTQ, MACHETE_BACKEND);
+                                            QUANT_GPTQ, MACHETE_LINEAR_BACKEND);
       layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
       layer->Preprocess(model_config, runtime_config);
     }
@@ -975,7 +974,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
               matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
                                                 {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
-                                                QUANT_GPTQ, MACHETE_BACKEND);
+                                                QUANT_GPTQ, MACHETE_LINEAR_BACKEND);
           layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
           layer->Preprocess(model_config, runtime_config);
         }
@@ -1025,7 +1024,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
           matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
                                             {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
-                                            QUANT_GPTQ, CUTLASS_BACKEND);
+                                            QUANT_GPTQ, CUTLASS_LINEAR_BACKEND);
       layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
       layer->Preprocess(model_config, runtime_config);
     }
@@ -1046,7 +1045,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
               matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
                                                 {max_m, nk.first, nk.second, groupsize, is_awq, is_gptq_desc, is_k_full,
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
-                                                QUANT_GPTQ, CUTLASS_BACKEND);
+                                                QUANT_GPTQ, CUTLASS_LINEAR_BACKEND);
           layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
           layer->Preprocess(model_config, runtime_config);
         }
@@ -1633,10 +1632,8 @@ TEST_F(LayerTest, MoeLayerTest) {
     torch::Tensor w2_weight = torch::empty({static_cast<int64_t>(expert_num), static_cast<int64_t>(expert_hidden_size),
                                             static_cast<int64_t>(expert_inter_size / 2)},
                                            int8_option);
-    torch::Tensor fc13_act_scale =
-        torch::empty({static_cast<int64_t>(1), static_cast<int64_t>(expert_hidden_size)}, dtype_option);
-    torch::Tensor fc2_act_scale =
-        torch::empty({static_cast<int64_t>(1), static_cast<int64_t>(expert_inter_size)}, dtype_option);
+    torch::Tensor fc13_act_scale = torch::empty({static_cast<int64_t>(1)}, dtype_option);
+    torch::Tensor fc2_act_scale = torch::empty({static_cast<int64_t>(1)}, dtype_option);
     torch::Tensor fc13_weight_scale = torch::empty(
         {static_cast<int64_t>(expert_num), static_cast<int64_t>(expert_hidden_size / (128 * interleave[0])),
          static_cast<int64_t>(expert_inter_size * 2 * interleave[0])},
@@ -1745,12 +1742,8 @@ TEST_F(LayerTest, MoeLayerTest) {
     inputs[2].scales = &scales[0];
     inputs[3].scales = &scales[1];
     std::vector<Tensor> input_scales(2);
-    input_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                             {static_cast<size_t>(fc13_act_scale.size(0)), static_cast<size_t>(fc13_act_scale.size(1))},
-                             kDeviceRank, fc13_act_scale.data_ptr());
-    input_scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
-                             {static_cast<size_t>(fc2_act_scale.size(0)), static_cast<size_t>(fc2_act_scale.size(1))},
-                             kDeviceRank, fc2_act_scale.data_ptr());
+    input_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, kDeviceRank, fc13_act_scale.data_ptr());
+    input_scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, kDeviceRank, fc2_act_scale.data_ptr());
     inputs[2].input_scales = &input_scales[0];
     inputs[3].input_scales = &input_scales[1];
     std::vector<Tensor> alpha(2);
