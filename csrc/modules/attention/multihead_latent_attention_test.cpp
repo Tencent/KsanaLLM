@@ -201,7 +201,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
       STATUS_CHECK_RETURN(cast_layer_->Forward(
           {hidden_buffer_tensors_0[0], forwarding_context_->GetAttentionForwardContext().forward_shape},
           hidden_buffer_tensors_1));
-      StreamSynchronize(context_->GetComputeStreams()[rank_]);
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
       Memcpy(input_data.data(), hidden_buffer_tensors_1[0].template GetPtr<void>(),
              sizeof(float) * hidden_buffer_tensors_0[0].GetElementNumber(), MEMCPY_DEVICE_TO_HOST);
     }

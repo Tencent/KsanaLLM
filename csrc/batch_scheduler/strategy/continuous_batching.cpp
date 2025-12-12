@@ -797,7 +797,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         }
 
         // The flexible cache handling could be placed prior to the split_fuse break. Try moving it after testing.
-        cache_manager_->UpdateFlexibleCache(req->req_id, req->forwarding_tokens, shared_token_num,
+        cache_manager_->UpdateFlexibleCache(req->req_id, req->GetPrefillingTokens(), shared_token_num,
                                             req->flexible_cached_copy_tasks);
         continue;
       } else {
