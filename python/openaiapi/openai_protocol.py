@@ -277,9 +277,6 @@ class ChatCompletionRequest(OpenAIRequestModel):
         Literal["required"],
         ChatCompletionNamedToolChoiceParam,
     ]] = "none"
-    return_hidden_states: bool = False
-
-
     top_k: Optional[int] = Field(None, ge=TOP_K_MIN)
     min_p: Optional[float] = Field(None, ge=MIN_P_MIN, le=MIN_P_MAX)
     min_tokens: int = Field(0, ge=0)

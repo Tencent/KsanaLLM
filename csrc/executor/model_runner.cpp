@@ -57,7 +57,7 @@ Status ModelRunner::Start() {
   preprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePreprocess, this));
   execute_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleExecute, this));
 
-  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
+  if (context_->global->IsSamplingNode()) {
     postprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePostprocess, this));
     result_report_thread_ =
         std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleResultReportProcess, this));
@@ -158,7 +158,7 @@ Status ModelRunner::HandleExecute() {
 
     executor_runtime_->Forward(model_input, hidden_unit, model_output);
 
-    if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
+    if (context_->global->IsSamplingNode()) {
       model_output_queue_->Put(model_output);
     }
     hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);

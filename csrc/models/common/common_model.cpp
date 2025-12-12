@@ -58,12 +58,7 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   expert_parallel_config_.local_expert_rank = rank_;
   Singleton<Environment>::GetInstance()->SetExpertParallelConfig(expert_parallel_config_);
 
-  // Note: better get return_hidden_states flag from RunConfig
-  model_run_config_.return_hidden_states =
-      pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer);
-
-  model_buffers_.Init(context_, rank_, model_config_, runtime_config_, model_run_config_.return_hidden_states,
-                      GetBufferManager());
+  model_buffers_.Init(context_, rank_, model_config_, runtime_config_, GetBufferManager());
 
   // Initialize the buffer of forwarding contexts based on max_pp_batch_num
   forwarding_context_buffer_size_ = runtime_config_.max_pp_batch_num > 0 ? runtime_config_.max_pp_batch_num : 1;
@@ -158,7 +153,7 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   // create matmul layer
   CreateLayers(layer_creation_context_, model_creation_config);
 
-  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
+  if (context_->global->IsSamplingNode()) {
     lm_head_ = std::make_shared<Linear>("lm_head.weight", layer_creation_context_,
                                         model_creation_config.attn_config.model_config.quant_config.backend);
     if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
@@ -393,7 +388,7 @@ Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::Ba
   }
   forwarding_context->SetIsForwardingLayers(false);
 
-  if (context_->global->IsStandalone() || context_->global->IsDistributedLastWorker()) {
+  if (context_->global->IsSamplingNode()) {
     LmHead(*forwarding_context, base_weight, forward_reqs, run_mode);
   }
 
@@ -451,8 +446,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::Begin);
   // save hidden result if enable MTP model
-  if (model_run_config_.return_hidden_states && !context_->global->IsDistributedWorker() &&
-      run_mode == RunMode::kMain) {
+  if (runtime_config_.mtp_step_num > 0) {
     auto& mtp_hidden_tensor = forwarding_context.GetForwardingBuffers()->mtp_hidden_buffer_tensors[0];
     mtp_hidden_tensor.shape = residual_buffer[0].shape;
     mtp_hidden_tensor.dtype = residual_buffer[0].dtype;

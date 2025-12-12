@@ -44,6 +44,9 @@ class GlobalContext {
   // Whether current node is master node in Expert-Parallel.
   bool IsExpertParallelChief() const;
 
+  // Whether current node need sampling.
+  bool IsSamplingNode() const;
+
   // Total number of machines participating in Expert-Parallel
   size_t GetExpertParallelWorldSize() { return expert_parallel_config_.expert_world_size; }
 

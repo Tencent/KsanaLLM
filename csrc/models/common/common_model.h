@@ -54,9 +54,6 @@ struct ModelRunConfig {
   // Use pre-norm or post-norm.
   LayerNormPosition layernorm_position = LayerNormPosition::PRE_NORM;
 
-  // If prepare return hidden states
-  bool return_hidden_states = false;
-
   // If use rotary_embedding_pos for embedding lookup
   bool emb_lookup_use_rotary_embedding_pos = false;
 

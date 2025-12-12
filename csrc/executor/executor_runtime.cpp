@@ -95,9 +95,6 @@ Status ExecutorRuntime::MtpForward(const size_t mtp_step_num, std::vector<std::s
     model_sampler_->Sampling(model_output, sampling_output);
 
     for (auto& infer_req : reqs) {
-      if (context_->device->GetDeviceId() != 0) {
-        continue;
-      }
       infer_req->draft_tokens.mtp.emplace_back(infer_req->sampling_result_tokens.back());
       if (mtp_step != mtp_step_num - 1) {
         infer_req->kv_cached_token_num = infer_req->forwarding_tokens.size();

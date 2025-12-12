@@ -68,4 +68,6 @@ bool GlobalContext::IsExpertParallelStandalone() const { return is_expert_standa
 
 bool GlobalContext::IsExpertParallelChief() const { return is_expert_chief_; }
 
+bool GlobalContext::IsSamplingNode() const { return is_standalone_ || is_distributed_last_worker_; }
+
 }  // namespace ksana_llm

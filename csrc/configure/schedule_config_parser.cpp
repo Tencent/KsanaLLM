@@ -296,7 +296,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_pp_batch_num > 0, "max_multi_batch_size should be bigger than 0");
 
   // When MTP is enabled, each request requires calculating 2 tokens while decoding.
-  batch_scheduler_config_.max_decode_tokens_per_req = batch_scheduler_config_.mtp_step_num > 0 ? 2 : 1;
+  batch_scheduler_config_.max_decode_tokens_per_req = batch_scheduler_config_.mtp_step_num + 1;
 
   if (std::getenv("ENABLE_O_PROJ_OUT_OF_DP") != nullptr) {
     KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_tensor_parallel_size == 1,

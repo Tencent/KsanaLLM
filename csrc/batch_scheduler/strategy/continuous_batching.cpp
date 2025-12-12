@@ -591,7 +591,7 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
       continue;
     }
 
-    KLLM_LOG_SCHEDULER << "Alllocate blocks error, info: " << status.GetMessage();
+    KLLM_LOG_SCHEDULER << "Allocate blocks error, info: " << status.GetMessage();
     alloc_failed_req_num++;
     // No more blocks, skip waiting_req launch.
     batch_state_->step_sched_finish = true;

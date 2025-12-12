@@ -292,29 +292,28 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
   MultiHeadLatentAttention::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                                           creation_context.runtime_config, mla_buffers_);
   const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
-  size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
+  const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
+  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
-  for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
-       layer_idx <= creation_context.pipeline_config.upper_layer_idx; ++layer_idx) {
+  for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
     const bool is_moe = layer_idx >= first_k_dense_replace_;
     layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(layer_idx, is_moe, creation_context,
                                                                   model_creation_config, mla_buffers_, moe_buffer_);
   }
 
-  if (creation_context.pipeline_config.lower_nextn_layer_idx >=
+  if (pipeline_config_.lower_nextn_layer_idx >=
       static_cast<int>(model_creation_config.attn_config.model_config.num_layer)) {
-    for (int layer_idx = creation_context.pipeline_config.lower_nextn_layer_idx;
-         layer_idx <= creation_context.pipeline_config.upper_nextn_layer_idx; ++layer_idx) {
+    for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
+         ++layer_idx) {
       const bool is_moe = layer_idx >= first_k_dense_replace_;
       layers_[layer_idx] = std::make_shared<DeepSeekV3DecoderLayer>(layer_idx, is_moe, creation_context,
                                                                     model_creation_config, mla_buffers_, moe_buffer_);
-
       // create nextn layer, give decoder layer
       nextn_layers_[layer_idx] =
           std::make_shared<DeepSeekV3MtpLayer>(layer_idx, creation_context, model_creation_config, layers_[layer_idx]);
     }
+    nextn_layer_idx_ = pipeline_config_.lower_nextn_layer_idx;
   }
   return Status();
 }
@@ -336,9 +335,13 @@ Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, cons
   } else if (run_mode == RunMode::kNextN && !nextn_layers_.empty()) {
     forwarding_context.SetIsForwardingLayers(false);  // Don't record ForwardingLayers event
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    for (int layer_idx = forwarding_context.GetPipelineConfig().lower_nextn_layer_idx;
-         layer_idx <= forwarding_context.GetPipelineConfig().upper_nextn_layer_idx; ++layer_idx) {
-      STATUS_CHECK_RETURN(nextn_layers_[layer_idx]->Forward(residual_buffer, forwarding_context));
+    for (int layer_idx = nextn_layer_idx_; layer_idx < nextn_layer_idx_ + kNextnDecoderLayerNum; ++layer_idx) {
+      STATUS_CHECK_RETURN(nextn_layers_[nextn_layer_idx_]->Forward(residual_buffer, forwarding_context));
+    }
+
+    nextn_layer_idx_ += kNextnDecoderLayerNum;
+    if (nextn_layer_idx_ >= pipeline_config_.lower_nextn_layer_idx + model_config_.num_nextn_predict_layers) {
+      nextn_layer_idx_ = pipeline_config_.lower_nextn_layer_idx;
     }
   }
 
