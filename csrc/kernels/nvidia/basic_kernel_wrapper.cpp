@@ -29,12 +29,10 @@
 #include "csrc/kernels/nvidia/expand/expand.h"
 #include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #include "csrc/kernels/nvidia/fused_add_norm/fused_add_norm.h"
-#include "csrc/kernels/nvidia/fused_moe_gptq_int4_fp8_kernel/dequant.h"
 #include "csrc/kernels/nvidia/gemm_wrapper/gemm_wrapper.h"
 #include "csrc/kernels/nvidia/grouped_topk/grouped_topk.h"
 #include "csrc/kernels/nvidia/layernorm/layernorm.h"
 #include "csrc/kernels/nvidia/moe_utils/moe_utils.h"
-#include "csrc/kernels/nvidia/moe_wna16/moe_wna16.h"
 #include "csrc/kernels/nvidia/others/sglang/main/quantization/fp8/per_token_group_quant.h"
 #include "csrc/kernels/nvidia/others/tensorrt-llm/main/communication_kernels/trtllm_all_reduce.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy.h"
@@ -54,10 +52,6 @@
 #include "utils/search_status.h"
 
 namespace ksana_llm {
-
-void DequantInt4Fp8(cudaStream_t stream, void* output, const void* input, const size_t datasize) {
-  CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::dequant::dequant_int4_fp8(stream, output, input, datasize));
-}
 
 #define GET_MACHETE_DATA_TYPE(T, MACHETE_TYPE)                          \
   template <>                                                           \
@@ -983,8 +977,7 @@ size_t InvokeGetBlockGemmWorkspaceSize(int m, int k, int n) {
   return llm_kernels::nvidia::GetBlockwiseGemmWorkspaceSize<T>(m, k, n);
 }
 
-#define GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(T) \
-  template size_t InvokeGetBlockGemmWorkspaceSize<T>(int m, int k, int n)
+#define GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(T) template size_t InvokeGetBlockGemmWorkspaceSize<T>(int m, int k, int n)
 GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(float);
 GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(half);
 GET_BLOCKWISE_GEMM_WORKSPACE_SIZE(__nv_bfloat16);

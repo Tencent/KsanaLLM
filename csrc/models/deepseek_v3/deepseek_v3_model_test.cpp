@@ -29,6 +29,7 @@ using namespace ksana_llm;
 class DeepSeekV3Test : public testing::Test {
  protected:
   void SetUp() override {
+    setenv("W4AFP8_MOE_BACKEND", "0", 1);
     InitLoguru();
     DeviceMemoryPool::Disable();
     const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
@@ -105,7 +106,10 @@ class DeepSeekV3Test : public testing::Test {
     cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
   }
 
-  void TearDown() override { std::cout << "TearDown" << std::endl; }
+  void TearDown() override {
+    unsetenv("W4AFP8_MOE_BACKEND");
+    std::cout << "TearDown" << std::endl;
+  }
 
  protected:
   ModelConfig model_config;

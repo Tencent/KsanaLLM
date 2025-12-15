@@ -40,9 +40,6 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
   context_ = context;
   rank_ = rank;
 
-  static const char* env_int4_fp8_moe_compute = std::getenv("EXPERIMENTAL_INT4_FP8_MOE");
-  bool use_int4_fp8_moe_compute = env_int4_fp8_moe_compute != nullptr && strcmp(env_int4_fp8_moe_compute, "1") == 0;
-
   int parameter_index = 0;
   moe_scale_norm_mode_ = std::any_cast<const MoeScaleNormMode>(parameters[parameter_index++]);
   max_token_num_ = std::any_cast<const size_t>(parameters[parameter_index++]);
@@ -66,22 +63,27 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
   int group_size = std::any_cast<int>(parameters[parameter_index++]);
   apply_weight_ = std::any_cast<bool>(parameters[parameter_index++]);
 
+  w4afp8_moe_backend_ = runtime_config.w4afp8_moe_backend;
+
   // 权重&计算类型处理
   weight_dtype_ = GetDataType<T>();
   compute_dtype_ = GetDataType<T>();
   if (fp8_weight_dtype == DataType::TYPE_BLOCK_FP8_E4M3) {
     weight_dtype_ = DataType::TYPE_BLOCK_FP8_E4M3;
     compute_dtype_ = DataType::TYPE_BLOCK_FP8_E4M3;
-  } else if (int_weight_dtype == DataType::TYPE_I4_GROUP) {
-    weight_dtype_ = DataType::TYPE_I4_GROUP;
-    compute_dtype_ = use_int4_fp8_moe_compute ? DataType::TYPE_BLOCK_FP8_E4M3 : compute_dtype_;
+  } else if (int_weight_dtype == DataType::TYPE_UINT4x2 || int_weight_dtype == DataType::TYPE_INT4x2) {
+    weight_dtype_ = int_weight_dtype;
+    compute_dtype_ = (w4afp8_moe_backend_ == W4AFP8_MOE_BACKEND::GroupTriton ||
+                      w4afp8_moe_backend_ == W4AFP8_MOE_BACKEND::TensorTriton)
+                         ? DataType::TYPE_BLOCK_FP8_E4M3
+                         : compute_dtype_;
   }
 
   // fp8 blockwise处理
   block_shape_.resize(2);
   if (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
     block_shape_ = {128, 128};
-  } else if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+  } else if (weight_dtype_ == DataType::TYPE_UINT4x2 || weight_dtype_ == DataType::TYPE_INT4x2) {
     block_shape_ = {0, group_size};
   }
 
@@ -111,6 +113,9 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
     expert_map_ = std::make_shared<llm_kernels::nvidia::moe::ExpertMap>(
         global_expert_para_size_, global_expert_para_rank_, expert_num_per_node_ * global_expert_para_size_);
   }
+
+  KLLM_LOG_INFO << fmt::format("Rank[{}] MoeLayer Init with weight_dtype:{} compute_dtype:{}", rank_, weight_dtype_,
+                               compute_dtype_);
   return Status();
 }
 
@@ -145,7 +150,7 @@ size_t MoeLayer::GetWorkspaceSizeT() {
       a2_scale_size = AlignAddress(m * expert_topk_ * expert_inter_size_ / 128 * sizeof(float));
       a1_and_a2_q_size = std::max(a1_q_size, a2_q_size);              // 共享
       a1_and_a2_scale_size = std::max(a1_scale_size, a2_scale_size);  // 共享
-      if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+      if (weight_dtype_ == DataType::TYPE_UINT4x2 || weight_dtype_ == DataType::TYPE_INT4x2) {
         // TODO(jinxcwu) too large
         dequant_workspace_size =
             AlignAddress(expert_num_per_node_ * expert_hidden_size_ * expert_inter_size_ * 2 * sizeof(char));
@@ -224,7 +229,7 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
         a2_q_ = a1_q_;  // 共享
         a1_scale_ = a1_q_ + a1_and_a2_q_size;
         a2_scale_ = a1_scale_;  // 共享
-        if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+        if (weight_dtype_ == DataType::TYPE_UINT4x2 || weight_dtype_ == DataType::TYPE_INT4x2) {
           dequant_workspace_ = a1_scale_ + a1_and_a2_scale_size;
         }
       }
@@ -237,10 +242,14 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
     if (weight_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       w1_scale = input_tensors[2].weight_scales->GetPtr<void>();
       w2_scale = input_tensors[3].weight_scales->GetPtr<void>();
-    } else if (weight_dtype_ == DataType::TYPE_I4_GROUP) {
+    } else if (weight_dtype_ == DataType::TYPE_UINT4x2 || weight_dtype_ == DataType::TYPE_INT4x2) {
       w1_scale = input_tensors[2].scales->GetPtr<void>();
       w2_scale = input_tensors[3].scales->GetPtr<void>();
     }
+    void* w1_input_scale = input_tensors[2].input_scales ? input_tensors[2].input_scales->GetPtr<void>() : nullptr;
+    void* w2_input_scale = input_tensors[3].input_scales ? input_tensors[3].input_scales->GetPtr<void>() : nullptr;
+    void* w1_input_alpha = input_tensors[2].input_alpha ? input_tensors[2].input_alpha->GetPtr<void>() : nullptr;
+    void* w2_input_alpha = input_tensors[3].input_alpha ? input_tensors[3].input_alpha->GetPtr<void>() : nullptr;
 
     if (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       Tensor workspace_tensor(input_tensors[1].location, TYPE_FP8_E4M3, {num_tokens, hidden_size},
@@ -272,8 +281,12 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
                                         nullptr,                          // w2_zp
                                         a1_q_,                            // a1_q
                                         a2_q_,                            // a2_q
+                                        w1_input_scale,                   // w1_input_scale
+                                        w2_input_scale,                   // w2_input_scale
                                         a1_scale_,                        // a1_scale
                                         a2_scale_,                        // a2_scale
+                                        w1_input_alpha,                   // w1_input_alpha
+                                        w2_input_alpha,                   // w2_input_alpha
                                         block_shape_,                     // block_shape
                                         topk_weights_ptr_,                // topk_weights_ptr
                                         topk_ids_ptr_,                    // topk_ids_ptr
@@ -289,6 +302,7 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
                                         expert_inter_size_,               // inter_size
                                         global_expert_para_size_,         // expert_para_size * expert_world_size
                                         dequant_workspace_,               // dequant_workspace
+                                        w4afp8_moe_backend_,              // w4afp8_moe_backend
                                         rank_,                            // rank
                                         context_->device->GetPrimaryComputeStream().Get());  // stream
     };
