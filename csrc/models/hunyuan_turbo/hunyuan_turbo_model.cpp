@@ -20,7 +20,6 @@ HunyuanTurboModel::HunyuanTurboModel(const ModelConfig& model_config, const Runt
 
 Status HunyuanTurboModel::CreateLayers(LayerCreationContext& creation_context,
                                        ModelCreationConfig& model_creation_config) {
-  auto& model_config = model_creation_config.attn_config.model_config;
   bool is_neox = true;
   bool add_qkv_bias = false;
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;

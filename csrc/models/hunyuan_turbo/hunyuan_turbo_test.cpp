@@ -142,17 +142,8 @@ class HunyuanTurboTest : public testing::Test {
     forward.kv_cache_ptrs.resize(1);
     block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
-    // for rank_0
-    forward.atb_kv_cache_base_blk_ids.clear();
-    forward.atb_kv_cache_base_blk_ids.resize(1);
-    // prepare base block ids in rank_0
-    int32_t origin_block_id = (uintptr_t(forward.kv_cache_ptrs[0][0]) -
-                               uintptr_t(block_allocator_group->GetDeviceBlockAllocator(0)->GetBlocksBasePtr())) /
-                              (2 * model_config.num_layer * runtime_config.attn_backend_config.block_token_num *
-                               model_config.head_num * model_config.size_per_head) /
-                              runtime_config.attn_backend_config.kv_cache_dtype;
-    forward.atb_kv_cache_base_blk_ids[0].push_back(
-        {static_cast<int32_t>(origin_block_id * 2 * model_config.num_layer)});
+    forward->atb_kv_cache_base_blk_ids.assign(1, {});
+    AppendFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward->atb_kv_cache_base_blk_ids, cache_manager);
 #endif
     Memset(forward.kv_cache_ptrs[0][0], 0, runtime_config.attn_backend_config.block_size);
     KLLM_LOG_DEBUG << fmt::format("kv_cache_ptrs {} end {}", forward.kv_cache_ptrs[0][0],

@@ -1,3 +1,7 @@
+/*
+ * Copyright 2025 Tencent Inc.  All rights reserved.
+ */
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdio.h>

@@ -57,6 +57,9 @@ PROMPT_AFFIX_DICT = {
     "chatglm":
     "<|system|>\nYou are a large language model trained by Zhipu.AI. Follow the user's instructions carefully."
     " Respond using markdown.\n<|user|>\n%s\n<|assistant|>\n",
+    "kimi_k2":
+    "<|im_system|>system<|im_middle|>You are Kimi, an AI assistant created by Moonshot AI.<|im_end|><|im_user|>user"
+    "<|im_middle|>%s<|im_end|><|im_assistant|>assistant<|im_middle|>",
     "hunyuan_large":
     "<|startoftext|><|startoftext|>%s<|extra_4|><|extra_0|>",
     "empty":
@@ -286,7 +289,7 @@ def args_config():
                         choices=[
                             'llama', 'llama-3', 'baichuan', 'qwen', 'vicuna', 'yi',
                             'chatglm', 'empty', 'deepseek_v2', 'deepseek_v3', 'deepseek_r1',
-                            'hunyuan_large'
+                            'hunyuan_large', 'kimi_k2'
                         ],
                         help="serving model type, used to add prefixes and suffixes"
                              " to the prompt.")
@@ -577,6 +580,7 @@ def construct_request_data(tokenizer: Union[None, AutoTokenizer], prompt: str,
             "stream": args.stream
         }
     elif args.backend == "sglang":
+        prompt = PROMPT_AFFIX_DICT[args.model_type].replace("%s", prompt)
         data = {
             "text": prompt,
             "sampling_params": {

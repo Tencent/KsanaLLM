@@ -9,7 +9,10 @@
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
+#  include "csrc/kernels/nvidia/flash_mla/flash_sparse_mla.h"
 #  include "csrc/kernels/nvidia/flash_mla/kernels/params.h"
+#  include "csrc/utils/nvidia/cuda_utils.h"
+#  include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #  include "kernels/nvidia/kernel_wrapper.h"
 #endif
 #include "cache_manager/block_allocator/block_allocator_interface.h"
@@ -93,6 +96,25 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, rank_);
   kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
                    {static_cast<size_t>(layer_num_on_node_), max_block_num, 2}, rank_);
+  layer_kv_cache_ptr =
+      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node_ * 2)}, rank);
+  if (model_config.use_dsa) {
+    cur_seq_len_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num}, rank_);
+    cur_seq_len_end = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num}, rank_);
+    // kv cache meta for the indexer module
+    indexer_kv_list = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_POINTER,
+                             {static_cast<size_t>(layer_num_on_node_), max_block_num, 2}, rank_);
+    layer_indexer_kv_cache_ptr =
+        Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node_ * 2)}, rank);
+    int num_sms = 0;
+#ifdef ENABLE_CUDA
+    num_sms = llm_kernels::utils::GetSMCount();
+#endif
+    for (size_t q_len = 1; q_len <= GetDecodeTokenNumThreshold(); q_len++) {
+      paged_schedule_metas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                        std::vector<size_t>{static_cast<size_t>(num_sms + 1), 2}, rank_);
+    }
+  }
   kv_cache_offset =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + GetDecodeTokenNumThreshold()}, rank_);
   rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
@@ -103,21 +125,44 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   if (model_config_.use_mla) {
     num_splits =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + GetDecodeTokenNumThreshold()}, rank_);
-    for (size_t i = 0; i < GetDecodeTokenNumThreshold(); i++) {
-      llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
-      const size_t q_len = i + 1;
-      const size_t head_num_per_tp =
-          model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-      llm_kernels::nvidia::GetNumSmParts(flash_mla_workspace_map, q_len * head_num_per_tp, /*num_heads_k*/ 1, rank_);
-      const size_t tile_scheduler_metadata_tensor_num =
-          flash_mla_workspace_map.num_sm_parts * llm_kernels::nvidia::TileSchedulerMetaDataSize;
-      tile_scheduler_metadatas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                            std::vector<size_t>{tile_scheduler_metadata_tensor_num}, rank_);
+    const size_t head_num_per_tp =
+        model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+    for (size_t q_len = 1; q_len <= GetDecodeTokenNumThreshold(); q_len++) {
+      if (model_config_.use_dsa) {
+        const auto decoding_attn_impl_meta =
+            llm_kernels::nvidia::GetAttnImplMeta(q_len * head_num_per_tp, /*num_heads_k*/ 1, head_num_per_tp,
+                                                 runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA,
+                                                 /*is_sparse_attn*/ true);
+        tile_scheduler_metadatas.emplace_back(
+            MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+            std::vector<size_t>{static_cast<size_t>(decoding_attn_impl_meta.num_sm_parts),
+                                llm_kernels::nvidia::TileSchedulerMetaDataSize},
+            rank_);
+      } else {
+        llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+        llm_kernels::nvidia::GetNumSmParts(flash_mla_workspace_map, q_len * head_num_per_tp, /*num_heads_k*/ 1, rank_);
+        tile_scheduler_metadatas.emplace_back(
+            MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+            std::vector<size_t>{static_cast<size_t>(flash_mla_workspace_map.num_sm_parts),
+                                llm_kernels::nvidia::TileSchedulerMetaDataSize},
+            rank_);
+      }
+    }
+    if (model_config_.use_dsa) {
+      // DeepSeek Sparse MLA also uses flashmla for prefill tokens
+      // Set `q_len = 1` since `num_sm_parts` is inversely proportional to `q_len`
+      const auto decoding_attn_impl_meta = llm_kernels::nvidia::GetAttnImplMeta(
+          /*q_len=1*/ head_num_per_tp, /*num_heads_k*/ 1, head_num_per_tp,
+          runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA,
+          /*is_sparse_attn*/ true);
+      tile_scheduler_metadatas.emplace_back(
+          MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+          std::vector<size_t>{static_cast<size_t>(decoding_attn_impl_meta.num_sm_parts),
+                              llm_kernels::nvidia::TileSchedulerMetaDataSize},
+          rank_);
     }
   }
 #endif
-  layer_kv_cache_ptr =
-      Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node_ * 2)}, rank);
 
   cpu_input_refit_tensor.pos_pair_tensor =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {input_ids.shape[0], 2}, rank_);
@@ -228,11 +273,14 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   // Reset the offsets of shared tensors
   input_length.shape = {0};
   kv_list.shape = {0};
+  indexer_kv_list.shape = {0};
   kv_cache_offset.shape = {0};
   rotary_embedding_pos.shape = {0};
   rotary_embedding_mask.shape = {0};
   block_table.shape = {0};
   num_splits.shape = {0};
+  cur_seq_len_start.shape = {0};
+  cur_seq_len_end.shape = {0};
 
   // Reset the input_infos
   flash_input.Reset();
@@ -435,19 +483,6 @@ void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forwa
 }
 #endif
 
-constexpr int ModelInput::GetKoffsetInBlockLayer() const { return 0; }
-
-int ModelInput::GetVoffsetInBlockLayer() const {
-  if (model_config_.use_mla) {
-    // For MLA compress-kv.
-    // Merge k&v, k will take all block space, v is useless.
-    return 0;
-  } else {
-    // For normal kv.
-    return block_size_ / layer_num_on_node_ / 2;
-  }
-}
-
 /**
  * Process the input refit information for the current batch of requests.
  *
@@ -593,7 +628,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   if (total_block_num != k_cache_blocks_base.shape[0]) {
     void* cur_rank_block_base_ptr = device_allocator->GetBlocksBasePtr();
     void* k_cache_base_ptr = cur_rank_block_base_ptr;
-    void* v_cache_base_ptr = cur_rank_block_base_ptr + (block_size_ / 2);
+    void* v_cache_base_ptr = cur_rank_block_base_ptr + block_size_ / 2;
     k_cache_blocks_base =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                {device_block_num * 2 * layer_num_on_node_, runtime_config_.attn_backend_config.block_token_num,
@@ -779,8 +814,8 @@ void ModelInput::PrepareImgMask(size_t pos_num) {
 }
 #endif
 
-void ModelInput::PreparePageInput(input_info& input) {
-  PROFILE_EVENT_SCOPE(PreparePageInput, "PreparePageInput", rank_);
+void ModelInput::PrepareInputLength(input_info& input) {
+  PROFILE_EVENT_SCOPE(PrepareInputLength, "PrepareInputLength", rank_);
   const auto& reqs = input.dp_reqs;
 
   std::vector<int> input_length_host(reqs.size());
@@ -814,45 +849,55 @@ void ModelInput::PrepareKVCacheBlocks(input_info& info) {
               context_->device->GetD2HStream());
 
   const int total_block_num = kv_cache_offset_host.back();
+  const int block_size_per_layer = block_size_ / layer_num_on_node_;
+  for (const auto& [kv_cache_type, kv_cache_config] : runtime_config_.attn_backend_config.kv_cache_configs) {
 #ifdef ENABLE_CUDA
-  std::vector<void*> kv_list_host(total_block_num * 2);
+    std::vector<void*> kv_list_host(total_block_num * 2);
 #else
-  std::vector<void*> kv_list_host(layer_num_on_node_ * total_block_num * 2);
+    std::vector<void*> kv_list_host(layer_num_on_node_ * total_block_num * 2);
 #endif
-  const int k_offset_in_block_layer = GetKoffsetInBlockLayer();
-  const int v_offset_in_block_layer = GetVoffsetInBlockLayer();
 #ifdef ENABLE_CUDA
-  // layer_i = [0, 1)
-  for (size_t layer_i = 0; layer_i < 1; ++layer_i) {
+    // layer_i = [0, 1)
+    for (size_t layer_i = 0; layer_i < 1; ++layer_i) {
 #else
-  for (size_t layer_i = 0; layer_i < layer_num_on_node_; ++layer_i) {
+    for (size_t layer_i = 0; layer_i < layer_num_on_node_; ++layer_i) {
 #endif
-    const size_t cache_block_offset = layer_i * block_size_ / layer_num_on_node_;
-    void** k_ptr = kv_list_host.data() + layer_i * total_block_num * 2;
-    void** v_ptr = kv_list_host.data() + layer_i * total_block_num * 2 + total_block_num;
-    for (size_t req_i = 0; req_i < reqs.size(); ++req_i) {
-      for (const auto& cache_ptr : reqs[req_i]->kv_cache_ptrs[attn_dp_rank_id_]) {
-        *k_ptr++ = cache_ptr + cache_block_offset + k_offset_in_block_layer;
-        *v_ptr++ = cache_ptr + cache_block_offset + v_offset_in_block_layer;
+      const size_t cache_block_offset = layer_i * block_size_per_layer;
+      void** k_ptr = kv_list_host.data() + layer_i * total_block_num * 2;
+      void** v_ptr = kv_list_host.data() + layer_i * total_block_num * 2 + total_block_num;
+      for (size_t req_i = 0; req_i < reqs.size(); ++req_i) {
+        for (const auto& cache_ptr : reqs[req_i]->kv_cache_ptrs[attn_dp_rank_id_]) {
+          *k_ptr++ = cache_ptr + cache_block_offset + kv_cache_config.k_offset;
+          *v_ptr++ = cache_ptr + cache_block_offset + kv_cache_config.v_offset;
+        }
       }
     }
-  }
 
-  KLLM_LOG_DEBUG << "kv_list_host " << kv_list_host;
-  info.kv_list = kv_list.GetView({static_cast<size_t>(layer_num_on_node_), static_cast<size_t>(total_block_num * 2)},
-                                 kv_list.shape[0]);
-  kv_list.shape[0] += info.kv_list.GetElementNumber();
-  MemcpyAsync(info.kv_list.GetPtr<void>(), kv_list_host.data(),
-              kv_list_host.size() * sizeof(decltype(kv_list_host)::value_type), MEMCPY_HOST_TO_DEVICE,
-              context_->device->GetD2HStream());
+    Tensor* current_info_kv_list;
+    Tensor* current_kv_list;
+    if (kv_cache_type == "attention") {
+      current_info_kv_list = &info.kv_list;
+      current_kv_list = &kv_list;
+    } else {  // kv_cache_type == "indexer"
+      current_info_kv_list = &info.indexer_kv_list;
+      current_kv_list = &indexer_kv_list;
+    }
+    KLLM_LOG_DEBUG << kv_cache_type << " kv_list_host " << kv_list_host;
+    *current_info_kv_list = current_kv_list->GetView(
+        {static_cast<size_t>(layer_num_on_node_), static_cast<size_t>(total_block_num * 2)}, current_kv_list->shape[0]);
+    current_kv_list->shape[0] += current_info_kv_list->GetElementNumber();
+    MemcpyAsync(current_info_kv_list->GetPtr<void>(), kv_list_host.data(),
+                kv_list_host.size() * sizeof(decltype(kv_list_host)::value_type), MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetD2HStream());
 
 #ifdef ENABLE_CUDA
-  // layer_i = [1, layer_num_on_node_)
-  if (total_block_num > 0 && layer_num_on_node_ > 1) {
-    InvokeProcessKvList(static_cast<void**>(info.kv_list.GetPtr<void>()), layer_num_on_node_, total_block_num * 2,
-                        block_size_, context_->device->GetD2HStream().Get());
-  }
+    // layer_i = [1, layer_num_on_node_)
+    if (total_block_num > 0 && layer_num_on_node_ > 1) {
+      InvokeProcessKvList(current_info_kv_list->GetPtr<void*>(), layer_num_on_node_, total_block_num * 2, block_size_,
+                          context_->device->GetD2HStream().Get());
+    }
 #endif
+  }
 
 #ifdef ENABLE_ACL
   StreamSynchronize(context_->device->GetD2HStream());
@@ -1001,26 +1046,28 @@ void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
     const auto block_allocator_group = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id_);
     const auto device_allocator = block_allocator_group->GetDeviceBlockAllocator(attn_dp_rank_id_);
 
-    // first num is kv_cache_block_num, after store ptrs
-    int64_t* const kv_cache_block_num = layer_kv_cache_ptr.GetPtr<int64_t>();
-    *kv_cache_block_num =
-        block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num * layer_num_on_node_ * 2;
-    if (model_config_.use_mla) {
-      *kv_cache_block_num /= 2;
-    }
-
-    // Get each layer's raw pointer of k_cache and v_cache tensor from
-    // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
-    // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
-    const int k_offset_in_block_layer = GetKoffsetInBlockLayer();
-    const int v_offset_in_block_layer = GetVoffsetInBlockLayer();
-    void* const k_cache_base_ptr = device_allocator->GetBlocksBasePtr() + k_offset_in_block_layer;
-    void* const v_cache_base_ptr = device_allocator->GetBlocksBasePtr() + v_offset_in_block_layer;
     const int block_size_per_layer = block_size_ / layer_num_on_node_;
-    void** current_layer_kv_cache_ptr = reinterpret_cast<void**>(layer_kv_cache_ptr.GetPtr<int64_t>() + 1);
-    for (int layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-      *current_layer_kv_cache_ptr++ = k_cache_base_ptr + layer_idx * block_size_per_layer;
-      *current_layer_kv_cache_ptr++ = v_cache_base_ptr + layer_idx * block_size_per_layer;
+    for (const auto& [kv_cache_type, kv_cache_config] : runtime_config_.attn_backend_config.kv_cache_configs) {
+      void** current_layer_kv_cache_ptr;
+      if (kv_cache_type == "attention") {
+        current_layer_kv_cache_ptr = layer_kv_cache_ptr.GetPtr<void*>();
+      } else {  // kv_cache_type == "indexer"
+        current_layer_kv_cache_ptr = layer_indexer_kv_cache_ptr.GetPtr<void*>();
+      }
+      *reinterpret_cast<int64_t*>(current_layer_kv_cache_ptr) =
+          block_allocator_group->GetBlockAllocatorGroupConfig().device_block_num * layer_num_on_node_ *
+          (model_config_.use_mla ? 1 : 2);
+      ++current_layer_kv_cache_ptr;
+
+      // Get each layer's raw pointer of k_cache and v_cache tensor from
+      // kv_cache[num_blocks, num_layers, 2, block_size, num_kv_heads, head_size]
+      // block_size is [num_layers, 2, block_size, num_kv_heads, head_size]
+      void* const k_cache_base_ptr = device_allocator->GetBlocksBasePtr() + kv_cache_config.k_offset;
+      void* const v_cache_base_ptr = device_allocator->GetBlocksBasePtr() + kv_cache_config.v_offset;
+      for (int layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
+        *current_layer_kv_cache_ptr++ = k_cache_base_ptr + layer_idx * block_size_per_layer;
+        *current_layer_kv_cache_ptr++ = v_cache_base_ptr + layer_idx * block_size_per_layer;
+      }
     }
   }
 
@@ -1035,13 +1082,8 @@ void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
   for (size_t i = 0; i < reqs.size(); ++i) {
     const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
     for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
-      block_table_host[i * max_num_blocks_per_query + base_block_idx] = block_ids[base_block_idx];
-    }
-  }
-
-  if (model_config_.use_mla) {
-    for (auto& i : block_table_host) {
-      i /= 2;
+      block_table_host[i * max_num_blocks_per_query + base_block_idx] =
+          block_ids[base_block_idx] / (model_config_.use_mla ? 2 : 1);
     }
   }
   KLLM_LOG_DEBUG << "block_table_host " << block_table_host;
@@ -1066,15 +1108,35 @@ void ModelInput::PrepareFlashMla(input_info& input) {
   llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
   const size_t head_num_per_tp =
       model_config_.head_num / runtime_config_.parallel_basic_config.attn_tensor_parallel_size;
-  llm_kernels::nvidia::GetNumSmParts(flash_mla_workspace_map, input.q_seq_len * head_num_per_tp, 1, rank_);
-  input.tile_scheduler_metadata = tile_scheduler_metadatas[input.q_seq_len - 1];
-  flash_mla_workspace_map.tile_scheduler_metadata_ptr = input.tile_scheduler_metadata.GetPtr<int>();
-  const size_t batch_size = input.dp_reqs.size();
+  const size_t batch_size = input.q_seq_len == 0 ? 1 : input.dp_reqs.size();
+  input.tile_scheduler_metadata =
+      tile_scheduler_metadatas[input.q_seq_len == 0 ? GetDecodeTokenNumThreshold() : input.q_seq_len - 1];
   input.num_splits = num_splits.GetView({batch_size + 1}, num_splits.shape[0]);
   num_splits.shape[0] += input.num_splits.GetElementNumber();
-  flash_mla_workspace_map.num_splits_ptr = input.num_splits.GetPtr<int>();
-  llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), flash_mla_workspace_map, batch_size,
-                                            context_->device->GetH2DStream().Get());
+  if (model_config_.use_dsa) {
+    if (input.q_seq_len == 0) {
+      // For flash input, adjust `num_sm_parts` according to the current number of context tokens
+      const auto decoding_attn_impl_meta =
+          llm_kernels::nvidia::GetAttnImplMeta(dp_context_tokens * head_num_per_tp, /*num_heads_k*/ 1, head_num_per_tp,
+                                               runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA,
+                                               /*is_sparse_attn*/ true);
+      input.tile_scheduler_metadata.shape[0] = decoding_attn_impl_meta.num_sm_parts;
+    }
+    // Treat context tokens as a single request, and decode tokens as multiple requests with the same `q_seq_len`
+    llm_kernels::nvidia::InvokeGetSparseMlaMetadata(
+        /*seqlens_k_ptr*/ nullptr, batch_size,
+        (input.q_seq_len == 0 ? dp_context_tokens : input.q_seq_len) * head_num_per_tp,
+        /*num_heads_k*/ 1, head_num_per_tp, runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA,
+        model_config_.dsa_config.index_topk, context_->device->GetH2DStream().Get(),
+        input.tile_scheduler_metadata.GetPtr<int>(), input.num_splits.GetPtr<int>());
+  } else {
+    llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
+    flash_mla_workspace_map.num_sm_parts = input.tile_scheduler_metadata.shape[0];
+    flash_mla_workspace_map.tile_scheduler_metadata_ptr = input.tile_scheduler_metadata.GetPtr<int>();
+    flash_mla_workspace_map.num_splits_ptr = input.num_splits.GetPtr<int>();
+    llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), flash_mla_workspace_map, batch_size,
+                                              context_->device->GetH2DStream().Get());
+  }
 #endif
 }
 
@@ -1085,6 +1147,9 @@ void ModelInput::PreparePrefill() {
   }
 
   PROFILE_EVENT_SCOPE(PreparePrefill, "PreparePrefill", rank_);
+  if (model_config_.use_dsa) {
+    PrepareFlashMla(flash_input);
+  }
   PrepareUseCache(flash_input);
   if (use_cache) {
     PrepareFlexibleCache(flash_input);
@@ -1092,6 +1157,7 @@ void ModelInput::PreparePrefill() {
     PrepareKVCacheBlockTable(flash_input);
   }
   PrepareFlashRotary(flash_input);
+  PrepareCuSeqLen(flash_input, false);
 }
 
 void ModelInput::PrepareDecode() {
@@ -1100,11 +1166,13 @@ void ModelInput::PrepareDecode() {
     if (page_input.dp_reqs.empty()) {
       continue;
     }
-    PreparePageInput(page_input);
+    PrepareInputLength(page_input);
     PrepareKVCacheBlocks(page_input);
     PrepareKVCacheBlockTable(page_input);
     PrepareDecodeRotary(page_input);
     PrepareFlashMla(page_input);
+    PrepareCuSeqLen(page_input, true);
+    PreparePagedScheduleMeta(page_input);
   }
 }
 
@@ -1197,9 +1265,9 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     // Skip prefix token(include flexible cache token)
     const size_t skip_token_num = std::max(req.kv_cached_token_num, req.prefix_cache_len);
     const size_t input_ids_len = input_length - skip_token_num;
-    KLLM_LOG_DEBUG << "input_ids_cpu size " << input_ids_cpu.size() << ", forwarding_tokens_num " << input_length
-                   << ", skip_token_num " << skip_token_num << ", kv_cached_token_num " << req.kv_cached_token_num
-                   << ", prefix_cache_len " << req.prefix_cache_len;
+    KLLM_LOG_DEBUG << "forwarding_tokens_num " << input_length << ", skip_token_num " << skip_token_num
+                   << ", kv_cached_token_num " << req.kv_cached_token_num << ", prefix_cache_len "
+                   << req.prefix_cache_len;
 
     input_ids_cpu.insert(input_ids_cpu.end(), forwarding_tokens.begin() + skip_token_num, forwarding_tokens.end());
     dp_max_forwarding_tokens = std::max(dp_max_forwarding_tokens, input_ids_len);
@@ -1329,6 +1397,90 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   // Event wait between streams seems not work, force sync here.
   StreamSynchronize(context_->device->GetH2DStream());
 #endif
+}
+
+// Prepare cumulative sequence length arrays for both flash (prefill) and paged (decode) inputs
+void ModelInput::PrepareCuSeqLen(input_info& input, bool is_paged) {
+  if (!model_config_.use_dsa || input.dp_reqs.empty()) {
+    return;
+  }
+  PROFILE_EVENT_SCOPE(PrepareCuSeqLen, "PrepareCuSeqLen", rank_);
+  std::vector<int> cur_seq_len_start_host(input.total_dp_input_ids_len);
+  std::vector<int> cur_seq_len_end_host(input.total_dp_input_ids_len);
+  const size_t batch_size = input.dp_reqs.size();
+
+  int token_idx = 0;
+  int cumulative_seq_lens = 0;
+  for (size_t b = 0; b < batch_size; ++b) {
+    const auto& req = input.dp_reqs[b];
+    const size_t input_length = req->forwarding_tokens->size();
+    // Skip prefix token(include flexible cache token)
+    const size_t skip_token_num = std::max(req->kv_cached_token_num, req->prefix_cache_len);
+    const size_t input_ids_len = input_length - skip_token_num;
+    for (size_t i = 0; i < input_ids_len; ++i) {
+      if (is_paged) {
+        cur_seq_len_start_host[token_idx] = 0;
+        cur_seq_len_end_host[token_idx] = skip_token_num + i + 1;
+      } else {
+        cur_seq_len_start_host[token_idx] = cumulative_seq_lens;
+        cur_seq_len_end_host[token_idx] = cumulative_seq_lens + skip_token_num + i + 1;
+      }
+      token_idx++;
+    }
+    cumulative_seq_lens += input_length;
+  }
+  // Set tensor shapes and copy data to device
+  input.cur_seq_len_start = cur_seq_len_start.GetView({cur_seq_len_start_host.size()}, cur_seq_len_start.shape[0]);
+  cur_seq_len_start.shape[0] += input.cur_seq_len_start.GetElementNumber();
+  MemcpyAsync(input.cur_seq_len_start.GetPtr<void>(), cur_seq_len_start_host.data(),
+              cur_seq_len_start_host.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+
+  input.cur_seq_len_end = cur_seq_len_end.GetView({cur_seq_len_end_host.size()}, cur_seq_len_end.shape[0]);
+  cur_seq_len_end.shape[0] += input.cur_seq_len_end.GetElementNumber();
+  MemcpyAsync(input.cur_seq_len_end.GetPtr<void>(), cur_seq_len_end_host.data(),
+              cur_seq_len_end_host.size() * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->GetH2DStreams()[rank_]);
+#endif
+}
+
+void ModelInput::PreparePagedScheduleMeta(input_info& input) {
+#ifdef ENABLE_CUDA
+  if (!model_config_.use_dsa || input.dp_reqs.empty()) {
+    return;
+  }
+  PROFILE_EVENT_SCOPE(PreparePagedScheduleMeta, "PreparePagedScheduleMeta", rank_);
+
+  // Get the appropriate paged_schedule_meta tensor based on q_seq_len
+  // For page_inputs, q_seq_len is the number of tokens per request
+  KLLM_CHECK_WITH_INFO(input.q_seq_len > 0 && input.q_seq_len <= paged_schedule_metas.size(),
+                       fmt::format("q_seq_len is out of range, q_seq_len: {}, paged_schedule_metas.size(): {}",
+                                   input.q_seq_len, paged_schedule_metas.size()));
+  input.paged_schedule_meta = paged_schedule_metas[input.q_seq_len - 1];
+
+  // Use input_length as context_lens (already prepared in PrepareInputLength)
+  // For paged input, input_length contains the forwarding_tokens->size() for each request
+  const int batch_size = static_cast<int>(input.input_length.shape[0]);
+
+  // Call PagedMqaLogitsMetadata to compute schedule metadata
+  auto deepseek_deepgemm_wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
+
+  // Wrap input.input_length as torch tensor (context_lens)
+  auto context_lens_torch = torch::from_blob(input.input_length.GetPtr<void>(), {batch_size},
+                                             torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank_));
+
+  auto schedule_meta_torch = torch::from_blob(input.paged_schedule_meta.GetPtr<void>(),
+                                              {static_cast<int64_t>(input.paged_schedule_meta.shape[0]),
+                                               static_cast<int64_t>(input.paged_schedule_meta.shape[1])},
+                                              torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank_));
+
+  const int block_size = runtime_config_.attn_backend_config.block_token_num;
+  deepseek_deepgemm_wrapper->PagedMqaLogitsMetadata(context_lens_torch, schedule_meta_torch, batch_size, block_size);
+
+  KLLM_LOG_DEBUG << fmt::format("PreparePagedScheduleMeta completed: q_seq_len={}, batch_size={}", input.q_seq_len,
+                                batch_size);
+#endif  // ENABLE_CUDA
 }
 
 }  // namespace ksana_llm

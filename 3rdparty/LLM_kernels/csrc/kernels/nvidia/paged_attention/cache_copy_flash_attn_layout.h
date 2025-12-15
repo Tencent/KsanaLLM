@@ -1,7 +1,13 @@
+/*
+ * Copyright 2025 Tencent Inc.  All rights reserved.
+ */
+
 #pragma once
 
 #include <cuda_runtime.h>
+
 #include "csrc/utils/quant_type.h"
+
 namespace llm_kernels {
 namespace nvidia {
 
@@ -19,5 +25,6 @@ void CachePosCopyFlashAttnLayout(SCALAR_T* k_src, SCALAR_T* v_src, void** k_list
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void ConvertToCacheType(SCALAR_T* qkv_src, CACHE_T* qkv_dst, int total_len, int num_heads, int head_size,
                         int stride_size, float qkv_scale, cudaStream_t stream);
+
 }  // namespace nvidia
 }  // namespace llm_kernels

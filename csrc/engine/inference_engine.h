@@ -40,8 +40,8 @@ class InferenceEngine {
   Status DoWarmupRun();
 
  private:
-  std::shared_ptr<Environment> env_ = nullptr;
-  std::shared_ptr<Context> context_ = nullptr;
+  std::shared_ptr<Environment> env_;
+  std::shared_ptr<Context> context_;
 
   // The channel used to pass request from endpoint.
   Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue_;

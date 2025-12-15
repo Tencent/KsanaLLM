@@ -69,8 +69,8 @@ Status InferenceExecutor::Initialize() {
   RuntimeConfig runtime_config;
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
 
-  size_t max_batch_size = (size_t)runtime_config.max_batch_size;
-  size_t max_vocab_size = (size_t)model_config.vocab_size;
+  size_t max_batch_size = runtime_config.max_batch_size;
+  size_t max_vocab_size = model_config.vocab_size;
   BatchSchedulerConfig batch_scheduler_config;
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(batch_scheduler_config));
 

@@ -51,8 +51,6 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
   const size_t mtp_concat_hidden_size = (enable_mtp && context->global->IsSamplingNode()) ? hidden_units * 2 : 0;
   size_t shared_buffer_unit_size = std::max({inter_size_per_tp, hidden_units, mtp_concat_hidden_size});
 
-  DataType kv_cache_dtype;
-  env->GetKvCacheType(kv_cache_dtype);
   size_t mla_hidden_buffer_size = 0;
   if (model_config.use_mla) {
     const size_t qk_nope_head_dim = model_config.mla_config.qk_nope_head_dim;
@@ -65,12 +63,15 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
     const size_t mla_flash_attn_size = std::max((qk_nope_head_dim + qk_rope_head_dim), (v_head_dim));
     // shared_buffer is also used to store one of q,k,v
     shared_buffer_unit_size = std::max(shared_buffer_unit_size, head_num_per_tp * mla_flash_attn_size);
-    const size_t mla_max_dim = std::max({max_dim, head_num_per_tp * v_head_dim, head_num_per_tp * qk_nope_head_dim,
-                                         head_num_per_tp * mla_flash_attn_size});
+    size_t mla_max_dim = std::max(max_dim, head_num_per_tp * mla_flash_attn_size);
+    if (model_config.use_dsa) {
+      // DeepSeek Sparse MLA applies weight absorption to both prefill and decode tokens
+      mla_max_dim = std::max(mla_max_dim, head_num_per_tp * (kv_lora_rank + qk_rope_head_dim));
+      shared_buffer_unit_size = std::max(shared_buffer_unit_size, head_num_per_tp * kv_lora_rank);
+    }
     // For buffer reuse of MlaPageAtten, see MlaPagedAttention for details.
-    const size_t mla_page_attn_size =
-        std::max(kv_lora_rank * (head_num_per_tp * 2 + 1) + qk_rope_head_dim * (head_num_per_tp + 1),
-                 head_num_per_tp * mla_flash_attn_size);
+    // [absorb_q_nope][absorb_q_rope][quant_absorb_q_nope][quant_absorb_q_rope][flash_mla_workspace]
+    const size_t mla_page_attn_size = head_num_per_tp * (kv_lora_rank + qk_rope_head_dim) * 2;
     vocab_size_pad = std::max(vocab_size_pad, mla_page_attn_size);
 
     const size_t token_num_per_dp = max_token_num;

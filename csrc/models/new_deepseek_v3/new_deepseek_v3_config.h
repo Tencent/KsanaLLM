@@ -85,6 +85,9 @@ struct NewDeepSeekV3Config : public BaseModelConfig {
   // Config for mla
   bool use_mla = false;
   MlaConfig mla_config;
+  // Config for dsa
+  bool use_dsa = false;
+  DsaConfig dsa_config;
 
   // others attributes
   std::unordered_map<std::string, std::string> model_attributes;

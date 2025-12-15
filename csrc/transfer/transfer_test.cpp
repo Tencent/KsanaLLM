@@ -19,7 +19,6 @@ class MockEnvironment : public Environment {
     pipeline_config_.upper_layer_idx = 3;
 
     block_manager_config_.device_allocator_config.block_size = 4096;
-    block_manager_config_.device_allocator_config.kv_cache_dtype = TYPE_FP32;
 
     // 设置默认的chunk传输配置
     batch_scheduler_config_.transfer_layer_chunk_size = 1;
@@ -66,13 +65,13 @@ class MockTransferEngine : public TransferEngine {
 
     // 从环境中获取配置
     env->GetPipelineConfig(pipeline_config_);
-    env->GetBlockManagerConfig(block_manager_config_);
+    BlockManagerConfig block_manager_config;
+    env->GetBlockManagerConfig(block_manager_config);
     tensor_parallel_size_ = 2;
     attn_data_parallel_size_ = 2;
     // 计算派生值
     layer_num_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
-    block_size_ = block_manager_config_.device_allocator_config.block_size;
-    kv_cache_dtype_ = block_manager_config_.device_allocator_config.kv_cache_dtype;
+    block_size_ = block_manager_config.device_allocator_config.block_size;
     transfer_layer_chunk_size_ = env->GetTransferLayerChunkSize();
   }
 
@@ -323,7 +322,7 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpMoreRole) {
   // 创建两个设备，每个设备有3个块
   int prefill_atp = total_device_num / prefill_adp;
   gpu_blocks.resize(prefill_atp);
-  for (size_t i = 0; i < prefill_atp; ++i) {
+  for (int i = 0; i < prefill_atp; ++i) {
     gpu_blocks[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
       gpu_blocks[i][j] = malloc(4096);
@@ -351,7 +350,7 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpMoreRole) {
   ASSERT_EQ(meta->transfer_tasks_deque_.size(), 6);
 
   // 清理分配的内存
-  for (size_t i = 0; i < prefill_atp; ++i) {
+  for (int i = 0; i < prefill_atp; ++i) {
     for (size_t j = 0; j < 3; ++j) {
       free(meta->gpu_blocks[i][j]);
     }
@@ -383,7 +382,7 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpLessRole) {
   // 创建两个设备，每个设备有3个块
   int prefill_atp = total_device_num / prefill_adp;
   gpu_blocks.resize(prefill_atp);
-  for (size_t i = 0; i < prefill_atp; ++i) {
+  for (int i = 0; i < prefill_atp; ++i) {
     gpu_blocks[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
       gpu_blocks[i][j] = malloc(4096);
@@ -415,7 +414,7 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpLessRole) {
   ASSERT_EQ(meta->transfer_tasks_deque_.size(), 3);
 
   // 清理分配的内存
-  for (size_t i = 0; i < prefill_atp; ++i) {
+  for (int i = 0; i < prefill_atp; ++i) {
     for (size_t j = 0; j < 3; ++j) {
       free(meta->gpu_blocks[i][j]);
     }

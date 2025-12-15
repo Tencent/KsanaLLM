@@ -110,8 +110,6 @@ class ContinuousBatchingTest : public testing::Test {
       connector_config.group_role = GroupRole::NONE;
       connector_config.router_addr = "127.0.0.1:13579";
       env->SetConnectorConfigs(connector_config);
-      BlockManagerConfig block_manager_config;
-      env->SetBlockManagerConfig(block_manager_config);
     }
     pybind11::finalize_interpreter();
   }

@@ -143,7 +143,7 @@ Status ExecutorBlockAllocator::GetBlockPtrs(const std::vector<int>& blocks, std:
 
 void* ExecutorBlockAllocator::GetBlocksBasePtr() { return blocks_base_ptr_; }
 
-int ExecutorBlockAllocator::GetBlocksBaseId() { return block_base_id_; }
+int ExecutorBlockAllocator::GetBlocksBaseId() { return blocks_base_id_; }
 
 size_t ExecutorBlockAllocator::GetFreeBlockNumber() {
   KLLM_THROW("ExecutorBlockAllocator::GetFreeBlockNumber is not implemented.");

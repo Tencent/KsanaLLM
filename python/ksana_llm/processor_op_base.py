@@ -45,7 +45,10 @@ PROMPT_AFFIX_DICT = {
     "empty":
     "%s",
     "hunyuan_large":
-    "<|startoftext|><|startoftext|>%s<|extra_4|><|extra_0|>"
+    "<|startoftext|><|startoftext|>%s<|extra_4|><|extra_0|>",
+    "kimi_k2":
+    "<|im_system|>system<|im_middle|>You are Kimi, an AI assistant created by Moonshot AI.<|im_end|><|im_user|>user"
+    "<|im_middle|>%s<|im_end|><|im_assistant|>assistant<|im_middle|>",
 }
 
 SUPPORTED_MODEL_TYPE = [

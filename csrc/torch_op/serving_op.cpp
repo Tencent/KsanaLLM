@@ -64,14 +64,7 @@ void ServingOp::InitIpc() { inference_supervisor_->InitIpc(); }
 
 void ServingOp::InitServing() { STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_)); }
 
-void ServingOp::StartExecutor() {
-  int device_id;
-  int device_num;
-  GetDevice(&device_id);
-  GetDeviceCount(&device_num);
-
-  STATUS_CHECK_FAILURE(inference_supervisor_->InitExecutor());
-}
+void ServingOp::StartExecutor() { STATUS_CHECK_FAILURE(inference_supervisor_->InitExecutor()); }
 
 Status ServingOp::Generate(const std::shared_ptr<KsanaPythonInput> &ksana_python_input,
                            const std::shared_ptr<std::unordered_map<std::string, std::string>> &req_ctx,

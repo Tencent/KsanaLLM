@@ -104,7 +104,6 @@ void ModelDriver::SetScheduleProcessor(std::shared_ptr<ScheduleProcessorInterfac
 }
 
 Status ModelDriver::Start() {
-
   if (!context_->global->IsDistributedWorker()) {
     request_recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleRequestRecv, this));
     schedule_processor_->Start();

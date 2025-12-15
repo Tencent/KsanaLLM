@@ -4,10 +4,6 @@
 
 #include "engine/inference_engine.h"
 
-#include <chrono>
-#include <memory>
-#include <thread>
-
 #include "batch_scheduler/batch_scheduler.h"
 #include "batch_scheduler/schedule_processor.h"
 #include "cache_manager/cache_manager_factory.h"
@@ -34,7 +30,7 @@ namespace ksana_llm {
 
 InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue,
                                  std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
-    : request_queue_(request_queue), env_(env), context_(context) {
+    : env_(env), context_(context), request_queue_(request_queue) {
 #ifdef ENABLE_ACL
   // Disable dynamic memory buffer for ascend device, because atb attention maybe crash in this.
   DeviceMemoryPool::Disable();
@@ -114,7 +110,7 @@ Status InferenceEngine::Initialize() {
                   << pipeline_config.upper_nextn_layer_idx << "].";
   }
 
-  // Get block size config of specific layers,  runtime_config is changed, get it again.
+  // Get block size config of specific layers, runtime_config is changed, get it again.
   STATUS_CHECK_RETURN(env_->InitializeBlockManagerConfig());
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
 

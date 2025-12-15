@@ -6,14 +6,10 @@
 
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 
 #include "fmt/core.h"
-#include "gflags/gflags.h"
-
-#include "utils/memory_utils.h"
 
 #include "device/device_utils.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_config.h"
@@ -24,6 +20,7 @@
 #include "models/gpt/gpt_config.h"
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 #include "utils/optional_file.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
@@ -163,7 +160,7 @@ void EnvModelConfigParser::ParseModelQuantConfig(const nlohmann::json &config_js
     } else {
       KLLM_THROW(fmt::format("Not support quant backend {}.", yaml_gptq_backend));
     }
-    if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
+    if (model_config.use_mla) {
       // TODO(winminkong): MACHETE_LINEAR_BACKEND will be compatible with all models, int4 matmul layer will be able to
       // automatically select the optimal backend based on conditions such as sm and performance.
       model_config.quant_config.backend = MACHETE_LINEAR_BACKEND;
@@ -230,7 +227,7 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
         model_config.rope_scaling_factor_config.original_max_position_embeddings =
             rope_scaling_setting.value("original_max_position_embeddings", 32768);
         // for deepseek_yarn config
-        if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
+        if (model_config.use_mla) {
           // deepseek v2 and v3 have the same yarn implementation
           model_config.rope_scaling_factor_config.use_deepseek_yarn = true;
         }
@@ -479,7 +476,8 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       } else {
         PrepareHunyuanTurboAttributes(config_json, model_config);
       }
-    } else if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v2") {
+    } else if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v32" ||
+               model_config.type == "deepseek_v2" || model_config.type == "kimi_k2") {
       PrepareDeepSeekV3Attributes(config_json, model_config);
     } else if (model_config.type == "minicpm") {
       PrepareBgeRerankerMinicpmAttributes(config_json, model_config);

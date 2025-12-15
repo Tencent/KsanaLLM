@@ -297,7 +297,6 @@ Status ControlChannel::ProcessTcpDataRequest(NodeInfo* node_info, Packet* req_pa
 Status ControlChannel::ProcessTcpDataResponse(NodeInfo* node_info, Packet* rsp_packet) {
   TcpDataResponse* tcp_data_rsp = reinterpret_cast<TcpDataResponse*>(rsp_packet->body);
 
-  int node_rank = tcp_data_rsp->node_rank;
   size_t executor_num = context_->global->GetTensorParallelSize();
   executor_downstream_host_ports_.resize(executor_num);
 

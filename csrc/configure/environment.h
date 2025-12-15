@@ -3,17 +3,6 @@
 ==============================================================================*/
 
 #pragma once
-#ifdef ENABLE_CUDA
-#  include <nccl.h>
-#endif
-#include <unistd.h>
-
-#include <any>
-#include <array>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -158,7 +147,6 @@ class Environment {
   void SetAttnBackendConfig(const AttnBackendConfig &attn_backend_config) {
     schedule_config_parser_.SetAttnBackendConfig(attn_backend_config);
   }
-  void GetKvCacheType(DataType &kv_dtype) { schedule_config_parser_.GetKvCacheType(kv_dtype); }
 
   void SetConnectorConfigs(const ConnectorConfig &connector_config) {
     schedule_config_parser_.SetConnectorConfigs(connector_config);
@@ -181,9 +169,6 @@ class Environment {
   }
 
   void SetBlockManagerConfig(const BlockManagerConfig &block_manager_config);
-
-  size_t GetCacheBlockSize(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
-                           const BlockManagerConfig &block_manager_config);
 
  private:
   void Reset();

@@ -74,7 +74,7 @@ struct ModelCreationConfig {
   LayernormCreationConfig layernorm_config;
 
   void Init(const ModelConfig& model_config_, const RuntimeConfig& runtime_config, Tensor cos_sin_cache_tensor_,
-            PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node_,
+            PositionEncoding position_encoding, bool reuse_prefix_caching, int layer_num_on_node,
             const int* mrope_section_ptr);
 };
 

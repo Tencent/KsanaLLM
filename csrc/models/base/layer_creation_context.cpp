@@ -11,15 +11,17 @@ namespace ksana_llm {
 void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::shared_ptr<Context> context_, int rank_,
                                 PipelineConfig& pipeline_config_, ModelConfig& model_config_,
                                 const RuntimeConfig& runtime_config, BufferManager* buffer_mgr) {
+  this->model_config = model_config_;
+  // Update runtime config, because runtime_config maybe changed.
+  Singleton<Environment>::GetInstance()->GetRuntimeConfig(this->runtime_config);
+
   base_weight = base_weight_;
-  matmul_layer_factory = std::make_shared<MatMulLayerFactory>(model_config_, runtime_config, rank_, context_);
+  matmul_layer_factory = std::make_shared<MatMulLayerFactory>(model_config_, this->runtime_config, rank_, context_);
   if (model_config_.is_moe) {
-    moe_layer_factory = std::make_shared<MoeLayerFactory>(model_config_, runtime_config, rank_, context_);
+    moe_layer_factory = std::make_shared<MoeLayerFactory>(model_config_, this->runtime_config, rank_, context_);
   }
   workspace_mgr = std::make_shared<LayerWorkspaceManager>(rank_);
 
-  this->model_config = model_config_;
-  this->runtime_config = runtime_config;
   context = context_;
   rank = rank_;
   weight_type = model_config_.weight_data_type;
@@ -31,7 +33,7 @@ void LayerCreationContext::Init(std::shared_ptr<BaseWeight> base_weight_, std::s
 
 void ModelCreationConfig::Init(const ModelConfig& model_config_, const RuntimeConfig& runtime_config,
                                Tensor cos_sin_cache_tensor_, PositionEncoding position_encoding,
-                               bool reuse_prefix_caching, int layer_num_on_node_, const int* mrope_section_ptr) {
+                               bool reuse_prefix_caching, int layer_num_on_node, const int* mrope_section_ptr) {
   auto env = Singleton<Environment>::GetInstance();
   const int size_per_head = model_config_.size_per_head;
   const int head_num_per_tp = model_config_.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
@@ -42,7 +44,7 @@ void ModelCreationConfig::Init(const ModelConfig& model_config_, const RuntimeCo
 
   layernorm_config.layernorm_eps = model_config_.layernorm_eps;
 
-  attn_config.layer_num_on_node = layer_num_on_node_;
+  attn_config.layer_num_on_node = layer_num_on_node;
   attn_config.model_config = model_config_;
   attn_config.max_position_embeddings = model_config_.max_position_embeddings;
   attn_config.head_num_per_tp = head_num_per_tp;

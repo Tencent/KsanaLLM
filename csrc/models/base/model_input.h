@@ -24,10 +24,6 @@ class ModelInput {
   void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
  private:
-  // Get the offser of k & v in one layer of the cache block.
-  constexpr int GetKoffsetInBlockLayer() const;
-  int GetVoffsetInBlockLayer() const;
-
   void PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs);
   void CreateVLTensors();
@@ -187,8 +183,9 @@ class ModelInput {
   std::vector<void*> kv_cache_ptrs;
   Tensor kv_cache_ptrs_tensor;
 #endif
-  // Record the number of kv cache blocks and the addresses of kv cache lists for each layer
-  Tensor layer_kv_cache_ptr;  // host tensor
+  // Record the number of kv cache blocks and the addresses of kv cache lists for each layer on the host
+  Tensor layer_kv_cache_ptr;          // for core attention
+  Tensor layer_indexer_kv_cache_ptr;  // for optional indexer
 
   size_t dp_max_forwarding_tokens = 0;
 
@@ -216,6 +213,7 @@ class ModelInput {
   const int rank_;
   std::shared_ptr<Context> context_;
 
+  // Total bytes occupied by one kv cache block
   int block_size_;
   int layer_num_on_node_;
   size_t total_sampling_token_num_;
@@ -223,18 +221,22 @@ class ModelInput {
   // for nextn layer(MTP), record each req's first token index in hidden output
   std::unordered_map<size_t, size_t> mtp_req_id_to_pos_;
 
-  // `layer_kv_cache_ptr` only needs to be initialized once
+  // `layer_kv_cache_ptr`/`layer_indexer_kv_cache_ptr` only needs to be initialized once
   bool layer_kv_cache_ptr_initialized_ = false;
 
   // Tensors shared by all input_infos
-  Tensor input_length;  // only for page, forwarding_tokens.size()
-  Tensor kv_list;
+  Tensor input_length;     // only for page, forwarding_tokens.size()
+  Tensor kv_list;          // for core attention
+  Tensor indexer_kv_list;  // for optional indexer
   Tensor kv_cache_offset;
   Tensor rotary_embedding_pos;
   Tensor rotary_embedding_mask;
   Tensor block_table;
   std::vector<Tensor> tile_scheduler_metadatas;  // only for flash mla of page
   Tensor num_splits;                             // only for flash mla of page
+  Tensor cur_seq_len_start;                      // 每个token可以看到的开始位置的token索引
+  Tensor cur_seq_len_end;                        // 每个token可以看到的结束位置的token索引
+  std::vector<Tensor> paged_schedule_metas;      // for paged sparse mla indexer
 
  public:
   struct input_info {
@@ -251,12 +253,16 @@ class ModelInput {
     // Their shape is used to locate the offset of each input_info in the shared tensors
     Tensor input_length;
     Tensor kv_list;
+    Tensor indexer_kv_list;
     Tensor kv_cache_offset;
     Tensor rotary_embedding_pos;
     Tensor rotary_embedding_mask;
     Tensor block_table;
     Tensor tile_scheduler_metadata;
     Tensor num_splits;
+    Tensor cur_seq_len_start;    // 每个token可以看到的开始位置的token索引
+    Tensor cur_seq_len_end;      // 每个token可以看到的结束位置的token索引
+    Tensor paged_schedule_meta;  // for paged sparse mla indexer
 
     size_t q_seq_len = 0;
     size_t total_dp_input_ids_len = 0;
@@ -282,13 +288,15 @@ class ModelInput {
 
   // Determine whether to use cache for the current batch of multi token requests
   void PrepareUseCache(input_info& input);
-  void PreparePageInput(input_info& input);
+  void PrepareInputLength(input_info& input);
   void PrepareKVCacheBlocks(input_info& info);
   void PrepareKVCacheBlockTable(input_info& info);
   void PrepareDecodeRotary(input_info& input);
   void PrepareFlashMla(input_info& input);
   void PrepareFlashRotary(input_info& input);
   void PrepareFlexibleCache(input_info& input);
+  void PrepareCuSeqLen(input_info& input, bool is_paged);
+  void PreparePagedScheduleMeta(input_info& input);
 };
 
 }  // namespace ksana_llm

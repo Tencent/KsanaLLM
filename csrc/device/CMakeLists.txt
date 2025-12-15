@@ -15,7 +15,9 @@ set(device_nvidia_SRCS "")
 set(device_nvidia_LIBS "")
 
 if(WITH_CUDA)
-  file(GLOB_RECURSE device_nvidia_SRCS ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*.cpp)
+  file(GLOB_RECURSE device_nvidia_SRCS
+    ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*.cpp
+    ${PROJECT_SOURCE_DIR}/csrc/device/nvidia/*.cu)
   list(APPEND device_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublasLt -lcublas)
 endif()
 
@@ -37,13 +39,20 @@ if(WITH_TOPS)
   list(APPEND device_zixiao_LIBS ${TOPS_SHARED_LIBS} topsrt)
 endif()
 
-if(WITH_CUDA)
-  list(APPEND device_nvidia_LIBS ${NCCL_LIBRARIES} -lcudart -lcublasLt -lcublas)
-endif()
-
 add_library(device STATIC ${device_SRCS} ${device_nvidia_SRCS} ${device_ascend_SRCS} ${device_zixiao_SRCS})
 add_dependencies(device utils fmt gflags layer_progress_tracker)
 target_link_libraries(device PUBLIC
   -lpthread -ldl gflags ${device_nvidia_LIBS} ${device_ascend_LIBS} ${device_zixiao_SRCS} utils 
 )
 
+if(WITH_CUDA)
+  set_target_properties(device PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(device PRIVATE ${TORCH_INCLUDE_DIRS})
+  if(ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
+    target_include_directories(device PRIVATE ${DEEPGEMM_INCLUDE_DIRS})
+    target_compile_definitions(device PRIVATE
+      DEEPGEMM_LIBRARY_ROOT_PATH="${DEEPGEMM_LIBRARY_ROOT_PATH}"
+      DEEPGEMM_CUDA_HOME="${CUDA_TOOLKIT_ROOT_DIR}")
+  endif()
+endif()
