@@ -249,6 +249,8 @@ void CalcLogprobs(float* logits, float* temperatures, int vocab_size, int bs, in
                   int64_t* token_ids);
 
 #ifdef ENABLE_FP8
+// The input address of each token must be aligned to 16-byte.
+// This alignment is required by the underlying CUDA kernels (v2 version) that utilize vectorized data access.
 template <typename T>
 void Fp8E4m3Quantize(int num_channels, int channel_size, const T* input_ptr, void* quant_ptr, float* scale_ptr,
                      bool is_static, cudaStream_t& stream);

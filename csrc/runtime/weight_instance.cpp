@@ -368,8 +368,8 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
     }
 
     case ModelArchitecture::ARCH_QWEN: {
-      std::shared_ptr<NewQwenConfig> qwen_model_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config);
-      return !qwen_model_config->is_quant;
+      // Temporarily disable Qwen model support because of a potential bug in the new loader.
+      return false;
     }
     default:
       return false;
