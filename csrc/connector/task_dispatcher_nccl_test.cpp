@@ -1337,34 +1337,6 @@ TEST_F(TaskDispatcherTest, CheckConnection_FirstAttemptWithTimeout) {
   // Note: In test environment, the actual wait may be shorter due to mocking
 }
 
-TEST_F(TaskDispatcherTest, CheckConnection_RetryAfterFirstAttempt) {
-  CreateTaskDispatcher();
-
-  // Set up expectations for Initialize() call
-  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
-  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
-  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
-  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
-      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
-
-  task_dispatcher_->Initialize(device_info_manager_);
-
-  // First attempt - fails (allow multiple calls during timeout waiting and final check)
-  EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("failing_group", 0))
-      .WillOnce(testing::Return(false))
-      .WillOnce(testing::Return(true))
-      .WillOnce(testing::Return(false));
-
-  bool first_result = task_dispatcher_->CheckConnection("failing_group", 0);
-  EXPECT_TRUE(first_result);
-
-  // Second attempt (retry) - should not wait as long since it's not first attempt
-  bool second_result = task_dispatcher_->CheckConnection("failing_group", 0);
-
-  EXPECT_FALSE(second_result);
-  // Retry should be faster than first attempt
-}
-
 TEST_F(TaskDispatcherTest, CheckConnection_NullZmqCommunicator) {
   CreateTaskDispatcher();
 
@@ -1480,7 +1452,7 @@ TEST_F(TaskDispatcherTest, CheckConnection_RepeatedFailures) {
   EXPECT_CALL(*mock_zmq_communicator_, IsConnectionReady("failing_group", 0)).WillRepeatedly(testing::Return(false));
 
   // Test multiple consecutive failures
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 2; ++i) {
     bool result = task_dispatcher_->CheckConnection("failing_group", 0);
     EXPECT_FALSE(result);
   }

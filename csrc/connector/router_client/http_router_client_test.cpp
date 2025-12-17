@@ -710,7 +710,7 @@ class FastTimeoutHTTPRouterClientTest : public HTTPRouterClient {
 
 // Test MakeHttpRequest with invalid URL (should handle gracefully)
 TEST_F(RouterClientTest, TestMakeHttpRequestInvalidURL) {
-  RealHTTPRouterClientTest client("invalid-url-format");
+  RealHTTPRouterClientTest client("http://1.1.1.1/index.html");
 
   nlohmann::json test_data = {{"key", "value"}};
 
@@ -851,7 +851,7 @@ TEST_F(RouterClientTest, TestMakeHttpRequestErrorScenarios) {
   EXPECT_TRUE(true);  // Should handle timeout gracefully (fails in ~1 second)
 
   // Test 3: Invalid URL format (instant failure)
-  RealHTTPRouterClientTest invalid_client("invalid-url-format");
+  RealHTTPRouterClientTest invalid_client("http://1.1.1.1/index.html");
   std::string invalid_response = invalid_client.MakeHttpRequest("/test", "GET", test_data);
   EXPECT_TRUE(true);  // Should handle invalid URL gracefully
 }
