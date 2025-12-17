@@ -39,11 +39,10 @@ struct BarrierResponse {
 
 // for layer allocation, master to worker.
 struct AllocateLayerRequest {
-  int16_t lower_layer_idx;
-  int16_t upper_layer_idx;
-
-  int16_t lower_nextn_layer_idx;
-  int16_t upper_nextn_layer_idx;
+  int16_t lower_layer_idx = -1;
+  int16_t upper_layer_idx = -1;
+  int16_t lower_nextn_layer_idx = -1;
+  int16_t upper_nextn_layer_idx = -1;
 };
 
 // for layer allocation, master to worker.

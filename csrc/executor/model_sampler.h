@@ -21,7 +21,7 @@ class ModelSampler {
  private:
   // Build sampling request.
   void BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs,
-                            std::vector<SamplingRequest> &sampling_reqs, bool apply_grammar_constraint = true);
+                            std::vector<SamplingRequest> &sampling_reqs, const bool apply_grammar_constraint = true);
 
  private:
   std::shared_ptr<Environment> env_ = nullptr;

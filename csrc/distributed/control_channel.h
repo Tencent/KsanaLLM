@@ -145,7 +145,10 @@ class ControlChannel {
 
   // Generate layer distribution for all nodes
   // If master_offload_layer_num > 0, offload that many layers from master node to other nodes evenly
-  std::map<int, std::pair<int, int>> GenerateLayerDistribution(int num_layer, size_t master_offload_layer_num);
+  std::vector<AllocateLayerRequest> GenerateLayerDistribution(const size_t num_layer,
+                                                              const size_t num_nextn_predict_layers,
+                                                              const size_t mtp_step_num,
+                                                              const size_t master_offload_layer_num);
 
  private:
   std::shared_ptr<RawSocket> raw_socket_ = nullptr;

@@ -64,19 +64,19 @@ class ModelRunner {
 
  private:
   // Read schedule_output and build model input.
-  std::unique_ptr<std::thread> preprocess_thread_ = nullptr;
+  std::thread preprocess_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<ScheduleOutput>>> schedule_output_queue_ = nullptr;
 
   // Read model input and execute model forward.
-  std::unique_ptr<std::thread> execute_thread_ = nullptr;
+  std::thread execute_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<NewModelInput>>> model_input_queue_ = nullptr;
 
   // Read forward output and sampling.
-  std::unique_ptr<std::thread> postprocess_thread_ = nullptr;
+  std::thread postprocess_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<NewModelOutput>>> model_output_queue_ = nullptr;
 
   // Read sampling output and report to engine process.
-  std::unique_ptr<std::thread> result_report_thread_ = nullptr;
+  std::thread result_report_thread_;
   std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;
 
   std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = nullptr;

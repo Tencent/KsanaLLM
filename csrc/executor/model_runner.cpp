@@ -55,37 +55,36 @@ void ModelRunner::SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> samp
 }
 
 Status ModelRunner::Start() {
-  preprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePreprocess, this));
-  execute_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleExecute, this));
+  preprocess_thread_ = std::thread(&ModelRunner::HandlePreprocess, this);
+  execute_thread_ = std::thread(&ModelRunner::HandleExecute, this);
 
   if (context_->global->IsSamplingNode()) {
-    postprocess_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandlePostprocess, this));
-    result_report_thread_ =
-        std::unique_ptr<std::thread>(new std::thread(&ModelRunner::HandleResultReportProcess, this));
+    postprocess_thread_ = std::thread(&ModelRunner::HandlePostprocess, this);
+    result_report_thread_ = std::thread(&ModelRunner::HandleResultReportProcess, this);
   }
 
   return Status();
 }
 
 Status ModelRunner::Stop() {
-  terminated_.store(true);
+  terminated_.store(true, std::memory_order_relaxed);
 
   schedule_output_queue_->Stop();
   model_input_queue_->Stop();
   model_output_queue_->Stop();
   sampling_output_queue_->Stop();
 
-  if (preprocess_thread_) {
-    preprocess_thread_->join();
+  if (preprocess_thread_.joinable()) {
+    preprocess_thread_.join();
   }
-  if (execute_thread_) {
-    execute_thread_->join();
+  if (execute_thread_.joinable()) {
+    execute_thread_.join();
   }
-  if (postprocess_thread_) {
-    postprocess_thread_->join();
+  if (postprocess_thread_.joinable()) {
+    postprocess_thread_.join();
   }
-  if (result_report_thread_) {
-    result_report_thread_->join();
+  if (result_report_thread_.joinable()) {
+    result_report_thread_.join();
   }
 
   return Status();
@@ -108,7 +107,7 @@ Status ModelRunner::HandlePreprocess() {
 
   ipc_func_wrapper_->SetScheduleOutputRecvQueue(schedule_output_queue_);
 
-  while (!terminated_.load()) {
+  while (!terminated_.load(std::memory_order_relaxed)) {
     std::shared_ptr<ScheduleOutput> schedule_output = schedule_output_queue_->Get();
     if (!schedule_output) {
       KLLM_LOG_INFO << "HandlePreprocess stopped.";
@@ -139,7 +138,7 @@ Status ModelRunner::HandlePreprocess() {
 Status ModelRunner::HandleExecute() {
   SetDevice(context_->device->GetDeviceId());
 
-  while (!terminated_.load()) {
+  while (!terminated_.load(std::memory_order_relaxed)) {
     std::shared_ptr<NewModelInput> model_input = model_input_queue_->Get();
     if (!model_input) {
       KLLM_LOG_INFO << "HandleExecute stopped.";
@@ -148,21 +147,19 @@ Status ModelRunner::HandleExecute() {
 
     std::shared_ptr<NewModelOutput> model_output = std::make_shared<NewModelOutput>();
 
-    HiddenUnitDeviceBuffer* hidden_unit = hidden_unit_buffer_pool_->GetBuffer();
-
+    HiddenUnitDeviceBuffer* const hidden_unit = hidden_unit_buffer_pool_->GetBuffer();
     // Force set shape and dtype.
-    std::vector<size_t> shape;
-    GetHiddenShape(model_input->schedule_output, shape);
-    DataType data_type = GetHiddenDataType();
-    hidden_unit->tensor.shape = shape;
-    hidden_unit->tensor.dtype = data_type;
+    GetHiddenShape(model_input->schedule_output, hidden_unit->tensor.shape);
+    hidden_unit->tensor.dtype = GetHiddenDataType();
 
     executor_runtime_->Forward(model_input, hidden_unit, model_output);
 
     if (context_->global->IsSamplingNode()) {
+      model_output->hidden_unit = hidden_unit;  // hidden_unit will free in post process
       model_output_queue_->Put(model_output);
+    } else {
+      hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
     }
-    hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
   }
   return Status();
 }
@@ -242,7 +239,7 @@ void SerializeGenerationResultToSamplingResult(const std::unordered_map<int64_t,
 
 Status ModelRunner::HandlePostprocess() {
   SetDevice(context_->device->GetDeviceId());
-  while (!terminated_.load()) {
+  while (!terminated_.load(std::memory_order_relaxed)) {
     std::shared_ptr<NewModelOutput> model_output = model_output_queue_->Get();
     if (!model_output) {
       KLLM_LOG_INFO << "HandlePostprocess stopped.";
@@ -262,15 +259,15 @@ Status ModelRunner::HandlePostprocess() {
       result.accepted_tokens = req->accepted_tokens;
     }
 
-    // MTP Forward, only support standalone now
-    if (context_->global->IsStandalone()) {
-      HiddenUnitDeviceBuffer* const hidden_unit = hidden_unit_buffer_pool_->GetBuffer();
+    HiddenUnitDeviceBuffer* const hidden_unit = model_output->hidden_unit;
+    // MTP Forward
+    if (context_->global->IsSamplingNode() && mtp_step_num_ > 0) {
       GetHiddenShape(model_output->schedule_output, hidden_unit->tensor.shape);
       hidden_unit->tensor.dtype = GetHiddenDataType();
       executor_runtime_->MtpForward(mtp_step_num_, model_output->schedule_output->executor_running_reqs, hidden_unit,
                                     model_output->schedule_output);
-      hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
     }
+    hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
     Singleton<LayerProgressTracker>::GetInstance()->ResetState();
 
     for (auto& req : model_output->schedule_output->executor_running_reqs) {
@@ -286,7 +283,7 @@ Status ModelRunner::HandlePostprocess() {
 Status ModelRunner::HandleResultReportProcess() {
   SetDevice(context_->device->GetDeviceId());
 
-  while (!terminated_.load()) {
+  while (!terminated_.load(std::memory_order_relaxed)) {
     std::shared_ptr<SamplingOutput> sampling_output = sampling_output_queue_->Get();
     if (!sampling_output) {
       KLLM_LOG_INFO << "HandleResultReportProcess stopped.";

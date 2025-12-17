@@ -45,14 +45,12 @@ NewDeepSeekV3WeightLoader::NewDeepSeekV3WeightLoader(std::shared_ptr<BaseModelCo
 NewDeepSeekV3WeightLoader::~NewDeepSeekV3WeightLoader() {}
 
 Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
-  std::vector<std::string> skip_list = {"self_attn.rotary_emb.inv_freq"};
-  std::vector<std::string> master_only_list = {"model.embed_tokens.weight"};
-  std::vector<std::string> tail_only_list = {"lm_head.weight"};
+  const std::vector<std::string> skip_list = {"self_attn.rotary_emb.inv_freq"};
 
-  int lower_layer_idx = pipeline_config_.lower_layer_idx;
-  int upper_layer_idx = pipeline_config_.upper_layer_idx;
-  int lower_nextn_layer_idx = pipeline_config_.lower_nextn_layer_idx;
-  int upper_nextn_layer_idx = pipeline_config_.upper_nextn_layer_idx;
+  const int lower_layer_idx = pipeline_config_.lower_layer_idx;
+  const int upper_layer_idx = pipeline_config_.upper_layer_idx;
+  const int lower_nextn_layer_idx = pipeline_config_.lower_nextn_layer_idx;
+  const int upper_nextn_layer_idx = pipeline_config_.upper_nextn_layer_idx;
 
   for (auto it = weight_names.begin(); it != weight_names.end();) {
     if (CheckWeightNameMatched(*it, skip_list, false)) {
@@ -68,8 +66,8 @@ Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& we
         weight_names.erase(it);
         continue;
       }
-      // Skip nextn layer in distributed non-master node
-      if (layer_idx >= 0 && context_->global->IsDistributedWorker() &&
+      // Skip nextn layer in distributed non-sampling node
+      if (layer_idx >= 0 && !context_->global->IsSamplingNode() &&
           (layer_idx >= lower_nextn_layer_idx && layer_idx <= upper_nextn_layer_idx)) {
         weight_names.erase(it);
         continue;
@@ -78,8 +76,9 @@ Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& we
 
     if (!context_->global->IsStandalone()) {
       // Skip embedding on if not master mode.
-      if (context_->global->IsDistributedWorker()) {
-        if (CheckWeightNameMatched(*it, master_only_list, false)) {
+      if (context_->global->IsDistributedWorker() &&
+          !(context_->global->IsSamplingNode() && runtime_config_.mtp_step_num > 0)) {
+        if (CheckWeightNameMatched(*it, {"model.embed_tokens.weight"}, false)) {
           weight_names.erase(it);
           continue;
         }
@@ -87,7 +86,7 @@ Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& we
 
       // Skip lm_head if not tail mode.
       if (!context_->global->IsDistributedLastWorker()) {
-        if (CheckWeightNameMatched(*it, tail_only_list, false)) {
+        if (CheckWeightNameMatched(*it, {"lm_head.weight"}, false)) {
           weight_names.erase(it);
           continue;
         }

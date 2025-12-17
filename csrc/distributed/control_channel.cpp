@@ -652,13 +652,20 @@ Status ControlChannel::AddNode() {
   return status;
 }
 
-std::map<int, std::pair<int, int>> ControlChannel::GenerateLayerDistribution(int num_layer,
-                                                                             size_t master_offload_layer_num) {
-  std::map<int, std::pair<int, int>> layer_distribution;
+std::vector<AllocateLayerRequest> ControlChannel::GenerateLayerDistribution(const size_t num_layer,
+                                                                            const size_t num_nextn_predict_layers,
+                                                                            const size_t mtp_step_num,
+                                                                            const size_t master_offload_layer_num) {
+  std::vector<AllocateLayerRequest> layer_distribution(world_size_);
 
   // Fast path for single node case
   if (world_size_ <= 1) {
-    layer_distribution[0] = std::make_pair(0, num_layer - 1);
+    layer_distribution[0].lower_layer_idx = 0;
+    layer_distribution[0].upper_layer_idx = num_layer - 1;
+    if (num_nextn_predict_layers != 0 && mtp_step_num > 0) {
+      layer_distribution[0].lower_nextn_layer_idx = num_layer;
+      layer_distribution[0].upper_nextn_layer_idx = num_layer + num_nextn_predict_layers - 1;
+    }
     return layer_distribution;
   }
 
@@ -669,20 +676,19 @@ std::map<int, std::pair<int, int>> ControlChannel::GenerateLayerDistribution(int
   int master_layers = quotient;  // reminders are assigned to workers
 
   // If offloading layers, assert that we're not trying to offload more layers than the master has (minus 1)
-  if (master_offload_layer_num > 0) {
-    assert(master_offload_layer_num < static_cast<size_t>(master_layers) &&
-           "Cannot offload more layers than the master node has (minus 1)");
-  }
+  KLLM_CHECK_WITH_INFO(master_offload_layer_num < static_cast<size_t>(master_layers),
+                       "Cannot offload more layers than the master node has (minus 1)");
 
   // Set master node's range (with or without offloading)
   master_layers = master_layers - static_cast<int>(master_offload_layer_num);
-  layer_distribution[0] = std::make_pair(0, master_layers - 1);
+  layer_distribution[0].lower_layer_idx = 0;
+  layer_distribution[0].upper_layer_idx = master_layers - 1;
 
   // Distribute layers to worker nodes
   int current_upper_layer = master_layers - 1;
 
   // Recompute layer distribution for remaining nodes
-  size_t remaining_worker_nodes = world_size_ - 1;
+  const size_t remaining_worker_nodes = world_size_ - 1;
   int num_layer_left = num_layer - master_layers;
   quotient = num_layer_left / remaining_worker_nodes;
   remainder = num_layer_left % remaining_worker_nodes;
@@ -698,7 +704,13 @@ std::map<int, std::pair<int, int>> ControlChannel::GenerateLayerDistribution(int
     const int upper_layer_idx = lower_layer_idx + quotient - 1 + remainder_pad;
     current_upper_layer = upper_layer_idx;
 
-    layer_distribution[node_rank] = std::make_pair(lower_layer_idx, upper_layer_idx);
+    layer_distribution[node_rank].lower_layer_idx = lower_layer_idx;
+    layer_distribution[node_rank].upper_layer_idx = upper_layer_idx;
+    // only last worker node do nextn predict
+    if (node_rank == world_size_ - 1 && num_nextn_predict_layers != 0 && mtp_step_num > 0) {
+      layer_distribution[node_rank].lower_nextn_layer_idx = num_layer;
+      layer_distribution[node_rank].upper_nextn_layer_idx = num_layer + num_nextn_predict_layers - 1;
+    }
   }
 
   return layer_distribution;
@@ -811,9 +823,7 @@ Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_n
   if (node_rank_ != 0) {
     // for worker node, just wait master's result.
     std::unique_lock<std::mutex> lock(mutex_);
-
     layer_allocation_cv_.wait(lock, [this]() -> bool { return layer_allocated_; });
-
     layer_indexes = node_layer_indexes_;
     return Status();
   }
@@ -823,45 +833,33 @@ Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_n
     return Status(RET_INVALID_ARGUMENT, "The layer_nums of ControlChannel::SynchronizeNodeLayers must be 2.");
   }
 
-  uint32_t num_layer = layer_nums[0];
-  uint32_t num_nextn_predict_layers = layer_nums[1];
-
   // Generate layer distribution for all nodes
-  auto layer_distribution = GenerateLayerDistribution(num_layer, master_offload_layer_num);
+  const auto layer_distribution =
+      GenerateLayerDistribution(layer_nums[0], layer_nums[1], mtp_step_num, master_offload_layer_num);
 
-  node_layer_indexes_.resize(4, -1);
-  node_layer_indexes_[0] = layer_distribution[0].first;
-  node_layer_indexes_[1] = layer_distribution[0].second;
-
-  // only master node do nextn predict
-  if (num_nextn_predict_layers != 0 && mtp_step_num > 0) {
-    node_layer_indexes_[2] = num_layer;
-    node_layer_indexes_[3] = num_layer + num_nextn_predict_layers - 1;
-  }
-
-  KLLM_LOG_INFO << "ControlChannel set master node " << node_rank_ << ", normal layer range [" << node_layer_indexes_[0]
+  node_layer_indexes_.assign(4, -1);
+  node_layer_indexes_[0] = layer_distribution[0].lower_layer_idx;
+  node_layer_indexes_[1] = layer_distribution[0].upper_layer_idx;
+  node_layer_indexes_[2] = layer_distribution[0].lower_nextn_layer_idx;
+  node_layer_indexes_[3] = layer_distribution[0].upper_nextn_layer_idx;
+  KLLM_LOG_INFO << "ControlChannel set master node " << node_rank_ << ", layer range [" << node_layer_indexes_[0]
                 << ", " << node_layer_indexes_[1] << "], nextn layer range [" << node_layer_indexes_[2] << ", "
                 << node_layer_indexes_[2] << "].";
 
   // Send to every worker node.
   for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
-    Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
+    Packet* const req_packet = GetPacketObject(PacketType::CONTROL_REQ_LAYER, 0);
     if (req_packet == nullptr) {
       throw std::runtime_error("ControlChannel::SynchronizeNodeLayers allocate memory error.");
     }
 
-    AllocateLayerRequest* layer_req = reinterpret_cast<AllocateLayerRequest*>(req_packet->body);
-    layer_req->lower_layer_idx = layer_distribution[node_rank].first;
-    layer_req->upper_layer_idx = layer_distribution[node_rank].second;
-
-    // only master node do nextn predict
-    layer_req->lower_nextn_layer_idx = -1;
-    layer_req->upper_nextn_layer_idx = -1;
-    KLLM_LOG_INFO << "ControlChannel set worker node " << node_rank << ", layer range [" << layer_req->lower_layer_idx
-                  << ", " << layer_req->upper_layer_idx << "].";
-    Status status = raw_socket_->Send(rank_nodes_[node_rank], req_packet);
+    AllocateLayerRequest& layer_req = *reinterpret_cast<AllocateLayerRequest*>(req_packet->body);
+    layer_req = layer_distribution[node_rank];
+    KLLM_LOG_INFO << "ControlChannel set worker node " << node_rank << ", layer range [" << layer_req.lower_layer_idx
+                  << ", " << layer_req.upper_layer_idx << "], nextn layer range [" << layer_req.lower_nextn_layer_idx
+                  << ", " << layer_req.upper_nextn_layer_idx << "].";
+    const Status status = raw_socket_->Send(rank_nodes_[node_rank], req_packet);
     free(req_packet);
-
     if (!status.OK()) {
       KLLM_LOG_ERROR << "ControlChannel sync node layers error, send packet failed, info:" << status.GetMessage();
     }

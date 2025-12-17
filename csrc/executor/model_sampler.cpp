@@ -16,7 +16,8 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
 }
 
 void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
-                                        std::vector<SamplingRequest>& sampling_reqs, bool apply_grammar_constraint) {
+                                        std::vector<SamplingRequest>& sampling_reqs,
+                                        const bool apply_grammar_constraint) {
   PROFILE_EVENT_SCOPE(BuildSamplingRequest_, fmt::format("BuildSamplingRequest_{}", multi_batch_id));
   for (std::shared_ptr<ExecutorInferRequest> req_ptr : reqs) {
     SamplingRequest sampling_req;
@@ -58,7 +59,7 @@ Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
   sampling_output->schedule_output = model_output->schedule_output;
 
   BuildSamplingRequest(model_output->multi_batch_id, model_output->schedule_output->executor_running_reqs,
-                       sampling_output->sampling_reqs);
+                       sampling_output->sampling_reqs, model_output->run_mode == RunMode::kMain);
 
   sampler_->Sampling(model_output->multi_batch_id, sampling_output->sampling_reqs,
                      context_->device->GetPrimaryComputeStream());

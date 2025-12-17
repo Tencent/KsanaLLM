@@ -22,6 +22,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
                               std::shared_ptr<NewModelOutput> model_output) {
   model_output->schedule_output = model_input->schedule_output;
   model_output->multi_batch_id = model_input->multi_batch_id;
+  model_output->run_mode = model_input->run_mode;
 
   // Alloc resources before forwarding
   model_instance_->AllocResources(model_input->multi_batch_id);

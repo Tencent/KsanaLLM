@@ -8,6 +8,7 @@
 #include <limits>
 #include <sstream>
 #include <vector>
+#include "profiler/timer.h"
 #include "runtime/infer_stage.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"
@@ -15,9 +16,6 @@
 #include "utils/status.h"
 #include "utils/string_utils.h"
 #include "utils/tensor.h"
-#include "profiler/timer.h"
-
-
 
 namespace ksana_llm {
 InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
@@ -172,6 +170,7 @@ void InferRequest::ResetPrefillingTokens() {
   step = 0;
   suggested_draft_num = 0;
   prefix_cache_len = 0;
+  draft_tokens.clear();  // TODO(lijiajieli): do not reset draft
   remaining_workload_.Reset();
   remaining_workload_.prefill_token_num = prefilling_tokens_.size();
 
@@ -242,7 +241,7 @@ void InferRequest::UpdateAfterInflightTaskFinished() {
   if (inflight_task_.workload.prefill_token_num > 0 &&
       (inflight_task_.workload.prefill_token_num + inflight_task_.workload.prefill_start_offset <
        prefilling_tokens_.size())) {
-    if(generated_tokens.size() != 0){
+    if (!generated_tokens.empty()) {
       KLLM_LOG_SCHEDULER << ScheduleStateToStr();
       generated_tokens.clear();
     }
@@ -253,9 +252,9 @@ void InferRequest::UpdateAfterInflightTaskFinished() {
   remaining_workload_.draft_token_num = draft_tokens.size();
 
   // Adjust planning workload for scheduling
-  if((remaining_workload_.prefill_token_num > 0 &&
-           (remaining_workload_.generated_token_num > 0 || remaining_workload_.draft_token_num > 0))){
-    KLLM_LOG_SCHEDULER << ScheduleStateToStr() ;
+  if (remaining_workload_.prefill_token_num > 0 &&
+      (remaining_workload_.generated_token_num > 0 || remaining_workload_.draft_token_num > 0)) {
+    KLLM_LOG_SCHEDULER << ScheduleStateToStr();
     assert(false);
   }
 
@@ -284,13 +283,11 @@ void InferRequest::LaunchPlanningTask() {
           prefilling_tokens_.begin() + forwarded_token_num + inflight_task_.workload.prefill_token_num);
     } else {
       // Prefix cache hit
-      forwarding_tokens.clear();
-      forwarding_tokens.insert(forwarding_tokens.end(), prefilling_tokens_.begin(),
-                               prefilling_tokens_.begin() + inflight_task_.workload.prefill_start_offset +
-                                   inflight_task_.workload.prefill_token_num);
+      forwarding_tokens.assign(prefilling_tokens_.begin(), prefilling_tokens_.begin() +
+                                                               inflight_task_.workload.prefill_start_offset +
+                                                               inflight_task_.workload.prefill_token_num);
       SetKvCachedTokenNum(inflight_task_.workload.prefill_start_offset);
     }
-
   } else {
     auto merged_draft_tokens = draft_tokens.GetDraftTokens();
 
