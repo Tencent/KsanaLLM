@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "batch_scheduler/strategy/base_strategy.h"
+#include "transfer/transfer_engine.h"
 
 namespace ksana_llm {
 
@@ -21,5 +22,9 @@ void BaseScheduleStrategy::SetSchedulerTickTok(std::shared_ptr<SchedulerTickTok>
 }
 
 void BaseScheduleStrategy::SetDataParaGroupId(size_t dp_group_id) { dp_group_id_ = dp_group_id; }
+
+void BaseScheduleStrategy::SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine) {
+  transfer_engine_ = transfer_engine;
+}
 
 }  // namespace ksana_llm

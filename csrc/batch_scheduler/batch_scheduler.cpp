@@ -20,7 +20,6 @@
 #include "profiler/reporter.h"
 #include "profiler/sched_event_tracer.h"
 #include "runtime/infer_request.h"
-#include "runtime/layer_progress_tracker.h"
 #include "utils/channel.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -110,6 +109,12 @@ void BatchScheduler::SetCacheManager(std::shared_ptr<CacheManagerInterface> cach
 std::shared_ptr<CacheManagerInterface>& BatchScheduler::GetCacheManager(int dp_idx) {
   KLLM_CHECK_WITH_INFO(dp_idx < dp_num_, FormatStr("dp_idx %d is out of range, dp_num_ %zu.", dp_idx, dp_num_));
   return schedule_strategies_[dp_idx]->GetCacheManager();
+}
+
+void BatchScheduler::SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine) {
+  for (size_t i = 0; i < dp_num_; i++) {
+    schedule_strategies_[i]->SetTransferEngine(transfer_engine);
+  }
 }
 
 Status BatchScheduler::AddInferRequest(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
@@ -358,7 +363,6 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
 
   KLLM_LOG_SCHEDULER << "Try scheduler multi_batch_id=" << multi_batch_id
                      << ", waiting_reqs_size:" << waiting_reqs_.size();
-  Singleton<LayerProgressTracker>::GetInstance()->ResetState();
 
   // ADP Balance: Apply balance strategy before normal balance
   if (batch_scheduler_config_.attention_dp_lb_config.enable_balance && dp_num_ > 1) {

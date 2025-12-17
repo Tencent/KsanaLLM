@@ -10,6 +10,7 @@
 #include "engine/model_driver.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/weight_instance_inferface.h"
+#include "transfer/transfer_engine.h"
 #include "utils/channel.h"
 #include "utils/grammar_backend.h"
 #include "utils/status.h"
@@ -61,6 +62,12 @@ class InferenceEngine {
 
   // The cache manager inference used for inference engine.
   std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers_;
+
+  // Transfer engine for layer progress handling
+  std::shared_ptr<TransferEngine> transfer_engine_ = nullptr;
+
+  // IPC function wrapper for inter-process communication
+  std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_ = nullptr;
 
   // Whether the handle loop terminated.
   std::atomic<bool> terminated_ = false;

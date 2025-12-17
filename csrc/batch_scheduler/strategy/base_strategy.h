@@ -16,6 +16,8 @@
 
 namespace ksana_llm {
 
+class TransferEngine;
+
 class BaseScheduleStrategy {
  public:
   explicit BaseScheduleStrategy(const BatchSchedulerConfig& batch_scheduler_config, const RuntimeConfig& runtime_config)
@@ -36,6 +38,7 @@ class BaseScheduleStrategy {
   void SetSharedCounter(std::shared_ptr<SchedulerSharedCounter> scheduler_shared_counter);
   void SetSchedulerTickTok(std::shared_ptr<SchedulerTickTok> scheduler_ticktok);
   void SetDataParaGroupId(size_t dp_group_id);
+  void SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine);
 
   std::shared_ptr<CacheManagerInterface>& GetCacheManager() { return cache_manager_; }
 
@@ -55,6 +58,9 @@ class BaseScheduleStrategy {
 
   std::shared_ptr<SchedulerSharedCounter> scheduler_shared_counter_ = nullptr;
   std::shared_ptr<SchedulerTickTok> scheduler_ticktok_ = nullptr;
+
+  // Transfer engine for disaggregated prefill-decode mode
+  std::shared_ptr<TransferEngine> transfer_engine_ = nullptr;
 
   // The dp group id.
   size_t dp_group_id_;

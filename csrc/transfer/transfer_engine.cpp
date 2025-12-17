@@ -9,6 +9,7 @@
 
 #include "connector/device_info_manager.h"
 #include "device/device_utils.h"
+#include "transfer/transfer_engine.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -47,10 +48,8 @@ void TransferEngine::Initialize(GroupRole group_role) {
 
     // 计算派生值
     int common_layer_num = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
-    int mtp_layer_num = 0;
-    if (runtime_config.mtp_step_num > 0) {
-      mtp_layer_num = pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
-    }
+    // MTP Eagle模式下仅需要传输一层
+    const int mtp_layer_num = runtime_config.mtp_step_num > 0 ? 1 : 0;
     KLLM_LOG_DEBUG << "common_layer_num: " << common_layer_num << ", mtp_layer_num: " << mtp_layer_num;
     layer_num_ = common_layer_num + mtp_layer_num;
     block_size_ = block_manager_config.device_allocator_config.block_size;
@@ -68,15 +67,69 @@ template void TransferEngine::Initialize<Environment, Connector>(GroupRole group
 // 显式实例化 TransferConnector 版本，兼容测试代码
 template void TransferEngine::Initialize<Environment, TransferConnector>(GroupRole group_role);
 
+void TransferEngine::Start() {
+  if (layer_progress_queue_) {
+    terminated_.store(false);
+    layer_progress_thread_ = std::make_unique<std::thread>(&TransferEngine::HandleLayerProgress, this);
+    KLLM_LOG_INFO << "TransferEngine layer progress thread started.";
+  }
+}
+
+void TransferEngine::Stop() {
+  terminated_.store(true);
+
+  if (layer_progress_queue_) {
+    layer_progress_queue_->Stop();
+  }
+
+  if (layer_progress_thread_ && layer_progress_thread_->joinable()) {
+    layer_progress_thread_->join();
+    KLLM_LOG_INFO << "TransferEngine layer progress thread stopped.";
+  }
+}
+
+void TransferEngine::SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> queue) {
+  layer_progress_queue_ = queue;
+  KLLM_LOG_DEBUG << "TransferEngine set layer progress queue.";
+}
+
+void TransferEngine::HandleLayerProgress() {
+  if (!layer_progress_queue_) {
+    KLLM_LOG_ERROR << "HandleLayerProgress error: layer_progress_queue_ is nullptr.";
+    return;
+  }
+
+  KLLM_LOG_INFO << "TransferEngine HandleLayerProgress thread started.";
+
+  while (!terminated_.load()) {
+    LayerProgressInfo info = layer_progress_queue_->Get();
+
+    // 检查是否因为队列停止而返回
+    if (terminated_.load()) {
+      KLLM_LOG_INFO << "HandleLayerProgress stopped due to termination.";
+      break;
+    }
+
+    // 处理 layer progress 信息
+    KLLM_LOG_DEBUG << "Received layer progress: device_id=" << info.device_id << ", layer_index=" << info.layer_index;
+
+    Send(info.device_id, info.layer_index);
+  }
+
+  KLLM_LOG_INFO << "TransferEngine HandleLayerProgress thread exited.";
+}
+
 /**
  * @brief 为请求添加传输元数据
  *
+ * @param kv_comm_group_key KV通信组键
  * @param request_id 请求ID
  * @param shared_block_num 共享block数量
- * @param gpu_blocks 每个设备的GPU内存块
+ * @param gpu_block_locations 每个设备的GPU内存块位置信息
+ * @param kv_occupied_devices KV占用的设备列表
  */
 void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int request_id, size_t shared_block_num,
-                                     std::vector<std::vector<void*>>& gpu_blocks,
+                                     std::vector<std::vector<GpuBlockLocation>>& gpu_block_locations,
                                      std::vector<int>& kv_occupied_devices) {
   if (group_role_ == GroupRole::PREFILL && request_id == -1) {
     KLLM_LOG_WARNING << "Invalid request_id: " << request_id << " to avoid warmup failed";
@@ -91,7 +144,7 @@ void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int r
   auto transfer_meta = std::make_shared<TransferMeta>();
   transfer_meta->shared_block_num = shared_block_num;
   transfer_meta->kv_ranks_in_node = kv_occupied_devices;
-  transfer_meta->gpu_blocks = std::move(gpu_blocks);
+  transfer_meta->gpu_block_locations = std::move(gpu_block_locations);
   transfer_meta->kv_comm_group_key = kv_comm_group_key;
 
   if (group_role_ == GroupRole::DECODE &&
@@ -102,8 +155,8 @@ void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int r
   }
 
   // 初始化sent_tasks_跟踪矩阵
-  const size_t device_num = transfer_meta->gpu_blocks.size();
-  const size_t block_num = device_num > 0 ? transfer_meta->gpu_blocks[0].size() : 0;
+  const size_t device_num = transfer_meta->gpu_block_locations.size();
+  const size_t block_num = device_num > 0 ? transfer_meta->gpu_block_locations[0].size() : 0;
   // 验证device_num和block_num
   if (device_num == 0 || block_num == 0) {
     KLLM_LOG_WARNING << "Invalid device_num or block_num in AddTransferMeta: " << device_num << ", " << block_num;
@@ -133,7 +186,7 @@ void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int r
   }
 
   KLLM_LOG_DEBUG << "TransferMeta added for request ID: " << request_id << ", shared_block_num: " << shared_block_num
-                 << ", gpu_blocks size: " << transfer_meta->gpu_blocks.size()
+                 << ", gpu_block_locations size: " << transfer_meta->gpu_block_locations.size()
                  << ", kv_comm_group_key: " << kv_comm_group_key;
 
   // 将元数据添加到映射
@@ -172,15 +225,15 @@ std::vector<int> TransferEngine::IsRecvDone(int request_id) {
       }
     }
 
-    // 检查gpu_blocks是否为空
-    if (meta->gpu_blocks.empty()) {
-      KLLM_LOG_WARNING << "Empty gpu_blocks in IsDone for request id: " << request_id;
+    // 检查gpu_block_locations是否为空
+    if (meta->gpu_block_locations.empty()) {
+      KLLM_LOG_WARNING << "Empty gpu_block for request id: " << request_id;
       return std::vector<int>(MAX_TRANSFER_TOKENS, -1);
     }
 
     // 计算预期的任务数量 - 现在按chunk传输，任务数量会减少
-    const int device_num = meta->gpu_blocks.size();
-    const int block_num = meta->gpu_blocks[0].size();
+    const int device_num = meta->gpu_block_locations.size();
+    const int block_num = meta->gpu_block_locations[0].size();
     const size_t chunks_per_device =
         (layer_num_ + transfer_layer_chunk_size_ - 1) / transfer_layer_chunk_size_;  // 向上取整
 
@@ -204,7 +257,14 @@ std::vector<int> TransferEngine::IsRecvDone(int request_id) {
                    << ", device_num:" << device_num << ")";
 
     if (decode_node_benchmark) {
-      meta->first_tokens = std::vector<int>(MAX_TRANSFER_TOKENS, 10);  // 模拟从prefill获取的首token
+      std::vector<int> recv_tokens = {1, 1};  // 模拟返回一个token，token_id为1
+      int draft_token_num = pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx;
+      KLLM_LOG_DEBUG << "draft_token_num: " << draft_token_num;
+      recv_tokens.push_back(draft_token_num);
+      for (int i = 0; i < draft_token_num; ++i) {
+        recv_tokens.push_back(10);
+      }
+      meta->first_tokens = recv_tokens;  // 模拟从prefill获取的首token
     }
 
     // 检查所有任务是否完成（管道并行异构模式）
@@ -288,18 +348,19 @@ void TransferEngine::Send(int device_idx, int layer_idx) {
     }
 
     // 验证元数据
-    if (meta->gpu_blocks.empty()) {
-      KLLM_LOG_WARNING << "Empty gpu_blocks in Send for request id: " << request_id;
+    if (meta->gpu_block_locations.empty()) {
+      KLLM_LOG_WARNING << "Empty gpu_block_locations in Send for request id: " << request_id;
       continue;
     }
 
-    if (device_dp_offset >= static_cast<int>(meta->gpu_blocks.size())) {
-      KLLM_LOG_DEBUG << "Invalid device_dp_offset: " << device_dp_offset << ", max: " << meta->gpu_blocks.size() - 1;
+    if (device_dp_offset >= meta->gpu_block_locations.size()) {
+      KLLM_LOG_DEBUG << "Invalid device_dp_offset: " << device_dp_offset
+                     << ", max: " << meta->gpu_block_locations.size() - 1;
       continue;
     }
 
-    if (meta->gpu_blocks[0].empty()) {
-      KLLM_LOG_WARNING << "Empty gpu_blocks[0] in Send for request id: " << request_id;
+    if (meta->gpu_block_locations[0].empty()) {
+      KLLM_LOG_WARNING << "Empty gpu_block_locations[0] in Send for request id: " << request_id;
       continue;
     }
 
@@ -326,7 +387,7 @@ void TransferEngine::Send(int device_idx, int layer_idx) {
     KLLM_LOG_DEBUG << "dp_ratio: " << dp_ratio;
     for (int cp_idx = 0; cp_idx < dp_ratio; ++cp_idx) {
       // 处理此设备和层的所有块
-      for (size_t block_idx = 0; block_idx < meta->gpu_blocks[0].size(); ++block_idx) {
+      for (size_t block_idx = 0; block_idx < meta->gpu_block_locations[0].size(); ++block_idx) {
         // 检查是否已发送
         bool already_sent = false;
         {
@@ -357,10 +418,12 @@ void TransferEngine::Send(int device_idx, int layer_idx) {
         task->tensor.shape = {static_cast<int64_t>(chunk_element_size), 1};
         task->tensor.dtype = TYPE_UINT8;
 
-        // 如果block_idx有效，设置源指针 - 从chunk起始层开始
-        if (block_idx < meta->gpu_blocks[device_dp_offset].size()) {
-          task->tensor.src_ptr = static_cast<char*>(meta->gpu_blocks[device_dp_offset][block_idx]) +
-                                 chunk_start_layer_offset * element_size;
+        // 如果block_idx有效，设置源block_id和offset - 从chunk起始层开始
+        if (block_idx < meta->gpu_block_locations[device_dp_offset].size()) {
+          const auto& block_loc = meta->gpu_block_locations[device_dp_offset][block_idx];
+          task->tensor.src_block_id = block_loc.block_id;
+          task->tensor.src_offset = block_loc.offset + chunk_start_layer_offset * element_size;
+          KLLM_LOG_DEBUG << "Set src block_id=" << task->tensor.src_block_id << ", offset=" << task->tensor.src_offset;
         } else {
           KLLM_LOG_WARNING << "Invalid block_idx: " << block_idx << " for device: " << device_idx;
           continue;
@@ -474,10 +537,12 @@ void TransferEngine::CreateTransferTasksForDecodeNode(int request_id, std::share
         task->tensor.shape = {static_cast<int64_t>(chunk_element_size), 1};
         task->tensor.dtype = TYPE_UINT8;
 
-        // 如果block_idx有效，设置目标指针 - 从chunk起始层开始
-        if (block_idx < transfer_meta->gpu_blocks[device_idx].size()) {
-          task->dst_ptr =
-              static_cast<char*>(transfer_meta->gpu_blocks[device_idx][block_idx]) + chunk_start_offset * element_size;
+        // 如果block_idx有效，设置目标block_id和offset - 从chunk起始层开始
+        if (block_idx < transfer_meta->gpu_block_locations[device_idx].size()) {
+          const auto& block_loc = transfer_meta->gpu_block_locations[device_idx][block_idx];
+          task->dst_block_id = block_loc.block_id;
+          task->dst_offset = block_loc.offset + chunk_start_offset * element_size;
+          KLLM_LOG_DEBUG << "Set dst block_id=" << task->dst_block_id << ", offset=" << task->dst_offset;
         } else {
           KLLM_LOG_WARNING << "Invalid block_idx: " << block_idx << " for device: " << device_idx;
           continue;

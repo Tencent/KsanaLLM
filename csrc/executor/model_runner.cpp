@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "executor/layer_progress_tracker.h"
 #include "utils/waiter.h"
 
 namespace ksana_llm {
@@ -270,6 +271,7 @@ Status ModelRunner::HandlePostprocess() {
                                     model_output->schedule_output);
       hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
     }
+    Singleton<LayerProgressTracker>::GetInstance()->ResetState();
 
     for (auto& req : model_output->schedule_output->executor_running_reqs) {
       generation_results[req->req_id].draft_tokens = req->draft_tokens.GetDraftTokens();

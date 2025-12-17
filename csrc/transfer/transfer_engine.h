@@ -13,12 +13,27 @@
 
 #include "configure/environment.h"
 #include "connector/connector.h"
+#include "ipc/functions/report_layer_progress.h"
 #include "transfer/transfer_types.h"
+#include "utils/blocking_queue.h"
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 
 namespace ksana_llm {
+
+/**
+ * @brief GPU块位置信息结构
+ *
+ * 使用block_id和offset来标识GPU内存块的位置，代替直接使用void*指针
+ */
+struct GpuBlockLocation {
+  int block_id = -1;   // 块ID
+  int64_t offset = 0;  // 块内偏移量（字节）
+
+  GpuBlockLocation() = default;
+  GpuBlockLocation(int id, int64_t off) : block_id(id), offset(off) {}
+};
 
 /**
  * @brief 传输元数据结构，存储与传输相关的所有信息
@@ -35,7 +50,11 @@ struct TransferMeta {
   std::vector<int> kv_ranks_in_node;
 
   // 多个设备上的GPU物理内存块信息 [device_idx][block_idx]
+  // 保留原有的gpu_blocks用于兼容性
   std::vector<std::vector<void*>> gpu_blocks;
+
+  // 新增：使用block_id和offset代替void*指针 [device_idx][block_idx]
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
 
   // 当前正在处理的传输任务列表
   std::deque<std::shared_ptr<TransferTask>> transfer_tasks_deque_;
@@ -77,11 +96,8 @@ class TransferConnector : public Connector {
  */
 class TransferEngine {
  public:
-  /**
-   * @brief 获取TransferEngine单例实例
-   * @return 返回TransferEngine的共享指针
-   */
-  static std::shared_ptr<TransferEngine> GetInstance() { return Singleton<TransferEngine>::GetInstance(); }
+  TransferEngine() = default;
+  ~TransferEngine() = default;
 
   /**
    * @brief 初始化传输引擎
@@ -93,13 +109,32 @@ class TransferEngine {
   void Initialize(GroupRole group_role);
 
   /**
+   * @brief 启动传输引擎的后台线程
+   */
+  void Start();
+
+  /**
+   * @brief 停止传输引擎的后台线程
+   */
+  void Stop();
+
+  /**
+   * @brief 设置 layer progress 接收队列
+   * @param queue Layer progress 信息的阻塞队列
+   */
+  void SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> queue);
+
+  /**
    * @brief 添加传输元数据
+   * @param kv_comm_group_key KV通信组键
    * @param request_id 请求ID
    * @param shared_block_num 共享block数量
-   * @param gpu_blocks GPU内存块信息
+   * @param gpu_block_locations GPU内存块位置信息（使用block_id和offset）
+   * @param kv_occupied_devices KV占用的设备列表
    */
   void AddTransferMeta(const std::string& kv_comm_group_key, int request_id, size_t shared_block_num,
-                       std::vector<std::vector<void*>>& gpu_blocks, std::vector<int>& kv_occupied_devices);
+                       std::vector<std::vector<GpuBlockLocation>>& gpu_block_locations,
+                       std::vector<int>& kv_occupied_devices);
 
   /**
    * @brief 检查指定请求的发送操作是否完成
@@ -156,6 +191,11 @@ class TransferEngine {
 
  private:
   /**
+   * @brief 处理 layer progress 队列中的消息
+   */
+  void HandleLayerProgress();
+
+  /**
    * @brief 为decode节点创建传输任务
    * @param request_id 请求ID
    * @param transfer_meta 传输元数据的共享指针
@@ -198,6 +238,11 @@ class TransferEngine {
   bool decode_node_benchmark = false;
 
   std::once_flag init_once_flag_;
+
+  // Layer progress 处理相关
+  std::unique_ptr<std::thread> layer_progress_thread_ = nullptr;
+  std::shared_ptr<BlockingQueue<LayerProgressInfo>> layer_progress_queue_ = nullptr;
+  std::atomic<bool> terminated_ = false;
 
   /**
    * @brief 验证层索引是否有效

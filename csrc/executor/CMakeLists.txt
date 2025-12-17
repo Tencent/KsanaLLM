@@ -3,12 +3,28 @@
 # ==============================================================================
 cmake_minimum_required(VERSION 3.13)
 
+# 为 LayerProgressTracker 添加独立的编译选项
+add_library(layer_progress_tracker STATIC
+  ${PROJECT_SOURCE_DIR}/csrc/executor/layer_progress_tracker.cpp)
+
+target_link_libraries(layer_progress_tracker PUBLIC
+  -lpthread utils gflags)
+
+if(WITH_CUDA)
+  cpp_test(layer_progress_tracker_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/layer_progress_tracker_test.cpp
+    DEPS layer_progress_tracker ipc executor)
+endif()
+
 file(GLOB_RECURSE executor_SRCS
 	${PROJECT_SOURCE_DIR}/csrc/executor/*.cpp)
 list(FILTER executor_SRCS EXCLUDE REGEX ".*test.cpp")
+list(FILTER executor_SRCS EXCLUDE REGEX ".*layer_progress_tracker.cpp")
 message(STATUS "executor_SRCS: ${executor_SRCS}")
 
 add_library(executor STATIC ${executor_SRCS})
+add_dependencies(executor layer_progress_tracker)
+target_link_libraries(executor PUBLIC layer_progress_tracker)
 
 # for test
 # file(GLOB_RECURSE executor_test_SRCS

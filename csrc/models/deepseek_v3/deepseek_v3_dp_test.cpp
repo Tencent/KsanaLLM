@@ -9,7 +9,6 @@
 #include "device/common_device.h"
 #include "device/device_utils.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
-#include "runtime/layer_progress_tracker.h"
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"

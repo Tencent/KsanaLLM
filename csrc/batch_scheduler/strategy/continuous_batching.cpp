@@ -31,7 +31,6 @@ ContinuousBatchingStrategy::ContinuousBatchingStrategy(const BatchSchedulerConfi
   const auto env = Singleton<Environment>::GetInstance();
   env->GetConnectorConfigs(connector_config_);
   if (connector_config_.group_role != GroupRole::NONE) {
-    TransferEngine::GetInstance()->Initialize(connector_config_.group_role);
     if (batch_scheduler_config_.split_fuse_token_num > 0) {
       KLLM_LOG_INFO << "Disable split fuse in prefill-decoding separating node";
       batch_scheduler_config_.split_fuse_token_num = 0;
@@ -430,10 +429,6 @@ void ContinuousBatchingStrategy::UpdateRunningRequests(const std::vector<std::sh
     // If prefill finished, enter transfer queue
     if (connector_config_.group_role == GroupRole::PREFILL && !req->is_mock_req) {
       req->NotifyStep();
-      KLLM_LOG_SCHEDULER << "Prefill enter transfer queue for tranfer task to Decode, req id:"
-                         << req->kv_comm_request_id;
-      RemoveRequestFromBatchState(req);
-      batch_state_->transfer_queue.emplace_back(req);
       continue;
     }
 
@@ -780,17 +775,22 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
             remaining_workload.prefill_token_num = prefill_token_num - shared_token_num;
             req->SetRemainingWorkload(remaining_workload);
           }
-          if (connector_config_.group_role == GroupRole::DECODE) {
-            batch_state_->transfer_queue.emplace_back(req);
-            it = batch_state_->waiting_queue.erase(it);
-            KLLM_LOG_SCHEDULER << "Decode put req to transfer queue, req id: " << req->kv_comm_request_id;
-            continue;
-          }
+        }
+        if (connector_config_.group_role == GroupRole::DECODE) {
+          batch_state_->transfer_queue.emplace_back(req);
+          it = batch_state_->waiting_queue.erase(it);
+          KLLM_LOG_SCHEDULER << "Decode put req to transfer queue, req id: " << req->kv_comm_request_id;
+          continue;
         }
 
         batch_state_->schedule_output->running_reqs.push_back(req);
         if (is_last_prefill_step) {
-          batch_state_->decoding_queue.push_back(req);
+          if (connector_config_.group_role == GroupRole::PREFILL && !req->is_mock_req) {
+            req->sampling_config.max_new_tokens = 1;
+            batch_state_->transfer_queue.push_back(req);
+          } else {
+            batch_state_->decoding_queue.push_back(req);
+          }
           it = batch_state_->waiting_queue.erase(it);
         } else {
           it++;
@@ -824,13 +824,12 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
 void ContinuousBatchingStrategy::ProcessTransferQueue() {
   PROFILE_EVENT_SCOPE(ProcessTransferQueue, "ProcessTransferQueue");
+  AddTransferMeta(batch_state_->transfer_queue);
   if (connector_config_.group_role == GroupRole::DECODE) {
     ProcessDecodeTransferQueue();
-    AddTransferMeta(batch_state_->transfer_queue);
   }
   if (connector_config_.group_role == GroupRole::PREFILL) {
     ProcessPrefillTransferQueue();
-    AddTransferMeta(batch_state_->schedule_output->running_reqs);
   }
 }
 
@@ -856,18 +855,18 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
     return;
   }
 
+  ProcessTransferQueue();
+  auto transfer_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
+  REPORT_METRIC("batch_scheduler_transfer_queue_time_us", transfer_queue_end_us - start_us);
   ProcessDecodingQueue();
   auto running_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
-  REPORT_METRIC("batch_scheduler_running_queue_time_us", running_queue_end_us - start_us);
+  REPORT_METRIC("batch_scheduler_running_queue_time_us", running_queue_end_us - transfer_queue_end_us);
   ProcessSwappedQueue();
   auto swapped_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_swapped_queue_time_us", swapped_queue_end_us - running_queue_end_us);
   ProcessWaitingQueue();
   auto waiting_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_waiting_queue_time_us", waiting_queue_end_us - swapped_queue_end_us);
-  ProcessTransferQueue();
-  auto transfer_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
-  REPORT_METRIC("batch_scheduler_transfer_queue_time_us", transfer_queue_end_us - waiting_queue_end_us);
 
   // Must barrier before reorder.
   scheduler_ticktok_->Barrier();

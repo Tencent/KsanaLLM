@@ -105,12 +105,14 @@ class TransferEngineTest : public testing::Test {
 // 测试初始化功能
 TEST(TransferEngineTestInitialize, Initialize) {
   // 测试 DECODE 角色初始化，使用TransferConnector模板参数避免真实Connector造成的崩溃
-  TransferEngine::GetInstance()->Initialize<Environment, TransferConnector>(GroupRole::DECODE);
-  ASSERT_EQ(TransferEngine::GetInstance()->GetTransferMeta(0), nullptr);
+  auto transfer_engine = std::make_shared<TransferEngine>();
+  transfer_engine->Initialize<Environment, TransferConnector>(GroupRole::DECODE);
+  ASSERT_EQ(transfer_engine->GetTransferMeta(0), nullptr);
 
   // 测试 PREFILL 角色初始化，使用TransferConnector模板参数避免真实Connector造成的崩溃
-  TransferEngine::GetInstance()->Initialize<Environment, TransferConnector>(GroupRole::PREFILL);
-  ASSERT_EQ(TransferEngine::GetInstance()->GetTransferMeta(0), nullptr);
+  transfer_engine = std::make_shared<TransferEngine>();
+  transfer_engine->Initialize<Environment, TransferConnector>(GroupRole::PREFILL);
+  ASSERT_EQ(transfer_engine->GetTransferMeta(0), nullptr);
 }
 
 // 测试添加传输元数据
@@ -122,33 +124,26 @@ TEST_F(TransferEngineTest, AddTransferMeta) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);  // 分配一些内存作为模拟块
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);  // 使用block_id和offset
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 验证元数据是否正确添加
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
   ASSERT_EQ(meta->shared_block_num, shared_block_num);
-  ASSERT_EQ(meta->gpu_blocks.size(), 2);
-  ASSERT_EQ(meta->gpu_blocks[0].size(), 3);
-
-  // 清理分配的内存
-  for (size_t i = 0; i < 2; ++i) {
-    for (size_t j = 0; j < 3; ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
-  }
+  ASSERT_EQ(meta->gpu_block_locations.size(), 2);
+  ASSERT_EQ(meta->gpu_block_locations[0].size(), 3);
 }
 
 // 测试无效请求ID的情况
@@ -159,28 +154,23 @@ TEST_F(TransferEngineTest, AddTransferMetaInvalidRequestId) {
   // 创建测试数据，使用无效的请求ID
   int request_id = -1;
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 验证元数据是否未添加（因为请求ID无效）
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_EQ(meta, nullptr);
-  for (size_t i = 0; i < gpu_blocks.size(); ++i) {
-    for (size_t j = 0; j < gpu_blocks[i].size(); ++j) {
-      free(gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试无效shared_block_num的情况
@@ -191,29 +181,24 @@ TEST_F(TransferEngineTest, AddTransferMetaInvalidSharedTokenNum) {
   // 创建测试数据，使用无效的shared_block_num
   int request_id = -1;
   size_t shared_block_num = 5;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
 
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 验证元数据是否未添加（因为shared_block_num大于块的数量）
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_EQ(meta, nullptr);
-  for (size_t i = 0; i < gpu_blocks.size(); ++i) {
-    for (size_t j = 0; j < gpu_blocks[i].size(); ++j) {
-      free(gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试空GPU块的情况
@@ -224,23 +209,20 @@ TEST_F(TransferEngineTest, AddTransferMetaEmptyBlocks) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 1;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 添加空的GPU块，但至少有一个设备和一个块
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 验证元数据是否正确添加
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-  ASSERT_EQ(meta->gpu_blocks.size(), 1);
-
-  // 清理分配的内存
-  free(meta->gpu_blocks[0][0]);
+  ASSERT_EQ(meta->gpu_block_locations.size(), 1);
 }
 
 // 测试发送功能（PREFILL角色）
@@ -258,19 +240,19 @@ TEST_F(TransferEngineTest, SendWithPrefillRole) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 发送特定设备和层的数据
   int device_idx = 0;
@@ -288,13 +270,6 @@ TEST_F(TransferEngineTest, SendWithPrefillRole) {
 
   // 验证创建的TransferTask数量是否正确
   ASSERT_EQ(meta->transfer_tasks_deque_.size(), 3);
-
-  // 清理分配的内存
-  for (size_t i = 0; i < 2; ++i) {
-    for (size_t j = 0; j < 3; ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试P端adp > D端adp时的发送功能（PREFILL角色）
@@ -317,20 +292,20 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpMoreRole) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 创建两个设备，每个设备有3个块
   int prefill_atp = total_device_num / prefill_adp;
-  gpu_blocks.resize(prefill_atp);
-  for (int i = 0; i < prefill_atp; ++i) {
-    gpu_blocks[i].resize(3);
+  gpu_block_locations.resize(prefill_atp);
+  for (size_t i = 0; i < prefill_atp; ++i) {
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 发送特定设备和层的数据
   int device_idx = 0;
@@ -348,13 +323,6 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpMoreRole) {
 
   // 验证创建的TransferTask数量是否正确
   ASSERT_EQ(meta->transfer_tasks_deque_.size(), 6);
-
-  // 清理分配的内存
-  for (int i = 0; i < prefill_atp; ++i) {
-    for (size_t j = 0; j < 3; ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试P端adp < D端adp时的发送功能（PREFILL角色）
@@ -377,20 +345,20 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpLessRole) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
   int prefill_atp = total_device_num / prefill_adp;
-  gpu_blocks.resize(prefill_atp);
-  for (int i = 0; i < prefill_atp; ++i) {
-    gpu_blocks[i].resize(3);
+  gpu_block_locations.resize(prefill_atp);
+  for (size_t i = 0; i < prefill_atp; ++i) {
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 发送特定设备和层的数据
   int device_idx = 0;
@@ -412,13 +380,6 @@ TEST_F(TransferEngineTest, SendWithPrefillAdpLessRole) {
 
   // 验证创建的TransferTask数量是否正确
   ASSERT_EQ(meta->transfer_tasks_deque_.size(), 3);
-
-  // 清理分配的内存
-  for (int i = 0; i < prefill_atp; ++i) {
-    for (size_t j = 0; j < 3; ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试发送功能（DECODE角色）
@@ -471,20 +432,19 @@ TEST_F(TransferEngineTest, SendTokens) {
   // 创建测试数据并添加元数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 创建两个设备，每个设备有一个块
-  gpu_blocks.resize(2);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[1].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
-  gpu_blocks[1][0] = malloc(4096);
+  gpu_block_locations.resize(2);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[1].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
+  gpu_block_locations[1][0] = GpuBlockLocation(1, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-  gpu_blocks = meta->gpu_blocks;
   for (size_t i = 0; i < 2; ++i) {
     for (size_t j = 0; j < 4; ++j) {
       transfer_engine_->Send(i, j);
@@ -496,14 +456,9 @@ TEST_F(TransferEngineTest, SendTokens) {
   ASSERT_TRUE(is_done);
 
   transfer_engine_->CleanupTransferMeta(request_id);
-  // 清理分配的内存
+  // 验证清理后元数据为空
   meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_EQ(meta, nullptr);
-  for (size_t i = 0; i < gpu_blocks.size(); ++i) {
-    for (size_t j = 0; j < gpu_blocks[i].size(); ++j) {
-      free(gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试发送token功能（DECODE角色）
@@ -522,28 +477,19 @@ TEST_F(TransferEngineTest, SendTokensWithDecodeRole) {
   // 创建测试数据并添加元数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 创建一个设备，一个块
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 检查发送是否完成 - 对于DECODE角色，这应该返回false
   bool is_done = transfer_engine_->IsSendDone(request_id);
   ASSERT_FALSE(is_done);
-
-  // 清理分配的内存
-  auto meta = transfer_engine_->GetTransferMeta(request_id);
-  ASSERT_NE(meta, nullptr);
-  for (size_t i = 0; i < meta->gpu_blocks.size(); ++i) {
-    for (size_t j = 0; j < meta->gpu_blocks[i].size(); ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试发送token功能（空请求）
@@ -572,34 +518,25 @@ TEST_F(TransferEngineTest, IsRecvDone) {
   int request_id = 123;
   // 保证shared_block_num不大于块的数量
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 检查接收是否完成
   std::vector<int> first_tokens = transfer_engine_->IsRecvDone(request_id);
   ASSERT_EQ(first_tokens.size(), MAX_TRANSFER_TOKENS);
   for (auto first_token : first_tokens) {
     ASSERT_EQ(first_token, -1);
-  }
-
-  // 清理分配的内存
-  auto meta = transfer_engine_->GetTransferMeta(request_id);
-  ASSERT_NE(meta, nullptr);
-  for (size_t i = 0; i < meta->gpu_blocks.size(); ++i) {
-    for (size_t j = 0; j < meta->gpu_blocks[i].size(); ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
   }
 }
 
@@ -628,34 +565,25 @@ TEST_F(TransferEngineTest, IsSendDone) {
   int request_id = 123;
   // 保证shared_block_num不大于块的数量
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 检查发送是否完成
   bool is_done = transfer_engine_->IsSendDone(request_id);
 
   // 验证结果
   ASSERT_FALSE(is_done);
-
-  // 清理分配的内存
-  auto meta = transfer_engine_->GetTransferMeta(request_id);
-  ASSERT_NE(meta, nullptr);
-  for (size_t i = 0; i < meta->gpu_blocks.size(); ++i) {
-    for (size_t j = 0; j < meta->gpu_blocks[i].size(); ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试清理传输元数据
@@ -666,39 +594,31 @@ TEST_F(TransferEngineTest, CleanupTransferMeta) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 2;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建两个设备，每个设备有3个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(3);
+    gpu_block_locations[i].resize(3);
     for (size_t j = 0; j < 3; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 3 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 验证元数据是否存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
 
   // 清理元数据
-  gpu_blocks = meta->gpu_blocks;
   bool result = transfer_engine_->CleanupTransferMeta(request_id);
   ASSERT_TRUE(result);
 
   // 验证元数据是否已清理
   meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_EQ(meta, nullptr);
-
-  // 清理分配的内存
-  for (size_t i = 0; i < 2; ++i) {
-    for (size_t j = 0; j < 3; ++j) {
-      free(gpu_blocks[i][j]);
-    }
-  }
 }
 
 // 测试清理不存在的传输元数据
@@ -727,22 +647,19 @@ TEST_F(TransferEngineTest, ChunkTransferConfiguration) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 创建一个设备，一个块
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 验证元数据存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-
-  // 清理
-  free(meta->gpu_blocks[0][0]);
 }
 
 // 测试chunk传输的发送逻辑
@@ -756,15 +673,15 @@ TEST_F(TransferEngineTest, ChunkTransferSendLogic) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 创建一个设备，一个块
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 测试发送不同层的数据
   // 根据chunk逻辑，只有chunk的最后一层或模型的最后一层才会触发传输
@@ -784,9 +701,6 @@ TEST_F(TransferEngineTest, ChunkTransferSendLogic) {
   // 验证元数据仍然存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-
-  // 清理
-  free(meta->gpu_blocks[0][0]);
 }
 
 // 测试chunk传输的接收任务数量计算
@@ -800,19 +714,19 @@ TEST_F(TransferEngineTest, ChunkTransferReceiveTaskCount) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0, 1};
   // 创建2个设备，每个设备2个块
-  gpu_blocks.resize(2);
+  gpu_block_locations.resize(2);
   for (size_t i = 0; i < 2; ++i) {
-    gpu_blocks[i].resize(2);
+    gpu_block_locations[i].resize(2);
     for (size_t j = 0; j < 2; ++j) {
-      gpu_blocks[i][j] = malloc(4096);
+      gpu_block_locations[i][j] = GpuBlockLocation(i * 2 + j, 0);
     }
   }
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 检查接收是否完成
   // 对于4层（layer_num_=4）和chunk_size=3，应该有2个chunk：
@@ -825,15 +739,6 @@ TEST_F(TransferEngineTest, ChunkTransferReceiveTaskCount) {
   ASSERT_EQ(results.size(), MAX_TRANSFER_TOKENS);
   for (auto result : results) {
     ASSERT_EQ(result, -1);
-  }
-
-  // 清理
-  auto meta = transfer_engine_->GetTransferMeta(request_id);
-  ASSERT_NE(meta, nullptr);
-  for (size_t i = 0; i < 2; ++i) {
-    for (size_t j = 0; j < 2; ++j) {
-      free(meta->gpu_blocks[i][j]);
-    }
   }
 }
 
@@ -848,14 +753,14 @@ TEST_F(TransferEngineTest, ChunkTransferBoundaryCase_ChunkSizeEqualsLayerNum) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 只有最后一层应该触发传输
   transfer_engine_->Send(0, 0);  // 不应该发送
@@ -866,9 +771,6 @@ TEST_F(TransferEngineTest, ChunkTransferBoundaryCase_ChunkSizeEqualsLayerNum) {
   // 验证元数据存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-
-  // 清理
-  free(meta->gpu_blocks[0][0]);
 }
 
 // 测试边界情况：chunk大小大于层数
@@ -882,14 +784,14 @@ TEST_F(TransferEngineTest, ChunkTransferBoundaryCase_ChunkSizeGreaterThanLayerNu
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 只有最后一层应该触发传输
   transfer_engine_->Send(0, 0);  // 不应该发送
@@ -900,9 +802,6 @@ TEST_F(TransferEngineTest, ChunkTransferBoundaryCase_ChunkSizeGreaterThanLayerNu
   // 验证元数据存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-
-  // 清理
-  free(meta->gpu_blocks[0][0]);
 }
 
 // 测试chunk大小为1的情况（默认行为）
@@ -916,14 +815,14 @@ TEST_F(TransferEngineTest, ChunkTransferDefaultBehavior) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 每一层都应该触发传输（因为每个chunk只有1层）
   transfer_engine_->Send(0, 0);  // 应该发送
@@ -934,9 +833,6 @@ TEST_F(TransferEngineTest, ChunkTransferDefaultBehavior) {
   // 验证元数据存在
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-
-  // 清理
-  free(meta->gpu_blocks[0][0]);
 }
 
 // 测试CreateTransferTasksForDecodeNode的chunk逻辑
@@ -950,22 +846,19 @@ TEST_F(TransferEngineTest, ChunkTransferCreateTasksForDecodeNode) {
   // 创建测试数据
   int request_id = 123;
   size_t shared_block_num = 0;
-  std::vector<std::vector<void*>> gpu_blocks;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
   std::vector<int> kv_occupied_devices = {0};
   // 创建1个设备，1个块
-  gpu_blocks.resize(1);
-  gpu_blocks[0].resize(1);
-  gpu_blocks[0][0] = malloc(4096);
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(1);
+  gpu_block_locations[0][0] = GpuBlockLocation(0, 0);
 
   // 添加传输元数据
-  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_blocks, kv_occupied_devices);
+  transfer_engine_->AddTransferMeta("", request_id, shared_block_num, gpu_block_locations, kv_occupied_devices);
 
   // 获取元数据并验证
   auto meta = transfer_engine_->GetTransferMeta(request_id);
   ASSERT_NE(meta, nullptr);
-
-  // 清理
-  free(meta->gpu_blocks[0][0]);
 }
 
 }  // namespace ksana_llm

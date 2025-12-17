@@ -3,31 +3,16 @@
 # ==============================================================================
 cmake_minimum_required(VERSION 3.13)
 
-# 为 LayerProgressTracker 添加独立的编译选项
-add_library(layer_progress_tracker STATIC
-  ${PROJECT_SOURCE_DIR}/csrc/runtime/layer_progress_tracker.cpp)
-
-target_link_libraries(layer_progress_tracker PUBLIC
-  -lpthread utils gflags)
-
-if(WITH_CUDA)
-  cpp_test(layer_progress_tracker_test 
-    SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/layer_progress_tracker_test.cpp 
-    DEPS layer_progress_tracker)
-endif()
-
-# 排除 LayerProgressTracker 文件，不编译到 runtime 库中
 file(GLOB_RECURSE runtime_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/*.cpp)
 list(FILTER runtime_SRCS EXCLUDE REGEX ".*test.cpp")
-list(FILTER runtime_SRCS EXCLUDE REGEX ".*layer_progress_tracker.cpp")
 message(STATUS "runtime_SRCS: ${runtime_SRCS}")
 
 add_library(runtime STATIC ${runtime_SRCS})
-add_dependencies(runtime utils fmt gflags layer_progress_tracker)
+add_dependencies(runtime utils fmt gflags)
 target_link_libraries(runtime PUBLIC
   -lpthread -ldl gflags ${runtime_nvidia_LIBS} ${runtime_ascend_LIBS}
-  model_loader layer_progress_tracker models utils transfer
+  model_loader models utils transfer
 )
 
 # for test

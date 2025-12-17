@@ -9,6 +9,7 @@
 #include "executor/executor_runtime.h"
 #include "ipc/core/ipc_func_proxy.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/functions/report_layer_progress.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "utils/status.h"
@@ -69,6 +70,10 @@ class IpcFuncWrapper {
   Status SetSamplingOutputRecvQueue(
       std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue);
   Status ReportSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output);
+
+  // Executor to engine - 报告层进度
+  Status SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> layer_progress_queue);
+  Status ReportLayerProgress(int device_id, int layer_index);
 
  public:
   // Wait until all ipc executors are ready.

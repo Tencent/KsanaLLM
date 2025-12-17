@@ -9,13 +9,15 @@
 #include "cache_manager/cache_manager_factory.h"
 #include "configure/environment.h"
 #include "engine/model_driver.h"
+#include "executor/layer_progress_tracker.h"
+#include "ipc/functions/report_layer_progress.h"
 #include "periphery/version_reporter.h"
 #include "profiler/reporter.h"
 #include "runtime/draft_generator/trie_generator.h"
 #include "runtime/infer_request.h"
-#include "runtime/layer_progress_tracker.h"
 #include "runtime/weight_instance.h"
 #include "transfer/transfer_engine.h"
+#include "utils/blocking_queue.h"
 #include "utils/dynamic_memory_counter.h"
 #include "utils/dynamic_memory_pool.h"
 #include "utils/memory_allocator.h"
@@ -50,7 +52,8 @@ InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Reque
 InferenceEngine::~InferenceEngine() { KLLM_LOG_DEBUG << "InferenceEngine destroyed."; }
 
 void InferenceEngine::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
-  model_driver_->SetIpcFuncWrapper(ipc_func_wrapper);
+  ipc_func_wrapper_ = ipc_func_wrapper;
+  model_driver_->SetIpcFuncWrapper(ipc_func_wrapper_);
 }
 
 Status InferenceEngine::Initialize() {
@@ -214,6 +217,18 @@ Status InferenceEngine::Initialize() {
   // Initialize tokenzier
   Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_config.path);
 
+  // Create TransferEngine instance first (before batch scheduler)
+  ConnectorConfig connector_config;
+  Status status = env_->GetConnectorConfigs(connector_config);
+  if (status.OK() && connector_config.group_role != GroupRole::NONE) {
+    transfer_engine_ = std::make_shared<TransferEngine>();
+    transfer_engine_->Initialize(connector_config.group_role);
+    auto layer_progress_queue = std::make_shared<BlockingQueue<LayerProgressInfo>>();
+    ipc_func_wrapper_->SetLayerProgressRecvQueue(layer_progress_queue);
+    transfer_engine_->SetLayerProgressRecvQueue(layer_progress_queue);
+    KLLM_LOG_INFO << "TransferEngine created and initialized.";
+  }
+
   // Create batch scheduler.
   if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
@@ -224,6 +239,13 @@ Status InferenceEngine::Initialize() {
     for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
       batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
     }
+
+    // Set TransferEngine for batch scheduler if it exists
+    if (transfer_engine_) {
+      std::dynamic_pointer_cast<BatchScheduler>(batch_scheduler_)->SetTransferEngine(transfer_engine_);
+      KLLM_LOG_INFO << "TransferEngine set for BatchScheduler.";
+    }
+
     schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config.enable_async,
                                                               batch_scheduler_config.max_pp_batch_num);
     schedule_processor_->Initialize(batch_scheduler_);
@@ -316,6 +338,12 @@ Status InferenceEngine::Start() {
   // Start batch manager.
   model_driver_->Start();
 
+  // Start TransferEngine if needed
+  if (transfer_engine_) {
+    transfer_engine_->Start();
+    KLLM_LOG_INFO << "TransferEngine started for layer progress handling.";
+  }
+
   if (!context_->global->IsStandalone()) {
     distributed_control_coordinator_->Barrier();
     distributed_control_coordinator_->Frozen();
@@ -340,6 +368,12 @@ Status InferenceEngine::Stop() {
   request_queue_.Write({Status(RET_REQUEST_TERMINATED), nullptr});
 
   request_queue_.Close();
+
+  // Stop TransferEngine if needed
+  if (transfer_engine_) {
+    transfer_engine_->Stop();
+    KLLM_LOG_INFO << "TransferEngine stopped.";
+  }
 
   // Destroy the tokenizer.
   Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();

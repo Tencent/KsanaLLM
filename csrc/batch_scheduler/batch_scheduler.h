@@ -21,6 +21,7 @@
 #include "runtime/threadpool.h"
 #include "configure/environment.h"
 #include "batch_scheduler/schedule_output_process.h"
+#include "transfer/transfer_engine.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -46,6 +47,9 @@ class BatchScheduler : public BatchSchedulerInterface {
   void SetCacheManager(std::shared_ptr<CacheManagerInterface> cache_manager, int attn_dp_idx) override;
 
   std::shared_ptr<CacheManagerInterface> &GetCacheManager(int attn_dp_idx) override;
+
+  // Set the transfer engine instance for all schedule strategies.
+  void SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine);
 
   // Whether the scheduler is idle, that is, waiting buffer and swapped queue is both empty.
   bool IsIdle(size_t multi_batch_id) override;

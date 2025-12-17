@@ -16,6 +16,7 @@
 #include "ipc/functions/listen_tcp_data_channel.h"
 #include "ipc/functions/load_model.h"
 #include "ipc/functions/load_weight.h"
+#include "ipc/functions/report_layer_progress.h"
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "utils/status.h"
@@ -30,12 +31,13 @@
 
 #define IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT 6
 #define IPC_FUNC_REPORT_SAMPLING_OUTPUT 7
+#define IPC_FUNC_REPORT_LAYER_PROGRESS 8
 
-#define IPC_FUNC_INIT_DEVICE_COMMUNICTION 8
-#define IPC_FUNC_LISTEN_TCP_DATA_CHANNEL 9
-#define IPC_FUNC_CONNECT_TCP_DATA_CHANNEL 10
-#define IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL 11
-#define IPC_FUNC_INIT_REPORTER_CHANNEL 12
+#define IPC_FUNC_INIT_DEVICE_COMMUNICTION 9
+#define IPC_FUNC_LISTEN_TCP_DATA_CHANNEL 10
+#define IPC_FUNC_CONNECT_TCP_DATA_CHANNEL 11
+#define IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL 12
+#define IPC_FUNC_INIT_REPORTER_CHANNEL 13
 
 namespace ksana_llm {
 
@@ -107,6 +109,10 @@ void IpcFuncWrapper::SetIpcFunctions() {
   // report sampling output.
   ipc_func_proxy_->SetFuncInfo<ReportSamplingOutputCallable, ReportSamplingOutputRequest, ReportSamplingOutputResponse,
                                ReportSamplingOutputCallback>(IPC_FUNC_REPORT_SAMPLING_OUTPUT);
+
+  // report layer progress.
+  ipc_func_proxy_->SetFuncInfo<ReportLayerProgressCallable, ReportLayerProgressRequest, ReportLayerProgressResponse,
+                               ReportLayerProgressCallback>(IPC_FUNC_REPORT_LAYER_PROGRESS);
 }
 
 Status IpcFuncWrapper::WaitAllExecutorsReady() {
@@ -391,6 +397,29 @@ Status IpcFuncWrapper::ReportSamplingOutput(std::shared_ptr<SamplingOutput> samp
       CreateExecutor2EngineContext(IPC_FUNC_REPORT_SAMPLING_OUTPUT, executor_id_, true, true, false, false);
   std::shared_ptr<ReportSamplingOutputRequest> request = std::make_shared<ReportSamplingOutputRequest>();
   request->sampling_output = sampling_output;
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  return Status();
+}
+
+Status IpcFuncWrapper::SetLayerProgressRecvQueue(
+    std::shared_ptr<BlockingQueue<LayerProgressInfo>> layer_progress_queue) {
+  // Make sure any callee could process it without lock.
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    auto callable =
+        ipc_func_proxy_->GetIpcFuncCallable<ReportLayerProgressCallable>(IPC_FUNC_REPORT_LAYER_PROGRESS, executor_id);
+    callable->SetRecvQueue(layer_progress_queue);
+  }
+
+  return Status();
+}
+
+Status IpcFuncWrapper::ReportLayerProgress(int device_id, int layer_index) {
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateExecutor2EngineContext(IPC_FUNC_REPORT_LAYER_PROGRESS, executor_id_, true, true, false, false);
+  std::shared_ptr<ReportLayerProgressRequest> request = std::make_shared<ReportLayerProgressRequest>();
+  request->device_id = device_id;
+  request->layer_index = layer_index;
+  KLLM_LOG_DEBUG << "ReportLayerProgress, device_id: " << device_id << ", layer_index: " << layer_index;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   return Status();
 }

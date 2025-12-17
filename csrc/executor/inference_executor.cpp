@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 
+#include "executor/layer_progress_tracker.h"
 #include "runtime/weight_instance.h"
 #include "utils/memory_allocator.h"
 
@@ -135,7 +136,8 @@ Status InferenceExecutor::Initialize() {
   // For standalone mode, the first argument is nullptr.
   hidden_unit_buffer_pool_ = std::make_shared<HiddenUnitBufferPool>(distributed_data_coordinator_, env_, context_);
   model_runner_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool_);
-
+  Singleton<LayerProgressTracker>::GetInstance()->Initialize(context_->device->GetDeviceId(), model_config.num_layer);
+  Singleton<LayerProgressTracker>::GetInstance()->SetIpcFuncWrapper(ipc_func_wrapper_);
   KLLM_LOG_INFO << "InferenceExecutor::Initialize finished.";
   return Status();
 }

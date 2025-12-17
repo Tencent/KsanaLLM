@@ -19,23 +19,30 @@ namespace ksana_llm {
  * @param queue 需要添加传输元数据的请求队列
  */
 void ContinuousBatchingStrategy::AddTransferMeta(std::vector<std::shared_ptr<InferRequest>>& queue) {
-  auto transfer_engine = TransferEngine::GetInstance();
+  if (!transfer_engine_) {
+    return;
+  }
   for (auto& req : queue) {
     KLLM_LOG_DEBUG << "try GetTransferMeta req id:" << req->kv_comm_request_id;
 
-    // 如果是prefill节点，将推理token数设为1。
-    if (connector_config_.group_role == GroupRole::PREFILL) {
-      req->sampling_config.max_new_tokens = 1;
-    }
-
     // 如果该请求尚未添加传输元数据，则添加
-    if (!transfer_engine->GetTransferMeta(req->kv_comm_request_id)) {
-      std::vector<std::vector<void*>> block_ptrs(req->kv_cache_blocks.size());
+    if (!transfer_engine_->GetTransferMeta(req->kv_comm_request_id)) {
+      // 构建GpuBlockLocation结构
+      std::vector<std::vector<GpuBlockLocation>> block_locations(req->kv_cache_blocks.size());
+      for (size_t device_idx = 0; device_idx < req->kv_cache_blocks.size(); ++device_idx) {
+        block_locations[device_idx].resize(req->kv_cache_blocks[device_idx].size());
+        for (size_t block_idx = 0; block_idx < req->kv_cache_blocks[device_idx].size(); ++block_idx) {
+          // 使用kv_cache_blocks中的block_id，offset设为0
+          block_locations[device_idx][block_idx].block_id = req->kv_cache_blocks[device_idx][block_idx];
+          block_locations[device_idx][block_idx].offset = 0;
+        }
+      }
+
       std::vector<int> kv_occupied_devices = req->GetKVOccupiedDevices();
       // block_token_num只保留能整除kv_cached_token_num的部分，因为传输时以block为单位传输
       size_t shared_block_num = req->kv_cached_token_num / req->block_token_num;
-      transfer_engine->AddTransferMeta(req->kv_comm_group_key, req->kv_comm_request_id, shared_block_num, block_ptrs,
-                                       kv_occupied_devices);
+      transfer_engine_->AddTransferMeta(req->kv_comm_group_key, req->kv_comm_request_id, shared_block_num,
+                                        block_locations, kv_occupied_devices);
     }
   }
 }
@@ -48,38 +55,17 @@ void ContinuousBatchingStrategy::AddTransferMeta(std::vector<std::shared_ptr<Inf
  */
 void ContinuousBatchingStrategy::ProcessDecodeTransferQueue() {
   KLLM_LOG_DEBUG << "ProcessDecodeTransferQueue invoked, transfer queue size:" << batch_state_->transfer_queue.size();
-  scheduler_ticktok_->Barrier();
-  if (dp_group_id_ == 0) {
-    scheduler_ticktok_->Reset();
-    scheduler_shared_counter_->step_batch_size.Reset(0);
-  }
-  scheduler_ticktok_->Barrier();
-  scheduler_shared_counter_->step_batch_size.Increase(batch_state_->decoding_queue.size());
-  scheduler_ticktok_->Barrier();
-  if (batch_state_->transfer_queue.empty()) {
-    KLLM_LOG_DEBUG << "transfer queue empty, return";
-    scheduler_ticktok_->Skip();
+  if (!transfer_engine_) {
     return;
   }
-  auto transfer_engine = TransferEngine::GetInstance();
   // 对transfer_queue排序，kv_comm_request_id小的在前
   std::sort(batch_state_->transfer_queue.begin(), batch_state_->transfer_queue.end(),
             [](const auto& a, const auto& b) { return a->kv_comm_request_id < b->kv_comm_request_id; });
   for (auto it = batch_state_->transfer_queue.begin(); it != batch_state_->transfer_queue.end();) {
     auto req = *it;
     // 检查请求是否接收完成，如果完成则返回第一个token，否则返回-1
-    std::vector<int> recv_tokens = transfer_engine->IsRecvDone(req->kv_comm_request_id);
+    std::vector<int> recv_tokens = transfer_engine_->IsRecvDone(req->kv_comm_request_id);
     if (recv_tokens != std::vector<int>(MAX_TRANSFER_TOKENS, -1)) {
-      // 检查是否达到最大的batch
-      scheduler_ticktok_->Lock();
-      size_t step_batch_size = scheduler_shared_counter_->step_batch_size.Get();
-      if (step_batch_size >= dp_max_decode_batch_size_) {
-        KLLM_LOG_DEBUG << "max batch size reached, stop processing transfer queue";
-        scheduler_ticktok_->Unlock();
-        break;
-      }
-      scheduler_shared_counter_->step_batch_size.Increase(1);
-      scheduler_ticktok_->Unlock();
       // 接收完成，更新请求状态
       KLLM_LOG_DEBUG << "Received recv_tokens: " << Vector2Str(recv_tokens);
 
@@ -108,7 +94,7 @@ void ContinuousBatchingStrategy::ProcessDecodeTransferQueue() {
       KLLM_LOG_DEBUG << "Move transfer req to decoding queue, req id:" << req->kv_comm_request_id;
       batch_state_->decoding_queue.push_back(req);
       it = batch_state_->transfer_queue.erase(it);
-      transfer_engine->CleanupTransferMeta(req->kv_comm_request_id);
+      transfer_engine_->CleanupTransferMeta(req->kv_comm_request_id);
     } else {
       // 接收未完成，继续检查下一个请求
       ++it;
@@ -117,7 +103,6 @@ void ContinuousBatchingStrategy::ProcessDecodeTransferQueue() {
   if (batch_state_->schedule_output->running_reqs.size() == 0) {
     KLLM_LOG_DEBUG << "no req in running queue, return";
   }
-  scheduler_ticktok_->Skip();
 }
 
 /**
@@ -127,12 +112,14 @@ void ContinuousBatchingStrategy::ProcessDecodeTransferQueue() {
  * 如果发送完成，则将请求从传输队列中移除。
  */
 void ContinuousBatchingStrategy::ProcessPrefillTransferQueue() {
-  auto transfer_engine = TransferEngine::GetInstance();
+  if (!transfer_engine_) {
+    return;
+  }
   for (auto it = batch_state_->transfer_queue.begin(); it != batch_state_->transfer_queue.end();) {
     // TODO(zakwang): 检查是否有超时和abort，目前强制要求传输完成再释放req
     // 检查请求是否发送完成
     auto req = *it;
-    if (transfer_engine->IsSendDone(req->kv_comm_request_id)) {
+    if (transfer_engine_->IsSendDone(req->kv_comm_request_id)) {
       // 发送完成，从传输队列中移除该请求
       KLLM_LOG_DEBUG << "Prefill transfer queue erase reqs has computed, req id:" << req->kv_comm_request_id;
       const auto end_time = ProfileTimer::GetCurrentTimeInUs();
