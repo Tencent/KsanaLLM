@@ -15,9 +15,9 @@ NewQwenConfigParser::NewQwenConfigParser() {}
 
 NewQwenConfigParser::~NewQwenConfigParser() {}
 
-Status NewQwenConfigParser::ParseModelConfig(const nlohmann::json& config_json,
-                                             const ParallelismBasicConfig& parallel_basic_config,
-                                             std::shared_ptr<BaseModelConfig>& model_config) {
+Status NewQwenConfigParser::ParseModelConfig(const nlohmann::json &config_json,
+                                             const ParallelismBasicConfig &parallel_basic_config,
+                                             std::shared_ptr<BaseModelConfig> &model_config) {
   std::shared_ptr<NewQwenConfig> new_qwen_model_config = std::make_shared<NewQwenConfig>();
   model_config = new_qwen_model_config;
 
@@ -48,8 +48,40 @@ Status NewQwenConfigParser::ParseModelConfig(const nlohmann::json& config_json,
     new_qwen_model_config->size_per_head = 0;
   }
 
-  // TODO(huicongyao): support quant config parse, and model weight process
-  new_qwen_model_config->is_quant = config_json.contains("quantization_config");
+  // parse quantization config
+  // NOTE(jinxcwu): The last two parameters (yaml_weight_quant_method, yaml_gptq_backend) should be
+  // obtained from Environment, but they are not used in the current implementation of ParseQuantConfig.
+  // Passing empty strings to avoid Singleton<Environment> dependency.
+  ParseQuantConfig(config_json, new_qwen_model_config, "", "");
+  return Status();
+}
+
+void ParseModelOptQuantConfig(const nlohmann::json &config_json, std::shared_ptr<NewQwenConfig> new_qwen_config,
+                              QuantConfig &quant_config) {
+  std::string algo = config_json.value("quant_algo", "");
+  if (algo == "W4A8_AWQ") {
+    quant_config.method = QUANT_W4A8_AWQ;
+    KLLM_LOG_INFO << "using quant model, quant method W4A8_AWQ";
+  } else {
+    // TODO(jinxcwu) 支持所有量化类型后，需要修改回 KLLM_THROW
+    KLLM_LOG_ERROR << "only support W4A8_AWQ algo in modelopt";
+  }
+}
+
+Status NewQwenConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
+                                             std::shared_ptr<NewQwenConfig> new_qwen_config,
+                                             const std::string &yaml_weight_quant_method,
+                                             const std::string &yaml_gptq_backend) {
+  new_qwen_config->is_quant = config_json.contains("quantization_config");
+  if (new_qwen_config->is_quant) {
+    std::string quant_method = config_json["quantization_config"].at("quant_method");
+    if (quant_method == "modelopt") {
+      ParseModelOptQuantConfig(config_json["quantization_config"], new_qwen_config, new_qwen_config->quant_config);
+    } else {
+      // TODO(jinxcwu) 支持所有量化类型后，需要修改回 KLLM_THROW
+      KLLM_LOG_ERROR << fmt::format("Not support quant method: {}", quant_method);
+    }
+  }
   return Status();
 }
 

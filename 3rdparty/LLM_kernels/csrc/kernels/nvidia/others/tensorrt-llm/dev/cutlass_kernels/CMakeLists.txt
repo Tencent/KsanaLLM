@@ -68,8 +68,8 @@ if(NEED_REGENERATE)
   # 生成内核代码
   execute_process(
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/python/
-    COMMAND ${Python3_EXECUTABLE} generate_kernels.py -o 
-            ${INSTANTIATION_GENERATION_DIR} -a 90
+    COMMAND ${Python3_EXECUTABLE} generate_kernels.py -o
+            ${INSTANTIATION_GENERATION_DIR} -a "89;90"
     RESULT_VARIABLE _KERNEL_GEN_SUCCESS)
 
   if(NOT _KERNEL_GEN_SUCCESS MATCHES 0)
@@ -94,26 +94,11 @@ add_library(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels STATIC
 set_property(TARGET llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_property(TARGET llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 target_link_libraries(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC fmt -lcublas -lcudart -lcublasLt -lnvrtc -lcuda
-    llm_kernels_nvidia_utils
-    llm_kernels_nvidia_kernel_others_trtllm_dev_common
+    cutlass_c4x llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_others_trtllm_dev_common
     llm_kernels_nvidia_kernel_others_trtllm_dev_utils)
-target_link_libraries(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE cutlass_c4x)
-target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE COMPILE_HOPPER_TMA_GEMMS)
-target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE COMPILE_HOPPER_TMA_GROUPED_GEMMS)
-target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL)
-target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE NDEBUG)
-target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE ENABLE_BF16)
-target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PRIVATE ENABLE_FP4)
-
-# for test
-file(GLOB_RECURSE CUTLASS_KERNEL_MOE_GEMM_TEST_SRCS fused_moe_runner_test.cu)
-cc_test(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test SRCS ${CUTLASS_KERNEL_MOE_GEMM_TEST_SRCS} DEPS 
-    llm_kernels_nvidia_utils
-    llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels
-    torch c10
-    cutlass_c4x)
-if(TARGET llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test)
-    target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test PRIVATE NDEBUG)
-    target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test PRIVATE ENABLE_BF16)
-    target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels_fused_moe_runner_test PRIVATE ENABLE_FP4)
-endif()
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC COMPILE_HOPPER_TMA_GEMMS)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC COMPILE_HOPPER_TMA_GROUPED_GEMMS)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC NDEBUG)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC ENABLE_BF16)
+target_compile_definitions(llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels PUBLIC ENABLE_FP4)

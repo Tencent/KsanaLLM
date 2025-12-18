@@ -1,10 +1,10 @@
 # Copyright 2025 Tencent Inc.  All rights reserved.
 
-if (SM STREQUAL "90" OR SM STREQUAL "90a")
+if ((SM STREQUAL "90" OR SM STREQUAL "90a") AND ${CUDA_VERSION} VERSION_GREATER_EQUAL "12.8")
     set(ENABLE_CUTLASSMOE 1)
 else()
     set(ENABLE_CUTLASSMOE 0)
-    message(WARNING "SM != 90, set ENABLE_CUTLASSMOE=0")
+    message(WARNING "SM != 90 or CUDA version < 12.8, set ENABLE_CUTLASSMOE=0")
 endif()
 
 # set kernels target
@@ -20,6 +20,6 @@ target_compile_definitions(llm_kernels_nvidia_kernel_moe_cutlass_moe PRIVATE ENA
 target_link_libraries(llm_kernels_nvidia_kernel_moe_cutlass_moe PUBLIC -lcublas -lcudart -lcublasLt
                       llm_kernels_nvidia_utils)
 if (ENABLE_CUTLASSMOE)
-    target_link_libraries(llm_kernels_nvidia_kernel_moe_cutlass_moe PUBLIC llm_kernels_nvidia_kernel_others_trtllm_dev_cutlass_kernels)
+    target_link_libraries(llm_kernels_nvidia_kernel_moe_cutlass_moe PUBLIC llm_kernels_nvidia_kernel_others_trtllm_dev_thop)
 endif()
 target_link_libraries(llm_kernels_nvidia_kernel_moe_cutlass_moe PRIVATE cutlass_c4x)

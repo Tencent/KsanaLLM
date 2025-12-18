@@ -149,9 +149,11 @@ class Tensor {
 
   Tensor* input_scales = nullptr;
   Tensor* weight_scales = nullptr;
+  Tensor* pre_quant_scales = nullptr;
 
   // input_alpha is used as a coefficient for input
   Tensor* input_alpha = nullptr;
+  float alpha = 0.f;
 
   void Fill(float f);
 };

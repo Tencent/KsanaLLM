@@ -3,7 +3,10 @@
 ==============================================================================*/
 #pragma once
 
+#include <unordered_map>
+
 #include "device/device_utils.h"
+#include "models/base/weight_status.h"
 
 namespace ksana_llm {
 
@@ -39,6 +42,13 @@ class DeviceContextT {
 
   inline bool IsRunContextDecodeAndDecodeSerially() { return is_contextdecode_and_decode_run_serially_; }
   inline bool IsGemmFp8Supported() { return is_gemm_fp8_supported_; }
+
+  // Weight status management
+  void SetWeightStatus(const std::string& key, const WeightStatus& status) { weight_status_map_[key] = status; }
+
+  WeightStatus& GetWeightStatus(const std::string& key) {
+    return weight_status_map_[key];  // Will create default WeightStatus if key not found
+  }
 
  private:
   // Initialize all necessary streams.
@@ -84,6 +94,9 @@ class DeviceContextT {
 
   // the device_id in current inference node.
   int device_id_ = -1;
+
+  // Weight status map
+  std::unordered_map<std::string, WeightStatus> weight_status_map_;
 };
 
 }  // namespace ksana_llm
