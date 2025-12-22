@@ -24,7 +24,11 @@ void ModelDriver::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wra
   ipc_func_wrapper_ = ipc_func_wrapper;
 }
 
-Status ModelDriver::InitDeviceCommuniction() { return ipc_func_wrapper_->InitDeviceCommuniction(); }
+Status ModelDriver::InitDeviceCommunication() { return ipc_func_wrapper_->InitDeviceCommunication(); }
+
+Status ModelDriver::InitCustomCommunication(std::shared_ptr<Context> context) {
+  return ipc_func_wrapper_->InitCustomCommunication(context);
+}
 
 Status ModelDriver::LoadWeight() { return ipc_func_wrapper_->LoadWeight(); }
 
@@ -235,7 +239,7 @@ Status ModelDriver::HandleRequestRecv() {
 Status ModelDriver::HandleSchedule() {
   while (!terminated_.load()) {
     // The scheduler should be blocked if no requests.
-    std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult(0); 
+    std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult(0);
     std::shared_ptr<ScheduleOutput> schedule_output = schedule_result->schedule_output;
     if (!schedule_output) {
       KLLM_LOG_INFO << "HandleSchedule stopped.";
@@ -283,7 +287,7 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
 
   std::shared_ptr<ScheduleResult> schedule_result = it->second;
   // update schedule state of every dp group.
-  for(auto & result_it: sampling_output->sampling_result) {
+  for (auto& result_it : sampling_output->sampling_result) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
     if (req_it != schedule_result->running_reqs.end()) {
       GenerationResult gen_result;

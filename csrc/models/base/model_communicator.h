@@ -9,6 +9,7 @@
 #  include "layers/custom_all_reduce_sum_layer.h"
 #  include "layers/nccl_all_gather_layer.h"
 #  include "layers/nccl_all_reduce_sum_layer.h"
+#  include "layers/trt_all_reduce_sum_layer.h"
 #elif defined(ENABLE_ACL)
 #  include "layers/hccl_all_gather_layer.h"
 #  include "layers/hccl_all_reduce_sum_layer.h"
@@ -49,6 +50,12 @@ class ModelCommunicator {
   // The custom all reduce layer.
   std::shared_ptr<CustomAllReduceSumLayer> tp_custom_all_reduce_sum_layer_;
 
+  // The trt all reduce layer.
+  std::shared_ptr<TrtAllReduceSumLayer> tp_trt_all_reduce_sum_layer_;
+
+  // This value is determined by the performance testing of
+  // `3rdparty/LLM_kernels/csrc/kernels/nvidia/others/tensorrt-llm/main/communication_kernels/trtllm_all_reduce.h`
+  size_t kTrtReduceThreshold = 256 * 7168 * 2;
 #elif defined(ENABLE_ACL)
   // The default all reduce layer.
   std::shared_ptr<HcclAllReduceSumLayer> hccl_all_reduce_sum_layer_;
@@ -77,11 +84,9 @@ class ModelCommunicator {
 
   bool select_all_reduce_by_size_ = false;
 
-  static constexpr int kAllReduceThreshold = 8 * 1024 * 1024;  // 8MB
+  static constexpr size_t kAllReduceThreshold = 8 * 1024 * 1024;  // 8MB
 
  private:
-  bool CheckIfUseCustomReduceSum(const std::vector<Tensor>& input_tensors, bool use_custom);
-
 #ifdef ENABLE_CUDA
   void InitTensorParaCustomAllReduceSumLayer(Tensor* input, const RuntimeConfig& runtime_config);
 #endif

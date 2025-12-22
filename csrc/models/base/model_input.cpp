@@ -246,7 +246,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   //    the vcache pointer is cache_base_ptr + (layer_num * block_token_num * head_num * head_dim * sizeof(DTYPE)).
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
-  SetDevice(rank);
   seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)}, rank);
   layers_slot_mapping = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                                {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_token_num)}, rank);
@@ -346,8 +345,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
       fmt::format("ModelInput batch_size exceed max_batch_size. {} > {}", batch_size, runtime_config_.max_batch_size));
 
   infer_stage = forward_reqs.front().infer_stage;  // for NPU
-
-  SetDevice(rank_);
 
   PrepareInputInfo(forward_reqs);
 

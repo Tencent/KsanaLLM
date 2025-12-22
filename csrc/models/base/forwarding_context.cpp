@@ -144,18 +144,18 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, c
 
   // NOTE(karlluo): all create tensor used dynamic memory pool
   hidden_buffer_0 = buffer_mgr->CreateBufferTensor("hidden_buffer_0", buffers_shape_map["hidden_buffer_0"], weight_type,
-                                                   ksana_llm::LOCATION_DEVICE);
+                                                   MemoryLocation::LOCATION_DEVICE, stream);
   hidden_buffer_1 = buffer_mgr->CreateBufferTensor("hidden_buffer_1", buffers_shape_map["hidden_buffer_1"], weight_type,
-                                                   ksana_llm::LOCATION_DEVICE);
+                                                   MemoryLocation::LOCATION_DEVICE, stream);
   shared_buffer = buffer_mgr->CreateBufferTensor("shared_buffer", buffers_shape_map["shared_buffer"], weight_type,
-                                                 ksana_llm::LOCATION_DEVICE);
+                                                 MemoryLocation::LOCATION_DEVICE_IPC, stream);
   kv_cache_buffer = buffer_mgr->CreateBufferTensor("kv_cache_buffer", buffers_shape_map["kv_cache_buffer"], TYPE_FP32,
-                                                   ksana_llm::LOCATION_DEVICE, stream);
+                                                   MemoryLocation::LOCATION_DEVICE_IPC, stream);
 
   // mtp_hidden_buffer_tensors will used across main forward and nextn forward
   TensorBuffer* mtp_hidden_buffer =
       buffer_mgr->CreateBufferTensor("mtp_hidden_buffer_tensors", buffers_shape_map["mtp_hidden_buffer_tensors"],
-                                     weight_type, ksana_llm::LOCATION_DEVICE, stream);
+                                     weight_type, MemoryLocation::LOCATION_DEVICE, stream);
   mtp_hidden_buffer_tensors = mtp_hidden_buffer->GetTensors();
 
   StreamSynchronize(*stream);

@@ -49,7 +49,7 @@ InferenceSupervisor::InferenceSupervisor(const std::string &config_file, bool is
   size_t tp_size = runtime_config.parallel_basic_config.tensor_parallel_size;
   size_t adp_size = runtime_config.parallel_basic_config.attn_data_parallel_size;
 
-  // Environment is must be initialized befroe context.
+  // Environment must be initialized before context.
   KLLM_LOG_INFO << "Get tensor parallel: " << tp_size << " attention data parallel: " << adp_size
                 << " max_pp_batch_num: " << batch_scheduler_config.max_pp_batch_num;
   context_ = std::make_shared<Context>();
@@ -94,7 +94,7 @@ Status InferenceSupervisor::InitExecutor() {
   inference_executor_->Start();
 
   // Mark current executor as ready.
-  ipc_func_wrapper_->AddExcutor();
+  ipc_func_wrapper_->AddExecutor();
 
   // Never return.
   inference_executor_->BlockingForever();

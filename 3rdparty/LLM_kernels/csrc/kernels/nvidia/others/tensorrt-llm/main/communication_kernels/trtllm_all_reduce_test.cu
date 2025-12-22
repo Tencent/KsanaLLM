@@ -36,7 +36,7 @@ class LlamaNvidiaTrtllmAllReduceTestSuit : public NvidiaTestSuitBase {
   void SetUp() override {
     skip_test = GetSMVersion() < 90;
     device_count = GetDeviceCount();
-    if (device_count < 2 || device_count > 8 || device_count % 2 != 0 || !EnableGpuP2PAccess(device_count)) {
+    if (device_count < 2 || device_count > 4 || device_count % 2 != 0 || !EnableGpuP2PAccess(device_count)) {
       skip_test = true;
     }
     if (skip_test) {
@@ -69,7 +69,7 @@ class LlamaNvidiaTrtllmAllReduceTestSuit : public NvidiaTestSuitBase {
 
       // Alloc allreduce fusion workspace
       // To test float, we always use `T = float`
-      AllocTrtAllReduceWorkspace(device_count, cur_rank, max_token_num, hidden_dim, sizeof(float), buffer_d_ptrs,
+      AllocTrtAllReduceWorkspace(device_count, cur_rank, max_token_num * hidden_dim * sizeof(float), buffer_d_ptrs,
                                  flag_d_ptrs, workspace_d_ptrs, stream);
 
       // Synchronize across all GPUs to ensure the previous step has completed
@@ -83,7 +83,7 @@ class LlamaNvidiaTrtllmAllReduceTestSuit : public NvidiaTestSuitBase {
     for (int cur_rank = 0; cur_rank < device_count; cur_rank++) {
       run_threads.emplace_back(std::make_unique<std::thread>(Initialize, cur_rank));
     }
-    for (int cur_rank = 0; cur_rank < device_count; ++cur_rank) {
+    for (int cur_rank = 0; cur_rank < device_count; cur_rank++) {
       run_threads[cur_rank]->join();
     }
   }
@@ -97,8 +97,9 @@ class LlamaNvidiaTrtllmAllReduceTestSuit : public NvidiaTestSuitBase {
     for (int cur_rank = 0; cur_rank < device_count; cur_rank++) {
       CHECK_NVIDIA_CUDA_ERROR(cudaSetDevice(cur_rank));
       NCCLCHECK(ncclCommDestroy(nccl_comms[cur_rank]));
-      FreeTrtAllReduceWorkspace(device_count, cur_rank, buffer_d_ptrs, flag_d_ptrs, workspace_d_ptrs,
-                                streams[cur_rank]);
+      CHECK_NVIDIA_CUDA_ERROR(cudaFree(buffer_d_ptrs[cur_rank]));
+      CHECK_NVIDIA_CUDA_ERROR(cudaFree(flag_d_ptrs[cur_rank]));
+      CHECK_NVIDIA_CUDA_ERROR(cudaFree(workspace_d_ptrs[cur_rank]));
       CHECK_NVIDIA_CUDA_ERROR(cudaStreamDestroy(streams[cur_rank]));
     }
 

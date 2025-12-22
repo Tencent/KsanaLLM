@@ -4,18 +4,11 @@
 
 #include "kernels/nvidia/basic_kernel_wrapper.h"
 
-#include <fstream>
-#include <iostream>
-
+#include "kernels/nvidia/flash_attn_cpp_wrapper.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 
 #include "device/device_types.h"
 #include "device/device_utils.h"
-
-#include "kernels/nvidia/flash_attn_cpp_wrapper.h"
-#include "utils/singleton.h"
-
-#include "kernels/nvidia/triton_wrapper.h"
 
 #include "csrc/kernels/nvidia/activation/activation.h"
 #include "csrc/kernels/nvidia/add/add.h"
@@ -586,40 +579,21 @@ INVOKE_EXPAND(__nv_bfloat16);
 // ptr: 指向所维护的CustomAllreduce算子的指针
 // signals: 所有GPU共享的中间结果的指针数组
 // rank_data & rank_data_sz: 当前GPU的中间结果数据
-template <typename T>
 void CustomAllReduceInit(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, int total_ranks,
                          bool is_full_nvlink, uint32_t root_rank) {
   *ptr = new llm_kernels::nvidia::CustomAllreduce(rank_data, rank_data_sz, cur_rank, total_ranks, is_full_nvlink,
                                                   root_rank);
 }
 
-#define CUSTOM_ALL_REDUCE_INIT(T)                                                                      \
-  template void CustomAllReduceInit<T>(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, \
-                                       int total_ranks, bool is_full_nvlink, uint32_t root_rank);
-CUSTOM_ALL_REDUCE_INIT(float);
-CUSTOM_ALL_REDUCE_INIT(half);
-CUSTOM_ALL_REDUCE_INIT(__nv_bfloat16);
-#undef CUSTOM_ALL_REDUCE_INIT
-
-template <typename T>
 void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t& stream) {
   llm_kernels::nvidia::CustomAllreduce* reduce_op = static_cast<llm_kernels::nvidia::CustomAllreduce*>(ptr);
   reduce_op->RegisterBuffer(input_handles, stream);
 }
 
-template <typename T>
 void CustomAllReduceRegisterSignalBuffer(void* ptr, void** signals) {
   llm_kernels::nvidia::CustomAllreduce* reduce_op = static_cast<llm_kernels::nvidia::CustomAllreduce*>(ptr);
   reduce_op->RegisterSignalBuffer((llm_kernels::nvidia::Signal**)signals);
 }
-
-#define CUSTOM_ALL_REDUCE_REGISTER_BUFFER(T)                                                             \
-  template void CustomAllReduceRegisterBuffer<T>(void* ptr, void** input_handles, cudaStream_t& stream); \
-  template void CustomAllReduceRegisterSignalBuffer<T>(void* ptr, void** signals);
-CUSTOM_ALL_REDUCE_REGISTER_BUFFER(float);
-CUSTOM_ALL_REDUCE_REGISTER_BUFFER(half);
-CUSTOM_ALL_REDUCE_REGISTER_BUFFER(__nv_bfloat16);
-#undef CUSTOM_ALL_REDUCE_REGISTER_BUFFER
 
 template <typename T>
 void CustomAllReduceRun(void* ptr, void* input, void* result, int data_size, cudaStream_t& stream) {
@@ -633,9 +607,9 @@ template void CustomAllReduceRun<__nv_bfloat16>(void* ptr, void* input, void* re
                                                 cudaStream_t& stream);
 
 // Allocate three workspaces required for trt allreduce
-// three buffers: data buffer: [nranks * max_token_num * hidden_dim * data_type_size]
+// three buffers: data buffer: [nranks * max_buffer_size]
 //                flag buffer: [nranks * (kBarrierFlagCount = 256) * sizeof(int)]
-//                lamport buffer: [nranks * max_token_num * hidden_dim * data_type_size * 3]
+//                lamport buffer: [nranks * max_buffer_size * 3]
 //                The factor of 3 is due to the flag value having three different states
 // flag pointers buffer: [5 * sizeof(void*)]
 //                       [0]: atomic flag read counter
@@ -646,12 +620,12 @@ template void CustomAllReduceRun<__nv_bfloat16>(void* ptr, void* input, void* re
 // workspace pointers buffer: [(3 * nranks + 1) * sizeof(void*)]
 //                            [0: 3 * nranks): addresses of three buffers for each rank
 //                            [3 * nranks]: address of flag pointers buffer for the current rank
-void AllocTrtAllReduceWorkspace(const int rank, const int max_token_num, const int hidden_dim, const int data_type_size,
-                                std::vector<void*>& buffer_d_ptrs, std::vector<void*>& flag_d_ptrs,
-                                std::vector<void*>& workspace_d_ptrs, cudaStream_t stream) {
+void AllocTrtAllReduceWorkspace(const int rank, const int max_buffer_size, std::vector<void*>& buffer_d_ptrs,
+                                std::vector<void*>& flag_d_ptrs, std::vector<void*>& workspace_d_ptrs,
+                                cudaStream_t stream) {
   const int nranks = static_cast<int>(flag_d_ptrs.size());
-  llm_kernels::nvidia::AllocTrtAllReduceWorkspace(nranks, rank, max_token_num, hidden_dim, data_type_size,
-                                                  buffer_d_ptrs, flag_d_ptrs, workspace_d_ptrs, stream);
+  llm_kernels::nvidia::AllocTrtAllReduceWorkspace(nranks, rank, max_buffer_size, buffer_d_ptrs, flag_d_ptrs,
+                                                  workspace_d_ptrs, stream);
 }
 
 // Initialize the three workspaces used in trt allreduce after allocation is finished
@@ -664,10 +638,9 @@ void InitTrtAllReduceWorkspace(const int rank, const std::vector<void*>& buffer_
 
 // Free the three workspaces used in trt allreduce
 void FreeTrtAllReduceWorkspace(const int rank, const std::vector<void*>& buffer_d_ptrs,
-                               const std::vector<void*>& flag_d_ptrs, const std::vector<void*>& workspace_d_ptrs,
-                               cudaStream_t stream) {
+                               const std::vector<void*>& flag_d_ptrs, const std::vector<void*>& workspace_d_ptrs) {
   const int nranks = static_cast<int>(flag_d_ptrs.size());
-  llm_kernels::nvidia::FreeTrtAllReduceWorkspace(nranks, rank, buffer_d_ptrs, flag_d_ptrs, workspace_d_ptrs, stream);
+  llm_kernels::nvidia::FreeTrtAllReduceWorkspace(nranks, rank, buffer_d_ptrs, flag_d_ptrs, workspace_d_ptrs);
 }
 
 template <typename T>

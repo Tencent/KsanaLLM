@@ -30,7 +30,6 @@ void NvidiaDeviceContextExtension<T>::InitGpuMemoryPool() {
 
   KLLM_LOG_DEBUG << "Init nvidia memroy pool on GPU " << base_ptr_->device_id_;
   CUDA_CHECK(cudaDriverGetVersion(&cuda_driver_version_));
-  bool is_cuda_p2p_access_enable = true;
   if (cuda_driver_version_ >= CUDA_MEMPOOL_MIN_DRIVER_VERSION) {
     int pool_supported_handle_types = 0;
     cudaMemPool_t mempool;
@@ -68,16 +67,8 @@ void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid) {
   KLLM_LOG_DEBUG << "Init nvidia nccl param.";
   nccl_uid_ = nccl_uid;
 
-  // Resize shared pointers for custom all reduce
-  const size_t node_device_num = base_ptr_->node_device_num_;
-  reduce_inputs_.resize(node_device_num);
-
-  // Used to store data buffer, flag buffer, and lamport buffer for each rank respectively
-  trt_reduce_buffers_.resize(3 * node_device_num);
-  trt_reduce_flags_.resize(node_device_num);
-  trt_reduce_workspaces_.resize(node_device_num);
-
   // Init nccl
+  const int node_device_num = base_ptr_->node_device_num_;
   if (node_device_num > 1) {
     int device_rank = base_ptr_->device_id_;
     KLLM_LOG_DEBUG << "Invoke ncclCommInitRank, node_device_num:" << node_device_num << ", device_rank:" << device_rank;
@@ -90,8 +81,8 @@ void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid) {
 
 template <int T>
 bool NvidiaDeviceContextExtension<T>::EnableGpuP2PAccess() {
-  size_t src_id = base_ptr_->device_id_;
-  for (size_t dst_id = 0; dst_id < base_ptr_->node_device_num_; ++dst_id) {
+  int src_id = base_ptr_->device_id_;
+  for (int dst_id = 0; dst_id < base_ptr_->node_device_num_; ++dst_id) {
     if (src_id == dst_id) {
       continue;
     }
@@ -124,7 +115,7 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   int device_count;
   CUDA_CHECK(cudaGetDeviceCount(&device_count));
   if (device_count <= 0) {
-    KLLM_THROW("There is not GPUs detected on you machine.");
+    KLLM_THROW("There is not GPUs detected on your machine.");
   }
   CUDA_CHECK(cudaDriverGetVersion(&base_ptr_->driver_version_));
   cudaDeviceProp prop;
@@ -135,12 +126,19 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   cuda_ver_ = static_cast<uint32_t>(cuda_ver_tmp);
   KLLM_LOG_INFO << fmt::format("Get SM: {}, cuda version: {}", sm_, cuda_ver_);
 
-  std::vector<std::thread> init_threads;
+  is_p2p_enable_ = EnableGpuP2PAccess();
+  KLLM_LOG_DEBUG << "Init nvidia gpu, check p2p enabled: " << is_p2p_enable_;
+  if (is_p2p_enable_) {
+    // Resize shared pointers for custom all reduce
+    const size_t node_device_num = base_ptr_->node_device_num_;
+    reduce_signals_.resize(node_device_num);
+    reduce_inputs_.resize(node_device_num);
 
-  // NOTE: Disable custom all reduce now, reopen it later.
-  // is_p2p_enable_ = EnableGpuP2PAccess();
-  is_p2p_enable_ = false;
-  KLLM_LOG_DEBUG << "Init nvidia gpu, chck p2p enabled: " << is_p2p_enable_;
+    // Used to store data buffer, flag buffer, and lamport buffer for each rank respectively
+    trt_reduce_buffers_.resize(3 * node_device_num);
+    trt_reduce_flags_.resize(node_device_num);
+    trt_reduce_workspaces_.resize(node_device_num);
+  }
 
   KLLM_LOG_DEBUG << "Init nvidia gpu relate handler on worker " << base_ptr_->device_id_;
   InitGpuMemoryPool();

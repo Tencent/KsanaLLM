@@ -40,11 +40,18 @@ Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t
     KLLM_THROW("Tensor could not be created with empty shape");
   }
 
+  // Force the use of cudaMalloc for IPC-visible device memory, because the default
+  // cudaMallocAsync memory pool does not expose IPC handles
+  if (location == MemoryLocation::LOCATION_DEVICE_IPC) {
+    stream_ = nullptr;
+  }
+
   if (data_ptr != nullptr) {
     is_shared_buffer_ = true;
   } else if (GetElementNumber() == 0) {
     this->data_ptr = nullptr;
-  } else if (!lazy_allocate || location != MemoryLocation::LOCATION_DEVICE ||
+  } else if (!lazy_allocate ||
+             (location != MemoryLocation::LOCATION_DEVICE && location != MemoryLocation::LOCATION_DEVICE_IPC) ||
              DeviceMemoryPool::IsDisabled()) {  // Do not allocate memory if lazy_allocate enabled.
     AcquireImpl();
   }
@@ -81,7 +88,12 @@ Tensor& Tensor::operator=(const Tensor& other) {
 void Tensor::AcquireImpl() {
   if (data_ptr == nullptr && !is_shared_buffer_) {
     size_t total_bytes = GetTotalBytes();
-    if (location == MemoryLocation::LOCATION_DEVICE) {
+    // Align IPC-visible device memory to 2MB to avoid tiny allocations, which can
+    // result in duplicate IPC handles
+    if (location == MemoryLocation::LOCATION_DEVICE_IPC) {
+      total_bytes = RoundUp(total_bytes, 1ul << 21);
+    }
+    if (location == MemoryLocation::LOCATION_DEVICE || location == MemoryLocation::LOCATION_DEVICE_IPC) {
       if (!DeviceMemoryPool::Empty()) {
         constexpr size_t head_meta_bytes = 4096;
         constexpr size_t tail_meta_bytes = 4096;
@@ -137,7 +149,7 @@ void Tensor::ReallocateMemory(MemoryLocation location, DataType dtype, const std
 
 void Tensor::ReleaseImpl() {
   if (data_ptr != nullptr && !is_shared_buffer_) {
-    if (location == MemoryLocation::LOCATION_DEVICE) {
+    if (location == MemoryLocation::LOCATION_DEVICE || location == MemoryLocation::LOCATION_DEVICE_IPC) {
       if (!DeviceMemoryPool::Empty()) {
         constexpr size_t head_meta_bytes = 4096;
         if (MemoryChecker::Enabled()) {

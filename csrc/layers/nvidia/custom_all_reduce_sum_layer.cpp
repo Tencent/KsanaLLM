@@ -12,8 +12,6 @@
 
 namespace ksana_llm {
 
-static std::shared_ptr<Barrier> s_barrier = nullptr;
-
 Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                      std::shared_ptr<Context> context, int rank) {
   context_ = context;
@@ -67,26 +65,6 @@ Status CustomAllReduceSumLayer::Init(const std::vector<std::any>& parameters, co
   // is full nvlink on each device
   is_full_nvlink_ = context_->device->ext->IsFullNvLink();
 
-  // Enable trt allreduce only when `tp_size == 2` and group all reduce is not used
-  if ((enable_trt_reduce_ = (world_size_ == 2 && !is_group_custom_all_reduce_))) {
-    // When nvlink is not available, lower the threshold for using trt allreduce
-    if (!is_full_nvlink_) {
-      TRT_REDUCE_THRESHOLD = 128;
-    }
-
-    ModelConfig model_config;
-    Singleton<Environment>::GetInstance()->GetModelConfig(model_config);
-    // For DeepSeek-V3, roughly 28MB of extra memory is allocated
-    AllocTrtAllReduceWorkspace(
-        rank_, /*max_token_num*/ TRT_REDUCE_THRESHOLD,
-        /*hidden_dim*/ model_config.hidden_units, GetTypeSize(inter_data_type_),
-        context_->device->ext->GetTrtAllReduceBuffers(), context_->device->ext->GetTrtAllReduceFlags(),
-        context_->device->ext->GetTrtAllReduceWorkspaces(), context_->device->GetPrimaryComputeStream().Get());
-  }
-
-  s_barrier = std::make_shared<Barrier>(1);
-  s_barrier->Init(context_->global->GetTensorParallelSize());
-
   // When using cudaMalloc and reduce operations with P2P enabled, the system may hang. This issue may be a bug in NCCL
   // or CUDA. Resolving it requires switching PyTorch's memory allocator to asynchronous mode. Alternatively, adding a
   // synchronization operation can prevent concurrent execution of malloc and reduce to avoid the hang.
@@ -103,6 +81,17 @@ Status CustomAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors
 void CustomAllReduceSumLayer::Clear() {
   if (reduce_op_ != nullptr) {
     delete static_cast<llm_kernels::nvidia::CustomAllreduce*>(reduce_op_);
+    for (uint32_t rank = 0; rank < world_size_; rank++) {
+      if (static_cast<int>(rank) == rank_) {
+        continue;
+      }
+      if (signals_[rank] != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(signals_[rank]));
+      }
+      if (input_handles_[rank] != nullptr) {
+        CUDA_CHECK(cudaIpcCloseMemHandle(input_handles_[rank]));
+      }
+    }
   }
 }
 
@@ -129,34 +118,17 @@ Status CustomAllReduceSumLayer::ForwardT(const std::vector<Tensor>& input_tensor
     int data_size = input_tensors[0].GetElementNumber();
     // Initialize the workspace on the first forward
     if (!is_init_) {
-      // TODO(jinxcwu): layer的init是卡间串行的，但allreduce的init需要卡间并行，可以考虑并行创建commonmodel
-      CustomAllReduceInit<T>(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_);
+      CustomAllReduceInit(&reduce_op_, rank_data_, rank_data_sz_, rank_, world_size_, is_full_nvlink_, root_rank_);
 
       // Should register new signal buffer every time later.
-      CustomAllReduceRegisterSignalBuffer<T>(reduce_op_, signals_);
-      CustomAllReduceRegisterBuffer<T>(reduce_op_, input_handles_, *stream);
-
-      if (enable_trt_reduce_) {
-        InitTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
-                                  context_->device->ext->GetTrtAllReduceFlags(),
-                                  context_->device->ext->GetTrtAllReduceWorkspaces(), *stream);
-      }
+      CustomAllReduceRegisterSignalBuffer(reduce_op_, signals_);
+      CustomAllReduceRegisterBuffer(reduce_op_, input_handles_, *stream);
 
       // Must sync, otherwise the CustomAllReduceRun maybe hanged.
       cudaStreamSynchronize(*stream);
-
-      // Without barrier, the reduce maybe hanged.
-      s_barrier->arrive_and_wait();
       is_init_ = true;
     }
-    // Use only when trt allreduce is enabled and the token number is below the threshold to ensure the performance
-    if (const size_t token_num = input_tensors[0].shape[0]; token_num <= TRT_REDUCE_THRESHOLD && enable_trt_reduce_) {
-      const size_t hidden_dim = input_tensors[0].shape[1];
-      RunTrtAllReduce<T>(input, rank_, token_num, hidden_dim, context_->device->ext->GetTrtAllReduceWorkspaces(),
-                         result, *stream);
-    } else {
-      CustomAllReduceRun<T>(reduce_op_, input, result, data_size, *stream);
-    }
+    CustomAllReduceRun<T>(reduce_op_, input, result, data_size, *stream);
     // To avoid getting stuck during CustomAllReduce.
     if (need_sync_) {
       CUDA_CHECK(cudaStreamSynchronize(*stream));

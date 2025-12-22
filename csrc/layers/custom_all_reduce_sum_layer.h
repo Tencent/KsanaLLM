@@ -4,7 +4,6 @@
 #pragma once
 
 #include "layers/base_layer.h"
-#include "utils/barrier.h"
 
 namespace ksana_llm {
 
@@ -15,7 +14,7 @@ class CustomAllReduceSumLayer : public BaseLayer {
 
   virtual Status Forward(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) override;
 
-  void Clear();
+  void Clear() override;
 
   void ResetInputBuffer(void* input);
   void ResetSignalBuffer(void* signal, size_t signal_sz);
@@ -34,12 +33,7 @@ class CustomAllReduceSumLayer : public BaseLayer {
   void* reduce_op_{nullptr};
   bool is_init_ = false;
   bool is_full_nvlink_ = true;
-  bool need_sync_;
-
-  // This value is determined by the performance testing of
-  // `3rdparty/LLM_kernels/csrc/kernels/nvidia/others/tensorrt-llm/main/communication_kernels/trtllm_all_reduce.h`
-  size_t TRT_REDUCE_THRESHOLD = 256;
-  bool enable_trt_reduce_ = false;
+  bool need_sync_{false};
 
   uint32_t root_rank_{0};
   uint32_t world_size_{1};

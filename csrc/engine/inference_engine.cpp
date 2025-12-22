@@ -58,7 +58,7 @@ void InferenceEngine::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func
 
 Status InferenceEngine::Initialize() {
   // Initialize device communications.
-  STATUS_CHECK_RETURN(model_driver_->InitDeviceCommuniction());
+  STATUS_CHECK_RETURN(model_driver_->InitDeviceCommunication());
 
   RuntimeConfig runtime_config;
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
@@ -142,6 +142,9 @@ Status InferenceEngine::Initialize() {
   KLLM_LOG_INFO << "InferenceEngine start load model.";
   STATUS_CHECK_RETURN(model_driver_->LoadModel());
   KLLM_LOG_INFO << "InferenceEngine load model finished.";
+
+  // Initialize custom communications after loading model.
+  STATUS_CHECK_RETURN(model_driver_->InitCustomCommunication(context_));
 
   ProfilerConfig profiler_config;
   STATUS_CHECK_RETURN(env_->GetProfilerConfig(profiler_config));

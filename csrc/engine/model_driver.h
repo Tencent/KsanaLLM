@@ -28,7 +28,10 @@ class ModelDriver {
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
 
   // Initialize communication between multiple devices such as nccl.
-  Status InitDeviceCommuniction();
+  Status InitDeviceCommunication();
+
+  // Initialize custom communication.
+  Status InitCustomCommunication(std::shared_ptr<Context> context);
 
   // Load weight and model, blocked until all executor finished.
   Status LoadWeight();
@@ -38,7 +41,10 @@ class ModelDriver {
   Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
 
   // TODO(robertyuan): temp function, remove later
-  void SetModelConfigAndRuntimeConfig(const ModelConfig& model_config, const RuntimeConfig& runtime_config){ model_config_ = model_config; runtime_config_=runtime_config; }
+  void SetModelConfigAndRuntimeConfig(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+    model_config_ = model_config;
+    runtime_config_ = runtime_config;
+  }
 
   // Build data communications between executors.
   Status ConnectDataChannels(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);

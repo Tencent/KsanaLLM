@@ -11,7 +11,8 @@
 #include "ipc/functions/create_block_manager.h"
 #include "ipc/functions/create_executor_runtime.h"
 #include "ipc/functions/dispatch_schdule_output.h"
-#include "ipc/functions/init_device_communiction.h"
+#include "ipc/functions/init_custom_communication.h"
+#include "ipc/functions/init_device_communication.h"
 #include "ipc/functions/init_reporter_channel.h"
 #include "ipc/functions/listen_tcp_data_channel.h"
 #include "ipc/functions/load_model.h"
@@ -21,23 +22,26 @@
 #include "ipc/functions/reset_pipeline_config.h"
 #include "utils/status.h"
 
-#define IPC_FUNC_ADD_EXECUTOR 0
-#define IPC_FUNC_LOAD_WEIGHT 1
-#define IPC_FUNC_LOAD_MODEL 2
+enum {
+  IPC_FUNC_ADD_EXECUTOR = 0,
+  IPC_FUNC_LOAD_WEIGHT,
+  IPC_FUNC_LOAD_MODEL,
 
-#define IPC_FUNC_RESET_PIPELINE_CONFIG 3
-#define IPC_FUNC_CREATE_BLOCK_ALLOCATOR 4
-#define IPC_FUNC_CREATE_EXECUTOR_RUNTIME 5
+  IPC_FUNC_RESET_PIPELINE_CONFIG,
+  IPC_FUNC_CREATE_BLOCK_ALLOCATOR,
+  IPC_FUNC_CREATE_EXECUTOR_RUNTIME,
 
-#define IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT 6
-#define IPC_FUNC_REPORT_SAMPLING_OUTPUT 7
-#define IPC_FUNC_REPORT_LAYER_PROGRESS 8
+  IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT,
+  IPC_FUNC_REPORT_SAMPLING_OUTPUT,
+  IPC_FUNC_REPORT_LAYER_PROGRESS,
 
-#define IPC_FUNC_INIT_DEVICE_COMMUNICTION 9
-#define IPC_FUNC_LISTEN_TCP_DATA_CHANNEL 10
-#define IPC_FUNC_CONNECT_TCP_DATA_CHANNEL 11
-#define IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL 12
-#define IPC_FUNC_INIT_REPORTER_CHANNEL 13
+  IPC_FUNC_INIT_DEVICE_COMMUNICATION,
+  IPC_FUNC_INIT_CUSTOM_COMMUNICATION,
+  IPC_FUNC_LISTEN_TCP_DATA_CHANNEL,
+  IPC_FUNC_CONNECT_TCP_DATA_CHANNEL,
+  IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL,
+  IPC_FUNC_INIT_REPORTER_CHANNEL,
+};
 
 namespace ksana_llm {
 
@@ -62,7 +66,12 @@ void IpcFuncWrapper::SetIpcFunctions() {
   // broadcast init device communications.
   ipc_func_proxy_->SetFuncInfo<InitDeviceCommunicationCallable, InitDeviceCommunicationRequest,
                                InitDeviceCommunicationResponse, InitDeviceCommunicationCallback>(
-      IPC_FUNC_INIT_DEVICE_COMMUNICTION);
+      IPC_FUNC_INIT_DEVICE_COMMUNICATION);
+
+  // broadcast init custom communications.
+  ipc_func_proxy_->SetFuncInfo<InitCustomCommunicationCallable, InitCustomCommunicationRequest,
+                               InitCustomCommunicationResponse, InitCustomCommunicationCallback>(
+      IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
 
   // tcp data channel
   ipc_func_proxy_->SetFuncInfo<ListenTcpDataChannelCallable, ListenTcpDataChannelRequest, ListenTcpDataChannelResponse,
@@ -125,7 +134,7 @@ Status IpcFuncWrapper::WaitAllExecutorsReady() {
   return Status();
 }
 
-Status IpcFuncWrapper::AddExcutor() {
+Status IpcFuncWrapper::AddExecutor() {
   std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_ADD_EXECUTOR, executor_id_, true, true, true, true);
   std::shared_ptr<AddExecutorRequest> request = std::make_shared<AddExecutorRequest>();
@@ -134,25 +143,60 @@ Status IpcFuncWrapper::AddExcutor() {
   return Status();
 }
 
-Status IpcFuncWrapper::SetDeviceCommunictionContext(std::shared_ptr<Context> ipc_context) {
+Status IpcFuncWrapper::SetDeviceCommunicationContext(std::shared_ptr<Context> context) {
   auto callable =
-      ipc_func_proxy_->GetSharedIpcFuncCallable<InitDeviceCommunicationCallable>(IPC_FUNC_INIT_DEVICE_COMMUNICTION);
-  callable->SetContext(ipc_context);
+      ipc_func_proxy_->GetSharedIpcFuncCallable<InitDeviceCommunicationCallable>(IPC_FUNC_INIT_DEVICE_COMMUNICATION);
+  callable->SetContext(context);
   return Status();
 }
 
-Status IpcFuncWrapper::InitDeviceCommuniction() {
+Status IpcFuncWrapper::InitDeviceCommunication() {
   auto callback =
-      ipc_func_proxy_->GetSharedIpcFuncCallback<InitDeviceCommunicationCallback>(IPC_FUNC_INIT_DEVICE_COMMUNICTION);
+      ipc_func_proxy_->GetSharedIpcFuncCallback<InitDeviceCommunicationCallback>(IPC_FUNC_INIT_DEVICE_COMMUNICATION);
   callback->Reset(executor_num_);
 
   std::shared_ptr<IpcContext> ipc_context =
-      CreateBroadcastContext(IPC_FUNC_INIT_DEVICE_COMMUNICTION, true, false, true, true);
+      CreateBroadcastContext(IPC_FUNC_INIT_DEVICE_COMMUNICATION, true, false, true, true);
   std::shared_ptr<InitDeviceCommunicationRequest> request = std::make_shared<InitDeviceCommunicationRequest>();
   request->nccl_uid = GenerateNCCLUniqueID();
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();
+  return Status();
+}
+
+Status IpcFuncWrapper::SetCustomCommunicationContext(std::shared_ptr<Context> context) {
+  auto callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<InitCustomCommunicationCallable>(IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
+  callable->SetContext(context);
+  return Status();
+}
+
+Status IpcFuncWrapper::InitCustomCommunication(std::shared_ptr<Context> context) {
+#ifdef ENABLE_CUDA
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<InitCustomCommunicationCallback>(IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
+  std::array<std::vector<cudaIpcMemHandle_t>, kCustomIpcHandleCount> ipc_handles;
+  for (auto& ipc_handle : ipc_handles) {
+    ipc_handle.resize(executor_num_);
+  }
+  callback->SetCustomCommunicationIpcHandles(ipc_handles.data());
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_INIT_CUSTOM_COMMUNICATION, true, false, true, true);
+  std::shared_ptr<InitCustomCommunicationRequest> request = std::make_shared<InitCustomCommunicationRequest>();
+
+  // First call: the executor sends its own IPC handle to the engine
+  callback->Reset(executor_num_);
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+
+  // Second call: the engine sends all IPC handles to each executor
+  callback->Reset(executor_num_);
+  request->ipc_handles = std::move(ipc_handles);
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+#endif
   return Status();
 }
 

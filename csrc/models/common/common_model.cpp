@@ -171,7 +171,6 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 }
 
 float* CommonModel::GetLogitsPtr(size_t multi_batch_id) {
-  SetDevice(rank_);
   ForwardingContext* forwarding_context = GetForwardingContext(multi_batch_id);
   return forwarding_context->GetModelOutput()->logits_tensor.template GetPtr<float>(false);
 }

@@ -23,8 +23,12 @@ class IpcFuncWrapper {
   ~IpcFuncWrapper();
 
   // Engine to executors.
-  Status SetDeviceCommunictionContext(std::shared_ptr<Context> context);
-  Status InitDeviceCommuniction();
+  Status SetDeviceCommunicationContext(std::shared_ptr<Context> context);
+  Status InitDeviceCommunication();
+
+  // Exchange between executor and engine: broadcast IPC pointers for custom communication
+  Status SetCustomCommunicationContext(std::shared_ptr<Context> context);
+  Status InitCustomCommunication(std::shared_ptr<Context> context);
 
   // Engine to executors.
   Status SetPipelineConfigEnvironment(std::shared_ptr<Environment> env);
@@ -80,7 +84,7 @@ class IpcFuncWrapper {
   Status WaitAllExecutorsReady();
 
   // Report current executor to engine.
-  Status AddExcutor();
+  Status AddExecutor();
 
  private:
   void SetIpcFunctions();

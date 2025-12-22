@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "ipc/functions/init_device_communiction.h"
+#include "ipc/functions/init_device_communication.h"
 
 #include "ipc/core/ipc_func_serialization.h"
 #include "utils/logger.h"

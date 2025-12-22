@@ -192,30 +192,26 @@ template <typename T>
 void Expand(void* input, void* output, const int m, const int expand_size, const int n, const size_t stride,
             cudaStream_t stream);
 
-template <typename T>
 void CustomAllReduceInit(void** ptr, void* rank_data, size_t rank_data_sz, int cur_rank, int total_ranks,
                          bool is_full_nvlink, uint32_t root_rank);
 
-template <typename T>
 void CustomAllReduceRegisterSignalBuffer(void* ptr, void** signals);
 
-template <typename T>
 void CustomAllReduceRegisterBuffer(void* ptr, void** input_handles, cudaStream_t& stream);
 
 template <typename T>
 void CustomAllReduceRun(void* ptr, void* input, void* result, int data_size, cudaStream_t& stream);
 
-void AllocTrtAllReduceWorkspace(const int rank, const int max_token_num, const int hidden_dim, const int data_type_size,
-                                std::vector<void*>& buffer_d_ptrs, std::vector<void*>& flag_d_ptrs,
-                                std::vector<void*>& workspace_d_ptrs, cudaStream_t stream);
+void AllocTrtAllReduceWorkspace(const int rank, const int max_buffer_size, std::vector<void*>& buffer_d_ptrs,
+                                std::vector<void*>& flag_d_ptrs, std::vector<void*>& workspace_d_ptrs,
+                                cudaStream_t stream);
 
 void InitTrtAllReduceWorkspace(const int rank, const std::vector<void*>& buffer_d_ptrs,
                                const std::vector<void*>& flag_d_ptrs, const std::vector<void*>& workspace_d_ptrs,
                                cudaStream_t stream);
 
 void FreeTrtAllReduceWorkspace(const int rank, const std::vector<void*>& buffer_d_ptrs,
-                               const std::vector<void*>& flag_d_ptrs, const std::vector<void*>& workspace_d_ptrs,
-                               cudaStream_t stream);
+                               const std::vector<void*>& flag_d_ptrs, const std::vector<void*>& workspace_d_ptrs);
 
 template <typename T>
 void RunTrtAllReduce(void* input, const int rank, const int token_num, const int hidden_dim,

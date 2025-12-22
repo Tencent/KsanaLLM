@@ -35,9 +35,22 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 
   tp_size_ = context_->global->GetTensorParallelSize();
 
-  // ReduceSumLayer for tensor parallelism
-  InitTensorParaCustomAllReduceSumLayer(input, runtime_config);
+  if (context_->device->ext->IsSupportedP2PAccess()) {
+    if (tp_size_ == 2 || context_->device->ext->IsFullNvLink()) {
+      // CustomReduceSumLayer for tensor parallelism
+      InitTensorParaCustomAllReduceSumLayer(input, runtime_config);
+    }
 
+    if (tp_size_ == 2) {
+      // When nvlink is not available, lower the threshold for using trt allreduce
+      if (!context_->device->ext->IsFullNvLink()) {
+        kTrtReduceThreshold >>= 1;
+      }
+      // TrtReduceSumLayer for tensor parallelism
+      tp_trt_all_reduce_sum_layer_ = std::make_shared<TrtAllReduceSumLayer>();
+      tp_trt_all_reduce_sum_layer_->Init({kTrtReduceThreshold}, runtime_config, context_, rank_);
+    }
+  }
 #elif defined(ENABLE_ACL)
   hccl_all_reduce_sum_layer_ = std::make_shared<HcclAllReduceSumLayer>();
   hccl_all_reduce_sum_layer_->Init({}, runtime_config, context, rank);
@@ -50,16 +63,13 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 #ifdef ENABLE_CUDA
 
 void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, const RuntimeConfig& runtime_config) {
-  if (!context_->device->ext->IsSupportedP2PAccess()) {
-    return;
-  }
   size_t max_size = input->GetTotalBytes();
   size_t largest_part = max_size / tp_size_ + max_size % tp_size_;
   size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
   Stream* stream = &(context_->device->GetMemoryManageStream());
 
   // Use fixed size now, change to dynamic size later.
-  tp_signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {signal_sz}, rank_, nullptr, stream);
+  tp_signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE_IPC, TYPE_UINT8, {signal_sz}, rank_, nullptr, stream);
 
   // This is a buffer for storing the tuples of pointers pointing to
   // IPC buffers from all ranks. Each registered tuple has size of
@@ -92,7 +102,15 @@ void ModelCommunicator::ResetInputBuffer(void* input) { tp_custom_all_reduce_sum
 
 #endif
 
-ModelCommunicator::~ModelCommunicator() { EventDestroy(comm_finish_event_); }
+ModelCommunicator::~ModelCommunicator() {
+  EventDestroy(comm_finish_event_);
+  if (tp_custom_all_reduce_sum_layer_) {
+    tp_custom_all_reduce_sum_layer_->Clear();
+  }
+  if (tp_trt_all_reduce_sum_layer_) {
+    tp_trt_all_reduce_sum_layer_->Clear();
+  }
+}
 
 Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
 #ifdef ENABLE_CUDA
@@ -121,8 +139,12 @@ Status ModelCommunicator::AllGather(const std::vector<Tensor>& input_tensors, st
 Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors,
                                     bool is_multi_token_forward, bool use_custom) {
 #ifdef ENABLE_CUDA
-  // custom all reduct mayed hanged in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
-  if (CheckIfUseCustomReduceSum(input_tensors, use_custom)) {
+  const size_t data_size = input_tensors[0].GetTotalBytes();
+  if (use_custom && tp_trt_all_reduce_sum_layer_ != nullptr && data_size <= kTrtReduceThreshold) {
+    STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
+  } else if (use_custom && tp_custom_all_reduce_sum_layer_ != nullptr &&
+             !(select_all_reduce_by_size_ && data_size > kAllReduceThreshold)) {
+    // custom all reduct mayed hanged in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
     STATUS_CHECK_RETURN(tp_custom_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
   } else {
     STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
@@ -150,18 +172,6 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
 #endif
 
   return Status();
-}
-
-bool ModelCommunicator::CheckIfUseCustomReduceSum(const std::vector<Tensor>& input_tensors, bool use_custom) {
-  if (select_all_reduce_by_size_ && input_tensors[0].GetTotalBytes() > kAllReduceThreshold) {
-    return false;
-  }
-#ifdef ENABLE_CUDA
-  if (!context_->device->ext->IsSupportedP2PAccess()) {
-    return false;
-  }
-#endif
-  return use_custom && (tp_size_ == 2 || is_full_nvlink_);
 }
 
 }  // namespace ksana_llm

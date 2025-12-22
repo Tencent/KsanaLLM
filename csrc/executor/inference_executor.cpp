@@ -88,7 +88,8 @@ Status InferenceExecutor::Initialize() {
   ipc_func_wrapper_->SetModelInstance(model_instance_);
 
   ipc_func_wrapper_->SetPipelineConfigEnvironment(env_);
-  ipc_func_wrapper_->SetDeviceCommunictionContext(context_);
+  ipc_func_wrapper_->SetDeviceCommunicationContext(context_);
+  ipc_func_wrapper_->SetCustomCommunicationContext(context_);
 
   // Set block manager, created in ipc function.
   std::shared_ptr<MemoryAllocatorInterface> memory_allocator = std::make_shared<MemoryAllocator>();
