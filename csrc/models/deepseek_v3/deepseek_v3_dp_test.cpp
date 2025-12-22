@@ -127,7 +127,6 @@ class DeepSeekV3DPTest : public testing::Test {
                                              EmbeddingSlice &embedding_slice) {
     ForwardRequest forward;
     forward.req_id = req_id;
-    forward.cache_manager = cache_managers[dp_group_id];
     forward.attn_dp_group_id = dp_group_id;
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;

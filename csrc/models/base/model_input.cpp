@@ -79,9 +79,9 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   size_t device_total, device_free;
   Status status = GetDeviceMemoryInfo(MemoryDevice::MEMORY_DEVICE, &device_free, &device_total);
   if (status.OK()) {
-    size_t reserved_memory_size = device_total * block_manager_config.reserved_device_memory_ratio;
+    const size_t reserved_memory_size = device_total * block_manager_config.reserved_device_memory_ratio;
     // The max number of blocks that can actually appear in the system.
-    size_t max_block_num = (device_free - reserved_memory_size) / runtime_config_.attn_backend_config.block_size;
+    const size_t max_block_num = (device_free - reserved_memory_size) / runtime_config_.attn_backend_config.block_size;
     max_table_block_num = std::min(max_table_block_num, max_block_num);
   }
 
@@ -135,7 +135,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + GetDecodeTokenNumThreshold()}, rank_);
   rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
   rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num}, rank_);
-  block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_table_block_num}, rank);
+  block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num}, rank);
 #ifdef ENABLE_CUDA
   // Only for flashmla
   if (model_config_.use_mla) {

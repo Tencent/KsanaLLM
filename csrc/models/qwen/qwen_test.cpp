@@ -122,7 +122,6 @@ class QwenTest : public testing::Test {
 
     // ContextDecode
     ForwardRequest forward;
-    forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {
         0,     0,     128803, 2788,  3655,   5979,   3099,  32200, 7624,  7524,   19,     16,     223,   1140,   2056,
         12519, 61320, 58788,  9090,  14721,  625,    303,   8040,  1612,  1049,   410,    31946,  303,   2788,   112467,
@@ -164,7 +163,6 @@ class QwenTest : public testing::Test {
     }
 
     ForwardRequest decode_forward = forward;
-    decode_forward.cache_manager = cache_manager;
     std::vector<int> decode_ids = input_ids;
     decode_forward.forwarding_tokens = std::make_shared<std::vector<int>>(decode_ids);
     decode_forward.infer_stage = InferStage::kDecode;

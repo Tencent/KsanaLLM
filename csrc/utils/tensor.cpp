@@ -245,8 +245,10 @@ Tensor Tensor::GetView(const std::vector<size_t>& shape, const size_t offset) co
 }
 
 std::string Tensor::GetLocationString() const {
-  static const std::unordered_map<MemoryLocation, std::string> loc_to_string{
-      {MemoryLocation::LOCATION_HOST, "host"}, {MemoryLocation::LOCATION_DEVICE, "device"}};
+  static const std::map<MemoryLocation, std::string> loc_to_string{{MemoryLocation::LOCATION_HOST, "host"},
+                                                                   {MemoryLocation::LOCATION_DEVICE, "device"},
+                                                                   {MemoryLocation::LOCATION_UNKNOWN, "unknow"},
+                                                                   {MemoryLocation::LOCATION_NVSHMEM, "nvshmem"}};
   return loc_to_string.at(location);
 }
 

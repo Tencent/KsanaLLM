@@ -147,9 +147,6 @@ class CommonModel : public BaseModel {
   std::shared_ptr<Linear> lm_head_;
   std::shared_ptr<Layernorm> lm_head_prenorm_{nullptr};
 
-  // The layer number of the model on current node.
-  int layer_num_on_node_;
-
   // TODO(robertyuan): layer_creation_context_ should be deleted after layer creation.
   // However, matmul_layer_factory will delete the buffer during destroying.
   // Fix this after CommonModel is deleted.
@@ -163,9 +160,6 @@ class CommonModel : public BaseModel {
   // Be a replacement of residual_buffer_, for distributed mode only.
   std::vector<Tensor> distributed_device_buffer_;
   std::vector<Tensor> distributed_device_buffer_prefill_;
-
-  // The current hidden unit buffer for current step.
-  HiddenUnitDeviceBuffer* current_hidden_unit_ = nullptr;
 
   Tensor cpu_input_tokens_tensor_;
   Tensor cpu_tokens_emb_tensor_;

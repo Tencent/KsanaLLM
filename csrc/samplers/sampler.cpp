@@ -417,6 +417,27 @@ Status Sampler::PrepareDeviceLogitsAndParameter(std::vector<SamplingRequest>& sa
   SamplingParameterToDevice(use_top_k, use_top_p, use_temperature, sampling_device_parameter, stream);
   return Status();
 }
+void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
+                               Stream& stream) {
+  if (!sampling_device_parameter.do_sampling) {
+    return;
+  }
+
+  if (rank_ == 0) {
+    STATUS_CHECK_FAILURE(topk_sampling_->Forward(device_logits, device_output_tokens_, nullptr,
+                                                 sampling_device_parameter, nullptr, stream));
+  }
+
+#ifdef ENABLE_CUDA
+  if (context_->global->GetTensorParallelSize() > 1 && context_->global->GetMtpStepNum() > 0) {
+    NCCL_CHECK(ncclBroadcast(device_output_tokens_, device_output_tokens_, sampling_device_parameter.bs, ncclUint32, 0,
+                             context_->device->ext->GetNCCLParam().nccl_comm, stream.Get()));
+  }
+#endif
+
+  MemcpyAsync(host_output_tokens_.data(), device_output_tokens_, sizeof(uint32_t) * sampling_device_parameter.bs,
+              MEMCPY_DEVICE_TO_HOST, stream);
+}
 
 Status Sampler::Sampling(size_t multi_batch_id, std::vector<SamplingRequest>& sampling_reqs, Stream& stream) {
   PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}_{}", multi_batch_id, rank_), rank_);
@@ -440,13 +461,8 @@ Status Sampler::Sampling(size_t multi_batch_id, std::vector<SamplingRequest>& sa
     KLLM_THROW("Softmax is not supported on NPU.");
 #endif
   }
-  // Get the next tokens based on logits and the sampling parameters.
-  if (sampling_device_parameter.do_sampling) {
-    STATUS_CHECK_RETURN(topk_sampling_->Forward(device_logits, device_output_tokens_, nullptr,
-                                                sampling_device_parameter, nullptr, stream));
-    MemcpyAsync(host_output_tokens_.data(), device_output_tokens_, sizeof(uint32_t) * sampling_device_parameter.bs,
-                MEMCPY_DEVICE_TO_HOST, stream);
-  }
+
+  SelectTopkTokens(sampling_device_parameter, device_logits, stream);
 
   std::vector<std::vector<float>> probs_output(sampling_reqs.size());
   CopyProbsOutputToRequests(sampling_reqs, probs_output, stream);

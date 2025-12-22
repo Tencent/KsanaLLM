@@ -48,7 +48,7 @@ class DeepSeekV3DecoderLayer {
 
   std::shared_ptr<MultiHeadLatentAttention> mla_;
 
-  bool enable_full_shared_expert_;
+  const bool enable_full_shared_expert_;
   int layer_idx_;
   int rank_;
 

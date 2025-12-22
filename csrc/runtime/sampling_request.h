@@ -48,13 +48,8 @@ struct SamplingRequest {
   // Store token and their corresponding float probability values.
   std::shared_ptr<std::vector<std::vector<std::pair<int, float>>>> logprobs;
 
-  // Beam Search Group
-  std::vector<std::shared_ptr<InferRequest>>* req_group = nullptr;
-
   // The no_reapete_ngram sampling map
   NgramDict* ngram_dict = nullptr;
-
-  std::shared_ptr<std::unordered_map<std::string, std::string>> req_ctx;
 
   // Grammar matcher for constrained generation, defaults to nullptr (no grammar constraints)
   std::shared_ptr<GrammarMatcherWrapper> grammar_matcher;

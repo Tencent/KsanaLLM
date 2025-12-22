@@ -68,11 +68,15 @@ class Sampler {
   void ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                   const std::vector<size_t>& logits_offsets, Stream& stream);
 
+  // Get the next tokens based on logits and the sampling parameters.
+  void SelectTopkTokens(const SamplingDeviceParameter& sampling_device_parameter, float* const device_logits,
+                        Stream& stream);
+
  private:
   const BatchSchedulerConfig batch_schedule_config_;
   const int rank_;
   TopkSampling* topk_sampling_{nullptr};
-  void* device_buffer_ = nullptr;
+  void* device_buffer_{nullptr};
   uint32_t* device_output_tokens_;
   uint32_t* device_offset_;
   int* device_topKs_;
@@ -95,7 +99,7 @@ class Sampler {
   std::vector<float> norepeat_ngrams_;
 
   // Grammar-related buffers
-  int32_t* device_vocab_mask_ = nullptr;
+  int32_t* device_vocab_mask_{nullptr};
   std::vector<int32_t> host_vocab_mask_;
 };
 

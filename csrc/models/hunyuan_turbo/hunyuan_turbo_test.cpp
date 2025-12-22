@@ -125,7 +125,6 @@ class HunyuanTurboTest : public testing::Test {
 
     // ContextDecode
     ForwardRequest forward;
-    forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {233, 1203};
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
@@ -150,7 +149,6 @@ class HunyuanTurboTest : public testing::Test {
                                   forward.kv_cache_ptrs[0][0] + (runtime_config.attn_backend_config.block_size));
 
     ForwardRequest decode_forward = forward;
-    decode_forward.cache_manager = cache_manager;
     std::vector<int> decode_ids = input_ids;
     decode_forward.forwarding_tokens = std::make_shared<std::vector<int>>(decode_ids);
     decode_forward.infer_stage = InferStage::kDecode;

@@ -79,14 +79,12 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
     KLLM_LOG_DEBUG << "Initialized forwarding context buffer with " << forwarding_context_buffer_size_ << " contexts";
   }
 
-  layer_num_on_node_ = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
+  int layer_num_on_node = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
   if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
-    layer_num_on_node_ += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+    layer_num_on_node += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
   }
 
-  int head_num = model_config_.head_num;
-  int size_per_head = model_config_.size_per_head;
-  int hidden_units = size_per_head * head_num;
+  const int hidden_units = model_config_.size_per_head * model_config_.head_num;
 
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
@@ -147,7 +145,7 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   }
   bool reuse_prefix_config = prefix_caching_enabled_ || speculative_decoding_enabled_;
   model_creation_config.Init(model_config_, runtime_config_, model_buffers_.cos_sin_cache_tensor_,
-                             model_run_config_.position_encoding, reuse_prefix_config, layer_num_on_node_,
+                             model_run_config_.position_encoding, reuse_prefix_config, layer_num_on_node,
                              mrotary_section_tensor_.GetPtr<const int>(false));
 
   // create matmul layer

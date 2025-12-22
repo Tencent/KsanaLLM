@@ -35,7 +35,7 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
     moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;
   }
 
-  std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
+  const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
   pre_attention_add_norm_ = std::make_shared<AddNorm>(
       layer_prefix + ".input_layernorm.weight", model_creation_config.layernorm_config.layernorm_eps, creation_context);

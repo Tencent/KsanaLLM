@@ -37,8 +37,6 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
     sampling_req.logits_offset = req_ptr->logits_offset;
     sampling_req.logits_buf = req_ptr->model_instance->GetLogitsPtr(multi_batch_id);
     sampling_req.sampling_config = &(req_ptr->sampling_config);
-    // sampling_req.req_group = &(req_ptr->req_group);
-    sampling_req.req_ctx = req_ptr->req_ctx;
     if (sampling_req.sampling_config->num_beams > 1) {
       sampling_req.sampling_config->logprobs_num =
           std::max(sampling_req.sampling_config->logprobs_num, sampling_req.sampling_config->num_beams);

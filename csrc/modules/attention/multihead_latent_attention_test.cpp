@@ -432,7 +432,6 @@ class MlaTest : public testing::Test {
     SamplingConfig sampling_config;
     ForwardRequest forward;
     forward.attn_dp_group_id = 0;
-    forward.cache_manager = cache_manager;
     std::vector<int> input_ids = {233, 1681};
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
     forward.sampling_config = &sampling_config;

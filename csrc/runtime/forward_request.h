@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "cache_manager/cache_manager_interface.h"
+#include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "runtime/infer_stage.h"
 #include "utils/request.h"
 
@@ -61,9 +61,6 @@ struct ForwardRequest {
 
   size_t logits_offset;
 
-  // The accepted hidden states for mtp input
-  Tensor* accepted_hidden_states_ptr = nullptr;
-
   // The kv cache addresses, for every device.
   std::vector<std::vector<void*>> kv_cache_ptrs;
 
@@ -83,13 +80,6 @@ struct ForwardRequest {
 
   // The sampling config.
   SamplingConfig* sampling_config = nullptr;
-
-  // The arrive time.
-  uint64_t timestamp_in_ms;
-
-  std::shared_ptr<std::unordered_map<std::string, std::string>> req_ctx;
-
-  std::shared_ptr<CacheManagerInterface> cache_manager;
 
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager;
 

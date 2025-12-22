@@ -56,12 +56,8 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
   forward_req.is_cudagraph_capture_request = req_ptr->is_cudagraph_capture_request;
   forward_req.sampling_config = &(req_ptr->sampling_config);
-  forward_req.timestamp_in_ms = req_ptr->timestamp_in_ms;
-  forward_req.req_ctx = req_ptr->req_ctx;
   forward_req.attn_dp_group_id = req_ptr->attn_dp_group_id;
   forward_req.block_allocator_manager = block_allocator_manager_;
-
-  forward_req.accepted_hidden_states_ptr = &(req_ptr->accepted_hidden_states);
 
   // Skip all kv blocks that not belong to current db group.
   if (attn_dp_group_id == req_ptr->attn_dp_group_id) {
