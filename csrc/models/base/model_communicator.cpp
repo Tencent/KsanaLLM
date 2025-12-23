@@ -35,7 +35,7 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
 
   tp_size_ = context_->global->GetTensorParallelSize();
 
-  if (context_->device->ext->IsSupportedP2PAccess()) {
+  if (context_->device->ext->IsP2PAccessSupported()) {
     if (tp_size_ == 2 || context_->device->ext->IsFullNvLink()) {
       // CustomReduceSumLayer for tensor parallelism
       InitTensorParaCustomAllReduceSumLayer(input, runtime_config);

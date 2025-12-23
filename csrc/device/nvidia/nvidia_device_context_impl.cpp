@@ -80,32 +80,26 @@ void NvidiaDeviceContextExtension<T>::InitNcclParam(ncclUniqueId nccl_uid) {
 }
 
 template <int T>
-bool NvidiaDeviceContextExtension<T>::EnableGpuP2PAccess() {
+bool NvidiaDeviceContextExtension<T>::CheckGpuP2PAccess() {
   int src_id = base_ptr_->device_id_;
   for (int dst_id = 0; dst_id < base_ptr_->node_device_num_; ++dst_id) {
     if (src_id == dst_id) {
       continue;
     }
 
-    // NOTE: returns in *canAccessPeer a value of 1 if device device is capable of directly accessing memory
-    // from peerDevice and 0 otherwise. If direct access of peerDevice from device is possible, then access may be
-    // enabled by calling cudaDeviceEnablePeerAccess().
-    int can_cuda_enable_p2p = 0;
+    // NOTE: returns in *canAccessPeer a value of 1 if device is capable of directly accessing memory
+    // from peerDevice and 0 otherwise.
+    int can_access_peer = 0;
 
     // Refer https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__PEER.html canAccessPeer Returned
     // access capability.
-    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_cuda_enable_p2p, static_cast<int>(src_id), static_cast<int>(dst_id)));
-    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_cuda_enable_p2p, static_cast<int>(dst_id), static_cast<int>(src_id)));
-    if (can_cuda_enable_p2p == 0) {
+    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, static_cast<int>(src_id), static_cast<int>(dst_id)));
+    CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, static_cast<int>(dst_id), static_cast<int>(src_id)));
+    if (can_access_peer == 0) {
       return false;
     }
 
-    // From cuda document, reserved for future use and must be set to 0.
-    constexpr uint32_t kReserveP2PFlag = 0;
-    cudaError_t err = cudaDeviceEnablePeerAccess(dst_id, kReserveP2PFlag);
-    if (err != cudaErrorPeerAccessAlreadyEnabled) {
-      CUDA_CHECK(err);
-    }
+    // cudaDeviceEnablePeerAccess is not required in multi-process mode
   }
   return true;
 }
@@ -126,19 +120,17 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   cuda_ver_ = static_cast<uint32_t>(cuda_ver_tmp);
   KLLM_LOG_INFO << fmt::format("Get SM: {}, cuda version: {}", sm_, cuda_ver_);
 
-  is_p2p_enable_ = EnableGpuP2PAccess();
-  KLLM_LOG_DEBUG << "Init nvidia gpu, check p2p enabled: " << is_p2p_enable_;
-  if (is_p2p_enable_) {
-    // Resize shared pointers for custom all reduce
-    const size_t node_device_num = base_ptr_->node_device_num_;
-    reduce_signals_.resize(node_device_num);
-    reduce_inputs_.resize(node_device_num);
+  is_p2p_supported_ = CheckGpuP2PAccess();
+  KLLM_LOG_DEBUG << "Init nvidia gpu, check p2p supported: " << is_p2p_supported_;
+  // Resize shared pointers for custom all reduce
+  const size_t node_device_num = base_ptr_->node_device_num_;
+  reduce_signals_.resize(node_device_num);
+  reduce_inputs_.resize(node_device_num);
 
-    // Used to store data buffer, flag buffer, and lamport buffer for each rank respectively
-    trt_reduce_buffers_.resize(3 * node_device_num);
-    trt_reduce_flags_.resize(node_device_num);
-    trt_reduce_workspaces_.resize(node_device_num);
-  }
+  // Used to store data buffer, flag buffer, and lamport buffer for each rank respectively
+  trt_reduce_buffers_.resize(3 * node_device_num);
+  trt_reduce_flags_.resize(node_device_num);
+  trt_reduce_workspaces_.resize(node_device_num);
 
   KLLM_LOG_DEBUG << "Init nvidia gpu relate handler on worker " << base_ptr_->device_id_;
   InitGpuMemoryPool();

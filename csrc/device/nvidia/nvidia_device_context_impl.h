@@ -44,7 +44,7 @@ class NvidiaDeviceContextExtension {
 
   bool IsFullNvLink() { return is_full_nvlink_; }
 
-  const bool IsSupportedP2PAccess() { return is_p2p_enable_; }
+  const bool IsP2PAccessSupported() const { return is_p2p_supported_; }
 
   uint32_t GetComputeCapacity() { return sm_; }
   uint32_t GetCudaVersion() { return cuda_ver_; }
@@ -65,8 +65,8 @@ class NvidiaDeviceContextExtension {
   // init cublas handle
   void InitCublasHandle();
 
-  // try to enable p2p access, if enable success, return true, if Gpus not support P2P access, return false
-  bool EnableGpuP2PAccess();
+  // return true if Gpus support P2P access and false otherwise
+  bool CheckGpuP2PAccess();
 
  private:
   DeviceContextT<T>* base_ptr_ = nullptr;
@@ -105,7 +105,7 @@ class NvidiaDeviceContextExtension {
 
   std::atomic_bool init_done_{false};
 
-  bool is_p2p_enable_{false};
+  bool is_p2p_supported_{false};
 };
 
 template <>
