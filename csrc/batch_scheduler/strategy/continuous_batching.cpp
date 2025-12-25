@@ -824,7 +824,6 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
 void ContinuousBatchingStrategy::ProcessTransferQueue() {
   PROFILE_EVENT_SCOPE(ProcessTransferQueue, "ProcessTransferQueue");
-  AddTransferMeta(batch_state_->transfer_queue);
   if (connector_config_.group_role == GroupRole::DECODE) {
     ProcessDecodeTransferQueue();
   }
@@ -867,6 +866,9 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   ProcessWaitingQueue();
   auto waiting_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_waiting_queue_time_us", waiting_queue_end_us - swapped_queue_end_us);
+  AddTransferMeta(batch_state_->transfer_queue);
+  auto add_transfer_meta_end_us = ProfileTimer::GetCurrentTimeInUs();
+  REPORT_METRIC("batch_scheduler_add_transfer_meta_time_us", add_transfer_meta_end_us - waiting_queue_end_us);
 
   // Must barrier before reorder.
   scheduler_ticktok_->Barrier();

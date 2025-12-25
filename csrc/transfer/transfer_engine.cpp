@@ -43,6 +43,11 @@ void TransferEngine::Initialize(GroupRole group_role) {
     // 创建连接器单例
     connector_ = ConnectorType::GetInstance(connector_config, tensor_parallel_size_, pipeline_config_.node_rank, env);
 
+    // 如果已经设置了IpcFuncWrapper，立即设置到Connector
+    if (ipc_func_wrapper_) {
+      connector_->SetIpcFuncWrapper(ipc_func_wrapper_);
+    }
+
     // 初始化并启动传输连接器
     connector_->Initialize(group_role, device_info_manager_);
 
@@ -91,6 +96,10 @@ void TransferEngine::Stop() {
 void TransferEngine::SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> queue) {
   layer_progress_queue_ = queue;
   KLLM_LOG_DEBUG << "TransferEngine set layer progress queue.";
+}
+
+void TransferEngine::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
+  ipc_func_wrapper_ = ipc_func_wrapper;
 }
 
 void TransferEngine::HandleLayerProgress() {
@@ -203,6 +212,11 @@ void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int r
  * @return std::pair<int, int> 如果完成则返回first_tokens值，否则返回{-1, -1}
  */
 std::vector<int> TransferEngine::IsRecvDone(int request_id) {
+  if (request_id == -1) {
+    // warmup请求
+    KLLM_LOG_DEBUG << "Warmup request";
+    return {1, 1};
+  }
   std::shared_ptr<TransferMeta> meta = GetTransferMeta(request_id);
   if (!meta) {
     KLLM_LOG_DEBUG << "TransferTask not found, request id:" << request_id;

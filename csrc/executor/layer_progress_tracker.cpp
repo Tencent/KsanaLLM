@@ -126,7 +126,6 @@ void LayerProgressTracker::MonitorEvents() {
           bool event_completed = EventQuery(event_info.event);
           KLLM_LOG_DEBUG << "MonitorEvents: device_id=" << device_id_ << ", layer_index=" << layer_index
                          << ", event_completed=" << event_completed;
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
           if (event_completed) {
             // event 已完成，更新进度并通知
             current_layer_progress_ = layer_index;

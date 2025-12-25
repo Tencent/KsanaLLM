@@ -15,4 +15,4 @@ file(GLOB_RECURSE engine_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/engine/*test.cpp)
 
 message(STATUS "runtime_test_SRCS: ${runtime_test_SRCS}")
-cpp_test(engine_test SRCS ${engine_test_SRCS} DEPS engine)
+cpp_test(engine_test SRCS ${engine_test_SRCS} DEPS engine executor)

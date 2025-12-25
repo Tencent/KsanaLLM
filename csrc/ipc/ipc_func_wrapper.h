@@ -16,6 +16,34 @@
 
 namespace ksana_llm {
 
+enum {
+  IPC_FUNC_ADD_EXECUTOR = 0,
+  IPC_FUNC_LOAD_WEIGHT,
+  IPC_FUNC_LOAD_MODEL,
+
+  IPC_FUNC_RESET_PIPELINE_CONFIG,
+  IPC_FUNC_CREATE_BLOCK_ALLOCATOR,
+  IPC_FUNC_CREATE_EXECUTOR_RUNTIME,
+
+  IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT,
+  IPC_FUNC_REPORT_SAMPLING_OUTPUT,
+  IPC_FUNC_REPORT_LAYER_PROGRESS,
+
+  IPC_FUNC_INIT_DEVICE_COMMUNICATION,
+  IPC_FUNC_INIT_CUSTOM_COMMUNICATION,
+  IPC_FUNC_LISTEN_TCP_DATA_CHANNEL,
+  IPC_FUNC_CONNECT_TCP_DATA_CHANNEL,
+  IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL,
+  IPC_FUNC_INIT_REPORTER_CHANNEL,
+
+  IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP,
+  IPC_FUNC_CONNECTOR_NCCL_SEND_DATA,
+  IPC_FUNC_CONNECTOR_NCCL_RECV_DATA,
+  IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS,
+  IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS,
+  IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO,
+};
+
 // Used to call some pre-defined functions in different process.
 class IpcFuncWrapper {
  public:
@@ -79,12 +107,42 @@ class IpcFuncWrapper {
   Status SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> layer_progress_queue);
   Status ReportLayerProgress(int device_id, int layer_index);
 
+#ifdef ENABLE_CUDA
+  // Connector NCCL operations through IPC - Engine to executor
+  // Initialize Connector's NCCL communication group on executor side
+  Status ConnectorInitNcclCommGroup(const std::string& group_key, const ncclUniqueId& comm_id, int rank, int world_size,
+                                    int executor_id);
+  // Connector send data content (host memory) - data will be copied to GPU on executor side
+  // Stream is created and managed on executor side
+  Status ConnectorNcclSendData(const std::string& group_key, int peer_rank, const std::vector<uint8_t>& data,
+                               DataType dtype, int executor_id);
+  // Connector recv data content (host memory) - data will be copied from GPU on executor side
+  // Stream is created and managed on executor side
+  Status ConnectorNcclRecvData(const std::string& group_key, int peer_rank, size_t count, DataType dtype,
+                               int executor_id, std::vector<uint8_t>& data);
+  // Connector send blocks using block_id and offset instead of GPU pointers
+  // Stream is created and managed on executor side
+  Status ConnectorNcclSendBlocks(const std::string& group_key, int peer_rank, const std::vector<int>& block_ids,
+                                 const std::vector<int64_t>& offsets, const std::vector<size_t>& counts, DataType dtype,
+                                 int executor_id);
+  // Connector recv blocks using block_id and offset instead of GPU pointers
+  // Stream is created and managed on executor side
+  Status ConnectorNcclRecvBlocks(const std::string& group_key, int peer_rank, const std::vector<int>& block_ids,
+                                 const std::vector<int64_t>& offsets, const std::vector<size_t>& counts, DataType dtype,
+                                 int executor_id);
+  // Get Connector's NCCL communication group info
+  Status ConnectorGetNcclCommInfo(const std::string& group_key, int executor_id, int& rank, int& world_size);
+#endif
+
  public:
   // Wait until all ipc executors are ready.
   Status WaitAllExecutorsReady();
 
   // Report current executor to engine.
   Status AddExecutor();
+
+  // Get IPC function proxy for accessing callables
+  std::shared_ptr<IpcFuncProxy> GetIpcFuncProxy() { return ipc_func_proxy_; }
 
  private:
   void SetIpcFunctions();

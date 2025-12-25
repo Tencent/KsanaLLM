@@ -45,7 +45,7 @@ target_link_libraries(models PUBLIC modules model_base cache_manager
 
 # for test
 if(WITH_STANDALONE_TEST)
-  set(MODELS_TEST_DEPS models runtime)
+  set(MODELS_TEST_DEPS models runtime executor)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
   if(WITH_CUDA)

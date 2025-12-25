@@ -8,6 +8,7 @@
 #include "batch_scheduler/schedule_processor.h"
 #include "cache_manager/cache_manager_factory.h"
 #include "configure/environment.h"
+#include "connector/connector.h"
 #include "engine/model_driver.h"
 #include "executor/layer_progress_tracker.h"
 #include "ipc/functions/report_layer_progress.h"
@@ -225,6 +226,8 @@ Status InferenceEngine::Initialize() {
   Status status = env_->GetConnectorConfigs(connector_config);
   if (status.OK() && connector_config.group_role != GroupRole::NONE) {
     transfer_engine_ = std::make_shared<TransferEngine>();
+    // Set IpcFuncWrapper to TransferEngine (which will set it to Connector)
+    transfer_engine_->SetIpcFuncWrapper(ipc_func_wrapper_);
     transfer_engine_->Initialize(connector_config.group_role);
     auto layer_progress_queue = std::make_shared<BlockingQueue<LayerProgressInfo>>();
     ipc_func_wrapper_->SetLayerProgressRecvQueue(layer_progress_queue);
@@ -246,6 +249,7 @@ Status InferenceEngine::Initialize() {
     // Set TransferEngine for batch scheduler if it exists
     if (transfer_engine_) {
       std::dynamic_pointer_cast<BatchScheduler>(batch_scheduler_)->SetTransferEngine(transfer_engine_);
+      model_driver_->SetTransferEngine(transfer_engine_);
       KLLM_LOG_INFO << "TransferEngine set for BatchScheduler.";
     }
 

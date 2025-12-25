@@ -17,31 +17,11 @@
 #include "ipc/functions/listen_tcp_data_channel.h"
 #include "ipc/functions/load_model.h"
 #include "ipc/functions/load_weight.h"
+#include "ipc/functions/nccl_operations.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "utils/status.h"
-
-enum {
-  IPC_FUNC_ADD_EXECUTOR = 0,
-  IPC_FUNC_LOAD_WEIGHT,
-  IPC_FUNC_LOAD_MODEL,
-
-  IPC_FUNC_RESET_PIPELINE_CONFIG,
-  IPC_FUNC_CREATE_BLOCK_ALLOCATOR,
-  IPC_FUNC_CREATE_EXECUTOR_RUNTIME,
-
-  IPC_FUNC_DISPATCH_SCHEDULE_OUTPUT,
-  IPC_FUNC_REPORT_SAMPLING_OUTPUT,
-  IPC_FUNC_REPORT_LAYER_PROGRESS,
-
-  IPC_FUNC_INIT_DEVICE_COMMUNICATION,
-  IPC_FUNC_INIT_CUSTOM_COMMUNICATION,
-  IPC_FUNC_LISTEN_TCP_DATA_CHANNEL,
-  IPC_FUNC_CONNECT_TCP_DATA_CHANNEL,
-  IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL,
-  IPC_FUNC_INIT_REPORTER_CHANNEL,
-};
 
 namespace ksana_llm {
 
@@ -122,6 +102,33 @@ void IpcFuncWrapper::SetIpcFunctions() {
   // report layer progress.
   ipc_func_proxy_->SetFuncInfo<ReportLayerProgressCallable, ReportLayerProgressRequest, ReportLayerProgressResponse,
                                ReportLayerProgressCallback>(IPC_FUNC_REPORT_LAYER_PROGRESS);
+
+#ifdef ENABLE_CUDA
+  // Connector NCCL operations
+  ipc_func_proxy_->SetFuncInfo<ConnectorInitNcclCommGroupCallable, ConnectorInitNcclCommGroupRequest,
+                               ConnectorInitNcclCommGroupResponse, ConnectorInitNcclCommGroupCallback>(
+      IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP);
+
+  ipc_func_proxy_->SetFuncInfo<ConnectorNcclSendDataCallable, ConnectorNcclSendDataRequest,
+                               ConnectorNcclSendDataResponse, ConnectorNcclSendDataCallback>(
+      IPC_FUNC_CONNECTOR_NCCL_SEND_DATA);
+
+  ipc_func_proxy_->SetFuncInfo<ConnectorNcclRecvDataCallable, ConnectorNcclRecvDataRequest,
+                               ConnectorNcclRecvDataResponse, ConnectorNcclRecvDataCallback>(
+      IPC_FUNC_CONNECTOR_NCCL_RECV_DATA);
+
+  ipc_func_proxy_->SetFuncInfo<ConnectorNcclSendBlocksCallable, ConnectorNcclSendBlocksRequest,
+                               ConnectorNcclSendBlocksResponse, ConnectorNcclSendBlocksCallback>(
+      IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS);
+
+  ipc_func_proxy_->SetFuncInfo<ConnectorNcclRecvBlocksCallable, ConnectorNcclRecvBlocksRequest,
+                               ConnectorNcclRecvBlocksResponse, ConnectorNcclRecvBlocksCallback>(
+      IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS);
+
+  ipc_func_proxy_->SetFuncInfo<ConnectorGetNcclCommInfoCallable, ConnectorGetNcclCommInfoRequest,
+                               ConnectorGetNcclCommInfoResponse, ConnectorGetNcclCommInfoCallback>(
+      IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
+#endif
 }
 
 Status IpcFuncWrapper::WaitAllExecutorsReady() {
@@ -467,5 +474,134 @@ Status IpcFuncWrapper::ReportLayerProgress(int device_id, int layer_index) {
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   return Status();
 }
+
+#ifdef ENABLE_CUDA
+Status IpcFuncWrapper::ConnectorInitNcclCommGroup(const std::string& group_key, const ncclUniqueId& comm_id, int rank,
+                                                  int world_size, int executor_id) {
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectorInitNcclCommGroupCallback>(
+      IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP);
+  callback->Reset(1);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP, executor_id, true, false, true, true);
+  std::shared_ptr<ConnectorInitNcclCommGroupRequest> request = std::make_shared<ConnectorInitNcclCommGroupRequest>();
+  request->group_key = group_key;
+  request->comm_id = comm_id;
+  request->rank = rank;
+  request->world_size = world_size;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+  return callback->status;
+}
+
+Status IpcFuncWrapper::ConnectorNcclSendData(const std::string& group_key, int peer_rank,
+                                             const std::vector<uint8_t>& data, DataType dtype, int executor_id) {
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectorNcclSendDataCallback>(IPC_FUNC_CONNECTOR_NCCL_SEND_DATA);
+  callback->Reset(1);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_CONNECTOR_NCCL_SEND_DATA, executor_id, true, false, true, true);
+  std::shared_ptr<ConnectorNcclSendDataRequest> request = std::make_shared<ConnectorNcclSendDataRequest>();
+  request->group_key = group_key;
+  request->peer_rank = peer_rank;
+  request->data = data;  // Send data content instead of pointer
+  request->dtype = dtype;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+  return callback->status;
+}
+
+Status IpcFuncWrapper::ConnectorNcclRecvData(const std::string& group_key, int peer_rank, size_t count, DataType dtype,
+                                             int executor_id, std::vector<uint8_t>& data) {
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectorNcclRecvDataCallback>(IPC_FUNC_CONNECTOR_NCCL_RECV_DATA);
+  callback->Reset(1);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_CONNECTOR_NCCL_RECV_DATA, executor_id, true, false, true, true);
+  std::shared_ptr<ConnectorNcclRecvDataRequest> request = std::make_shared<ConnectorNcclRecvDataRequest>();
+  request->group_key = group_key;
+  request->peer_rank = peer_rank;
+  request->count = count;  // Only send count, not buffer pointer
+  request->dtype = dtype;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+
+  // Get received data from callback
+  if (callback->status.OK()) {
+    data = callback->data;
+  }
+  return callback->status;
+}
+
+Status IpcFuncWrapper::ConnectorNcclSendBlocks(const std::string& group_key, int peer_rank,
+                                               const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                                               const std::vector<size_t>& counts, DataType dtype, int executor_id) {
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectorNcclSendBlocksCallback>(IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS);
+  callback->Reset(1);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS, executor_id, true, false, true, true);
+  std::shared_ptr<ConnectorNcclSendBlocksRequest> request = std::make_shared<ConnectorNcclSendBlocksRequest>();
+  request->group_key = group_key;
+  request->peer_rank = peer_rank;
+  request->block_ids = block_ids;
+  request->offsets = offsets;
+  request->counts = counts;
+  request->dtype = dtype;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+  return callback->status;
+}
+
+Status IpcFuncWrapper::ConnectorNcclRecvBlocks(const std::string& group_key, int peer_rank,
+                                               const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                                               const std::vector<size_t>& counts, DataType dtype, int executor_id) {
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectorNcclRecvBlocksCallback>(IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS);
+  callback->Reset(1);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS, executor_id, true, false, true, true);
+  std::shared_ptr<ConnectorNcclRecvBlocksRequest> request = std::make_shared<ConnectorNcclRecvBlocksRequest>();
+  request->group_key = group_key;
+  request->peer_rank = peer_rank;
+  request->block_ids = block_ids;
+  request->offsets = offsets;
+  request->counts = counts;
+  request->dtype = dtype;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+  return callback->status;
+}
+
+Status IpcFuncWrapper::ConnectorGetNcclCommInfo(const std::string& group_key, int executor_id, int& rank,
+                                                int& world_size) {
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<ConnectorGetNcclCommInfoCallback>(
+      IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
+  callback->Reset(1);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO, executor_id, true, false, true, true);
+  std::shared_ptr<ConnectorGetNcclCommInfoRequest> request = std::make_shared<ConnectorGetNcclCommInfoRequest>();
+  request->group_key = group_key;
+
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+
+  if (callback->status.OK()) {
+    rank = callback->rank;
+    world_size = callback->world_size;
+  }
+  return callback->status;
+}
+#endif
 
 }  // namespace ksana_llm

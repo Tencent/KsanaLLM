@@ -15,7 +15,9 @@ if(WITH_CUDA)
 else()
   set(MODELS_TEST_LIBS "")
 endif()
-set(MODELS_TEST_DEPS batch_scheduler runtime device utils)
+set(MODELS_TEST_DEPS batch_scheduler runtime device utils
+    ipc executor distributed connector transfer engine
+    models model_loader cache_manager samplers configure service supervisor)
 
 cpp_test(batch_scheduler_helper_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/batch_scheduler_test_helper_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 cpp_test(batch_scheduler_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/batch_scheduler_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

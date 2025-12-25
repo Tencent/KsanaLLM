@@ -19,6 +19,7 @@
 #include "utils/status.h"
 #include "zmq_addon.hpp"
 
+// TODO(zakkwang): 将communicator相关功能移到executor中实现
 namespace ksana_llm {
 
 /**
@@ -94,12 +95,13 @@ class ZmqCommunicator : public Communicator {
   };
 
   Status SendGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                   const std::vector<const void*>& buffers, const std::vector<size_t>& counts,
-                   DataType dtype) override {
+                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                   const std::vector<size_t>& counts, DataType dtype) override {
     return Status(RetCode::RET_NOT_IMPLEMENTED, "SendGroup not implemented in ZmqCommunicator");
   }
   Status RecvGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                   const std::vector<void*>& buffers, const std::vector<size_t>& counts, DataType dtype) override {
+                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                   const std::vector<size_t>& counts, DataType dtype) override {
     return Status(RetCode::RET_NOT_IMPLEMENTED, "RecvGroup not implemented in ZmqCommunicator");
   };
 

@@ -30,6 +30,10 @@ Status ModelDriver::InitCustomCommunication(std::shared_ptr<Context> context) {
   return ipc_func_wrapper_->InitCustomCommunication(context);
 }
 
+void ModelDriver::SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine) {
+  transfer_engine_ = transfer_engine;
+}
+
 Status ModelDriver::LoadWeight() { return ipc_func_wrapper_->LoadWeight(); }
 
 Status ModelDriver::LoadModel() { return ipc_func_wrapper_->LoadModel(); }
@@ -286,6 +290,10 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   }
 
   std::shared_ptr<ScheduleResult> schedule_result = it->second;
+
+  // 收集需要通过transfer_engine发送token的请求
+  std::vector<std::tuple<std::string, int, std::vector<int>>> reqs_transfer_tokens;
+
   // update schedule state of every dp group.
   for (auto& result_it : sampling_output->sampling_result) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
@@ -296,8 +304,31 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
       req->generated_tokens = gen_result.generated_tokens;
       req->accepted_tokens = gen_result.accepted_tokens;
       req->draft_tokens.mtp = gen_result.draft_tokens;
+
+      // 如果有transfer_engine，准备发送token数据
+      if (transfer_engine_ && transfer_engine_->GetGroupRole() == GroupRole::PREFILL) {
+        std::vector<int> draft_tokens = req->draft_tokens.GetDraftTokens();
+        // {generated_tokens.size(), generated_tokens, draft_tokens.size(), draft_tokens}
+        std::vector<int> send_tokens(MAX_TRANSFER_TOKENS, -1);
+        send_tokens[0] = req->generated_tokens.size();
+        std::copy(req->generated_tokens.begin(), req->generated_tokens.end(), send_tokens.begin() + 1);
+        send_tokens[req->generated_tokens.size() + 1] = draft_tokens.size();
+        if (draft_tokens.size() > 0) {
+          std::copy(draft_tokens.begin(), draft_tokens.end(), send_tokens.begin() + 2 + req->generated_tokens.size());
+        }
+        KLLM_LOG_DEBUG << "UpdateSamplingOutput: prepare to send tokens for req " << req->req_id
+                       << ", send tokens: " << Vector2Str(send_tokens);
+        reqs_transfer_tokens.emplace_back(req->kv_comm_group_key, req->kv_comm_request_id, send_tokens);
+      }
     }
   }
+
+  // 使用transfer_engine发送所有收集到的token
+  if (transfer_engine_ && !reqs_transfer_tokens.empty()) {
+    transfer_engine_->Send(reqs_transfer_tokens);
+    KLLM_LOG_DEBUG << "UpdateSamplingOutput: sent tokens for " << reqs_transfer_tokens.size() << " requests";
+  }
+
   schedule_processor_->UpdateWithGenerationResult(schedule_id, schedule_result->generation_output_group);
   schedule_result_map_.erase(it);
 }

@@ -16,6 +16,10 @@
 #include "runtime/model_instance.h"
 #include "runtime/weight_instance_inferface.h"
 
+#ifdef ENABLE_CUDA
+#include "executor/nccl_executor_handler.h"
+#endif
+
 namespace ksana_llm {
 
 // Used to execute the real forward on device.
@@ -72,6 +76,11 @@ class InferenceExecutor {
   std::shared_ptr<ExecutorRuntime> executor_runtime_ = nullptr;
 
   std::shared_ptr<ModelRunner> model_runner_ = nullptr;
+
+#ifdef ENABLE_CUDA
+  // NCCL executor handler for managing NCCL operations on this executor's GPU
+  std::shared_ptr<NcclExecutorHandler> nccl_executor_handler_ = nullptr;
+#endif
 };
 
 }  // namespace ksana_llm

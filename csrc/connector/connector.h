@@ -41,6 +41,9 @@ class Connector {
   // 启动传输任务处理线程，为兼容性添加
   virtual void Start();
 
+  // 设置IPC函数包装器，用于NCCL IPC通信
+  virtual void SetIpcFuncWrapper(std::shared_ptr<class IpcFuncWrapper> ipc_func_wrapper);
+
   void SendConfigToPrefill(const std::string& kv_comm_group_key, size_t adp_num, size_t device_num);
 
   virtual void PushTask(const std::shared_ptr<TransferTask>& task);

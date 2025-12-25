@@ -14,6 +14,10 @@
 #include "runtime/weight_instance.h"
 #include "utils/memory_allocator.h"
 
+#ifdef ENABLE_CUDA
+#include "ipc/functions/nccl_operations.h"
+#endif
+
 namespace ksana_llm {
 
 InferenceExecutor::InferenceExecutor(int executor_id, std::shared_ptr<Environment> env,
@@ -91,10 +95,54 @@ Status InferenceExecutor::Initialize() {
   ipc_func_wrapper_->SetDeviceCommunicationContext(context_);
   ipc_func_wrapper_->SetCustomCommunicationContext(context_);
 
+#ifdef ENABLE_CUDA
+  // Create NCCL executor handler for this executor's GPU
+  nccl_executor_handler_ = std::make_shared<NcclExecutorHandler>(context_->device->GetDeviceId());
+
+  // Set NCCL handler to all Connector NCCL IPC callables
+  auto init_callable =
+      ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorInitNcclCommGroupCallable>(
+          IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP);
+  init_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+
+  auto send_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclSendDataCallable>(
+      IPC_FUNC_CONNECTOR_NCCL_SEND_DATA);
+  send_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+
+  auto recv_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclRecvDataCallable>(
+      IPC_FUNC_CONNECTOR_NCCL_RECV_DATA);
+  recv_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+
+  auto send_blocks_callable =
+      ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclSendBlocksCallable>(
+          IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS);
+  send_blocks_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+
+  auto recv_blocks_callable =
+      ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorNcclRecvBlocksCallable>(
+          IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS);
+  recv_blocks_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+
+  auto info_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<ConnectorGetNcclCommInfoCallable>(
+      IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
+  info_callable->SetNcclExecutorHandler(nccl_executor_handler_);
+
+  KLLM_LOG_INFO << "Created NcclExecutorHandler for device " << context_->device->GetDeviceId();
+#endif
+
   // Set block manager, created in ipc function.
   std::shared_ptr<MemoryAllocatorInterface> memory_allocator = std::make_shared<MemoryAllocator>();
   block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
   ipc_func_wrapper_->SetBlockAllocatorManager(block_allocator_manager_);
+
+#ifdef ENABLE_CUDA
+  // Set BlockAllocatorManager to NcclExecutorHandler for pointer resolution
+  if (nccl_executor_handler_) {
+    int rank = context_->device->GetDeviceId();
+    nccl_executor_handler_->SetBlockAllocatorManager(block_allocator_manager_, rank, runtime_config);
+    KLLM_LOG_INFO << "Set BlockAllocatorManager to NcclExecutorHandler with rank=" << rank;
+  }
+#endif
 
   // Set executor runtime, created in ipc function.
   executor_runtime_ = std::make_shared<ExecutorRuntime>(env_, context_);

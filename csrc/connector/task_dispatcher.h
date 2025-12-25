@@ -131,11 +131,15 @@ class TaskDispatcher {
    * @brief 为任务添加张量信息到集合中
    * @param task 需要处理的任务指针
    * @param tk 任务键
-   * @param tensors 张量指针集合
+   * @param block_ids 块ID集合
+   * @param offsets 块内偏移量集合
    * @param tensor_sizes 张量大小集合
+   * @param data_types 数据类型集合
+   * @param use_dst_ptr 是否使用目标指针（true使用dst，false使用src）
    */
-  void AddTensorForTask(const std::shared_ptr<TransferTask>& task, const TaskKey& tk, std::vector<void*>& tensors,
-                        std::vector<size_t>& tensor_sizes, std::vector<DataType>& data_types, bool use_dst_ptr = false);
+  void AddTensorForTask(const std::shared_ptr<TransferTask>& task, const TaskKey& tk, std::vector<int>& block_ids,
+                        std::vector<int64_t>& offsets, std::vector<size_t>& tensor_sizes,
+                        std::vector<DataType>& data_types, bool use_dst_ptr = false);
 
   /**
    * @brief 批量获取任务

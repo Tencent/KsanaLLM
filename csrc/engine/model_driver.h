@@ -11,6 +11,7 @@
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
+#include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
 #include "utils/channel.h"
 #include "utils/request.h"
@@ -26,6 +27,9 @@ class ModelDriver {
               std::shared_ptr<SamplingOutputPool> sampling_output_pool, std::shared_ptr<Context> context);
 
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
+
+  // Set transfer engine for token transmission
+  void SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine);
 
   // Initialize communication between multiple devices such as nccl.
   Status InitDeviceCommunication();
@@ -87,6 +91,9 @@ class ModelDriver {
 
   // The ipc func wrapper, used to invoke functions between processes.
   std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_ = nullptr;
+
+  // Transfer engine for token transmission between prefill and decode nodes
+  std::shared_ptr<TransferEngine> transfer_engine_ = nullptr;
 
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_ = nullptr;
 

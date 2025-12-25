@@ -14,57 +14,35 @@
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
 #  include "device/nvidia/nccl_utils.h"
+#  include "connector/communicator/nvida/nccl_ipc_proxy.h"
 #endif
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
+// TODO(zakkwang): 将communicator相关功能移到executor中实现
 namespace ksana_llm {
 #ifdef ENABLE_CUDA
-struct NcclDeviceResource {
-  /** @brief CUDA stream for send operations */
-  cudaStream_t send_stream = nullptr;
 
-  /** @brief NCCL communicator for send operations */
-  ncclComm_t send_comm = nullptr;
-
-  /** @brief CUDA stream for receive operations */
-  cudaStream_t recv_stream = nullptr;
-
-  /** @brief NCCL communicator for receive operations */
-  ncclComm_t recv_comm = nullptr;
-
-  /** @brief CUDA stream for memory copy operations */
-  cudaStream_t memcpy_stream = nullptr;
-
-  /** @brief Send rank in NCCL communication */
-  int send_rank = -1;
-
-  /** @brief Receive rank in NCCL communication */
-  int recv_rank = -1;
-
-  /**
-   * @brief Default constructor
-   */
-  NcclDeviceResource() = default;
-
-  /**
-   * @brief Destructor to clean up resources
-   */
-  ~NcclDeviceResource() = default;
-};
-
+// Simplified communication group structure for engine side
+// Actual NCCL resources are managed on executor side
 struct NcclCommGroup {
-  /** @brief List of communication ID strings */
-  std::string comm_id_str;
-
   /** @brief NCCL unique ID for establishing communication */
   ncclUniqueId comm_id;
-  std::vector<std::tuple<int, int, std::string>> address_tuples;
 
-  std::vector<std::unique_ptr<NcclDeviceResource>> device_resources_;
+  /** @brief Communication ID string (base64 encoded) */
+  std::string comm_id_str;
+
+  /** @brief Address tuples for this group */
+  std::vector<std::tuple<int, int, std::string>> address_tuples;
 
   /** @brief Number of devices in this communication group */
   int device_count_ = 0;
+
+  /** @brief World size for this communication group */
+  int world_size_ = 0;
+
+  /** @brief Rank information for each device */
+  std::vector<int> device_ranks_;
 
   NcclCommGroup() = default;
   ~NcclCommGroup() = default;
@@ -73,31 +51,9 @@ struct NcclCommGroup {
   NcclCommGroup(const NcclCommGroup&) = delete;
   NcclCommGroup& operator=(const NcclCommGroup&) = delete;
 
-  NcclDeviceResource* GetDeviceResource(int device_id) {
-    if (device_id < 0 || device_id >= static_cast<int>(device_resources_.size())) return nullptr;
-    return device_resources_[device_id].get();
-  }
-
-  bool IsResourceValid(const NcclDeviceResource& resource) const {
-    return resource.send_comm && resource.recv_comm && resource.send_stream && resource.recv_stream;
-  }
-
-  bool IsDeviceResourceValid(int device_id) const {
-    if (device_id < 0 || device_id >= static_cast<int>(device_resources_.size())) return false;
-    const auto* resource = device_resources_[device_id].get();
-    return resource && IsResourceValid(*resource);
-  }
-
   bool IsActive() const {
-    // 如果没有设备资源，认为不活跃
-    if (device_resources_.empty()) return false;
-    // 检查所有设备资源是否都有效
-    for (const auto& resource : device_resources_) {
-      if (!resource || !IsResourceValid(*resource)) {
-        return false;
-      }
-    }
-    return true;
+    // Check if comm_id is initialized
+    return device_count_ > 0 && world_size_ > 0 && !device_ranks_.empty();
   }
 };
 
@@ -114,9 +70,8 @@ class NcclCommunicator : public Communicator {
                               const std::unordered_map<std::string, std::vector<std::tuple<int, int, std::string>>>&
                                   comm_group_to_address) override;
 
-  std::unique_ptr<NcclDeviceResource> CreateNcclDeviceResource(const ConnectorConfig& config,
-                                                               const ncclUniqueId& comm_id, int node_rank,
-                                                               int world_size, int device_count, int dev_id);
+  // Initialize NCCL communicators on executors via IPC
+  Status InitializeNcclCommsOnExecutors(const std::string& group_key, const ncclUniqueId& comm_id);
 
   // Communicator 接口实现
   Status Send(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id, const void* buf,
@@ -124,9 +79,11 @@ class NcclCommunicator : public Communicator {
   Status Recv(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id, void* buf, size_t count,
               DataType dtype) override;
   Status SendGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                   const std::vector<const void*>& buffers, const std::vector<size_t>& counts, DataType dtype) override;
+                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                   const std::vector<size_t>& counts, DataType dtype) override;
   Status RecvGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                   const std::vector<void*>& buffers, const std::vector<size_t>& counts, DataType dtype) override;
+                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                   const std::vector<size_t>& counts, DataType dtype) override;
 
   // Communicator 接口实现
   Status Send(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream, const void* buf,
@@ -134,9 +91,11 @@ class NcclCommunicator : public Communicator {
   Status Recv(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream, void* buf,
               size_t count, DataType dtype);
   Status SendGroup(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
-                   const std::vector<const void*>& buffers, const std::vector<size_t>& counts, DataType dtype);
+                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                   const std::vector<size_t>& counts, DataType dtype);
   Status RecvGroup(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
-                   const std::vector<void*>& buffers, const std::vector<size_t>& counts, DataType dtype);
+                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                   const std::vector<size_t>& counts, DataType dtype);
 
   struct NcclRankInfo {
     int cur_rank;
@@ -156,7 +115,8 @@ class NcclCommunicator : public Communicator {
     send_comm_id_callback_ = std::move(callback);
   }
 
-  Status CreateDeviceResources(const std::string& group_key);
+  // Set IPC proxy for communicating with executors
+  void SetNcclIpcProxy(std::shared_ptr<NcclIpcProxy> nccl_ipc_proxy) { nccl_ipc_proxy_ = nccl_ipc_proxy; }
 
   /**
    * @brief Protected implementation of SetReceiveCallback (implements Communicator interface)
@@ -171,6 +131,9 @@ class NcclCommunicator : public Communicator {
   bool IsConnectionReady(const std::string& group_key, int dev_id) const;
   NcclCommGroup* GetCommunicatorGroup(const std::string& group_key);
 
+  // Get executor ID for a given device ID
+  int GetExecutorIdForDevice(int device_id) const { return device_id; }
+
  private:
   std::mutex comm_group_mutex_;
   std::unordered_map<std::string, std::unique_ptr<NcclCommGroup>> comm_groups_;
@@ -181,6 +144,9 @@ class NcclCommunicator : public Communicator {
   /** @brief Callback for received messages (modern C++ style) */
   ReceiveCallback receive_callback_;
   void* recv_user_data_ = nullptr;
+
+  // IPC proxy for communicating with executors
+  std::shared_ptr<NcclIpcProxy> nccl_ipc_proxy_ = nullptr;
 };
 
 #endif  // ENABLE_CUDA

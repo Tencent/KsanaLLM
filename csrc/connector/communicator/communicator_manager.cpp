@@ -3,13 +3,15 @@
 ==============================================================================*/
 #include "connector/communicator/communicator_manager.h"
 #include "connector/communicator/nvida/nccl_communicator.h"
+#include "connector/communicator/nvida/nccl_ipc_proxy.h"
 #include "connector/communicator/zmq/zmq_communicator.h"
+#include "ipc/ipc_func_wrapper.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
 CommunicatorManager::CommunicatorManager(const ConnectorConfig& config, std::shared_ptr<Coordinator> coordinator)
-    : config_(config), coordinator_(coordinator) {}
+    : config_(config), coordinator_(coordinator), ipc_func_wrapper_(nullptr) {}
 
 CommunicatorManager::~CommunicatorManager() { Shutdown(); }
 bool CommunicatorManager::IsInitialized() const { return initialized_; }
@@ -147,6 +149,15 @@ Status CommunicatorManager::CreateNcclCommunicator() {
       return this->SendCommId(group_key, comm_id);
     };
     communicator->SetSendCommIdCallback(send_comm_id_callback);
+
+    // 如果有IpcFuncWrapper，创建NcclIpcProxy并设置到NcclCommunicator
+    if (ipc_func_wrapper_) {
+      KLLM_LOG_INFO << "IpcFuncWrapper exists, creating NcclIpcProxy";
+      auto nccl_ipc_proxy = std::make_shared<NcclIpcProxy>(ipc_func_wrapper_);
+      communicator->SetNcclIpcProxy(nccl_ipc_proxy);
+      KLLM_LOG_INFO << "NcclIpcProxy created";
+    }
+
     Status status = communicator->Initialize();
     if (!status.OK()) return status;
     {
@@ -172,4 +183,10 @@ void CommunicatorManager::SetNcclCommunicator(std::unique_ptr<NcclCommunicator> 
   enabled_communicator_types_.insert("NCCL");
 }
 #endif
+
+void CommunicatorManager::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ipc_func_wrapper_ = ipc_func_wrapper;
+}
+
 }  // namespace ksana_llm

@@ -13,7 +13,9 @@ target_link_libraries(layer_progress_tracker PUBLIC
 if(WITH_CUDA)
   cpp_test(layer_progress_tracker_test
     SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/layer_progress_tracker_test.cpp
-    DEPS layer_progress_tracker ipc executor)
+         ${PROJECT_SOURCE_DIR}/csrc/executor/nccl_executor_handler_test.cpp
+    DEPS layer_progress_tracker ipc executor runtime device utils distributed connector
+         engine models model_loader cache_manager samplers configure service supervisor)
 endif()
 
 file(GLOB_RECURSE executor_SRCS

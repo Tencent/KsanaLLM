@@ -100,14 +100,15 @@ class Communicator {
    * @param src_dev_id Src Device ID within the node
    * @param dst_dev_id Dst Device ID within the node
    * @param job_id Job ID (Not in use for the time being)
-   * @param buffers Vector of data buffers to send
+   * @param block_ids Vector of block IDs for data buffers
+   * @param offsets Vector of offsets within blocks
    * @param counts Vector of element counts for each buffer
    * @param dtype Data type of elements (may be nullptr)
    * @return Status indicating success or failure
    */
   virtual Status SendGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                           const std::vector<const void*>& buffers, const std::vector<size_t>& counts,
-                           DataType dtype) = 0;
+                           const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                           const std::vector<size_t>& counts, DataType dtype) = 0;
 
   /**
    * @brief Receive a group of data items in a single operation
@@ -116,13 +117,15 @@ class Communicator {
    * @param src_dev_id Src Device ID within the node
    * @param dst_dev_id Dst Device ID within the node
    * @param job_id Job ID (Not in use for the time being)
-   * @param buffers Vector of data buffers to receive into
+   * @param block_ids Vector of block IDs for data buffers
+   * @param offsets Vector of offsets within blocks
    * @param counts Vector of element counts for each buffer
    * @param dtype Data type of elements (may be nullptr)
    * @return Status indicating success or failure
    */
   virtual Status RecvGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                           const std::vector<void*>& buffers, const std::vector<size_t>& counts, DataType dtype) = 0;
+                           const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                           const std::vector<size_t>& counts, DataType dtype) = 0;
 
   virtual bool IsConnectionReady(const std::string& group_key, int dev_id) const = 0;
   /**

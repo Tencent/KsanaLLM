@@ -57,6 +57,13 @@ Connector::Connector(const ConnectorConfig& config, int attn_tensor_para_size, i
 // 启动传输任务处理线程，为兼容性添加
 void Connector::Start() {}
 
+void Connector::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
+  if (comm_manager_) {
+    comm_manager_->SetIpcFuncWrapper(ipc_func_wrapper);
+    KLLM_LOG_INFO << "Connector: IpcFuncWrapper set to CommunicatorManager";
+  }
+}
+
 Status Connector::Initialize(GroupRole group_role, std::shared_ptr<DeviceInfoManager> device_info_manager) {
   if (group_role == GroupRole::NONE) {
     KLLM_LOG_ERROR << "Group role is NONE, cannot initialize connector";
@@ -94,7 +101,8 @@ void Connector::PushTask(const std::shared_ptr<TransferTask>& task) {
       KLLM_LOG_ERROR << "Task address is empty, cannot push task";
     }
     if (task->tensor.shape.empty() && task->dst_ptr) {
-      std::vector<int> tmp_tokens(MAX_TRANSFER_TOKENS, 1);
+      // warm up请求
+      std::vector<int> tmp_tokens = {1, 1};
       std::memcpy(static_cast<int*>(task->dst_ptr), tmp_tokens.data(), sizeof(int32_t) * tmp_tokens.size());
     }
     task->is_completed = true;

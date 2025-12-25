@@ -18,4 +18,5 @@ file(GLOB_RECURSE ipc_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/ipc/functions/*test.cpp
   ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 message(STATUS "ipc_test_SRCS: ${ipc_test_SRCS}")
-cpp_test(ipc_test SRCS ${ipc_test_SRCS} DEPS runtime utils ipc)
+cpp_test(ipc_test SRCS ${ipc_test_SRCS} DEPS ipc runtime device utils executor distributed
+         connector engine models model_loader cache_manager samplers configure service supervisor)

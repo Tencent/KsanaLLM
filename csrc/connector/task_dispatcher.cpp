@@ -490,15 +490,18 @@ bool TaskDispatcher::CheckConnection(const std::string& group_key, int device_id
 
 // 把零散的各个 task中的Tensor 合并为一个Batch 列表整组发送。
 void TaskDispatcher::AddTensorForTask(const std::shared_ptr<TransferTask>& task, const TaskKey& tk,
-                                      std::vector<void*>& tensors, std::vector<size_t>& tensor_sizes,
-                                      std::vector<DataType>& data_types, bool use_dst_ptr) {
+                                      std::vector<int>& block_ids, std::vector<int64_t>& offsets,
+                                      std::vector<size_t>& tensor_sizes, std::vector<DataType>& data_types,
+                                      bool use_dst_ptr) {
   if (use_dst_ptr) {
-    tensors.push_back(task->dst_ptr);
+    block_ids.push_back(task->dst_block_id);
+    offsets.push_back(task->dst_offset);
   } else {
-    tensors.push_back(task->tensor.src_ptr);
+    block_ids.push_back(task->tensor.src_block_id);
+    offsets.push_back(task->tensor.src_offset);
   }
 
-  tensor_sizes.push_back(task->tensor.GetElementNumber() * GetTypeSize(task->tensor.dtype));
+  tensor_sizes.push_back(task->tensor.GetElementNumber());
   data_types.push_back(task->tensor.dtype);
 }
 
@@ -628,16 +631,10 @@ void TaskDispatcher::SendDataToDecodeWithNccl(const std::string& group_key, int 
                                               const std::vector<TaskKey>& group_vec) {
   CUDA_CHECK(cudaSetDevice(src_device_idx));
   size_t task_keys_bytes = group_vec.size() * sizeof(TaskKey);
-  PinnedMemoryBufferBlock* block = buffer_pool_->get_block(src_device_idx);
-  if (!block) {
-    KLLM_LOG_ERROR << "Failed to get buffer block for src_device_idx: " << src_device_idx;
-    return;
-  }
 
-  std::memcpy(block->host_ptr, group_vec.data(), task_keys_bytes);
-
-  // 收集和准备张量数据
-  std::vector<void*> tensors;
+  // 收集和准备张量数据 - 使用block_id和offset
+  std::vector<int> block_ids;
+  std::vector<int64_t> offsets;
   std::vector<size_t> tensor_sizes;
   std::vector<DataType> data_types;
 
@@ -652,22 +649,28 @@ void TaskDispatcher::SendDataToDecodeWithNccl(const std::string& group_key, int 
       continue;  // 跳过未找到的任务
     }
     if (tk.tensor_size > 0) {
-      AddTensorForTask(task, tk, tensors, tensor_sizes, data_types);
+      AddTensorForTask(task, tk, block_ids, offsets, tensor_sizes, data_types, false);
     }
   }
 
-  nccl_communicator_->Send(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0), block->device_ptr,
-                           task_keys_bytes, DataType::TYPE_BYTES);
+  // 发送TaskKey数据：直接使用group_vec.data()通过IPC传输
+  // 数据将在executor端被复制到GPU，执行NCCL发送，然后释放
+  Status send_status =
+      nccl_communicator_->Send(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0),
+                               reinterpret_cast<const void*>(group_vec.data()), task_keys_bytes, DataType::TYPE_BYTES);
 
-  buffer_pool_->put_block(block);
-
-  if (tensors.empty() || tensor_sizes.empty() || data_types.empty()) {
+  if (!send_status.OK()) {
+    KLLM_LOG_ERROR << "Failed to send task_keys with NCCL for group_key: " << group_key
+                   << ", error: " << send_status.GetMessage();
     return;
   }
 
-  std::vector<const void*> const_tensors;
-  for (auto ptr : tensors) const_tensors.push_back(ptr);
-  nccl_communicator_->SendGroup(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0), const_tensors,
+  if (block_ids.empty() || offsets.empty() || tensor_sizes.empty() || data_types.empty()) {
+    return;
+  }
+
+  // SendGroup现在使用block_id和offset
+  nccl_communicator_->SendGroup(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0), block_ids, offsets,
                                 tensor_sizes, data_types[0]);
 
   KLLM_LOG_DEBUG << "Step_8: Prefill task data sent to Decode and task_key[0]= "
@@ -678,26 +681,26 @@ void TaskDispatcher::SendDataToDecodeWithNccl(const std::string& group_key, int 
 void TaskDispatcher::RecvTaskDataWithNccl(const std::string& group_key, int src_device_idx, int dst_device_idx,
                                           size_t count) {
   CUDA_CHECK(cudaSetDevice(src_device_idx));
-  PinnedMemoryBufferBlock* block = buffer_pool_->get_block(src_device_idx);
-  if (!block) {
-    KLLM_LOG_WARNING << "Failed to get buffer block for device_idx: " << src_device_idx;
-    return;
-  }
+
+  // 接收TaskKey数据：临时申请内存，通过IPC接收数据内容
+  // 数据将在executor端从GPU复制到主机内存，然后通过IPC返回
+  size_t task_keys_bytes = count * sizeof(TaskKey);
+  std::vector<uint8_t> task_keys_data(task_keys_bytes);
 
   Status recv_status = nccl_communicator_->Recv(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0),
-                                                block->device_ptr, count * sizeof(TaskKey), DataType::TYPE_BYTES);
+                                                task_keys_data.data(), task_keys_bytes, DataType::TYPE_BYTES);
   if (!recv_status.OK()) {
-    buffer_pool_->put_block(block);
     KLLM_LOG_ERROR << "Failed to receive task_keys with NCCL for group_key: " << group_key
                    << ", src_device_idx: " << src_device_idx << ", error: " << recv_status.GetMessage();
     return;
   }
 
-  std::vector<void*> recv_ptrs;
+  std::vector<int> block_ids;
+  std::vector<int64_t> offsets;
   std::vector<size_t> recv_sizes;
   std::vector<DataType> data_types;
 
-  TaskKey* task_keys = static_cast<TaskKey*>(block->host_ptr);
+  TaskKey* task_keys = reinterpret_cast<TaskKey*>(task_keys_data.data());
 
   for (size_t i = 0; i < count; ++i) {
     const TaskKey& tk = task_keys[i];
@@ -709,15 +712,16 @@ void TaskDispatcher::RecvTaskDataWithNccl(const std::string& group_key, int src_
     }
 
     if (tk.tensor_size > 0) {
-      AddTensorForTask(task, tk, recv_ptrs, recv_sizes, data_types, true);
+      AddTensorForTask(task, tk, block_ids, offsets, recv_sizes, data_types, true);
     } else {
       std::memcpy(task->dst_ptr, &tk.tokens, sizeof(int32_t) * MAX_TRANSFER_TOKENS);
     }
   }
 
-  if (!recv_ptrs.empty()) {
-    nccl_communicator_->RecvGroup(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0), recv_ptrs,
-                                  recv_sizes, data_types[0]);
+  // RecvGroup现在使用block_id和offset
+  if (!block_ids.empty()) {
+    nccl_communicator_->RecvGroup(group_key, src_device_idx, dst_device_idx, static_cast<uint64_t>(0), block_ids,
+                                  offsets, recv_sizes, data_types[0]);
   }
 
   for (size_t i = 0; i < count; ++i) {
@@ -727,7 +731,6 @@ void TaskDispatcher::RecvTaskDataWithNccl(const std::string& group_key, int src_
                    << " nccl send task_keys and tensors cost: "
                    << (ProfileTimer::GetCurrentTimeInUs() - tk.start_time_us);
   }
-  buffer_pool_->put_block(block);
 }
 #endif
 }  // namespace ksana_llm

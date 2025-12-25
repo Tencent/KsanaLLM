@@ -125,6 +125,12 @@ class TransferEngine {
   void SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> queue);
 
   /**
+   * @brief 设置 IPC 函数包装器（用于NCCL IPC通信）
+   * @param ipc_func_wrapper IPC函数包装器
+   */
+  void SetIpcFuncWrapper(std::shared_ptr<class IpcFuncWrapper> ipc_func_wrapper);
+
+  /**
    * @brief 添加传输元数据
    * @param kv_comm_group_key KV通信组键
    * @param request_id 请求ID
@@ -189,6 +195,8 @@ class TransferEngine {
 
   void SetGroupRole(GroupRole group_role) { group_role_ = group_role; }
 
+  GroupRole GetGroupRole() const { return group_role_; }
+
  private:
   /**
    * @brief 处理 layer progress 队列中的消息
@@ -230,6 +238,9 @@ class TransferEngine {
 
   // 传输连接器
   std::shared_ptr<Connector> connector_;
+
+  // IPC函数包装器
+  std::shared_ptr<class IpcFuncWrapper> ipc_func_wrapper_;
 
   // 设备信息管理器
   std::shared_ptr<DeviceInfoManager> device_info_manager_ = std::make_shared<DeviceInfoManager>();

@@ -125,6 +125,14 @@ class CommunicatorManager {
    */
   virtual void SetNcclCommunicator(std::unique_ptr<NcclCommunicator> communicator);
 #endif
+
+  /**
+   * @brief Set IPC function wrapper (for NCCL IPC communication)
+   *
+   * @param ipc_func_wrapper Shared pointer to IPC function wrapper
+   */
+  virtual void SetIpcFuncWrapper(std::shared_ptr<class IpcFuncWrapper> ipc_func_wrapper);
+
   virtual bool IsInitialized() const;
 
  private:
@@ -132,6 +140,8 @@ class CommunicatorManager {
   ConnectorConfig config_;
   /** @brief Single coordinator instance for all communicators */
   std::shared_ptr<Coordinator> coordinator_;
+  /** @brief IPC function wrapper for NCCL IPC communication */
+  std::shared_ptr<class IpcFuncWrapper> ipc_func_wrapper_;
   bool initialized_ = false;  // Flag to indicate if initialized
   bool shutdown_ = false;     // Flag to indicate if shutdown
 

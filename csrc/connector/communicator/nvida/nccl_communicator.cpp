@@ -43,40 +43,43 @@ NcclCommunicator::NcclRankInfo NcclCommunicator::CalcNcclRanks(GroupRole group_r
   return info;
 }
 
-// NCCL设备资源工厂，仅创建NCCL相关资源，确保异常安全
-std::unique_ptr<NcclDeviceResource> NcclCommunicator::CreateNcclDeviceResource(const ConnectorConfig& config,
-                                                                               const ncclUniqueId& comm_id,
-                                                                               int node_rank, int world_size,
-                                                                               int device_count, int dev_id) {
-  auto resource = std::make_unique<NcclDeviceResource>();
-  // 计算全局 world size（两组）
-  const int global_world_size = 2 * world_size;
-  NcclRankInfo ranks = CalcNcclRanks(config.group_role, node_rank, world_size, device_count, dev_id);
-
-  // NCCL communicator 初始化 - 使用单个通信器进行发送和接收
-  cudaStream_t send_stream = nullptr;
-  cudaStream_t recv_stream = nullptr;
-  CUDA_CHECK(cudaStreamCreate(&send_stream));
-  CUDA_CHECK(cudaStreamCreate(&recv_stream));
-
-  ncclComm_t nccl_comm = nullptr;
-
-  // 使用当前节点的rank初始化单个NCCL通信器
-  CUDA_CHECK(cudaSetDevice(dev_id));
-  ncclResult_t result = ncclCommInitRank(&nccl_comm, global_world_size, comm_id, ranks.cur_rank);
-  if (result != ncclSuccess) {
-    KLLM_LOG_ERROR << "Failed to initialize NCCL communicator: " << ncclGetErrorString(result);
+// Initialize NCCL communicators on executors via IPC
+Status NcclCommunicator::InitializeNcclCommsOnExecutors(const std::string& group_key, const ncclUniqueId& comm_id) {
+  if (!nccl_ipc_proxy_) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "NCCL IPC proxy not set");
   }
 
-  // 对于发送和接收都使用同一个通信器
-  resource->send_comm = nccl_comm;
-  resource->recv_comm = nccl_comm;
-  resource->send_stream = send_stream;
-  resource->recv_stream = recv_stream;
-  resource->send_rank = ranks.send_rank;
-  resource->recv_rank = ranks.recv_rank;
+  auto comm_group = GetCommunicatorGroup(group_key);
+  if (!comm_group) {
+    return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
+  }
 
-  return resource;
+  // 计算全局 world size（两组）
+  const int global_world_size = 2 * world_size_;
+
+  // Initialize NCCL communicator on each executor
+  for (int dev_id = 0; dev_id < device_count_; ++dev_id) {
+    NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, dev_id);
+
+    // Store rank information in comm_group
+    comm_group->device_ranks_.push_back(ranks.cur_rank);
+
+    // Initialize NCCL communicator on executor via IPC
+    int executor_id = GetExecutorIdForDevice(dev_id);
+    Status status =
+        nccl_ipc_proxy_->InitializeCommGroup(group_key, comm_id, ranks.cur_rank, global_world_size, executor_id);
+
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "Failed to initialize NCCL communicator on executor " << executor_id << ": "
+                     << status.GetMessage();
+      return status;
+    }
+  }
+
+  comm_group->world_size_ = global_world_size;
+  KLLM_LOG_INFO << "Initialized NCCL communicators for group " << group_key << " on " << device_count_ << " executors";
+
+  return Status();
 }
 
 bool NcclCommunicator::CheckCommGroupAvailable(const std::string& group_key) {
@@ -119,28 +122,6 @@ void NcclCommunicator::CreateNcclCommGroup(const std::string& group_key, const s
   }
 }
 
-Status NcclCommunicator::CreateDeviceResources(const std::string& group_key) {
-  auto comm_group = GetCommunicatorGroup(group_key);
-  if (comm_group == nullptr) {
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
-  }
-
-  comm_group->device_resources_.resize(device_count_);
-  NCCL_CHECK(ncclGroupStart());
-  for (int i = 0; i < device_count_; ++i) {
-    try {
-      cudaSetDevice(i);
-      comm_group->device_resources_[i] =
-          CreateNcclDeviceResource(config_, comm_group->comm_id, node_rank_, world_size_, device_count_, i);
-    } catch (const std::exception& e) {
-      return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR,
-                    std::string("Failed to create NCCL device resource: ") + e.what());
-    }
-  }
-  NCCL_CHECK(ncclGroupEnd());
-
-  return Status();
-}
 
 Status NcclCommunicator::ProcessHeartbeatData(
     const std::unordered_map<std::string, std::string>& comm_group_to_id,
@@ -186,14 +167,16 @@ Status NcclCommunicator::ProcessHeartbeatData(
       CreateNcclCommGroup(group_key, actual_encoded_value);
     }
 
-    // 如果通信组存在但尚未激活，则创建设备资源
+    // 如果通信组存在但尚未激活，则初始化NCCL通信器
     auto it = comm_groups_.find(group_key);
     if (it != comm_groups_.end()) {
       auto& comm_group = it->second;
       if (comm_group && !comm_group->IsActive()) {
-        Status status = CreateDeviceResources(group_key);
+        comm_group->device_count_ = device_count_;
+        Status status = InitializeNcclCommsOnExecutors(group_key, comm_group->comm_id);
         if (!status.OK()) {
-          KLLM_LOG_ERROR << "Failed to create device resources for group " << group_key << ": " << status.GetMessage();
+          KLLM_LOG_ERROR << "Failed to initialize NCCL communicators for group " << group_key << ": "
+                         << status.GetMessage();
           continue;
         }
         KLLM_LOG_INFO << "NCCL communication group " << group_key << " initialized";
@@ -211,7 +194,8 @@ bool NcclCommunicator::IsConnectionReady(const std::string& group_key, int dev_i
   if (it == comm_groups_.end() || !it->second) {
     return false;
   }
-  return it->second->IsDeviceResourceValid(dev_id);
+  // Check if the communication group is active and device is valid
+  return it->second->IsActive() && dev_id >= 0 && dev_id < it->second->device_count_;
 }
 
 // Communicator 接口实现 - 发送数据
@@ -228,222 +212,132 @@ Status NcclCommunicator::Recv(const std::string& group_key, int src_dev_id, int 
 
 // Communicator 接口实现 - 批量发送数据
 Status NcclCommunicator::SendGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                                   const std::vector<const void*>& buffers, const std::vector<size_t>& counts,
-                                   DataType dtype) {
-  return SendGroup(group_key, src_dev_id, dst_dev_id, nullptr, buffers, counts, dtype);
+                                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                                   const std::vector<size_t>& counts, DataType dtype) {
+  return SendGroup(group_key, src_dev_id, dst_dev_id, nullptr, block_ids, offsets, counts, dtype);
 }
 
 // Communicator 接口实现 - 批量接收数据
 Status NcclCommunicator::RecvGroup(const std::string& group_key, int src_dev_id, int dst_dev_id, uint64_t job_id,
-                                   const std::vector<void*>& buffers, const std::vector<size_t>& counts,
-                                   DataType dtype) {
-  return RecvGroup(group_key, src_dev_id, dst_dev_id, nullptr, buffers, counts, dtype);
+                                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                                   const std::vector<size_t>& counts, DataType dtype) {
+  return RecvGroup(group_key, src_dev_id, dst_dev_id, nullptr, block_ids, offsets, counts, dtype);
 }
 
 Status NcclCommunicator::Send(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
                               const void* buf, size_t count, DataType dtype) {
   KLLM_LOG_DEBUG << "[NCCL] Sending data to group_key=" << group_key << ", local_dev_id=" << local_dev_id
-                 << ", peer_dev_id=" << peer_dev_id << ", count=" << count << ", from node_rank=" << node_rank_;
+                 << ", peer_dev_id=" << peer_dev_id << ", count=" << count;
 
-  auto comm_group = NcclCommunicator::GetCommunicatorGroup(group_key);
-  if (comm_group == nullptr || local_dev_id < 0 || local_dev_id >= device_count_ || peer_dev_id < 0 ||
-      peer_dev_id >= device_count_) {
-    KLLM_LOG_ERROR << "[NCCL] Communication group not found: " << group_key;
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
+  if (!nccl_ipc_proxy_) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "NCCL IPC proxy not set");
   }
 
-  auto& resource = comm_group->device_resources_[local_dev_id];
-  if (!resource || !resource->send_comm) {
-    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Send communicator not initialized");
-  }
+  // 将数据内容复制到vector中进行传输
+  // buf指向的是主机内存（engine进程可以访问）
+  std::vector<uint8_t> data(count);
+  std::memcpy(data.data(), buf, count);
 
-  cudaStream_t cur_stream;
-  if (stream == nullptr) {
-    // 如果没有提供流，则使用默认的设备流
-    cur_stream = resource->send_stream;
-  } else {
-    cur_stream = stream;
-  }
-  int recv_rank;
-  if (local_dev_id == peer_dev_id) {
-    recv_rank = resource->recv_rank;
-  } else {
-    recv_rank = comm_group->device_resources_[peer_dev_id]->recv_rank;
-  }
+  // 将整个Send逻辑转发到executor端处理
+  int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  // 执行NCCL发送操作 - 使用peer_rank作为目标
-  ncclDataType_t nccl_dtype;
-  GetNcclDataType(dtype, nccl_dtype);
-  NCCL_CHECK(ncclSend(buf, count, nccl_dtype, recv_rank, resource->send_comm, cur_stream));
-  if (!stream) CUDA_CHECK(cudaStreamSynchronize(cur_stream));
+  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
+  // peer_dev_id参数在这里实际上没有使用，因为点对点通信是基于相同设备ID的
+  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
+  int peer_rank = ranks.peer_rank;  // 使用peer_rank字段，它指向对方组中对应的rank
 
-  return Status();
+  KLLM_LOG_DEBUG << "[NCCL] Send: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
+
+  return nccl_ipc_proxy_->Send(group_key, peer_rank, data, dtype, executor_id);
 }
 
 Status NcclCommunicator::Recv(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
                               void* buf, size_t count, DataType dtype) {
   KLLM_LOG_DEBUG << "[NCCL] Receiving data from group_key=" << group_key << ", local_dev_id=" << local_dev_id
-                 << ", peer_dev_id=" << peer_dev_id << ", count=" << count << ", to node_rank=" << node_rank_;
-  auto comm_group = NcclCommunicator::GetCommunicatorGroup(group_key);
-  if (comm_group == nullptr || local_dev_id < 0 || local_dev_id >= device_count_ || peer_dev_id < 0 ||
-      peer_dev_id >= device_count_) {
-    KLLM_LOG_ERROR << "[NCCL] Communication group not found: " << group_key;
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
+                 << ", peer_dev_id=" << peer_dev_id << ", count=" << count;
+
+  if (!nccl_ipc_proxy_) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "NCCL IPC proxy not set");
   }
 
-  auto& resource = comm_group->device_resources_[local_dev_id];
-  if (!resource || !resource->recv_comm) {
-    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Recv communicator not initialized");
+  // 将整个Recv逻辑转发到executor端处理
+  int executor_id = GetExecutorIdForDevice(local_dev_id);
+
+  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
+  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
+  int peer_rank = ranks.peer_rank;  // 使用peer_rank字段，它指向对方组中对应的rank
+
+  KLLM_LOG_DEBUG << "[NCCL] Recv: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
+
+  std::vector<uint8_t> data;
+  Status status = nccl_ipc_proxy_->Recv(group_key, peer_rank, count, dtype, executor_id, data);
+
+  if (status.OK() && !data.empty()) {
+    // 将接收到的数据复制到buf指向的主机内存
+    std::memcpy(buf, data.data(), std::min(count, data.size()));
   }
 
-  cudaStream_t cur_stream;
-  if (stream == nullptr) {
-    // 如果没有提供流，则使用默认的设备流
-    cur_stream = resource->recv_stream;
-  } else {
-    cur_stream = stream;
-  }
-  int send_rank;
-  if (local_dev_id == peer_dev_id) {
-    send_rank = resource->send_rank;
-  } else {
-    send_rank = comm_group->device_resources_[peer_dev_id]->send_rank;
-  }
-
-  ncclDataType_t nccl_dtype;
-  GetNcclDataType(dtype, nccl_dtype);
-  NCCL_CHECK(ncclRecv(buf, count, nccl_dtype, send_rank, resource->recv_comm, cur_stream));
-
-  if (!stream) CUDA_CHECK(cudaStreamSynchronize(cur_stream));
-
-  return Status();
+  return status;
 }
 
 Status NcclCommunicator::SendGroup(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
-                                   const std::vector<const void*>& buffers, const std::vector<size_t>& counts,
-                                   DataType dtype) {
+                                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                                   const std::vector<size_t>& counts, DataType dtype) {
   KLLM_LOG_DEBUG << "[NCCL] SendGroup starting for group_key=" << group_key << ", local_dev_id=" << local_dev_id
-                 << ", peer_dev_id=" << peer_dev_id << ", buffer_count=" << buffers.size()
-                 << ", from node_rank=" << node_rank_;
-  if (buffers.empty()) {
+                 << ", peer_dev_id=" << peer_dev_id << ", buffer_count=" << block_ids.size();
+
+  if (block_ids.empty()) {
     return Status();  // 无数据需要发送，直接返回成功
   }
-  // 检查输入参数
-  if (buffers.size() != counts.size()) {
-    KLLM_LOG_ERROR << "[NCCL] SendGroup parameter mismatch: buffers size " << buffers.size() << " != counts size "
-                   << counts.size();
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Buffers and counts vectors must have the same size");
+
+  if (block_ids.size() != offsets.size() || block_ids.size() != counts.size()) {
+    KLLM_LOG_ERROR << "[NCCL] SendGroup parameter mismatch: block_ids size " << block_ids.size() << ", offsets size "
+                   << offsets.size() << ", counts size " << counts.size();
+    return Status(RetCode::RET_INVALID_ARGUMENT, "block_ids, offsets and counts vectors must have the same size");
   }
 
-  // 获取通信组
-  auto comm_group = NcclCommunicator::GetCommunicatorGroup(group_key);
-  if (comm_group == nullptr || local_dev_id < 0 || local_dev_id >= device_count_ || peer_dev_id < 0 ||
-      peer_dev_id >= device_count_) {
-    KLLM_LOG_ERROR << "[NCCL] Communication group not found: " << group_key;
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
+  if (!nccl_ipc_proxy_) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "NCCL IPC proxy not set");
   }
 
-  auto& resource = comm_group->device_resources_[local_dev_id];
-  if (!resource || !resource->send_comm) {
-    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Send communicator not initialized for SendGroup");
-  }
+  // 将整个SendGroup逻辑转发到executor端处理
+  int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  cudaStream_t cur_stream;
-  if (stream == nullptr) {
-    // 如果没有提供流，则使用默认的设备流
-    cur_stream = resource->send_stream;
-  } else {
-    cur_stream = stream;
-  }
-  int recv_rank;
-  if (local_dev_id == peer_dev_id) {
-    recv_rank = resource->recv_rank;
-  } else {
-    recv_rank = comm_group->device_resources_[peer_dev_id]->recv_rank;
-  }
+  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
+  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
+  int peer_rank = ranks.peer_rank;
 
-  ncclDataType_t nccl_dtype;
-  GetNcclDataType(dtype, nccl_dtype);
+  KLLM_LOG_DEBUG << "[NCCL] SendGroup: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
 
-  // 使用ncclGroupStart/End优化多次通信操作
-  KLLM_LOG_DEBUG << "[NCCL] Starting ncclGroupStart for SendGroup to peer_rank=" << recv_rank;
-
-  NCCL_CHECK(ncclGroupStart());
-  // 批量发送所有缓冲区
-  size_t total_elements = 0;
-  for (size_t i = 0; i < buffers.size(); ++i) {
-    NCCL_CHECK(ncclSend(buffers[i], counts[i], nccl_dtype, recv_rank, resource->send_comm, cur_stream));
-    total_elements += counts[i];
-  }
-
-  // 结束组操作
-  NCCL_CHECK(ncclGroupEnd());
-  KLLM_LOG_DEBUG << "[NCCL] Completed ncclGroupEnd for SendGroup, waiting for stream synchronize";
-
-  if (!stream) CUDA_CHECK(cudaStreamSynchronize(cur_stream));
-
-  return Status();
+  return nccl_ipc_proxy_->SendGroup(group_key, peer_rank, block_ids, offsets, counts, dtype, executor_id);
 }
 
 Status NcclCommunicator::RecvGroup(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
-                                   const std::vector<void*>& buffers, const std::vector<size_t>& counts,
-                                   DataType dtype) {
+                                   const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
+                                   const std::vector<size_t>& counts, DataType dtype) {
   KLLM_LOG_DEBUG << "[NCCL] RecvGroup starting for group_key=" << group_key << ", local_dev_id=" << local_dev_id
-                 << ", peer_dev_id=" << peer_dev_id << ", buffer_count=" << buffers.size()
-                 << ", to node_rank=" << node_rank_;
+                 << ", peer_dev_id=" << peer_dev_id << ", buffer_count=" << block_ids.size();
 
-  // 检查输入参数
-  if (buffers.size() != counts.size()) {
-    KLLM_LOG_ERROR << "[NCCL] RecvGroup parameter mismatch: buffers size " << buffers.size() << " != counts size "
-                   << counts.size();
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Buffers and counts vectors must have the same size");
+  if (block_ids.size() != offsets.size() || block_ids.size() != counts.size()) {
+    KLLM_LOG_ERROR << "[NCCL] RecvGroup parameter mismatch: block_ids size " << block_ids.size() << ", offsets size "
+                   << offsets.size() << ", counts size " << counts.size();
+    return Status(RetCode::RET_INVALID_ARGUMENT, "block_ids, offsets and counts vectors must have the same size");
   }
 
-  auto comm_group = NcclCommunicator::GetCommunicatorGroup(group_key);
-  if (comm_group == nullptr || local_dev_id < 0 || local_dev_id >= device_count_ || peer_dev_id < 0 ||
-      peer_dev_id >= device_count_) {
-    KLLM_LOG_ERROR << "[NCCL] Communication group not found: " << group_key;
-    return Status(RetCode::RET_INVALID_ARGUMENT, "Communication group not found: " + group_key);
+  if (!nccl_ipc_proxy_) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "NCCL IPC proxy not set");
   }
 
-  auto& resource = comm_group->device_resources_[local_dev_id];
-  if (!resource || !resource->recv_comm) {
-    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Recv communicator not initialized for RecvGroup");
-  }
+  // 将整个RecvGroup逻辑转发到executor端处理
+  int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  cudaStream_t cur_stream;
-  if (stream == nullptr) {
-    // 如果没有提供流，则使用默认的设备流
-    cur_stream = resource->recv_stream;
-  } else {
-    cur_stream = stream;
-  }
-  int send_rank;
-  if (local_dev_id == peer_dev_id) {
-    send_rank = resource->send_rank;
-  } else {
-    send_rank = comm_group->device_resources_[peer_dev_id]->send_rank;
-  }
+  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
+  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
+  int peer_rank = ranks.peer_rank;
 
-  ncclDataType_t nccl_dtype;
-  GetNcclDataType(dtype, nccl_dtype);
-  // 使用ncclGroupStart/End优化多次通信操作
-  KLLM_LOG_DEBUG << "[NCCL] Starting ncclGroupStart for RecvGroup from peer_rank=" << send_rank;
+  KLLM_LOG_DEBUG << "[NCCL] RecvGroup: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
 
-  NCCL_CHECK(ncclGroupStart());
-  // 批量接收所有缓冲区
-  size_t total_elements = 0;
-  for (size_t i = 0; i < buffers.size(); ++i) {
-    NCCL_CHECK(ncclRecv(buffers[i], counts[i], nccl_dtype, send_rank, resource->recv_comm, cur_stream));
-    total_elements += counts[i];
-  }
-  NCCL_CHECK(ncclGroupEnd());
-  KLLM_LOG_DEBUG << "[NCCL] Completed ncclGroupEnd for RecvGroup, waiting for stream synchronize";
-
-  // 确保组通信操作完成
-  if (!stream) CUDA_CHECK(cudaStreamSynchronize(cur_stream));
-
-  return Status();
+  return nccl_ipc_proxy_->RecvGroup(group_key, peer_rank, block_ids, offsets, counts, dtype, executor_id);
 }
 
 // 获取通信组指针（只读，不转移所有权）
