@@ -25,6 +25,7 @@ class BatchSchedulerTest : public testing::Test {
     enable_async_ = false;
     waiting_timeout_in_ms_ = 600000;
     enable_swap_ = true;
+    max_pp_batch_num_ = 1;
   }
 
   void CommonSetUp(int dp_num = 1, int tp_num = 4, int ep_world_size = 1) {
@@ -106,6 +107,7 @@ class BatchSchedulerTest : public testing::Test {
     batch_scheduler_config_.launch_block_threshold = 4.0;
     batch_scheduler_config_.split_fuse_token_num = split_fuse_token_num_;
     batch_scheduler_config_.enable_async = enable_async_;
+    batch_scheduler_config_.max_pp_batch_num = max_pp_batch_num_;
 
     cache_manager_config.block_token_num = block_manager_config_.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
@@ -135,6 +137,7 @@ class BatchSchedulerTest : public testing::Test {
   bool enable_async_;
   size_t waiting_timeout_in_ms_;
   bool enable_swap_ = true;
+  size_t max_pp_batch_num_;
 };
 
 }  // namespace ksana_llm

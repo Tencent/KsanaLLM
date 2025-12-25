@@ -164,6 +164,8 @@ class ScheduleOutputPool {
 };
 
 struct GenerationOutputGroup {
+  size_t multi_batch_id = DEFAULT_MULTI_BATCH_ID;
+
   std::vector<std::vector<std::shared_ptr<InferRequest>>> reqs;
 
   void Reset() { reqs.clear(); }

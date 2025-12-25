@@ -276,9 +276,8 @@ class ParallelTester {
     // Wait for request enqueue
     std::this_thread::sleep_for(std::chrono::microseconds(1));
     // schedule and generate tokens
-    size_t multi_batch_idx = 0;
     while (true) {
-      std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult(multi_batch_idx);
+      std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult();
       if (!schedule_result) {
         // Only happen during stopping
         break;
@@ -293,7 +292,7 @@ class ParallelTester {
       env_simulator_->RunAStep(scheduled_reqs);
       batch_scheduler_->Unlock();
 
-      schedule_processor_->UpdateWithGenerationResult(multi_batch_idx, schedule_result->generation_output_group);
+      schedule_processor_->UpdateWithGenerationResult(schedule_result->generation_output_group);
       if (client_simulator.IsAllRequestStopped()) {
         KLLM_LOG_INFO << "All requests eos generated";
         break;

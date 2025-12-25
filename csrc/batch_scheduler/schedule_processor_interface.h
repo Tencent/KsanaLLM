@@ -26,9 +26,9 @@ class ScheduleProcessorInterface {
 
   virtual Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>> &infer_request_group) = 0;
 
-  virtual std::shared_ptr<ScheduleResult> GetNextScheduleResult(size_t multi_batch_id) = 0;
+  virtual std::shared_ptr<ScheduleResult> GetNextScheduleResult() = 0;
 
-  virtual void UpdateWithGenerationResult(size_t multi_batch_id, const GenerationOutputGroup &generation_output) = 0;
+  virtual void UpdateWithGenerationResult(const GenerationOutputGroup &generation_output) = 0;
 
   virtual void Start() = 0;
   virtual void Stop() = 0;

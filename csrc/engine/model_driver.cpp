@@ -243,7 +243,7 @@ Status ModelDriver::HandleRequestRecv() {
 Status ModelDriver::HandleSchedule() {
   while (!terminated_.load()) {
     // The scheduler should be blocked if no requests.
-    std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult(0);
+    std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult();
     std::shared_ptr<ScheduleOutput> schedule_output = schedule_result->schedule_output;
     if (!schedule_output) {
       KLLM_LOG_INFO << "HandleSchedule stopped.";
@@ -252,6 +252,7 @@ Status ModelDriver::HandleSchedule() {
 
     // Force to 0 now.
     schedule_output->multi_batch_id = 0;
+
 
     if (schedule_output) {
       {
@@ -329,7 +330,7 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
     KLLM_LOG_DEBUG << "UpdateSamplingOutput: sent tokens for " << reqs_transfer_tokens.size() << " requests";
   }
 
-  schedule_processor_->UpdateWithGenerationResult(schedule_id, schedule_result->generation_output_group);
+  schedule_processor_->UpdateWithGenerationResult(schedule_result->generation_output_group);
   schedule_result_map_.erase(it);
 }
 

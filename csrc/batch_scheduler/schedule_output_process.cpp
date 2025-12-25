@@ -12,7 +12,7 @@ void MergeScheduleOutputGroupRunningRequests(std::shared_ptr<ScheduleOutputGroup
     return;
   }
 
-  merged_schedule_output.multi_batch_id = schedule_output_group->schedule_id;
+  merged_schedule_output.schedule_id = schedule_output_group->schedule_id;
 
   size_t running_reqs_reserve_size = 0;
   size_t worker_running_reqs_reserve_size = 0;

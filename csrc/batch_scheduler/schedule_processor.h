@@ -13,7 +13,7 @@ namespace ksana_llm {
 class ScheduleProcessor : public ScheduleProcessorInterface {
  public:
   explicit ScheduleProcessor(const bool enable_async, const size_t max_pp_batch_num = 1)
-      : enable_async_(enable_async), max_pp_batch_num_(max_pp_batch_num), sched_result_queue_(max_pp_batch_num) {}
+      : enable_async_(enable_async), max_pp_batch_num_(max_pp_batch_num) {}
   ~ScheduleProcessor() override = default;
 
   void Initialize(std::shared_ptr<BatchSchedulerInterface> batch_scheduler) override;
@@ -21,15 +21,19 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>>& infer_request_group) override;
 
   // The sync mode: call Schedule directly -> check for running requests -> wait or process data
-  std::shared_ptr<ScheduleResult> GetNextScheduleResult(size_t multi_batch_id) override;
+  std::shared_ptr<ScheduleResult> GetNextScheduleResult() override;
 
-  void UpdateWithGenerationResult(size_t multi_batch_id, const GenerationOutputGroup& generation_output) override;
+  void UpdateWithGenerationResult(const GenerationOutputGroup& generation_output) override;
 
   void Start() override;
   void Stop() override;
 
  protected:
   void AsyncScheduleThread(size_t multi_batch_id);
+  void SyncScheduleThread(size_t multi_batch_id);
+
+  std::shared_ptr<ScheduleResult> GetScheduleResultInSync(size_t multi_batch_id);
+
   std::shared_ptr<ScheduleResult> Schedule(size_t multi_batch_id);
 
   // Internal helper method: processes data for next forwarding.
@@ -40,14 +44,18 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
 
   const bool enable_async_;
   const size_t max_pp_batch_num_;
-  std::mutex sync_schedule_mutex_;
+  std::vector<std::thread> sched_threads_;
+  BlockingQueue<std::shared_ptr<ScheduleResult>> sched_result_queue_;
 
-  // To guard planning results.
-  std::mutex planning_result_mutex_;
-  std::condition_variable planning_result_cv_;
-  std::vector<std::thread> async_sched_threads_;
+  // To guard whether ready to produce next schedule result.
+  std::mutex schedule_guard_;
+  std::condition_variable schedule_guard_cv_;
+
+  // To guard schedule results for sync mode.
+  std::vector<bool> sync_generating_finished_;
+
+  // To cache planning results for async mode.
   std::vector<std::shared_ptr<ScheduleResult>> planning_sched_results_;
-  std::vector<BlockingQueue<std::shared_ptr<ScheduleResult>>> sched_result_queue_;
 };
 
 }  // namespace ksana_llm

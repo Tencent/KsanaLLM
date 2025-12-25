@@ -80,9 +80,9 @@ TEST_F(BatchSchedulerTest, SwapOutInTriggeredPressTest) {
   int request_num = 10;
   int client_num = 10;
   int min_expect_output_num = 1;
-  int max_expect_output_num = 200;
-  int min_input_num = 150;
-  int max_input_num = 200;
+  int max_expect_output_num = 50;
+  int min_input_num = 230;
+  int max_input_num = 300;
   std::vector<ParallelTester::RequestInfo> req_list;
   tester.GenerateRequests(request_num, min_expect_output_num, max_expect_output_num, min_input_num, max_input_num,
                           req_list);
@@ -195,6 +195,21 @@ TEST_F(BatchSchedulerTest, AsyncFixPrefixCacheRecomputeTriggeredTest) {
   enable_async_ = true;
   enable_prefix_cache_ = true;
   enable_swap_ = false;
+  FixPrefixCacheBlockLimitTriggeredTest();
+}
+
+TEST_F(BatchSchedulerTest, MultiBatchFixPrefixCacheRecomputeTriggeredTest) {
+  enable_prefix_cache_ = true;
+  enable_swap_ = false;
+  max_pp_batch_num_ = 2;
+  FixPrefixCacheBlockLimitTriggeredTest();
+}
+
+TEST_F(BatchSchedulerTest, MultiBatchAsyncFixPrefixCacheRecomputeTriggeredTest) {
+  enable_async_ = true;
+  enable_prefix_cache_ = true;
+  enable_swap_ = false;
+  max_pp_batch_num_ = 2;
   FixPrefixCacheBlockLimitTriggeredTest();
 }
 
