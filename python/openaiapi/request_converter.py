@@ -13,10 +13,12 @@ from pydantic import BaseModel
 import orjson
 from openaiapi.openai_protocol import (
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest,
-    ChatMessage, ChatCompletionResponse, ChatCompletionResponseChoice,
-    ChatCompletionStreamResponse, ChatCompletionResponseStreamChoice, DeltaMessage,
+    ChatMessage, ChatCompletionResponse,
+    ChatCompletionResponseChoice, ChatCompletionStreamResponse,
+    ChatCompletionResponseStreamChoice, DeltaMessage,
     CompletionResponse, CompletionResponseChoice, CompletionLogProbs,
     CompletionStreamResponse, CompletionResponseStreamChoice,
+    ChatCompletionToolsParam, ChatCompletionNamedToolChoiceParam,
     EmbeddingResponse, EmbeddingResponseData,
     UsageInfo,
     ChoiceLogprobs, ChatCompletionTokenLogprob, TopLogprob
@@ -59,13 +61,11 @@ class RequestConverter:
     
     def convert_chat_completion(
         self,
-        request: ChatCompletionRequest,
-        messages_to_prompt_func: Optional[Callable[[List[ChatMessage]], str]] = None
+        request: ChatCompletionRequest
     ) -> Dict[str, Any]:
         return self._convert_base_request(
             request,
-            api_type="chat",
-            messages_to_prompt_func=messages_to_prompt_func
+            api_type="chat"
         )
     
     def convert_completion(
@@ -101,8 +101,7 @@ class RequestConverter:
     def convert_to_ksana_format(
         self,
         request_dict: Dict[str, Any],
-        api_type: str,
-        messages_to_prompt_func: Optional[Callable] = None
+        api_type: str
     ) -> Dict[str, Any]:
         """
         通用转换方法 - 兼容旧接口
@@ -110,12 +109,11 @@ class RequestConverter:
         Args:
             request_dict: 请求字典
             api_type: API类型 ("chat", "completion", "embedding")
-            messages_to_prompt_func: 消息转换函数
         """
         # Create Temporary Request Object
         if api_type == "chat":
             request = ChatCompletionRequest(**request_dict)
-            return self.convert_chat_completion(request, messages_to_prompt_func)
+            return self.convert_chat_completion(request)
         elif api_type == "completion":
             request = CompletionRequest(**request_dict)
             return self.convert_completion(request)
@@ -128,8 +126,7 @@ class RequestConverter:
     def _convert_base_request(
         self,
         request: Union[ChatCompletionRequest, CompletionRequest, EmbeddingRequest],
-        api_type: str,
-        messages_to_prompt_func: Optional[Callable] = None
+        api_type: str
     ) -> Dict[str, Any]:
         """
         基础请求转换逻辑
@@ -137,7 +134,6 @@ class RequestConverter:
         Args:
             request: OpenAI格式的请求对象
             api_type: API类型
-            messages_to_prompt_func: 消息转换函数（仅用于chat API）
         """
 
         ksana_request = {
@@ -146,7 +142,7 @@ class RequestConverter:
         }
 
         if api_type == "chat":
-            self._handle_chat_input(request, ksana_request, messages_to_prompt_func)
+            self._handle_chat_input(request, ksana_request)
         elif api_type == "completion":
             self._handle_completion_input(request, ksana_request)
         elif api_type == "embedding":
@@ -157,7 +153,7 @@ class RequestConverter:
         
         # 处理扩展参数
         self._handle_extended_params(request, ksana_request)
-        
+
         return ksana_request
     
     def _build_sampling_config(
@@ -206,7 +202,7 @@ class RequestConverter:
             config["logprobs"] = logprobs
         else:
             config["logprobs"] = self.config.default_logprobs
-                
+
         ignore_eos = getattr(request, 'ignore_eos', None)
         config["ignore_eos"] = ignore_eos if ignore_eos is not None else self.config.default_ignore_eos
         
@@ -230,6 +226,7 @@ class RequestConverter:
         if config["num_return_sequences"] > config["num_beams"]:
             config["num_return_sequences"] = config["num_beams"]
 
+        json_tool = self._get_guided_json_from_tool(request)
         # handle response_format
         # Notice: If response_format is not Null, enable_structured_output is always True
         if hasattr(request, 'response_format') and request.response_format:
@@ -240,41 +237,97 @@ class RequestConverter:
                 config["json_schema"] = self.convert_json_schema2str(schema_)
             elif(request.response_format.type == "json_object"):
                 config["json_schema"] = '{"type": "object"}'
+        elif json_tool is not None:
+            config["enable_structured_output"] = True
+            config["json_schema"] = self.convert_json_schema2str(json_tool)
+
         if hasattr(request, 'enable_structured_output') and request.enable_structured_output:
             config["enable_structured_output"] = request.enable_structured_output
         return config
-    
+
+    def _get_guided_json_from_tool(
+            self, request) -> Optional[Union[str, dict, BaseModel]]:
+        # user has chosen to not use any tool
+        if request.tool_choice == "none" or request.tools is None:
+            return None
+
+        # user has chosen to use a named tool
+        if type(request.tool_choice) is ChatCompletionNamedToolChoiceParam:
+            tool_name = request.tool_choice.function.name
+            tools = {tool.function.name: tool.function for tool in request.tools}
+            if tool_name not in tools:
+                raise ValueError(
+                    f"Tool '{tool_name}' has not been passed in `tools`.")
+            tool = tools[tool_name]
+            return tool.parameters
+
+        if request.tool_choice == "required":
+            # Pydantic schema generation cannot be used since the JSON schema
+            # has to be constructed for a specific instantiation of a tool list
+            # so that parameters of a function are correctly generated
+            # based on the chosen function name
+            def get_tool_schema(tool: ChatCompletionToolsParam) -> dict:
+                return {
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "enum": [tool.function.name]
+                        },
+                        # parameters are always generated as '{}' in the final
+                        # output if they are missing from the request
+                        # (i.e. are None or '{}') so the schema is
+                        # updated to produce an empty object in that case
+                        "parameters": tool.function.parameters
+                        if tool.function.parameters else {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    "required": ["name", "parameters"]
+                }
+
+            def get_tool_schema_defs(
+                    tools: list[ChatCompletionToolsParam]) -> dict:
+                all_defs = dict[str, dict[str, Any]]()
+                for tool in tools:
+                    if tool.function.parameters is None:
+                        continue
+                    defs = tool.function.parameters.pop("$defs", {})
+                    for def_name, def_schema in defs.items():
+                        if def_name in all_defs and all_defs[
+                                def_name] != def_schema:
+                            raise ValueError(
+                                f"Tool definition '{def_name}' has "
+                                "multiple schemas, which is not "
+                                "supported.")
+                        else:
+                            all_defs[def_name] = def_schema
+                return all_defs
+
+            json_schema = {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "anyOf": [get_tool_schema(tool) for tool in request.tools]
+                }
+            }
+            json_schema_defs = get_tool_schema_defs(request.tools)
+            if json_schema_defs:
+                json_schema["$defs"] = json_schema_defs
+            return json_schema
+
+        return None
+
     def _handle_chat_input(
         self,
         request: ChatCompletionRequest,
-        ksana_request: Dict[str, Any],
-        messages_to_prompt_func: Optional[Callable]
+        ksana_request: Dict[str, Any]
     ):
         # Use input_tokens as the primary input if available
         if hasattr(request, 'input_tokens') and request.input_tokens:
             ksana_request["input_tokens"] = request.input_tokens
-        elif messages_to_prompt_func and request.messages:
-            prompt = messages_to_prompt_func(request.messages)
-            ksana_request["prompt"] = prompt
-        else:
-            messages_text = []
-            for msg in request.messages:
-                role_text = f"{msg.role.capitalize()}: {msg.content or ''}"
-                messages_text.append(role_text)
-            messages_text.append("Assistant:")
-            ksana_request["prompt"] = "\n".join(messages_text)
-        
-        if hasattr(request, 'tools') and request.tools:
-            ksana_request["tools"] = [tool.model_dump() for tool in request.tools]
-            
-            if hasattr(request, 'tool_choice') and request.tool_choice is not None:
-                ksana_request["tool_choice"] = request.tool_choice
-            elif hasattr(self.config, 'enable_auto_tool_choice') and self.config.enable_auto_tool_choice:
-                # 如果启用了auto_tool_choice，默认为"auto"
-                ksana_request["tool_choice"] = "auto"
-            else:
-                # 否则默认为"auto"（当有工具时，应该默认为auto而不是none）
-                ksana_request["tool_choice"] = "auto"
+
         
     def _handle_completion_input(
         self,
@@ -340,7 +393,7 @@ class RequestConverter:
         
         if hasattr(request, 'logit_bias') and request.logit_bias:
             ksana_request["sampling_config"]["logit_bias"] = request.logit_bias
-        
+
         # 处理KsanaLLM特定的扩展参数
         extended_params = [
             'structured_output_regex', 'model_type', 'use_chat_template',
@@ -356,11 +409,11 @@ class RequestConverter:
                         ksana_request["sampling_config"][param] = value
                     else:
                         ksana_request[param] = value
-        
+
         # handle Extra Fields
         if hasattr(request, '__pydantic_extra__') and request.__pydantic_extra__:
             self._handle_extra_fields(request.__pydantic_extra__, ksana_request)
-    
+
     def _handle_extra_fields(
         self,
         extra_fields: Dict[str, Any],
@@ -387,6 +440,7 @@ class RequestConverter:
             'model_type': (None, 'model_type'),
             'use_chat_template': (None, 'use_chat_template'),
             'input_tokens': (None, 'input_tokens'),
+            'debug_mode': (None, 'debug_mode'),
             
             'do_sample': ('sampling_config', 'do_sample'),
             'max_tokens': ('sampling_config', 'max_new_tokens'),
@@ -453,30 +507,34 @@ class RequestConverter:
             # 处理第一个批次的结果
             if not isinstance(ksana_logprobs, list) or len(ksana_logprobs) == 0:
                 return None
-                
-            batch_logprobs = ksana_logprobs[0]
+
+            batch_logprobs = ksana_logprobs[0][-len(token_ids):]
+
             if not isinstance(batch_logprobs, list):
                 return None
-            
+
             # 如果提供了实际生成的token_ids，使用它们；否则使用第一个候选
             for position_idx, position_logprobs in enumerate(batch_logprobs):
                 if not isinstance(position_logprobs, list) or len(position_logprobs) == 0:
                     continue
-                
+
                 # 确定当前位置的token和logprob
                 if token_ids and position_idx < len(token_ids):
                     # 使用实际生成的token
                     current_token_id = token_ids[position_idx]
-                    current_logprob = -9999.0
+                    _, current_logprob = position_logprobs[0]
                     # 在候选中查找对应的logprob
-                    for tid, lp in position_logprobs:
-                        if tid == current_token_id:
-                            current_logprob = lp
+                    for i, (top_idx, top_logprobs) in enumerate(position_logprobs):
+                        if top_idx == current_token_id:
+                            # TODO(winminkong): 为确保输出一致, C++端直接修改logprob的计算方式
+                            # 将找到的元组移动到列表第一个位置,确保输出的顺序跟实际生成的token一致
+                            position_logprobs.insert(0, position_logprobs.pop(i))
+                            current_logprob = top_logprobs
                             break
                 else:
                     # 使用第一个候选
                     current_token_id, current_logprob = position_logprobs[0]
-                
+
                 # 解码token为文本
                 token_text = self._decode_token(current_token_id)
                 
@@ -484,11 +542,11 @@ class RequestConverter:
                 top_logprobs_list = []
                 if num_output_top_logprobs > 0:
                     # 取前N个候选
-                    for tid, lp in position_logprobs[:num_output_top_logprobs]:
-                        candidate_text = self._decode_token(tid)
+                    for top_idx, top_logprobs in position_logprobs[:num_output_top_logprobs]:
+                        candidate_text = self._decode_token(top_idx)
                         top_logprobs_list.append(TopLogprob(
                             token=candidate_text,
-                            logprob=float(lp),
+                            logprob=float(top_logprobs),
                             bytes=list(candidate_text.encode("utf-8", errors="replace"))
                         ))
                 
@@ -499,7 +557,6 @@ class RequestConverter:
                     bytes=list(token_text.encode("utf-8", errors="replace")),
                     top_logprobs=top_logprobs_list
                 ))
-            
             return ChoiceLogprobs(content=content_list) if content_list else None
             
         except (IndexError, TypeError, ValueError, AttributeError) as e:
@@ -509,7 +566,7 @@ class RequestConverter:
     
     def _decode_token(self, token_id: int) -> str:
         try:
-            if self.tokenizer:
+            if self.tokenizer is not None:
                 return self.tokenizer.decode([token_id])
             else:
                 return f"<token_{token_id}>"
@@ -693,26 +750,40 @@ class RequestConverter:
         self,
         request_id: str,
         model_name: str,
+        #  content 是本条消息的内容
         content: Optional[str] = None,
+        #  role是本条消息的角色
         role: Optional[str] = None,
+        #  finish_reason是请求完成的原因
         finish_reason: Optional[str] = None,
         logprobs: Optional[Any] = None,
         usage: Optional[UsageInfo] = None,
-        choice_index: int = 0
+        choice_index: int = 0,
+        #  delta_message是构建完成的增量消息
+        delta_message: Optional[DeltaMessage] = None,
+        #  当前输出的 Token 数，用于 logprobs 的构建
+        current_output_token: Optional[List[int]] = None,
+        #  logprobs 中 top logprobs 的数量
+        num_output_top_logprobs: Optional[int] = None,
     ) -> str:
         """格式化Chat Completion流式响应块"""
         
         try:
-            delta = DeltaMessage()
-            if role:
-                delta.role = role
-                delta.content = ""
-            elif content is not None:
-                delta.content = content
+            if delta_message is not None:
+                delta = delta_message
+            else:
+                delta = DeltaMessage()
+                if role:
+                    delta.role = role
+                if content is not None:
+                    delta.content = content
             
             formatted_logprobs = None
             if logprobs is not None:
-                formatted_logprobs = self._convert_ksana_logprobs_to_openai(logprobs)
+                formatted_logprobs = self._convert_ksana_logprobs_to_openai(
+                    logprobs,
+                    current_output_token,
+                    num_output_top_logprobs)
             
             # 构建choice
             choice = ChatCompletionResponseStreamChoice(

@@ -23,6 +23,7 @@ from pydantic import Field
 from starlette.datastructures import Headers
 
 from openaiapi.request_converter import RequestConverter
+from openaiapi.encoding_dsv32 import encode_messages
 
 from openaiapi.openai_protocol import (
     ErrorResponse, UsageInfo, 
@@ -49,6 +50,7 @@ from openaiapi.transformers_utils.chat_utils import (AnyTokenizer, MistralTokeni
                                                      resolve_chat_template_content_format)
 from utilize.logger import get_logger
 logger = get_logger(__name__)
+DEFAULT_MAX_MODEL_LEN = 32768
 
 
 def make_async(func, executor=None):
@@ -70,7 +72,7 @@ class OpenAIConfig:
     default_model_name: str = "ksana-llm"
     default_temperature: float = 1.0
     default_do_sample: bool = False
-    default_top_k: int = 0
+    default_top_k: int = 1
     default_top_p: float = 1.0
     default_num_beams: int = 1
     default_num_return_sequences: int = 1
@@ -133,14 +135,13 @@ class KsanaOpenAIServing:
         self.llm_server = llm_server
         self.config = config or OpenAIConfig()
         
-        self.max_model_len = self._get_max_model_len()
-        
         self._models = None
         self._models_initialized = False
         
         self.request_logger = request_logger
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         
+        self.tokenizer = self._initialize_tokenizer()
         self._tokenizer_executor = ThreadPoolExecutor(max_workers=1)
         
         # 异步 tokenization 方法
@@ -151,6 +152,20 @@ class KsanaOpenAIServing:
             executor=self._tokenizer_executor)
         
         self._model_info = self._extract_model_info()
+
+        self.use_deepseek_v32_encoding = False
+
+    def _initialize_tokenizer(self) -> Any:
+        """Initialize tokenizer, avoid repeat getting tokenizer"""
+        tokenizer = getattr(self.llm_server, 'tokenizer', None)
+        if tokenizer is None:
+            raise ValueError(
+                "Tokenizer not found in llm_server. "
+                "The tokenizer is required for OpenAI API compatibility. "
+                "Please ensure llm_server has a valid tokenizer attribute."
+            )
+
+        return tokenizer
     
     @property
     def models(self):
@@ -170,9 +185,20 @@ class KsanaOpenAIServing:
         if not hasattr(engine_args, 'max_token_len'):
             raise ValueError("engine_args.max_token_len attribute is not available")
         
+        # If max_token_len is None or invalid, try to get from tokenizer
         if engine_args.max_token_len is None or engine_args.max_token_len <= 0:
-            raise ValueError(f"engine_args.max_token_len is invalid: {engine_args.max_token_len}")
-        
+            if self.tokenizer is not None:
+                model_max_length = getattr(self.tokenizer, 'model_max_length', None)
+                if model_max_length is not None and model_max_length > 0:
+                    # If max_token_len in config_file is invalid, Use model_max_length from tokenizer_config.json
+                    logger.info(f"Using model_max_length from tokenizer: {model_max_length}")
+                    return model_max_length
+
+            # If both engine_args.max_token_len and tokenizer are unavailable, use default value
+            logger.warning(f"Both engine_args.max_token_len and tokenizer.model_max_length are unavailable, "
+                          f"using default max_token_len: {DEFAULT_MAX_MODEL_LEN}")
+            return DEFAULT_MAX_MODEL_LEN
+
         return engine_args.max_token_len
     
     def _extract_model_info(self) -> Dict[str, Any]:
@@ -308,6 +334,7 @@ class KsanaOpenAIServing:
         input_ids: list[int],
         input_text: str
     ) -> TextTokensPrompt:
+        self.max_model_len = self._get_max_model_len()
         token_num = len(input_ids)
         
         if hasattr(request, '__class__') and 'Embedding' in request.__class__.__name__:
@@ -542,7 +569,21 @@ class KsanaOpenAIServing:
             return tokenizer.decode(token_id)
         except (AttributeError, TypeError, UnicodeDecodeError):
             return f"<token_id:{token_id}>"
-    
+
+    def maybe_serialize_tool_calls(self, messages: list[ChatCompletionMessageParam]):
+        for i, message in enumerate(messages):
+            if message.get("role") == 'assistant':
+                tool_calls_validator = message.get("tool_calls", ().__iter__())
+                validated_tool_calls = []
+                while True:
+                    try:
+                        tool_call = next(tool_calls_validator)  # type: ignore
+                        validated_tool_calls.append(tool_call)
+                    except StopIteration:
+                        break
+
+                messages[i]["tool_calls"] = validated_tool_calls
+
     async def _preprocess_completion(
         self,
         request: CompletionLikeRequest,
@@ -592,22 +633,27 @@ class KsanaOpenAIServing:
         
         model_config = self.llm_server.engine_args
 
-        resolved_content_format = resolve_chat_template_content_format(
-            chat_template,
-            tool_dicts,
-            chat_template_content_format,
-            tokenizer,
-            trust_remote_code=getattr(model_config, 'trust_remote_code', True),
-        )
+        if self.use_deepseek_v32_encoding:
+            self.maybe_serialize_tool_calls(messages)
+            conversation = messages
+            mm_data_future = None
+        else:
+            resolved_content_format = resolve_chat_template_content_format(
+                chat_template,
+                tool_dicts,
+                chat_template_content_format,
+                tokenizer,
+                trust_remote_code=getattr(model_config, 'trust_remote_code', True),
+            )
 
-        conversation, mm_data_future = parse_chat_messages_futures(
-            messages,
-            model_config,
-            tokenizer,
-            content_format=resolved_content_format,
-        )
+            conversation, mm_data_future = parse_chat_messages_futures(
+                messages,
+                model_config,
+                tokenizer,
+                content_format=resolved_content_format,
+            )
 
-        mm_data_future = None
+            mm_data_future = None
 
         _chat_template_kwargs: dict[str, Any] = dict(
             chat_template=chat_template,
@@ -619,11 +665,31 @@ class KsanaOpenAIServing:
         _chat_template_kwargs.update(chat_template_kwargs or {})
 
         request_prompt: Union[str, list[int]]
+
         if isinstance(tokenizer, MistralTokenizer):
             request_prompt = apply_mistral_chat_template(
                 tokenizer,
                 messages=messages,
                 **_chat_template_kwargs,
+            )
+        elif self.use_deepseek_v32_encoding:
+            # Detailed explanation:
+            # https://api-docs.deepseek.com/zh-cn/guides/thinking_mode
+            if request.chat_template_kwargs and request.chat_template_kwargs.get(
+                "thinking"
+            ):
+                thinking_mode = "thinking"
+            else:
+                thinking_mode = "chat"
+
+            if conversation[0]["role"] != "system":
+                conversation.insert(
+                    0, {"role": "system", "content": "You are a helpful Assistant."}
+                )
+            if tool_dicts:
+                conversation[0]["tools"] = tool_dicts
+            request_prompt = encode_messages(
+                conversation, thinking_mode=thinking_mode, drop_thinking=False
             )
         else:
             request_prompt = apply_hf_chat_template(
@@ -632,6 +698,9 @@ class KsanaOpenAIServing:
                 conversation=conversation,
                 **_chat_template_kwargs,
             )
+        if(getattr(request, 'debug_mode', False)):
+            logger.info(f"original messages: {messages}")
+            logger.info(f"apply hf chat template Prompt text: {request_prompt}")
 
         # TODO(ethanyczeng): Multi Modal Data Support
         # now, it is temporarily set to None

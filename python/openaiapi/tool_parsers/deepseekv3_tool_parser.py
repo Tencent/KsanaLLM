@@ -14,8 +14,8 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
 from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 
-from openaiapi.transformers_utils.chat_utils import AnyTokenizer
-from utilize.utils import random_uuid
+from openaiapi.transformers_utils.chat_utils import (AnyTokenizer,
+                                                     make_tool_call_id)
 
 from utilize.logger import get_logger
 
@@ -41,17 +41,21 @@ class DeepSeekV3ToolParser(ToolParser):
         self.tool_call_end_token: str = "<｜tool▁call▁end｜>"
 
         self.tool_call_regex = re.compile(
-            r"<｜tool▁call▁begin｜>(?P<type>.*)<｜tool▁sep｜>"
-            r"(?P<function_name>.*)\n```json\n"
-            r"(?P<function_arguments>.*)\n```<｜tool▁call▁end｜>"
+            r"<｜tool▁call▁begin｜>(?P<type>.*?)<｜tool▁sep｜>"
+            r"(?P<function_name>.*?)\n```json\n"
+            r"(?P<function_arguments>.*?)\n```<｜tool▁call▁end｜>",
+            re.DOTALL
         )
 
         self.stream_tool_call_portion_regex = re.compile(
-            r"(?P<type>.*)<｜tool▁sep｜>(?P<function_name>.*)\n```json\n(?P<function_arguments>.*[^\n`])"
+            r"(?P<type>.*?)<｜tool▁sep｜>(?P<function_name>.*?)\n```json\n(?P<function_arguments>.*?)(?:\n```|$)",
+            re.DOTALL
         )
 
         self.stream_tool_call_name_regex = re.compile(
-            r"(?P<type>.*)<｜tool▁sep｜>(?P<function_name>.*)\n")
+            r"(?P<type>.*?)<｜tool▁sep｜>(?P<function_name>.*?)\n",
+            re.DOTALL
+        )
 
         if not self.model_tokenizer:
             raise ValueError(
@@ -128,7 +132,7 @@ class DeepSeekV3ToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> Union[DeltaMessage, None]:
-
+        logger.debug("previous_text: %s", previous_text)
         logger.debug("delta_text: %s", delta_text)
         logger.debug("delta_token_ids: %s", delta_token_ids)
         # check to see if we should be streaming a tool call - is there a
@@ -158,12 +162,20 @@ class DeepSeekV3ToolParser(ToolParser):
                     and prev_tool_end_count == cur_tool_end_count
                     and self.tool_call_end_token not in delta_text):
                 logger.debug("Generating text content! skipping tool parsing.")
+
+                if self.streamed_args_for_tool: 
+                    if super().is_json_tool_call_args(self.streamed_args_for_tool[self.current_tool_id]):
+                        logger.info("Complete JSON tool call args found! Content: %s", 
+                                    self.streamed_args_for_tool)
+                    else:
+                        logger.warning("Incomplete JSON tool call args found! Content: %s", 
+                                       self.streamed_args_for_tool)
+
                 return DeltaMessage(content=delta_text)
 
             if self.tool_call_end_token in delta_text:
-                logger.debug("tool_call_end_token in delta_text")
-                full_text = current_text + delta_text
-                tool_call_portion = full_text.split(
+                logger.info("tool_call_end_token in delta_text: %s", delta_text)
+                tool_call_portion = current_text.split(
                     self.tool_call_start_token)[-1].split(
                         self.tool_call_end_token)[0].rstrip()
                 delta_text = delta_text.split(
@@ -203,19 +215,66 @@ class DeepSeekV3ToolParser(ToolParser):
                   and cur_tool_end_count >= prev_tool_end_count):
                 if self.prev_tool_call_arr is None or len(
                         self.prev_tool_call_arr) == 0:
-                    logger.debug(
-                        "attempting to close tool call, but no tool call")
-                    return None
+                    # To parser "<｜tool▁sep｜>funtion_name\n```json\nfunction_args\n```<｜tool▁call▁end｜>"
+                    # in one step.
+                    if not self.streamed_args_for_tool[self.current_tool_id]:
+                        logger.info("Last deal with tool_call_portion: %s", tool_call_portion)
+                        current_tool_call_matches = self.stream_tool_call_portion_regex.match(
+                            tool_call_portion
+                        )
+                        if current_tool_call_matches:
+                            _, tool_name, tool_args = current_tool_call_matches.groups()
+                        else:
+                            logger.debug("Not enough token")
+                            return None
+                        if not self.current_tool_name_sent:
+                            last_delta = DeltaMessage(
+                                tool_calls=[
+                                    DeltaToolCall(
+                                        index=self.current_tool_id,
+                                        type="function",
+                                        id=make_tool_call_id(),
+                                        function=DeltaFunctionCall(
+                                            name=tool_name,
+                                            arguments=tool_args
+                                        ).model_dump(exclude_none=True),
+                                    )
+                                ]
+                            )
+                            logger.warning("Last delta name delay out: %s", tool_name)
+                            self.current_tool_name_sent = True
+                        else:
+                            last_delta = DeltaMessage(
+                                tool_calls=[
+                                    DeltaToolCall(
+                                        index=self.current_tool_id,
+                                        function=DeltaFunctionCall(
+                                            arguments=tool_args
+                                        ).model_dump(exclude_none=True),
+                                    )
+                                ]
+                            )
+                        logger.warning("Last delta args text delay out: %s", tool_args)
+                        self.streamed_args_for_tool[self.current_tool_id] = tool_args
+                        return last_delta
+                    else:
+                        logger.debug("attempting to close tool call, but no tool call")
+                        return None
+
                 diff = self.prev_tool_call_arr[self.current_tool_id].get(
                     "arguments")
                 if diff:
                     diff = (diff.encode("utf-8").decode("unicode_escape")
                             if diff is str else diff)
-                    if '"}' not in delta_text:
+                    # TODO(winminkong): The hardcoding will be removed later, 
+                    # and the parsing method of sglang will be used instead.
+                    if '}' not in delta_text:
                         return None
-                    end_loc = delta_text.rindex('"}')
-                    diff = delta_text[:end_loc] + '"}'
-                    logger.debug(
+                    end_loc = delta_text.rindex('}')
+                    diff = delta_text[:end_loc] + '}'
+                    # To parser examples of delta_text that contain more than just "<｜tool▁call▁end｜>"
+                    # For example: "}}\n```<｜tool▁call▁end｜>".
+                    logger.info(
                         "Finishing tool and found diff that had not "
                         "been streamed yet: %s",
                         diff,
@@ -273,7 +332,7 @@ class DeepSeekV3ToolParser(ToolParser):
                         DeltaToolCall(
                             index=self.current_tool_id,
                             type="function",
-                            id=f"chatcmpl-tool-{random_uuid()}",
+                            id=make_tool_call_id(),
                             function=DeltaFunctionCall(
                                 name=function_name).model_dump(
                                     exclude_none=True),
