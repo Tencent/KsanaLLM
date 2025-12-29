@@ -33,6 +33,7 @@ class ModelDriver {
 
   // Initialize communication between multiple devices such as nccl.
   Status InitDeviceCommunication();
+  Status GetDeviceMemory(size_t* device_free, size_t* device_total);
 
   // Initialize custom communication.
   Status InitCustomCommunication(std::shared_ptr<Context> context);
@@ -83,6 +84,8 @@ class ModelDriver {
 
   // For distributed master only.
   Status HandleDistributedSamplingOutput();
+
+  void SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> schedule_output);
 
  private:
   // The channel used to pass request from endpoint.

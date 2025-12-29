@@ -85,7 +85,7 @@ class Environment {
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);
 
   // TODO(yancyliu): remove from here later.
-  Status CalculateBlockNumber();
+  Status CalculateBlockNumber(size_t device_free, size_t deivce_total);
   Status ResetPipelineBlockNumber();
   size_t GetTotalDeviceBlockNum();
   size_t GetTotalHostBlockNum();

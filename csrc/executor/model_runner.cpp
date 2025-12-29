@@ -114,6 +114,9 @@ Status ModelRunner::HandlePreprocess() {
       break;
     }
 
+    executor_runtime_->UpdateCachedRequests(schedule_output);
+    executor_runtime_->RebuildScheduleOutput(schedule_output);
+
     if (!context_->global->IsStandalone()) {
       std::vector<size_t> shape;
       GetHiddenShape(schedule_output, shape);

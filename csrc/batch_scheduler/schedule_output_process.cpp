@@ -50,6 +50,7 @@ void MergeScheduleInfoForWorkers(const std::vector<ScheduleOutput*>& outputs, Sc
   }
 
   merged_schedule_output.finish_req_ids.resize(outputs_size);
+  merged_schedule_output.recompute_req_ids.resize(outputs_size);
   merged_schedule_output.merged_swapout_req_ids.resize(outputs_size);
   merged_schedule_output.merged_swapin_req_ids.resize(outputs_size);
   merged_schedule_output.swapout_req_block_ids.resize(outputs_size);
@@ -63,6 +64,9 @@ void MergeScheduleInfoForWorkers(const std::vector<ScheduleOutput*>& outputs, Sc
 
     if (!schedule_output->finish_req_ids.empty()) {
       merged_schedule_output.finish_req_ids[attn_dp_idx] = schedule_output->finish_req_ids[0];
+    }
+    if (!schedule_output->recompute_req_ids.empty()) {
+      merged_schedule_output.recompute_req_ids[attn_dp_idx] = schedule_output->recompute_req_ids[0];
     }
     if (!schedule_output->merged_swapout_req_ids.empty()) {
       merged_schedule_output.merged_swapout_req_ids[attn_dp_idx] = schedule_output->merged_swapout_req_ids[0];

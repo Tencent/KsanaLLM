@@ -75,7 +75,7 @@ class ModelBuilder {
 
  private:
   // Build forward request, group by model name and stage.
-  void BuildForwardRequests(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs,
+  void BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs,
                             std::vector<ForwardRequest> &forward_reqs);
 
   void BuildForwardRequestFromInferRequest(ForwardRequest &forward_req,

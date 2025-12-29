@@ -17,6 +17,7 @@ struct ScheduleOutput {
   // Make it empty again, but keep runing reqs, called only on master node.
   void ResetDataForWorkers() {
     finish_req_ids.clear();
+    recompute_req_ids.clear();
     merged_swapout_req_ids.clear();
     merged_swapin_req_ids.clear();
     swapout_req_block_ids.clear();
@@ -66,16 +67,11 @@ struct ScheduleOutput {
 
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
 
-  // The unique id for one schedule step.
-  size_t multi_batch_id = DEFAULT_MULTI_BATCH_ID;
-
-  // Whether current stage is sampling.
-  bool is_sampling = false;
-
-  size_t hidden_token_num = 0;
-
   // NOTE(karlluo): finished req ids, outer vector is for attention data parallelism.
   std::vector<std::vector<int64_t>> finish_req_ids;
+
+  // recompute requests, should transfer the full struct.
+  std::vector<std::vector<int64_t>> recompute_req_ids;
 
   // NOTE(karlluo): merged requests ids, outer vector is for attention data parallelism.
   std::vector<std::vector<int64_t>> merged_swapout_req_ids;
@@ -90,6 +86,9 @@ struct ScheduleOutput {
 
   // running, for executor process.
   std::vector<std::shared_ptr<ExecutorInferRequest>> executor_running_reqs;
+
+  // The incremental patch for running queue.
+  std::vector<std::shared_ptr<InferRequestPatch>> running_req_patches;
 };
 
 struct ScheduleOutputGroup {

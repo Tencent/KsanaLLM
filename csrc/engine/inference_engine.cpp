@@ -164,7 +164,10 @@ Status InferenceEngine::Initialize() {
 
   // Calc block number after model loaded.
   KLLM_LOG_INFO << "InferenceEngine calc block number.";
-  STATUS_CHECK_RETURN(env_->CalculateBlockNumber());
+  size_t device_free, device_total;
+  STATUS_CHECK_RETURN(model_driver_->GetDeviceMemory(&device_free, &device_total));
+  KLLM_LOG_INFO << "InferenceEngine Get device memory, free:" << device_free << ", total:" << device_total;
+  STATUS_CHECK_RETURN(env_->CalculateBlockNumber(device_free, device_total));
 
   if (!context_->global->IsStandalone()) {
     KLLM_LOG_INFO << "Start to synchronize cache block num.";
@@ -239,28 +242,28 @@ Status InferenceEngine::Initialize() {
   if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
 
-    std::shared_ptr<BatchSchedulerInterface> batch_scheduler_ =
+    std::shared_ptr<BatchSchedulerInterface> batch_scheduler =
         std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
 
     for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
-      batch_scheduler_->SetCacheManager(cache_managers_[dp_id], dp_id);
+      batch_scheduler->SetCacheManager(cache_managers_[dp_id], dp_id);
     }
 
     // Set TransferEngine for batch scheduler if it exists
     if (transfer_engine_) {
-      std::dynamic_pointer_cast<BatchScheduler>(batch_scheduler_)->SetTransferEngine(transfer_engine_);
+      std::dynamic_pointer_cast<BatchScheduler>(batch_scheduler)->SetTransferEngine(transfer_engine_);
       model_driver_->SetTransferEngine(transfer_engine_);
       KLLM_LOG_INFO << "TransferEngine set for BatchScheduler.";
     }
 
     schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config.enable_async,
                                                               batch_scheduler_config.max_pp_batch_num);
-    schedule_processor_->Initialize(batch_scheduler_);
+    schedule_processor_->Initialize(batch_scheduler);
     model_driver_->SetModelConfigAndRuntimeConfig(model_config, runtime_config);
     model_driver_->SetScheduleProcessor(schedule_processor_);
 
     // For locking with scheduler thread.
-    ScheduleOutputParser::SetBatchScheduler(batch_scheduler_);
+    ScheduleOutputParser::SetBatchScheduler(batch_scheduler);
   }
 
   if (env_->IsReportVersion()) {
@@ -395,7 +398,6 @@ Status InferenceEngine::Stop() {
 
   // Clear batch scheduler
   KLLM_LOG_INFO << "Destroy batch scheduler.";
-  // batch_scheduler_.reset();
 
   if (env_->IsReportVersion()) {
     KLLM_LOG_INFO << "Stop version reporter.";

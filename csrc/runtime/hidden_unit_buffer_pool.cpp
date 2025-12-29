@@ -67,6 +67,7 @@ void HiddenUnitBufferPool::AsyncSendBuffer(HiddenUnitDeviceBuffer* hidden_unit, 
 }
 
 void HiddenUnitBufferPool::ProcessBufferSendLoop() {
+  SetDevice(context_->device->GetDeviceId());
   while (!terminated_) {
     HiddenUnitSendTask send_task = send_device_buffer_queue_.Get();
     if (!send_task.dev_buffer) {
@@ -83,6 +84,7 @@ void HiddenUnitBufferPool::ProcessBufferSendLoop() {
 }
 
 void HiddenUnitBufferPool::ProcessBufferRecvLoop() {
+  SetDevice(context_->device->GetDeviceId());
   while (!terminated_) {
     HiddenUnitDeviceBuffer* dev_buffer = free_device_buffer_queue_.Get();
     if (!dev_buffer) {

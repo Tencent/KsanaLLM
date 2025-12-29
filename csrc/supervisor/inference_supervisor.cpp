@@ -13,6 +13,7 @@
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
+#include "utils/string_utils.h"
 
 #define PROCESS_LOCK_FILE "/tmp/ksana_llm.lock"
 
@@ -72,7 +73,10 @@ Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config) {
   MonitorChildren();
 
   // Wait until all ipc executors are ready.
-  ipc_func_wrapper_->WaitAllExecutorsReady();
+  std::vector<int64_t> executor_pids;
+  ipc_func_wrapper_->WaitAllExecutorsReady(executor_pids);
+  KLLM_LOG_INFO << "Get all executor pids: " << Vector2Str(executor_pids);
+  SetMonitoredChildPids(executor_pids);
 
   // Start engine service.
   inference_service_ = std::make_shared<InferenceService>(endpoint_config_, env_, context_);

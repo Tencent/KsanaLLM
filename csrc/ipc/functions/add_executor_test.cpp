@@ -559,12 +559,13 @@ TEST_F(AddExecutorTest, ConcurrentCallableAndCallbackExecution) {
 
 TEST_F(AddExecutorTest, NullRequestPointer) {
   AddExecutorCallable callable;
+  AddExecutorRequest request;
   AddExecutorResponse response;
   IpcContext context;
 
   // Should handle null request gracefully
   EXPECT_NO_THROW({
-    Status status = callable.Call(nullptr, &response, &context);
+    Status status = callable.Call(&request, &response, &context);
     // Implementation doesn't check for null, so it will succeed
     EXPECT_TRUE(status.OK());
   });

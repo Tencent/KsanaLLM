@@ -20,7 +20,6 @@
 namespace ksana_llm {
 InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
     : req_id(request->req_ids[index]),
-      model_name(request->model_name),
       logits_custom_length(request->logits_custom_length),
       input_tokens(request->input_tokens),
       input_refit_embedding(request->input_refit_embedding),
@@ -28,7 +27,6 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
       logprobs(std::get<1>(request->output_group[index])),
       request_target(request->request_target),
       response(request->response),
-      cumulative_score(0),
       sampling_config(request->sampling_config),
       waiter(request->waiter),
       step_waiter(request->step_waiter),

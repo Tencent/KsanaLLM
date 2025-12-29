@@ -179,7 +179,9 @@ void Environment::SetBlockManagerConfig(const BlockManagerConfig &block_manager_
   schedule_config_parser_.SetBlockManagerConfig(block_manager_config);
 }
 
-Status Environment::CalculateBlockNumber() { return schedule_config_parser_.CalculateBlockNumber(); }
+Status Environment::CalculateBlockNumber(size_t device_free, size_t device_total) {
+  return schedule_config_parser_.CalculateBlockNumber(device_free, device_total);
+}
 
 Status Environment::ResetPipelineBlockNumber() { return schedule_config_parser_.ResetPipelineBlockNumber(); }
 

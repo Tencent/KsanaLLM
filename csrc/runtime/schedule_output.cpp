@@ -6,6 +6,7 @@
 #include "batch_scheduler/batch_scheduler_interface.h"
 #include "distributed/packet_util.h"
 #include "ipc/core/ipc_func_serialization.h"
+#include "runtime/executor_infer_request.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
@@ -133,9 +134,6 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     // req_id
     SerializePod<int64_t>(req->req_id, ptr, offset);
 
-    // model_name
-    SerializeString(req->model_name, ptr, offset);
-
     // logits_custom_length
     SerializePod<size_t>(req->logits_custom_length, ptr, offset);
 
@@ -175,123 +173,6 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     // request_target, not supported.
 
     // response, not supported.
-
-    // cumulative_score
-    SerializePod<float>(req->cumulative_score, ptr, offset);
-
-    // sampling_config
-    SerializeSamplingConfig(req->sampling_config, ptr, offset);
-
-    // attn_dp_group_id
-    SerializePod<uint32_t>(req->attn_dp_group_id, ptr, offset);
-
-    // kv_comm_request_id
-    SerializePod<int64_t>(req->kv_comm_request_id, ptr, offset);
-
-    // kv_comm_group_key
-    SerializeString(req->kv_comm_group_key, ptr, offset);
-
-    // forwarding_tokens
-    SerializeVector<int>(req->forwarding_tokens, ptr, offset);
-
-    // sampling_result_tokens
-    SerializeVector<int>(req->sampling_result_tokens, ptr, offset);
-
-    // infer_stage
-    SerializeEnum<InferStage>(req->infer_stage, ptr, offset);
-
-    // step
-    SerializePod<int>(req->step, ptr, offset);
-
-    // kv_cached_token_num
-    SerializePod<int>(req->kv_cached_token_num, ptr, offset);
-
-    // kv_cache_blocks
-    SerializeVectorOfVector<int>(req->kv_cache_blocks, ptr, offset);
-
-    // block_token_num
-    SerializePod<size_t>(req->block_token_num, ptr, offset);
-
-    // logits_offset
-    SerializePod<size_t>(req->logits_offset, ptr, offset);
-
-    // swap_pending
-    SerializePod<bool>(req->swap_pending, ptr, offset);
-
-    // prefix_cache_len
-    SerializePod<int>(req->prefix_cache_len, ptr, offset);
-
-    // flexible_cached_copy_tasks, not supported
-
-    // ngram_dict, not supported.
-
-    // is_cudagraph_capture_request, not supported.
-
-    // timestamp_in_ms, not supported.
-
-    // req_ctx, not supported.
-
-    // incremental_decoded_str
-    SerializeString(req->incremental_decoded_str, ptr, offset);
-  }
-
-  return Status();
-}
-
-static Status SerializeExecutorInferRequests(const std::vector<std::shared_ptr<ExecutorInferRequest>>& infer_reqs,
-                                             void* ptr, size_t& offset) {
-  // vec size
-  SerializePod<size_t>(infer_reqs.size(), ptr, offset);
-
-  for (auto req : infer_reqs) {
-    // req_id
-    SerializePod<int64_t>(req->req_id, ptr, offset);
-
-    // model_name
-    SerializeString(req->model_name, ptr, offset);
-
-    // logits_custom_length
-    SerializePod<size_t>(req->logits_custom_length, ptr, offset);
-
-    // sampling_token_num
-    SerializePod<size_t>(req->sampling_token_num, ptr, offset);
-
-    // last_step_token_num
-    SerializePod<size_t>(req->last_step_token_num, ptr, offset);
-
-    // input_tokens
-    SerializeVector<int>(req->input_tokens, ptr, offset);
-
-    // mrotary_embedding_pos_offset
-    SerializePod<int64_t>(req->mrotary_embedding_pos_offset, ptr, offset);
-
-    // output_tokens
-    SerializeVector<int>(req->output_tokens, ptr, offset);
-
-    // draft_tokens
-    SerializeVector<int>(req->draft_tokens.mtp, ptr, offset);
-
-    // accepted_hidden_states, not supported.
-
-    // suggested_draft_num, not supported.
-
-    // accepted_tokens
-    SerializeVector<int>(req->accepted_tokens, ptr, offset);
-
-    // forwarding_tokens_draft_num
-    SerializePod<int64_t>(req->forwarding_tokens_draft_num, ptr, offset);
-
-    // generated_tokens
-    SerializeVector<int>(req->generated_tokens, ptr, offset);
-
-    // logprobs, not supported
-
-    // request_target, not supported.
-
-    // response, not supported.
-
-    // cumulative_score
-    SerializePod<float>(req->cumulative_score, ptr, offset);
 
     // sampling_config
     SerializeSamplingConfig(req->sampling_config, ptr, offset);
@@ -363,9 +244,6 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // req_id
     req->req_id = DeserializePod<int64_t>(ptr, offset);
 
-    // model_name
-    req->model_name = DeserializeString(ptr, offset);
-
     // logits_custom_length
     req->logits_custom_length = DeserializePod<size_t>(ptr, offset);
 
@@ -405,9 +283,6 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // request_target, not supported.
 
     // response, not supported.
-
-    // cumulative_score
-    req->cumulative_score = DeserializePod<float>(ptr, offset);
 
     // sampling_config
     DeserializeSamplingConfig(req->sampling_config, ptr, offset);
@@ -470,6 +345,90 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
   return Status();
 }
 
+static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<InferRequestPatch>>& infer_req_patches,
+                                           void* ptr, size_t& offset) {
+  // vec size
+  SerializePod<size_t>(infer_req_patches.size(), ptr, offset);
+
+  for (auto req : infer_req_patches) {
+    // req_id
+    SerializePod<int64_t>(req->req_id, ptr, offset);
+
+    // delta_forwarding_tokens
+    SerializeVector<int>(req->delta_forwarding_tokens, ptr, offset);
+
+    // forwarding_tokens_offset
+    SerializePod<size_t>(req->forwarding_tokens_offset, ptr, offset);
+
+    // forwarding_tokens_draft_num
+    SerializePod<size_t>(req->forwarding_tokens_draft_num, ptr, offset);
+
+    // kv_cached_token_num
+    SerializePod<size_t>(req->kv_cached_token_num, ptr, offset);
+
+    // prefix_cache_len
+    SerializePod<int>(req->prefix_cache_len, ptr, offset);
+
+    // delta_kv_cache_blocks
+    SerializeVectorOfVector<int>(req->delta_kv_cache_blocks, ptr, offset);
+
+    // kv_cache_blocks_offset
+    SerializePod<size_t>(req->kv_cache_blocks_offset, ptr, offset);
+
+    // infer_stage
+    SerializeEnum<InferStage>(req->infer_stage, ptr, offset);
+
+    // step
+    req->step = DeserializePod<int>(ptr, offset);
+  }
+
+  return Status();
+}
+
+static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRequestPatch>>& infer_req_patches,
+                                             const void* ptr, size_t& offset) {
+  // vec size
+  size_t vec_size = DeserializePod<size_t>(ptr, offset);
+
+  for (size_t i = 0; i < vec_size; ++i) {
+    std::shared_ptr<InferRequestPatch> req_patch = std::make_shared<InferRequestPatch>();
+
+    // req_id
+    req_patch->req_id = DeserializePod<int64_t>(ptr, offset);
+
+    // delta_forwarding_tokens
+    DeserializeVector<int>(req_patch->delta_forwarding_tokens, ptr, offset);
+
+    // forwarding_tokens_offset
+    req_patch->forwarding_tokens_offset = DeserializePod<size_t>(ptr, offset);
+
+    // forwarding_tokens_draft_num
+    req_patch->forwarding_tokens_draft_num = DeserializePod<size_t>(ptr, offset);
+
+    // kv_cached_token_num
+    req_patch->kv_cached_token_num = DeserializePod<size_t>(ptr, offset);
+
+    // prefix_cache_len
+    req_patch->prefix_cache_len = DeserializePod<int>(ptr, offset);
+
+    // delta_kv_cache_blocks
+    DeserializeVectorOfVector<int>(req_patch->delta_kv_cache_blocks, ptr, offset);
+
+    // kv_cache_blocks_offset
+    req_patch->kv_cache_blocks_offset = DeserializePod<size_t>(ptr, offset);
+
+    // infer_stage
+    req_patch->infer_stage = DeserializeEnum<InferStage>(ptr, offset);
+
+    // step
+    req_patch->step = DeserializePod<int>(ptr, offset);
+
+    infer_req_patches.push_back(req_patch);
+  }
+
+  return Status();
+}
+
 size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_output) {
   // Use a large enough memory temporarily, change to really size layer.
   return 64 * 1024 * 1024;
@@ -480,26 +439,48 @@ void ScheduleOutputParser::SetBatchScheduler(const std::shared_ptr<BatchSchedule
 }
 
 Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
+  // Process full and patch requests.
+  std::vector<std::shared_ptr<InferRequest>> full_running_reqs;
+  std::vector<std::shared_ptr<InferRequestPatch>> patch_running_reqs;
+  for (const auto& req : schedule_output->running_reqs) {
+    if (!req->patch_transfer) {
+      full_running_reqs.push_back(req);
+      continue;
+    }
+
+    std::shared_ptr<InferRequestPatch> patch_req = std::make_shared<InferRequestPatch>();
+
+    patch_req->step = req->step;
+    patch_req->req_id = req->req_id;
+    patch_req->infer_stage = req->infer_stage;
+    patch_req->prefix_cache_len = req->prefix_cache_len;
+    patch_req->kv_cached_token_num = req->kv_cached_token_num;
+    patch_req->forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
+
+    // TODO: transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
+    patch_req->forwarding_tokens_offset = 0;
+    patch_req->delta_forwarding_tokens = req->forwarding_tokens;
+
+    patch_req->kv_cache_blocks_offset = 0;
+    patch_req->delta_kv_cache_blocks = req->kv_cache_blocks;
+
+    patch_running_reqs.push_back(patch_req);
+  }
+
   SerializeInit(*bytes);
 
   // schedule_id
   SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
 
-  // multi_batch_id
-  SerializePod<size_t>(schedule_output->multi_batch_id, ptr, *bytes);
-
-  // is_sampling
-  SerializePod<bool>(schedule_output->is_sampling, ptr, *bytes);
+  // finish_req_ids
+  SerializeVectorOfVector(schedule_output->finish_req_ids, ptr, *bytes);
 
   // running reqs or executor running reqs.
   // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
   // And this will cause wrong serialized bytes.
   batch_scheduler_->Lock();
-  if (!schedule_output->running_reqs.empty()) {
-    SerializeInferRequests(schedule_output->running_reqs, ptr, *bytes);
-  } else if (!schedule_output->executor_running_reqs.empty()) {
-    SerializeExecutorInferRequests(schedule_output->executor_running_reqs, ptr, *bytes);
-  }
+  SerializeInferRequests(full_running_reqs, ptr, *bytes);
+  SerializeInferRequestPatches(patch_running_reqs, ptr, *bytes);
   batch_scheduler_->Unlock();
 
   return Status();
@@ -511,14 +492,12 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   // schedule_id
   schedule_output->schedule_id = DeserializePod<size_t>(ptr, offset);
 
-  // multi_batch_id
-  schedule_output->multi_batch_id = DeserializePod<size_t>(ptr, offset);
-
-  // is_sampling
-  schedule_output->is_sampling = DeserializePod<bool>(ptr, offset);
+  // finish_req_ids
+  DeserializeVectorOfVector(schedule_output->finish_req_ids, ptr, offset);
 
   // running reqs.
   DeserializeInferRequests(schedule_output->executor_running_reqs, ptr, offset);
+  DeserializeInferRequestPatches(schedule_output->running_req_patches, ptr, offset);
 
   return Status();
 }

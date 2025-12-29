@@ -93,10 +93,21 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
   if (req->GetPlanningSequenceLen() > mock_request_length) {
     req->forwarding_tokens.resize(mock_request_length);
   }
+
   // Reset finished flag to allow MockRequest to be scheduled again
   req->finished = false;
   req->finish_status = Status();
   batch_state_->mock_queue.push_back(req);
+
+  // Record recomputed req_id
+  if (req->attn_dp_group_id >= batch_state_->schedule_output->recompute_req_ids.size()) {
+    size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->recompute_req_ids.size() + 1;
+    for (size_t idx = 0; idx < needed_push_size; ++idx) {
+      batch_state_->schedule_output->recompute_req_ids.push_back(std::vector<int64_t>{});
+    }
+  }
+  batch_state_->schedule_output->recompute_req_ids[req->attn_dp_group_id].push_back(req->req_id);
+
   return Status();
 }
 
@@ -171,6 +182,15 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
   req->kv_cache_blocks.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, {});
   req->checksummed_block_num.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, 0);
   req->ResetPrefillingTokens();
+
+  // Record recomputed req_id
+  if (req->attn_dp_group_id >= batch_state_->schedule_output->recompute_req_ids.size()) {
+    size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->recompute_req_ids.size() + 1;
+    for (size_t idx = 0; idx < needed_push_size; ++idx) {
+      batch_state_->schedule_output->recompute_req_ids.push_back(std::vector<int64_t>{});
+    }
+  }
+  batch_state_->schedule_output->recompute_req_ids[req->attn_dp_group_id].push_back(req->req_id);
 
   if (connector_config_.group_role != GroupRole::NONE) {
     KLLM_LOG_INFO << "Request " << req->req_id << "  and kv_comm_request_id: " << req->kv_comm_request_id
@@ -355,7 +375,7 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     //  When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
     //  TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
     //  req_token_num = not_kv_cached_token_num;
-    //}
+    // }
 
     scheduler_ticktok_->Lock();
 

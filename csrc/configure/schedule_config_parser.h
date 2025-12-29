@@ -391,7 +391,7 @@ class ScheduleConfigParser {
 
   // TODO(yancyliu): remove from here later.
   void SetBlockManagerConfig(const BlockManagerConfig &block_manager_config);
-  Status CalculateBlockNumber();
+  Status CalculateBlockNumber(size_t device_free, size_t device_total);
   Status ResetPipelineBlockNumber();
   size_t GetTotalDeviceBlockNum();
   size_t GetTotalHostBlockNum();

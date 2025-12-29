@@ -34,6 +34,10 @@ void ModelDriver::SetTransferEngine(std::shared_ptr<TransferEngine> transfer_eng
   transfer_engine_ = transfer_engine;
 }
 
+Status ModelDriver::GetDeviceMemory(size_t* device_free, size_t* device_total) {
+  return ipc_func_wrapper_->GetDeviceMemory(device_free, device_total);
+}
+
 Status ModelDriver::LoadWeight() { return ipc_func_wrapper_->LoadWeight(); }
 
 Status ModelDriver::LoadModel() { return ipc_func_wrapper_->LoadModel(); }
@@ -240,6 +244,35 @@ Status ModelDriver::HandleRequestRecv() {
   return Status();
 }
 
+void ModelDriver::SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> schedule_output) {
+  static std::unordered_set<int64_t> req_ids_cache;
+
+  // clear local cache, transfer in full mode.
+  for (const auto& v : schedule_output->recompute_req_ids) {
+    for (const int64_t& req_id : v) {
+      req_ids_cache.erase(req_id);
+      KLLM_LOG_DEBUG << "Erase req " << req_id << " from local cache(recomputed).";
+    }
+  }
+  for (const auto& v : schedule_output->finish_req_ids) {
+    for (const int64_t& req_id : v) {
+      req_ids_cache.erase(req_id);
+      KLLM_LOG_DEBUG << "Erase req " << req_id << " from local cache(finished).";
+    }
+  }
+
+  for (auto& req : schedule_output->running_reqs) {
+    if (req_ids_cache.count(req->req_id) == 0) {
+      req_ids_cache.insert(req->req_id);
+      KLLM_LOG_DEBUG << "Cache req " << req->req_id << " to local cache.";
+      req->patch_transfer = true;
+    } else {
+      KLLM_LOG_DEBUG << "req " << req->req_id << " already in local cache.";
+      req->patch_transfer = false;
+    }
+  }
+}
+
 Status ModelDriver::HandleSchedule() {
   while (!terminated_.load()) {
     // The scheduler should be blocked if no requests.
@@ -249,10 +282,6 @@ Status ModelDriver::HandleSchedule() {
       KLLM_LOG_INFO << "HandleSchedule stopped.";
       break;
     }
-
-    // Force to 0 now.
-    schedule_output->multi_batch_id = 0;
-
 
     if (schedule_output) {
       {

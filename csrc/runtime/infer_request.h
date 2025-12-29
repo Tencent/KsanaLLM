@@ -128,9 +128,6 @@ class InferRequest {
   // The req id of the user's request.
   int64_t req_id;
 
-  // The name of model instance.
-  std::string &model_name;
-
   // The custom length for the logits output, allowing for a specific size of logits to be generated.
   size_t logits_custom_length = 0;
 
@@ -178,8 +175,6 @@ class InferRequest {
 
   // The result of request_target.
   std::map<std::string, PythonTensor> &response;
-
-  float cumulative_score;
 
   // The sampling config of this request.
   SamplingConfig &sampling_config;
@@ -295,6 +290,9 @@ class InferRequest {
 
   // The number of tokens that have been computed.
   size_t computed_token_num = 0;
+
+  // Whether dispatch infer request in patch mode.
+  bool patch_transfer = false;
 
  public:
   // Init or Recompute, copy output_tokens to prefilling_tokens_

@@ -9,6 +9,7 @@ namespace ksana_llm {
 ExecutorRuntime::ExecutorRuntime(std::shared_ptr<Environment> env, std::shared_ptr<Context> context) {
   env_ = env;
   context_ = context;
+  executor_request_manager_ = std::make_shared<ExecutorRequestManager>();
 }
 
 void ExecutorRuntime::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) {
@@ -42,6 +43,32 @@ Status ExecutorRuntime::Initialize() {
 
   model_sampler_ = std::make_shared<ModelSampler>(env_, context_);
   return Status();
+}
+
+void ExecutorRuntime::UpdateCachedRequests(std::shared_ptr<ScheduleOutput> schedule_output) {
+  for (auto& vec : schedule_output->finish_req_ids) {
+    for (auto req_id : vec) {
+      executor_request_manager_->EraseRequest(req_id);
+    }
+  }
+
+  for (auto& req : schedule_output->executor_running_reqs) {
+    executor_request_manager_->AddInferRequest(req->req_id, req);
+  }
+
+  for (auto& req_patch : schedule_output->running_req_patches) {
+    executor_request_manager_->UpdateInferRequest(req_patch->req_id, req_patch);
+  }
+}
+
+void ExecutorRuntime::RebuildScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output) {
+  for (auto& req_patch : schedule_output->running_req_patches) {
+    std::shared_ptr<ExecutorInferRequest> req = executor_request_manager_->GetInferRequest(req_patch->req_id);
+    if (req == nullptr) {
+      KLLM_LOG_ERROR << "The req " << req_patch->req_id << " is not exists in cache. ";
+    }
+    schedule_output->executor_running_reqs.push_back(req);
+  }
 }
 
 Status ExecutorRuntime::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output,

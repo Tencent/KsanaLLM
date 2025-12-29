@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "executor/executor_request_manager.h"
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
@@ -35,6 +36,12 @@ class ExecutorRuntime {
   Status MtpForward(const size_t mtp_step_num, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                     HiddenUnitDeviceBuffer* hidden_unit, std::shared_ptr<ScheduleOutput> schedule_output);
 
+  // Cache full requests, and update incremental requests.
+  void UpdateCachedRequests(std::shared_ptr<ScheduleOutput> schedule_output);
+
+  // Apply incremental patch, get full schedule_output again.
+  void RebuildScheduleOutput(std::shared_ptr<ScheduleOutput> schedule_output);
+
  private:
   std::shared_ptr<Environment> env_ = nullptr;
   std::shared_ptr<Context> context_ = nullptr;
@@ -47,7 +54,11 @@ class ExecutorRuntime {
   std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
 
+  // The hidden buffer used for manager.
   std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
+
+  // Cache all necessary request informations.
+  std::shared_ptr<ExecutorRequestManager> executor_request_manager_ = nullptr;
 };
 
 }  // namespace ksana_llm

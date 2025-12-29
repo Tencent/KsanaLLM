@@ -746,31 +746,8 @@ Status ScheduleConfigParser::GetRuntimeConfig(RuntimeConfig &runtime_config) {
   return Status();
 }
 
-Status ScheduleConfigParser::CalculateBlockNumber() {
+Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t device_total) {
   size_t host_total, host_free;
-  size_t device_total, device_free;
-  float device_reserved_ratio = block_manager_config_.reserved_device_memory_ratio;
-
-  if (!DeviceMemoryPool::Empty()) {
-    device_total = DeviceMemoryPool::GetMemoryPool(0)->GetTotalByte();
-    device_free = DeviceMemoryPool::GetMemoryPool(0)->GetMaxContinuousFreeByte(true);
-
-    // Because block allocate need (block_num_ + 1* * block_size bytes, why?
-    if (device_free <= block_manager_config_.device_allocator_config.block_size) {
-      throw std::runtime_error(fmt::format("The device_free {} should large than block_size {}", device_free,
-                                           block_manager_config_.device_allocator_config.block_size));
-    }
-    device_free -= block_manager_config_.device_allocator_config.block_size;
-  } else {
-    // Allocate blocks according to the memory status of device 0.
-    SetDevice(0);
-    Status status =
-        GetDeviceMemoryInfo(block_manager_config_.device_allocator_config.device, &device_free, &device_total);
-    if (!status.OK()) {
-      return status;
-    }
-  }
-
   Status status = GetHostMemoryInfo(&host_free, &host_total);
   if (!status.OK()) {
     return status;
@@ -802,6 +779,7 @@ Status ScheduleConfigParser::CalculateBlockNumber() {
                      alignment_bytes) *
           alignment_bytes;
     } else {
+      float device_reserved_ratio = block_manager_config_.reserved_device_memory_ratio;
       reserved_memory_size = DivRoundUp((device_total * device_reserved_ratio), alignment_bytes) * alignment_bytes;
     }
 

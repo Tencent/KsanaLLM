@@ -14,7 +14,7 @@ void ModelBuilder::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManage
   block_allocator_manager_ = block_allocator_manager;
 }
 
-void ModelBuilder::BuildForwardRequests(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                         std::vector<ForwardRequest>& forward_reqs) {
   // maybe async
   for (auto& req_ptr : reqs) {
@@ -120,13 +120,11 @@ void ModelBuilder::BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<
 Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output,
                                      std::shared_ptr<NewModelInput> model_input, const RunMode run_mode) {
   model_input->schedule_output = schedule_output;
-  model_input->multi_batch_id = schedule_output->multi_batch_id;
   model_input->run_mode = run_mode;
 
-  ReorderInferRequests(model_input->schedule_output->executor_running_reqs);
 
-  BuildForwardRequests(model_input->multi_batch_id, model_input->schedule_output->executor_running_reqs,
-                       model_input->reqs);
+  ReorderInferRequests(model_input->schedule_output->executor_running_reqs);
+  BuildForwardRequests(model_input->schedule_output->executor_running_reqs, model_input->reqs);
   return Status();
 }
 

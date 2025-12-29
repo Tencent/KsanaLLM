@@ -3,6 +3,9 @@
 ==============================================================================*/
 #pragma once
 
+#include <cstdint>
+#include <vector>
+
 namespace ksana_llm {
 
 // called by child process.
@@ -11,4 +14,7 @@ void MonitorParent();
 // called by parent process.
 void MonitorChildren();
 
-} // namespace ksana
+// only specific pids is monitored.
+void SetMonitoredChildPids(const std::vector<int64_t>& pids);
+
+}  // namespace ksana_llm

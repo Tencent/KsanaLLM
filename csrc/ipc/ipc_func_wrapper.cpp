@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "ipc/ipc_func_wrapper.h"
+#include <unistd.h>
 
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/functions/add_executor.h"
@@ -11,6 +12,7 @@
 #include "ipc/functions/create_block_manager.h"
 #include "ipc/functions/create_executor_runtime.h"
 #include "ipc/functions/dispatch_schdule_output.h"
+#include "ipc/functions/get_device_memory.h"
 #include "ipc/functions/init_custom_communication.h"
 #include "ipc/functions/init_device_communication.h"
 #include "ipc/functions/init_reporter_channel.h"
@@ -52,6 +54,11 @@ void IpcFuncWrapper::SetIpcFunctions() {
   ipc_func_proxy_->SetFuncInfo<InitCustomCommunicationCallable, InitCustomCommunicationRequest,
                                InitCustomCommunicationResponse, InitCustomCommunicationCallback>(
       IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
+
+  // get device info.
+  ipc_func_proxy_
+      ->SetFuncInfo<GetDeviceMemoryCallable, GetDeviceMemoryRequest, GetDeviceMemoryResponse, GetDeviceMemoryCallback>(
+          IPC_FUNC_GET_DEVICE_MEMORY);
 
   // tcp data channel
   ipc_func_proxy_->SetFuncInfo<ListenTcpDataChannelCallable, ListenTcpDataChannelRequest, ListenTcpDataChannelResponse,
@@ -131,10 +138,11 @@ void IpcFuncWrapper::SetIpcFunctions() {
 #endif
 }
 
-Status IpcFuncWrapper::WaitAllExecutorsReady() {
+Status IpcFuncWrapper::WaitAllExecutorsReady(std::vector<int64_t>& executor_pids) {
   auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<AddExecutorCallable>(IPC_FUNC_ADD_EXECUTOR);
   callable->Reset(executor_num_);
   callable->Wait();
+  executor_pids = callable->executor_pids;
 
   // Make sure ipc resource removed if process crashed.
   ipc_func_proxy_->UnlinkIpcResource();
@@ -145,7 +153,9 @@ Status IpcFuncWrapper::AddExecutor() {
   std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_ADD_EXECUTOR, executor_id_, true, true, true, true);
   std::shared_ptr<AddExecutorRequest> request = std::make_shared<AddExecutorRequest>();
-  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  request->executor_pid = getpid();
+  std::shared_ptr<AddExecutorResponse> response = std::make_shared<AddExecutorResponse>();
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
 
   return Status();
 }
@@ -204,6 +214,19 @@ Status IpcFuncWrapper::InitCustomCommunication(std::shared_ptr<Context> context)
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   callback->Wait();
 #endif
+  return Status();
+}
+
+Status IpcFuncWrapper::GetDeviceMemory(size_t* device_free, size_t* device_total) {
+  // Get from device 0.
+  constexpr int executor_id = 0;
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_GET_DEVICE_MEMORY, executor_id, false, false, false, false);
+  std::shared_ptr<GetDeviceMemoryRequest> request = std::make_shared<GetDeviceMemoryRequest>();
+  std::shared_ptr<GetDeviceMemoryResponse> response = std::make_shared<GetDeviceMemoryResponse>();
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
+  *device_free = response->device_free;
+  *device_total = response->device_total;
   return Status();
 }
 

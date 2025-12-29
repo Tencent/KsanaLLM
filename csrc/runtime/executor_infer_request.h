@@ -112,8 +112,6 @@ class ExecutorInferRequest {
   // The result of request_target.
   std::map<std::string, PythonTensor> response;
 
-  float cumulative_score;
-
   // The sampling config of this request.
   SamplingConfig sampling_config;
 
@@ -222,6 +220,38 @@ class ExecutorInferRequest {
 
   // Incremental decoded str used in stop strings
   std::string incremental_decoded_str;
+};
+
+// The incremental patch for infer request.
+class InferRequestPatch {
+ public:
+  // The req id of the user's request.
+  int64_t req_id;
+
+  // The incremental forwarding tokens.
+  std::vector<int> delta_forwarding_tokens;
+
+  // The start position of forwarding_tokens.
+  size_t forwarding_tokens_offset = 0;
+
+  // draft token num in forwarding_tokens
+  size_t forwarding_tokens_draft_num = 0;
+
+  // The number of tokens for which kv caches have been generated.
+  size_t kv_cached_token_num = 0;
+
+  // The prefix cache tokens number
+  int prefix_cache_len = 0;
+
+  // The kv cache blocks this request used, the index is used as device_id.
+  std::vector<std::vector<int>> delta_kv_cache_blocks;
+  size_t kv_cache_blocks_offset = 0;
+
+  // context decode or decode stage.
+  InferStage infer_stage;
+
+  // The decode step, 0 for context decode, and then 1, 2, 3...
+  int step = 0;
 };
 
 }  // namespace ksana_llm

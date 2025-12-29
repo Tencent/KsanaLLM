@@ -60,8 +60,6 @@ struct BatchState {
   void ResetInfoBeforeSchedule() {
     schedule_time_in_ms = GetCurrentTimeInMs();
     step_sched_finish = false;
-
-    schedule_output->multi_batch_id += 1;
   }
 
   std::string ToString(bool include_details = false) const {

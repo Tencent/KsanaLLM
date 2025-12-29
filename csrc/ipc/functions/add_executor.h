@@ -12,6 +12,11 @@ namespace ksana_llm {
 class AddExecutorRequest : public IpcRequest {
  public:
   virtual ~AddExecutorRequest() {}
+  virtual Status Serialize(void* ptr, size_t* bytes) const override;
+  virtual Status Deserialize(const void* ptr) override;
+
+  // The executor process id.
+  int64_t executor_pid = 0;
 };
 
 class AddExecutorResponse : public IpcResponse {
@@ -23,6 +28,9 @@ class AddExecutorCallable : public IpcCallable, public IpcWaiter {
  public:
   virtual ~AddExecutorCallable() {}
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
+
+  // all executor process ids.
+  std::vector<int64_t> executor_pids;
 };
 
 class AddExecutorCallback : public IpcCallback {

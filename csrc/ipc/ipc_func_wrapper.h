@@ -35,6 +35,7 @@ enum {
   IPC_FUNC_CONNECT_TCP_DATA_CHANNEL,
   IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL,
   IPC_FUNC_INIT_REPORTER_CHANNEL,
+  IPC_FUNC_GET_DEVICE_MEMORY,
 
   IPC_FUNC_CONNECTOR_INIT_NCCL_COMM_GROUP,
   IPC_FUNC_CONNECTOR_NCCL_SEND_DATA,
@@ -57,6 +58,9 @@ class IpcFuncWrapper {
   // Exchange between executor and engine: broadcast IPC pointers for custom communication
   Status SetCustomCommunicationContext(std::shared_ptr<Context> context);
   Status InitCustomCommunication(std::shared_ptr<Context> context);
+
+  // Engine to executor.
+  Status GetDeviceMemory(size_t* device_free, size_t* device_total);
 
   // Engine to executors.
   Status SetPipelineConfigEnvironment(std::shared_ptr<Environment> env);
@@ -136,7 +140,7 @@ class IpcFuncWrapper {
 
  public:
   // Wait until all ipc executors are ready.
-  Status WaitAllExecutorsReady();
+  Status WaitAllExecutorsReady(std::vector<int64_t>& executor_pids);
 
   // Report current executor to engine.
   Status AddExecutor();
