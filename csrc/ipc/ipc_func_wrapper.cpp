@@ -13,6 +13,7 @@
 #include "ipc/functions/create_executor_runtime.h"
 #include "ipc/functions/dispatch_schdule_output.h"
 #include "ipc/functions/get_device_memory.h"
+#include "ipc/functions/get_ep_communication_config.h"
 #include "ipc/functions/init_custom_communication.h"
 #include "ipc/functions/init_device_communication.h"
 #include "ipc/functions/init_reporter_channel.h"
@@ -23,6 +24,7 @@
 #include "ipc/functions/report_layer_progress.h"
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
+#include "ipc/functions/set_ep_communication_config.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -135,6 +137,16 @@ void IpcFuncWrapper::SetIpcFunctions() {
   ipc_func_proxy_->SetFuncInfo<ConnectorGetNcclCommInfoCallable, ConnectorGetNcclCommInfoRequest,
                                ConnectorGetNcclCommInfoResponse, ConnectorGetNcclCommInfoCallback>(
       IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO);
+
+  // get EP communicator config
+  ipc_func_proxy_->SetFuncInfo<GetEPCommunicationConfigCallable, GetEPCommunicationConfigRequest,
+                               GetEPCommunicationConfigResponse, GetEPCommunicationConfigCallback>(
+      IPC_FUNC_GET_EP_COMMUNICATION_CONFIG);
+
+  // set EP communicator config
+  ipc_func_proxy_->SetFuncInfo<SetEPCommunicationConfigCallable, SetEPCommunicationConfigRequest,
+                               SetEPCommunicationConfigResponse, SetEPCommunicationConfigCallback>(
+      IPC_FUNC_SET_EP_COMMUNICATION_CONFIG);
 #endif
 }
 
@@ -227,13 +239,6 @@ Status IpcFuncWrapper::GetDeviceMemory(size_t* device_free, size_t* device_total
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
   *device_free = response->device_free;
   *device_total = response->device_total;
-  return Status();
-}
-
-Status IpcFuncWrapper::SetPipelineConfigEnvironment(std::shared_ptr<Environment> env) {
-  auto callable =
-      ipc_func_proxy_->GetSharedIpcFuncCallable<ResetPipelineConfigCallable>(IPC_FUNC_RESET_PIPELINE_CONFIG);
-  callable->SetEnvironment(env);
   return Status();
 }
 
@@ -345,6 +350,43 @@ Status IpcFuncWrapper::ConnectResultReporterChannel() {
   return callback->status;
 }
 
+Status IpcFuncWrapper::GetEPCommunicationConfig(std::vector<EPCommunicationConfig>& executor_comm_configs) {
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<GetEPCommunicationConfigCallback>(IPC_FUNC_GET_EP_COMMUNICATION_CONFIG);
+  callback->Reset(executor_num_);
+  callback->executor_comm_configs.resize(executor_num_);
+
+  // Call each executor individually instead of broadcast, so each has correct to_rank
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    std::shared_ptr<IpcContext> ipc_context =
+        CreateEngine2ExecutorContext(IPC_FUNC_GET_EP_COMMUNICATION_CONFIG, executor_id, true, false, true, true);
+    std::shared_ptr<GetEPCommunicationConfigRequest> request = std::make_shared<GetEPCommunicationConfigRequest>();
+    STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  }
+
+  callback->Wait();
+  executor_comm_configs = callback->executor_comm_configs;
+  return Status();
+}
+
+Status IpcFuncWrapper::SetEPCommunicationConfig(const std::vector<EPCommunicationConfig>& aggregated_comm_configs) {
+  auto callback =
+      ipc_func_proxy_->GetSharedIpcFuncCallback<SetEPCommunicationConfigCallback>(IPC_FUNC_SET_EP_COMMUNICATION_CONFIG);
+  callback->Reset(executor_num_);
+
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    std::shared_ptr<IpcContext> ipc_context =
+        CreateEngine2ExecutorContext(IPC_FUNC_SET_EP_COMMUNICATION_CONFIG, executor_id, true, false, true, true);
+    std::shared_ptr<SetEPCommunicationConfigRequest> request = std::make_shared<SetEPCommunicationConfigRequest>();
+    request->aggregated_comm_configs = aggregated_comm_configs;
+
+    STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  }
+
+  callback->Wait();
+  return Status();
+}
+
 Status IpcFuncWrapper::SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight) {
   auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<LoadWeightCallable>(IPC_FUNC_LOAD_WEIGHT);
   callable->SetWeightInstance(model_weight);
@@ -366,6 +408,31 @@ Status IpcFuncWrapper::LoadWeight() {
 Status IpcFuncWrapper::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) {
   auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<LoadModelCallable>(IPC_FUNC_LOAD_MODEL);
   callable->SetModelInstance(model_instance);
+
+  // Also set model_instance for GetEPCommunicationConfigCallable
+  auto get_ep_comm_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<GetEPCommunicationConfigCallable>(IPC_FUNC_GET_EP_COMMUNICATION_CONFIG);
+  get_ep_comm_callable->SetModelInstance(model_instance);
+
+  // Also set model_instance for SetEPCommunicationConfigCallable
+  auto set_ep_comm_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<SetEPCommunicationConfigCallable>(IPC_FUNC_SET_EP_COMMUNICATION_CONFIG);
+  set_ep_comm_callable->SetModelInstance(model_instance);
+
+  return Status();
+}
+
+Status IpcFuncWrapper::SetEnvironment(std::shared_ptr<Environment> env) {
+  // Set environment for ResetPipelineConfigCallable
+  auto pipeline_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<ResetPipelineConfigCallable>(IPC_FUNC_RESET_PIPELINE_CONFIG);
+  pipeline_callable->SetEnvironment(env);
+
+  // Set environment for GetEPCommunicationConfigCallable
+  auto ep_comm_callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<GetEPCommunicationConfigCallable>(IPC_FUNC_GET_EP_COMMUNICATION_CONFIG);
+  ep_comm_callable->SetEnvironment(env);
+
   return Status();
 }
 

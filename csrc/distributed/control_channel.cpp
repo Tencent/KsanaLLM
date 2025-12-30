@@ -36,14 +36,21 @@ ControlChannel::ControlChannel(PacketCreationFunc packet_creation_fn,
   master_port_ = context_->global->GetMasterPort();
 
   world_size_ = context->global->GetWorldSize();
-  node_rank_ = context->global->GetNodeRank();
+  expert_world_size_ = context->global->GetExpertParallelWorldSize();
 
-  if (!context_->global->IsStandalone()) {
+  // For EP-only mode (world_size == 1, expert_world_size > 1), use expert_node_rank
+  // For PP mode (world_size > 1), use node_rank
+  node_rank_ = context->global->IsStandalone() ? context->global->GetExpertParallelExpertNodeRank()
+                                               : context->global->GetNodeRank();
+
+  if (!context_->global->IsStandalone() || !context_->global->IsExpertParallelStandalone()) {
     raw_socket_ = std::make_shared<RawSocket>(packet_creation_fn);
 
     // Start assisant threads.
     heartbeat_thread_ = std::unique_ptr<std::thread>(new std::thread(&ControlChannel::ProcessHeartbeatLoop, this));
+  }
 
+  if (!context_->global->IsStandalone()) {
     schedule_output_pool_ = schedule_output_pool;
     if (schedule_output_pool_) {
       send_schedule_output_thread_ =
@@ -340,6 +347,47 @@ Status ControlChannel::ProcessNcclDataResponse(NodeInfo* node_info, Packet* rsp_
 }
 #endif
 
+Status ControlChannel::ProcessEPCommunicationConfigRequest(NodeInfo* node_info, Packet* req_packet) {
+  EPCommunicationConfigRequest* ep_config_req = reinterpret_cast<EPCommunicationConfigRequest*>(req_packet->body);
+
+  int node_rank = ep_config_req->node_rank;
+  size_t num_structs = ep_config_req->data_size / sizeof(EPCommunicationConfig);
+
+  // Store data from this worker node
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    rank_ep_communication_configs_[node_rank].resize(num_structs);
+    memcpy(rank_ep_communication_configs_[node_rank].data(), ep_config_req->ep_comm_configs, ep_config_req->data_size);
+
+    // Notify if all workers have arrived
+    if (rank_ep_communication_configs_.size() == expert_world_size_) {
+      ep_communication_config_cv_.notify_all();
+    }
+  }
+
+  free(req_packet);
+  return Status();
+}
+
+Status ControlChannel::ProcessEPCommunicationConfigResponse(NodeInfo* node_info, Packet* rsp_packet) {
+  EPCommunicationConfigResponse* ep_config_rsp = reinterpret_cast<EPCommunicationConfigResponse*>(rsp_packet->body);
+
+  size_t num_structs = ep_config_rsp->data_size / sizeof(EPCommunicationConfig);
+
+  // Copy aggregated data from master
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    aggregated_ep_communication_configs_.resize(num_structs);
+    memcpy(aggregated_ep_communication_configs_.data(), ep_config_rsp->aggregated_ep_comm_configs,
+           ep_config_rsp->data_size);
+    ep_communication_config_synchronized_ = true;
+    ep_communication_config_cv_.notify_all();
+  }
+
+  free(rsp_packet);
+  return Status();
+}
+
 Status ControlChannel::ProcessHeartbeatRequest(NodeInfo* node_info, Packet* req_packet) {
   std::unique_lock<std::mutex> lock(mutex_);
 
@@ -390,8 +438,12 @@ Status ControlChannel::ProcessBarrierRequest(NodeInfo* node_info, Packet* req_pa
   int node_rank = barrier_req->node_rank;
   barrier_req_ranks_[clock_idx].insert(node_rank);
 
+  // For EP-only mode (world_size==1), use expert_world_size
+  // For PP mode (world_size>1), use world_size
+  size_t expected_node_count = (world_size_ > 1) ? (world_size_ - 1) : (expert_world_size_ - 1);
+
   // Notify if all nodes arrives.
-  if (barrier_req_ranks_[clock_idx].size() == world_size_ - 1) {
+  if (barrier_req_ranks_[clock_idx].size() == expected_node_count) {
     std::unique_lock<std::mutex> lock(mutex_);
     barrier_cv_.notify_all();
   }
@@ -594,9 +646,12 @@ Status ControlChannel::Barrier() {
     // Wait until all nodes
     std::unique_lock<std::mutex> lock(mutex_);
 
-    barrier_cv_.wait(lock, [this]() -> bool {
-      return (node_ranks_.size() == world_size_ - 1) &&
-             (barrier_req_ranks_[barrier_clock_idx_].size() == world_size_ - 1);
+    // For EP-only mode (world_size==1), use expert_world_size
+    // For PP mode (world_size>1), use world_size
+    size_t expected_node_count = (world_size_ > 1) ? (world_size_ - 1) : (expert_world_size_ - 1);
+    barrier_cv_.wait(lock, [this, expected_node_count]() -> bool {
+      return (node_ranks_.size() == expected_node_count) &&
+             (barrier_req_ranks_[barrier_clock_idx_].size() == expected_node_count);
     });
 
     // Send response to all nodes.
@@ -626,7 +681,6 @@ Status ControlChannel::Barrier() {
     barrier_cv_.wait(
         lock, [this]() -> bool { return (barrier_rsp_clocks_.find(barrier_clock_idx_) != barrier_rsp_clocks_.end()); });
   }
-
   return Status();
 }
 
@@ -794,7 +848,7 @@ Status ControlChannel::SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id) {
     NCCL_CHECK(ncclGetUniqueId(&nccl_unique_id_));
 
     // Send to every worker node.
-    for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
+    for (int node_rank = 1; node_rank < world_size_; ++node_rank) {
       Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_NCCL_DATA, 0);
       if (req_packet == nullptr) {
         throw std::runtime_error("ControlChannel::SynchronizeNodeLayers allocate memory error.");
@@ -809,6 +863,7 @@ Status ControlChannel::SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id) {
 
       if (!status.OK()) {
         KLLM_LOG_ERROR << "ControlChannel sync nccl_unique_id_ error, send packet failed, info:" << status.GetMessage();
+        return status;
       }
     }
   }
@@ -817,6 +872,89 @@ Status ControlChannel::SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id) {
   return Status();
 }
 #endif
+
+Status ControlChannel::SynchronizeEPCommunicationConfig(const std::vector<EPCommunicationConfig>& executor_configs,
+                                                        std::vector<EPCommunicationConfig>& aggregated_configs) {
+  // Calculate total data size from all executors
+  size_t total_data_size = executor_configs.size() * sizeof(EPCommunicationConfig);
+  if (total_data_size > kMaxEPConfigPayloadSize) {
+    return Status(RET_INVALID_ARGUMENT, FormatStr("Total data size %zu exceeds maximum allowed size %d",
+                                                  total_data_size, kMaxEPConfigPayloadSize));
+  }
+
+  if (node_rank_ != 0) {
+    // For worker node, send data to master
+    Packet* req_packet = GetPacketObject(PacketType::CONTROL_REQ_EP_COMMUNICATION_CONFIG, 0);
+    if (req_packet == nullptr) {
+      KLLM_THROW("ControlChannel::SynchronizeEPCommunicationConfig allocate memory error.");
+    }
+
+    EPCommunicationConfigRequest* ep_config_req = reinterpret_cast<EPCommunicationConfigRequest*>(req_packet->body);
+    ep_config_req->node_rank = node_rank_;
+    ep_config_req->data_size = total_data_size;
+
+    // Pack all executor data into the request buffer
+    memcpy(ep_config_req->ep_comm_configs, executor_configs.data(), total_data_size);
+
+    Status status = raw_socket_->Send({master_host_, master_port_}, req_packet);
+    free(req_packet);
+
+    if (!status.OK()) {
+      KLLM_LOG_ERROR << "ControlChannel sync EP communicator config error, send packet failed, info:"
+                     << status.GetMessage();
+      return status;
+    }
+
+    // Wait for master's aggregated result
+    std::unique_lock<std::mutex> lock(mutex_);
+    ep_communication_config_cv_.wait(lock, [this]() -> bool { return ep_communication_config_synchronized_; });
+    // Copy aggregated data to output
+    aggregated_configs = aggregated_ep_communication_configs_;
+  } else {
+    // For master node, collect data from this node first
+    rank_ep_communication_configs_[0] = executor_configs;
+
+    // Wait for all workers to send their data
+    std::unique_lock<std::mutex> lock(mutex_);
+    ep_communication_config_cv_.wait(
+        lock, [this]() -> bool { return rank_ep_communication_configs_.size() == expert_world_size_; });
+
+    // Aggregate data from all nodes
+    aggregated_ep_communication_configs_.clear();
+    for (size_t node_rank = 0; node_rank < expert_world_size_; ++node_rank) {
+      const auto& node_data = rank_ep_communication_configs_[node_rank];
+      aggregated_ep_communication_configs_.insert(aggregated_ep_communication_configs_.end(), node_data.begin(),
+                                                  node_data.end());
+    }
+
+    // Broadcast aggregated data to all worker nodes
+    for (size_t node_rank = 1; node_rank < expert_world_size_; ++node_rank) {
+      Packet* rsp_packet = GetPacketObject(PacketType::CONTROL_RSP_EP_COMMUNICATION_CONFIG, 0);
+      if (rsp_packet == nullptr) {
+        KLLM_THROW("ControlChannel::SynchronizeEPCommunicationConfig allocate memory error.");
+      }
+
+      EPCommunicationConfigResponse* ep_config_rsp = reinterpret_cast<EPCommunicationConfigResponse*>(rsp_packet->body);
+      ep_config_rsp->node_rank = node_rank;
+      ep_config_rsp->data_size = aggregated_ep_communication_configs_.size() * sizeof(EPCommunicationConfig);
+      memcpy(ep_config_rsp->aggregated_ep_comm_configs, aggregated_ep_communication_configs_.data(),
+             ep_config_rsp->data_size);
+
+      Status status = raw_socket_->Send(rank_nodes_[node_rank], rsp_packet);
+      free(rsp_packet);
+
+      if (!status.OK()) {
+        KLLM_LOG_ERROR << "ControlChannel sync EP communicator config error, send packet failed, info:"
+                       << status.GetMessage();
+        return status;
+      }
+    }
+
+    // Set output for master node
+    aggregated_configs = aggregated_ep_communication_configs_;
+  }
+  return Status();
+}
 
 Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
                                              size_t master_offload_layer_num, std::vector<int16_t>& layer_indexes) {
@@ -1049,6 +1187,12 @@ Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packe
       return ProcessNcclDataResponse(node_info, packet);
     }
 #endif
+    case PacketType::CONTROL_REQ_EP_COMMUNICATION_CONFIG: {
+      return ProcessEPCommunicationConfigRequest(node_info, packet);
+    }
+    case PacketType::CONTROL_RSP_EP_COMMUNICATION_CONFIG: {
+      return ProcessEPCommunicationConfigResponse(node_info, packet);
+    }
     case PacketType::CONTROL_REQ_BARRIER: {
       return ProcessBarrierRequest(node_info, packet);
     }
@@ -1069,12 +1213,6 @@ Status ControlChannel::HandlePacketFromWorker(NodeInfo* node_info, Packet* packe
     }
     case PacketType::CONTROL_RSP_EXPERT_PARALLEL: {
       return ProcessExpertParallelResponse(node_info, packet);
-    }
-    case PacketType::CONTROL_RSP_DEEPEP_META: {
-      return ProcessNvshmemUniqueIdResponse(node_info, packet);
-    }
-    case PacketType::CONTROL_REQ_DEEPEP_META: {
-      return ProcessNvshmemUniqueIdRequest(node_info, packet);
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;
@@ -1101,6 +1239,9 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
       return ProcessNcclDataRequest(node_info, packet);
     }
 #endif
+    case PacketType::CONTROL_RSP_EP_COMMUNICATION_CONFIG: {
+      return ProcessEPCommunicationConfigResponse(node_info, packet);
+    }
     case PacketType::CONTROL_RSP_BARRIER: {
       return ProcessBarrierResponse(node_info, packet);
     }
@@ -1121,12 +1262,6 @@ Status ControlChannel::HandlePacketFromMaster(NodeInfo* node_info, Packet* packe
     }
     case PacketType::CONTROL_REQ_EXPERT_PARALLEL: {
       return ProcessExpertParallelRequest(node_info, packet);
-    }
-    case PacketType::CONTROL_REQ_DEEPEP_META: {
-      return ProcessNvshmemUniqueIdRequest(node_info, packet);
-    }
-    case PacketType::CONTROL_RSP_DEEPEP_META: {
-      return ProcessNvshmemUniqueIdResponse(node_info, packet);
     }
     default: {
       KLLM_LOG_ERROR << "Not supported packet type:" << packet->type;

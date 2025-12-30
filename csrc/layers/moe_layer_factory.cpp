@@ -20,6 +20,8 @@ namespace ksana_llm {
 MoeLayerFactory::MoeLayerFactory(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
                                  std::shared_ptr<Context> context)
     : model_config_(model_config), runtime_config_(runtime_config), rank_(rank), context_(context) {
+  expert_parallel_manager_ = std::make_shared<ExpertParallelManager>();
+
 #ifdef ENABLE_CUDA
   // TODO(winminkong): Organize the quantization backend and quantization types of the MoE layer.
   // for common moe, qwen and llama moe
@@ -202,6 +204,17 @@ std::shared_ptr<BaseLayer> MoeLayerFactory::CreateLayer(DataType weight_type, Da
                   GetQuantModeString(quant_mode), GetMoeComputeBackendString(backend)));
   std::shared_ptr<BaseLayer> layer = (this->*(it->second))();
   layer->Init(init_params, runtime_config_, context_, rank_);
+
+  // Set expert_parallel_manager via setter method instead of std::any_cast
+  // This approach is safer and avoids potential parsing errors
+  if (backend == DEFAULT_MOE_BACKEND || backend == TRITON_MOE_BACKEND) {
+    // MoeLayer and Fp8MoeLayer use expert_parallel_manager
+    std::static_pointer_cast<MoeLayer>(layer)->SetExpertParallelManager(expert_parallel_manager_);
+  } else if (backend == CUTLASS_MOE_BACKEND) {
+    // CutlassMoeLayer uses expert_parallel_manager
+    std::static_pointer_cast<CutlassMoeLayer>(layer)->SetExpertParallelManager(expert_parallel_manager_);
+  }
+
   return layer;
 }
 

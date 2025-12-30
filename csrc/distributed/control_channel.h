@@ -8,13 +8,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/node_info.h"
 #include "distributed/raw_packet.h"
 #include "distributed/raw_socket.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
-#include "configure/environment.h"
 #include "utils/status.h"
 
 #ifdef ENABLE_CUDA
@@ -60,6 +60,14 @@ class ControlChannel {
   Status SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id);
 #endif
 
+  // Synchronize EP communicator config across all nodes.
+  // Engine gets EPCommunicationConfig from executors, sends to master.
+  // Master aggregates data from all nodes and broadcasts back.
+  // executor_config: input vector of EPCommunicationConfig from each executor
+  // aggregated_configs: output aggregated data from all nodes
+  Status SynchronizeEPCommunicationConfig(const std::vector<EPCommunicationConfig>& executor_config,
+                                          std::vector<EPCommunicationConfig>& aggregated_configs);
+
   // Synchronize model layers for every node.
   // If master_offload_layer_num > 0, offload that many layers from master node to other nodes evenly
   // input:  [num_layer, num_nextn_predict_layers]
@@ -102,6 +110,10 @@ class ControlChannel {
   virtual Status ProcessNcclDataRequest(NodeInfo* node_info, Packet* req_packet);
   virtual Status ProcessNcclDataResponse(NodeInfo* node_info, Packet* rsp_packet);
 
+  // EP communicator config
+  virtual Status ProcessEPCommunicationConfigRequest(NodeInfo* node_info, Packet* req_packet);
+  virtual Status ProcessEPCommunicationConfigResponse(NodeInfo* node_info, Packet* rsp_packet);
+
   // heartbeat
   virtual Status ProcessHeartbeatRequest(NodeInfo* node_info, Packet* req_packet);
   virtual Status ProcessHeartbeatResponse(NodeInfo* node_info, Packet* rsp_packet);
@@ -140,9 +152,6 @@ class ControlChannel {
   virtual Status ProcessExpertParallelResponse(NodeInfo* node_info, Packet* req_packet) { return Status(); }
   virtual Status ProcessExpertParallelRequest(NodeInfo* node_info, Packet* req_packet) { return Status(); }
 
-  virtual Status ProcessNvshmemUniqueIdRequest(NodeInfo* node_info, Packet* req_packet) { return Status(); }
-  virtual Status ProcessNvshmemUniqueIdResponse(NodeInfo* node_info, Packet* rsp_packet) { return Status(); }
-
   // Generate layer distribution for all nodes
   // If master_offload_layer_num > 0, offload that many layers from master node to other nodes evenly
   std::vector<AllocateLayerRequest> GenerateLayerDistribution(const size_t num_layer,
@@ -164,6 +173,7 @@ class ControlChannel {
   uint16_t master_port_;
 
   size_t world_size_;
+  size_t expert_world_size_;
   int node_rank_;
 
   // Used for barrier.
@@ -179,6 +189,7 @@ class ControlChannel {
   bool layer_allocated_ = false;
   bool tcp_data_allocated_ = false;
   bool nccl_data_allocated_ = false;
+  bool ep_communication_config_synchronized_ = false;
   bool block_num_synchronized_ = false;
   bool reporter_initialized_ = false;
 
@@ -193,6 +204,7 @@ class ControlChannel {
   std::condition_variable shutdown_cv_;
   std::condition_variable tcp_data_cv_;
   std::condition_variable nccl_data_cv_;
+  std::condition_variable ep_communication_config_cv_;
   std::condition_variable layer_allocation_cv_;
   std::condition_variable block_num_cv_;
   std::condition_variable reporter_cv_;
@@ -210,6 +222,12 @@ class ControlChannel {
 #ifdef ENABLE_CUDA
   ncclUniqueId nccl_unique_id_;
 #endif
+
+  // rank to EP communicator config from all executors
+  std::unordered_map<int, std::vector<EPCommunicationConfig>> rank_ep_communication_configs_;
+
+  // Aggregated EP communicator config result
+  std::vector<EPCommunicationConfig> aggregated_ep_communication_configs_;
 
   // [lower_layer_idx, upper_layer_idx, lower_nextn_layer_idx, upper_nextn_layer_idx]
   std::vector<int16_t> node_layer_indexes_;

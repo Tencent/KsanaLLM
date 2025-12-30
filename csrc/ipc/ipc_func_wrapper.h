@@ -43,6 +43,9 @@ enum {
   IPC_FUNC_CONNECTOR_NCCL_SEND_BLOCKS,
   IPC_FUNC_CONNECTOR_NCCL_RECV_BLOCKS,
   IPC_FUNC_CONNECTOR_GET_NCCL_COMM_INFO,
+
+  IPC_FUNC_GET_EP_COMMUNICATION_CONFIG,
+  IPC_FUNC_SET_EP_COMMUNICATION_CONFIG,
 };
 
 // Used to call some pre-defined functions in different process.
@@ -63,13 +66,17 @@ class IpcFuncWrapper {
   Status GetDeviceMemory(size_t* device_free, size_t* device_total);
 
   // Engine to executors.
-  Status SetPipelineConfigEnvironment(std::shared_ptr<Environment> env);
   Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
 
   // Engine to executors.
   void SetTcpDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
   Status ListenTcpDataChannel(std::vector<HostPort>& executor_host_ports);
   Status ConnectTcpDataChannel(const std::vector<HostPort>& executor_downstream_host_ports);
+
+  // Engine to executors: Get EP communicator config from all executors.
+  Status GetEPCommunicationConfig(std::vector<EPCommunicationConfig>& executor_comm_configs);
+  // Engine to executors: Set aggregated EP communicator config to all executors.
+  Status SetEPCommunicationConfig(const std::vector<EPCommunicationConfig>& aggregated_comm_configs);
 
 #ifdef ENABLE_CUDA
   void SetNcclDistributedDataCoordinator(std::shared_ptr<DistributedDataCoordinator> distributed_data_coordinator);
@@ -87,6 +94,9 @@ class IpcFuncWrapper {
   // Engine to executor, blocking.
   Status SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
   Status LoadModel();
+
+  // Engine to executor, blocking.
+  Status SetEnvironment(std::shared_ptr<Environment> env);
 
   // Engine to executor, blocking.
   Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);

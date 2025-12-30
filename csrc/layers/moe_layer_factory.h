@@ -10,6 +10,9 @@
 
 namespace ksana_llm {
 
+// Forward declaration
+class ExpertParallelManager;
+
 class MoeLayerFactory {
  public:
   typedef std::shared_ptr<BaseLayer> (MoeLayerFactory::*BuildLayerFunc)();
@@ -32,6 +35,9 @@ class MoeLayerFactory {
                                          const std::vector<std::any>& init_params, QuantMode quant_mode,
                                          MoeComputeBackend backend);
 
+  // 获取 ExpertParallelManager
+  std::shared_ptr<ExpertParallelManager> GetExpertParallelManager() const { return expert_parallel_manager_; }
+
  private:
   std::shared_ptr<Context> context_;
   int rank_;
@@ -40,6 +46,9 @@ class MoeLayerFactory {
 
   // std::map<std::tuple<weight_type, input_type, output_type, quant_mode, backend>, BuildLayerFunc>
   std::map<std::tuple<DataType, DataType, DataType, QuantMode, MoeComputeBackend>, BuildLayerFunc> builder_map_;
+
+  // Expert Parallel Manager (Exchange data with ExecutorRuntime)
+  std::shared_ptr<ExpertParallelManager> expert_parallel_manager_ = nullptr;
 };
 
 }  // namespace ksana_llm

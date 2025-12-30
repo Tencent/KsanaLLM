@@ -24,7 +24,13 @@ DistributedControlCoordinator::~DistributedControlCoordinator() { control_channe
 
 // Extract function for pipeline parallel later.
 Status DistributedControlCoordinator::InitializeCluster() {
-  if (!context_->global->IsDistributedWorker()) {
+  // Determine if current node is chief/master:
+  // For PP mode (world_size > 1): use IsDistributedWorker()
+  // For EP-only mode (world_size == 1, expert_world_size > 1): use IsExpertParallelChief()
+  bool is_chief = context_->global->IsStandalone() ? context_->global->IsExpertParallelChief()
+                                                   : !context_->global->IsDistributedWorker();
+
+  if (is_chief) {
     Status status = control_channel_->Listen();
     if (!status.OK()) {
       throw std::runtime_error(fmt::format("Listen on {}:{} error: {}", context_->global->GetMasterHost(),
@@ -69,6 +75,12 @@ Status DistributedControlCoordinator::SynchronizeNcclUniqueId(ncclUniqueId& nccl
   return control_channel_->SynchronizeNcclUniqueId(nccl_unique_id);
 }
 #endif
+
+Status DistributedControlCoordinator::SynchronizeEPCommunicationConfig(
+    const std::vector<EPCommunicationConfig>& executor_comm_configs,
+    std::vector<EPCommunicationConfig>& aggregated_comm_configs) {
+  return control_channel_->SynchronizeEPCommunicationConfig(executor_comm_configs, aggregated_comm_configs);
+}
 
 Status DistributedControlCoordinator::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
                                                             size_t master_offload_layer_num,

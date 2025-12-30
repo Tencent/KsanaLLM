@@ -6,6 +6,7 @@
 #  include "csrc/kernels/nvidia/cutlass_extensions/gemm_configs.h"
 #  include "csrc/kernels/nvidia/moe/expert_map/expert_map.h"
 #endif
+#include "distributed/expert_parallel/expert_parallel_manager.h"
 #include "layers/base_layer.h"
 #include "layers/grouped_topk_layer.h"
 #include "models/base/base_weight.h"
@@ -28,6 +29,9 @@ class MoeLayer : public BaseLayer {
  public:
   virtual Status Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                       std::shared_ptr<Context> context, int rank) override;
+
+  // Set expert parallel manager (should be called after Init)
+  void SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager);
 
   virtual size_t GetWorkspaceSize() override;
 
@@ -140,6 +144,8 @@ class MoeLayer : public BaseLayer {
   bool using_deepep_;
 
   std::shared_ptr<llm_kernels::nvidia::moe::ExpertMap> expert_map_;
+
+  std::shared_ptr<ExpertParallelManager> expert_parallel_manager_;
 };
 #endif
 }  // namespace ksana_llm

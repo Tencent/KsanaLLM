@@ -67,9 +67,7 @@ Status CutlassMoeLayer::InitT(const std::vector<std::any>& parameters, const Run
       rank_;
 
   // 多机 + DP + EP 才使用deepep
-  using_deepep_ = runtime_config.parallel_basic_config.expert_world_size > 1 &&
-                  runtime_config.parallel_basic_config.attn_data_parallel_size > 1 &&
-                  runtime_config.parallel_basic_config.expert_parallel_size > 1;
+  using_deepep_ = runtime_config.parallel_basic_config.expert_world_size > 1;
 
   // 初始化 GroupedTopkLayer
   grouped_topk_layer_ = std::make_shared<GroupedTopkLayer>();
@@ -93,6 +91,10 @@ Status CutlassMoeLayer::InitT(const std::vector<std::any>& parameters, const Run
 
   KLLM_LOG_INFO << fmt::format("Rank[{}] CutlassMoeLayer Init", rank_);
   return Status();
+}
+
+void CutlassMoeLayer::SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) {
+  expert_parallel_manager_ = expert_parallel_manager;
 }
 
 size_t CutlassMoeLayer::GetWorkspaceSize() {
@@ -345,11 +347,11 @@ Status CutlassMoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tens
 }
 
 Status CutlassMoeLayer::Dispatch(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  return Status();
+  return expert_parallel_manager_->Dispatch(input_tensors, output_tensors, context_->device->GetPrimaryComputeStream());
 }
 
 Status CutlassMoeLayer::Combine(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  return Status();
+  return expert_parallel_manager_->Combine(input_tensors, output_tensors, context_->device->GetPrimaryComputeStream());
 }
 
 }  // namespace ksana_llm

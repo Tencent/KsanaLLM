@@ -324,6 +324,7 @@ class InferRequest {
 
   bool IsStopped() const { return is_stopped_; }
   void Stop() { is_stopped_ = true; }
+  void Restart() { is_stopped_ = false; }
 
  private:
   bool is_stopped_ = false;

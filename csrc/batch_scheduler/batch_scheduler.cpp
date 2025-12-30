@@ -76,6 +76,7 @@ BatchScheduler::BatchScheduler(const BatchSchedulerConfig& batch_scheduler_confi
   }
 
   // Create mock request to make sure there are always launchable requests.
+  always_return_launchable_req_ = runtime_config.parallel_basic_config.expert_world_size > 1;
   if (always_return_launchable_req_) {
     CreateMockReq(runtime_config, mock_request_group_);
     if (mock_request_group_.size() >= 1) {
@@ -364,6 +365,34 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   KLLM_LOG_SCHEDULER << "Try scheduler multi_batch_id=" << multi_batch_id
                      << ", waiting_reqs_size:" << waiting_reqs_.size();
 
+  // Check if we need to add MockRequest to waiting_queue BEFORE scheduling
+  // This ensures MockRequest is available when there are no other requests
+  if (always_return_launchable_req_) {
+    size_t total_running_size = 0;
+    size_t total_waiting_size = 0;
+    size_t total_mock_queue_size = 0;
+    for (size_t i = 0; i < dp_num_; i++) {
+      auto& batch_state = batch_states_[i][multi_batch_id];
+      std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
+      total_running_size += batch_state->schedule_output->running_reqs.size();
+      total_waiting_size += batch_state->waiting_queue.size();
+    }
+
+    // If no running requests and no waiting requests, add MockRequest to ensure we always have something to schedule
+    if (total_running_size == 0 && total_waiting_size == 0) {
+      for (size_t i = 0; i < dp_num_; i++) {
+        auto& batch_state = batch_states_[i][multi_batch_id];
+        std::lock_guard<std::mutex> guard(batch_state->queue_mutex);
+        if (!batch_state->mock_queue.empty()) {
+          auto it = batch_state->mock_queue.begin();
+          auto mock_req = *it;
+          batch_state->waiting_queue.push_back(mock_req);
+          batch_state->mock_queue.erase(it);
+        }
+      }
+    }
+  }
+
   // ADP Balance: Apply balance strategy before normal balance
   if (batch_scheduler_config_.attention_dp_lb_config.enable_balance && dp_num_ > 1) {
     BalanceADPRequests(multi_batch_id);
@@ -388,6 +417,7 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   size_t total_running_size = 0;
   size_t total_waiting_size_in_batch_states = 0;
   size_t total_dp_waiting_queue_size = 0;
+  size_t total_mock_queue_size = 0;
   for (size_t i = 0; i < dp_num_; i++) {
     auto& batch_state = batch_states_[i][multi_batch_id];
     ReportBatchState(batch_state, std::to_string(i));
@@ -395,19 +425,8 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
     total_running_size += batch_state->schedule_output->running_reqs.size();
     total_waiting_size_in_batch_states += batch_state->waiting_queue.size();
     total_dp_waiting_queue_size += dp_waiting_reqs_[i].size();
+    total_mock_queue_size += batch_state->mock_queue.size();
   }
-
-  if (always_return_launchable_req_ && total_running_size == 0) {
-    for (size_t i = 0; i < dp_num_; i++) {
-      auto& batch_state = batch_states_[i][multi_batch_id];
-      if (!batch_state->mock_queue.empty()) {
-        auto it = batch_state->mock_queue.begin();
-        batch_state->waiting_queue.push_back(*it);
-        batch_state->mock_queue.erase(it);
-      }
-    }
-  }
-  // TODO(xingjinglu): remove potential mock request when running_size > 1.
 
   schedule_output_group_->schedule_id++;
 
@@ -415,7 +434,8 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
                      << ", schedule_id=" << schedule_output_group_->schedule_id
                      << ", running_req.size(): " << total_running_size
                      << ", total_waiting_size_in_batch_states=" << total_waiting_size_in_batch_states
-                     << ", total_dp_waiting_queue_size=" << total_dp_waiting_queue_size;
+                     << ", total_dp_waiting_queue_size=" << total_dp_waiting_queue_size
+                     << ", total_mock_queue_size=" << total_mock_queue_size;
 
   ReportTotalState();
   return schedule_output_group_;
@@ -424,17 +444,18 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
 // Logger with fixed time intervals
 class IntervalLogger {
  public:
-  explicit IntervalLogger(const uint64_t interval_ms)  : interval_ms_(interval_ms), last_time_ms_(GetCurrentTimeInMs()) {}
+  explicit IntervalLogger(const uint64_t interval_ms)
+      : interval_ms_(interval_ms), last_time_ms_(GetCurrentTimeInMs()) {}
 
   // Whether logging should be performed at the current time
   bool ShouldLog() {
-  const uint64_t current_time_ms = GetCurrentTimeInMs();
-  if (current_time_ms - last_time_ms_ < interval_ms_) {
-    return false;
+    const uint64_t current_time_ms = GetCurrentTimeInMs();
+    if (current_time_ms - last_time_ms_ < interval_ms_) {
+      return false;
+    }
+    last_time_ms_ = current_time_ms;
+    return true;
   }
-  last_time_ms_ = current_time_ms;
-  return true;
-}
 
  private:
   // Time interval between logs in milliseconds
@@ -490,6 +511,49 @@ void BatchScheduler::ReportTotalState() {
 
 Status BatchScheduler::CreateMockReq(const RuntimeConfig& runtime_config,
                                      std::vector<std::shared_ptr<InferRequest>>& infer_request_group) {
+  // To avoid Mock requests being categorized as SingleTokenForward requests, we calculate the Mock request total
+  // length as: Mock total length = MTP token count + SingleToken length + 1 (additional token)
+  const size_t mock_req_length = runtime_config.mtp_step_num + 1 + 1;
+  auto mock_req_input = std::make_shared<KsanaPythonInput>();
+  alias_python_input_ = mock_req_input;
+  std::vector<int> input_tokens(mock_req_length, 0);
+  for (int i = 0; i < mock_req_length; ++i) {
+    input_tokens[i] = (i + 1) % 100;  // Fill with some dummy tokens.
+  }
+
+  mock_req_input->input_tokens = input_tokens;
+  // Only do one token prefill.
+  mock_req_input->sampling_config.max_new_tokens = 1;
+  mock_req_input->sampling_config.ignore_eos = true;
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto mock_req = std::make_shared<Request>(mock_req_input, req_ctx);
+  alias_mock_request_ = mock_req;
+
+  mock_req->waiter = std::make_shared<Waiter>(1);
+  KLLM_LOG_DEBUG << "mock_req req_id " << mock_req->req_id << ", input_tokens_num " << mock_req->input_tokens.size()
+                 << ", output_tokens addr " << mock_req->output_tokens.data();
+
+  // mock_req->output_group.size() == 1.
+  for (size_t i = 0; i < mock_req->output_group.size(); i++) {
+    std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(mock_req, i);
+    infer_request_group.push_back(infer_req);
+    RuntimeConfig runtime_config;
+    Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
+    infer_req->kv_cache_blocks.resize(runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+    CacheManagerConfig cache_manager_config;
+    Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_manager_config);
+    infer_req->block_token_num = cache_manager_config.block_token_num;
+    infer_req->req_id = mock_req->req_id;
+    infer_req->is_mock_req = true;
+    infer_req->ResetPrefillingTokens();
+  }
+
+  for (auto& infer_req : infer_request_group) {
+    infer_req->SetReqGroup(infer_request_group);
+    KLLM_LOG_DEBUG << "InferRequest output_tokens_num " << infer_req->output_tokens.size() << ", Addr " << infer_req
+                   << ", output_tokens addr " << infer_req->output_tokens.data();
+  }
+
   return Status();
 }
 

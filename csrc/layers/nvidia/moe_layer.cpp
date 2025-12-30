@@ -119,6 +119,10 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
   return Status();
 }
 
+void MoeLayer::SetExpertParallelManager(std::shared_ptr<ExpertParallelManager> expert_parallel_manager) {
+  expert_parallel_manager_ = expert_parallel_manager;
+}
+
 #define VLLM_FUSED_MOE_CHUNK_SIZE ((size_t)(32 * 1024))
 
 inline size_t AlignAddress(size_t size) { return (size + 255) & (~255); }
@@ -323,6 +327,7 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
         }
         AutoInvoke(std::true_type{}, hidden_states_ptr, output_tensors[1].GetPtr<void>(), dispatch_num_tokens);
       }
+
       // Combine is an in-place operation
       Combine({output_tensors[1]}, output_tensors);
     }
@@ -413,18 +418,31 @@ Status MoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tensors, st
     Dispatch(deepep_input_tensors, deepep_output_tensors);
     KLLM_LOG_DEBUG << fmt::format("ExecuteGroupedTopk: Dispatch output shape {} {}", deepep_output_tensors[0].shape[0],
                                   deepep_output_tensors[1].shape[0]);
-    topk_ids_tensor.shape[0] = deepep_output_tensors[0].shape[0];
-    topk_weights_tensor.shape[0] = deepep_output_tensors[0].shape[0];
+    topk_ids_tensor.shape[0] = deepep_output_tensors[1].shape[0];
+    topk_weights_tensor.shape[0] = deepep_output_tensors[1].shape[0];
   }
   return Status();
 }
 
 Status MoeLayer::Dispatch(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  return Status();
+  // 调用 ExpertParallelManager 的 Dispatch 方法
+  // input_tensors:
+  //   0: hidden_states (num_tokens, hidden_size)
+  //   1: topk_ids (num_tokens, topk)
+  //   2: topk_weights (num_tokens, topk)
+  //   [optional] 3: a1_q (num_tokens, hidden_size) - FP8量化后的hidden_states
+  //   [optional] 4: a1_scale (num_tokens, hidden_size/128) - FP8量化的scale
+  //   [optional] 5: workspace - 工作空间
+  return expert_parallel_manager_->Dispatch(input_tensors, output_tensors, context_->device->GetPrimaryComputeStream());
 }
 
 Status MoeLayer::Combine(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  return Status();
+  // 调用 ExpertParallelManager 的 Combine 方法
+  // input_tensors:
+  //   0: expert_output (recv_num_tokens_, hidden_size) - 专家计算后的输出
+  // output_tensors:
+  //   0: combined_output (original_num_tokens, hidden_size) - 合并后的输出
+  return expert_parallel_manager_->Combine(input_tensors, output_tensors, context_->device->GetPrimaryComputeStream());
 }
 
 }  // namespace ksana_llm

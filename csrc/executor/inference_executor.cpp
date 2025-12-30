@@ -15,7 +15,7 @@
 #include "utils/memory_allocator.h"
 
 #ifdef ENABLE_CUDA
-#include "ipc/functions/nccl_operations.h"
+#  include "ipc/functions/nccl_operations.h"
 #endif
 
 namespace ksana_llm {
@@ -30,6 +30,11 @@ InferenceExecutor::InferenceExecutor(int executor_id, std::shared_ptr<Environmen
   env_->GetPipelineConfig(pipeline_config);
   pipeline_config.SetDistributeRelatedConfig();
   env_->SetPipelineConfig(pipeline_config);
+
+  // Initialize EP config from environment variables first
+  env_->InitializeExpertParallelConfig();
+
+  // Then initialize distributed config which reads EP config
   context_->global->InitDistributedConfig();
   KLLM_LOG_DEBUG << "Set distributed config, is_standalone:" << context_->global->IsStandalone()
                  << ", is_distributed_master::" << context_->global->IsDistributedMaster();
@@ -91,7 +96,7 @@ Status InferenceExecutor::Initialize() {
   model_instance_ = std::make_shared<ModelInstance>(model_config, runtime_config, context_, model_weight_);
   ipc_func_wrapper_->SetModelInstance(model_instance_);
 
-  ipc_func_wrapper_->SetPipelineConfigEnvironment(env_);
+  ipc_func_wrapper_->SetEnvironment(env_);
   ipc_func_wrapper_->SetDeviceCommunicationContext(context_);
   ipc_func_wrapper_->SetCustomCommunicationContext(context_);
 

@@ -54,6 +54,11 @@ class ModelDriver {
   // Build data communications between executors.
   Status ConnectDataChannels(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
 
+  // Synchronize EP communicator config across all nodes.
+  // Get config from executors, synchronize across nodes, and set back to executors.
+  Status SynchronizeEPCommunicationConfig(
+      std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
+
   // Create control channel used for result report.
   Status InitializeResultReporter(std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator);
 

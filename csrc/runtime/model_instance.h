@@ -78,6 +78,9 @@ class ModelInstance {
   // Free resources for a specific multi_batch_id
   Status FreeResources(size_t multi_batch_id);
 
+  // Get the base model instance
+  std::shared_ptr<BaseModel> GetBaseModel() { return model_instance_; }
+
  private:
   // The model config.
   ModelConfig model_config_;

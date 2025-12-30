@@ -92,6 +92,29 @@ Status ModelDriver::ConnectDataChannels(
   return Status();
 }
 
+Status ModelDriver::SynchronizeEPCommunicationConfig(
+    std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator) {
+  KLLM_LOG_DEBUG << "Start to synchronize EP communicator config.";
+
+  // Step 1: Get communicator config from all executors in current node
+  std::vector<EPCommunicationConfig> executor_comm_configs;
+  STATUS_CHECK_RETURN(ipc_func_wrapper_->GetEPCommunicationConfig(executor_comm_configs));
+  KLLM_LOG_DEBUG << "Got EP communicator config from " << executor_comm_configs.size() << " executors.";
+
+  // Step 2: Synchronize config across all nodes (master aggregates and broadcasts)
+  std::vector<EPCommunicationConfig> aggregated_comm_configs;
+  STATUS_CHECK_RETURN(distributed_control_coordinator->SynchronizeEPCommunicationConfig(executor_comm_configs,
+                                                                                        aggregated_comm_configs));
+  KLLM_LOG_DEBUG << "Synchronized EP communicator config across nodes, got " << aggregated_comm_configs.size()
+                 << " entries.";
+
+  // Step 3: Set aggregated config back to all executors in current node
+  STATUS_CHECK_RETURN(ipc_func_wrapper_->SetEPCommunicationConfig(aggregated_comm_configs));
+  distributed_control_coordinator->Barrier();
+  KLLM_LOG_DEBUG << "EP communicator config synchronization finished.";
+  return Status();
+}
+
 Status ModelDriver::InitializeResultReporter(
     std::shared_ptr<DistributedControlCoordinator> distributed_control_coordinator) {
   Status status;

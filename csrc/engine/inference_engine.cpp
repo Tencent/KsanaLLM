@@ -71,14 +71,16 @@ Status InferenceEngine::Initialize() {
   STATUS_CHECK_RETURN(env_->GetPipelineConfig(pipeline_config));
 
   // Only for distributed mode.
-  if (!context_->global->IsStandalone()) {
+  if (!context_->global->IsStandalone() || !context_->global->IsExpertParallelStandalone()) {
     distributed_control_coordinator_ = std::make_shared<DistributedControlCoordinator>(
         GetPacketObject, schedule_output_pool_, sampling_output_pool_, context_);
 
     KLLM_LOG_INFO << "InferenceEngine::Initialize distributed mode, start to initialize control cluster.";
     distributed_control_coordinator_->InitializeCluster();
     KLLM_LOG_INFO << "Initialize control cluster succeed.";
+  }
 
+  if (!context_->global->IsStandalone()) {
     const char *master_offload_layer_num_env = std::getenv("MASTER_OFFLOAD_LAYER_NUM");
     size_t master_offload_layer_num = master_offload_layer_num_env ? std::stoi(master_offload_layer_num_env) : 0;
 
@@ -272,6 +274,11 @@ Status InferenceEngine::Initialize() {
 
   // Create executor runtime on executor process.
   STATUS_CHECK_RETURN(model_driver_->CreateExecutorRuntime());
+
+  // Synchronize EP communicator config after executor runtime is created
+  if (!context_->global->IsExpertParallelStandalone()) {
+    STATUS_CHECK_RETURN(model_driver_->SynchronizeEPCommunicationConfig(distributed_control_coordinator_));
+  }
 
   return Status();
 }

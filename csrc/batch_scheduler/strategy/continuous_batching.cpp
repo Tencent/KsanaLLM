@@ -97,6 +97,8 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
   // Reset finished flag to allow MockRequest to be scheduled again
   req->finished = false;
   req->finish_status = Status();
+  req->Restart();  // Restart the MockRequest so it can be scheduled again.
+
   batch_state_->mock_queue.push_back(req);
 
   // Record recomputed req_id

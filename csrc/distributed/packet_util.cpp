@@ -113,6 +113,20 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
       }
       break;
     }
+    case PacketType::CONTROL_REQ_EP_COMMUNICATION_CONFIG: {
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(EPCommunicationConfigRequest)));
+      if (packet != nullptr) {
+        packet->size = sizeof(EPCommunicationConfigRequest);
+      }
+      break;
+    }
+    case PacketType::CONTROL_RSP_EP_COMMUNICATION_CONFIG: {
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(EPCommunicationConfigResponse)));
+      if (packet != nullptr) {
+        packet->size = sizeof(EPCommunicationConfigResponse);
+      }
+      break;
+    }
     case PacketType::CONTROL_REQ_HEARTBEAT: {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(HeartbeatRequest)));
       if (packet != nullptr) {
@@ -124,23 +138,6 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(HeartbeatResponse)));
       if (packet != nullptr) {
         packet->size = sizeof(HeartbeatResponse);
-      }
-      break;
-    }
-    case PacketType::CONTROL_REQ_DEEPEP_META: {
-      size_t nvshmem_unique_id_size = kNvshmemUniqudIdSize;
-      size_t ipc_handles_size = kMaxNumRanks * kIpcHandlesSize;
-      packet = reinterpret_cast<Packet*>(
-          malloc(sizeof(Packet) + nvshmem_unique_id_size + ipc_handles_size + sizeof(NvshmemUniqueIdRequest)));
-      if (packet != nullptr) {
-        packet->size = sizeof(NvshmemUniqueIdRequest) + nvshmem_unique_id_size + ipc_handles_size;
-      }
-      break;
-    }
-    case PacketType::CONTROL_RSP_DEEPEP_META: {
-      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(NvshmemUniqueIdResponse)));
-      if (packet != nullptr) {
-        packet->size = sizeof(NvshmemUniqueIdResponse);
       }
       break;
     }

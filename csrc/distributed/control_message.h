@@ -16,15 +16,22 @@ namespace ksana_llm {
 // Maximum number of ranks for DeepEP networking
 constexpr int kMaxNumRanks = 256;
 constexpr int kNcclUniqueIdSize = 128;
-constexpr int kNvshmemUniqudIdSize = 128;
+constexpr int kNvshmemUniqueIdSize = 128;
 constexpr int kIpcHandlesSize = 64;
 constexpr int kMaxExecutorNum = 8;
 constexpr int kMaxIpAddressSize = 40;
+constexpr int kMaxEPConfigPayloadSize = 65536;  // Maximum payload size for transferring EP communicator configs
 
 // A ip and port.
 struct HostPort {
   char host[kMaxIpAddressSize];
   uint16_t port;
+};
+
+// Expert Parallel Communicator configuration data
+struct EPCommunicationConfig {
+  char nvshmem_id[kNvshmemUniqueIdSize];
+  char ipc_handles[kIpcHandlesSize];
 };
 
 // For barrier
@@ -118,14 +125,21 @@ struct HeartbeatResponse {
   size_t node_rank;
 };
 
-struct NvshmemUniqueIdRequest {
-  int node_rank;
-  char ipc_handles[kMaxNumRanks][kIpcHandlesSize];
-  uint8_t nvshmem_unique_id[kMaxNumRanks][kNvshmemUniqudIdSize];
+// for EP communicator config communications.
+struct EPCommunicationConfigRequest {
+  size_t node_rank;
+  size_t data_size;  // Actual size of EP communicator config
+
+  // EP communicator config buffer (can store vector<EPCommunicationConfig> data)
+  char ep_comm_configs[kMaxEPConfigPayloadSize];
 };
 
-struct NvshmemUniqueIdResponse {
-  int status;
+struct EPCommunicationConfigResponse {
+  size_t node_rank;
+  size_t data_size;  // Actual size of aggregated config from all nodes
+
+  // Aggregated EP communicator config from all nodes
+  char aggregated_ep_comm_configs[kMaxEPConfigPayloadSize];
 };
 
 }  // namespace ksana_llm

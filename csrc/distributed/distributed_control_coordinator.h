@@ -46,6 +46,14 @@ class DistributedControlCoordinator {
   Status SynchronizeNcclUniqueId(ncclUniqueId& nccl_unique_id);
 #endif
 
+  // Synchronize EP communicator config across all nodes.
+  // Engine gets EPCommunicationConfig from executors, sends to master.
+  // Master aggregates config from all nodes and broadcasts back.
+  // executor_comm_configs: input vector of EPCommunicationConfig from each executor
+  // aggregated_comm_configs: output aggregated config from all nodes
+  Status SynchronizeEPCommunicationConfig(const std::vector<EPCommunicationConfig>& executor_comm_configs,
+                                          std::vector<EPCommunicationConfig>& aggregated_comm_configs);
+
   // Create control channel used for result report.
   Status InitializeResultReporter();
 
