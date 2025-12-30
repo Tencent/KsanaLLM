@@ -142,8 +142,8 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def(pybind11::init<>())
       .def_readwrite("pos", &ksana_llm::EmbeddingSlice::pos)
       .def_readwrite("embeddings", &ksana_llm::EmbeddingSlice::embeddings)
-      .def_readwrite("embedding_tensors", &ksana_llm::EmbeddingSlice::embedding_tensors)
-      .def_readwrite("additional_tensors", &ksana_llm::EmbeddingSlice::additional_tensors);
+      .def_readwrite("embedding_tensors", &ksana_llm::EmbeddingSlice::embedding_pyobjects)
+      .def_readwrite("additional_tensors", &ksana_llm::EmbeddingSlice::additional_pyobjects);
 
   // Export `TokenReduceMode` to python.
   pybind11::enum_<ksana_llm::TokenReduceMode>(m, "TokenReduceMode", pybind11::arithmetic())

@@ -10,9 +10,10 @@
 
 #define SHARED_MEMORY_NAME "/ksana_llm_shm"
 
-#define CHANNEL_SLOT_NUM (4)
+#define CHANNEL_SLOT_NUM (2)
 #define CHANNEL_META_SIZE (1024 * 1024)
-#define CHANNEL_DATA_SIZE (1024 * 1024 * 8)
+// NOTE(jinxcwu) 多模态embedding数据比较大，设置成256M
+#define CHANNEL_DATA_SIZE (1024 * 1024 * 256)
 
 namespace ksana_llm {
 

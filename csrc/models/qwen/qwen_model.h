@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <unordered_map>
+
 #include "models/common/model_interface.h"
 #include "models/common/simple_decoder_layer.h"
 
@@ -18,7 +20,7 @@ class Qwen : public ModelInterface {
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
 
  private:
-  std::map<int, std::shared_ptr<SimpleDecoderLayer>> decoder_layers_;
+  std::unordered_map<int, std::shared_ptr<SimpleDecoderLayer>> decoder_layers_;
 };
 
 class QwenModel : public CommonModel {

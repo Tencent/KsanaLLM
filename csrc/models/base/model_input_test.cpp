@@ -156,8 +156,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
         input_refit_emb_ptr.push_back(reinterpret_cast<float*>(embedding_tensor.data_ptr()));
         {
           py::gil_scoped_acquire acquire;
-          embedding_slice->embedding_tensors.push_back(
-              py::reinterpret_steal<py::object>(THPVariable_Wrap(embedding_tensor)));
+          embedding_slice->embedding_tensors.push_back(embedding_tensor);
         }
       }
       embedding_slice->embeddings.clear();
@@ -281,7 +280,7 @@ TEST_F(ModelInputTest, PrepareFlashRotaryMlaFlexibleCacheTest) {
   const int block_token_num = 2;
   const int batch_size = 2;
   std::vector<int> dummy_block_memory_ids(1, 0);
-  std::vector<int> forwarding_tokens_1 = {0, 1, 2, 4, 5, 6, 7};    // hit {0, 1, 2, 3, 4, 5}
+  std::vector<int> forwarding_tokens_1 = {0, 1, 2, 4, 5, 6, 7};     // hit {0, 1, 2, 3, 4, 5}
   std::vector<int> forwarding_tokens_2 = {10, 11, 14, 15, 16, 17};  // hit {10, 11, 12, 13, 14, 15}
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks_1(3);
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks_2(2);
@@ -560,13 +559,8 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
         }
         expected_offsets.push_back(offset_value);
         // Add tensors to additional_tensors
-        {
-          py::gil_scoped_acquire acquire;
-          forward_req.input_refit_embedding->additional_tensors.push_back(
-              py::reinterpret_steal<py::object>(THPVariable_Wrap(pos_tensor)));
-          forward_req.input_refit_embedding->additional_tensors.push_back(
-              py::reinterpret_steal<py::object>(THPVariable_Wrap(offset_tensor)));
-        }
+        forward_req.input_refit_embedding->additional_tensors.push_back(pos_tensor);
+        forward_req.input_refit_embedding->additional_tensors.push_back(offset_tensor);
       }
       forward_reqs.push_back(std::move(forward_req));
     }
@@ -591,12 +585,8 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
 
     {
       torch::Tensor pos_tensor = torch::randint(0, 100, {30}, torch::kInt64);
-      {
-        py::gil_scoped_acquire acquire;
-        forward_reqs[0].input_refit_embedding->additional_tensors.clear();
-        forward_reqs[0].input_refit_embedding->additional_tensors.push_back(
-            py::reinterpret_steal<py::object>(THPVariable_Wrap(pos_tensor)));
-      }
+      forward_reqs[0].input_refit_embedding->additional_tensors.clear();
+      forward_reqs[0].input_refit_embedding->additional_tensors.push_back(pos_tensor);
 
       EXPECT_THROW(
           try { model_input->PrepareMRopePos(forward_reqs); } catch (const std::runtime_error& e) {

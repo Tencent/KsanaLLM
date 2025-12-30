@@ -7,13 +7,13 @@
 #include <map>
 #include <vector>
 
+#include "pybind11/pybind11.h"
 #include "utils/finite_state_machine.h"
 #include "utils/grammar_matcher.h"
 #include "utils/id_generator.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 #include "utils/waiter.h"
-#include "pybind11/pybind11.h"
 
 namespace py = pybind11;
 
@@ -79,10 +79,12 @@ struct __attribute__((visibility("default"))) EmbeddingSlice {
   std::vector<std::vector<float>> embeddings;
 
   // The same as embeddings but is python object
-  std::vector<py::object> embedding_tensors;
+  std::vector<py::object> embedding_pyobjects;
+  std::vector<torch::Tensor> embedding_tensors;
 
   // Additional tensors computed on Python side and required by C++ for further processing.
-  std::vector<py::object> additional_tensors;
+  std::vector<py::object> additional_pyobjects;
+  std::vector<torch::Tensor> additional_tensors;
 };
 
 enum TokenReduceMode {

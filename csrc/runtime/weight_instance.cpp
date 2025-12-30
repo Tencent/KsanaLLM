@@ -8,8 +8,8 @@
 #include <memory>
 #include <vector>
 
-#include "nlohmann/json.hpp"
 #include "device/device_types.h"
+#include "nlohmann/json.hpp"
 #include "utils/get_custom_weight_name.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
@@ -373,6 +373,10 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
         return true;
       }
       return false;
+    }
+
+    case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {
+      return true;
     }
 
     default:

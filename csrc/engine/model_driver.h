@@ -87,6 +87,9 @@ class ModelDriver {
 
   void SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> schedule_output);
 
+  // Convert multimodal embedding data from py::object to torch::Tensor
+  void ConvertMultimodalEmbedding(std::shared_ptr<Request>& req);
+
  private:
   // The channel used to pass request from endpoint.
   Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue_;

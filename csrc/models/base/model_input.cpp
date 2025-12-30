@@ -279,6 +279,10 @@ void ModelInput::CreateVLTensors() {
     dp_mrotary_embedding_pos =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, runtime_config_.max_step_token_num}, rank_);
   }
+  if (model_config_.type == "arc_hunyuan_video") {
+    dp_xdrotary_embedding_pos =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {4, runtime_config_.max_step_token_num}, rank_);
+  }
   if (model_config_.type == "internlmxcomposer2") {
     im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {runtime_config_.max_step_token_num}, rank_);
   }
@@ -376,7 +380,6 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
       dp_single_token_request_num, dp_decode_tokens, dp_total_prefix_len, page_inputs.size());
 
   PrepareInputIds(forward_reqs);
-
   PrepareVLInputRefit(forward_reqs);
   PrepareInputRefit(forward_reqs);
 
@@ -401,6 +404,9 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 void ModelInput::PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs) {
   if (model_config_.type == "qwen2_vl") {
     PrepareMRopePos(forward_reqs);
+  }
+  if (model_config_.type == "arc_hunyuan_video") {
+    PrepareXDRopePos(forward_reqs);
   }
 }
 
@@ -525,7 +531,8 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
     if (forward_req.GetType() == ForwardRequestType::kFlash) {
       const std::vector<int>& input_refit_pos = (*forward_req.input_refit_embedding).pos;
       std::vector<std::vector<float>>& input_refit_embeddings = (*forward_req.input_refit_embedding).embeddings;
-      std::vector<py::object>& input_refit_embedding_tensors = (*forward_req.input_refit_embedding).embedding_tensors;
+      std::vector<torch::Tensor>& input_refit_embedding_tensors =
+          (*forward_req.input_refit_embedding).embedding_tensors;
       KLLM_CHECK_WITH_INFO(input_refit_pos.size() == input_refit_embeddings.size() ||
                                input_refit_pos.size() == input_refit_embedding_tensors.size(),
                            "`input_refit_pos.size()` should be equal to `input_refit_embeddings.size()` or "
@@ -539,11 +546,7 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
 
         if (!input_refit_embedding_tensors.empty()) {
           // Get pointers from input refit embedding tensors first
-          torch::Tensor input_refit_embedding_tensor;
-          {
-            py::gil_scoped_acquire acquire;
-            input_refit_embedding_tensor = THPVariable_Unpack(input_refit_embedding_tensors[input_refit_idx].ptr());
-          }
+          torch::Tensor input_refit_embedding_tensor = input_refit_embedding_tensors[input_refit_idx];
           if (input_refit_embedding_tensor.get_device() != -1) {
             KLLM_THROW("Input refit embedding tensor on GPU is not supported.");
           }
@@ -583,7 +586,7 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
     // qwen2_vl only needs to handle the prefill requests in its dp group
     if (forward_reqs[bs_idx].GetType() == ForwardRequestType::kFlash &&
         forward_reqs[bs_idx].attn_dp_group_id == attn_dp_group_id_) {
-      auto& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
+      std::vector<torch::Tensor>& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
       // This is a plain text input.
       if (additional_tensors.empty()) {
         int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * 3;
@@ -606,21 +609,80 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
                            "For visual inputs, additional_tensors should contain at least 2 tensors: position tensor "
                            "and offset tensor.");
       // This is a input with visual information.
-      torch::Tensor dp_mrotary_embedding_pos_tensor;
-      {
-        py::gil_scoped_acquire acquire;
-        dp_mrotary_embedding_pos_tensor = THPVariable_Unpack(additional_tensors[0].ptr());
-      }
+      torch::Tensor dp_mrotary_embedding_pos_tensor = additional_tensors[0];
       int64_t tensor_size = dp_mrotary_embedding_pos_tensor.numel();
       MemcpyAsync(dp_mrotary_embedding_pos.GetPtr<void>() + sizeof(int64_t) * dp_mrotary_embedding_pos_size,
                   dp_mrotary_embedding_pos_tensor.data_ptr(), sizeof(int64_t) * tensor_size, MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetD2HStream());
       dp_mrotary_embedding_pos_size += tensor_size;
 
-      torch::Tensor dp_mrotary_embedding_pos_offset_tensor = THPVariable_Unpack(additional_tensors[1].ptr());
+      torch::Tensor dp_mrotary_embedding_pos_offset_tensor = additional_tensors[1];
       *forward_reqs[bs_idx].mrotary_embedding_pos_offset = dp_mrotary_embedding_pos_offset_tensor.item().toLong();
     }
   }
+#ifdef ENABLE_ACL
+  StreamSynchronize(context_->device->GetD2HStream());
+#endif
+}
+
+/**
+ * xdrope
+ * # https://github.com/TencentARC/ARC-Hunyuan-Video-7B/model_vllm/hunyuan.py
+ * 实现上与mrope比较类似
+ */
+void ModelInput::PrepareXDRopePos(const std::vector<ForwardRequest>& forward_reqs) {
+  constexpr int kXDRotaryEmbeddingPosFactor = 4;
+  int64_t dp_xdrotary_embedding_pos_size = 0;
+  std::vector<int64_t> xdrotary_embedding_pos_host;
+
+  for (size_t bs_idx = 0; bs_idx < forward_reqs.size(); ++bs_idx) {
+    // only needs to handle the prefill requests in its dp group
+    if (forward_reqs[bs_idx].GetType() != ForwardRequestType::kFlash ||
+        forward_reqs[bs_idx].attn_dp_group_id != attn_dp_group_id_) {
+      continue;
+    }
+    if (forward_reqs[bs_idx].kv_cached_token_num == 0) {  // 首token的prefill情况
+      std::vector<torch::Tensor>& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
+      // This is a plain text input.
+      if (additional_tensors.empty()) {
+        int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * kXDRotaryEmbeddingPosFactor;
+        xdrotary_embedding_pos_host.reserve(xdrotary_embedding_pos_host.size() + list_size);
+        for (int64_t i = 0; i < list_size; i += kXDRotaryEmbeddingPosFactor) {
+          for (int t = 0; t < kXDRotaryEmbeddingPosFactor; ++t) {
+            xdrotary_embedding_pos_host.emplace_back(i);
+          }
+        }
+        *forward_reqs[bs_idx].xdrotary_embedding_pos_offset = 0;
+        continue;
+      }
+      KLLM_CHECK_WITH_INFO(
+          additional_tensors.size() == 2,
+          "For visual inputs, additional_tensors must contain 2 tensors: position tensor and offset tensor.");
+      // This is a input with visual information.
+      torch::Tensor dp_xdrotary_embedding_pos_tensor = additional_tensors[0];
+      int64_t tensor_size = dp_xdrotary_embedding_pos_tensor.numel();
+      int64_t xdrotart_embedding_pos_index = xdrotary_embedding_pos_host.size();
+      xdrotary_embedding_pos_host.resize(xdrotary_embedding_pos_host.size() + tensor_size);
+      std::memcpy(xdrotary_embedding_pos_host.data() + xdrotart_embedding_pos_index,
+                  dp_xdrotary_embedding_pos_tensor.data_ptr(), sizeof(int64_t) * tensor_size);
+      torch::Tensor dp_xdrotary_embedding_pos_offset_tensor = additional_tensors[1];
+      *forward_reqs[bs_idx].xdrotary_embedding_pos_offset = dp_xdrotary_embedding_pos_offset_tensor.item().toLong();
+    } else {  // decode情况，对应get_next_input_positions
+      const size_t input_len =
+          forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].kv_cached_token_num;
+      const auto pos_offset = *forward_reqs[bs_idx].xdrotary_embedding_pos_offset;
+      xdrotary_embedding_pos_host.reserve(xdrotary_embedding_pos_host.size() + kXDRotaryEmbeddingPosFactor * input_len);
+      for (int i = 0; i < input_len; ++i) {
+        for (int t = 0; t < kXDRotaryEmbeddingPosFactor; ++t) {
+          xdrotary_embedding_pos_host.emplace_back(forward_reqs[bs_idx].kv_cached_token_num + pos_offset + i);
+        }
+      }
+    }
+  }
+  MemcpyAsync(dp_xdrotary_embedding_pos.GetPtr<void>(), xdrotary_embedding_pos_host.data(),
+              sizeof(int64_t) * xdrotary_embedding_pos_host.size(), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetD2HStream());
+
 #ifdef ENABLE_ACL
   StreamSynchronize(context_->device->GetD2HStream());
 #endif
@@ -941,7 +1003,8 @@ void ModelInput::PrepareDecodeRotary(input_info& input) {
   size_t rotary_data_offset = 0;
   for (const auto& req : input.dp_reqs) {
     const size_t input_len = req->forwarding_tokens->size() - req->kv_cached_token_num;
-    const auto pos_offset = model_config_.type == "qwen2_vl" ? *req->mrotary_embedding_pos_offset : 0;
+    auto pos_offset = model_config_.type == "qwen2_vl" ? *req->mrotary_embedding_pos_offset : 0;
+    pos_offset = model_config_.type == "arc_hunyuan_video" ? *req->xdrotary_embedding_pos_offset : pos_offset;
     std::iota(rotary_pos_host.begin() + rotary_data_offset, rotary_pos_host.begin() + rotary_data_offset + input_len,
               req->kv_cached_token_num + pos_offset);
     rotary_data_offset += input_len;

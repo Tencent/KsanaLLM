@@ -3,6 +3,9 @@
 ==============================================================================*/
 
 #include "engine/model_driver.h"
+
+#include <torch/csrc/autograd/python_variable.h>
+
 #include "distributed/control_message.h"
 
 namespace ksana_llm {
@@ -172,6 +175,33 @@ Status ModelDriver::Stop() {
   return Status();
 }
 
+void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
+  const std::vector<py::object>& embedding_pyobjects = req->input_refit_embedding.embedding_pyobjects;
+  const std::vector<py::object>& additional_pyobjects = req->input_refit_embedding.additional_pyobjects;
+  if (!embedding_pyobjects.empty() || !additional_pyobjects.empty()) {
+    KLLM_LOG_DEBUG << "Converting mm embedding data from py::object to torch::Tensor";
+    std::vector<torch::Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
+    std::vector<torch::Tensor>& additional_tensors = req->input_refit_embedding.additional_tensors;
+    embedding_tensors.reserve(embedding_pyobjects.size());
+    additional_tensors.reserve(additional_pyobjects.size());
+    {
+      py::gil_scoped_acquire acquire;
+      // embedding_tensors
+      for (size_t i = 0; i < embedding_pyobjects.size(); i++) {
+        torch::Tensor py_tensor = THPVariable_Unpack(embedding_pyobjects[i].ptr());
+        torch::Tensor cloned_tensor = py_tensor.clone();
+        embedding_tensors.push_back(cloned_tensor);
+      }
+      // additional_tensors
+      for (size_t i = 0; i < additional_pyobjects.size(); i++) {
+        torch::Tensor py_tensor = THPVariable_Unpack(additional_pyobjects[i].ptr());
+        torch::Tensor cloned_tensor = py_tensor.clone();
+        additional_tensors.push_back(cloned_tensor);
+      }
+    }
+  }
+}
+
 Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
   KLLM_LOG_DEBUG << "BatchScheduler::Enqueue enqueue req id " << req->req_id;
   KLLM_LOG_DEBUG << "req id:" << req->req_id << ", input_tokens:" << Vector2Str(req->input_tokens);
@@ -187,6 +217,9 @@ Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
       }
     }
   }
+
+  // 多模态embedding数据转换
+  ConvertMultimodalEmbedding(req);
 
   std::vector<std::shared_ptr<InferRequest>> infer_request_group;
   for (size_t i = 0; i < req->output_group.size(); i++) {
