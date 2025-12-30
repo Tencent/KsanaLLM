@@ -82,11 +82,15 @@ class CommonModelWeightLoader {
   // 根据源张量和目标张量的内存位置自动判断内存拷贝类型（Host/Device）
   MemcpyKind GetMemcpyKind(const Tensor& from_tensor, const Tensor& to_tensor);
 
-  // 1D张量并行切分：将1D张量按指定切片形状切分到指定设备
-  Tensor TensorParallelSplit1D(const Tensor& input_tensor, const std::vector<size_t>& slice_shape, int dev_rank,
-                               size_t para_size);
+  // 1D张量并行切分：沿第0维将1D张量均匀切分为para_size份，返回第dev_rank份的设备张量
+  // 由TensorParallelSplit自动调用
+  Tensor TensorParallelSplit1D(const Tensor& input_tensor, int dev_rank, size_t para_size);
 
-  // 2D张量并行切分：按行或列模式切分2D张量（列切分时会自动转置）
+  // 2D张量并行切分：根据tp_mode沿指定维度将2D张量均匀切分为para_size份，返回第dev_rank份的设备张量
+  // - RowPara模式：沿第0维切分
+  // - ColPara模式：沿第1维切分
+  // 使用Memcpy2D实现高效的二维切片拷贝
+  // 由TensorParallelSplit自动调用
   Tensor TensorParallelSplit2D(const Tensor& input_tensor, int dev_rank, size_t para_size, TensorParallelMode tp_mode);
 
   std::shared_ptr<BaseModelConfig> model_config_;

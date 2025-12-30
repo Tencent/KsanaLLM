@@ -34,6 +34,9 @@ class CommonMethod {
   Status load_mlp_down_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                             const std::string& weight_name, const Tensor& weight_tensor, int dev_rank);
 
+  Status load_experts_gate(std::unordered_map<std::string, Tensor>& device_model_weights,
+                           const std::string& weight_name, const Tensor& weight_tensor, int dev_rank);
+
   Status load_norm(std::unordered_map<std::string, Tensor>& device_model_weights, const std::string& weight_name,
                    const Tensor& weight_tensor, int dev_rank);
 
@@ -51,6 +54,9 @@ class CommonMethod {
 
   Status process_mlp_down_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                                const std::string& weight_prefix_name, int dev_rank);
+
+  Status process_experts_gate(std::unordered_map<std::string, Tensor>& device_model_weights,
+                              const std::string& weight_prefix_name, int dev_rank);
 
   Status process_attn_o_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                              const std::string& weight_prefix_name, int dev_rank);

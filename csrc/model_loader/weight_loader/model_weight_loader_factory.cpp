@@ -13,6 +13,8 @@
 #include "models/llama/llama_model_weight_loader.h"
 #include "models/new_deepseek_v3/new_deepseek_v3_weight_loader.h"
 #include "models/qwen/new_qwen_weight_loader.h"
+#include "models/qwen2_moe/new_qwen2_moe_weight_loader.h"
+#include "models/qwen3_moe/new_qwen3_moe_weight_loader.h"
 
 namespace ksana_llm {
 
@@ -32,6 +34,14 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_QWEN: {
       model_weight_loader = std::make_shared<NewQwenWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN2_MOE: {
+      model_weight_loader = std::make_shared<NewQwen2MoeWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN3_MOE: {
+      model_weight_loader = std::make_shared<NewQwen3MoeWeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {

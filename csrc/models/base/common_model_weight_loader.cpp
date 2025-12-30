@@ -17,6 +17,7 @@ CommonModelWeightLoader::CommonModelWeightLoader(std::shared_ptr<BaseModelConfig
   permute_buffers_.resize(context_->global->GetTensorParallelSize());
   tensor_buffers_.resize(context_->global->GetTensorParallelSize());
 }
+
 Status CommonModelWeightLoader::LoadMhaWeights(const std::string& host_weight_name, const Tensor& host_weight_tensor,
                                                std::unordered_map<std::string, Tensor>& device_model_weights,
                                                int dev_rank, size_t num_heads, size_t num_kv_heads,
@@ -150,50 +151,51 @@ MemcpyKind CommonModelWeightLoader::GetMemcpyKind(const Tensor& from_tensor, con
   }
 }
 
-Tensor CommonModelWeightLoader::TensorParallelSplit1D(const Tensor& input_tensor,
-                                                      const std::vector<size_t>& slice_shape, int dev_rank,
-                                                      size_t para_size) {
-  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, slice_shape, dev_rank);
-  size_t slice_offset = dev_tensor.GetTotalBytes() * (dev_rank % para_size);
-  size_t slice_bytes = dev_tensor.GetTotalBytes();
-  MemcpyKind memcpy_kind = GetMemcpyKind(input_tensor, dev_tensor);
-  MemcpyAsync(dev_tensor.GetPtr<void>(), input_tensor.GetPtr<void>() + slice_offset, slice_bytes, memcpy_kind,
-              context_->device->GetMemoryManageStream());
+Tensor CommonModelWeightLoader::TensorParallelSplit1D(const Tensor& input_tensor, int dev_rank, size_t para_size) {
+  KLLM_CHECK_WITH_INFO(input_tensor.shape[0] % para_size == 0, "Tensor shape[0] must be divisible by para_size");
+  const size_t slice_size = input_tensor.shape[0] / para_size;
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, {slice_size}, dev_rank);
+  const size_t slice_offset = dev_tensor.GetTotalBytes() * (dev_rank % para_size);
+  MemcpyAsync(dev_tensor.GetPtr<void>(), input_tensor.GetPtr<void>() + slice_offset, dev_tensor.GetTotalBytes(),
+              GetMemcpyKind(input_tensor, dev_tensor), context_->device->GetMemoryManageStream());
   return dev_tensor;
 }
 
 Tensor CommonModelWeightLoader::TensorParallelSplit2D(const Tensor& input_tensor, int dev_rank, size_t para_size,
                                                       TensorParallelMode tp_mode) {
-  if (tp_mode == TensorParallelMode::RowPara) {
-    KLLM_CHECK_WITH_INFO(input_tensor.shape[0] % para_size == 0, "Tensor shape[0] must be divisible by para_size");
-    std::vector<size_t> slice_shape = {input_tensor.shape[0] / para_size, input_tensor.shape[1]};
-    return TensorParallelSplit1D(input_tensor, slice_shape, dev_rank, para_size);
-  } else if (tp_mode == TensorParallelMode::ColPara) {
-    KLLM_CHECK_WITH_INFO(input_tensor.shape[1] % para_size == 0, "Tensor shape[1] must be divisible by para_size");
-
-    Tensor& permuted_input = GetTempTensor(input_tensor.shape, input_tensor.dtype, dev_rank);
-    MemcpyKind memcpy_kind = GetMemcpyKind(input_tensor, permuted_input);
-    MemcpyAsync(permuted_input.GetPtr<void>(), input_tensor.GetPtr<void>(), input_tensor.GetTotalBytes(), memcpy_kind,
+  const size_t type_size = GetTypeSize(input_tensor.dtype);
+  const size_t rank_offset = dev_rank % para_size;
+  // 根据并行模式确定切分维度和参数
+  const bool is_row_para = (tp_mode == TensorParallelMode::RowPara);
+  const size_t split_dim = is_row_para ? 0 : 1;
+  KLLM_CHECK_WITH_INFO(input_tensor.shape[split_dim] % para_size == 0,
+                       fmt::format("Tensor shape[{}] must be divisible by para_size", split_dim));
+  // 计算切分后的shape
+  const size_t split_size = input_tensor.shape[split_dim] / para_size;
+  std::vector<size_t> slice_shape = input_tensor.shape;
+  slice_shape[split_dim] = split_size;
+  // 计算Memcpy2D参数
+  const size_t rows = is_row_para ? split_size : input_tensor.shape[0];
+  const size_t cols = is_row_para ? input_tensor.shape[1] : split_size;
+  const size_t src_pitch = input_tensor.shape[1] * type_size;
+  const size_t dst_pitch = cols * type_size;
+  const size_t width = cols * type_size;
+  const size_t height = rows;
+  // 计算源数据起始位置
+  const size_t offset = is_row_para ? (split_size * rank_offset * src_pitch) : (split_size * rank_offset * type_size);
+  const void* src_ptr = input_tensor.GetPtr<uint8_t>() + offset;
+  // 创建目标tensor并执行拷贝
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, slice_shape, dev_rank);
+  MemcpyKind memcpy_kind = GetMemcpyKind(input_tensor, dev_tensor);
+  Memcpy2DAsync(dev_tensor.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, width, height, memcpy_kind,
                 context_->device->GetMemoryManageStream());
-    PermuteWeight(permuted_input, {1, 0}, dev_rank);
-
-    std::vector<size_t> slice_shape = {permuted_input.shape[0] / para_size, permuted_input.shape[1]};
-    Tensor split_tensor = TensorParallelSplit1D(permuted_input, slice_shape, dev_rank, para_size);
-
-    PermuteWeight(split_tensor, {1, 0}, dev_rank);
-    return split_tensor;
-  } else {
-    KLLM_THROW("For 2D tensor, only RowPara or ColPara is supported");
-  }
+  return dev_tensor;
 }
 
 Tensor CommonModelWeightLoader::TensorParallelSplit(const Tensor& input_tensor, int dev_rank, size_t para_size,
                                                     TensorParallelMode tp_mode) {
   if (input_tensor.shape.size() == 1) {
-    KLLM_CHECK_WITH_INFO(tp_mode == TensorParallelMode::RowPara, "For 1D tensor, only RowPara is supported");
-    KLLM_CHECK_WITH_INFO(input_tensor.shape[0] % para_size == 0, "Tensor shape[0] must be divisible by para_size");
-    std::vector<size_t> slice_shape = {input_tensor.shape[0] / para_size};
-    return TensorParallelSplit1D(input_tensor, slice_shape, dev_rank, para_size);
+    return TensorParallelSplit1D(input_tensor, dev_rank, para_size);
   } else if (input_tensor.shape.size() == 2) {
     return TensorParallelSplit2D(input_tensor, dev_rank, para_size, tp_mode);
   } else {
@@ -203,7 +205,10 @@ Tensor CommonModelWeightLoader::TensorParallelSplit(const Tensor& input_tensor, 
 
 Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank) {
   // 计算shape
-  std::vector<size_t> shape = {0, inputs_tensor[0].shape[1]};
+  std::vector<size_t> shape = {0};
+  if (inputs_tensor[0].shape.size() == 2) {
+    shape.push_back(inputs_tensor[0].shape[1]);
+  }
   for (size_t i = 0; i < inputs_tensor.size(); i++) {
     shape[0] += inputs_tensor[i].shape[0];
   }

@@ -15,6 +15,10 @@ Status CommonMethod::load_attn_q_k_v_proj(std::unordered_map<std::string, Tensor
     device_model_weights[weight_name] =
         common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
   }
+  if (CheckWeightNameEndMatched(weight_name, {".bias"})) {
+    device_model_weights[weight_name] =
+        common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+  }
   return Status();
 }
 
@@ -49,6 +53,14 @@ Status CommonMethod::load_mlp_down_proj(std::unordered_map<std::string, Tensor>&
   if (CheckWeightNameEndMatched(weight_name, {".weight"})) {
     device_model_weights[weight_name] =
         common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, tp_, TensorParallelMode::ColPara);
+  }
+  return Status();
+}
+
+Status CommonMethod::load_experts_gate(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                       const std::string& weight_name, const Tensor& weight_tensor, int dev_rank) {
+  if (CheckWeightNameEndMatched(weight_name, {".weight"})) {
+    device_model_weights[weight_name] = common_weight_loader_->MoveToDevice(weight_tensor, dev_rank);
   }
   return Status();
 }
@@ -119,6 +131,13 @@ Status CommonMethod::process_mlp_gate_up_proj(std::unordered_map<std::string, Te
 
 Status CommonMethod::process_mlp_down_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                                            const std::string& weight_prefix_name, int dev_rank) {
+  const std::string weight_name = weight_prefix_name + "weight";
+  common_weight_loader_->Permute2D(device_model_weights.at(weight_name), dev_rank);
+  return Status();
+}
+
+Status CommonMethod::process_experts_gate(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                          const std::string& weight_prefix_name, int dev_rank) {
   const std::string weight_name = weight_prefix_name + "weight";
   common_weight_loader_->Permute2D(device_model_weights.at(weight_name), dev_rank);
   return Status();
