@@ -5,8 +5,8 @@
 #include "model_loader/config_parser/model_config_parser_factory.h"
 
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config_parser.h"
+#include "models/deepseek_v3/deepseek_v3_config_parser.h"
 #include "models/llama/llama_model_config_parser.h"
-#include "models/new_deepseek_v3/new_deepseek_v3_config_parser.h"
 #include "models/qwen/new_qwen_config_parser.h"
 #include "models/qwen2_moe/new_qwen2_moe_config_parser.h"
 #include "models/qwen3_moe/new_qwen3_moe_config_parser.h"
@@ -22,7 +22,7 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_DEEPSEEK: {
-      model_config_parser = std::make_shared<NewDeepSeekV3ConfigParser>();
+      model_config_parser = std::make_shared<DeepSeekV3ConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_QWEN: {

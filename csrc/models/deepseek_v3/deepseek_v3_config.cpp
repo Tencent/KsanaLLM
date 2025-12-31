@@ -2,11 +2,11 @@
 
 ==============================================================================*/
 
-#include "models/new_deepseek_v3/new_deepseek_v3_config.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 
 namespace ksana_llm {
 
-bool NewDeepSeekV3Config::ContainGptqWeights() const {
+bool DeepSeekV3Config::ContainGptqWeights() const {
   if (quant_config.method == QUANT_GPTQ) {
     return true;
   } else {
@@ -19,7 +19,7 @@ bool NewDeepSeekV3Config::ContainGptqWeights() const {
   return false;
 }
 
-QuantConfig NewDeepSeekV3Config::GetGptqQuantConfig() {
+QuantConfig DeepSeekV3Config::GetGptqQuantConfig() {
   if (quant_config.method == QUANT_GPTQ) {
     return quant_config;
   } else {
@@ -32,7 +32,7 @@ QuantConfig NewDeepSeekV3Config::GetGptqQuantConfig() {
   KLLM_THROW("Try to Get GPTQ Quant Config But Not Found.");
 }
 
-bool NewDeepSeekV3Config::IsWeightMatchGptq(const std::string& weight_name) {
+bool DeepSeekV3Config::IsWeightMatchGptq(const std::string& weight_name) {
   if (quant_config.method == QUANT_GPTQ) {
     return true;
   } else {
@@ -58,7 +58,7 @@ bool NewDeepSeekV3Config::IsWeightMatchGptq(const std::string& weight_name) {
   }
 }
 
-bool NewDeepSeekV3Config::IsGptqContain(const std::string& weight_name) {
+bool DeepSeekV3Config::IsGptqContain(const std::string& weight_name) {
   std::vector<std::string> gptq_weights_suffix = {"qweight", "scales", "qzeros", "g_idx"};
   if (GetGptqQuantConfig().input_scale) {
     gptq_weights_suffix.push_back("input_scale");

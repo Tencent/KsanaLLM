@@ -27,8 +27,8 @@ if(NOT WITH_LIGHTLY_CI_TEST)
   message(STATUS "llama_model_loader_test_SRCS: ${llama_model_loader_test_SRCS}")
   cpp_test(llama_model_loader_test SRCS ${llama_model_loader_test_SRCS} DEPS utils models LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
-  # new_deepseek_v3_model_loader_test
-  file(GLOB_RECURSE new_deepseek_v3_model_loader_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/model_loader/new_deepseek_v3_model_loader_test.cpp)
-  message(STATUS "new_deepseek_v3_model_loader_test_SRCS: ${new_deepseek_v3_model_loader_test_SRCS}")
-  cpp_test(new_deepseek_v3_model_loader_test SRCS ${new_deepseek_v3_model_loader_test_SRCS} DEPS utils models LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+  # deepseek_v3_model_loader_test
+  file(GLOB_RECURSE deepseek_v3_model_loader_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/model_loader/deepseek_v3_model_loader_test.cpp)
+  message(STATUS "deepseek_v3_model_loader_test_SRCS: ${deepseek_v3_model_loader_test_SRCS}")
+  cpp_test(deepseek_v3_model_loader_test SRCS ${deepseek_v3_model_loader_test_SRCS} DEPS utils models LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 endif()

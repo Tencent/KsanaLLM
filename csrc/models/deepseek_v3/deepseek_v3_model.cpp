@@ -4,16 +4,14 @@
 
 #include "models/deepseek_v3/deepseek_v3_model.h"
 
-#include <vector>
-
-#include "device/common_device.h"
 #include "device/device_utils.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
+#include "modules/basic/add.h"
+#include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
 #include "profiler/sched_event_tracer.h"
-#include "utils/barrier.h"
 
 namespace ksana_llm {
 

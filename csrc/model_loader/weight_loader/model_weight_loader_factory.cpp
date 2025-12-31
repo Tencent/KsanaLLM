@@ -10,8 +10,8 @@
 #include "utils/string_utils.h"
 
 #include "models/arc_hunyuan_video/arc_hunyuan_video_weight_loader.h"
+#include "models/deepseek_v3/deepseek_v3_weight_loader.h"
 #include "models/llama/llama_model_weight_loader.h"
-#include "models/new_deepseek_v3/new_deepseek_v3_weight_loader.h"
 #include "models/qwen/new_qwen_weight_loader.h"
 #include "models/qwen2_moe/new_qwen2_moe_weight_loader.h"
 #include "models/qwen3_moe/new_qwen3_moe_weight_loader.h"
@@ -29,7 +29,7 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_DEEPSEEK: {
-      model_weight_loader = std::make_shared<NewDeepSeekV3WeightLoader>(model_config, env, context);
+      model_weight_loader = std::make_shared<DeepSeekV3WeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_QWEN: {

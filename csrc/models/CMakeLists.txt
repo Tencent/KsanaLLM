@@ -23,7 +23,6 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/models/internlmxcomposer2/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/hunyuan_large/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v3/*.cpp
-  ${PROJECT_SOURCE_DIR}/csrc/models/new_deepseek_v3/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/hunyuan_turbo/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/arc_hunyuan_video/*.cpp)
 

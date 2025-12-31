@@ -18,7 +18,7 @@
 #include "model_loader/model_loader_utils.h"
 #include "model_loader/weight_loader/model_weight_loader.h"
 
-#include "models/new_deepseek_v3/new_deepseek_v3_config.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 
 #include "configure/environment.h"
 #include "device/common_device.h"
@@ -32,7 +32,7 @@
 
 using namespace ksana_llm;
 
-class NewDeepSeekV3LoaderTest : public testing::Test {
+class DeepSeekV3LoaderTest : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
@@ -59,7 +59,7 @@ class NewDeepSeekV3LoaderTest : public testing::Test {
   ParallelismBasicConfig parallel_basic_config_;
 };
 
-TEST_F(NewDeepSeekV3LoaderTest, TestNewDeepSeekV3ConfigParser) {
+TEST_F(DeepSeekV3LoaderTest, TestDeepSeekV3ConfigParser) {
   std::vector<std::string> model_dirs = {"/model/DeepSeek-V2-Lite-Chat-17868/", "/model/DeepSeek-R1-17832-fix-bf16/"};
 
   std::vector<int> head_nums = {16, 128};
@@ -88,31 +88,30 @@ TEST_F(NewDeepSeekV3LoaderTest, TestNewDeepSeekV3ConfigParser) {
     EXPECT_TRUE(model_config);
 
     // Check real type.
-    EXPECT_TRUE(typeid(NewDeepSeekV3Config) == typeid(*model_config));
+    EXPECT_TRUE(typeid(DeepSeekV3Config) == typeid(*model_config));
 
     // check config type.
-    std::shared_ptr<NewDeepSeekV3Config> new_deepseek_v3_config =
-        std::dynamic_pointer_cast<NewDeepSeekV3Config>(model_config);
+    std::shared_ptr<DeepSeekV3Config> deepseek_v3_config = std::dynamic_pointer_cast<DeepSeekV3Config>(model_config);
 
     // Check common info.
-    EXPECT_EQ(new_deepseek_v3_config->model_dir, model_dir);
-    EXPECT_EQ(new_deepseek_v3_config->model_format, model_formats[i]);
-    EXPECT_EQ(new_deepseek_v3_config->model_arch, ModelArchitecture::ARCH_DEEPSEEK);
+    EXPECT_EQ(deepseek_v3_config->model_dir, model_dir);
+    EXPECT_EQ(deepseek_v3_config->model_format, model_formats[i]);
+    EXPECT_EQ(deepseek_v3_config->model_arch, ModelArchitecture::ARCH_DEEPSEEK);
 
     // Check value.
-    EXPECT_EQ(new_deepseek_v3_config->head_num, head_nums[i]);
-    EXPECT_EQ(new_deepseek_v3_config->hidden_units, hidden_units[i]);
-    EXPECT_EQ(new_deepseek_v3_config->inter_size, inter_sizes[i]);
-    EXPECT_EQ(new_deepseek_v3_config->num_layer, num_layers[i]);
-    EXPECT_EQ(new_deepseek_v3_config->vocab_size, vocab_sizes[i]);
-    EXPECT_EQ(new_deepseek_v3_config->mla_config.q_lora_rank, q_lora_ranks[i]);
-    EXPECT_EQ(new_deepseek_v3_config->mla_config.kv_lora_rank, kv_lora_ranks[i]);
-    EXPECT_EQ(new_deepseek_v3_config->num_key_value_heads, num_key_value_heads[i]);
-    EXPECT_EQ(new_deepseek_v3_config->max_position_embeddings, max_position_embeddings[i]);
+    EXPECT_EQ(deepseek_v3_config->head_num, head_nums[i]);
+    EXPECT_EQ(deepseek_v3_config->hidden_units, hidden_units[i]);
+    EXPECT_EQ(deepseek_v3_config->inter_size, inter_sizes[i]);
+    EXPECT_EQ(deepseek_v3_config->num_layer, num_layers[i]);
+    EXPECT_EQ(deepseek_v3_config->vocab_size, vocab_sizes[i]);
+    EXPECT_EQ(deepseek_v3_config->mla_config.q_lora_rank, q_lora_ranks[i]);
+    EXPECT_EQ(deepseek_v3_config->mla_config.kv_lora_rank, kv_lora_ranks[i]);
+    EXPECT_EQ(deepseek_v3_config->num_key_value_heads, num_key_value_heads[i]);
+    EXPECT_EQ(deepseek_v3_config->max_position_embeddings, max_position_embeddings[i]);
   }
 }
 
-TEST_F(NewDeepSeekV3LoaderTest, TestNewDeepSeekV3WeightLoader) {
+TEST_F(DeepSeekV3LoaderTest, TestDeepSeekV3WeightLoader) {
   std::vector<std::string> model_dirs = {"/model/DeepSeek-R1-17832-fix-bf16/"};
 
   for (size_t i = 0; i < model_dirs.size(); ++i) {

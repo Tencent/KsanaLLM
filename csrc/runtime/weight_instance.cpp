@@ -33,8 +33,8 @@
 #include "utils/pytorch_file_tensor_loader.h"
 #include "utils/safetensors_file_tensor_loader.h"
 
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/llama/llama_model_config.h"
-#include "models/new_deepseek_v3/new_deepseek_v3_config.h"
 #include "models/qwen/new_qwen_config.h"
 
 namespace ksana_llm {

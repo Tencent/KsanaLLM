@@ -2,49 +2,37 @@
 
 ==============================================================================*/
 
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <limits>
-#include <regex>
-#include <string>
+#include "models/deepseek_v3/deepseek_v3_weight_loader.h"
 
-#include "device/device_types.h"
+#include <regex>
+
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
-#include "models/base/model_arch.h"
-#include "models/base/model_format.h"
-#include "models/new_deepseek_v3/new_deepseek_v3_config.h"
-#include "models/new_deepseek_v3/new_deepseek_v3_weight_loader.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
-#include "utils/ret_code.h"
-#include "utils/status.h"
 #include "utils/string_utils.h"
-#include "utils/tensor.h"
 
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"
 #endif
 
 namespace ksana_llm {
-NewDeepSeekV3WeightLoader::NewDeepSeekV3WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
-                                                     std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
+DeepSeekV3WeightLoader::DeepSeekV3WeightLoader(std::shared_ptr<BaseModelConfig> model_config,
+                                               std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
     : BaseModelWeightLoader(model_config, env, context) {
   // Initialize pipeline config, for distributed mode.
   env->GetPipelineConfig(pipeline_config_);
   env->GetRuntimeConfig(runtime_config_);
   weights_to_permute_.resize(runtime_config_.parallel_basic_config.tensor_parallel_size);
 
-  std::shared_ptr<NewDeepSeekV3Config> new_deepseek_v3_config =
-      std::dynamic_pointer_cast<NewDeepSeekV3Config>(model_config_);
+  std::shared_ptr<DeepSeekV3Config> deepseek_v3_config = std::dynamic_pointer_cast<DeepSeekV3Config>(model_config_);
 
-  InitWeightLoaderImpl(new_deepseek_v3_config);
+  InitWeightLoaderImpl(deepseek_v3_config);
 }
 
-NewDeepSeekV3WeightLoader::~NewDeepSeekV3WeightLoader() {}
+DeepSeekV3WeightLoader::~DeepSeekV3WeightLoader() {}
 
-Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
+Status DeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   const std::vector<std::string> skip_list = {"self_attn.rotary_emb.inv_freq"};
 
   const int lower_layer_idx = pipeline_config_.lower_layer_idx;
@@ -97,15 +85,14 @@ Status NewDeepSeekV3WeightLoader::FilterWeightNames(std::vector<std::string>& we
   return Status();
 }
 
-Status NewDeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
-                                                          int dev_rank) {
-  std::shared_ptr<NewDeepSeekV3Config> new_deepseek_v3_config =
-      std::dynamic_pointer_cast<NewDeepSeekV3Config>(model_config_);
+Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                       int dev_rank) {
+  std::shared_ptr<DeepSeekV3Config> deepseek_v3_config = std::dynamic_pointer_cast<DeepSeekV3Config>(model_config_);
   std::unordered_set<std::string> post_processed_weights;
-  if (new_deepseek_v3_config->quant_config.is_fp8_blockwise) {
+  if (deepseek_v3_config->quant_config.is_fp8_blockwise) {
 #if defined(ENABLE_FP8) && defined(ENABLE_FP8_TORCH)
     // Post process weight and scale for q_b_proj and kv_b_proj
-    weight_impl_->PostProcessFp8E4m3BlockWiseQuantWeights(dev_weights_map, dev_rank, new_deepseek_v3_config);
+    weight_impl_->PostProcessFp8E4m3BlockWiseQuantWeights(dev_weights_map, dev_rank, deepseek_v3_config);
 #endif
     for (auto& [weight_name, weight_tensor] : dev_weights_map) {
       // for fp8 weight, bind weight scale
@@ -148,42 +135,40 @@ Status NewDeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std
       CastDeviceTensorType(weight_tensor, TYPE_FP32, dev_rank);
       continue;
     }
-    if (weight_tensor.dtype != new_deepseek_v3_config->weight_data_type) {
+    if (weight_tensor.dtype != deepseek_v3_config->weight_data_type) {
       KLLM_LOG_DEBUG << fmt::format("Dev_rank-{}, cast weight {}, from {} to {}\n", dev_rank, weight_name,
-                                    weight_tensor.dtype, new_deepseek_v3_config->weight_data_type);
-      CastDeviceTensorType(weight_tensor, new_deepseek_v3_config->weight_data_type, dev_rank);
+                                    weight_tensor.dtype, deepseek_v3_config->weight_data_type);
+      CastDeviceTensorType(weight_tensor, deepseek_v3_config->weight_data_type, dev_rank);
     }
   }
 
-  if (new_deepseek_v3_config->ContainGptqWeights()) {
+  if (deepseek_v3_config->ContainGptqWeights()) {
     KLLM_LOG_DEBUG << "Start gptq post process";
-    weight_impl_->PostProcessInt4QuantWeights(dev_weights_map, dev_rank, new_deepseek_v3_config);
+    weight_impl_->PostProcessInt4QuantWeights(dev_weights_map, dev_rank, deepseek_v3_config);
   }
 
   return Status();
 }
 
-Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
-                                                      int dev_rank,
-                                                      std::unordered_map<std::string, Tensor>& device_model_weights,
-                                                      std::unordered_map<std::string, Tensor>& left_host_weights) {
-  std::shared_ptr<NewDeepSeekV3Config> new_deepseek_v3_config =
-      std::dynamic_pointer_cast<NewDeepSeekV3Config>(model_config_);
+Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
+                                                   int dev_rank,
+                                                   std::unordered_map<std::string, Tensor>& device_model_weights,
+                                                   std::unordered_map<std::string, Tensor>& left_host_weights) {
+  std::shared_ptr<DeepSeekV3Config> deepseek_v3_config = std::dynamic_pointer_cast<DeepSeekV3Config>(model_config_);
 
   int32_t layer_idx = -1, expert_idx = -1;
-  size_t num_experts = new_deepseek_v3_config->moe_config.num_experts;
-  bool use_vllm_moe = new_deepseek_v3_config->moe_config.use_vllm_moe;
+  size_t num_experts = deepseek_v3_config->moe_config.num_experts;
+  bool use_vllm_moe = deepseek_v3_config->moe_config.use_vllm_moe;
   // moe combines tensor parallel and moe parallel
-  ExpertParallelConfig& expert_parallel_config = new_deepseek_v3_config->expert_parallel_config;
+  ExpertParallelConfig& expert_parallel_config = deepseek_v3_config->expert_parallel_config;
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
   size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
   size_t num_experts_per_rank = DivRoundUp(num_experts, global_expert_para_size);
   // init expert map
   std::vector<int> expert_map(num_experts, -1);
   size_t rank_expert_offset = expert_node_rank * expert_parallel_config.expert_para_size * num_experts_per_rank;
-  size_t expert_offset = (global_expert_para_size > 1)
-                             ? ((dev_rank % new_deepseek_v3_config->expert_para_size) * num_experts_per_rank)
-                             : 0;
+  size_t expert_offset =
+      (global_expert_para_size > 1) ? ((dev_rank % deepseek_v3_config->expert_para_size) * num_experts_per_rank) : 0;
   size_t expert_start_id = rank_expert_offset + expert_offset;
   size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
   for (size_t i = expert_start_id; i < expert_end_id; ++i) {
@@ -196,23 +181,23 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
                                expert_start_id, expert_end_id);
 
   size_t moe_inter_size_per_rank =
-      DivRoundUp(new_deepseek_v3_config->moe_config.moe_inter_size, new_deepseek_v3_config->moe_tensor_para_size);
-  size_t hidden_units = new_deepseek_v3_config->hidden_units;
+      DivRoundUp(deepseek_v3_config->moe_config.moe_inter_size, deepseek_v3_config->moe_tensor_para_size);
+  size_t hidden_units = deepseek_v3_config->hidden_units;
   std::vector<size_t> up_gate_experts_shape = {num_experts_per_rank,
                                                /* up & gate*/ moe_inter_size_per_rank * 2, hidden_units};
   std::vector<size_t> down_experts_shape = {num_experts_per_rank, hidden_units, moe_inter_size_per_rank};
 
   size_t attn_tp_size = context_->global->GetAttentionTensorParallelSize();
   size_t attn_dev_rank = dev_rank % attn_tp_size;
-  size_t kv_lora_rank = new_deepseek_v3_config->mla_config.kv_lora_rank;
-  size_t qk_rope_head_dim = new_deepseek_v3_config->mla_config.qk_rope_head_dim;
-  size_t qk_nope_head_dim = new_deepseek_v3_config->mla_config.qk_nope_head_dim;
-  size_t v_head_dim = new_deepseek_v3_config->mla_config.v_head_dim;
-  size_t q_lora_rank = new_deepseek_v3_config->mla_config.q_lora_rank;
-  size_t head_num = new_deepseek_v3_config->head_num;
-  size_t head_num_tp = static_cast<size_t>(DivRoundUp(new_deepseek_v3_config->head_num, attn_tp_size));
+  size_t kv_lora_rank = deepseek_v3_config->mla_config.kv_lora_rank;
+  size_t qk_rope_head_dim = deepseek_v3_config->mla_config.qk_rope_head_dim;
+  size_t qk_nope_head_dim = deepseek_v3_config->mla_config.qk_nope_head_dim;
+  size_t v_head_dim = deepseek_v3_config->mla_config.v_head_dim;
+  size_t q_lora_rank = deepseek_v3_config->mla_config.q_lora_rank;
+  size_t head_num = deepseek_v3_config->head_num;
+  size_t head_num_tp = static_cast<size_t>(DivRoundUp(deepseek_v3_config->head_num, attn_tp_size));
 
-  if (new_deepseek_v3_config->model_format == ModelFormat::GGUF) {
+  if (deepseek_v3_config->model_format == ModelFormat::GGUF) {
     return Status(RET_INVALID_ARGUMENT, "Not support GGUF format yet.");
   }
 
@@ -221,8 +206,8 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
   for (auto& [origin_file_weight_name, host_weight_tensor] : host_model_weights) {
     std::string file_weight_name = origin_file_weight_name;
     // replace weight name with condition
-    if (new_deepseek_v3_config->ContainGptqWeights() && new_deepseek_v3_config->IsWeightMatchGptq(file_weight_name)) {
-      for (const auto& [pattern, format] : new_deepseek_v3_config->w4a8_patterns_) {
+    if (deepseek_v3_config->ContainGptqWeights() && deepseek_v3_config->IsWeightMatchGptq(file_weight_name)) {
+      for (const auto& [pattern, format] : deepseek_v3_config->w4a8_patterns_) {
         if (std::regex_search(origin_file_weight_name, pattern)) {
           file_weight_name = std::regex_replace(origin_file_weight_name, pattern, format);
           break;
@@ -231,8 +216,8 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
     }
 
     // for GPTQ weight or moe-int4(mixed with fp8) weight, save to host_gptq_weights and load later
-    if (new_deepseek_v3_config->ContainGptqWeights() && new_deepseek_v3_config->IsWeightMatchGptq(file_weight_name) &&
-        new_deepseek_v3_config->IsGptqContain(file_weight_name)) {
+    if (deepseek_v3_config->ContainGptqWeights() && deepseek_v3_config->IsWeightMatchGptq(file_weight_name) &&
+        deepseek_v3_config->IsGptqContain(file_weight_name)) {
       host_gptq_weights.emplace(file_weight_name, host_weight_tensor);
       continue;
     }
@@ -256,13 +241,13 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
         continue;
       }
 #ifdef ENABLE_FP8
-      if (new_deepseek_v3_config->quant_config.is_fp8_blockwise &&
-          weight_impl_->LoadMoeFp8E4m3BlockWiseScale(file_weight_name, host_weight_tensor, dev_rank,
-                                                     new_deepseek_v3_config, device_model_weights, expert_idx_)) {
+      if (deepseek_v3_config->quant_config.is_fp8_blockwise &&
+          weight_impl_->LoadMoeFp8E4m3BlockWiseScale(file_weight_name, host_weight_tensor, dev_rank, deepseek_v3_config,
+                                                     device_model_weights, expert_idx_)) {
         continue;
       }
 #endif
-      if (new_deepseek_v3_config->quant_config.method == QUANT_FP8_E4M3 &&
+      if (deepseek_v3_config->quant_config.method == QUANT_FP8_E4M3 &&
           (file_weight_name.find("input_scale") != std::string::npos ||
            file_weight_name.find("weight_scale") != std::string::npos)) {
         continue;
@@ -280,7 +265,7 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
 
         size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(host_weight_tensor.dtype);
         size_t double_expert_pitch = expert_pitch * 2;
-        size_t src_upgate_offset = new_deepseek_v3_config->moe_tensor_para_size > 1
+        size_t src_upgate_offset = deepseek_v3_config->moe_tensor_para_size > 1
                                        ? (dev_rank / expert_parallel_config.expert_para_size) * expert_pitch
                                        : 0;
 
@@ -308,10 +293,10 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
         }
 
         size_t dst_pitch = moe_inter_size_per_rank * GetTypeSize(host_weight_tensor.dtype);
-        size_t src_pitch = moe_inter_size_per_rank * new_deepseek_v3_config->moe_tensor_para_size *
-                           GetTypeSize(host_weight_tensor.dtype);
+        size_t src_pitch =
+            moe_inter_size_per_rank * deepseek_v3_config->moe_tensor_para_size * GetTypeSize(host_weight_tensor.dtype);
         size_t expert_pitch = moe_inter_size_per_rank * hidden_units * GetTypeSize(host_weight_tensor.dtype);
-        size_t src_down_offset = new_deepseek_v3_config->moe_tensor_para_size > 1
+        size_t src_down_offset = deepseek_v3_config->moe_tensor_para_size > 1
                                      ? (dev_rank / expert_parallel_config.expert_para_size) * dst_pitch
                                      : 0;
         Tensor& down_expert_tensor = device_model_weights.at(down_experts_name);
@@ -327,9 +312,9 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
     if (file_weight_name.find("self_attn") != std::string::npos &&
         file_weight_name.find("norm.") == std::string::npos) {
 #ifdef ENABLE_FP8
-      if (new_deepseek_v3_config->quant_config.is_fp8_blockwise &&
-          weight_impl_->LoadMlaFp8E4m3BlockWiseScale(file_weight_name, host_weight_tensor, dev_rank,
-                                                     new_deepseek_v3_config, device_model_weights)) {
+      if (deepseek_v3_config->quant_config.is_fp8_blockwise &&
+          weight_impl_->LoadMlaFp8E4m3BlockWiseScale(file_weight_name, host_weight_tensor, dev_rank, deepseek_v3_config,
+                                                     device_model_weights)) {
         continue;
       }
 #endif
@@ -345,7 +330,7 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
               file_weight_name, host_weight_tensor.shape[0], qk_nope_head_dim, qk_rope_head_dim));
         }
 
-        if (!new_deepseek_v3_config->quant_config.is_fp8_blockwise) {
+        if (!deepseek_v3_config->quant_config.is_fp8_blockwise) {
           std::vector<size_t> q_b_nope_rope_shape = {
               static_cast<size_t>(DivRoundUp(head_num * (qk_nope_head_dim + qk_rope_head_dim), attn_tp_size)),
               host_weight_tensor.shape[1]};
@@ -442,7 +427,7 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
               file_weight_name, kv_lora_rank, qk_rope_head_dim));
         }
 
-        if (!new_deepseek_v3_config->quant_config.is_fp8_blockwise) {
+        if (!deepseek_v3_config->quant_config.is_fp8_blockwise) {
           // For kv_b_nope_proj weight load
           std::string kv_b_nope_name =
               file_weight_name.substr(0, file_weight_name.find_first_of('_')) + "_attn.kv_b_nope_proj.weight";
@@ -522,10 +507,10 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
         // bf16/fp16: Transpose, then split along axis = 0
         // fp8: Transpose, then split along axis = 0, then transpose
         size_t split_size =
-            runtime_config_.enable_o_proj_out_of_dp ? new_deepseek_v3_config->tensor_para_size : attn_tp_size;
+            runtime_config_.enable_o_proj_out_of_dp ? deepseek_v3_config->tensor_para_size : attn_tp_size;
         Tensor dev_tensor;
-        weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, new_deepseek_v3_config, split_size,
-                                         new_deepseek_v3_config->is_quant);
+        weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, deepseek_v3_config, split_size,
+                                         deepseek_v3_config->is_quant);
 
         device_model_weights[file_weight_name] = dev_tensor;
         continue;
@@ -543,12 +528,12 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
       Tensor dev_tensor;
       size_t mlp_tensor_para_size =
           runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
-      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, new_deepseek_v3_config,
-                                  mlp_tensor_para_size, !new_deepseek_v3_config->is_quant);
-      if (new_deepseek_v3_config->use_mla && new_deepseek_v3_config->type != "deepseek_v2") {
+      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, deepseek_v3_config, mlp_tensor_para_size,
+                                  !deepseek_v3_config->is_quant);
+      if (deepseek_v3_config->use_mla && deepseek_v3_config->type != "deepseek_v2") {
         // deepseek v3 need to combine gate & up proj
         weight_impl_->ProcessGateUpProjWeight(file_weight_name, dev_tensor, device_model_weights, dev_rank,
-                                              new_deepseek_v3_config->is_quant);
+                                              deepseek_v3_config->is_quant);
       } else {
         device_model_weights[file_weight_name] = dev_tensor;
       }
@@ -566,8 +551,8 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
       Tensor dev_tensor;
       size_t mlp_tensor_para_size =
           runtime_config_.enable_full_shared_expert ? 1 : context_->global->GetTensorParallelSize();
-      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, new_deepseek_v3_config,
-                                       mlp_tensor_para_size, new_deepseek_v3_config->is_quant);
+      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, deepseek_v3_config,
+                                       mlp_tensor_para_size, deepseek_v3_config->is_quant);
       device_model_weights[file_weight_name] = dev_tensor;
       continue;
     }
@@ -605,7 +590,7 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
     // Split along axis = 0
     if (file_weight_name.find(".eh_proj.weight") != std::string::npos) {
       Tensor dev_tensor;
-      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, new_deepseek_v3_config,
+      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, deepseek_v3_config,
                                   context_->global->GetTensorParallelSize(), true);
       device_model_weights[file_weight_name] = dev_tensor;
       continue;
@@ -616,7 +601,7 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
     // Embedding TP needs to be transposed first, then split, and then transposed back.
     if (CheckWeightNameMatched(file_weight_name, {"model.embed_tokens.weight"}, true)) {
       Tensor dev_tensor;
-      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, new_deepseek_v3_config,
+      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, deepseek_v3_config,
                                        context_->global->GetTensorParallelSize(), true);
 
       device_model_weights[file_weight_name] = dev_tensor;
@@ -627,7 +612,7 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
     // lm_head need to split along axis = 0, and then transpose
     if (CheckWeightNameMatched(file_weight_name, {"lm_head.weight"}, true)) {
       Tensor permute_dev_tensor;
-      weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank, new_deepseek_v3_config,
+      weight_impl_->SplitOptTrans(host_weight_tensor, permute_dev_tensor, dev_rank, deepseek_v3_config,
                                   context_->global->GetTensorParallelSize(), true);
       device_model_weights[file_weight_name] = permute_dev_tensor;
       continue;
@@ -635,27 +620,27 @@ Status NewDeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<s
   }
 
   // Load gptq weights here
-  if (new_deepseek_v3_config->ContainGptqWeights()) {
-    weight_impl_->LoadInt4QuantWeight(host_gptq_weights, dev_rank, device_model_weights, new_deepseek_v3_config);
+  if (deepseek_v3_config->ContainGptqWeights()) {
+    weight_impl_->LoadInt4QuantWeight(host_gptq_weights, dev_rank, device_model_weights, deepseek_v3_config);
   }
 
   return Status();
 }
 
-Status NewDeepSeekV3WeightLoader::InitWeightLoaderImpl(std::shared_ptr<NewDeepSeekV3Config>& new_deepseek_v3_config) {
-  switch (new_deepseek_v3_config->weight_data_type) {
+Status DeepSeekV3WeightLoader::InitWeightLoaderImpl(std::shared_ptr<DeepSeekV3Config>& deepseek_v3_config) {
+  switch (deepseek_v3_config->weight_data_type) {
     case DataType::TYPE_FP32:
-      weight_impl_ = std::make_unique<NewDeepSeekV3WeightImpl<float>>(context_, runtime_config_);
+      weight_impl_ = std::make_unique<DeepSeekV3WeightImpl<float>>(context_, runtime_config_);
       break;
     case DataType::TYPE_BF16:
-      weight_impl_ = std::make_unique<NewDeepSeekV3WeightImpl<bfloat16>>(context_, runtime_config_);
+      weight_impl_ = std::make_unique<DeepSeekV3WeightImpl<bfloat16>>(context_, runtime_config_);
       break;
     case DataType::TYPE_FP16:
-      weight_impl_ = std::make_unique<NewDeepSeekV3WeightImpl<float16>>(context_, runtime_config_);
+      weight_impl_ = std::make_unique<DeepSeekV3WeightImpl<float16>>(context_, runtime_config_);
       break;
     default:
       // Handle unexpected data type if needed
-      KLLM_THROW(fmt::format("Unexpected data type: {}", new_deepseek_v3_config->weight_data_type));
+      KLLM_THROW(fmt::format("Unexpected data type: {}", deepseek_v3_config->weight_data_type));
       break;
   }
   return Status();
