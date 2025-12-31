@@ -15,6 +15,9 @@
 
 namespace ksana_llm {
 
+// Forward declaration
+struct VocabInfo;
+
 class GrammarMatcherWrapper;
 using CompiledGrammar = xgrammar::CompiledGrammar;
 
@@ -32,9 +35,7 @@ class GrammarBackend {
 
   // Factory method to create appropriate backend implementation
   // Returns nullptr if creation fails.
-  static std::unique_ptr<GrammarBackend> Create(const std::vector<std::string>& vocab,
-                                                int vocab_size,
-                                                const std::vector<int>& stop_token_ids);
+  static std::unique_ptr<GrammarBackend> Create(const VocabInfo& vocab_info);
 
  protected:
   mutable std::mutex mutex_;

@@ -3,7 +3,10 @@
 
 #include "utils/tokenizer.h"
 
+#include <xgrammar/xgrammar.h>
+
 #include "configure/environment.h"
+#include "nlohmann/json.hpp"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 
@@ -95,6 +98,47 @@ Status Tokenizer::GetVocabInfo(std::vector<std::string>& vocab, int& vocab_size,
   } catch (const std::exception& e) {
     KLLM_LOG_WARNING << "Failed to extract tokenizer info: " << e.what();
     return Status(RET_INVALID_ARGUMENT, "Failed to extract tokenizer information");
+  }
+}
+
+Status Tokenizer::DetectTokenizerMetadata(VocabInfo& vocab_info) {
+  try {
+    pybind11::gil_scoped_acquire acquire;
+
+    // Check if it's PreTrainedTokenizerFast
+    pybind11::module transformers = pybind11::module::import("transformers");
+    pybind11::object fast_tokenizer_class = transformers.attr("PreTrainedTokenizerFast");
+    
+    if (pybind11::isinstance(tokenizer_, fast_tokenizer_class)) {
+      // Get backend_tokenizer.to_str()
+      pybind11::object backend_tokenizer = tokenizer_.attr("backend_tokenizer");
+      std::string backend_str = backend_tokenizer.attr("to_str")().cast<std::string>();
+      
+      // Use XGrammar C++ API to detect metadata
+      std::string metadata_str = xgrammar::TokenizerInfo::DetectMetadataFromHF(backend_str);
+      KLLM_LOG_INFO << "XGrammar detected metadata: " << metadata_str;
+      
+      // Parse metadata JSON: {"vocab_type": 1, "add_prefix_space": false}
+      nlohmann::json metadata_json = nlohmann::json::parse(metadata_str);
+      
+      if (metadata_json.contains("vocab_type")) {
+        vocab_info.vocab_type = metadata_json["vocab_type"].get<int>();
+      }
+      
+      if (metadata_json.contains("add_prefix_space")) {
+        vocab_info.add_prefix_space = metadata_json["add_prefix_space"].get<bool>();
+      }
+
+      KLLM_LOG_INFO << "Detected tokenizer type: " << vocab_info.vocab_type
+                    << ", add_prefix_space: " << vocab_info.add_prefix_space;
+    } else {
+      KLLM_LOG_INFO << "Not a PreTrainedTokenizerFast, using default tokenizer type: RAW";
+    }
+
+    return Status();
+  } catch (const std::exception& e) {
+    KLLM_LOG_WARNING << "Failed to detect tokenizer type: " << e.what() << ", using default: RAW";
+    return Status(RET_RUNTIME_FAILED, "Failed to detect tokenizer metadata");
   }
 }
 

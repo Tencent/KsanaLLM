@@ -62,7 +62,9 @@ ServingOp::~ServingOp() {
 
 void ServingOp::InitIpc() { inference_supervisor_->InitIpc(); }
 
-void ServingOp::InitServing() { STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_)); }
+void ServingOp::InitServing(int think_end_token_id) {
+  STATUS_CHECK_FAILURE(inference_supervisor_->InitService(endpoint_config_, think_end_token_id));
+}
 
 void ServingOp::StartExecutor() { STATUS_CHECK_FAILURE(inference_supervisor_->InitExecutor()); }
 
@@ -219,7 +221,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
   pybind11::class_<ksana_llm::ServingOp, std::shared_ptr<ksana_llm::ServingOp>>(m, "Serving")
       .def(pybind11::init<std::string, bool, int>())
       .def("init_ipc", &ksana_llm::ServingOp::InitIpc)
-      .def("init_serving", &ksana_llm::ServingOp::InitServing)
+      .def("init_serving", &ksana_llm::ServingOp::InitServing, py::arg("think_end_token_id") = -1)
       .def("start_executor", &ksana_llm::ServingOp::StartExecutor)
       .def_readwrite("endpoint_config", &ksana_llm::ServingOp::endpoint_config_)
       .def("generate",

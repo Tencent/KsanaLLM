@@ -13,6 +13,8 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
   BatchSchedulerConfig batch_scheduler_config;
   env_->GetBatchSchedulerConfig(batch_scheduler_config);
   sampler_ = std::make_shared<Sampler>(batch_scheduler_config, context_->device->GetDeviceId(), context_);
+
+  vocab_size_ = env_->GetVocabSize();
 }
 
 void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
@@ -50,6 +52,58 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
   }
 }
 
+Status ModelSampler::GenerateAndApplyBitmask(size_t multi_batch_id,
+                                           std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                           std::vector<SamplingRequest>& sampling_reqs) {
+  if (sampling_reqs.empty()) {
+    return Status();
+  }
+
+  // Collect requests that have structured generators
+  std::vector<size_t> logits_offsets;
+  std::vector<int32_t> combined_bitmask;
+
+  for (size_t i = 0; i < reqs.size(); ++i) {
+    auto& req = reqs[i];
+    if (req->structured_generator) {
+      // Skip if generator is already terminated
+      if (req->structured_generator->IsTerminated()) {
+        KLLM_LOG_DEBUG << "Structured generator already terminated for req_id " << req->req_id
+                       << ", skipping bitmask generation";
+        continue;
+      }
+      
+      // Generate bitmask for this request using cached vocab_size_
+      std::vector<int32_t> bitmask(vocab_size_, 0);
+      bool need_constraint = req->structured_generator->FillNextTokenBitmask(bitmask.data());
+      if (need_constraint) {
+        logits_offsets.push_back(sampling_reqs[i].logits_offset);
+        combined_bitmask.insert(combined_bitmask.end(), bitmask.begin(), bitmask.end());
+      }
+    }
+  }
+
+  // Apply bitmask if we have any
+  if (!logits_offsets.empty() && !combined_bitmask.empty()) {
+    float* device_logits = sampling_reqs[0].logits_buf;
+    // Allocate device memory and copy bitmask
+    size_t bitmask_size = combined_bitmask.size() * sizeof(int32_t);
+    void* device_bitmask = nullptr;
+    Malloc(&device_bitmask, bitmask_size);
+    MemcpyAsync(device_bitmask, combined_bitmask.data(), bitmask_size,
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetH2DStream());
+
+    // Apply bitmask to logits
+    sampler_->ApplyTokenBitmaskSelective(device_logits, device_bitmask, vocab_size_,
+                                         logits_offsets, context_->device->GetPrimaryComputeStream());
+    // Synchronize and free device memory
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+    Free(device_bitmask);
+  }
+  return Status();
+}
+
 Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
                               std::shared_ptr<SamplingOutput> sampling_output) {
   sampling_output->schedule_id = model_output->schedule_output->schedule_id;
@@ -58,6 +112,10 @@ Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
 
   BuildSamplingRequest(model_output->multi_batch_id, model_output->schedule_output->executor_running_reqs,
                        sampling_output->sampling_reqs, model_output->run_mode == RunMode::kMain);
+
+  // Generate and apply bitmask from Executor-side generators
+  GenerateAndApplyBitmask(model_output->multi_batch_id, model_output->schedule_output->executor_running_reqs,
+                          sampling_output->sampling_reqs);
 
   sampler_->Sampling(model_output->multi_batch_id, sampling_output->sampling_reqs,
                      context_->device->GetPrimaryComputeStream());

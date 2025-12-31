@@ -226,6 +226,36 @@ Status InferenceEngine::Initialize() {
   // Initialize tokenzier
   Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_config.path);
 
+  // Get vocab info and store in Environment for Executor to use
+  if (batch_scheduler_config.enable_xgrammar) {
+    VocabInfo vocab_info;
+    auto tokenizer = Singleton<Tokenizer>::GetInstance();
+
+    Status vocab_status = tokenizer->GetVocabInfo(vocab_info.vocab, vocab_info.vocab_size, vocab_info.stop_token_ids);
+    if (vocab_status.OK()) {
+      vocab_info.initialized = true;
+      // Detect tokenizer metadata (vocab_type, add_prefix_space)
+      // This is done in Engine process where Python API is safe to use
+      Status metadata_status = tokenizer->DetectTokenizerMetadata(vocab_info);
+      if (!metadata_status.OK()) {
+        KLLM_LOG_WARNING << "Failed to detect tokenizer metadata: " << metadata_status.GetMessage()
+                         << ", using defaults";
+      }
+
+      // Get think_end_token_id from Environment (set by InitService earlier)
+      vocab_info.think_end_token_id = env_->GetThinkEndTokenId();
+
+      env_->SetVocabInfo(vocab_info);
+      KLLM_LOG_INFO << "Vocab info stored in Environment, vocab_size: " << vocab_info.vocab_size
+                    << ", stop_token_ids size: " << vocab_info.stop_token_ids.size()
+                    << ", vocab_type: " << vocab_info.vocab_type
+                    << ", add_prefix_space: " << vocab_info.add_prefix_space
+                    << ", think_end_token_id: " << vocab_info.think_end_token_id;
+    } else {
+      KLLM_LOG_WARNING << "Failed to get vocab info: " << vocab_status.GetMessage();
+    }
+  }
+
   // Create TransferEngine instance first (before batch scheduler)
   ConnectorConfig connector_config;
   Status status = env_->GetConnectorConfigs(connector_config);
@@ -273,7 +303,16 @@ Status InferenceEngine::Initialize() {
   }
 
   // Create executor runtime on executor process.
-  STATUS_CHECK_RETURN(model_driver_->CreateExecutorRuntime());
+  // Get vocab info to pass to executor (already set in Environment earlier)
+  VocabInfo vocab_info;
+  Status vocab_status = env_->GetVocabInfo(vocab_info);
+  if (!vocab_status.OK()) {
+    KLLM_LOG_WARNING << "Failed to get vocab info for executor: " << vocab_status.GetMessage();
+  } else {
+    KLLM_LOG_INFO << "Passing vocab info to executor, vocab_size: " << vocab_info.vocab_size
+                  << ", think_end_token_id: " << vocab_info.think_end_token_id;
+  }
+  STATUS_CHECK_RETURN(model_driver_->CreateExecutorRuntime(vocab_info));
 
   // Synchronize EP communicator config after executor runtime is created
   if (!context_->global->IsExpertParallelStandalone()) {

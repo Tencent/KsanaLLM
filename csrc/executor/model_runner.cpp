@@ -10,6 +10,7 @@
 
 #include "executor/layer_progress_tracker.h"
 #include "utils/waiter.h"
+#include "runtime/structured_generation/structured_generator_interface.h"
 
 namespace ksana_llm {
 
@@ -117,6 +118,17 @@ Status ModelRunner::HandlePreprocess() {
     executor_runtime_->UpdateCachedRequests(schedule_output);
     executor_runtime_->RebuildScheduleOutput(schedule_output);
 
+    // Create and restore structured generators using GenerationController
+    auto generation_controller = executor_runtime_->GetGenerationController();
+    if (generation_controller) {
+      // Create generators for new requests
+      if (!schedule_output->need_create_generator_req_ids.empty()) {
+        generation_controller->CreateGenerators(schedule_output);
+      }
+      // Restore generators for all requests
+      generation_controller->RestoreGenerators(schedule_output);
+    }
+
     if (!context_->global->IsStandalone()) {
       std::vector<size_t> shape;
       GetHiddenShape(schedule_output, shape);
@@ -167,71 +179,6 @@ Status ModelRunner::HandleExecute() {
   return Status();
 }
 
-// TODO(lijiajieli, robertyuan): Replace with GenerationController.
-void FilterDraftTokens(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
-  std::vector<std::pair<size_t, size_t>> hit_count;  // hit_num, draft_num
-  for (auto& req : reqs) {
-    req->accepted_tokens.clear();
-    if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
-      KLLM_LOG_ERROR << fmt::format(
-          "req {} sampling_result_tokens.size = {}, mtp_draft_tokens.size = {}, trie_draft_tokens.size = {}",
-          req->req_id, req->sampling_result_tokens.size(), req->draft_tokens.mtp.size(), req->draft_tokens.trie.size());
-      continue;
-    }
-    // Check which tokens are predicted correctly.
-    size_t draft_hit_num = 0;
-    std::vector<int> draft_tokens = req->draft_tokens.GetDraftTokens();
-    for (size_t i = 0; i < draft_tokens.size(); ++i, ++draft_hit_num) {
-      if (req->sampling_result_tokens[i] != draft_tokens[i]) {
-        break;
-      }
-
-      // stop if stop token
-      if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
-                    draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
-        break;
-      }
-    }
-
-    hit_count.resize(std::max(req->draft_tokens.size(), hit_count.size()));
-    for (size_t i = 0; i < req->draft_tokens.size(); ++i) {
-      auto& [hit_num, draft_num] = hit_count[i];
-      ++draft_num;
-      if (i < draft_hit_num) {
-        ++hit_num;
-      }
-    }
-
-    req->accepted_tokens.swap(draft_tokens);
-    req->accepted_tokens.resize(draft_hit_num);
-    // Delete logprobs of tokens that were not accepted.
-    size_t unaccepted_num = req->sampling_result_tokens.size() - kStepGenerateTokenNum - draft_hit_num;
-    for (size_t i = 0; i < unaccepted_num; ++i) {
-      if (!req->logprobs.empty()) req->logprobs.pop_back();
-    }
-
-    // replace generated_token with draft token's next token
-    req->generated_tokens.clear();
-    req->generated_tokens.push_back(req->sampling_result_tokens[draft_hit_num]);
-    req->sampling_result_tokens.clear();
-    // req->draft_tokens.clear();
-  }
-
-  if (hit_count.empty()) {
-    return;
-  }
-
-  // TODO(lijiajieli) IntervalLogger, Log every 10 seconds
-  size_t total_hit_num = 0, total_draft_num = 0;
-  for (size_t i = 0; i < hit_count.size(); ++i) {
-    const auto& [hit_num, draft_num] = hit_count[i];
-    total_hit_num += hit_num;
-    total_draft_num += draft_num;
-    KLLM_LOG_DEBUG << fmt::format("Draft index {} hit rate: {} / {} = {:.3f}%", i, hit_num, draft_num,
-                                  static_cast<double>(hit_num) / static_cast<double>(draft_num) * 100.0);
-  }
-}
-
 // TODO(robertyuan): Change serializing struct from SamplingOutput to GenerationResult.
 void SerializeGenerationResultToSamplingResult(const std::unordered_map<int64_t, GenerationResult>& generation_results,
                                                std::shared_ptr<SamplingOutput> sampling_output) {
@@ -252,14 +199,29 @@ Status ModelRunner::HandlePostprocess() {
     std::shared_ptr<SamplingOutput> sampling_output = std::make_shared<SamplingOutput>();
     executor_runtime_->Sampling(model_output, sampling_output);
 
-    // Verify draft tokens
-    FilterDraftTokens(model_output->schedule_output->executor_running_reqs);
+    // Update generation state (including structured generator state and draft token filtering)
+    auto generation_controller = executor_runtime_->GetGenerationController();
+    generation_controller->UpdateGenerationState(model_output->schedule_output->executor_running_reqs);
 
     std::unordered_map<int64_t, GenerationResult> generation_results;
+    std::vector<int64_t> finished_req_ids;
     for (auto& req : model_output->schedule_output->executor_running_reqs) {
       auto& result = generation_results[req->req_id];
       result.generated_tokens = req->generated_tokens;
       result.accepted_tokens = req->accepted_tokens;
+      
+      // Check if request is finished (has structured generator and is terminated)
+      if (req->structured_generator && req->structured_generator->IsTerminated()) {
+        finished_req_ids.push_back(req->req_id);
+      }
+    }
+
+    // Clean up finished generators using GenerationController
+    if (!finished_req_ids.empty() && generation_controller) {
+        for (int64_t req_id : finished_req_ids) {
+          generation_controller->RemoveGenerator(req_id, model_output->schedule_output->executor_running_reqs);
+          KLLM_LOG_DEBUG << "Cleaned up generator for finished req_id: " << req_id;
+        }
     }
 
     HiddenUnitDeviceBuffer* const hidden_unit = model_output->hidden_unit;

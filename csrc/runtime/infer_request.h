@@ -9,6 +9,7 @@
 
 #include "cache_manager/cache_manager_interface.h"
 #include "runtime/draft_generator/draft_tokens.h"
+#include "runtime/structured_generation/structured_generator_interface.h"
 #include "runtime/infer_stage.h"
 #include "runtime/model_instance.h"
 #include "utils/calc_intvec_hash.h"
@@ -189,6 +190,9 @@ class InferRequest {
   // The waiter used to notify when request aborted..
   std::shared_ptr<Waiter> &abort_waiter;
 
+  // Structured generator configuration for structured output
+  StructuredGeneratorConfig &structured_generator_config;
+
   // Whether the request is finished.
   bool &finished;
 
@@ -232,6 +236,12 @@ class InferRequest {
 
   // tokens generated in current step
   std::vector<int> sampling_result_tokens;
+
+  // Structured generator instance for this request (nullptr if not using structured output)
+  std::shared_ptr<StructuredGeneratorInterface> structured_generator = nullptr;
+  
+  // Flag indicating whether need to recreate generator on Executor side (after preemption recovery)
+  bool need_recreate_generator = false;
 
   // The intermediate result of beam_search
   std::vector<OutputTuple> &beam_search_group;

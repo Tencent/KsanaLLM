@@ -23,6 +23,20 @@ constexpr size_t kStepGenerateTokenNum = 1;  // The number of tokens that the mo
 // Threshold for determining decode vs prefill requests
 // `input_ids_len <= decode_token_num_threshold` will regard as decode (use page attention), default is 1
 size_t GetDecodeTokenNumThreshold();
+// Vocabulary information for structured output generation
+struct VocabInfo {
+  std::vector<std::string> vocab;
+  int vocab_size = 0;  // Vocabulary size (int is sufficient: max ~2B >> actual ~500K)
+  std::vector<int> stop_token_ids;  // EOS token IDs from tokenizer
+  bool initialized = false;
+  
+  // Tokenizer type information (to avoid Python API calls in Executor process)
+  int vocab_type = 0;  // 0: RAW, 1: BYTE_FALLBACK, 2: BYTE_LEVEL
+  bool add_prefix_space = false;
+  
+  // Reasoning configuration
+  int think_end_token_id = -1;  // Token ID that marks the end of reasoning phase
+};
 
 // The endpoint type.
 enum class EndpointType { LOCAL, RPC };
@@ -170,6 +184,40 @@ class Environment {
 
   void SetBlockManagerConfig(const BlockManagerConfig &block_manager_config);
 
+  // Get and set vocab info for structured output
+  Status GetVocabInfo(VocabInfo &vocab_info) const {
+    if (!vocab_info_.initialized) {
+      return Status(RET_RUNTIME_FAILED, "Vocab info not initialized");
+    }
+    vocab_info = vocab_info_;
+    return Status();
+  }
+  
+  // Get vocab info by const reference (no copy, for read-only access)
+  const VocabInfo& GetVocabInfoRef() const {
+    return vocab_info_;
+  }
+
+  void SetVocabInfo(const VocabInfo &vocab_info) {
+    vocab_info_ = vocab_info;
+  }
+  
+  // Set think_end_token_id for reasoning mode
+  void SetThinkEndTokenId(int think_end_token_id) {
+    vocab_info_.think_end_token_id = think_end_token_id;
+    KLLM_LOG_INFO << "Set think_end_token_id to " << think_end_token_id << " in Environment";
+  }
+  
+  // Get think_end_token_id
+  int GetThinkEndTokenId() const {
+    return vocab_info_.think_end_token_id;
+  }
+
+  // Get vocab size from model config
+  size_t GetVocabSize() const {
+    return model_config_.vocab_size;
+  }
+
  private:
   void Reset();
 
@@ -193,6 +241,9 @@ class Environment {
   bool is_version_report_ = true;
 
   ScheduleConfigParser schedule_config_parser_;
+
+  // Vocab information for structured output (shared between Engine and Executor)
+  VocabInfo vocab_info_;
 };
 
 }  // namespace ksana_llm

@@ -66,7 +66,7 @@ class ModelDriver {
   Status CreateBlockManager(const BlockAllocatorManagerConfig& block_allocator_manager_config);
 
   // Create executor runtime on executor process.
-  Status CreateExecutorRuntime();
+  Status CreateExecutorRuntime(const VocabInfo& vocab_info);
 
   // Start driver, all worker threads should be ready.
   Status Start();

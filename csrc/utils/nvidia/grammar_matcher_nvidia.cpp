@@ -58,6 +58,19 @@ bool GrammarMatcherWrapperNvidia::AcceptToken(int token_id) {
   return accepted;
 }
 
+void GrammarMatcherWrapperNvidia::Rollback(int rollback_token_num) {
+  if (matcher_ == nullptr) {
+    KLLM_LOG_ERROR << "Grammar matcher is null, cannot rollback";
+    return;
+  }
+  if (rollback_token_num < 0) {
+    KLLM_LOG_ERROR << "Rollback token num must be non-negative, got " << rollback_token_num;
+    return;
+  }
+  matcher_->Rollback(rollback_token_num);
+  KLLM_LOG_DEBUG << "Rolled back " << rollback_token_num << " tokens";
+}
+
 bool GrammarMatcherWrapperNvidia::IsTerminated() const {
   if (matcher_ == nullptr) {
     KLLM_LOG_ERROR << "Grammar matcher is null, assuming terminated";

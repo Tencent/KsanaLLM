@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/distributed_control_coordinator.h"
 #include "distributed/distributed_data_coordinator.h"
@@ -104,7 +105,8 @@ class IpcFuncWrapper {
 
   // Engine to executor, blocking.
   Status SetExecutorRuntime(std::shared_ptr<ExecutorRuntime> executor_runtime);
-  Status CreateExecutorRuntime();
+  Status SetExecutorEnvironment(std::shared_ptr<Environment> env);
+  Status CreateExecutorRuntime(const VocabInfo& vocab_info);
 
   // Engine to executor.
   Status SetScheduleOutputRecvQueue(

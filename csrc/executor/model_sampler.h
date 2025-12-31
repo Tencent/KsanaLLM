@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include "runtime/grammar_output.h"
 #include "runtime/infer_request.h"
 #include "runtime/model_output.h"
 #include "runtime/sampling_output.h"
@@ -23,12 +24,19 @@ class ModelSampler {
   void BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs,
                             std::vector<SamplingRequest> &sampling_reqs, const bool apply_grammar_constraint = true);
 
+  // Generate and apply bitmask from Executor-side generators
+  Status GenerateAndApplyBitmask(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                 std::vector<SamplingRequest>& sampling_reqs);
+
  private:
   std::shared_ptr<Environment> env_ = nullptr;
   std::shared_ptr<Context> context_ = nullptr;
 
   // The sampler instance on every device.
   std::shared_ptr<Sampler> sampler_ = nullptr;
+
+  // vocab size for bitmask generation
+  size_t vocab_size_ = 0;
 };
 
 }  // namespace ksana_llm

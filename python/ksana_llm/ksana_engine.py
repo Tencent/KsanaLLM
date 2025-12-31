@@ -123,9 +123,17 @@ class KsanaLLMEngine:
         """
         self._serving.init_ipc()
 
-    def initialize(self) -> None:
-        """Initialize the model."""
-        self._serving.init_serving()
+    def initialize(self, think_end_token_id: Optional[int] = None) -> None:
+        """Initialize the model.
+        
+        Args:
+            think_end_token_id: Optional token ID marking the end of reasoning phase.
+                              For reasoning models like DeepSeek-R1, this token marks
+                              when to resume normal constrained decoding.
+        """
+        # Convert None to -1 for C++ compatibility
+        token_id = think_end_token_id if think_end_token_id is not None else -1
+        self._serving.init_serving(token_id)
 
     @classmethod
     def from_engine_args(cls, args: EngineArgs) -> "KsanaLLMEngine":

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "pybind11/pybind11.h"
+#include "runtime/structured_generation/structured_generator_interface.h"
 #include "utils/finite_state_machine.h"
 #include "utils/grammar_matcher.h"
 #include "utils/id_generator.h"
@@ -252,6 +253,9 @@ class Request {
 
   // grammar matcher
   std::shared_ptr<GrammarMatcherWrapper> grammar_matcher = nullptr;
+
+  // Structured generator configuration for structured output
+  StructuredGeneratorConfig structured_generator_config;
 
   // This is a unique ID for the KV transformer group.
   int64_t kv_comm_request_id;

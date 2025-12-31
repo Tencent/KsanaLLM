@@ -77,6 +77,18 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
       kv_comm_group_key = (*req_ctx)["kv-comm-group-key"];
     }
   }
+
+  // Convert json_schema to structured_generator_config
+  if (!sampling_config.json_schema.empty() && sampling_config.enable_structured_output) {
+    structured_generator_config.constraint_type = StructuredConstraintType::JSON;
+    structured_generator_config.constraint_spec = sampling_config.json_schema;
+    KLLM_LOG_DEBUG << "Request " << req_id << " structured_generator_config set: "
+                  << "constraint_type=JSON, constraint_spec=" << structured_generator_config.constraint_spec;
+  } else {
+    KLLM_LOG_DEBUG << "Request " << req_id << " no structured output: "
+                   << "json_schema.empty()=" << sampling_config.json_schema.empty()
+                   << ", enable_structured_output=" << sampling_config.enable_structured_output;
+  }
 }
 
 KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {

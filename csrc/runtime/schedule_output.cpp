@@ -164,6 +164,19 @@ static Status SerializeSamplingConfig(const SamplingConfig& sampling_config, voi
   // enable_structured_output
   SerializePod<bool>(sampling_config.enable_structured_output, ptr, offset);
 
+  // enable_thinking
+  SerializePod<bool>(sampling_config.enable_thinking, ptr, offset);
+
+  return Status();
+}
+
+static Status SerializeStructuredGeneratorConfig(const StructuredGeneratorConfig& config, void* ptr, size_t& offset) {
+  // constraint_type
+  SerializeEnum<StructuredConstraintType>(config.constraint_type, ptr, offset);
+
+  // constraint_spec
+  SerializeString(config.constraint_spec, ptr, offset);
+
   return Status();
 }
 
@@ -218,6 +231,23 @@ static Status DeserializeSamplingConfig(SamplingConfig& sampling_config, const v
 
   // enable_structured_output
   sampling_config.enable_structured_output = DeserializePod<bool>(ptr, offset);
+
+  // enable_thinking
+  sampling_config.enable_thinking = DeserializePod<bool>(ptr, offset);
+
+  return Status();
+}
+
+static Status DeserializeStructuredGeneratorConfig(StructuredGeneratorConfig& config, const void* ptr, size_t& offset) {
+  // constraint_type
+  config.constraint_type = DeserializeEnum<StructuredConstraintType>(ptr, offset);
+
+  // constraint_spec
+  config.constraint_spec = DeserializeString(ptr, offset);
+
+  KLLM_LOG_INFO << "Deserialized StructuredGeneratorConfig: "
+                << "constraint_type=" << static_cast<int>(config.constraint_type)
+                << ", constraint_spec=" << config.constraint_spec;
 
   return Status();
 }
@@ -333,6 +363,14 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     // NOTE(jinxcwu) 只在context需要多模态数据，需要放在infer_stage后面
     if (req->infer_stage == InferStage::kContext) {
       SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset);
+    }
+
+    // need_recreate_generator (serialize first to decide whether to serialize config)
+    SerializePod<bool>(req->need_recreate_generator, ptr, offset);
+
+    // structured_generator_config (only serialize if need_recreate_generator is true)
+    if (req->need_recreate_generator) {
+      SerializeStructuredGeneratorConfig(req->structured_generator_config, ptr, offset);
     }
   }
 
@@ -451,6 +489,14 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // input_refit_embedding
     if (req->infer_stage == InferStage::kContext) {
       DeserializeEmbeddingSlice(req->input_refit_embedding, ptr, offset);
+    }
+
+    // need_create_generator (deserialize first to decide whether to deserialize config)
+    req->need_create_generator = DeserializePod<bool>(ptr, offset);
+
+    // structured_generator_config (only deserialize if need_create_generator is true)
+    if (req->need_create_generator) {
+      DeserializeStructuredGeneratorConfig(req->structured_generator_config, ptr, offset);
     }
 
     infer_reqs.push_back(req);
@@ -597,6 +643,9 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   SerializeInferRequestPatches(patch_running_reqs, ptr, *bytes);
   batch_scheduler_->Unlock();
 
+  // NOTE: structured_generator_configs and need_create_generator_req_ids are now
+  // embedded in each ExecutorInferRequest, so we don't need to serialize them separately
+
   return Status();
 }
 
@@ -612,6 +661,19 @@ Status ScheduleOutputParser::DeserializeScheduleOutput(const void* ptr, Schedule
   // running reqs.
   DeserializeInferRequests(schedule_output->executor_running_reqs, ptr, offset);
   DeserializeInferRequestPatches(schedule_output->running_req_patches, ptr, offset);
+
+  // NOTE: structured_generator_configs and need_create_generator_req_ids are now
+  // embedded in each ExecutorInferRequest, so we extract them from the requests
+  schedule_output->structured_generator_configs.clear();
+  schedule_output->need_create_generator_req_ids.clear();
+  for (const auto& req : schedule_output->executor_running_reqs) {
+    if (req->structured_generator_config.HasConstraint()) {
+      schedule_output->structured_generator_configs[req->req_id] = req->structured_generator_config;
+      if (req->need_create_generator) {
+        schedule_output->need_create_generator_req_ids.insert(req->req_id);
+      }
+    }
+  }
 
   return Status();
 }

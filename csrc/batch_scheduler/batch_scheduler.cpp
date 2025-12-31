@@ -441,29 +441,6 @@ std::shared_ptr<ScheduleOutputGroup> BatchScheduler::Schedule(size_t multi_batch
   return schedule_output_group_;
 }
 
-// Logger with fixed time intervals
-class IntervalLogger {
- public:
-  explicit IntervalLogger(const uint64_t interval_ms)
-      : interval_ms_(interval_ms), last_time_ms_(GetCurrentTimeInMs()) {}
-
-  // Whether logging should be performed at the current time
-  bool ShouldLog() {
-    const uint64_t current_time_ms = GetCurrentTimeInMs();
-    if (current_time_ms - last_time_ms_ < interval_ms_) {
-      return false;
-    }
-    last_time_ms_ = current_time_ms;
-    return true;
-  }
-
- private:
-  // Time interval between logs in milliseconds
-  const uint64_t interval_ms_;
-  // Timestamp of the last log in milliseconds since epoch
-  uint64_t last_time_ms_;
-};
-
 void BatchScheduler::ReportTotalState() {
   // Report every 10 seconds.
   constexpr size_t kReportIntervalMs = 10000;

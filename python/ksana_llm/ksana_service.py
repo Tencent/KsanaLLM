@@ -56,19 +56,32 @@ class LLMService:
 
     def initialize(self) -> None:
         """初始化模型"""
-        self.model.initialize()
         self.tokenizer = self.model.tokenizer
         self.pre_post_processor = self.model.pre_post_processor
+        self.reasoning_parser = getattr(self.engine_args, 'reasoning_parser', None)
+
+        # Prepare think_end_token_id if reasoning_parser is enabled
+        think_end_token_id = None
+        if self.reasoning_parser is not None:
+            try:
+                from openaiapi.reasoning import ReasoningParserManager
+                reasoning_parser_class = ReasoningParserManager.get_reasoning_parser(self.reasoning_parser)
+                reasoning_parser_instance = reasoning_parser_class(self.model.tokenizer)
+                if reasoning_parser_instance is None:
+                    raise ValueError(f"Failed to create reasoning parser instance for: {self.reasoning_parser}")
+                think_end_token_id = reasoning_parser_instance.think_end_token_id
+            except (ValueError, AttributeError, TypeError) as e:
+                raise RuntimeError(f"Failed to get think_end_token_id: {e}") from e
+        self.model.initialize(think_end_token_id=think_end_token_id)
 
         if OPENAI_AVAILABLE:
             try:
                 # 创建OpenAI配置，传入解析器参数, 添加路由函数
                 openai_config = OpenAIConfig(
-                    tool_call_parser=getattr(
-                        self.engine_args, 'tool_call_parser', None), reasoning_parser=getattr(
-                        self.engine_args, 'reasoning_parser', None), enable_auto_tool_choice=getattr(
-                        self.engine_args, 'enable_auto_tool_choice', False), tool_parser_plugin=getattr(
-                        self.engine_args, 'tool_parser_plugin', None))
+                    tool_call_parser=getattr(self.engine_args, 'tool_call_parser', None), 
+                    reasoning_parser=self.reasoning_parser, 
+                    enable_auto_tool_choice=getattr(self.engine_args, 'enable_auto_tool_choice', False), 
+                    tool_parser_plugin=getattr(self.engine_args, 'tool_parser_plugin', None))
 
                 chat_template = getattr(self.engine_args, 'chat_template', None)
                 chat_template_content_format = getattr(

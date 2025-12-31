@@ -3,11 +3,15 @@
 ==============================================================================*/
 #pragma once
 
+#include <unordered_map>
+#include <unordered_set>
+
 #include "device/device_types.h"
 #include "distributed/raw_packet.h"
 #include "runtime/executor_infer_request.h"
 #include "runtime/infer_request.h"
 #include "utils/blocking_queue.h"
+#include "utils/request.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -22,6 +26,8 @@ struct ScheduleOutput {
     merged_swapin_req_ids.clear();
     swapout_req_block_ids.clear();
     swapin_req_block_ids.clear();
+    structured_generator_configs.clear();
+    need_create_generator_req_ids.clear();
   }
 
   bool IsLaunchable() {
@@ -89,6 +95,13 @@ struct ScheduleOutput {
 
   // The incremental patch for running queue.
   std::vector<std::shared_ptr<InferRequestPatch>> running_req_patches;
+
+  // Structured generator configs for creating generators on Executor side
+  // Only transmitted on first inference or after preemption recovery
+  std::unordered_map<int64_t, StructuredGeneratorConfig> structured_generator_configs;
+  
+  // Request IDs that need to create generators on Executor side
+  std::unordered_set<int64_t> need_create_generator_req_ids;
 };
 
 struct ScheduleOutputGroup {

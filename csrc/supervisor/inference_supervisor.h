@@ -22,7 +22,7 @@ class InferenceSupervisor {
   Status InitIpc();
 
   // Initialize the inference service.
-  Status InitService(const EndpointConfig& endpoint_config);
+  Status InitService(const EndpointConfig& endpoint_config, int think_end_token_id = -1);
 
   // Initialize the inference excutor.
   Status InitExecutor();

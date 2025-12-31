@@ -180,6 +180,14 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
                 << ", output_tokens.size()=" << req->output_tokens.size()
                 << ", total_recomputed_token_num=" << total_recomputed_token_num;
 
+  // Rollback structured generator state if exists
+  if (req->structured_generator != nullptr) {
+    size_t rollback_token_num = req->output_tokens.size();
+    KLLM_LOG_DEBUG << "Rolling back structured generator for req_id=" << req->req_id
+                   << " by " << rollback_token_num << " tokens";
+    req->structured_generator->Rollback(rollback_token_num);
+  }
+
   // Add request to the beginning of waiting queue.
   req->kv_cache_blocks.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, {});
   req->checksummed_block_num.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, 0);
@@ -959,6 +967,13 @@ void ContinuousBatchingStrategy::SyncSwapoutRequest(std::shared_ptr<InferRequest
       batch_state_->schedule_output->swapout_req_block_ids.push_back(std::unordered_map<int64_t, std::vector<int>>());
     }
     batch_state_->schedule_output->swapout_req_block_ids[req->attn_dp_group_id][req->req_id] = swapout_memory_blocks;
+
+    // Mark that structured generator needs to be recreated after swapin
+    // because the generator state is not preserved during swap
+    if (req->structured_generator_config.HasConstraint()) {
+      req->need_recreate_generator = true;
+      KLLM_LOG_DEBUG << "Marked req_id=" << req->req_id << " to recreate structured generator after swapin";
+    }
   } else {
     KLLM_LOG_ERROR << "SyncSwapoutRequest error, recompute req_id=" << req->req_id;
     SyncRecomputeRequest(req);

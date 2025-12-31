@@ -477,7 +477,14 @@ Status IpcFuncWrapper::SetExecutorRuntime(std::shared_ptr<ExecutorRuntime> execu
   return Status();
 }
 
-Status IpcFuncWrapper::CreateExecutorRuntime() {
+Status IpcFuncWrapper::SetExecutorEnvironment(std::shared_ptr<Environment> env) {
+  auto callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<CreateExecutorRuntimeCallable>(IPC_FUNC_CREATE_EXECUTOR_RUNTIME);
+  callable->SetEnvironment(env);
+  return Status();
+}
+
+Status IpcFuncWrapper::CreateExecutorRuntime(const VocabInfo& vocab_info) {
   auto callback =
       ipc_func_proxy_->GetSharedIpcFuncCallback<CreateExecutorRuntimeCallback>(IPC_FUNC_CREATE_EXECUTOR_RUNTIME);
   callback->Reset(executor_num_);
@@ -485,6 +492,7 @@ Status IpcFuncWrapper::CreateExecutorRuntime() {
   std::shared_ptr<IpcContext> ipc_context =
       CreateBroadcastContext(IPC_FUNC_CREATE_EXECUTOR_RUNTIME, true, false, true, true);
   std::shared_ptr<CreateExecutorRuntimeRequest> request = std::make_shared<CreateExecutorRuntimeRequest>();
+  request->vocab_info = vocab_info;
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
 
   callback->Wait();

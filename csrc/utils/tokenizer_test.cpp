@@ -85,4 +85,60 @@ TEST(TokenizerTest, GetVocabInfoErrorHandlingTest) {
   EXPECT_EQ(status.GetMessage(), "Failed to extract tokenizer information");
 }
 
+TEST(TokenizerTest, DetectTokenizerMetadataTest) {
+  // Initialize tokenizer with LLaMA model
+  Singleton<Tokenizer>::GetInstance()->InitTokenizer("/model/llama-hf/7B");
+
+  VocabInfo vocab_info;
+  vocab_info.vocab_size = 32000;
+  vocab_info.initialized = false;
+
+  // First get vocab info
+  Status status = Singleton<Tokenizer>::GetInstance()->GetVocabInfo(
+      vocab_info.vocab, vocab_info.vocab_size, vocab_info.stop_token_ids);
+  EXPECT_TRUE(status.OK());
+  vocab_info.initialized = true;
+
+  // Then detect tokenizer metadata
+  status = Singleton<Tokenizer>::GetInstance()->DetectTokenizerMetadata(vocab_info);
+  EXPECT_TRUE(status.OK());
+
+  // Llama 模型使用 ByteFallback decoder，应该被检测为 BYTE_FALLBACK (vocab_type=1)
+  // 根据 XGrammar 的定义：
+  // - RAW = 0
+  // - BYTE_FALLBACK = 1
+  // - BYTE_LEVEL = 2
+  KLLM_LOG_INFO << "Detected vocab_type: " << vocab_info.vocab_type;
+
+  // Llama 模型应该被检测为 BYTE_FALLBACK
+  EXPECT_EQ(vocab_info.vocab_type, 1)
+      << "Expected BYTE_FALLBACK (1) for Llama model with ByteFallback decoder, got "
+      << vocab_info.vocab_type;
+
+  // Verify vocab_size matches
+  EXPECT_EQ(vocab_info.vocab_size, 32000);
+
+  // Verify add_prefix_space is set (LLaMA models typically don't use prefix space)
+  EXPECT_FALSE(vocab_info.add_prefix_space);
+
+  // Clean up
+  Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();
+}
+
+TEST(TokenizerTest, DetectTokenizerMetadataErrorHandlingTest) {
+  // Test error handling when tokenizer is not initialized
+  Singleton<Tokenizer>::GetInstance()->DestroyTokenizer();
+
+  VocabInfo vocab_info;
+  vocab_info.vocab_size = 32000;
+  vocab_info.initialized = false;
+
+  // Call DetectTokenizerMetadata without proper initialization
+  Status status = Singleton<Tokenizer>::GetInstance()->DetectTokenizerMetadata(vocab_info);
+
+  // Should fail
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
+}
+
 }  // namespace ksana_llm

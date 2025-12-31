@@ -31,6 +31,7 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
       waiter(request->waiter),
       step_waiter(request->step_waiter),
       abort_waiter(request->abort_waiter),
+      structured_generator_config(request->structured_generator_config),
       finished(request->finisheds[index]),
       aborted(request->aborted),
       finish_status(request->finish_status),

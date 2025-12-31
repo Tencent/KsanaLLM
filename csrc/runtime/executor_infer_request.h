@@ -140,8 +140,17 @@ class ExecutorInferRequest {
   // Protect parallel access for output token.
   std::mutex output_mutex;
 
-  // grammar matcher
+  // grammar matcher (持久化，在 Executor 侧维护)
   std::shared_ptr<GrammarMatcherWrapper> grammar_matcher;
+  
+  // Structured generator config for creating generator
+  StructuredGeneratorConfig structured_generator_config;
+  
+  // Flag indicating whether need to create generator
+  bool need_create_generator = false;
+
+  // Structured generator instance (持久化，在 Executor 侧维护)
+  std::shared_ptr<StructuredGeneratorInterface> structured_generator;
 
   std::vector<std::shared_ptr<ExecutorInferRequest>> req_group;
 

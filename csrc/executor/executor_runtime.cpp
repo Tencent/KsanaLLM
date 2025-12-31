@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "executor/executor_runtime.h"
+#include "runtime/structured_generation/xgrammar/xgrammar_structured_generator_creator.h"
 
 namespace ksana_llm {
 
@@ -28,10 +29,43 @@ void ExecutorRuntime::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPo
   hidden_unit_buffer_pool_ = hidden_unit_buffer_pool;
 }
 
+Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
+  BatchSchedulerConfig batch_scheduler_config;
+  env_->GetBatchSchedulerConfig(batch_scheduler_config);
+  if(batch_scheduler_config.enable_xgrammar) {
+    const VocabInfo& vocab_info = env_->GetVocabInfoRef();
+    if (!vocab_info.initialized) {
+      KLLM_LOG_ERROR << "Vocab info not initialized in Environment";
+      return Status(RET_RUNTIME_FAILED, "Vocab info not initialized");
+    }
+    try {
+      // Create StructuredGeneratorFactory with vocab_info (including think_end_token_id for reasoning mode)
+      structured_generator_factory_ = std::make_shared<StructuredGeneratorFactory>(vocab_info);
+      KLLM_LOG_INFO << "Created structured generator factory with vocab_size: " << vocab_info.vocab_size
+                    << ", think_end_token_id: " << vocab_info.think_end_token_id;
+      
+      // Create GrammarGeneratorCreator with VocabInfo reference
+      auto creator = std::make_unique<GrammarGeneratorCreator>(vocab_info);
+      structured_generator_factory_->RegisterCreator(StructuredConstraintType::JSON, std::move(creator));
+      KLLM_LOG_INFO << "Structured generator factory initialized successfully";
+    } catch (const std::exception& e) {
+      KLLM_LOG_ERROR << "Failed to init structured generator factory: " << e.what();
+      structured_generator_factory_ = nullptr;
+    }
+  }
+  generation_controller_ = std::make_shared<GenerationController>(structured_generator_factory_);
+  return Status();
+}
+
 Status ExecutorRuntime::Initialize() {
-  // Allocate necessary device memory after block manager initialized.
+  // Allocate necessary device memory after block manager initialized
   hidden_unit_buffer_pool_->InitializeHiddenUnitBuffer();
 
+  // Initialize structured generator factory if xgrammar is enabled
+  Status status = InitializeStructuredGeneratorFactory();
+  if (!status.OK()){
+    return status;
+  }
   model_builder_ = std::make_shared<ModelBuilder>(context_);
   model_builder_->SetModelInstance(model_instance_);
   model_builder_->SetBlockAllocatorManager(block_allocator_manager_);

@@ -201,4 +201,19 @@ inline uint64_t GetCurrentTimeInMs() {
 
 #define KLLM_THROW(info) ThrowRuntimeError(__FILE__, __LINE__, info)
 
+// Logger with fixed time intervals
+class IntervalLogger {
+ public:
+  explicit IntervalLogger(const uint64_t interval_ms);
+
+  // Whether logging should be performed at the current time
+  bool ShouldLog();
+
+ private:
+  // Time interval between logs in milliseconds
+  const uint64_t interval_ms_;
+  // Timestamp of the last log in milliseconds since epoch
+  uint64_t last_time_ms_;
+};
+
 }  // namespace ksana_llm

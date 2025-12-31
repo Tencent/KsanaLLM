@@ -350,14 +350,24 @@ class DeepSeekV3Test : public testing::Test {
     generated_tokens1.clear();
 
     std::unique_ptr<GrammarBackend> grammar_backend_;
-    std::vector<std::string> vocab;
-    int vocab_size = static_cast<int>(model_config.vocab_size);
-    std::vector<int> stop_token_ids;
+    VocabInfo vocab_info;
+    vocab_info.vocab_size = static_cast<int>(model_config.vocab_size);
 
     Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_path);
     auto tokenizer = Singleton<Tokenizer>::GetInstance();
-    tokenizer->GetVocabInfo(vocab, vocab_size, stop_token_ids);
-    grammar_backend_ = GrammarBackend::Create(vocab, vocab_size, stop_token_ids);
+    tokenizer->GetVocabInfo(vocab_info.vocab, vocab_info.vocab_size, vocab_info.stop_token_ids);
+    vocab_info.initialized = true;
+    vocab_info.vocab_type = 0;  // RAW (default)
+    vocab_info.add_prefix_space = false;
+    vocab_info.think_end_token_id = -1;
+    
+    // Detect tokenizer metadata if available
+    Status metadata_status = tokenizer->DetectTokenizerMetadata(vocab_info);
+    if (!metadata_status.OK()) {
+      KLLM_LOG_WARNING << "Failed to detect tokenizer metadata, using defaults";
+    }
+    
+    grammar_backend_ = GrammarBackend::Create(vocab_info);
 
     std::string json_schema = R"({
       "type": "object"

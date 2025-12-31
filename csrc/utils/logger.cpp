@@ -42,4 +42,15 @@ void details_log_handler(void* user_data, const loguru::Message& message) {
   }
 }
 
+IntervalLogger::IntervalLogger(uint64_t interval_ms) : interval_ms_(interval_ms), last_time_ms_(GetCurrentTimeInMs()) {}
+
+bool IntervalLogger::ShouldLog() {
+  const uint64_t current_time_ms = GetCurrentTimeInMs();
+  if (current_time_ms - last_time_ms_ < interval_ms_) {
+    return false;
+  }
+  last_time_ms_ = current_time_ms;
+  return true;
+}
+
 }  // namespace ksana_llm

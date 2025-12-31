@@ -14,6 +14,11 @@ namespace ksana_llm {
 class CreateExecutorRuntimeRequest : public IpcRequest {
  public:
   virtual ~CreateExecutorRuntimeRequest() {}
+  virtual Status Serialize(void* ptr, size_t* bytes) const override;
+  virtual Status Deserialize(const void* ptr) override;
+
+  // Vocab info for structured output
+  VocabInfo vocab_info;
 };
 
 class CreateExecutorRuntimeResponse : public IpcResponse {
@@ -32,9 +37,11 @@ class CreateExecutorRuntimeCallable : public IpcCallable {
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
 
   void SetExecutorRuntime(std::shared_ptr<ExecutorRuntime> executor_runtime);
+  void SetEnvironment(std::shared_ptr<Environment> env);
 
  private:
   std::shared_ptr<ExecutorRuntime> executor_runtime_ = nullptr;
+  std::shared_ptr<Environment> env_ = nullptr;
 };
 
 class CreateExecutorRuntimeCallback : public IpcCallback, public IpcWaiter {

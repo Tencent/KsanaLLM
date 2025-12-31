@@ -23,7 +23,7 @@ class ServingOp : public torch::jit::CustomClassHolder {
   void InitIpc();
 
   // Initialize the serving server.
-  void InitServing();
+  void InitServing(int think_end_token_id = -1);
 
   // Start the serving executor, never return.
   void StartExecutor();

@@ -66,9 +66,15 @@ Status InferenceSupervisor::InitIpc() {
   return Status();
 }
 
-Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config) {
+Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config, int think_end_token_id) {
   endpoint_config_ = endpoint_config;
   context_->global->SetEngineProcess(true);
+
+  // Set think_end_token_id in Environment if provided
+  if (think_end_token_id >= 0) {
+    KLLM_LOG_INFO << "InferenceSupervisor: Setting think_end_token_id to " << think_end_token_id;
+    env_->SetThinkEndTokenId(think_end_token_id);
+  }
 
   MonitorChildren();
 

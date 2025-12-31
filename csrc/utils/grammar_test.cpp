@@ -4,6 +4,7 @@
 #include "utils/grammar_backend.h"
 #include "utils/grammar_matcher.h"
 #include "utils/logger.h"
+#include "configure/environment.h"
 #include "tests/test.h"
 
 namespace ksana_llm {
@@ -12,18 +13,20 @@ class GrammarBackendTest : public testing::Test {
  protected:
   void SetUp() override {
     // 创建一个简单的词汇表
-    vocab_ = {
+    vocab_info_.vocab = {
         "hello", "world", "test", "json", "name", "age", "value",
         "\"", ":", ",", "{", "}", "[", "]", " ", "\n", "\t",
         "true", "false", "null", "123", "456", "abc", "def"
     };
-    vocab_size_ = vocab_.size();
-
-    // 设置停止token ID
-    stop_token_ids_ = {0, 1, 2};  // 假设前几个token是停止token
+    vocab_info_.vocab_size = vocab_info_.vocab.size();
+    vocab_info_.stop_token_ids = {0, 1, 2};  // 假设前几个token是停止token
+    vocab_info_.initialized = true;
+    vocab_info_.vocab_type = 0;  // RAW
+    vocab_info_.add_prefix_space = false;
+    vocab_info_.think_end_token_id = -1;
 
     try {
-      grammar_backend_ = GrammarBackend::Create(vocab_, vocab_size_, stop_token_ids_);
+      grammar_backend_ = GrammarBackend::Create(vocab_info_);
     } catch (const std::exception& e) {
       KLLM_LOG_WARNING << "Failed to initialize GrammarBackend in test setup: " << e.what();
       grammar_backend_ = nullptr;
@@ -34,9 +37,7 @@ class GrammarBackendTest : public testing::Test {
     grammar_backend_.reset();
   }
 
-  std::vector<std::string> vocab_;
-  int vocab_size_;
-  std::vector<int> stop_token_ids_;
+  VocabInfo vocab_info_;
   std::unique_ptr<GrammarBackend> grammar_backend_;
 };
 
@@ -47,7 +48,7 @@ TEST_F(GrammarBackendTest, InitializationTest) {
 
     // 测试TokenizerInfo
     const auto& tokenizer_info = grammar_backend_->GetTokenizerInfo();
-    EXPECT_EQ(tokenizer_info.GetVocabSize(), vocab_size_);
+    EXPECT_EQ(tokenizer_info.GetVocabSize(), vocab_info_.vocab_size);
   } else {
     GTEST_SKIP() << "GrammarBackend initialization failed, skipping test";
   }
@@ -179,7 +180,7 @@ TEST_F(GrammarBackendTest, MatcherBitmaskTest) {
 
   // 创建bitmask缓冲区
   // bitmask大小通常是 (vocab_size + 31) / 32 * 4 字节
-  int bitmask_size = (vocab_size_ + 31) / 32;
+  int bitmask_size = (vocab_info_.vocab_size + 31) / 32;
   std::vector<int32_t> bitmask(bitmask_size, 0);
 
   // 测试填充bitmask
@@ -296,12 +297,17 @@ TEST_F(GrammarBackendTest, GrammarBackendExceptionHandlingTest) {
   // when exceptions might occur during initialization
 
   // Test with extremely large vocab_size that might cause memory allocation issues
-  std::vector<std::string> small_vocab = {"test", "token"};
-  int extremely_large_vocab_size = INT_MAX;  // This might cause allocation failure
-  std::vector<int> valid_stop_tokens = {0, 1};
+  VocabInfo invalid_vocab_info;
+  invalid_vocab_info.vocab = {"test", "token"};
+  invalid_vocab_info.vocab_size = INT_MAX;  // This might cause allocation failure
+  invalid_vocab_info.stop_token_ids = {0, 1};
+  invalid_vocab_info.initialized = true;
+  invalid_vocab_info.vocab_type = 0;
+  invalid_vocab_info.add_prefix_space = false;
+  invalid_vocab_info.think_end_token_id = -1;
 
   try {
-    auto large_backend = GrammarBackend::Create(small_vocab, extremely_large_vocab_size, valid_stop_tokens);
+    auto large_backend = GrammarBackend::Create(invalid_vocab_info);
     // If no exception is thrown, check if initialization failed
     // The catch block sets initialized_ = false when exceptions occur
     if (large_backend) {
@@ -352,7 +358,7 @@ TEST_F(GrammarBackendTest, GrammarMatcherAcceptTokenExceptionHandlingTest) {
   EXPECT_FALSE(result2);  // Should return false due to exception handling
 
   // Test with token ID beyond vocab size
-  int large_token_id = vocab_size_ + 10000;
+  int large_token_id = vocab_info_.vocab_size + 10000;
   bool result3 = matcher->AcceptToken(large_token_id);
   EXPECT_FALSE(result3);  // Should return false due to exception handling
 
@@ -413,89 +419,6 @@ TEST_F(GrammarBackendTest, GrammarMatcherNvidiaNullptrTest) {
   EXPECT_TRUE(true);  // 测试通过，表明接口调用没有崩溃
 #else
   GTEST_SKIP() << "GrammarMatcherNvidia nullptr test is not supported on non-CUDA platforms";
-#endif
-}
-
-TEST_F(GrammarBackendTest, DetectTokenizerTypeTest) {
-#ifdef ENABLE_CUDA
-  // 初始化 Llama tokenizer（包含 ByteFallback decoder）
-  std::string model_path = "/model/llama-hf/7B";
-  auto tokenizer = Singleton<Tokenizer>::GetInstance();
-  Status status = tokenizer->InitTokenizer(model_path);
-
-  if (!status.OK()) {
-    GTEST_SKIP() << "Failed to initialize tokenizer from " << model_path
-                 << ", skipping DetectTokenizerType test";
-  }
-
-  // 获取 vocab 信息
-  std::vector<std::string> vocab;
-  int vocab_size = 32000;
-  std::vector<int> stop_token_ids;
-  status = tokenizer->GetVocabInfo(vocab, vocab_size, stop_token_ids);
-  ASSERT_TRUE(status.OK()) << "Failed to get vocab info";
-
-  // 创建 GrammarBackend，这会触发 DetectTokenizerType
-  auto backend = GrammarBackend::Create(vocab, vocab_size, stop_token_ids);
-  ASSERT_NE(backend, nullptr) << "Failed to create GrammarBackend";
-  ASSERT_TRUE(backend->IsInitialized()) << "GrammarBackend not initialized";
-
-  // 获取 TokenizerInfo 并验证检测到的类型
-  const auto& tokenizer_info = backend->GetTokenizerInfo();
-
-  // Llama 模型使用 ByteFallback decoder，应该被检测为 BYTE_FALLBACK (vocab_type=1)
-  // 根据 XGrammar 的定义：
-  // - RAW = 0
-  // - BYTE_FALLBACK = 1
-  // - BYTE_LEVEL = 2
-  auto vocab_type = tokenizer_info.GetVocabType();
-
-  KLLM_LOG_INFO << "Detected vocab_type: " << static_cast<int>(vocab_type);
-
-  // Llama 模型应该被检测为 BYTE_FALLBACK
-  EXPECT_EQ(vocab_type, xgrammar::VocabType::BYTE_FALLBACK)
-      << "Expected BYTE_FALLBACK for Llama model with ByteFallback decoder, got "
-      << static_cast<int>(vocab_type);
-
-  EXPECT_EQ(tokenizer_info.GetVocabSize(), vocab_size);
-
-  tokenizer->DestroyTokenizer();
-#else
-  GTEST_SKIP() << "DetectTokenizerType test is only supported on CUDA platforms";
-#endif
-}
-
-TEST_F(GrammarBackendTest, DetectTokenizerTypeWithoutInitializationTest) {
-#ifdef ENABLE_CUDA
-  // 应该使用默认值 RAW (vocab_type=0)
-  // 确保 tokenizer 未初始化
-  auto tokenizer = Singleton<Tokenizer>::GetInstance();
-  tokenizer->DestroyTokenizer();
-
-  // 创建简单的 vocab
-  std::vector<std::string> simple_vocab = {"hello", "world", "test"};
-  int simple_vocab_size = simple_vocab.size();
-  std::vector<int> simple_stop_tokens = {0};
-
-  // 创建 GrammarBackend（tokenizer 未初始化）
-  auto backend = GrammarBackend::Create(simple_vocab, simple_vocab_size, simple_stop_tokens);
-  ASSERT_NE(backend, nullptr) << "Failed to create GrammarBackend";
-  ASSERT_TRUE(backend->IsInitialized()) << "GrammarBackend not initialized";
-
-  // 获取 TokenizerInfo
-  const auto& tokenizer_info = backend->GetTokenizerInfo();
-  auto vocab_type = tokenizer_info.GetVocabType();
-
-  KLLM_LOG_INFO << "Detected vocab_type (without tokenizer): " << static_cast<int>(vocab_type);
-
-  // 没有初始化 tokenizer 时，应该使用默认值 RAW (0)
-  EXPECT_EQ(vocab_type, xgrammar::VocabType::RAW)
-      << "Expected RAW when tokenizer is not initialized, got "
-      << static_cast<int>(vocab_type);
-
-  EXPECT_EQ(tokenizer_info.GetVocabSize(), simple_vocab_size);
-#else
-  GTEST_SKIP() << "DetectTokenizerType without initialization test is only supported on CUDA platforms";
 #endif
 }
 

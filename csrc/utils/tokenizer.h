@@ -5,6 +5,7 @@
 #include <pybind11/embed.h>
 #include <pybind11/stl.h>
 
+#include "configure/environment.h"
 #include "utils/status.h"
 
 namespace py = pybind11;
@@ -28,6 +29,9 @@ class Tokenizer {
 
   // Extract vocabulary information for grammar initialization
   Status GetVocabInfo(std::vector<std::string>& vocab, int& vocab_size, std::vector<int>& stop_token_ids);
+
+  // Detect tokenizer metadata (vocab_type, add_prefix_space) for structured output
+  Status DetectTokenizerMetadata(VocabInfo& vocab_info);
 
  public:
   py::object tokenizer_;

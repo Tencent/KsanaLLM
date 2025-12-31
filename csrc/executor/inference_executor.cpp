@@ -153,6 +153,9 @@ Status InferenceExecutor::Initialize() {
   executor_runtime_ = std::make_shared<ExecutorRuntime>(env_, context_);
   ipc_func_wrapper_->SetExecutorRuntime(executor_runtime_);
 
+  // Set environment for executor to receive vocab info from Engine
+  ipc_func_wrapper_->SetExecutorEnvironment(env_);
+
   model_runner_->SetExecutorRuntime(executor_runtime_);
   model_runner_->SetModelInstance(model_instance_);
   model_runner_->SetModelWeight(model_weight_);
