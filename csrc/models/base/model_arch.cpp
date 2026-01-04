@@ -24,6 +24,7 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"chatglm", ModelArchitecture::ARCH_CHATGLM},
     {"gpt", ModelArchitecture::ARCH_GPT},
     {"fairseq-transformer", ModelArchitecture::ARCH_GPT},
+    {"minicpm", ModelArchitecture::ARCH_MINICPM},
     {"mixtral", ModelArchitecture::ARCH_MIXTRAL},
     {"qwen3_moe", ModelArchitecture::ARCH_QWEN3_MOE},
     {"deepseek_v2", ModelArchitecture::ARCH_DEEPSEEK},
@@ -40,19 +41,18 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_BAICHUAN, "baichuan"},
     {ModelArchitecture::ARCH_CHATGLM, "chatglm"},
     {ModelArchitecture::ARCH_GPT, "gpt"},
+    {ModelArchitecture::ARCH_MINICPM, "minicpm"},
     {ModelArchitecture::ARCH_MIXTRAL, "mixtral"},
     {ModelArchitecture::ARCH_QWEN3_MOE, "qwen3_moe"},
     {ModelArchitecture::ARCH_DEEPSEEK, "deepseek_v3"},
     {ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO, "arc_hunyuan_video"}};
 
 Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch) {
-  for (const auto& [key, value] : model_type_to_archs) {
-    if (model_type == key) {
-      model_arch = value;
-      return Status();
-    }
+  const auto it = model_type_to_archs.find(model_type);
+  if (it != model_type_to_archs.end()) {
+    model_arch = it->second;
+    return Status();
   }
-
   return Status(RET_INVALID_ARGUMENT, fmt::format("Not supported model type: {}", model_type));
 }
 

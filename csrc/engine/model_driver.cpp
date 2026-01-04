@@ -346,11 +346,11 @@ Status ModelDriver::HandleSchedule() {
       if (!schedule_output->running_reqs.empty()) {
         for (const auto& req : schedule_output->running_reqs) {
           KLLM_LOG_DEBUG << "req_id " << req->req_id
-                        << ": HasConstraint=" << req->structured_generator_config.HasConstraint()
-                        << ", constraint_type=" << static_cast<int>(req->structured_generator_config.constraint_type)
-                        << ", constraint_spec=" << req->structured_generator_config.constraint_spec
-                        << ", output_tokens_size=" << req->output_tokens.size();
-          
+                         << ": HasConstraint=" << req->structured_generator_config.HasConstraint()
+                         << ", constraint_type=" << static_cast<int>(req->structured_generator_config.constraint_type)
+                         << ", constraint_spec=" << req->structured_generator_config.constraint_spec
+                         << ", output_tokens_size=" << req->output_tokens.size();
+
           if (req->structured_generator_config.HasConstraint()) {
             // Create generator only once: when no tokens have been generated yet
             // output_tokens initially contains input_tokens, so we check if they're equal
@@ -359,7 +359,7 @@ Status ModelDriver::HandleSchedule() {
               // Set need_recreate_generator flag on the request itself
               // This will be serialized and sent to Executor
               req->need_recreate_generator = true;
-              
+
               // Also add to ScheduleOutput level for backward compatibility
               schedule_output->structured_generator_configs[req->req_id] = req->structured_generator_config;
               schedule_output->need_create_generator_req_ids.insert(req->req_id);
@@ -408,6 +408,16 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   }
 
   std::shared_ptr<ScheduleResult> schedule_result = it->second;
+
+  // update response of request target
+  for (auto& result_it : sampling_output->target_responses) {
+    auto req_it = schedule_result->running_reqs.find(result_it.first);
+    if (req_it != schedule_result->running_reqs.end()) {
+      auto req = req_it->second;
+      req->response = std::move(result_it.second);
+    }
+  }
+  sampling_output->target_responses.clear();
 
   // 收集需要通过transfer_engine发送token的请求
   std::vector<std::tuple<std::string, int, std::vector<int>>> reqs_transfer_tokens;

@@ -231,14 +231,16 @@ TEST_F(RequestPackerTest, WrongInput) {
             std::string::npos);
   target.token_reduce_mode = "GATHER_TOKEN_ID";
 
-  target.target_name = "layernorm";
-  sbuf.clear();
-  msgpack::pack(sbuf, batch_request);
-  request_bytes.assign(sbuf.data(), sbuf.size());
-  ASSERT_NE(request_packer_.Unpack(request_bytes, ksana_python_inputs, "application/x-msgpack")
-                .GetMessage()
-                .find(fmt::format("The output of the {} does not support 'GATHER_TOKEN_ID'.", target.target_name)),
-            std::string::npos);
+  for (const auto& target_name : {"transformer", "layernorm", "lm_head"}) {
+    target.target_name = target_name;
+    sbuf.clear();
+    msgpack::pack(sbuf, batch_request);
+    request_bytes.assign(sbuf.data(), sbuf.size());
+    ASSERT_NE(request_packer_.Unpack(request_bytes, ksana_python_inputs, "application/x-msgpack")
+                  .GetMessage()
+                  .find(fmt::format("The output of the {} does not support 'GATHER_TOKEN_ID'.", target.target_name)),
+              std::string::npos);
+  }
 
   target.target_name = "abcd";  // an invalid target
   sbuf.clear();

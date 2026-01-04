@@ -10,6 +10,7 @@
 #include "utils/logger.h"
 
 namespace ksana_llm {
+
 class GenerationResult {
  public:
   std::vector<int> accepted_tokens;
@@ -57,6 +58,9 @@ class SamplingOutput {
 
   // The sampling result.
   std::unordered_map<int64_t, std::vector<int>> sampling_result;
+
+  // The target responses.
+  std::unordered_map<int64_t, std::unordered_map<std::string, PythonTensor>> target_responses;
 };
 
 class SamplingOutputParser {

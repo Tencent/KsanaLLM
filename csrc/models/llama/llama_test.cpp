@@ -250,11 +250,11 @@ class LlamaTest : public testing::Test {
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(prompt_probs_input_tokens);
     forward.logits_custom_length = 5;
     forward.sampling_token_num = forward.logits_custom_length;
-    std::map<std::string, ksana_llm::TargetDescribe> request_target;
+    std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
     ksana_llm::TargetDescribe target_describe;
     target_describe.slice_pos.push_back({0, 4});
     request_target["logits"] = target_describe;
-    forward.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(request_target);
+    forward.request_target = std::make_shared<const decltype(request_target)>(request_target);
     std::vector<ForwardRequest> prompt_probs_forward_reqs = {forward, forward};
     ModelInput model_input(model_config, runtime_config, 0, context_);
     model_input.ParseFromRequests(prompt_probs_forward_reqs);

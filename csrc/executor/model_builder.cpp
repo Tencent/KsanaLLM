@@ -46,7 +46,7 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.sampling_token_num = req_ptr->sampling_token_num;
   forward_req.last_step_token_num = req_ptr->last_step_token_num;
   forward_req.logits_offset = req_ptr->logits_offset;
-  forward_req.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(req_ptr->request_target);
+  forward_req.request_target = std::make_shared<const decltype(req_ptr->request_target)>(req_ptr->request_target);
   forward_req.response = &req_ptr->response;
   forward_req.forwarding_tokens = std::shared_ptr<std::vector<int>>(req_ptr, &req_ptr->forwarding_tokens);
   forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);

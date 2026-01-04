@@ -405,12 +405,12 @@ void ModelInput::PrepareCutoffLayer(const std::vector<ForwardRequest>& forward_r
   if (model_config_.type != "minicpm") {
     return;
   }
+  cutoff_layer = 0;
   for (const ForwardRequest& req : forward_reqs) {
     if (req.request_target == nullptr) {
-      // if request_target is nullptr
       continue;
     }
-    auto it = req.request_target->find("lm_head");
+    const auto it = req.request_target->find("lm_head");
     if (it != req.request_target->end()) {
       std::vector<int> cutoff_layers = it->second.cutoff_layer;
       if (cutoff_layers.empty()) {
@@ -623,7 +623,6 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
  */
 void ModelInput::PrepareXDRopePos(const std::vector<ForwardRequest>& forward_reqs) {
   constexpr int kXDRotaryEmbeddingPosFactor = 4;
-  int64_t dp_xdrotary_embedding_pos_size = 0;
   std::vector<int64_t> xdrotary_embedding_pos_host;
 
   for (size_t bs_idx = 0; bs_idx < forward_reqs.size(); ++bs_idx) {

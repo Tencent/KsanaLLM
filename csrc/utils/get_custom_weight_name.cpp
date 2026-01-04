@@ -24,7 +24,7 @@ std::string GetWeightMapPath(const std::string& model_path, const std::string& m
   if (weight_path.empty()) {  // searching weight_map under ksana_llm
     std::filesystem::path filePath = __FILE__;
     std::filesystem::path directory = filePath.parent_path();
-    const std::string kRelativePath = "../python";
+    const std::string kRelativePath = "../../python";
     std::string ksana_weight_map_path = directory / kRelativePath / "weight_map";
     weight_path = optional_file->GetOptionalFile(ksana_weight_map_path, "weight_map", model_type + weight_map_suffix);
   }

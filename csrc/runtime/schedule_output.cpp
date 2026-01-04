@@ -300,9 +300,18 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
 
     // logprobs, not supported
 
-    // request_target, not supported.
+    // request_target
+    // Serialize std::unordered_map<std::string, TargetDescribe>
+    SerializePod<size_t>(req->request_target.size(), ptr, offset);
+    for (const auto& [target, request_describe] : req->request_target) {
+      SerializeString(target, ptr, offset);
+      SerializeVector<int>(request_describe.cutoff_layer, ptr, offset);
+      SerializeVector<int>(request_describe.token_id, ptr, offset);
+      SerializeVector<std::pair<int, int>>(request_describe.slice_pos, ptr, offset);
+      SerializeEnum<TokenReduceMode>(request_describe.token_reduce_mode, ptr, offset);
+    }
 
-    // response, not supported.
+    // response doesn't need to be transferred
 
     // sampling_config
     SerializeSamplingConfig(req->sampling_config, ptr, offset);
@@ -427,9 +436,20 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
 
     // logprobs, not supported
 
-    // request_target, not supported.
+    // request_target
+    // Deserialize std::unordered_map<std::string, TargetDescribe>
+    const size_t request_target_size = DeserializePod<size_t>(ptr, offset);
+    for (size_t i = 0; i < request_target_size; i++) {
+      const std::string target = DeserializeString(ptr, offset);
+      TargetDescribe request_describe;
+      DeserializeVector<int>(request_describe.cutoff_layer, ptr, offset);
+      DeserializeVector<int>(request_describe.token_id, ptr, offset);
+      DeserializeVector<std::pair<int, int>>(request_describe.slice_pos, ptr, offset);
+      request_describe.token_reduce_mode = DeserializeEnum<TokenReduceMode>(ptr, offset);
+      req->request_target.emplace(target, request_describe);
+    }
 
-    // response, not supported.
+    // response doesn't need to be transferred
 
     // sampling_config
     DeserializeSamplingConfig(req->sampling_config, ptr, offset);

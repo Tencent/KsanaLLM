@@ -93,12 +93,12 @@ Status BgeRerankerMinicpm::CreateLayers(LayerCreationContext& creation_context,
 
 Status BgeRerankerMinicpm::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  int cutoff_layer = forwarding_context.GetModelInput()->cutoff_layer;
+  const int cutoff_layer = forwarding_context.GetModelInput()->cutoff_layer;
 
   int max_layer_to_execute = forwarding_context.GetPipelineConfig().upper_layer_idx;
   if (cutoff_layer != 0) {
-    max_layer_to_execute = std::min(static_cast<int>(cutoff_layer - 1),
-                                    static_cast<int>(forwarding_context.GetPipelineConfig().upper_layer_idx));
+    max_layer_to_execute =
+        std::min(cutoff_layer - 1, static_cast<int>(forwarding_context.GetPipelineConfig().upper_layer_idx));
   }
 
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx; layer_idx <= max_layer_to_execute;
@@ -152,15 +152,14 @@ Status BgeRerankerMinicpmModel::LayerForward(ForwardingContext& forwarding_conte
 bool BgeRerankerMinicpmModel::BgeRerankerUpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output,
                                                         const std::string& stage) {
   bool ret = true;
-  int req_offset = 0;
+  size_t req_offset = 0;
   for (ForwardRequest& req : forward_reqs) {
-    int output_token_num = req.forwarding_tokens->size();
     // Validate request_target, stage existence, and token_reduce_mode in one check
     if (!req.request_target) {
       ret = false;
       continue;
     }
-    auto it = req.request_target->find(stage);
+    const auto it = req.request_target->find(stage);
     if (it == req.request_target->end() || it->second.token_reduce_mode != TokenReduceMode::GATHER_ALL) {
       ret = false;
       continue;
@@ -170,15 +169,15 @@ bool BgeRerankerMinicpmModel::BgeRerankerUpdateResponse(std::vector<ForwardReque
     if (rank_ != 0) continue;
 
     if (stage == "lm_head") {
-      size_t chunk_size = GetTypeSize(output.dtype) * output.shape[1];
+      const size_t output_token_num = req.forwarding_tokens->size();
+      const size_t chunk_size = GetTypeSize(output.dtype) * output.shape[1];
       // Update the response tensor with the sliced data.
       PythonTensor& ret_tensor = (*req.response)[stage];
-      ret_tensor.shape = {static_cast<size_t>(output_token_num), output.shape[1]};
+      ret_tensor.shape = {output_token_num, output.shape[1]};
       ret_tensor.dtype = GetTypeString(output.dtype);
       ret_tensor.data.resize(output_token_num * chunk_size);
       MemcpyAsync(ret_tensor.data.data(), output.GetPtr<void>() + req_offset * chunk_size,
                   output_token_num * chunk_size, MEMCPY_DEVICE_TO_HOST, context_->device->GetPrimaryComputeStream());
-      StreamSynchronize(context_->device->GetPrimaryComputeStream());
       req_offset += output_token_num;
       continue;
     }
@@ -192,23 +191,25 @@ Status BgeRerankerMinicpmModel::LmHead(ForwardingContext& forwarding_context,
                                        std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   if (rank_ != 0) return Status();
 
-  int cutoff_layer = forwarding_context.GetModelInput()->cutoff_layer;
+  const int cutoff_layer = forwarding_context.GetModelInput()->cutoff_layer;
   if (cutoff_layer == 0 || cutoff_layer < model_config_.start_layer) return Status();
 
-  int layer_idx = cutoff_layer - model_config_.start_layer;
-  Tensor lm_head_weight = base_weight->GetModelWeights(fmt::format("lm_head.{}.linear_head.weight", layer_idx));
   std::vector<Tensor>& cutoff_hidden_states = this->GetHiddenUnitBufferTensors(forwarding_context);
 
   this->lm_head_prenorm_->Forward(cutoff_hidden_states, cutoff_hidden_states);
 
+  const int layer_idx = cutoff_layer - model_config_.start_layer;
+  Tensor lm_head_weight = base_weight->GetModelWeights(fmt::format("lm_head.{}.linear_head.weight", layer_idx));
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   STATUS_CHECK_RETURN(lm_head_proj_layer_->Forward({cutoff_hidden_states[0], lm_head_weight}, hidden_buffer_tensors_0));
 
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  if (is_multi_token_forward && this->BgeRerankerUpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "lm_head")) {
-    StreamSynchronize(context_->device->GetPrimaryComputeStream());
-    this->input_refit_layer_->Clear();
+  if (is_multi_token_forward) {
+    BgeRerankerUpdateResponse(forward_reqs, hidden_buffer_tensors_0[0], "lm_head");
   }
+
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  this->input_refit_layer_->Clear();
 
   return Status();
 }

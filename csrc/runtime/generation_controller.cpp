@@ -25,9 +25,9 @@ void GenerationController::CreateGenerators(std::shared_ptr<ScheduleOutput> sche
     KLLM_LOG_DEBUG << "Processing req_id: " << req_id << " for generator creation";
 
     // Find the corresponding request
-    auto req_it = std::find_if(schedule_output->executor_running_reqs.begin(),
-                                schedule_output->executor_running_reqs.end(),
-                                [req_id](const auto& req) { return req->req_id == req_id; });
+    auto req_it =
+        std::find_if(schedule_output->executor_running_reqs.begin(), schedule_output->executor_running_reqs.end(),
+                     [req_id](const auto& req) { return req->req_id == req_id; });
 
     if (req_it == schedule_output->executor_running_reqs.end()) {
       KLLM_LOG_WARNING << "req_id " << req_id << " not found in executor_running_reqs";
@@ -46,7 +46,7 @@ void GenerationController::CreateGenerators(std::shared_ptr<ScheduleOutput> sche
 
     try {
       auto generator = structured_generator_factory_->CreateGenerator(req->structured_generator_config,
-                                                                       req->sampling_config.enable_thinking);
+                                                                      req->sampling_config.enable_thinking);
       if (!generator) {
         KLLM_LOG_WARNING << "Failed to create structured generator for req_id " << req_id;
         continue;
@@ -87,7 +87,7 @@ void GenerationController::RemoveGenerator(int64_t req_id, std::vector<std::shar
     structured_generators_.erase(it);
     KLLM_LOG_DEBUG << "Removed generator for req_id: " << req_id;
   }
-  
+
   // Clear the pointer in the request object
   // This prevents FillNextTokenBitmask from being called on terminated generators during MTP
   for (auto& req : reqs) {
@@ -104,7 +104,6 @@ void GenerationController::UpdateGenerationState(std::vector<std::shared_ptr<Exe
   FilterGeneratorDraftTokens(reqs);
 }
 
-
 // Update structured generator state after sampling
 void GenerationController::UpdateStructuredGeneratorState(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
   for (auto& req : reqs) {
@@ -112,15 +111,14 @@ void GenerationController::UpdateStructuredGeneratorState(std::vector<std::share
       continue;
     }
 
-    if(req ->structured_generator->IsTerminated()) {
+    if (req->structured_generator->IsTerminated()) {
       KLLM_LOG_DEBUG << "Structured generation completed for request " << req->req_id;
       continue;
     }
     int token_id = req->sampling_result_tokens.front();
     bool accepted = req->structured_generator->AcceptToken(token_id);
-    if(!accepted) {
-      KLLM_LOG_WARNING << "Structured generator rejected token " << token_id
-                       << " for req_id " << req->req_id;
+    if (!accepted) {
+      KLLM_LOG_WARNING << "Structured generator rejected token " << token_id << " for req_id " << req->req_id;
     }
   }
 }
@@ -129,7 +127,8 @@ void GenerationController::FilterGeneratorDraftTokens(std::vector<std::shared_pt
   std::vector<std::pair<size_t, size_t>> hit_count;  // hit_num, draft_num
   for (auto& req : reqs) {
     req->accepted_tokens.clear();
-    if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
+    if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size() &&
+        req->logits_custom_length == 0) {
       KLLM_LOG_ERROR << fmt::format(
           "req {} sampling_result_tokens.size = {}, mtp_draft_tokens.size = {}, trie_draft_tokens.size = {}",
           req->req_id, req->sampling_result_tokens.size(), req->draft_tokens.mtp.size(), req->draft_tokens.trie.size());

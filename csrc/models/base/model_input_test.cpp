@@ -193,10 +193,10 @@ TEST_F(ModelInputTest, PrepareCutoffLayerTest) {
   model_input->cutoff_layer = 0;
   ksana_llm::TargetDescribe target_desc_empty;
   target_desc_empty.cutoff_layer.clear();
-  std::map<std::string, ksana_llm::TargetDescribe> targets_empty = {{"lm_head", target_desc_empty}};
-  auto req_targets_empty = std::make_shared<std::map<std::string, ksana_llm::TargetDescribe>>(targets_empty);
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> targets_empty = {{"lm_head", target_desc_empty}};
+  auto req_targets_empty = std::make_shared<decltype(targets_empty)>(targets_empty);
   ForwardRequest req_empty;
-  req_empty.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(*req_targets_empty.get());
+  req_empty.request_target = std::make_shared<const decltype(targets_empty)>(*req_targets_empty.get());
   std::vector<ForwardRequest> forward_reqs_empty = {req_empty};
   model_input->model_config_.num_layer = 42;
   model_input->PrepareCutoffLayer(forward_reqs_empty);
@@ -205,10 +205,10 @@ TEST_F(ModelInputTest, PrepareCutoffLayerTest) {
   model_input->cutoff_layer = 0;
   ksana_llm::TargetDescribe target_desc;
   target_desc.cutoff_layer = {3, 7, 5};
-  std::map<std::string, ksana_llm::TargetDescribe> targets = {{"lm_head", target_desc}};
-  auto req_targets = std::make_shared<std::map<std::string, ksana_llm::TargetDescribe>>(targets);
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> targets = {{"lm_head", target_desc}};
+  auto req_targets = std::make_shared<decltype(targets)>(targets);
   ForwardRequest req;
-  req.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(*req_targets.get());
+  req.request_target = std::make_shared<const decltype(targets)>(*req_targets.get());
   std::vector<ForwardRequest> forward_reqs = {req};
   model_input->PrepareCutoffLayer(forward_reqs);
   EXPECT_EQ(model_input->cutoff_layer, 7);

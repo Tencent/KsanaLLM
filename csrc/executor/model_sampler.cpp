@@ -32,10 +32,8 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
     sampling_req.sampling_result_tokens = &(req_ptr->sampling_result_tokens);
     sampling_req.sampling_result_tokens->clear();
     sampling_req.response = &(req_ptr->response);
-    sampling_req.request_target =
-        std::make_shared<const std::map<std::string, TargetDescribe>>(req_ptr->request_target);
-    sampling_req.logprobs =
-        std::shared_ptr<std::vector<std::vector<std::pair<int, float>>>>(req_ptr, &req_ptr->logprobs);
+    sampling_req.request_target = std::make_shared<const decltype(req_ptr->request_target)>(req_ptr->request_target);
+    sampling_req.logprobs = std::shared_ptr<decltype(req_ptr->logprobs)>(req_ptr, &req_ptr->logprobs);
     sampling_req.logits_offset = req_ptr->logits_offset;
     sampling_req.logits_buf = req_ptr->model_instance->GetLogitsPtr(multi_batch_id);
     sampling_req.sampling_config = &(req_ptr->sampling_config);
@@ -53,8 +51,8 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
 }
 
 Status ModelSampler::GenerateAndApplyBitmask(size_t multi_batch_id,
-                                           std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
-                                           std::vector<SamplingRequest>& sampling_reqs) {
+                                             std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                                             std::vector<SamplingRequest>& sampling_reqs) {
   if (sampling_reqs.empty()) {
     return Status();
   }
@@ -72,7 +70,7 @@ Status ModelSampler::GenerateAndApplyBitmask(size_t multi_batch_id,
                        << ", skipping bitmask generation";
         continue;
       }
-      
+
       // Generate bitmask for this request using cached vocab_size_
       std::vector<int32_t> bitmask(vocab_size_, 0);
       bool need_constraint = req->structured_generator->FillNextTokenBitmask(bitmask.data());
@@ -90,13 +88,13 @@ Status ModelSampler::GenerateAndApplyBitmask(size_t multi_batch_id,
     size_t bitmask_size = combined_bitmask.size() * sizeof(int32_t);
     void* device_bitmask = nullptr;
     Malloc(&device_bitmask, bitmask_size);
-    MemcpyAsync(device_bitmask, combined_bitmask.data(), bitmask_size,
-                MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+    MemcpyAsync(device_bitmask, combined_bitmask.data(), bitmask_size, MEMCPY_HOST_TO_DEVICE,
+                context_->device->GetH2DStream());
     StreamSynchronize(context_->device->GetH2DStream());
 
     // Apply bitmask to logits
-    sampler_->ApplyTokenBitmaskSelective(device_logits, device_bitmask, vocab_size_,
-                                         logits_offsets, context_->device->GetPrimaryComputeStream());
+    sampler_->ApplyTokenBitmaskSelective(device_logits, device_bitmask, vocab_size_, logits_offsets,
+                                         context_->device->GetPrimaryComputeStream());
     // Synchronize and free device memory
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
     Free(device_bitmask);

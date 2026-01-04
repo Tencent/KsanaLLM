@@ -173,10 +173,10 @@ class InferRequest {
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,
   // layernorm, transformer, logits}.
-  const std::map<std::string, TargetDescribe> &request_target;
+  std::unordered_map<std::string, TargetDescribe> &request_target;
 
   // The result of request_target.
-  std::map<std::string, PythonTensor> &response;
+  std::unordered_map<std::string, PythonTensor> &response;
 
   // The sampling config of this request.
   SamplingConfig &sampling_config;

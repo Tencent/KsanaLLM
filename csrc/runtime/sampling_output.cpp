@@ -14,7 +14,31 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   // schedule_id
   SerializePod<size_t>(sampling_output->schedule_id, ptr, *bytes);
 
+  // sampling_result
   SerializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, *bytes);
+
+  // target_responses
+  size_t target_response_size = 0;
+  for (const auto& sampling_req : sampling_output->sampling_reqs) {
+    if (sampling_req.response != nullptr) {
+      ++target_response_size;
+    }
+  }
+  SerializePod<size_t>(target_response_size, ptr, *bytes);
+  for (const auto& sampling_req : sampling_output->sampling_reqs) {
+    if (sampling_req.response != nullptr) {
+      SerializePod<int64_t>(sampling_req.req_id, ptr, *bytes);
+      // Serialize std::unordered_map<std::string, PythonTensor>
+      SerializePod<size_t>(sampling_req.response->size(), ptr, *bytes);
+      for (const auto& [target, response_tensor] : *sampling_req.response) {
+        SerializeString(target, ptr, *bytes);
+        SerializeVector<uint8_t>(response_tensor.data, ptr, *bytes);
+        SerializeVector<size_t>(response_tensor.shape, ptr, *bytes);
+        SerializeString(response_tensor.dtype, ptr, *bytes);
+      }
+    }
+  }
+
   return Status();
 }
 
@@ -24,8 +48,29 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
   // schedule_id
   sampling_output->schedule_id = DeserializePod<size_t>(ptr, offset);
 
+  // sampling_result
   sampling_output->sampling_result.clear();
   DeserializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, offset);
+
+  // target_responses
+  sampling_output->target_responses.clear();
+  const size_t target_response_size = DeserializePod<size_t>(ptr, offset);
+  for (size_t i = 0; i < target_response_size; i++) {
+    const int64_t req_id = DeserializePod<size_t>(ptr, offset);
+    const size_t response_size = DeserializePod<size_t>(ptr, offset);
+    std::unordered_map<std::string, PythonTensor> response;
+    // Deserialize std::unordered_map<std::string, PythonTensor>
+    for (size_t j = 0; j < response_size; j++) {
+      std::string target = DeserializeString(ptr, offset);
+      PythonTensor response_tensor;
+      DeserializeVector<uint8_t>(response_tensor.data, ptr, offset);
+      DeserializeVector<size_t>(response_tensor.shape, ptr, offset);
+      response_tensor.dtype = DeserializeString(ptr, offset);
+      response.emplace(std::move(target), std::move(response_tensor));
+    }
+    sampling_output->target_responses.emplace(req_id, std::move(response));
+  }
+
   return Status();
 }
 

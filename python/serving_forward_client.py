@@ -169,14 +169,14 @@ if __name__ == "__main__":
                     # },
                     "request_target": [  # Specify the target, multiple are allowed
                         {
-                             # The target can be "layernorm", "transformer", "logits" or "lm_head"
+                            # The target can be "layernorm", "transformer", "logits" or "lm_head"
                             "target_name": "layernorm", 
                             # "cutoff_layer": [10], # Only for "lm_head" 
                             "token_id": [
                                 13
                             ],  # Provide specific token ids (only permitted in "layernorm" and "transformer")
                             # "slice_pos" : [[0,0],[2,5],[7,7]], # Set sorted intervals (negative indices are allowed)
-                            "token_reduce_mode": "GATHER_ALL",  # For "layernorm", "transformer" and "logits"
+                            "token_reduce_mode": "GATHER_ALL",  # For "layernorm", "transformer", "logits" and "lm_head"
                             # "token_reduce_mode" : "GATHER_TOKEN_ID", # Only for "logits"
                         },
                     ],

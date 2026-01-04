@@ -23,8 +23,8 @@
 #include "utils/request.h"
 #include "utils/service_utils.h"
 
-PYBIND11_MAKE_OPAQUE(std::map<std::string, ksana_llm::TargetDescribe>);
-PYBIND11_MAKE_OPAQUE(std::map<std::string, ksana_llm::PythonTensor>);
+PYBIND11_MAKE_OPAQUE(std::unordered_map<std::string, ksana_llm::TargetDescribe>);
+PYBIND11_MAKE_OPAQUE(std::unordered_map<std::string, ksana_llm::PythonTensor>);
 PYBIND11_MAKE_OPAQUE(std::vector<std::pair<int, int>>);
 
 namespace ksana_llm {
@@ -161,7 +161,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("token_reduce_mode", &ksana_llm::TargetDescribe::token_reduce_mode);
 
   py::bind_vector<std::vector<std::pair<size_t, size_t>>>(m, "VectorSizeTPair");
-  py::bind_map<std::map<std::string, ksana_llm::TargetDescribe>>(m, "TargetDescribeMap");
+  py::bind_map<std::unordered_map<std::string, ksana_llm::TargetDescribe>>(m, "TargetDescribeMap");
 
   // Export `KsanaPythonInput` to python.
   pybind11::class_<ksana_llm::KsanaPythonInput, std::shared_ptr<ksana_llm::KsanaPythonInput>>(m, "KsanaPythonInput")
@@ -180,7 +180,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("shape", &ksana_llm::PythonTensor::shape)
       .def_readwrite("dtype", &ksana_llm::PythonTensor::dtype);
 
-  py::bind_map<std::map<std::string, ksana_llm::PythonTensor>>(m, "PythonTensorMap");
+  py::bind_map<std::unordered_map<std::string, ksana_llm::PythonTensor>>(m, "PythonTensorMap");
 
   // Export `KsanaPythonOutput` to python.
   pybind11::class_<ksana_llm::KsanaPythonOutput, std::shared_ptr<ksana_llm::KsanaPythonOutput>>(m, "KsanaPythonOutput")

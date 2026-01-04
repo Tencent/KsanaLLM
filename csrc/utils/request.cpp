@@ -60,8 +60,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
     req_ids.push_back(id_generator_.Gen());
   }
   req_id = req_ids[0];
-  auto it = request_target.find("logits");
-  if (it != request_target.end()) {
+  if (const auto it = request_target.find("logits"); it != request_target.end()) {
     for (auto [l, r] : it->second.slice_pos) {
       logits_custom_length += (r - l + 1);
     }
@@ -83,7 +82,7 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
     structured_generator_config.constraint_type = StructuredConstraintType::JSON;
     structured_generator_config.constraint_spec = sampling_config.json_schema;
     KLLM_LOG_DEBUG << "Request " << req_id << " structured_generator_config set: "
-                  << "constraint_type=JSON, constraint_spec=" << structured_generator_config.constraint_spec;
+                   << "constraint_type=JSON, constraint_spec=" << structured_generator_config.constraint_spec;
   } else {
     KLLM_LOG_DEBUG << "Request " << req_id << " no structured output: "
                    << "json_schema.empty()=" << sampling_config.json_schema.empty()
@@ -164,12 +163,12 @@ Status KsanaPythonInput::VerifyRequestTarget() {
     }
 
     // Validate the token reduce mode
-    if (target_desc.token_reduce_mode == TokenReduceMode::INVALID_TYPE && target_name != "lm_head") {
+    if (target_desc.token_reduce_mode == TokenReduceMode::INVALID_TYPE) {
       KLLM_THROW(fmt::format("The specified token reduce mode in {} is invalid.", target_name));
     }
     if (target_desc.token_reduce_mode == TokenReduceMode::GATHER_TOKEN_ID) {
-      // Ensure GATHER_TOKEN_ID is not used with transformer, layernorm targets
-      if (target_name == "transformer" || target_name == "layernorm") {
+      // Ensure GATHER_TOKEN_ID is not used with transformer, layernorm, lm_head targets
+      if (target_name == "transformer" || target_name == "layernorm" || target_name == "lm_head") {
         KLLM_THROW(fmt::format("The output of the {} does not support 'GATHER_TOKEN_ID'.", target_name));
       }
     }

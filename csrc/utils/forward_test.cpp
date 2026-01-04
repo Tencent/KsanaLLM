@@ -157,15 +157,15 @@ class ForwardTest : public testing::Test {
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
     // 设置 request_target 参数，使用 GATHER_ALL 模式
-    std::map<std::string, ksana_llm::TargetDescribe> request_target;
+    std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
     ksana_llm::TargetDescribe target_describe;
     target_describe.slice_pos.push_back({0, 1});  // 获取前两个 token 的 logits
     target_describe.token_reduce_mode = GetTokenReduceMode("GATHER_ALL");
     request_target["logits"] = target_describe;
-    forward.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(request_target);
+    forward.request_target = std::make_shared<const decltype(request_target)>(request_target);
 
     // 初始化 response 成员变量
-    std::map<std::string, PythonTensor> response_map;
+    std::unordered_map<std::string, PythonTensor> response_map;
     forward.response = &response_map;
 
     // 执行 Forward
@@ -277,15 +277,15 @@ class ForwardTest : public testing::Test {
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
     // 设置 request_target 参数，使用 GATHER_ALL 模式
-    std::map<std::string, ksana_llm::TargetDescribe> request_target;
+    std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
     ksana_llm::TargetDescribe target_describe;
     target_describe.slice_pos.push_back({0, 1});  // 获取前两个 token 的 layernorm
     target_describe.token_reduce_mode = GetTokenReduceMode("GATHER_ALL");
     request_target["layernorm"] = target_describe;
-    forward.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(request_target);
+    forward.request_target = std::make_shared<const decltype(request_target)>(request_target);
 
     // 初始化 response 成员变量
-    std::map<std::string, PythonTensor> response_map;
+    std::unordered_map<std::string, PythonTensor> response_map;
     forward.response = &response_map;
 
     // 执行 Forward

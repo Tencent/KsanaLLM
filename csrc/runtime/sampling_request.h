@@ -40,10 +40,10 @@ struct SamplingRequest {
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,
   // layernorm, transformer, logits}.
-  std::shared_ptr<const std::map<std::string, TargetDescribe>> request_target;
+  std::shared_ptr<const std::unordered_map<std::string, TargetDescribe>> request_target;
 
   // The result of request_target.
-  std::map<std::string, PythonTensor>* response = nullptr;
+  std::unordered_map<std::string, PythonTensor>* response = nullptr;
 
   // Store token and their corresponding float probability values.
   std::shared_ptr<std::vector<std::vector<std::pair<int, float>>>> logprobs;

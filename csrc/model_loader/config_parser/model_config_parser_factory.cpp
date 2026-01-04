@@ -5,6 +5,7 @@
 #include "model_loader/config_parser/model_config_parser_factory.h"
 
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config_parser.h"
+#include "models/bge_reranker_minicpm/bge_reranker_minicpm_config_parser.h"
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
 #include "models/llama/llama_model_config_parser.h"
 #include "models/qwen/new_qwen_config_parser.h"
@@ -39,6 +40,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {
       model_config_parser = std::make_shared<ArcHunyuanVideoConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_MINICPM: {
+      model_config_parser = std::make_shared<BgeRerankerMinicpmConfigParser>();
       break;
     }
     default: {

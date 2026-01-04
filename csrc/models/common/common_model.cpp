@@ -243,7 +243,7 @@ bool CommonModel::UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tens
       ret = false;
       continue;
     }
-    auto it = req.request_target->find(stage);
+    const auto it = req.request_target->find(stage);
     if (it == req.request_target->end()) {
       ret = false;
       continue;

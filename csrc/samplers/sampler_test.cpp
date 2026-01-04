@@ -247,18 +247,18 @@ TEST_F(SamplerTest, LogitsTargetGatherAllTest) {
   SamplingRequest sample_req = GetSamlingRequest();
 
   // 设置 request_target 参数，使用 "logits" target 和 GATHER_ALL 模式
-  std::map<std::string, ksana_llm::TargetDescribe> request_target;
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
   ksana_llm::TargetDescribe target_describe;
   target_describe.slice_pos.push_back({0, 1});  // 获取前两个 token 的 logits
   target_describe.token_reduce_mode = TokenReduceMode::GATHER_ALL;
   request_target["logits"] = target_describe;
-  sample_req.request_target = std::make_shared<const std::map<std::string, TargetDescribe>>(request_target);
+  sample_req.request_target = std::make_shared<const decltype(request_target)>(request_target);
 
   // 设置 logits_custom_length
   sample_req.logits_custom_length = 2;  // 对应 slice_pos 中的 token 数量
 
   // 初始化 response 成员变量
-  std::map<std::string, PythonTensor> response_map;
+  std::unordered_map<std::string, PythonTensor> response_map;
   sample_req.response = &response_map;
 
   // 准备 logits 数据

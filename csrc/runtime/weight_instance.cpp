@@ -16,7 +16,6 @@
 #include "utils/status.h"
 
 #include "models/baichuan/baichuan_weight.h"
-#include "models/bge_reranker_minicpm/bge_reranker_minicpm_weight.h"
 #include "models/chatglm/chatglm_weight.h"
 #include "models/gpt/gpt_weight.h"
 #include "models/hunyuan_large/hunyuan_large_weight.h"
@@ -102,9 +101,6 @@ void WeightInstance::CreateWeightInstances() {
     CreateWeightInstance<HunyuanTurboWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     CreateWeightInstance<HunyuanLargeWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
-  } else if (unified_model_type.find("minicpm") != std::string::npos) {
-    CreateWeightInstance<BgeRerankerMinicpmWeight>(unified_model_type, model_config_, runtime_config_, context_,
-                                                   weight_);
   } else {
     // Optional weights map
     auto optional_file = Singleton<OptionalFile>::GetInstance();
@@ -363,10 +359,6 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
       return false;
     }
 
-    case ModelArchitecture::ARCH_DEEPSEEK: {
-      return true;
-    }
-
     case ModelArchitecture::ARCH_QWEN: {
       std::shared_ptr<NewQwenConfig> new_qwen_model_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config);
       if (new_qwen_model_config->is_quant && new_qwen_model_config->quant_config.method == QUANT_W4A8_AWQ) {
@@ -375,20 +367,20 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
       return false;
     }
 
-    case ModelArchitecture::ARCH_QWEN2_MOE: {
+    case ModelArchitecture::ARCH_MINICPM:
+      [[fallthrough]];
+    case ModelArchitecture::ARCH_DEEPSEEK:
+      [[fallthrough]];
+    case ModelArchitecture::ARCH_QWEN2_MOE:
+      [[fallthrough]];
+    case ModelArchitecture::ARCH_QWEN3_MOE:
+      [[fallthrough]];
+    case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO:
       return true;
-    }
-
-    case ModelArchitecture::ARCH_QWEN3_MOE: {
-      return true;
-    }
-
-    case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {
-      return true;
-    }
 
     default:
       return false;
   }
 }
+
 }  // namespace ksana_llm

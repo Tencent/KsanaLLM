@@ -4,7 +4,7 @@
 #pragma once
 
 #include <sys/stat.h>
-#include <map>
+#include <unordered_map>
 #include <vector>
 
 #include "pybind11/pybind11.h"
@@ -130,7 +130,7 @@ struct KsanaPythonInput {
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,
   // layernorm, transformer, logits}.
-  std::map<std::string, TargetDescribe> request_target;
+  std::unordered_map<std::string, TargetDescribe> request_target;
 
   // The structured output regex to build the finite state machine.
   std::string structured_output_regex;
@@ -232,10 +232,10 @@ class Request {
 
   // The key is the request target, which can only be a predefined set of requestable targets {embedding_lookup,
   // layernorm, transformer, logits}.
-  const std::map<std::string, TargetDescribe>& request_target;
+  std::unordered_map<std::string, TargetDescribe>& request_target;
 
   // The result of request_target.
-  std::map<std::string, PythonTensor> response;
+  std::unordered_map<std::string, PythonTensor> response;
 
   // Whether this request is the last one in a batch of requests.
   bool last_in_batch = true;
@@ -287,7 +287,7 @@ struct KsanaPythonOutput {
   std::vector<std::vector<float>> embedding;
 
   // The result of request_target.
-  std::map<std::string, PythonTensor> response;
+  std::unordered_map<std::string, PythonTensor> response;
 
   // The finish status of this request.
   Status finish_status;
