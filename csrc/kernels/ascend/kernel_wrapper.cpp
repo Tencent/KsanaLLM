@@ -36,7 +36,7 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
     int32_t rank;
     GetDevice(&rank);
     reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
-    Tensor tmp_tensor(MemoryLocation::LOCATION_DEVICE, target_dtype, tensor.shape, rank);
+    Tensor tmp_tensor(MemoryLocation::LOCATION_DEVICE, target_dtype, tensor.shape);
     atb_cast_op_executor.ResetVariantPack();
     atb_cast_op_executor.SetInputTensor(tensor.GetPtr<void>(), tensor.shape,
                                         static_cast<aclDataType>(DataType(tensor.dtype)));
@@ -92,7 +92,7 @@ Status ArgMaxATBExecutor<T>::Init(const int rank, const size_t max_batch_size) {
 
   atb_argmax_op_executor_.SetOperation(argmax_op);
   atb_cast_op_executor_.SetOperation(cast_op);
-  internal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {max_batch_size}, rank);
+  internal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32, {max_batch_size});
   return Status();
 }
 

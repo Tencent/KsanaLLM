@@ -61,9 +61,9 @@ TEST_F(CommonMethodTest, TestLoadAndProcessAttnQKVProj) {
   std::string v_proj_name = "model.layers.0.self_attn.v_proj.weight";
 
   // 创建测试张量，形状为 (N, K)
-  Tensor q_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
-  Tensor k_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
-  Tensor v_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
+  Tensor q_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
+  Tensor k_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
+  Tensor v_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
 
   // 测试 load_attn_q_k_v_proj 方法
   // 加载 q_proj
@@ -124,7 +124,7 @@ TEST_F(CommonMethodTest, TestLoadAndProcessAttnOProj) {
   std::string o_proj_name = "model.layers.0.self_attn.o_proj.weight";
 
   // 创建测试张量，形状为 (N, K)
-  Tensor o_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
+  Tensor o_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
 
   // 测试 load_attn_o_proj 方法
   // 加载 o_proj
@@ -165,8 +165,8 @@ TEST_F(CommonMethodTest, TestLoadAndProcessMlpGateUpProj) {
   std::string up_proj_name = "model.layers.0.mlp.up_proj.weight";
 
   // 创建测试张量，形状为 (N, K)
-  Tensor gate_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
-  Tensor up_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
+  Tensor gate_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
+  Tensor up_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
 
   // 测试 load_mlp_gate_up_proj 方法
   // 加载 gate_proj
@@ -219,7 +219,7 @@ TEST_F(CommonMethodTest, TestLoadAndProcessMlpDownProj) {
   std::string down_proj_name = "model.layers.0.mlp.down_proj.weight";
 
   // 创建测试张量，形状为 (N, K)
-  Tensor down_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
+  Tensor down_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
 
   // 测试 load_mlp_down_proj 方法
   // 加载 down_proj
@@ -258,7 +258,7 @@ TEST_F(CommonMethodTest, TestLoadNorm) {
   std::string norm_name = "model.norm.weight";
 
   // 创建测试张量，形状为 (hidden_size,)
-  Tensor norm_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {hidden_size}, dev_rank_);
+  Tensor norm_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {hidden_size});
 
   // 测试 load_norm 方法
   // 加载 norm
@@ -288,7 +288,7 @@ TEST_F(CommonMethodTest, TestLoadEmbedTokens) {
   std::string embed_tokens_name = "model.embed_tokens.weight";
 
   // 创建测试张量，形状为 (vocab_size, hidden_size)
-  Tensor embed_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {vocab_size, hidden_size}, dev_rank_);
+  Tensor embed_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {vocab_size, hidden_size});
 
   // 测试 load_embed_tokens 方法
   // 加载 embed_tokens
@@ -318,7 +318,7 @@ TEST_F(CommonMethodTest, TestLoadAttnNorm) {
   std::string attn_norm_name = "model.layers.0.input_layernorm.weight";
 
   // 创建测试张量，形状为 (hidden_size,)
-  Tensor norm_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {hidden_size}, dev_rank_);
+  Tensor norm_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {hidden_size});
 
   // 测试 load_attn_norm 方法
   // 加载 attn_norm
@@ -348,7 +348,7 @@ TEST_F(CommonMethodTest, TestLoadAndProcessLmHead) {
   std::string lm_head_name = "lm_head.weight";
 
   // 创建测试张量，形状为 (N, K)
-  Tensor lm_head_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K}, dev_rank_);
+  Tensor lm_head_weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N, K});
 
   // 测试 load_lm_head 方法
   // 加载 lm_head

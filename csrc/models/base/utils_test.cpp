@@ -74,9 +74,9 @@ TEST_F(UtilsTest, CheckWeightNameMatchedMatchModeTest) {
 TEST_F(UtilsTest, CheckAllWeightsExistTest) {
   // 创建测试用的权重映射
   std::unordered_map<std::string, Tensor> host_model_weights;
-  host_model_weights["weight1"] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {2, 3}, 0);
-  host_model_weights["weight2"] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {4, 5}, 0);
-  host_model_weights["weight3"] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {1, 1}, 0);
+  host_model_weights["weight1"] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {2, 3});
+  host_model_weights["weight2"] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {4, 5});
+  host_model_weights["weight3"] = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {1, 1});
 
   // 测试所有权重都存在的情况
   std::vector<std::string> existing_weights = {"weight1", "weight2", "weight3"};

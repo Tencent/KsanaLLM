@@ -22,15 +22,9 @@ namespace ksana_llm {
 
 Tensor::Tensor(const std::string& name) : name(name) {}
 
-Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id, void* data_ptr,
+Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, void* data_ptr,
                Stream* stream, bool lazy_allocate, const std::string& name)
-    : name(name),
-      location(location),
-      device_id(device_id),
-      dtype(dtype),
-      shape(shape),
-      data_ptr(data_ptr),
-      stream_(stream) {
+    : name(name), location(location), dtype(dtype), shape(shape), data_ptr(data_ptr), stream_(stream) {
   if (dtype == DataType::TYPE_INVALID) {
     // For dummy tensor, with type TYPE_INVALID, checker is disabled.
     return;
@@ -65,7 +59,6 @@ Tensor::~Tensor() {
     ReleaseImpl();
 
     location = MemoryLocation::LOCATION_UNKNOWN;
-    device_id = -1;
 
     dtype = DataType::TYPE_INVALID;
     shape.clear();
@@ -101,7 +94,7 @@ void Tensor::AcquireImpl() {
           total_bytes += (head_meta_bytes + tail_meta_bytes);
         }
 
-        data_ptr = DeviceMemoryPool::GetMemoryPool(device_id)->Allocate(total_bytes, false);
+        data_ptr = DeviceMemoryPool::GetMemoryPool()->Allocate(total_bytes, false);
 
         if (MemoryChecker::Enabled()) {
           data_ptr += head_meta_bytes;
@@ -109,15 +102,13 @@ void Tensor::AcquireImpl() {
           std::string tensor_name = name.empty() ? std::to_string(reinterpret_cast<uintptr_t>(this)) : name;
           KLLM_LOG_DEBUG << "Add tensor " << tensor_name << " to check list.";
 
-          SetDevice(device_id);
           Memset(data_ptr - head_meta_bytes, 0, head_meta_bytes);
           Memset(data_ptr + total_bytes, 0, tail_meta_bytes);
 
-          MemoryChecker::AddMemoryBlock(tensor_name, device_id, data_ptr - head_meta_bytes, head_meta_bytes,
+          MemoryChecker::AddMemoryBlock(tensor_name, data_ptr - head_meta_bytes, head_meta_bytes,
                                         data_ptr + total_bytes, tail_meta_bytes, 0);
         }
       } else {
-        SetDevice(device_id);
         if (stream_ != nullptr) {
           MallocAsync(&data_ptr, total_bytes, *stream_);
         } else {
@@ -137,13 +128,11 @@ void Tensor::Acquire() {
   }
 }
 
-void Tensor::ReallocateMemory(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape,
-                              int device_id) {
+void Tensor::ReallocateMemory(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape) {
   ReleaseImpl();
   this->location = location;
   this->dtype = dtype;
   this->shape = shape;
-  this->device_id = device_id;
   AcquireImpl();
 }
 
@@ -155,12 +144,11 @@ void Tensor::ReleaseImpl() {
         if (MemoryChecker::Enabled()) {
           std::string tensor_name = name.empty() ? std::to_string(reinterpret_cast<uintptr_t>(this)) : name;
           KLLM_LOG_DEBUG << "Remove tensor " << tensor_name << " from check list.";
-          MemoryChecker::RemoveMemoryBlock(tensor_name, device_id);
+          MemoryChecker::RemoveMemoryBlock(tensor_name);
           data_ptr -= head_meta_bytes;
         }
-        DeviceMemoryPool::GetMemoryPool(device_id)->Free(data_ptr);
+        DeviceMemoryPool::GetMemoryPool()->Free(data_ptr);
       } else {
-        SetDevice(device_id);
         if (stream_ != nullptr) {
           FreeAsync(data_ptr, *stream_);
         } else {
@@ -184,7 +172,6 @@ void Tensor::Release() {
 void Tensor::AssignMembers(const Tensor& other) {
   name = other.name;
   location = other.location;
-  device_id = other.device_id;
   stream_ = other.stream_;
 
   dtype = other.dtype;
@@ -237,11 +224,10 @@ Tensor Tensor::GetView(const std::vector<size_t>& shape, const size_t offset) co
     KLLM_CHECK_WITH_INFO(
         offset + std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) <=
             GetElementNumber(),
-        fmt::format("Check memory {} on device {} error, out of memory bound.", name, device_id));
+        fmt::format("Check device memory {} error, out of memory bound.", name));
   }
 
-  return Tensor(location, dtype, shape, device_id,
-                reinterpret_cast<void*>(GetPtr<uint8_t>() + offset * GetDTypeSize()));
+  return Tensor(location, dtype, shape, reinterpret_cast<void*>(GetPtr<uint8_t>() + offset * GetDTypeSize()));
 }
 
 std::string Tensor::GetLocationString() const {
@@ -303,9 +289,7 @@ bool Tensor::Equal(const Tensor& other) const {
     host_data_a = malloc(total_bytes);
     host_data_b = malloc(total_bytes);
 
-    SetDevice(device_id);
     Memcpy(host_data_a, GetPtr<void>(), total_bytes, MEMCPY_DEVICE_TO_HOST);
-    SetDevice(other.device_id);
     Memcpy(host_data_b, other.GetPtr<void>(), total_bytes, MEMCPY_DEVICE_TO_HOST);
     need_free = true;
   }
@@ -354,9 +338,6 @@ void Tensor::SaveToNpyFile(const std::string& file_path) {
   void* tensor_data_ptr = GetPtr<void>();
   auto memcpy_type = (location == MemoryLocation::LOCATION_DEVICE) ? MEMCPY_DEVICE_TO_HOST : MEMCPY_HOST_TO_HOST;
 
-  if (location == MemoryLocation::LOCATION_DEVICE) {
-    SetDevice(device_id);
-  }
   DeviceSynchronize();
   Memcpy(cpu_data, tensor_data_ptr, total_size, memcpy_type);
 
@@ -427,7 +408,6 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
   }
   auto memcpy_type = (location == MemoryLocation::LOCATION_DEVICE) ? MEMCPY_HOST_TO_DEVICE : MEMCPY_HOST_TO_HOST;
 
-  SetDevice(device_id);
   DeviceSynchronize();
   Memcpy(GetPtr<void>(), file_host_data_ptr, data_size, memcpy_type);
   DeviceSynchronize();
@@ -438,67 +418,42 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
 
 MemoryChecker::MemoryChecker() {}
 
-bool MemoryChecker::Enabled() {
-  if (enabled_ && check_memory_map_.empty()) {
-    int dev_count;
-    GetDeviceCount(&dev_count);
-    check_memory_map_.resize(dev_count);
-  }
-  return enabled_;
-}
+bool MemoryChecker::Enabled() { return enabled_; }
 
-void MemoryChecker::AddMemoryBlock(const std::string& name, int rank, void* head_ptr, size_t head_bytes, void* tail_ptr,
+void MemoryChecker::AddMemoryBlock(const std::string& name, void* head_ptr, size_t head_bytes, void* tail_ptr,
                                    size_t tail_bytes, uint8_t expect_value) {
   if (!Enabled()) {
     return;
   }
 
-  if (rank < 0 || rank >= static_cast<int>(check_memory_map_.size())) {
-    throw std::runtime_error(
-        fmt::format("AddMemoryBlock error, invalid device rank {}, device count {}.", rank, check_memory_map_.size()));
-  }
-
   MemoryChecker::MemoryMeta memory_meta{head_ptr, head_bytes, tail_ptr, tail_bytes, expect_value};
-  std::unordered_map<std::string, MemoryMeta>& check_map = check_memory_map_[rank];
-  check_map[name] = memory_meta;
+  check_memory_map_[name] = memory_meta;
 }
 
-void MemoryChecker::RemoveMemoryBlock(const std::string& name, int rank) {
+void MemoryChecker::RemoveMemoryBlock(const std::string& name) {
   if (!Enabled()) {
     return;
   }
 
-  if (rank < 0 || rank >= static_cast<int>(check_memory_map_.size())) {
-    throw std::runtime_error(fmt::format("RemoveMemoryBlock error, invalid device rank {}, device count {}.", rank,
-                                         check_memory_map_.size()));
-  }
-
-  std::unordered_map<std::string, MemoryMeta>& check_map = check_memory_map_[rank];
-  if (check_map.find(name) != check_map.end()) {
-    check_map.erase(name);
+  if (check_memory_map_.find(name) != check_memory_map_.end()) {
+    check_memory_map_.erase(name);
   }
 }
 
-void MemoryChecker::CheckMemory(int rank, bool synchronize_device) {
+void MemoryChecker::CheckMemory(bool synchronize_device) {
   if (!Enabled()) {
     return;
   }
 
-  if (rank < 0 || rank >= static_cast<int>(check_memory_map_.size())) {
-    throw std::runtime_error(
-        fmt::format("CheckMemory error, invalid device rank {}, device count {}.", rank, check_memory_map_.size()));
-  }
-
-  SetDevice(rank);
   if (synchronize_device) {
     DeviceSynchronize();
   }
 
   bool check_result = true;
-  std::unordered_map<std::string, MemoryMeta>& check_map = check_memory_map_[rank];
+  std::unordered_map<std::string, MemoryMeta>& check_map = check_memory_map_;
   for (const auto& [name, memory_meta] : check_map) {
     if (memory_meta.head_ptr == nullptr || memory_meta.tail_ptr == nullptr) {
-      KLLM_LOG_ERROR << "Check memory " << name << " on device " << rank << " error, null pointer found.";
+      KLLM_LOG_ERROR << "Check device memory " << name << " error, null pointer found.";
       continue;
     }
 
@@ -506,10 +461,10 @@ void MemoryChecker::CheckMemory(int rank, bool synchronize_device) {
     bool check_tail = CheckMemoryValueImpl(memory_meta.tail_ptr, memory_meta.tail_bytes, memory_meta.expect_value);
     if (!check_head) {
       check_result = false;
-      KLLM_LOG_ERROR << "Check memory " << name << " on device " << rank << " error, overwrite by other memory.";
+      KLLM_LOG_ERROR << "Check device memory " << name << " error, overwrite by other memory.";
     } else if (!check_tail) {
       check_result = false;
-      KLLM_LOG_ERROR << "Check memory " << name << " on device " << rank << " error, out of memory bound.";
+      KLLM_LOG_ERROR << "Check device memory " << name << " error, out of memory bound.";
     }
   }
 

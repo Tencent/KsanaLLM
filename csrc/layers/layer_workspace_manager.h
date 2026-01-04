@@ -33,8 +33,8 @@ class LayerWorkspaceManager {
     if (workspace_buffer_ == nullptr) {
       if (workspace_size > 0) {
         KLLM_LOG_DEBUG << fmt::format("Rank[{}] Create WorkSpace Buffer: {}", rank_, workspace_size);
-        workspace_buffer_ = std::shared_ptr<Tensor>(
-            new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}, rank_));
+        workspace_buffer_ =
+            std::shared_ptr<Tensor>(new Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size}));
       } else {
         KLLM_LOG_DEBUG << fmt::format("Rank[{}] No need any WorkSpace Buffer", rank_);
       }
@@ -42,8 +42,7 @@ class LayerWorkspaceManager {
       if (workspace_buffer_->GetTotalBytes() < workspace_size) {
         KLLM_LOG_DEBUG << fmt::format("Rank[{}] Increase WorkSpace Buffer from: {} to: {}", rank_,
                                       workspace_buffer_->GetTotalBytes(), workspace_size);
-        workspace_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size},
-                                            rank_);
+        workspace_buffer_->ReallocateMemory(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, {workspace_size});
       } else {
         KLLM_LOG_DEBUG << fmt::format("Rank[{}] WorkSpace Buffer {} is big enough", rank_,
                                       workspace_buffer_->GetTotalBytes());

@@ -23,7 +23,7 @@ class TensorManager {
   // TODO(jinxcwu): Add device option, do not force creation on GPU.
   Status AddWeightTensor(const std::string& weight_name, const std::vector<size_t>& shapes, const DataType& dtype) {
     const auto& [it, is_new] =
-        weights_map_.try_emplace(weight_name, Tensor(MemoryLocation::LOCATION_DEVICE, dtype, shapes, rank_));
+        weights_map_.try_emplace(weight_name, Tensor(MemoryLocation::LOCATION_DEVICE, dtype, shapes));
     if (is_new) {
       KLLM_LOG_DEBUG << "TensorManager::AddWeightTensor, create weight " << weight_name;
     } else {

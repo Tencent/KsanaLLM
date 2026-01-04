@@ -97,7 +97,7 @@ class LayerTest : public testing::Test {
 
   Status CreateHalfDataTypeTensor(Tensor& tensor, const std::vector<size_t>& shape, const DataType data_type,
                                   size_t dtype_size = 2) {
-    tensor = Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape, 0);
+    tensor = Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape);
     return Status();
   }
 
@@ -189,7 +189,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
   CreateHalfDataTypeTensor(pos, {2}, GetDataType<uint64_t>(), /*dtype_size*/ sizeof(uint64_t));
   CreateHalfDataTypeTensor(mask, {2}, GetDataType<uint64_t>(), /*dtype_size*/ sizeof(uint64_t));
 
-  flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1}, 0);
+  flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1});
 
   CreateHalfDataTypeTensor(flexible_rotary_embedding_pos, {0}, GetDataType<int>(), sizeof(int));
   CreateHalfDataTypeTensor(flexible_rotary_embedding_mask, {0}, GetDataType<int>(), sizeof(int));
@@ -230,7 +230,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
 
   // For blocke_prefill.
   Tensor layer_kv_cache_ptr_tensor;
-  layer_kv_cache_ptr_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<uint64_t>(1 + 2)}, 0);
+  layer_kv_cache_ptr_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {static_cast<uint64_t>(1 + 2)});
   int64_t* kv_cache_block_num = layer_kv_cache_ptr_tensor.GetPtr<int64_t>();
   *kv_cache_block_num = static_cast<uint64_t>(1);
   void** layer_kv_cache_ptr = layer_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
@@ -240,7 +240,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
   std::vector<int32_t> multi_token_request_block_table_host = {0};
   Tensor multi_token_request_block_table;
   multi_token_request_block_table =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(1), static_cast<uint64_t>(1)}, 0);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(1), static_cast<uint64_t>(1)});
   Memcpy(multi_token_request_block_table.GetPtr<void>(), multi_token_request_block_table_host.data(),
          multi_token_request_block_table_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE);
 
@@ -321,10 +321,10 @@ TEST_F(LayerTest, AddLayerTest) {
   // 初始化tensor
   Tensor input, bias_a, bias_b;
   std::vector<Tensor> output(1);
-  input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64}, kDeviceRank);
-  bias_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64}, kDeviceRank);
-  bias_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, 4, 16}, kDeviceRank);
-  output[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64}, kDeviceRank);
+  input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64});
+  bias_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64});
+  bias_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {1, 4, 16});
+  output[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {32, 64});
 
   // 赋初值并拷贝到device
   std::vector<dtype> input_host(input.GetElementNumber());
@@ -406,9 +406,9 @@ TEST_F(LayerTest, AssembleAcceptedTokensHiddenTest) {
     output_token_offset += accepted_tokens_num_host[i];
   }
 
-  input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {input_tokens_size, hidden_size}, kDeviceRank);
-  accepted_tokens_idx = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {accepted_tokens_size}, kDeviceRank);
-  output[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {accepted_tokens_size, hidden_size}, kDeviceRank);
+  input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {input_tokens_size, hidden_size});
+  accepted_tokens_idx = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {accepted_tokens_size});
+  output[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {accepted_tokens_size, hidden_size});
 
   // 赋初值并拷贝到device
   std::vector<dtype> input_host(input.GetElementNumber());
@@ -503,9 +503,9 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   const size_t pack_factor = 32 / bits;
 
   // 创建输入数据
-  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k}, kDeviceRank);
-  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
-  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
+  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k});
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n});
+  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n});
 
   // 赋初值并拷贝到device，必要的步骤
   {
@@ -537,8 +537,8 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   }
 
   // 权重预处理
-  Tensor weightT = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
-  Tensor weightPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
+  Tensor weightT = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n});
+  Tensor weightPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n});
   llm_kernels::nvidia::InvokePermute<2ul, sizeof(int32_t)>(weight.GetPtr<void>(), weightT.GetPtr<void>(),
                                                            {max_k / pack_factor, max_n}, {1, 0},
                                                            context_->device->GetPrimaryComputeStream().Get());
@@ -552,7 +552,7 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   weightPrePack.scales = &scales;
 
   // 执行默认矩阵计算
-  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
+  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
   int64_t default_duration = 0;
   {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -570,7 +570,7 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
   machete_matmul_layer.Preprocess(model_config, runtime_config);
 
   // 执行最优矩阵计算
-  Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
+  Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
   int64_t best_duration = 0;
   {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -654,11 +654,11 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
   const size_t bits = 4;
   const size_t pack_factor = 32 / bits;
 
-  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k}, kDeviceRank);
-  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
-  Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
-  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {max_k, max_n / 2}, kDeviceRank);
-  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
+  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k});
+  Tensor output0 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
+  Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {max_k, max_n / 2});
+  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n});
   weight.scales = &scales;
 
   // 执行默认矩阵计算
@@ -747,9 +747,9 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
   const size_t bits = 4;
   const size_t pack_factor = 32 / bits;
 
-  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k}, kDeviceRank);
-  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n}, kDeviceRank);
-  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
+  Tensor input_activation = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_k});
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_k / pack_factor, max_n});
+  Tensor scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n});
 
   // 赋初值并拷贝到device，必要的步骤
   {
@@ -784,13 +784,13 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
   std::vector<int64_t> repack_shape = GetMarlinGptqRepackMeta(max_k, max_n, bits);
   Tensor weightPrePack =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-             {static_cast<unsigned long>(repack_shape[0]), static_cast<unsigned long>(repack_shape[1])}, kDeviceRank);
+             {static_cast<unsigned long>(repack_shape[0]), static_cast<unsigned long>(repack_shape[1])});
   InvokeMarlinGptqRepack(weight.GetPtr<void>(), nullptr, weightPrePack.GetPtr<void>(), 1, max_k, max_n, bits, false,
                          kDeviceRank, context_->device->GetPrimaryComputeStream().Get());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 
   // scale预处理
-  Tensor scalesPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n}, kDeviceRank);
+  Tensor scalesPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {max_k / groupsize, max_n});
   InvokeMarlinPermuteScales<device_type>(context_->device->GetPrimaryComputeStream().Get(), scales.GetPtr<void>(),
                                          scalesPrePack.GetPtr<void>(), max_k, max_n, groupsize);
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -799,7 +799,7 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
   weightPrePack.scales = &scalesPrePack;
 
   // 执行矩阵计算
-  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n}, kDeviceRank);
+  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
   int64_t default_duration = 0;
   {
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -862,9 +862,9 @@ TEST_F(LayerTest, BatchedMatMulLayerTest) {
   BatchedMatMulLayer batched_matmul_layer;
   batched_matmul_layer.Init({}, runtime_config, context_, kDeviceRank);
 
-  Tensor input_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, batch_size, k}, kDeviceRank);
-  Tensor input_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, k, n}, kDeviceRank);
-  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, batch_size, n}, kDeviceRank);
+  Tensor input_a = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, batch_size, k});
+  Tensor input_b = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {batch_size, k, n});
+  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, batch_size, n});
 
   std::vector<dtype> input_a_host(input_a.GetElementNumber());
   std::vector<dtype> input_b_host(input_b.GetElementNumber());
@@ -896,7 +896,7 @@ TEST_F(LayerTest, BatchedMatMulLayerTest) {
   EXPECT_EQ(output.shape[2], n);
 
   // 使用cublas计算参考结果进行验证
-  Tensor ref_output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, batch_size, n}, kDeviceRank);
+  Tensor ref_output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, batch_size, n});
 
   // 对每个batch单独计算矩阵乘法作为参考
   for (int b = 0; b < batch_size; ++b) {
@@ -1132,13 +1132,13 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
 
   // initialize input and weight tensor
   std::vector<Tensor> inputs(4);
-  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                     {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
-  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {expert_num, expert_num}, kDeviceRank);
-  inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
-                     {expert_num, expert_inter_size * 2, expert_hidden_size}, kDeviceRank);
-  inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3,
-                     {expert_num, expert_hidden_size, expert_inter_size}, kDeviceRank);
+  inputs[0] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
+  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {expert_num, expert_num});
+  inputs[2] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {expert_num, expert_inter_size * 2, expert_hidden_size});
+  inputs[3] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {expert_num, expert_hidden_size, expert_inter_size});
   for (int i = 0; i < inputs.size(); ++i) {
     torch::Tensor tensor = torch::from_blob(inputs[i].GetPtr<void>(),
                                             {std::vector<int64_t>(inputs[i].shape.begin(), inputs[i].shape.end())},
@@ -1152,10 +1152,10 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
 
   // initialize scales tensor
   std::vector<Tensor> scales(4);
-  scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
-  scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
-  scales[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
-  scales[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
+  scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+  scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+  scales[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+  scales[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
   for (int i = 0; i < scales.size(); ++i) {
     torch::Tensor tensor = torch::from_blob(scales[i].GetPtr<void>(),
                                             {std::vector<int64_t>(scales[i].shape.begin(), scales[i].shape.end())},
@@ -1175,8 +1175,8 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
 
   // initialize output tensor
   std::vector<Tensor> outputs(1);
-  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                      {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
+  outputs[0] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
 
   // run moe_layer
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
@@ -1253,14 +1253,13 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
 
   // initialize input and weight tensor
   std::vector<Tensor> inputs(4);
-  inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                     {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
-  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_num},
-                     kDeviceRank);
+  inputs[0] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
+  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_num});
   inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                     {expert_num, expert_hidden_size / 16, 2 * expert_inter_size * (num_bits / 2)}, kDeviceRank);
+                     {expert_num, expert_hidden_size / 16, 2 * expert_inter_size * (num_bits / 2)});
   inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                     {expert_num, expert_inter_size / 16, expert_hidden_size * (num_bits / 2)}, kDeviceRank);
+                     {expert_num, expert_inter_size / 16, expert_hidden_size * (num_bits / 2)});
   for (size_t i = 0; i < inputs.size(); ++i) {
     torch::Tensor tensor = torch::from_blob(inputs[i].GetPtr<void>(),
                                             {std::vector<int64_t>(inputs[i].shape.begin(), inputs[i].shape.end())},
@@ -1275,9 +1274,9 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
   // initialize scales tensor
   std::vector<Tensor> scales(2);
   scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                     {expert_num, expert_hidden_size / group_size, expert_inter_size * 2}, kDeviceRank);
+                     {expert_num, expert_hidden_size / group_size, expert_inter_size * 2});
   scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                     {expert_num, expert_inter_size / group_size, expert_hidden_size}, kDeviceRank);
+                     {expert_num, expert_inter_size / group_size, expert_hidden_size});
   for (size_t i = 0; i < scales.size(); ++i) {
     torch::Tensor tensor = torch::from_blob(scales[i].GetPtr<void>(),
                                             {std::vector<int64_t>(scales[i].shape.begin(), scales[i].shape.end())},
@@ -1291,8 +1290,8 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
 
   // initialize output tensor
   std::vector<Tensor> outputs(1);
-  outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                      {static_cast<unsigned long>(num_tokens), expert_hidden_size}, kDeviceRank);
+  outputs[0] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
 
   // run moe_layer
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
@@ -1346,7 +1345,7 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
   // 准备输入张量 - gating_output
   Tensor gating_output;
   gating_output = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-                         {static_cast<size_t>(num_tokens), static_cast<size_t>(num_experts)}, kDeviceRank);
+                         {static_cast<size_t>(num_tokens), static_cast<size_t>(num_experts)});
 
   // 初始化 gating_output 数据 - 使用不同的值来测试 topk 选择
   std::vector<dtype> gating_host(num_tokens * num_experts);
@@ -1361,10 +1360,10 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
 
   // 准备输出张量
   Tensor topk_weights, topk_ids;
-  topk_weights = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                        {static_cast<size_t>(num_tokens), static_cast<size_t>(topk)}, kDeviceRank);
-  topk_ids = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                    {static_cast<size_t>(num_tokens), static_cast<size_t>(topk)}, kDeviceRank);
+  topk_weights =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_tokens), static_cast<size_t>(topk)});
+  topk_ids =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(num_tokens), static_cast<size_t>(topk)});
 
   std::vector<Tensor> input_tensors = {gating_output};
   std::vector<Tensor> output_tensors = {topk_weights, topk_ids};
@@ -1437,7 +1436,7 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
   EXPECT_TRUE(grouped_topk_layer_with_bias.Init(parameters_with_bias, runtime_config, context_, kDeviceRank).OK());
 
   // 准备 e_bias 张量
-  Tensor e_bias(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)}, kDeviceRank);
+  Tensor e_bias(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)});
   std::vector<float> e_bias_host(num_experts);
   for (int i = 0; i < num_experts; ++i) {
     e_bias_host[i] = 0.1f * i;  // 简单的偏置值
@@ -1738,48 +1737,48 @@ TEST_F(LayerTest, MoeLayerTest) {
     std::vector<Tensor> inputs(4);
     inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(hidden_states.size(0)), static_cast<size_t>(hidden_states.size(1))},
-                       kDeviceRank, hidden_states.data_ptr());
+                       hidden_states.data_ptr());
     inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(routing_out.size(0)), static_cast<size_t>(routing_out.size(1))},
-                       kDeviceRank, routing_out.data_ptr());
+                       routing_out.data_ptr());
     inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
                        {static_cast<size_t>(w1_w3_weight.size(0)), static_cast<size_t>(w1_w3_weight.size(1)),
                         static_cast<size_t>(w1_w3_weight.size(2))},
-                       kDeviceRank, w1_w3_weight.data_ptr());
+                       w1_w3_weight.data_ptr());
     inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
                        {static_cast<size_t>(w2_weight.size(0)), static_cast<size_t>(w2_weight.size(1)),
                         static_cast<size_t>(w2_weight.size(2))},
-                       kDeviceRank, w2_weight.data_ptr());
+                       w2_weight.data_ptr());
     std::vector<Tensor> scales(2);
     scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(fc13_weight_scale.size(0)), static_cast<size_t>(fc13_weight_scale.size(1)),
                         static_cast<size_t>(fc13_weight_scale.size(2))},
-                       kDeviceRank, fc13_weight_scale.data_ptr());
+                       fc13_weight_scale.data_ptr());
     scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(fc2_weight_scale.size(0)), static_cast<size_t>(fc2_weight_scale.size(1)),
                         static_cast<size_t>(fc2_weight_scale.size(2))},
-                       kDeviceRank, fc2_weight_scale.data_ptr());
+                       fc2_weight_scale.data_ptr());
     inputs[2].scales = &scales[0];
     inputs[3].scales = &scales[1];
     std::vector<Tensor> input_scales(2);
-    input_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, kDeviceRank, fc13_act_scale.data_ptr());
-    input_scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, kDeviceRank, fc2_act_scale.data_ptr());
+    input_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, fc13_act_scale.data_ptr());
+    input_scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, fc2_act_scale.data_ptr());
     inputs[2].input_scales = &input_scales[0];
     inputs[3].input_scales = &input_scales[1];
     std::vector<Tensor> alpha(2);
     alpha[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                      {static_cast<size_t>(fc13_alpha.size(0)), static_cast<size_t>(fc13_alpha.size(1))}, kDeviceRank,
+                      {static_cast<size_t>(fc13_alpha.size(0)), static_cast<size_t>(fc13_alpha.size(1))},
                       fc13_alpha.data_ptr());
-    alpha[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                      {static_cast<size_t>(fc2_alpha.size(0)), static_cast<size_t>(fc2_alpha.size(1))}, kDeviceRank,
-                      fc2_alpha.data_ptr());
+    alpha[1] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+               {static_cast<size_t>(fc2_alpha.size(0)), static_cast<size_t>(fc2_alpha.size(1))}, fc2_alpha.data_ptr());
     inputs[2].input_alpha = &alpha[0];
     inputs[3].input_alpha = &alpha[1];
     // 构建输出
     std::vector<Tensor> outputs(1);
     outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                         {static_cast<size_t>(cutlass_output.size(0)), static_cast<size_t>(cutlass_output.size(1))},
-                        kDeviceRank, cutlass_output.data_ptr());
+                        cutlass_output.data_ptr());
     // 推理
     EXPECT_TRUE(cutlass_moe_layer.Forward(inputs, outputs).OK());
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -1823,7 +1822,7 @@ TEST_F(LayerTest, MoeLayerTest) {
     moe_layer.Init(params, new_runtime_config, context_, kDeviceRank);
     size_t workspace_size = moe_layer.GetWorkspaceSize();
     KLLM_LOG_INFO << fmt::format("MoeLayer WorkSpaceSize: {}", workspace_size);
-    Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
+    Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size});
     std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
     moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(workspace_size));
     moe_layer.Preprocess(new_model_config, new_runtime_config);
@@ -1831,35 +1830,35 @@ TEST_F(LayerTest, MoeLayerTest) {
     std::vector<Tensor> inputs(4);
     inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(hidden_states.size(0)), static_cast<size_t>(hidden_states.size(1))},
-                       kDeviceRank, hidden_states.data_ptr());
+                       hidden_states.data_ptr());
     inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(routing_out.size(0)), static_cast<size_t>(routing_out.size(1))},
-                       kDeviceRank, routing_out.data_ptr());
+                       routing_out.data_ptr());
     inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
                        {static_cast<size_t>(up_gate_weight.size(0)), static_cast<size_t>(up_gate_weight.size(1)),
                         static_cast<size_t>(up_gate_weight.size(2))},
-                       kDeviceRank, up_gate_weight.data_ptr());
+                       up_gate_weight.data_ptr());
     inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
                        {static_cast<size_t>(down_weight.size(0)), static_cast<size_t>(down_weight.size(1)),
                         static_cast<size_t>(down_weight.size(2))},
-                       kDeviceRank, down_weight.data_ptr());
+                       down_weight.data_ptr());
     std::vector<Tensor> scales(2);
     scales[0] =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                {static_cast<size_t>(up_gate_weight_scale.size(0)), static_cast<size_t>(up_gate_weight_scale.size(1)),
                 static_cast<size_t>(up_gate_weight_scale.size(2))},
-               kDeviceRank, up_gate_weight_scale.data_ptr());
+               up_gate_weight_scale.data_ptr());
     scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(down_weight_scale.size(0)), static_cast<size_t>(down_weight_scale.size(1)),
                         static_cast<size_t>(down_weight_scale.size(2))},
-                       kDeviceRank, down_weight_scale.data_ptr());
+                       down_weight_scale.data_ptr());
     inputs[2].scales = &scales[0];
     inputs[3].scales = &scales[1];
     // 构建输出
     std::vector<Tensor> outputs(1);
     outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                         {static_cast<size_t>(triton_output.size(0)), static_cast<size_t>(triton_output.size(1))},
-                        kDeviceRank, triton_output.data_ptr());
+                        triton_output.data_ptr());
     // 推理
     EXPECT_TRUE(moe_layer.Forward(inputs, outputs).OK());
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -1881,15 +1880,15 @@ TEST_F(LayerTest, MoeLayerTest) {
     std::vector<Tensor> inputs(1);
     inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
                        {static_cast<size_t>(routing_out.size(0)), static_cast<size_t>(routing_out.size(1))},
-                       kDeviceRank, routing_out.data_ptr());
+                       routing_out.data_ptr());
     // 构建输出
     std::vector<Tensor> outputs(2);
     outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
                         {static_cast<size_t>(topk_weights.size(0)), static_cast<size_t>(topk_weights.size(1))},
-                        kDeviceRank, topk_weights.data_ptr());
-    outputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                        {static_cast<size_t>(topk_ids.size(0)), static_cast<size_t>(topk_ids.size(1))}, kDeviceRank,
-                        topk_ids.data_ptr());
+                        topk_weights.data_ptr());
+    outputs[1] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+               {static_cast<size_t>(topk_ids.size(0)), static_cast<size_t>(topk_ids.size(1))}, topk_ids.data_ptr());
     // 推理
     EXPECT_TRUE(grouped_topk_layer.Forward(inputs, outputs).OK());
     StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -2074,7 +2073,7 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
 
   // 分配工作空间
   size_t workspace_size = finegrained_gemm_layer.GetWorkspaceSize();
-  Tensor workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size}, kDeviceRank);
+  Tensor workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size});
   std::shared_ptr<Tensor> workspace_ptr = std::make_shared<Tensor>(workspace);
   finegrained_gemm_layer.SetWorkspaceBuffer(workspace_ptr);
 
@@ -2082,9 +2081,9 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   // 第二部分：准备共享的权重张量
   // ============================================================================
 
-  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {k, n / 2}, kDeviceRank);
-  Tensor input_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1}, kDeviceRank);
-  Tensor weight_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {k / group_size, n}, kDeviceRank);
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {k, n / 2});
+  Tensor input_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+  Tensor weight_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {k / group_size, n});
 
   // 绑定 scales 和 alpha 到权重张量
   weight.input_scales = &input_scale;
@@ -2102,8 +2101,8 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
 
   // 测试 decode 分支：m=16 < max_batch_size=128
   const size_t m_decode = 16;
-  Tensor input_decode = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, k}, kDeviceRank);
-  Tensor output_default = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n}, kDeviceRank);
+  Tensor input_decode = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, k});
+  Tensor output_default = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n});
   {
     std::vector<Tensor> output_tensors = {output_default};
     EXPECT_TRUE(finegrained_gemm_layer.Forward({input_decode, weight}, output_tensors).OK());
@@ -2124,7 +2123,7 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   finegrained_gemm_layer.Preprocess(model_config, runtime_config);
 
   // 使用最优 tactic 执行 Forward
-  Tensor output_optimized = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n}, kDeviceRank);
+  Tensor output_optimized = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n});
   {
     std::vector<Tensor> output_tensors = {output_optimized};
     EXPECT_TRUE(finegrained_gemm_layer.Forward({input_decode, weight}, output_tensors).OK());
@@ -2139,10 +2138,10 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   // 第五部分：测试带 pre_quant_scales 的情况
   // ============================================================================
 
-  Tensor pre_quant_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {k}, kDeviceRank);
+  Tensor pre_quant_scales = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {k});
   weight.pre_quant_scales = &pre_quant_scales;
 
-  Tensor output_with_prequant = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n}, kDeviceRank);
+  Tensor output_with_prequant = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n});
   {
     std::vector<Tensor> output_tensors = {output_with_prequant};
     EXPECT_TRUE(finegrained_gemm_layer.Forward({input_decode, weight}, output_tensors).OK());
@@ -2162,8 +2161,8 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
 
   // m=256 > max_batch_size=128，命中 prefill 分支
   const size_t m_prefill = 256;
-  Tensor input_prefill = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_prefill, k}, kDeviceRank);
-  Tensor output_prefill = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_prefill, n}, kDeviceRank);
+  Tensor input_prefill = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_prefill, k});
+  Tensor output_prefill = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_prefill, n});
   {
     std::vector<Tensor> output_tensors = {output_prefill};
     EXPECT_TRUE(finegrained_gemm_layer.Forward({input_prefill, weight}, output_tensors).OK());

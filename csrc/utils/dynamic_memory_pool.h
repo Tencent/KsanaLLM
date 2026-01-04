@@ -109,13 +109,13 @@ class DynamicMemoryPool {
 class DeviceMemoryPool {
  public:
   // Set memory pool for specific device rank.
-  static void SetMemoryPool(int rank, void *base_ptr, size_t bytes, size_t block_size);
+  static void SetMemoryPool(void *base_ptr, size_t bytes, size_t block_size);
 
   // Get memory pool of specific device rank.
-  static std::shared_ptr<DynamicMemoryPool> &GetMemoryPool(size_t rank);
+  static std::shared_ptr<DynamicMemoryPool> &GetMemoryPool();
 
   // Whether current memory is empty.
-  static bool Empty() { return memory_pools_.empty(); }
+  static bool Empty() { return !memory_pool_; }
 
   static void Enable() { enabled_ = true; }
   static void Disable() { enabled_ = false; }
@@ -124,7 +124,7 @@ class DeviceMemoryPool {
 
  private:
   // The memory pools, shared by all tensors.
-  static inline std::vector<std::shared_ptr<DynamicMemoryPool>> memory_pools_;
+  static inline std::shared_ptr<DynamicMemoryPool> memory_pool_;
 
   // Whther the memory pool is enabled.
   static inline bool enabled_ = true;

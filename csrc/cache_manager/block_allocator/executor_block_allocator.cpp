@@ -51,7 +51,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
     use_continuous_memory = true;
     size_t dev_bytes = (block_num_ + 1) * block_size_;
     if (!DeviceMemoryPool::Empty()) {
-      base_mem_ptr = DeviceMemoryPool::GetMemoryPool(rank_)->Allocate(dev_bytes, true);
+      base_mem_ptr = DeviceMemoryPool::GetMemoryPool()->Allocate(dev_bytes, true);
     } else {
       malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), dev_bytes);
     }
@@ -67,7 +67,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
       memory_ptr = reinterpret_cast<uint8_t*>(base_mem_ptr) + block_id * block_size_;
     } else {
       if (location_ == MemoryLocation::LOCATION_DEVICE && !DeviceMemoryPool::Empty()) {
-        memory_ptr = DeviceMemoryPool::GetMemoryPool(rank_)->Allocate(block_size_, true);
+        memory_ptr = DeviceMemoryPool::GetMemoryPool()->Allocate(block_size_, true);
       } else {
         malloc_fn_(&memory_ptr, block_size_);
       }
@@ -87,7 +87,7 @@ void ExecutorBlockAllocator::Clear() {
 
     if (blocks_base_ptr_ != nullptr) {
       if (location_ == MemoryLocation::LOCATION_DEVICE && !DeviceMemoryPool::Empty()) {
-        DeviceMemoryPool::GetMemoryPool(rank_)->Free(blocks_base_ptr_);
+        DeviceMemoryPool::GetMemoryPool()->Free(blocks_base_ptr_);
       } else {
         free_fn_(blocks_base_ptr_);
       }
@@ -102,7 +102,7 @@ void ExecutorBlockAllocator::Clear() {
     auto clear_fn = [&](std::unordered_map<int, void*>& blocks) -> void {
       for (auto it = blocks.begin(); it != blocks.end();) {
         if (location_ == MemoryLocation::LOCATION_DEVICE && !DeviceMemoryPool::Empty()) {
-          DeviceMemoryPool::GetMemoryPool(rank_)->Free(it->second);
+          DeviceMemoryPool::GetMemoryPool()->Free(it->second);
         } else {
           free_fn_(it->second);
         }

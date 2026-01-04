@@ -100,7 +100,7 @@ Status BlockwiseMatMulLayer::Preprocess(const ModelConfig& model_config_, const 
 
     // generate random input and output
     auto input = torch::randn({max_m_, k_}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kBFloat16));
-    Tensor output_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_m_, n_}, rank_);
+    Tensor output_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {max_m_, n_});
     // 自适应GEMM算子选择阈值搜索算法
     // 目标：通过性能测试确定三种GEMM实现（cutlass、deepgemm、deepgemm_swap_ab）的最优切换阈值
     //
@@ -120,7 +120,7 @@ Status BlockwiseMatMulLayer::Preprocess(const ModelConfig& model_config_, const 
     //   4. 性能曲线的交点即为最优切换阈值
     size_t m = kAlignSize_;
     while (m <= max_m_) {
-      Tensor input_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, k_}, rank_,
+      Tensor input_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m, k_},
                           static_cast<void*>(input.data_ptr<torch::BFloat16>()));
       std::vector<Tensor> input_tensors = {input_tensor, weight_};
       std::vector<Tensor> output_tensors = {output_tensor};

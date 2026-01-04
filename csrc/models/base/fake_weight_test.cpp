@@ -143,11 +143,11 @@ TEST_F(FakeWeightTest, DefaultWeightValueInitializerConsistency) {
     KLLM_LOG_INFO << "Testing consistency for weight: " << weight_name;
 
     // Create first tensor
-    Tensor tensor1(MemoryLocation::LOCATION_HOST, TYPE_FP32, {elements}, rank_);
+    Tensor tensor1(MemoryLocation::LOCATION_HOST, TYPE_FP32, {elements});
     initializer1.InitValues(weight_name, rank_, tensor1);
 
     // Create second tensor
-    Tensor tensor2(MemoryLocation::LOCATION_HOST, TYPE_FP32, {elements}, rank_);
+    Tensor tensor2(MemoryLocation::LOCATION_HOST, TYPE_FP32, {elements});
     initializer2.InitValues(weight_name, rank_, tensor2);
 
     // Verify tensors have identical values

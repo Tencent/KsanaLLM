@@ -58,7 +58,7 @@ TEST_F(CommonModelWeightLoaderTest, Permute2DTest) {
     const size_t cols = 2048;
 
     // 创建输入张量
-    Tensor input_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rows, cols}, kDeviceRank);
+    Tensor input_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rows, cols});
 
     // 准备测试数据
     std::vector<dtype> input_host(rows * cols);
@@ -103,11 +103,11 @@ TEST_F(CommonModelWeightLoaderTest, Permute2DTest) {
   // 测试用例 2: 错误情况 - 非2D张量应该抛出异常
   {
     // 1D 张量
-    Tensor tensor_1d(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {100}, kDeviceRank);
+    Tensor tensor_1d(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {100});
     EXPECT_THROW(weight_loader.Permute2D(tensor_1d, kDeviceRank), std::exception);
 
     // 3D 张量
-    Tensor tensor_3d(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {10, 20, 30}, kDeviceRank);
+    Tensor tensor_3d(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {10, 20, 30});
     EXPECT_THROW(weight_loader.Permute2D(tensor_3d, kDeviceRank), std::exception);
   }
 
@@ -126,7 +126,7 @@ TEST_F(CommonModelWeightLoaderTest, GetTorchTensorFromTensorTest) {
     const size_t rows = 10;
     const size_t cols = 20;
 
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {rows, cols}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {rows, cols});
     torch::Tensor torch_tensor = weight_loader.GetTorchTensorFromTensor(host_tensor);
 
     EXPECT_TRUE(torch_tensor.device().is_cpu());
@@ -140,7 +140,7 @@ TEST_F(CommonModelWeightLoaderTest, GetTorchTensorFromTensorTest) {
     const size_t rows = 8;
     const size_t cols = 16;
 
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols});
     torch::Tensor torch_tensor = weight_loader.GetTorchTensorFromTensor(device_tensor);
 
     EXPECT_TRUE(torch_tensor.device().is_cuda());
@@ -154,7 +154,7 @@ TEST_F(CommonModelWeightLoaderTest, GetTorchTensorFromTensorTest) {
   {
     const size_t size = 100;
 
-    Tensor tensor_1d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {size}, kDeviceRank);
+    Tensor tensor_1d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {size});
     torch::Tensor torch_tensor = weight_loader.GetTorchTensorFromTensor(tensor_1d);
 
     EXPECT_EQ(torch_tensor.dim(), 1);
@@ -233,48 +233,48 @@ TEST_F(CommonModelWeightLoaderTest, GetMemcpyKindTest) {
 
   // 测试用例 1: HOST → HOST
   {
-    Tensor host_tensor1(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20}, kDeviceRank);
-    Tensor host_tensor2(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20}, kDeviceRank);
+    Tensor host_tensor1(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20});
+    Tensor host_tensor2(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20});
     MemcpyKind kind = weight_loader.GetMemcpyKind(host_tensor1, host_tensor2);
     EXPECT_EQ(kind, MEMCPY_HOST_TO_HOST);
   }
 
   // 测试用例 2: HOST → DEVICE
   {
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20}, kDeviceRank);
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20});
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
     MemcpyKind kind = weight_loader.GetMemcpyKind(host_tensor, device_tensor);
     EXPECT_EQ(kind, MEMCPY_HOST_TO_DEVICE);
   }
 
   // 测试用例 3: DEVICE → HOST
   {
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20}, kDeviceRank);
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20});
     MemcpyKind kind = weight_loader.GetMemcpyKind(device_tensor, host_tensor);
     EXPECT_EQ(kind, MEMCPY_DEVICE_TO_HOST);
   }
 
   // 测试用例 4: DEVICE → DEVICE
   {
-    Tensor device_tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20}, kDeviceRank);
-    Tensor device_tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20}, kDeviceRank);
+    Tensor device_tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
+    Tensor device_tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
     MemcpyKind kind = weight_loader.GetMemcpyKind(device_tensor1, device_tensor2);
     EXPECT_EQ(kind, MEMCPY_DEVICE_TO_DEVICE);
   }
 
   // 测试用例 5: 不同数据类型的张量（应该仍然正常工作，因为只检查 location）
   {
-    Tensor host_fp32(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20}, kDeviceRank);
-    Tensor device_fp16(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {10, 20}, kDeviceRank);
+    Tensor host_fp32(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20});
+    Tensor device_fp16(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {10, 20});
     MemcpyKind kind = weight_loader.GetMemcpyKind(host_fp32, device_fp16);
     EXPECT_EQ(kind, MEMCPY_HOST_TO_DEVICE);
   }
 
   // 测试用例 6: 不同形状的张量（应该仍然正常工作，因为只检查 location）
   {
-    Tensor device_small(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {5, 10}, kDeviceRank);
-    Tensor host_large(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100, 200}, kDeviceRank);
+    Tensor device_small(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {5, 10});
+    Tensor host_large(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100, 200});
     MemcpyKind kind = weight_loader.GetMemcpyKind(device_small, host_large);
     EXPECT_EQ(kind, MEMCPY_DEVICE_TO_HOST);
   }
@@ -294,7 +294,7 @@ TEST_F(CommonModelWeightLoaderTest, MoveToDeviceTest) {
     const size_t cols = 20;
 
     // 创建 HOST 张量并填充数据
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {rows, cols}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {rows, cols});
     std::vector<half_float::half> host_data(rows * cols);
     std::default_random_engine eng;
     std::uniform_real_distribution<float> random_range(0.0f, 1.0f);
@@ -342,7 +342,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
     const size_t cols = 20;
 
     // 创建 DEVICE 上的 FP32 张量并填充数据
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows, cols}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows, cols});
     std::vector<float> host_data(rows * cols);
     std::default_random_engine eng(42);
     std::uniform_real_distribution<float> random_range(-1.0f, 1.0f);
@@ -383,7 +383,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
     const size_t rows = 8;
     const size_t cols = 16;
 
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows, cols}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows, cols});
     std::vector<float> host_data(rows * cols);
     std::default_random_engine eng(123);
     std::uniform_real_distribution<float> random_range(-1.0f, 1.0f);
@@ -408,7 +408,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
     const size_t rows = 12;
     const size_t cols = 24;
 
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols});
     std::vector<half_float::half> host_data(rows * cols);
     std::default_random_engine eng(456);
     std::uniform_real_distribution<float> random_range(-1.0f, 1.0f);
@@ -444,7 +444,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
   {
     const size_t size = 100;
 
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {size}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {size});
 
     Status status = weight_loader.CastDeviceTensorType(device_tensor, TYPE_FP32, kDeviceRank);
     EXPECT_TRUE(status.OK());
@@ -459,7 +459,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
     const size_t rows = 16;
     const size_t cols = 32;
 
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows, cols});
     void* original_ptr = device_tensor.GetPtr<void>();
 
     Status status = weight_loader.CastDeviceTensorType(device_tensor, TYPE_BF16, kDeviceRank);
@@ -477,7 +477,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
     const size_t rows = 20;
     const size_t cols = 40;
 
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows, cols}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows, cols});
     void* original_ptr = device_tensor.GetPtr<void>();
 
     Status status = weight_loader.CastDeviceTensorType(device_tensor, TYPE_FP16, kDeviceRank);
@@ -492,7 +492,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
 
   // 测试用例 7: 相同类型转换（应该直接返回成功）
   {
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
 
     Status status = weight_loader.CastDeviceTensorType(device_tensor, TYPE_FP32, kDeviceRank);
     EXPECT_TRUE(status.OK());
@@ -502,7 +502,7 @@ TEST_F(CommonModelWeightLoaderTest, CastDeviceTensorTypeTest) {
 
   // 测试用例 8: 不支持的类型转换（应该抛出异常）
   {
-    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20}, kDeviceRank);
+    Tensor device_tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {10, 20});
 
     // 假设 TYPE_UINT8 到 TYPE_FP16 的转换不被支持
     EXPECT_THROW(weight_loader.CastDeviceTensorType(device_tensor, TYPE_UINT8, kDeviceRank), std::exception);
@@ -524,7 +524,7 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
     const size_t size = 100;
 
     // 创建 HOST 上的 1D 张量
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {size}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {size});
 
     // 执行 TensorParallelSplit
     Tensor device_tensor =
@@ -545,7 +545,7 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
     const size_t cols = 50;
 
     // 创建 HOST 上的 2D 张量
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {rows, cols}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {rows, cols});
 
     // 执行 TensorParallelSplit
     Tensor device_tensor =
@@ -567,7 +567,7 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
     const size_t cols = 60;
 
     // 创建 HOST 上的 2D 张量
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {rows, cols}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {rows, cols});
 
     // 执行 TensorParallelSplit
     Tensor device_tensor =
@@ -585,7 +585,7 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
 
   // 测试用例 4: 错误情况 - 1D 张量使用 ColPara 模式（应该抛出异常）
   {
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100}, kDeviceRank);
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100});
     EXPECT_THROW(weight_loader.TensorParallelSplit(host_tensor, kDeviceRank, kParaSize, TensorParallelMode::ColPara),
                  std::exception);
   }
@@ -593,18 +593,18 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
   // 测试用例 5: 错误情况 - 张量大小不能被 para_size 整除（应该抛出异常）
   {
     // 1D 张量
-    Tensor host_tensor_1d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {101}, kDeviceRank);
+    Tensor host_tensor_1d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {101});
     EXPECT_THROW(weight_loader.TensorParallelSplit(host_tensor_1d, kDeviceRank, kParaSize, TensorParallelMode::RowPara),
                  std::exception);
 
     // 2D 张量 RowPara
-    Tensor host_tensor_2d_row(MemoryLocation::LOCATION_HOST, TYPE_FP32, {101, 50}, kDeviceRank);
+    Tensor host_tensor_2d_row(MemoryLocation::LOCATION_HOST, TYPE_FP32, {101, 50});
     EXPECT_THROW(
         weight_loader.TensorParallelSplit(host_tensor_2d_row, kDeviceRank, kParaSize, TensorParallelMode::RowPara),
         std::exception);
 
     // 2D 张量 ColPara
-    Tensor host_tensor_2d_col(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100, 51}, kDeviceRank);
+    Tensor host_tensor_2d_col(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100, 51});
     EXPECT_THROW(
         weight_loader.TensorParallelSplit(host_tensor_2d_col, kDeviceRank, kParaSize, TensorParallelMode::ColPara),
         std::exception);
@@ -612,7 +612,7 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
 
   // 测试用例 6: 错误情况 - 3D 张量（应该抛出异常）
   {
-    Tensor host_tensor_3d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20, 30}, kDeviceRank);
+    Tensor host_tensor_3d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {10, 20, 30});
     EXPECT_THROW(weight_loader.TensorParallelSplit(host_tensor_3d, kDeviceRank, kParaSize, TensorParallelMode::RowPara),
                  std::exception);
   }
@@ -634,8 +634,8 @@ TEST_F(CommonModelWeightLoaderTest, AutoMergeWeightTest) {
     const size_t cols = 50;
 
     // 创建两个 DEVICE 张量
-    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows1, cols}, kDeviceRank);
-    Tensor tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows2, cols}, kDeviceRank);
+    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows1, cols});
+    Tensor tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows2, cols});
 
     // 创建 dev_weights_map
     std::unordered_map<std::string, Tensor> dev_weights_map;
@@ -672,9 +672,9 @@ TEST_F(CommonModelWeightLoaderTest, AutoMergeWeightTest) {
     const size_t cols = 64;
 
     // 创建三个 DEVICE 张量
-    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows1, cols}, kDeviceRank);
-    Tensor tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows2, cols}, kDeviceRank);
-    Tensor tensor3(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows3, cols}, kDeviceRank);
+    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows1, cols});
+    Tensor tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows2, cols});
+    Tensor tensor3(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {rows3, cols});
 
     // 创建 dev_weights_map
     std::unordered_map<std::string, Tensor> dev_weights_map;
@@ -708,7 +708,7 @@ TEST_F(CommonModelWeightLoaderTest, AutoMergeWeightTest) {
   // 测试用例 3: 错误情况 - 输入权重不存在
   {
     std::unordered_map<std::string, Tensor> dev_weights_map;
-    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {100, 50}, kDeviceRank);
+    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {100, 50});
     dev_weights_map["weight1"] = tensor1;
 
     // 尝试合并不存在的权重
@@ -725,8 +725,8 @@ TEST_F(CommonModelWeightLoaderTest, AutoMergeWeightTest) {
     const size_t cols = 32;
 
     // 创建两个不同类型的 DEVICE 张量
-    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows1, cols}, kDeviceRank);
-    Tensor tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows2, cols}, kDeviceRank);
+    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows1, cols});
+    Tensor tensor2(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {rows2, cols});
 
     // 创建 dev_weights_map
     std::unordered_map<std::string, Tensor> dev_weights_map;
@@ -751,7 +751,7 @@ TEST_F(CommonModelWeightLoaderTest, AutoMergeWeightTest) {
     const size_t rows = 100;
     const size_t cols = 50;
 
-    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows, cols}, kDeviceRank);
+    Tensor tensor1(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {rows, cols});
 
     std::unordered_map<std::string, Tensor> dev_weights_map;
     dev_weights_map["single_weight"] = tensor1;

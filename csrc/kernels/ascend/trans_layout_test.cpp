@@ -49,7 +49,7 @@ TEST_F(TransLayoutTest, CommonTest) {
   // and format type change from ND to NZ.
   std::vector<std::vector<size_t>> shapes = {{32, 64}, {32, 32, 64}};
   for (const auto& shape : shapes) {
-    Tensor input_dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, shape, default_rank);
+    Tensor input_dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, shape);
     std::vector<half_float::half> input_host(input_dev_tensor.GetElementNumber(), static_cast<half_float::half>(0.f));
     std::vector<half_float::half> output_host(input_dev_tensor.GetElementNumber(), static_cast<half_float::half>(0.f));
 

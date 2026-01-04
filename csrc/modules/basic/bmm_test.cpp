@@ -134,7 +134,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   cudaError_t e = cudaMalloc(&new_buf, byte_size1);
   ASSERT_EQ(e, cudaSuccess) << "CUDA memory allocation failed for gpu_buf: " << cudaGetErrorString(e);
 
-  Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {heads, qk_nope_dim, kv_lora_rank}, 0,
+  Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {heads, qk_nope_dim, kv_lora_rank},
                     new_buf);
 
   std::vector<float> input_data(new_tensor.GetElementNumber());
@@ -159,7 +159,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   void* gpu_buf = nullptr;
   cudaError_t err = cudaMalloc(&gpu_buf, byte_size2);
   ASSERT_EQ(err, cudaSuccess) << "CUDA memory allocation failed for gpu_buf: " << cudaGetErrorString(err);
-  Tensor gpu_tensor(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, qk_nope_dim}, 0, gpu_buf);
+  Tensor gpu_tensor(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, qk_nope_dim}, gpu_buf);
   std::vector<float> input_data1(tokens * heads * qk_nope_dim);
   RandomizeInputData(input_data1, heads, tokens, qk_nope_dim);
   AssignFromVector(gpu_tensor, input_data1);
@@ -168,8 +168,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   void* gpu_buf2 = nullptr;
   cudaError_t err2 = cudaMalloc(&gpu_buf2, byte_size3);
   ASSERT_EQ(err2, cudaSuccess) << "CUDA memory allocation failed for gpu_buf1: " << cudaGetErrorString(err2);
-  Tensor gpu_tensor2(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, kv_lora_rank}, 0,
-                     gpu_buf2);
+  Tensor gpu_tensor2(MemoryLocation::LOCATION_DEVICE, GetKsanaDataType<T>(), {tokens, heads, kv_lora_rank}, gpu_buf2);
 
   std::vector<Tensor> input_tensors = {gpu_tensor};
   std::vector<Tensor> output_tensors = {gpu_tensor2};

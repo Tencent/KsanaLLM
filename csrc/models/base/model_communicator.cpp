@@ -69,7 +69,7 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
   Stream* stream = &(context_->device->GetMemoryManageStream());
 
   // Use fixed size now, change to dynamic size later.
-  tp_signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE_IPC, TYPE_UINT8, {signal_sz}, rank_, nullptr, stream);
+  tp_signal_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE_IPC, TYPE_UINT8, {signal_sz}, nullptr, stream);
 
   // This is a buffer for storing the tuples of pointers pointing to
   // IPC buffers from all ranks. Each registered tuple has size of
@@ -79,7 +79,7 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
   constexpr size_t rank_data_sz = 8 * 1024 * 1024;
   tp_custom_all_reduce_sum_layer_ = std::make_shared<CustomAllReduceSumLayer>();
   tp_custom_all_reduce_rank_tensor_ =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rank_data_sz}, rank_, nullptr, stream);
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {rank_data_sz}, nullptr, stream);
   StreamSynchronize(*stream);
 
   tp_custom_all_reduce_sum_layer_->Init(

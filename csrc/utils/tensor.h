@@ -27,20 +27,18 @@ class Tensor {
   explicit Tensor(const std::string& name = "");
 
   // Initialize the tensor, if data_ptr is not null, it will be used as data buffer.
-  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id, void* data_ptr,
-         Stream* stream, bool lazy_allocate = false, const std::string& name = "");
+  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, void* data_ptr, Stream* stream,
+         bool lazy_allocate = false, const std::string& name = "");
 
   Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, bool lazy_allocate = false,
          const std::string& name = "")
-      : Tensor(location, dtype, shape, -1, nullptr, nullptr, lazy_allocate, name) {}
+      : Tensor(location, dtype, shape, nullptr, nullptr, lazy_allocate, name) {}
 
-  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id,
+  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, void* data_ptr,
          bool lazy_allocate = false, const std::string& name = "")
-      : Tensor(location, dtype, shape, device_id, nullptr, nullptr, lazy_allocate, name) {}
+      : Tensor(location, dtype, shape, data_ptr, nullptr, lazy_allocate, name) {}
 
-  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id, void* data_ptr,
-         bool lazy_allocate = false, const std::string& name = "")
-      : Tensor(location, dtype, shape, device_id, data_ptr, nullptr, lazy_allocate, name) {}
+  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id) = delete;
 
   ~Tensor();
 
@@ -54,7 +52,7 @@ class Tensor {
   void Release();
 
   // Release and reallocate buffer memory.
-  void ReallocateMemory(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id);
+  void ReallocateMemory(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape);
 
   // Whether two tensor is equal.
   bool Equal(const Tensor& other) const;
@@ -92,9 +90,6 @@ class Tensor {
 
   // The memory location, host or device.
   MemoryLocation location = MemoryLocation::LOCATION_UNKNOWN;
-
-  // The rank of device, meaningless for host memory.
-  int device_id = -1;
 
   // The data type of current tensor.
   DataType dtype = DataType::TYPE_INVALID;
@@ -175,13 +170,13 @@ class MemoryChecker {
   MemoryChecker();
 
   // Add & remove memory block from check list.
-  static void AddMemoryBlock(const std::string& name, int rank, void* head_ptr, size_t head_bytes, void* tail_ptr,
+  static void AddMemoryBlock(const std::string& name, void* head_ptr, size_t head_bytes, void* tail_ptr,
                              size_t tail_bytes, uint8_t expect_value = 0);
 
-  static void RemoveMemoryBlock(const std::string& name, int rank);
+  static void RemoveMemoryBlock(const std::string& name);
 
   // Check whether emory
-  static void CheckMemory(int rank, bool synchronize_device);
+  static void CheckMemory(bool synchronize_device);
 
   // Whether memory checker is enabled.
   static bool Enabled();
@@ -191,7 +186,7 @@ class MemoryChecker {
 
  private:
   // rank id to memory check meta.
-  static inline std::vector<std::unordered_map<std::string, MemoryMeta>> check_memory_map_;
+  static inline std::unordered_map<std::string, MemoryMeta> check_memory_map_;
 
   inline static bool enabled_ = (std::getenv("ENABLE_MEMORY_CHECK") != nullptr);
 };

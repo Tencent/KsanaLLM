@@ -3,8 +3,8 @@
 ==============================================================================*/
 #pragma once
 
-#include "models/base/base_model.h"
 #include "device/device_types.h"
+#include "models/base/base_model.h"
 
 #ifdef ENABLE_CUDA
 #  include "csrc/device/nvidia/cuda_utils.h"
@@ -116,7 +116,7 @@ class DefaultWeightValueInitializer : public FakeWeightValueInitializer {
     SetDevice(rank);
     std::vector<float> fp32_values;
     InitVector(weight_name, weight.GetElementNumber(), fp32_values);
-    Tensor host_weight(MemoryLocation::LOCATION_HOST, weight.dtype, weight.shape, rank);
+    Tensor host_weight(MemoryLocation::LOCATION_HOST, weight.dtype, weight.shape);
     CopyVectorToHostTensor(host_weight, host_weight.dtype, fp32_values);
     Memcpy(weight.GetPtr<void>(), host_weight.GetPtr<void>(), weight.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
   }
@@ -173,7 +173,7 @@ class FakeWeight : public BaseWeight {
                     const MemoryLocation location) {
     KLLM_CHECK_WITH_INFO(!weights_map_.count(weight_name),
                          fmt::format("weight name {} is in weights map already", weight_name));
-    Tensor weight(location, dtype, shape, rank_);
+    Tensor weight(location, dtype, shape);
     if (value_initializer_) {
       value_initializer_->InitValues(weight_name, rank_, weight);
     } else {

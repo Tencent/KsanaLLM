@@ -97,15 +97,14 @@ size_t MacheteMatMulLayer::GetWorkspaceSize() {
 
     DataType buffer_output_type = buffer_input_activation_type;
 
-    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type, {max_m_, posible_k},
-                                   rank_);
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type, {max_m_, posible_k});
     Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
-                               {posible_k / pack_factor, posible_n}, rank_);
+                               {posible_k / pack_factor, posible_n});
     Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, buffer_input_scales_type,
-                               {posible_k / groupsize_, posible_n}, rank_);
+                               {posible_k / groupsize_, posible_n});
     Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, buffer_input_zeros_type,
-                              {posible_k / groupsize_, posible_n}, rank_);
-    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_m_, posible_n}, rank_);
+                              {posible_k / groupsize_, posible_n});
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_m_, posible_n});
 
     for (std::string curr_schedule : schedules) {                        // 遍历所有schedule
       for (size_t posible_m = 1; posible_m < max_m_ + 1; posible_m++) {  // 遍历所有m
@@ -204,14 +203,14 @@ Status MacheteMatMulLayer::Preprocess(const ModelConfig& model_config_, const Ru
 
     // 开辟最大空间
     Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, buffer_input_activation_type,
-                                   {max_posible_m, posible_k}, rank_);
+                                   {max_posible_m, posible_k});
     Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT32,
-                               {posible_k / pack_factor, posible_n}, rank_);
+                               {posible_k / pack_factor, posible_n});
     Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, buffer_input_scales_type,
-                               {posible_k / groupsize_, posible_n}, rank_);
+                               {posible_k / groupsize_, posible_n});
     Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, buffer_input_zeros_type,
-                              {posible_k / groupsize_, posible_n}, rank_);
-    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_posible_m, posible_n}, rank_);
+                              {posible_k / groupsize_, posible_n});
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, buffer_output_type, {max_posible_m, posible_n});
 
     // 开始搜索
     auto start_profile_time = std::chrono::high_resolution_clock::now();

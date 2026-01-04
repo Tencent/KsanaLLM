@@ -252,7 +252,7 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const M
 
   model_input_ = std::make_shared<ModelInput>(model_config, runtime_config, rank_, context_);
 
-  attn_ctx_.flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1}, rank_);
+  attn_ctx_.flag_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_BOOL, {1});
 
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);

@@ -40,7 +40,7 @@ class FakeModel {
 
     Tensor& residual_buffer_tensor = buffers_.local_residual_buffer_tensors_[0];
     host_residual_buffer_tensor_ =
-        Tensor(MemoryLocation::LOCATION_HOST, residual_buffer_tensor.dtype, residual_buffer_tensor.shape, rank_);
+        Tensor(MemoryLocation::LOCATION_HOST, residual_buffer_tensor.dtype, residual_buffer_tensor.shape);
     TensorBuffer* residual_fp32_buffer =
         buffer_mgr_.CreateBufferTensor("residual_fp32_buffer_", {residual_buffer_tensor.GetElementNumber()}, TYPE_FP32);
     residual_fp32_buffer_ = residual_fp32_buffer->GetTensors();
@@ -54,12 +54,12 @@ class FakeModel {
     model_->GetModelRunConfig(model_run_config, model_config);
 
     if (model_config.type == "qwen2_vl") {
-      mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3}, rank_);
+      mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3});
       MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config.rope_scaling_factor_config.mrope_section.data(),
                   3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
     }
     if (model_config.type == "arc_hunyuan_video") {
-      xdrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {4}, rank_);
+      xdrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {4});
       MemcpyAsync(xdrotary_section_tensor_.GetPtr<void>(),
                   model_config.rope_scaling_factor_config.xdrope_section.data(), 4 * sizeof(int), MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());

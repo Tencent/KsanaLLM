@@ -84,12 +84,11 @@ Status FinegrainedMixedDtypeGemmLayer::Preprocess(const ModelConfig& model_confi
   }
   // 开辟空间
   float alpha = 1.1f;
-  Tensor workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_info_.workspace_size_}, rank_);
-  Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {params_.m, params_.k}, rank_);
-  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {params_.k, params_.n / 2}, rank_);
-  Tensor weight_scale =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {params_.k / params_.group_size, params_.n}, rank_);
-  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, params_.output_type, {params_.m, params_.n}, rank_);
+  Tensor workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_info_.workspace_size_});
+  Tensor input = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {params_.m, params_.k});
+  Tensor weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {params_.k, params_.n / 2});
+  Tensor weight_scale = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {params_.k / params_.group_size, params_.n});
+  Tensor output = Tensor(MemoryLocation::LOCATION_DEVICE, params_.output_type, {params_.m, params_.n});
   KTensor weight_kt = TensorToKTensor(weight);
   KTensor weight_scale_kt = TensorToKTensor(weight_scale);
   // decode搜索

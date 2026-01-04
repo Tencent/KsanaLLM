@@ -61,7 +61,7 @@ Status BaseModelWeightLoader::ProcessModelWeights(const std::unordered_map<std::
 }
 
 Status BaseModelWeightLoader::CopyHostTensorToDevice(const Tensor host_tensor, int dev_rank, Tensor& dev_tensor) {
-  dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_tensor.dtype, host_tensor.shape, dev_rank);
+  dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_tensor.dtype, host_tensor.shape);
 
   MemcpyAsync(dev_tensor.GetPtr<void>(), host_tensor.GetPtr<void>(), host_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
               context_->device->GetMemoryManageStream());
@@ -168,25 +168,25 @@ Status BaseModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataTyp
   }
 #ifdef ENABLE_CUDA
   if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToHalf(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float16>(),
         context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToBFloat16(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<bfloat16>(),
         context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToFloat(input_tensor.GetPtr<float16>(),
                                                            input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
                                                            context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToFloat(
         input_tensor.GetPtr<bfloat16>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
         context_->device->GetMemoryManageStream().Get()));
@@ -229,7 +229,7 @@ Status BaseModelWeightLoader::CastDeviceTensorTypePytorch(Tensor& input_tensor, 
       torch::from_blob(input_tensor.GetPtr<void>(), {static_cast<int64_t>(input_tensor.GetElementNumber())}, options);
 
   if (GetTypeSize(new_dtype) > GetTypeSize(input_tensor.dtype)) {
-    input_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    input_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
   }
   input_tensor.dtype = new_dtype;
 

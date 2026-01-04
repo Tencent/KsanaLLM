@@ -49,28 +49,28 @@ Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_ra
   }
 #ifdef ENABLE_CUDA
   if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
                                &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToHalf(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float16>(),
         context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
                                &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToBFloat16(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<bfloat16>(),
         context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
                                &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToFloat(input_tensor.GetPtr<float16>(),
                                                            input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
                                                            context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank, nullptr,
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
                                &(context_->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToFloat(
         input_tensor.GetPtr<bfloat16>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
@@ -101,7 +101,7 @@ void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector, std::s
     KLLM_THROW("Vector size does not match tensor element count");
   }
 
-  Tensor fp32_cast = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, tensor.shape, device_rank, nullptr,
+  Tensor fp32_cast = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, tensor.shape, nullptr,
                             &(context->device->GetMemoryManageStream()));
   MemcpyAsync(fp32_cast.GetPtr<void>(), f_vector.data(), f_vector.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
               context->device->GetMemoryManageStream());
@@ -309,7 +309,7 @@ class TestWeight : public BaseWeight {
     }
     DataType weight_type = GetKsanaDataType<T>();
     for (auto& [tensor_name, shape] : add_tensor_map) {
-      weights_map_[tensor_name] = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, shape, device_id,
+      weights_map_[tensor_name] = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, shape, 
                                          nullptr, &(context_->device->GetMemoryManageStream()));
       Tensor& tensor = weights_map_.at(tensor_name);
       std::vector<float> input_data(tensor.GetElementNumber());

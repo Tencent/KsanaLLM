@@ -29,8 +29,8 @@ Status CommonModelWeightLoader::LoadMhaWeights(const std::string& host_weight_na
   if (device_model_weights.find(query_key_value_name) == device_model_weights.end()) {
     size_t query_key_value_shape_0 = num_heads * size_per_head + num_kv_heads * size_per_head * 2;
     query_key_value_shape_0 = DivRoundUp(query_key_value_shape_0, context_->global->GetTensorParallelSize());
-    Tensor query_key_value = Tensor(MemoryLocation::LOCATION_DEVICE, dev_tensor.dtype,
-                                    {query_key_value_shape_0, dev_tensor.shape[1]}, dev_rank);
+    Tensor query_key_value =
+        Tensor(MemoryLocation::LOCATION_DEVICE, dev_tensor.dtype, {query_key_value_shape_0, dev_tensor.shape[1]});
     device_model_weights[query_key_value_name] = query_key_value;
   }
 
@@ -58,7 +58,7 @@ Status CommonModelWeightLoader::LoadMhaWeights(const std::string& host_weight_na
 Tensor& CommonModelWeightLoader::GetTempTensor(const std::vector<size_t>& shape, DataType data_type, int dev_rank) {
   const size_t key = std::accumulate(shape.begin(), shape.end(), GetTypeSize(data_type), std::multiplies<size_t>());
   if (tensor_buffers_[dev_rank].find(key) == tensor_buffers_[dev_rank].end()) {
-    tensor_buffers_[dev_rank][key] = Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape, dev_rank);
+    tensor_buffers_[dev_rank][key] = Tensor(MemoryLocation::LOCATION_DEVICE, data_type, shape);
   }
   Tensor& temp_tensor = tensor_buffers_[dev_rank].at(key);
   temp_tensor.dtype = data_type;
@@ -73,8 +73,7 @@ Status CommonModelWeightLoader::PermuteWeight(Tensor& input_tensor, const std::v
   }
   const size_t key = input_tensor.GetTotalBytes();
   if (permute_buffers_[dev_rank].find(key) == permute_buffers_[dev_rank].end()) {
-    permute_buffers_[dev_rank][key] =
-        Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, input_tensor.shape, dev_rank);
+    permute_buffers_[dev_rank][key] = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, input_tensor.shape);
   }
   Tensor& permute_tensor = permute_buffers_[dev_rank].at(key);
   permute_tensor.dtype = input_tensor.dtype;
@@ -99,7 +98,7 @@ Status CommonModelWeightLoader::SplitOptTrans(const Tensor& weight_tensor, Tenso
                                               size_t para_size, bool transpose) {
   std::vector<size_t> slice_shape = {static_cast<size_t>(DivRoundUp(weight_tensor.shape[0], para_size)),
                                      weight_tensor.shape[1]};
-  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, weight_tensor.dtype, slice_shape, dev_rank);
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, weight_tensor.dtype, slice_shape);
 
   size_t slice_offset = dev_tensor.GetTotalBytes() * (dev_rank % para_size);
   size_t slice_bytes = dev_tensor.GetTotalBytes();
@@ -154,7 +153,7 @@ MemcpyKind CommonModelWeightLoader::GetMemcpyKind(const Tensor& from_tensor, con
 Tensor CommonModelWeightLoader::TensorParallelSplit1D(const Tensor& input_tensor, int dev_rank, size_t para_size) {
   KLLM_CHECK_WITH_INFO(input_tensor.shape[0] % para_size == 0, "Tensor shape[0] must be divisible by para_size");
   const size_t slice_size = input_tensor.shape[0] / para_size;
-  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, {slice_size}, dev_rank);
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, {slice_size});
   const size_t slice_offset = dev_tensor.GetTotalBytes() * (dev_rank % para_size);
   MemcpyAsync(dev_tensor.GetPtr<void>(), input_tensor.GetPtr<void>() + slice_offset, dev_tensor.GetTotalBytes(),
               GetMemcpyKind(input_tensor, dev_tensor), context_->device->GetMemoryManageStream());
@@ -185,7 +184,7 @@ Tensor CommonModelWeightLoader::TensorParallelSplit2D(const Tensor& input_tensor
   const size_t offset = is_row_para ? (split_size * rank_offset * src_pitch) : (split_size * rank_offset * type_size);
   const void* src_ptr = input_tensor.GetPtr<uint8_t>() + offset;
   // 创建目标tensor并执行拷贝
-  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, slice_shape, dev_rank);
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, slice_shape);
   MemcpyKind memcpy_kind = GetMemcpyKind(input_tensor, dev_tensor);
   Memcpy2DAsync(dev_tensor.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, width, height, memcpy_kind,
                 context_->device->GetMemoryManageStream());
@@ -213,7 +212,7 @@ Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor,
     shape[0] += inputs_tensor[i].shape[0];
   }
   // 创建tensor（目标tensor始终在device上）
-  Tensor concat = Tensor(MemoryLocation::LOCATION_DEVICE, inputs_tensor[0].dtype, shape, dev_rank);
+  Tensor concat = Tensor(MemoryLocation::LOCATION_DEVICE, inputs_tensor[0].dtype, shape);
   // 逐个拷贝，根据源tensor的location自动判断拷贝方向
   size_t offset = 0;
   for (size_t i = 0; i < inputs_tensor.size(); i++) {
@@ -227,7 +226,7 @@ Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor,
 }
 
 Tensor CommonModelWeightLoader::MoveToDevice(const Tensor& host_tensor, int dev_rank) {
-  Tensor output_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_tensor.dtype, host_tensor.shape, dev_rank);
+  Tensor output_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, host_tensor.dtype, host_tensor.shape);
   MemcpyAsync(output_tensor.GetPtr<void>(), host_tensor.GetPtr<void>(), host_tensor.GetTotalBytes(),
               MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   return output_tensor;
@@ -267,25 +266,25 @@ Status CommonModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataT
   }
 #ifdef ENABLE_CUDA
   if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToHalf(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float16>(),
         context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToBFloat16(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<bfloat16>(),
         context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToFloat(input_tensor.GetPtr<float16>(),
                                                            input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
                                                            context_->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32) {
-    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, dev_rank);
+    Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToFloat(
         input_tensor.GetPtr<bfloat16>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
         context_->device->GetMemoryManageStream().Get()));
@@ -309,9 +308,8 @@ Status CommonModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataT
 
 torch::Tensor CommonModelWeightLoader::GetTorchTensorFromTensor(const Tensor& tensor) {
   // 根据tensor的location确定device类型
-  torch::Device device = (tensor.location == MemoryLocation::LOCATION_HOST)
-                             ? torch::Device(torch::kCPU)
-                             : torch::Device(torch::kCUDA, tensor.device_id);
+  torch::Device device =
+      (tensor.location == MemoryLocation::LOCATION_HOST) ? torch::Device(torch::kCPU) : torch::Device(torch::kCUDA);
 
   // 创建TensorOptions，设置device和dtype
   auto options = torch::TensorOptions().device(device).dtype(GetTorchTypeFromDataType(tensor.dtype));
@@ -336,7 +334,7 @@ Tensor CommonModelWeightLoader::GetTensorFromTorchTensor(const torch::Tensor& to
   std::vector<size_t> shape(torch_tensor.sizes().begin(), torch_tensor.sizes().end());
 
   // 创建Tensor并拷贝数据
-  Tensor tensor(location, dtype, shape, device_id);
+  Tensor tensor(location, dtype, shape);
   MemcpyKind memcpy_kind = (location == MemoryLocation::LOCATION_HOST) ? MEMCPY_HOST_TO_HOST : MEMCPY_DEVICE_TO_DEVICE;
   MemcpyAsync(tensor.GetPtr<void>(), torch_tensor.data_ptr(), tensor.GetTotalBytes(), memcpy_kind,
               context_->device->GetMemoryManageStream());

@@ -7,8 +7,8 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "fmt/format.h"
 #include "device/device_utils.h"
+#include "fmt/format.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -324,18 +324,13 @@ void DynamicMemoryPool::Free(void *memory_ptr) {
   allocated_blocks_.erase(it);
 }
 
-void DeviceMemoryPool::SetMemoryPool(int rank, void *base_ptr, size_t bytes, size_t block_size) {
-  if (memory_pools_.empty()) {
-    int device_count;
-    GetDeviceCount(&device_count);
-    memory_pools_.resize(device_count, nullptr);
-  }
-  memory_pools_[rank] = std::make_shared<DynamicMemoryPool>(base_ptr, bytes, block_size);
+void DeviceMemoryPool::SetMemoryPool(void *base_ptr, size_t bytes, size_t block_size) {
+  memory_pool_ = std::make_shared<DynamicMemoryPool>(base_ptr, bytes, block_size);
 }
 
-std::shared_ptr<DynamicMemoryPool> &DeviceMemoryPool::GetMemoryPool(size_t rank) {
+std::shared_ptr<DynamicMemoryPool> &DeviceMemoryPool::GetMemoryPool() {
   // Do not check rank size, for performance.
-  return memory_pools_[rank];
+  return memory_pool_;
 }
 
 }  // namespace ksana_llm

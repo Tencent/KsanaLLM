@@ -115,9 +115,8 @@ Status ArcHunyuanVideoWeightLoader::ProcessModelWeights(
     // 2. mlp weights
     if (CheckWeightNameMatched(new_host_weight_name, {".mlp.gate_and_up_proj.weight"}, MatchMode::PartialMatch)) {
       Tensor first(host_weight_tensor.location, host_weight_tensor.dtype,
-                   {host_weight_tensor.shape[0] / 2, host_weight_tensor.shape[1]}, host_weight_tensor.device_id,
-                   host_weight_tensor.GetPtr<void>());
-      Tensor second(first.location, first.dtype, first.shape, first.device_id,
+                   {host_weight_tensor.shape[0] / 2, host_weight_tensor.shape[1]}, host_weight_tensor.GetPtr<void>());
+      Tensor second(first.location, first.dtype, first.shape,
                     host_weight_tensor.GetPtr<void>() + first.GetTotalBytes());
       Tensor swapped_tensor;
       common_weight_loader_->Concat({second, first}, swapped_tensor, dev_rank);

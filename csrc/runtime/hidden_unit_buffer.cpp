@@ -92,10 +92,10 @@ HiddenUnitDeviceBuffer* HiddenUnitBufferHelper::CreateDeviceBuffer() {
 
   HiddenUnitDeviceBuffer* hidden_unit_buffer = new HiddenUnitDeviceBuffer();
   hidden_unit_buffer->tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_}, rank);
+      Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_});
 #ifdef ENABLE_ACL
   hidden_unit_buffer->prefill_tensor =
-      Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_}, rank);
+      Tensor(MemoryLocation::LOCATION_DEVICE, weight_type_, {max_token_num_, hidden_unit_size_});
 #endif
 
 #ifdef ENABLE_ACL

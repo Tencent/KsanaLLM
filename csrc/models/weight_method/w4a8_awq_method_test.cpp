@@ -66,10 +66,10 @@ TEST_F(W4A8AWQMethodTest, TestLoadAndProcessAttnQKVProj) {
   std::vector<std::string> proj_names = {q_proj_name, k_proj_name, v_proj_name};
 
   for (const auto& proj_name : proj_names) {
-    Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K}, dev_rank_);
-    Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_}, dev_rank_);
-    Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
-    Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
+    Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K});
+    Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_});
+    Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
+    Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
 
     // 测试 load_attn_q_k_v_proj 方法
     w4a8_awq_method_->load_attn_q_k_v_proj(device_model_weights_, proj_name + "weight", weight, dev_rank_);
@@ -176,10 +176,10 @@ TEST_F(W4A8AWQMethodTest, TestLoadAndProcessMlpGateUpProj) {
   std::vector<std::string> proj_names = {gate_proj_name, up_proj_name};
 
   for (const auto& proj_name : proj_names) {
-    Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K}, dev_rank_);
-    Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_}, dev_rank_);
-    Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
-    Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
+    Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K});
+    Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_});
+    Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
+    Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
 
     // 测试 load_mlp_gate_up_proj 方法
     w4a8_awq_method_->load_mlp_gate_up_proj(device_model_weights_, proj_name + "weight", weight, dev_rank_);
@@ -281,11 +281,11 @@ TEST_F(W4A8AWQMethodTest, TestLoadAndProcessAttnOProj) {
 
   // 创建所需的权重张量
   // 注意：weight 是 uint8 类型，形状为 (N/2, K)，因为 W4 量化将两个权重打包到一个 uint8 中
-  Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K}, dev_rank_);
-  Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_}, dev_rank_);
-  Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
-  Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
-  Tensor pre_quant_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {K}, dev_rank_);
+  Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K});
+  Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_});
+  Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
+  Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
+  Tensor pre_quant_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {K});
 
   // 测试 load_attn_o_proj 方法
   w4a8_awq_method_->load_attn_o_proj(device_model_weights_, o_proj_name + "weight", weight, dev_rank_);
@@ -385,11 +385,11 @@ TEST_F(W4A8AWQMethodTest, TestLoadAndProcessMlpDownProj) {
 
   // 创建所需的权重张量
   // 注意：weight 是 uint8 类型，形状为 (N/2, K)，因为 W4 量化将两个权重打包到一个 uint8 中
-  Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K}, dev_rank_);
-  Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_}, dev_rank_);
-  Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
-  Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1}, dev_rank_);
-  Tensor pre_quant_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {K}, dev_rank_);
+  Tensor weight(MemoryLocation::LOCATION_HOST, DataType::TYPE_UINT8, {N / 2, K});
+  Tensor weight_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {N, K / group_size_});
+  Tensor input_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
+  Tensor weight_scale_2(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, {1});
+  Tensor pre_quant_scale(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {K});
 
   // 测试 load_mlp_down_proj 方法
   w4a8_awq_method_->load_mlp_down_proj(device_model_weights_, down_proj_name + "weight", weight, dev_rank_);

@@ -257,11 +257,9 @@ Status MoeLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<
 
     if (using_deepep_ && compute_dtype_ == DataType::TYPE_BLOCK_FP8_E4M3) {
       Tensor workspace_tensor(input_tensors[1].location, TYPE_FP8_E4M3, {num_tokens, hidden_size},
-                              input_tensors[1].device_id, workspace_buffer_->GetPtr<void>());
-      Tensor a1_q_tensor(input_tensors[1].location, TYPE_FP8_E4M3, {num_tokens, hidden_size},
-                         input_tensors[1].device_id, a1_q_);
-      Tensor a1_scale_tensor(input_tensors[1].location, TYPE_FP32, {num_tokens, hidden_size / 128},
-                             input_tensors[1].device_id, a1_scale_);
+                              workspace_buffer_->GetPtr<void>());
+      Tensor a1_q_tensor(input_tensors[1].location, TYPE_FP8_E4M3, {num_tokens, hidden_size}, a1_q_);
+      Tensor a1_scale_tensor(input_tensors[1].location, TYPE_FP32, {num_tokens, hidden_size / 128}, a1_scale_);
       output_tensors.push_back(a1_q_tensor);
       output_tensors.push_back(a1_scale_tensor);
       output_tensors.push_back(workspace_tensor);
@@ -379,13 +377,11 @@ Status MoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tensors, st
   }
 
   // 输出: topk_weights_ptr
-  Tensor topk_weights_tensor(input_tensors[1].location, TYPE_FP32, {num_tokens, expert_topk_},
-                             input_tensors[1].device_id, topk_weights_ptr_);
+  Tensor topk_weights_tensor(input_tensors[1].location, TYPE_FP32, {num_tokens, expert_topk_}, topk_weights_ptr_);
   grouped_topk_output_tensors.push_back(topk_weights_tensor);
 
   // 输出: topk_ids_ptr
-  Tensor topk_ids_tensor(input_tensors[1].location, TYPE_INT32, {num_tokens, expert_topk_}, input_tensors[1].device_id,
-                         topk_ids_ptr_);
+  Tensor topk_ids_tensor(input_tensors[1].location, TYPE_INT32, {num_tokens, expert_topk_}, topk_ids_ptr_);
   grouped_topk_output_tensors.push_back(topk_ids_tensor);
 
   // 调用 GroupedTopkLayer

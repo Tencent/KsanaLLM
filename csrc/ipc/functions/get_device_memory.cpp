@@ -29,8 +29,8 @@ Status GetDeviceMemoryCallable::Call(const IpcRequest* request, IpcResponse* res
   GetDeviceMemoryResponse* real_rsp = reinterpret_cast<GetDeviceMemoryResponse*>(response);
 
   if (!DeviceMemoryPool::Empty()) {
-    real_rsp->device_total = DeviceMemoryPool::GetMemoryPool(0)->GetTotalByte();
-    real_rsp->device_free = DeviceMemoryPool::GetMemoryPool(0)->GetMaxContinuousFreeByte(true);
+    real_rsp->device_total = DeviceMemoryPool::GetMemoryPool()->GetTotalByte();
+    real_rsp->device_free = DeviceMemoryPool::GetMemoryPool()->GetMaxContinuousFreeByte(true);
     return Status();
   }
   return GetDeviceMemoryInfo(MemoryDevice::MEMORY_DEVICE, &real_rsp->device_free, &real_rsp->device_total);

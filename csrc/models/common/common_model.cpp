@@ -124,9 +124,8 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   if (runtime_config_.embed_tokens_use_cpu) {
     DataType input_data_type = TYPE_INT32;
     size_t max_token_num = runtime_config_.max_step_token_num;
-    cpu_input_tokens_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num}, rank_);
-    cpu_tokens_emb_tensor_ =
-        Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num * hidden_units}, rank_);
+    cpu_input_tokens_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num});
+    cpu_tokens_emb_tensor_ = Tensor(MemoryLocation::LOCATION_HOST, input_data_type, {max_token_num * hidden_units});
   }
 
   KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
@@ -139,12 +138,12 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   // When dealing with prefix_cache or speculative decoding, it is necessary to
   // first fill in the missing parts
   if (model_config_.type == "qwen2_vl") {
-    mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3}, rank_);
+    mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3});
     MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config_.rope_scaling_factor_config.mrope_section.data(),
                 3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
   if (model_config_.type == "arc_hunyuan_video") {
-    xdrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {4}, rank_);
+    xdrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {4});
     MemcpyAsync(xdrotary_section_tensor_.GetPtr<void>(), model_config_.rope_scaling_factor_config.xdrope_section.data(),
                 4 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }

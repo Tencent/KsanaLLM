@@ -100,15 +100,13 @@ Status CutlassMatMulLayer::PreprocessT(const ModelConfig& model_config, const Ru
     }
     cutlass_config_map_.resize(max_posible_m + 1);  // start from 1 but not 0
 
-    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_k},
-                                   rank_);
-    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_UINT8, {posible_k, posible_n / 2},
-                               rank_);
+    Tensor buffer_input_activation(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_k});
+    Tensor buffer_input_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_UINT8, {posible_k, posible_n / 2});
     Tensor buffer_input_scales(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16,
-                               {posible_k / groupsize_, posible_n}, rank_);
-    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {posible_k / groupsize_, posible_n},
-                              rank_);
-    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_n}, rank_);
+                               {posible_k / groupsize_, posible_n});
+    Tensor buffer_input_zeros(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16,
+                              {posible_k / groupsize_, posible_n});
+    Tensor buffer_output(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP16, {max_posible_m, posible_n});
     void* zeros_ptr = buffer_input_zeros.GetPtr<void>();
     if (model_config.quant_config.method == QUANT_GPTQ) {
       zeros_ptr = nullptr;

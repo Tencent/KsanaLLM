@@ -194,7 +194,7 @@ Status NewQwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::st
       size_t host_shape0_split = DivRoundUp(host_weight_tensor.shape[0], tp_);
       if (device_model_weights.find(query_key_value_bias_name) == device_model_weights.end()) {
         Tensor query_key_value_bias =
-            Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, {1, 3, host_shape0_split}, dev_rank);
+            Tensor(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, {1, 3, host_shape0_split});
         device_model_weights[query_key_value_bias_name] = query_key_value_bias;
       }
 

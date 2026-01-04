@@ -13,7 +13,7 @@ TensorBuffer* BufferManager::CreateBufferTensor(const std::string& name, const s
   bool lazy_allocate = false;
 
   // Create a tensor with the specified parameters
-  Tensor tensor(location, dtype, shape, rank_, nullptr, stream, lazy_allocate, name);
+  Tensor tensor(location, dtype, shape, nullptr, stream, lazy_allocate, name);
   if (lazy_allocate) {
     DynamicMemoryCounter::Increase(rank_, tensor.GetTotalBytes());
   }

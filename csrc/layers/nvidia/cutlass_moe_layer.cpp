@@ -138,9 +138,9 @@ Status CutlassMoeLayer::Preprocess(const ModelConfig& model_config, const Runtim
 
   // 创建一份假权重
   Tensor w1_w3_weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
-                               {expert_num_per_node_, expert_inter_size_ * 2, expert_hidden_size_ / 2}, rank_);
+                               {expert_num_per_node_, expert_inter_size_ * 2, expert_hidden_size_ / 2});
   Tensor w2_weight = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
-                            {expert_num_per_node_, expert_hidden_size_, expert_inter_size_ / 2}, rank_);
+                            {expert_num_per_node_, expert_hidden_size_, expert_inter_size_ / 2});
   KTensor fc1_expert_weights = TensorToKTensor(w1_w3_weight);
   KTensor fc2_expert_weights = TensorToKTensor(w2_weight);
 
@@ -151,7 +151,7 @@ Status CutlassMoeLayer::Preprocess(const ModelConfig& model_config, const Runtim
           fc1_expert_weights, std::nullopt, fc2_expert_weights, std::nullopt, profile_token, gemm_idx, -1, true,
           context_->device->GetPrimaryComputeStream().Get());
       // 开辟workspace
-      Tensor profile_workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {profile_workspace_size}, rank_);
+      Tensor profile_workspace = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {profile_workspace_size});
       // 设置workspace
       cutlass_moe_wrapper_->SetProfileWorkspace(profile_workspace.GetPtr<void>(), fc1_expert_weights, std::nullopt,
                                                 fc2_expert_weights, std::nullopt, profile_token, gemm_idx, -1, true,
@@ -263,17 +263,16 @@ inline Status CutlassMoeLayer::ProcessChunks(const Tensor& input_tensor, Tensor&
     size_t solve_token = end_token - start_token;
 
     Tensor chunk_input(input_tensor.location, input_tensor.dtype, {solve_token, input_tensor.shape[1]},
-                       input_tensor.device_id,
                        input_tensor.GetPtr<void>() + start_token * input_tensor.shape[1] * input_tensor.GetDTypeSize());
     Tensor chunk_output(
-        output_tensor.location, output_tensor.dtype, {solve_token, output_tensor.shape[1]}, output_tensor.device_id,
+        output_tensor.location, output_tensor.dtype, {solve_token, output_tensor.shape[1]},
         output_tensor.GetPtr<void>() + start_token * output_tensor.shape[1] * output_tensor.GetDTypeSize());
     KTensor input_ktensor = TensorToKTensor(chunk_input);
     KTensor output_ktensor = TensorToKTensor(chunk_output);
 
-    Tensor chunk_topk_weights(input_tensor.location, TYPE_FP32, {solve_token, expert_topk_}, input_tensor.device_id,
+    Tensor chunk_topk_weights(input_tensor.location, TYPE_FP32, {solve_token, expert_topk_},
                               topk_weights_ptr_ + start_token * expert_topk_ * sizeof(float));
-    Tensor chunk_topk_ids(input_tensor.location, TYPE_INT32, {solve_token, expert_topk_}, input_tensor.device_id,
+    Tensor chunk_topk_ids(input_tensor.location, TYPE_INT32, {solve_token, expert_topk_},
                           topk_ids_ptr_ + start_token * expert_topk_ * sizeof(int32_t));
     KTensor token_selected_experts_ktensor = TensorToKTensor(chunk_topk_ids);
     KTensor token_final_scales_ktensor = TensorToKTensor(chunk_topk_weights);
@@ -311,13 +310,11 @@ Status CutlassMoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tens
   }
 
   // 输出: topk_weights_ptr
-  Tensor topk_weights_tensor(input_tensors[1].location, TYPE_FP32, {num_tokens, expert_topk_},
-                             input_tensors[1].device_id, topk_weights_ptr_);
+  Tensor topk_weights_tensor(input_tensors[1].location, TYPE_FP32, {num_tokens, expert_topk_}, topk_weights_ptr_);
   grouped_topk_output_tensors.push_back(topk_weights_tensor);
 
   // 输出: topk_ids_ptr
-  Tensor topk_ids_tensor(input_tensors[1].location, TYPE_INT32, {num_tokens, expert_topk_}, input_tensors[1].device_id,
-                         topk_ids_ptr_);
+  Tensor topk_ids_tensor(input_tensors[1].location, TYPE_INT32, {num_tokens, expert_topk_}, topk_ids_ptr_);
   grouped_topk_output_tensors.push_back(topk_ids_tensor);
 
   // 调用 GroupedTopkLayer

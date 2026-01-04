@@ -49,7 +49,7 @@ std::shared_ptr<void> FlashInferResourceManager::GetPrefillHelper(int rank) {
     return nullptr;
   }
 
-return it->second.prefill_helper;
+  return it->second.prefill_helper;
 }
 
 void FlashInferResourceManager::FreeRankResources(int rank) {
@@ -62,7 +62,7 @@ void FlashInferResourceManager::FreeRankResources(int rank) {
 
 #ifdef ENABLE_CUDA
   if (resource_data.is_workspace_initialized) {
-      // Free pinned host memory.
+    // Free pinned host memory.
     cudaFreeHost(resource_data.pinned_host_workspace);
     resource_data.pinned_host_workspace = nullptr;
     KLLM_LOG_DEBUG << fmt::format("Rank[{}] Freed up pinned host workspace", rank);
@@ -117,9 +117,8 @@ void FlashInferResourceManager::InitializeWorkspaceInternal(int num_heads, int n
                                 resource_data.kPinnedWorkspaceSize);
 
   // Allocate GPU device memory workspace for FlashInfer kernels.
-  resource_data.device_workspace_buffer =
-      std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8,
-                               std::vector<size_t>{resource_data.device_workspace_size}, rank);
+  resource_data.device_workspace_buffer = std::make_shared<Tensor>(
+      MemoryLocation::LOCATION_DEVICE, DataType::TYPE_INT8, std::vector<size_t>{resource_data.device_workspace_size});
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Allocated device workspace: {} bytes for FlashInfer", rank,
                                 resource_data.device_workspace_size);
 
