@@ -56,6 +56,10 @@ class CommonModelWeightLoader {
   // 张量并行切分：支持1D/2D张量按指定模式（行/列）切分到多个设备
   Tensor TensorParallelSplit(const Tensor& input_tensor, int dev_rank, size_t para_size, TensorParallelMode tp_mode);
 
+  // LmHead张量并行切分：按行切分到多个设备，适配行数不整除张量并行大小的情况。仅用于vocab_size不整除张量并行大小的LmHead权重切分
+  Tensor LmHeadTensorParallelSplit(const Tensor& input_tensor, int dev_rank, size_t para_size,
+                                   TensorParallelMode tp_mode);
+
   // 将主机张量拷贝到指定设备（GPU）
   Tensor MoveToDevice(const Tensor& host_tensor, int dev_rank);
 

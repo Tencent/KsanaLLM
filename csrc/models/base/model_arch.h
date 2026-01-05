@@ -34,6 +34,10 @@ enum class ModelArchitecture {
   ARCH_DEEPSEEK,
   // arc_hunyuan_video
   ARCH_ARC_HUNYUAN_VIDEO,
+  // Hunyuan Large
+  ARCH_HUNYUAN_LARGE,
+  // Hunyuan Turbo
+  ARCH_HUNYUAN_TURBO,
   // unknown
   ARCH_UNKNOWN,
 };

@@ -85,8 +85,14 @@ Status CommonMethod::load_embed_tokens(std::unordered_map<std::string, Tensor>& 
 Status CommonMethod::load_lm_head(std::unordered_map<std::string, Tensor>& device_model_weights,
                                   const std::string& weight_name, const Tensor& weight_tensor, int dev_rank) {
   if (CheckWeightNameEndMatched(weight_name, {".weight"})) {
-    device_model_weights[weight_name] =
-        common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+    if (weight_tensor.shape[0] % tp_ == 0) {
+      device_model_weights[weight_name] =
+          common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+    } else {
+      KLLM_LOG_DEBUG << "vocab_size can't be divided by tp_size.";
+      device_model_weights[weight_name] =
+          common_weight_loader_->LmHeadTensorParallelSplit(weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+    }
   }
   return Status();
 }

@@ -28,6 +28,18 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
 
   // Get model arch
   std::string model_type = config_json.at("model_type");
+
+  if (model_type.find("hunyuan") != std::string::npos) {
+    int num_experts = config_json.value("num_experts", 1);
+    if (config_json.value("use_mixed_mlp_moe", false)) {
+      model_type = "hunyuan_large";
+      KLLM_CHECK_WITH_INFO(num_experts > 1, "Only MoE hunyuan_large is supported.");
+    } else {
+      model_type = "hunyuan_turbo";
+      KLLM_CHECK_WITH_INFO(num_experts == 1, "Only dense hunyuan_turbo is supported.");
+    }
+  }
+
   Status status = GetModelArchitectureFromString(model_type, model_arch);
   if (!status.OK()) {
     return status;

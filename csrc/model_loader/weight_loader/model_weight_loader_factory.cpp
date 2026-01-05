@@ -16,6 +16,7 @@
 #include "models/qwen/new_qwen_weight_loader.h"
 #include "models/qwen2_moe/new_qwen2_moe_weight_loader.h"
 #include "models/qwen3_moe/new_qwen3_moe_weight_loader.h"
+#include "models/hunyuan_turbo/hunyuan_turbo_weight_loader.h"
 
 namespace ksana_llm {
 
@@ -47,6 +48,10 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {
       model_weight_loader = std::make_shared<ArcHunyuanVideoWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_HUNYUAN_TURBO: {
+      model_weight_loader = std::make_shared<HunyuanTurboWeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_MINICPM: {

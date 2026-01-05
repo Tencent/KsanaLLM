@@ -19,7 +19,6 @@
 #include "models/chatglm/chatglm_weight.h"
 #include "models/gpt/gpt_weight.h"
 #include "models/hunyuan_large/hunyuan_large_weight.h"
-#include "models/hunyuan_turbo/hunyuan_turbo_weight.h"
 #include "models/internlm2/internlm2_weight.h"
 #include "models/llama/llama_weight.h"
 #include "models/llama4/llama4_weight.h"
@@ -35,6 +34,7 @@
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/llama/llama_model_config.h"
 #include "models/qwen/new_qwen_config.h"
+#include "models/hunyuan_turbo/hunyuan_turbo_config.h"
 
 namespace ksana_llm {
 
@@ -97,8 +97,6 @@ void WeightInstance::CreateWeightInstances() {
              unified_model_type.find("internlm2") != std::string::npos ||
              unified_model_type.find("internlmxcomposer2") != std::string::npos) {
     CreateWeightInstance<Internlm2Weight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
-  } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe == false) {
-    CreateWeightInstance<HunyuanTurboWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     CreateWeightInstance<HunyuanLargeWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else {
@@ -377,6 +375,15 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
       [[fallthrough]];
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO:
       return true;
+
+    case ModelArchitecture::ARCH_HUNYUAN_LARGE: {
+      // TODO(zhongzhicao): support hunyuan-large
+      return false;
+    }
+
+    case ModelArchitecture::ARCH_HUNYUAN_TURBO: {
+      return true;
+    }
 
     default:
       return false;

@@ -379,9 +379,9 @@ Status CommonWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensor
                             tensor_para_offset, weight_size);
         }
       }
-    } else if (tensor_name.find("self_attn.W_pack.weight") != std::string::npos && model_config_.type == "hunyuan" &&
-               model_config_.is_moe == false) {
-      // dealing  QKV Tensor in hunyuanturbo model
+    } else if (tensor_name.find("self_attn.W_pack.weight") != std::string::npos &&
+               model_config_.type.find("hunyuan") != std::string::npos && model_config_.is_moe == false) {
+      // dealing QKV Tensor in hunyuanturbo model
       std::string qkv_name = tensor_name.substr(0, tensor_name.find_last_of('_') - 1) + "query_key_value.weight";
       weights_data_type_map_[qkv_name] = weight_data_type;
       int local_head_num = head_num / tensor_para_size_;
@@ -453,7 +453,6 @@ Status CommonWeight<T>::LoadWeightsFromFile(const std::shared_ptr<BaseFileTensor
       MemcpyAsync(qkv_weight_tensor.GetPtr<void>() + q_size + qkv_pitch,
                   weight_ptr + kv_para_offset + (q_size + qkv_pitch) * tensor_para_size_, qkv_pitch,
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-
     } else if (tensor_name.find("query_key_value.bias") != std::string::npos) {
       weights_data_type_map_[tensor_name] = weight_data_type;
       tensor_manager_->AddWeightTensor(tensor_name, weight_shape, weight_data_type);
@@ -634,8 +633,8 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
       gate_para_offset *= dst_pitch;
       Memcpy2DAsync(weights_map_[tensor_name].GetPtr<void>(), dst_pitch, weight_ptr + gate_para_offset, src_pitch,
                     dst_pitch, 2, MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-    } else if (tensor_name.find("gate_up_proj.weight") != std::string::npos && model_config_.type == "hunyuan" &&
-               model_config_.is_moe == false) {
+    } else if (tensor_name.find("gate_up_proj.weight") != std::string::npos &&
+               model_config_.type.find("hunyuan") != std::string::npos && model_config_.is_moe == false) {
       KLLM_LOG_DEBUG << "dealing with reverse gate up";
       size_t half_len = weights_map_[tensor_name].GetTotalBytes() / 2;
       size_t all_half = half_len * tensor_para_size;
@@ -645,7 +644,6 @@ Status CommonWeight<T>::LoadRegularTensor(void* weight_ptr, std::string tensor_n
 
       MemcpyAsync(weights_map_[tensor_name].GetPtr<void>() + half_len, weight_ptr + half_len * rank_, half_len,
                   MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
-
     } else {
       MemcpyAsync(weights_map_[tensor_name].GetPtr<void>(), weight_ptr + tensor_para_offset,
                   weights_map_[tensor_name].GetTotalBytes() - sub_bytes, MEMCPY_HOST_TO_DEVICE,
@@ -866,7 +864,7 @@ void CommonWeight<T>::ProcessWeights() {
   const int hidden_units = model_config_.hidden_units;
   const int inter_size = model_config_.inter_size;
   const int vocab_size = model_config_.vocab_size;
-  // Convert of BFP16 and FP16
+  // Convert of BF16 and FP16
   if (model_config_.weight_data_type == TYPE_FP16 || model_config_.weight_data_type == TYPE_BF16) {
     for (auto& data_type_iter : weights_data_type_map_) {
       if (data_type_iter.second == TYPE_FP16 || data_type_iter.second == TYPE_BF16) {

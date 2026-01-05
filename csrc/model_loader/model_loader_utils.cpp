@@ -24,7 +24,8 @@ Status GetModelFileList(const std::string& model_dir, std::vector<std::string>& 
   }
 
   constexpr const char* SKIP_FILE_PREFIX = ".etag.";
-  const std::vector<std::string> SKIP_FILE_LIST = {"training_args.bin", "optimizer.bin"};
+  // acous_trans.bin: exists in hunyuan-turbo models
+  const std::vector<std::string> SKIP_FILE_LIST = {"training_args.bin", "optimizer.bin", "acous_trans.bin"};
 
   for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
     if (entry.is_regular_file()) {

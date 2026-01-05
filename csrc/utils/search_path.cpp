@@ -12,7 +12,8 @@ std::vector<std::string> SearchLocalPath(const std::string& model_path, ModelFil
   std::vector<std::string> bin_file_list;
   std::vector<std::string> safetensors_list;
   std::vector<std::string> gguf_list;
-  std::vector<std::string> black_list = {"training_args.bin", "optimizer.bin"};
+  // acous_trans.bin: exists in hunyuan-turbo models
+  std::vector<std::string> black_list = {"training_args.bin", "optimizer.bin", "acous_trans.bin"};
   for (const auto& entry : std::filesystem::directory_iterator(model_path)) {
     if (entry.is_regular_file()) {
       std::string file_name = entry.path().filename().string();

@@ -202,6 +202,40 @@ Tensor CommonModelWeightLoader::TensorParallelSplit(const Tensor& input_tensor, 
   }
 }
 
+Tensor CommonModelWeightLoader::LmHeadTensorParallelSplit(const Tensor& input_tensor, int dev_rank, size_t para_size,
+                                                      TensorParallelMode tp_mode) {
+  KLLM_CHECK_WITH_INFO(input_tensor.shape.size() == 2, "lm_head.weight should be a 2D tensor.");
+  KLLM_CHECK_WITH_INFO(tp_mode == TensorParallelMode::RowPara, "lm_head.weight should split on dim 0.");
+
+  const size_t type_size = GetTypeSize(input_tensor.dtype);
+  const size_t rank_offset = dev_rank % para_size;
+
+  const size_t vocab_size = input_tensor.shape[0];
+  const size_t hidden_size = input_tensor.shape[1];
+
+  // 计算切分后的shape，支持不能整除的情况
+  const size_t vocab_size_per_tp = DivRoundUp(vocab_size, para_size);
+  std::vector<size_t> lm_head_shape = {vocab_size_per_tp, hidden_size};
+
+  // 最后一张卡需要计算实际可用大小，防止越界
+  size_t split_vocab_size = vocab_size_per_tp;
+  if (rank_offset == context_->global->GetTensorParallelSize() - 1) {
+    split_vocab_size = vocab_size - rank_offset * vocab_size_per_tp;
+  }
+
+  // 计算源数据起始位置和Memcpy参数
+  const size_t offset = vocab_size_per_tp * rank_offset * hidden_size * type_size;
+  const void* src_ptr = input_tensor.GetPtr<uint8_t>() + offset;
+  const size_t slice_bytes = split_vocab_size * hidden_size * type_size;
+
+  // 创建目标tensor并执行拷贝
+  Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, lm_head_shape);
+  MemcpyKind memcpy_kind = GetMemcpyKind(input_tensor, dev_tensor);
+  MemcpyAsync(dev_tensor.GetPtr<void>(), src_ptr, slice_bytes, memcpy_kind,
+              context_->device->GetMemoryManageStream());
+  return dev_tensor;
+}
+
 Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank) {
   // 计算shape
   std::vector<size_t> shape = {0};

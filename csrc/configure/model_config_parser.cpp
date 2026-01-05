@@ -156,7 +156,7 @@ void EnvModelConfigParser::ParseModelQuantConfig(const nlohmann::json &config_js
     KLLM_LOG_INFO << "Not using any Quant Backend";
   }
 
-  if (model_config.type == "hunyuan" && config_json.contains("use_mixed_mlp_moe") && config_json["use_mixed_mlp_moe"]) {
+  if (model_config.type.find("hunyuan") != std::string::npos && config_json.value("use_mixed_mlp_moe", false)) {
     if (model_config.quant_config.method == QUANT_GPTQ && model_config.weight_data_type != TYPE_FP16) {
       KLLM_THROW("Only support QUANT_GPTQ with data_type fp16 for HunyuanLarge.");
     }
@@ -479,8 +479,8 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       PrepareLlama4Attributes(config_json, model_config);
     } else if (model_config.type == "mixtral") {
       PrepareMixtralAttributes(config_json, model_config);
-    } else if (model_config.type == "hunyuan") {
-      if (config_json.contains("use_mixed_mlp_moe") && config_json["use_mixed_mlp_moe"]) {
+    } else if (model_config.type.find("hunyuan") != std::string::npos) {
+      if (config_json.value("use_mixed_mlp_moe", false)) {
         PrepareHunyuanLargeAttributes(config_json, model_config);
       } else {
         PrepareHunyuanTurboAttributes(config_json, model_config);

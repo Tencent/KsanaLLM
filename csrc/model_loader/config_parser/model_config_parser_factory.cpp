@@ -11,6 +11,7 @@
 #include "models/qwen/new_qwen_config_parser.h"
 #include "models/qwen2_moe/new_qwen2_moe_config_parser.h"
 #include "models/qwen3_moe/new_qwen3_moe_config_parser.h"
+#include "models/hunyuan_turbo/hunyuan_turbo_config_parser.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -40,6 +41,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {
       model_config_parser = std::make_shared<ArcHunyuanVideoConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_HUNYUAN_TURBO: {
+      model_config_parser = std::make_shared<HunyuanTurboConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_MINICPM: {

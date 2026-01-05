@@ -620,6 +620,103 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
 #endif
 }
 
+TEST_F(CommonModelWeightLoaderTest, LmHeadTensorParallelSplitTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  constexpr size_t kParaSize = 2;
+
+  // 创建 CommonModelWeightLoader 实例
+  CommonModelWeightLoader weight_loader(model_config_, env_, context_);
+
+  // 测试用例 1: 正常情况 - vocab_size 可以被 para_size 整除
+  {
+    const size_t vocab_size = 1000;
+    const size_t hidden_size = 512;
+
+    // 创建 HOST 上的 2D 张量
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {vocab_size, hidden_size});
+
+    // 执行 LmHeadTensorParallelSplit
+    Tensor device_tensor =
+        weight_loader.LmHeadTensorParallelSplit(host_tensor, kDeviceRank, kParaSize, TensorParallelMode::RowPara);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    // 验证输出张量的属性
+    EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
+    EXPECT_EQ(device_tensor.device_id, kDeviceRank);
+    EXPECT_EQ(device_tensor.dtype, TYPE_FP32);
+    EXPECT_EQ(device_tensor.shape.size(), 2);
+    EXPECT_EQ(device_tensor.shape[0], vocab_size / kParaSize);
+    EXPECT_EQ(device_tensor.shape[1], hidden_size);
+  }
+
+  // 测试用例 2: vocab_size 不能被 para_size 整除的情况
+  {
+    const size_t vocab_size = 1001;  // 不能被kParaSize整除
+    const size_t hidden_size = 256;
+
+    // 创建 HOST 上的 2D 张量
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {vocab_size, hidden_size});
+    std::vector<half_float::half> host_data(vocab_size * hidden_size);
+    std::default_random_engine eng(123);
+    std::uniform_real_distribution<float> random_range(-1.0f, 1.0f);
+    for (size_t i = 0; i < vocab_size * hidden_size; ++i) {
+      host_data[i] = half_float::half(random_range(eng));
+    }
+    std::memcpy(host_tensor.GetPtr<void>(), host_data.data(), host_tensor.GetTotalBytes());
+
+    // 执行 LmHeadTensorParallelSplit - rank 0
+    Tensor device_tensor_rank0 =
+        weight_loader.LmHeadTensorParallelSplit(host_tensor, 0, kParaSize, TensorParallelMode::RowPara);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    // 验证 rank 0 的 shape (使用 DivRoundUp)
+    const size_t vocab_size_per_tp = DivRoundUp(vocab_size, kParaSize);  // 501
+    EXPECT_EQ(device_tensor_rank0.shape[0], vocab_size_per_tp);
+    EXPECT_EQ(device_tensor_rank0.shape[1], hidden_size);
+
+    // 执行 LmHeadTensorParallelSplit - rank 1 (最后一个rank)
+    Tensor device_tensor_rank1 =
+        weight_loader.LmHeadTensorParallelSplit(host_tensor, 1, kParaSize, TensorParallelMode::RowPara);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    // 验证 rank 1 的 shape (仍然是 vocab_size_per_tp，但实际拷贝的数据更少)
+    EXPECT_EQ(device_tensor_rank1.shape[0], vocab_size_per_tp);
+    EXPECT_EQ(device_tensor_rank1.shape[1], hidden_size);
+
+    // 验证 rank 1 的数据正确性（只验证实际拷贝的范围）
+    const size_t split_vocab_size = vocab_size - 1 * vocab_size_per_tp;  // 1001 - 501 = 500
+    std::vector<half_float::half> device_data_rank1(vocab_size_per_tp * hidden_size);
+    MemcpyAsync(device_data_rank1.data(), device_tensor_rank1.GetPtr<void>(), device_tensor_rank1.GetTotalBytes(),
+                MEMCPY_DEVICE_TO_HOST, context_->device->GetMemoryManageStream());
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    // 只验证实际拷贝的数据：从 host_data 的 vocab_size_per_tp * hidden_size 位置开始
+    const size_t host_offset = vocab_size_per_tp * hidden_size;  // 501 * 256
+    for (size_t i = 0; i < split_vocab_size * hidden_size; ++i) {
+      EXPECT_EQ(device_data_rank1[i], host_data[host_offset + i]);
+    }
+  }
+
+  // 测试用例 3: 错误情况 - 1D 张量应该抛出异常
+  {
+    Tensor host_tensor_1d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {1000});
+    EXPECT_THROW(weight_loader.LmHeadTensorParallelSplit(host_tensor_1d, kDeviceRank, kParaSize,
+                                                         TensorParallelMode::RowPara),
+                 std::exception);
+  }
+
+  // 测试用例 4: 错误情况 - ColPara 模式应该抛出异常
+  {
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {1000, 512});
+    EXPECT_THROW(
+        weight_loader.LmHeadTensorParallelSplit(host_tensor, kDeviceRank, kParaSize, TensorParallelMode::ColPara),
+        std::exception);
+  }
+
+#endif
+}
+
 TEST_F(CommonModelWeightLoaderTest, AutoMergeWeightTest) {
 #ifdef ENABLE_CUDA
   constexpr int kDeviceRank = 0;

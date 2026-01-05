@@ -79,7 +79,7 @@ inline void PrepareHunyuanLargeAttributes(const nlohmann::json &config_json, Mod
 }
 
 template <typename T>
-inline T extractPossiblyRepeatedArray(const nlohmann::json &config_json, const std::string &key, T default_value) {
+inline T ExtractPossiblyRepeatedArray(const nlohmann::json &config_json, const std::string &key, T default_value) {
   // This function extracts a value from a JSON object, which may be an array or a single value.
   if (!config_json.contains(key)) {
     return default_value;
@@ -104,11 +104,11 @@ inline void PrepareHunyuanTurboAttributes(const nlohmann::json &config_json, Mod
   PrepareCommonModelAttributes(config_json, model_config);
   model_config.moe_config.num_experts = config_json.value("num_experts", 1);
   // Handle possibly array-based values with single value check
-  model_config.moe_config.experts_topk = extractPossiblyRepeatedArray(config_json, "moe_topk", 0);
-  model_config.moe_config.num_shared_experts = extractPossiblyRepeatedArray(config_json, "num_shared_expert", 0);
+  model_config.moe_config.experts_topk = ExtractPossiblyRepeatedArray(config_json, "moe_topk", 0);
+  model_config.moe_config.num_shared_experts = ExtractPossiblyRepeatedArray(config_json, "num_shared_expert", 0);
 
   // For arrays that might contain different values but you still need just one representative value
-  int moe_inter_size = extractPossiblyRepeatedArray(config_json, "moe_intermediate_size", model_config.inter_size);
+  int moe_inter_size = ExtractPossiblyRepeatedArray(config_json, "moe_intermediate_size", model_config.inter_size);
   model_config.moe_config.moe_inter_size = moe_inter_size;
 
   if (model_config.moe_config.num_experts > 1 && config_json["moe_topk"].is_number()) {

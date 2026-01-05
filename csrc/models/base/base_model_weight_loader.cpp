@@ -135,7 +135,14 @@ Status BaseModelWeightLoader::InitRegexPatterns(const std::string& model_path, c
   if (loaded_patterns_) {
     return Status();
   }
-  const std::string weight_path = GetWeightMapPath(model_path, model_type, model_format);
+
+  // Unify "hunyuan_large" and "hunyuan_turbo" to "hunyuan"
+  std::string unified_model_type = model_type;
+  if (model_type.find("hunyuan") != std::string::npos) {
+    unified_model_type = "hunyuan";
+  }
+
+  const std::string weight_path = GetWeightMapPath(model_path, unified_model_type, model_format);
   if (!weight_path.empty()) {
     std::ifstream file(weight_path);
     if (!file.is_open()) {

@@ -31,7 +31,9 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"deepseek_v3", ModelArchitecture::ARCH_DEEPSEEK},
     {"deepseek_v32", ModelArchitecture::ARCH_DEEPSEEK},
     {"kimi_k2", ModelArchitecture::ARCH_DEEPSEEK},
-    {"arc_hunyuan_video", ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO}};
+    {"arc_hunyuan_video", ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO},
+    {"hunyuan_large", ModelArchitecture::ARCH_HUNYUAN_LARGE},
+    {"hunyuan_turbo", ModelArchitecture::ARCH_HUNYUAN_TURBO}};
 
 static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_type = {
     {ModelArchitecture::ARCH_LLAMA, "llama"},
@@ -45,7 +47,9 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_MIXTRAL, "mixtral"},
     {ModelArchitecture::ARCH_QWEN3_MOE, "qwen3_moe"},
     {ModelArchitecture::ARCH_DEEPSEEK, "deepseek_v3"},
-    {ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO, "arc_hunyuan_video"}};
+    {ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO, "arc_hunyuan_video"},
+    {ModelArchitecture::ARCH_HUNYUAN_LARGE, "hunyuan_large"},
+    {ModelArchitecture::ARCH_HUNYUAN_TURBO, "hunyuan_turbo"}};
 
 Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch) {
   const auto it = model_type_to_archs.find(model_type);

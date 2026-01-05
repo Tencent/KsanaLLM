@@ -10,7 +10,7 @@
 #include "device/device_types.h"
 #include "models/base/base_model.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_model.h"
-#include "models/hunyuan_turbo/hunyuan_turbo_weight.h"
+#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
 #include "utils/calc_intvec_hash.h"
@@ -97,28 +97,11 @@ class HunyuanTurboTest : public testing::Test {
     EventCreate(&start);
     EventCreate(&stop);
 
-    std::shared_ptr<BaseWeight> hunyuan_turbo_weight =
-        std::make_shared<HunyuanTurboWeight<weight_data_type>>(model_config, runtime_config, 0, context_);
-    // Start Loader Weight
-    ModelFileFormat model_file_format;
-    std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
-    for (std::string &file_name : weights_file_list) {
-      std::shared_ptr<BaseFileTensorLoader> weights_loader = nullptr;
-      if (model_file_format == SAFETENSORS) {
-        weights_loader = std::make_shared<SafeTensorsLoader>(file_name, model_config.load_bias);
-      } else if (model_file_format == GGUF) {
-        weights_loader = std::make_shared<GGUFFileTensorLoader>(file_name, model_config.load_bias);
-      } else {
-        weights_loader = std::make_shared<PytorchFileTensorLoader>(file_name, model_config.load_bias);
-      }
-      std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
-      std::vector<std::string> custom_name_list;
+    std::unique_ptr<WeightInstance> weight_instance =
+        std::make_unique<WeightInstance>(model_config, runtime_config, context_);
+    weight_instance->Load();
+    std::shared_ptr<BaseWeight> hunyuan_turbo_weight = weight_instance->GetWeight();
 
-      GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
-      hunyuan_turbo_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
-      StreamSynchronize(context_->device->GetMemoryManageStream());
-    }
-    hunyuan_turbo_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<HunyuanTurboModel> hunyuan_turbo =
         std::make_shared<HunyuanTurboModel>(model_config, runtime_config, 0, context_, hunyuan_turbo_weight);
     hunyuan_turbo->AllocResources(schedule_id);
