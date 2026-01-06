@@ -19,7 +19,7 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
 
 void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                         std::vector<SamplingRequest>& sampling_reqs,
-                                        const bool apply_grammar_constraint) {
+                                        const bool enable_main_layers_sampler) {
   PROFILE_EVENT_SCOPE(BuildSamplingRequest_, fmt::format("BuildSamplingRequest_{}", multi_batch_id));
   for (std::shared_ptr<ExecutorInferRequest> req_ptr : reqs) {
     SamplingRequest sampling_req;
@@ -45,7 +45,8 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
     }
     sampling_req.ngram_dict = &(req_ptr->ngram_dict);
     sampling_req.grammar_matcher = req_ptr->grammar_matcher;
-    sampling_req.apply_grammar_constraint = apply_grammar_constraint;
+    sampling_req.apply_grammar_constraint = enable_main_layers_sampler;
+    sampling_req.enable_mtp_sampler = !enable_main_layers_sampler;
     sampling_reqs.push_back(sampling_req);
   }
 }
