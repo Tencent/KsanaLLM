@@ -44,7 +44,7 @@ Status FlashAttentionLayer::Forward(const std::vector<Tensor>& input_tensors, st
   output_tensors[0].dtype = input_tensors[0].dtype;
   void* qkv_tensor = input_tensors[0].GetPtr<void>();
   int32_t total_token_num = input_tensors[0].shape[0];
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(this->rank_))
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())
       ->SetExecuteStream(this->context_->GetComputeStreams()[this->rank_].Get());
   void* k_cache = input_tensors[3].GetPtr<void>();
   void* v_cache = input_tensors[4].GetPtr<void>();
@@ -56,14 +56,13 @@ Status FlashAttentionLayer::Forward(const std::vector<Tensor>& input_tensors, st
   int32_t* slot_mapping = input_tensors[2].GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1;
   void* rotary_embedding_pos = input_tensors[1].GetPtr<void>();
 
-  atb_flash_attn_->Forward(output, qkv_tensor, rotary_embedding_pos, reinterpret_cast<void*>(slot_mapping), k_cache,
-                           v_cache,
-                           /*block_tables*/ nullptr,
-                           /*max_num_blocks_per_query*/ 0, static_cast<uint32_t>(batch_size),
-                           static_cast<uint32_t>(total_token_num), static_cast<uint32_t>(total_block_num),
-                           this->block_token_num_, static_cast<uint32_t>(this->layer_index_), seq_len_host_ptr,
-                           /*is_multi_token_forward*/ true,
-                           reinterpret_cast<atb::Context*>(GetRuntimeContext(this->rank_)), GetWorkSpaceFunc());
+  atb_flash_attn_->Forward(
+      output, qkv_tensor, rotary_embedding_pos, reinterpret_cast<void*>(slot_mapping), k_cache, v_cache,
+      /*block_tables*/ nullptr,
+      /*max_num_blocks_per_query*/ 0, static_cast<uint32_t>(batch_size), static_cast<uint32_t>(total_token_num),
+      static_cast<uint32_t>(total_block_num), this->block_token_num_, static_cast<uint32_t>(this->layer_index_),
+      seq_len_host_ptr,
+      /*is_multi_token_forward*/ true, reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }
 

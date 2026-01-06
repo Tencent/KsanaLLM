@@ -76,9 +76,6 @@ struct ForwardRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
-  // is cudagraph capture call
-  bool is_cudagraph_capture_request;
-
   // The sampling config.
   SamplingConfig* sampling_config = nullptr;
 

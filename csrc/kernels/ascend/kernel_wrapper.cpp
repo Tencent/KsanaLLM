@@ -35,14 +35,14 @@ Status CastInplace(Tensor& tensor, const DataType target_dtype, Stream& stream, 
     atb_cast_op_executor.SetOperation(cast_op);
     int32_t rank;
     GetDevice(&rank);
-    reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
+    reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(stream.Get());
     Tensor tmp_tensor(MemoryLocation::LOCATION_DEVICE, target_dtype, tensor.shape);
     atb_cast_op_executor.ResetVariantPack();
     atb_cast_op_executor.SetInputTensor(tensor.GetPtr<void>(), tensor.shape,
                                         static_cast<aclDataType>(DataType(tensor.dtype)));
     atb_cast_op_executor.SetOutputTensor(tmp_tensor.GetPtr<void>(), tensor.shape,
                                          static_cast<aclDataType>(target_dtype));
-    atb_cast_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
+    atb_cast_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
     StreamSynchronize(stream);
     Memcpy(tensor.GetPtr<void>(), tmp_tensor.GetPtr<void>(), tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE);
     tensor.dtype = target_dtype;
@@ -69,13 +69,13 @@ Status Permute(Tensor& input_tensor, Tensor& output_tensor, const std::vector<si
   atb_op_executor.Init(rank, param);
   output_tensor.dtype = input_tensor.dtype;
   output_tensor.shape = output_shape;
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(stream.Get());
   atb_op_executor.ResetVariantPack();
   atb_op_executor.SetInputTensor(input_tensor.GetPtr<void>(), input_tensor.shape,
                                  static_cast<aclDataType>(DataType(input_tensor.dtype)));
   atb_op_executor.SetOutputTensor(output_tensor.GetPtr<void>(), output_tensor.shape,
                                   static_cast<aclDataType>(DataType(output_tensor.dtype)));
-  atb_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
+  atb_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   StreamSynchronize(stream);
   return Status();
 }
@@ -106,14 +106,14 @@ Status ArgMaxATBExecutor<T>::Run(const int rank, const T* input, const int32_t b
                                          static_cast<aclDataType>(TYPE_FP32));
   atb_argmax_op_executor_.SetOutputTensor(internal_tensor_.GetPtr<void>(), {static_cast<uint32_t>(batch_size)},
                                           static_cast<aclDataType>(TYPE_INT32));
-  atb_argmax_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
+  atb_argmax_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   // NOTE(karlluo): cast int32 to uint32 type
   atb_cast_op_executor_.ResetVariantPack();
   atb_cast_op_executor_.SetInputTensor(internal_tensor_.GetPtr<void>(), {static_cast<uint32_t>(batch_size)},
                                        static_cast<aclDataType>(TYPE_INT32));
   atb_cast_op_executor_.SetOutputTensor(result, {static_cast<uint32_t>(batch_size)},
                                         static_cast<aclDataType>(TYPE_UINT32));
-  atb_cast_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
+  atb_cast_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }
 
@@ -125,7 +125,7 @@ Status ArgMax(const T* input, const int32_t batch_size, const int32_t vocab_size
   if (std::is_same<T, float>::value) {
     int32_t rank;
     GetDevice(&rank);
-    reinterpret_cast<atb::Context*>(GetRuntimeContext(rank))->SetExecuteStream(stream.Get());
+    reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(stream.Get());
     ArgMaxATBExecutor<T>* arg_max_atb_executor_ptr = reinterpret_cast<ArgMaxATBExecutor<T>*>(buffer_ptr);
     return arg_max_atb_executor_ptr->Run(rank, input, batch_size, vocab_size, result, stream);
   }

@@ -240,9 +240,6 @@ class Request {
   // Whether this request is the last one in a batch of requests.
   bool last_in_batch = true;
 
-  // is cudagraph capture call
-  bool is_cudagraph_capture_request = false;
-
   // The arrive time.
   uint64_t timestamp_in_ms;
 

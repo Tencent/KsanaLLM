@@ -39,8 +39,9 @@ InferenceExecutor::InferenceExecutor(int executor_id, std::shared_ptr<Environmen
   KLLM_LOG_DEBUG << "Set distributed config, is_standalone:" << context_->global->IsStandalone()
                  << ", is_distributed_master::" << context_->global->IsDistributedMaster();
 
+  SetDevice(executor_id);
   int node_device_num = context_->global->GetTensorParallelSize();
-  context_->device = std::make_shared<DeviceContext>(node_device_num, executor_id_);
+  context_->device = std::make_shared<DeviceContext>(node_device_num);
 
   model_runner_ = std::make_shared<ModelRunner>(context_);
 }

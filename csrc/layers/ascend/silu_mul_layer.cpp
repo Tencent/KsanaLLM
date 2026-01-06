@@ -66,8 +66,7 @@ Status SiluMulLayer::Forward(const std::vector<Tensor>& input_tensors, std::vect
   void* silu_input_buf_ptr = input_tensors[0].GetPtr<void>();
   void* silu_output_buf_ptr = output_tensors[0].GetPtr<void>();
   void* gated_weight_buf_ptr = input_tensors[1].GetPtr<void>();
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
-      ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
   atb_op_executor_.ResetVariantPack();
   atb_op_executor_.SetInputTensor(silu_input_buf_ptr, input_tensors[0].shape,
                                   static_cast<aclDataType>(DataType(input_tensors[0].dtype)));
@@ -75,7 +74,7 @@ Status SiluMulLayer::Forward(const std::vector<Tensor>& input_tensors, std::vect
                                   static_cast<aclDataType>(DataType(input_tensors[1].dtype)));
   atb_op_executor_.SetOutputTensor(silu_output_buf_ptr, output_tensors[0].shape,
                                    static_cast<aclDataType>(DataType(output_tensors[0].dtype)));
-  atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+  atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }
 

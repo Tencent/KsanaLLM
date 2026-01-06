@@ -341,46 +341,48 @@ Status ModelDriver::HandleSchedule() {
       break;
     }
 
-    if (schedule_output) {
-      // Prepare structured generator configs for Executor-side generation
-      if (!schedule_output->running_reqs.empty()) {
-        for (const auto& req : schedule_output->running_reqs) {
-          KLLM_LOG_DEBUG << "req_id " << req->req_id
-                         << ": HasConstraint=" << req->structured_generator_config.HasConstraint()
-                         << ", constraint_type=" << static_cast<int>(req->structured_generator_config.constraint_type)
-                         << ", constraint_spec=" << req->structured_generator_config.constraint_spec
-                         << ", output_tokens_size=" << req->output_tokens.size();
+    // Prepare structured generator configs for Executor-side generation
+    if (!schedule_output->running_reqs.empty()) {
+      for (const auto& req : schedule_output->running_reqs) {
+        KLLM_LOG_DEBUG << "req_id " << req->req_id
+                       << ": HasConstraint=" << req->structured_generator_config.HasConstraint()
+                       << ", constraint_type=" << static_cast<int>(req->structured_generator_config.constraint_type)
+                       << ", constraint_spec=" << req->structured_generator_config.constraint_spec
+                       << ", output_tokens_size=" << req->output_tokens.size();
 
-          if (req->structured_generator_config.HasConstraint()) {
-            // Create generator only once: when no tokens have been generated yet
-            // output_tokens initially contains input_tokens, so we check if they're equal
-            bool need_create = (req->output_tokens.size() == req->input_tokens.size());
-            if (need_create) {
-              // Set need_recreate_generator flag on the request itself
-              // This will be serialized and sent to Executor
-              req->need_recreate_generator = true;
+        if (req->structured_generator_config.HasConstraint()) {
+          // Create generator only once: when no tokens have been generated yet
+          // output_tokens initially contains input_tokens, so we check if they're equal
+          bool need_create = (req->output_tokens.size() == req->input_tokens.size());
+          if (need_create) {
+            // Set need_recreate_generator flag on the request itself
+            // This will be serialized and sent to Executor
+            req->need_recreate_generator = true;
 
-              // Also add to ScheduleOutput level for backward compatibility
-              schedule_output->structured_generator_configs[req->req_id] = req->structured_generator_config;
-              schedule_output->need_create_generator_req_ids.insert(req->req_id);
-              KLLM_LOG_INFO << "Marked req_id " << req->req_id << " for generator creation";
-            } else {
-              req->need_recreate_generator = false;
-              KLLM_LOG_DEBUG << "req_id " << req->req_id << " already has output tokens, skipping generator creation";
-            }
+            // Also add to ScheduleOutput level for backward compatibility
+            schedule_output->structured_generator_configs[req->req_id] = req->structured_generator_config;
+            schedule_output->need_create_generator_req_ids.insert(req->req_id);
+            KLLM_LOG_INFO << "Marked req_id " << req->req_id << " for generator creation";
+          } else {
+            req->need_recreate_generator = false;
+            KLLM_LOG_DEBUG << "req_id " << req->req_id << " already has output tokens, skipping generator creation";
           }
         }
       }
-
-      {
-        std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
-        schedule_result_map_[schedule_output->schedule_id] = schedule_result;
-      }
-      schedule_output_queue_->Put(schedule_output);
-      if (context_->global->IsDistributedMaster()) {
-        schedule_output_pool_->PutSendScheduleOutput(schedule_output.get());
-      }
     }
+
+    {
+      std::lock_guard<std::mutex> guard(schedule_result_map_mutex_);
+      schedule_result_map_[schedule_output->schedule_id] = schedule_result;
+    }
+    schedule_output_queue_->Put(schedule_output);
+    if (context_->global->IsDistributedMaster()) {
+      schedule_output_pool_->PutSendScheduleOutput(schedule_output.get());
+    }
+
+    // NOTE: Just a workaround, to avoid ipc packet loss.
+    // Should fix the ipc bug of back-to-back packets.
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
   }
   return Status();
 }

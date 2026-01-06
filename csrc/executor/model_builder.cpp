@@ -55,7 +55,6 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.xdrotary_embedding_pos_offset = &(req_ptr->xdrotary_embedding_pos_offset);
   forward_req.flexible_cache_len = req_ptr->flexible_cached_copy_tasks.size();
   forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
-  forward_req.is_cudagraph_capture_request = req_ptr->is_cudagraph_capture_request;
   forward_req.sampling_config = &(req_ptr->sampling_config);
   forward_req.attn_dp_group_id = req_ptr->attn_dp_group_id;
   forward_req.block_allocator_manager = block_allocator_manager_;
@@ -122,7 +121,6 @@ Status ModelBuilder::BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_ou
                                      std::shared_ptr<NewModelInput> model_input, const RunMode run_mode) {
   model_input->schedule_output = schedule_output;
   model_input->run_mode = run_mode;
-
 
   ReorderInferRequests(model_input->schedule_output->executor_running_reqs);
   BuildForwardRequests(model_input->schedule_output->executor_running_reqs, model_input->reqs);

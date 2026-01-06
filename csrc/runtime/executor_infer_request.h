@@ -219,9 +219,6 @@ class ExecutorInferRequest {
   // The no_repeate ngram sampling map
   NgramDict ngram_dict;
 
-  // is cudagraph capture call
-  bool is_cudagraph_capture_request;
-
   // The arrive time.
   uint64_t timestamp_in_ms;
 

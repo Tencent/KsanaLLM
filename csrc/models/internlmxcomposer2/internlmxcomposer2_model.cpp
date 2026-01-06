@@ -107,7 +107,7 @@ Status InternlmxComposer2DecoderLayer::ForwardMha(std::vector<Tensor>& hidden_bu
 #endif
   std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   // MMHA Flash/Paged Attention
-  if (!forwarding_context.GetModelInput()->is_cudagraph_capture_request && layer_idx_ == 0) {
+  if (layer_idx_ == 0) {
     // only need sync in the first layer
     StreamWaitEvent(forwarding_context.GetContext()->device->GetPrimaryComputeStream(),
                     forwarding_context.GetModelInput()->kvcache_offset_event);

@@ -74,7 +74,7 @@ Status TransLayout(Tensor& tensor, Stream& stream) {
                                  static_cast<aclDataType>(DataType(tensor.dtype)), src_format);
   atb_op_executor.SetOutputTensor(workspace_ptr, out_tensor_shape, static_cast<aclDataType>(DataType(tensor.dtype)),
                                   target_format);
-  atb_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank)), GetWorkSpaceFunc());
+  atb_op_executor.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   tensor.data_format = GetTensorFormat(target_format);
   tensor.shape = out_tensor_shape;
   MemcpyAsync(tensor.GetPtr<void>(), workspace_ptr, tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, stream);

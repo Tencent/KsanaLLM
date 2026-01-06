@@ -41,8 +41,6 @@ CommonModel::CommonModel(const ModelConfig& model_config, const RuntimeConfig& r
 CommonModel::~CommonModel() {}
 
 void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight) {
-  SetDevice(rank_);
-
   prefix_caching_enabled_ = runtime_config_.enable_prefix_caching;
   speculative_decoding_enabled_ = runtime_config_.enable_speculative_decoding;
 
@@ -415,13 +413,6 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
   Tensor embedding_weight = base_weight->GetModelWeights("model.embed_tokens.weight");
   if (embedding_weight.location == MemoryLocation::LOCATION_HOST) {
     EmbedTokensUseCpu(embedding_weight, forward_reqs, forwarding_context);
-  }
-
-  if (forwarding_context.GetModelInput()->is_cudagraph_capture_request) {
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(),
-                    forwarding_context.GetModelInput()->kvcache_offset_event);
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(),
-                    forwarding_context.GetModelInput()->rotary_embedding_event);
   }
 
   // GPU embedding lookup

@@ -48,9 +48,6 @@ class BaseModel {
 
   BufferManager buffer_mgr_;
 
-  // Whether cuda graph is enabled.
-  bool enable_cuda_graph_ = true;
-
  protected:
   // Log total buffer tensors memory used
   const size_t GetBufferTensorsMemoryUsed() { return buffer_mgr_.GetBufferTensorsMemoryUsed(); }

@@ -482,10 +482,6 @@ void ModelInput::PrepareNextNGatherIdx(const std::vector<ForwardRequest>& forwar
 #ifdef ENABLE_CUDA
 void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forward_reqs) {
   is_cudagraph_batchsize_matched = false;
-  is_cudagraph_capture_request = false;
-  if (forward_reqs[0].is_cudagraph_capture_request) {
-    is_cudagraph_capture_request = true;
-  }
   if (multi_token_request_num == 0 &&
       (single_token_request_num == 1 || single_token_request_num == 2 || single_token_request_num == 3)) {
     is_cudagraph_batchsize_matched = true;

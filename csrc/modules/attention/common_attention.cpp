@@ -38,7 +38,7 @@ Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   auto& paged_buffer_tensors = reduce_buffer_tensors;
 
   // MMHA Flash/Paged Attention
-  if (!forwarding_context.GetModelInput()->is_cudagraph_capture_request && layer_idx_ == 0) {
+  if (layer_idx_ == 0) {
     // only need sync in the first layer
     StreamWaitEvent(forwarding_context.GetContext()->device->GetPrimaryComputeStream(),
                     forwarding_context.GetModelInput()->kvcache_offset_event);

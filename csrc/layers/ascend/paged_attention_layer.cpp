@@ -42,7 +42,7 @@ Status PagedAttentionLayer::Forward(const std::vector<Tensor>& input_tensors, st
   int64_t batch_size = input_tensors[7].shape[0];
   output_tensors[0].shape = {static_cast<uint64_t>(batch_size), static_cast<uint64_t>(hidden_units)};
   output_tensors[0].dtype = input_tensors[0].dtype;
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(this->rank_))
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())
       ->SetExecuteStream(this->context_->GetComputeStreams()[this->rank_].Get());
   std::vector<int32_t> seq_len_host(batch_size);
   void* rotary_embedding_pos = input_tensors[1].GetPtr<void>();
@@ -58,14 +58,13 @@ Status PagedAttentionLayer::Forward(const std::vector<Tensor>& input_tensors, st
   int32_t* slot_mapping = input_tensors[2].GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1;
   int32_t* blocks_table =
       input_tensors[3].GetPtr<int32_t>() + this->layer_index_ * batch_size * max_num_blocks_per_query;
-  atb_paged_attn_->Forward(output, qkv_tensor, rotary_embedding_pos, reinterpret_cast<void*>(slot_mapping), k_cache,
-                           v_cache,
-                           /*block_tables*/ reinterpret_cast<void*>(blocks_table),
-                           /*max_num_blocks_per_query*/ max_num_blocks_per_query, static_cast<uint32_t>(batch_size),
-                           static_cast<uint32_t>(total_token_num), static_cast<uint32_t>(total_block_num),
-                           this->block_token_num_, static_cast<uint32_t>(this->layer_index_), seq_len_host.data(),
-                           /*is_multi_token_forward*/ false,
-                           reinterpret_cast<atb::Context*>(GetRuntimeContext(this->rank_)), GetWorkSpaceFunc());
+  atb_paged_attn_->Forward(
+      output, qkv_tensor, rotary_embedding_pos, reinterpret_cast<void*>(slot_mapping), k_cache, v_cache,
+      /*block_tables*/ reinterpret_cast<void*>(blocks_table),
+      /*max_num_blocks_per_query*/ max_num_blocks_per_query, static_cast<uint32_t>(batch_size),
+      static_cast<uint32_t>(total_token_num), static_cast<uint32_t>(total_block_num), this->block_token_num_,
+      static_cast<uint32_t>(this->layer_index_), seq_len_host.data(),
+      /*is_multi_token_forward*/ false, reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }
 

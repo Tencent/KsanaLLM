@@ -29,7 +29,7 @@ class LayerProgressTrackerTest : public ::testing::Test {
 
   // 辅助函数：创建一个流，指定设备ID
   ksana_llm::Stream CreateStream(int device_id) {
-    return ksana_llm::Stream(device_id);  // 在指定设备上创建流
+    return ksana_llm::Stream();  // 在指定设备上创建流
   }
 
   // 辅助函数：销毁流

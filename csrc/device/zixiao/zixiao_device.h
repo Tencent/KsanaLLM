@@ -147,6 +147,6 @@ class GetDataTypeT<DEVICE_TYPE_ZIXIAO> {
 };
 
 template <>
-void* GetRuntimeContextT<DEVICE_TYPE_ZIXIAO>(int device_id);
+void* GetRuntimeContextT<DEVICE_TYPE_ZIXIAO>();
 
 }  // namespace ksana_llm

@@ -31,8 +31,7 @@ Status AddLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<T
   void* const out_ptr = output.GetPtr<void>();
   void* const a_ptr = a.GetPtr<void>();
   void* const b_ptr = b.GetPtr<void>();
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
-      ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
   atb_op_executor_.ResetVariantPack();
   atb_op_executor_.SetInputTensor(a_ptr, a.shape, static_cast<aclDataType>(DataType(a.dtype)));
 
@@ -45,7 +44,7 @@ Status AddLayer::Forward(const std::vector<Tensor>& input_tensors, std::vector<T
   }
 
   atb_op_executor_.SetOutputTensor(out_ptr, output.shape, static_cast<aclDataType>(DataType(output.dtype)));
-  atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+  atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
 
   return Status();
 }

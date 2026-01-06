@@ -39,7 +39,6 @@ InferRequest::InferRequest(std::shared_ptr<Request> &request, const int index)
       kv_comm_request_id(request->kv_comm_request_id),
       kv_comm_group_key(request->kv_comm_group_key),
       beam_search_group(request->beam_search_group),
-      is_cudagraph_capture_request(request->is_cudagraph_capture_request),
       timestamp_in_us(ProfileTimer::GetCurrentTimeInUs()),
       req_ctx(request->req_ctx) {}
 

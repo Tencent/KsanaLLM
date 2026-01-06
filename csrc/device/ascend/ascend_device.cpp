@@ -12,41 +12,35 @@ static AscendDeviceContextManager g_context_manager;
 
 AscendDeviceContextManager::AscendDeviceContextManager() {
   ACL_CHECK(aclInit(nullptr));
-  uint32_t dev_count = 0;
-  ACL_CHECK(aclrtGetDeviceCount(&dev_count));
-  for (uint32_t dev_id = 0; dev_id < dev_count; ++dev_id) {
-    aclrtContext context;
-    ACL_CHECK(aclrtSetDevice(dev_id));
-    ACL_CHECK(aclrtCreateContext(&context, dev_id));
-    acl_contexts_[dev_id] = context;
-    atb::Context* atb_context_ptr = nullptr;
-    ATB_CHECK_RET(atb::CreateContext(&atb_context_ptr));
-    acl_atb_contexts_[dev_id] = atb_context_ptr;
-  }
+
+  int dev_id;
+  aclrtContext context;
+  ACL_CHECK(aclrtGetDevice(&dev_id));
+  ACL_CHECK(aclrtCreateContext(&context, dev_id));
+
+  acl_context_ = context;
+  atb::Context* atb_context_ptr = nullptr;
+  ATB_CHECK_RET(atb::CreateContext(&atb_context_ptr));
+  acl_atb_context_ = atb_context_ptr;
 }
 
-aclrtContext& AscendDeviceContextManager::GetDeviceContext(int device_id) { return acl_contexts_[device_id]; }
+aclrtContext& AscendDeviceContextManager::GetDeviceContext() { return acl_context_; }
 
-atb::Context* AscendDeviceContextManager::GetDeviceATBContext(int device_id) { return acl_atb_contexts_[device_id]; }
+atb::Context* AscendDeviceContextManager::GetDeviceATBContext() { return acl_atb_context_; }
 
 AscendDeviceContextManager::~AscendDeviceContextManager() {
-  for (auto& [dev_id, context] : acl_contexts_) {
-    ACL_CHECK(aclrtDestroyContext(context));
-    ATB_CHECK_RET(DestroyContext(acl_atb_contexts_[dev_id]));
-  }
+  ACL_CHECK(aclrtDestroyContext(acl_context_));
+  ATB_CHECK_RET(DestroyContext(acl_atb_context_));
 }
 
-StreamT<DEVICE_TYPE_ASCEND>::StreamT(int device_id) : device_id_(device_id) {
-  ACL_CHECK(aclrtSetDevice(device_id_));
+StreamT<DEVICE_TYPE_ASCEND>::StreamT() {
+  ACL_CHECK(aclrtGetDevice(device_id_));
   ACL_CHECK(aclrtCreateStream(&acl_stream_));
 
-  g_context_manager.GetDeviceATBContext(device_id)->SetExecuteStream(acl_stream_);
+  g_context_manager.GetDeviceATBContext()->SetExecuteStream(acl_stream_);
 }
 
-void StreamT<DEVICE_TYPE_ASCEND>::Destroy() {
-  ACL_CHECK(aclrtSetDevice(device_id_));
-  ACL_CHECK(aclrtDestroyStream(acl_stream_));
-}
+void StreamT<DEVICE_TYPE_ASCEND>::Destroy() { ACL_CHECK(aclrtDestroyStream(acl_stream_)); }
 
 aclrtStream& StreamT<DEVICE_TYPE_ASCEND>::Get() { return acl_stream_; }
 
@@ -87,7 +81,7 @@ void DeviceSynchronizeT<DEVICE_TYPE_ASCEND>() {
 
 template <>
 void SetDeviceT<DEVICE_TYPE_ASCEND>(int device_id) {
-  ACL_CHECK(aclrtSetCurrentContext(g_context_manager.GetDeviceContext(device_id)));
+  ACL_CHECK(aclrtSetCurrentContext(g_context_manager.GetDeviceContext()));
   ACL_CHECK(aclrtSetDevice(device_id));
 }
 
@@ -263,9 +257,9 @@ template DataType GetDataTypeT<DEVICE_TYPE_ASCEND>::impl<bool>();
 template DataType GetDataTypeT<DEVICE_TYPE_ASCEND>::impl<char>();
 
 template <>
-void* GetRuntimeContextT<DEVICE_TYPE_ASCEND>(int device_id) {
+void* GetRuntimeContextT<DEVICE_TYPE_ASCEND>() {
   void* runtime_context_ptr = nullptr;
-  runtime_context_ptr = reinterpret_cast<void*>(g_context_manager.GetDeviceATBContext(device_id));
+  runtime_context_ptr = reinterpret_cast<void*>(g_context_manager.GetDeviceATBContext());
   return runtime_context_ptr;
 }
 

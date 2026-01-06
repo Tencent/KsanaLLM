@@ -11,8 +11,8 @@
 namespace ksana_llm {
 
 template <int T>
-DeviceContextT<T>::DeviceContextT(int node_device_num_, int device_id)
-    : node_device_num_(node_device_num_), device_id_(device_id) {
+DeviceContextT<T>::DeviceContextT(int node_device_num_) : node_device_num_(node_device_num_) {
+  GetDevice(&device_id_);
   InitStreams();
 
   // Initialize the device extension.
@@ -26,17 +26,17 @@ DeviceContextT<T>::~DeviceContextT() {
 
 template <int T>
 void DeviceContextT<T>::InitStreams() {
-  memory_manage_stream_ = std::make_shared<Stream>(device_id_);
-  primary_compute_stream_ = std::make_shared<Stream>(device_id_);
-  secondary_compute_stream_ = std::make_shared<Stream>(device_id_);
+  memory_manage_stream_ = std::make_shared<Stream>();
+  primary_compute_stream_ = std::make_shared<Stream>();
+  secondary_compute_stream_ = std::make_shared<Stream>();
 
-  comm_stream_ = std::make_shared<Stream>(device_id_);
-  dist_send_comm_stream_ = std::make_shared<Stream>(device_id_);
-  dist_recv_comm_stream_ = std::make_shared<Stream>(device_id_);
+  comm_stream_ = std::make_shared<Stream>();
+  dist_send_comm_stream_ = std::make_shared<Stream>();
+  dist_recv_comm_stream_ = std::make_shared<Stream>();
 
-  h2d_stream_ = std::make_shared<Stream>(device_id_);
-  d2h_stream_ = std::make_shared<Stream>(device_id_);
-  d2d_stream_ = std::make_shared<Stream>(device_id_);
+  h2d_stream_ = std::make_shared<Stream>();
+  d2h_stream_ = std::make_shared<Stream>();
+  d2d_stream_ = std::make_shared<Stream>();
 }
 
 template <int T>

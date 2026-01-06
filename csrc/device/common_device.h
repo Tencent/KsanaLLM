@@ -157,6 +157,6 @@ class GetDataTypeT {
 };
 
 template <int T>
-void* GetRuntimeContextT(int device_id);
+void* GetRuntimeContextT();
 
 }  // namespace ksana_llm

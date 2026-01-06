@@ -16,17 +16,15 @@ class AscendDeviceContextManager {
   AscendDeviceContextManager();
   ~AscendDeviceContextManager();
 
-  // Get aclrtContext of device_id
-  aclrtContext& GetDeviceContext(int device_id);
+  // Get aclrtContext.
+  aclrtContext& GetDeviceContext();
 
-  // Get atb::Context of device_id
-  atb::Context* GetDeviceATBContext(int device_id);
+  // Get atb::Context.
+  atb::Context* GetDeviceATBContext();
 
  private:
-  std::unordered_map<int, aclrtContext> acl_contexts_;
-  // device_id => context
-  // TODO(karlluo): maybe reuse aclrtContext and aclrtStream
-  std::unordered_map<int, atb::Context*> acl_atb_contexts_;
+  aclrtContext acl_context_;
+  atb::Context* acl_atb_context_;
 };
 
 template <>
@@ -37,7 +35,7 @@ struct StreamTypeTraits<DEVICE_TYPE_ASCEND> {
 template <>
 class StreamT<DEVICE_TYPE_ASCEND> {
  public:
-  explicit StreamT(int device_id);
+  explicit StreamT();
 
   aclrtStream& Get();
 
@@ -160,6 +158,6 @@ class GetDataTypeT<DEVICE_TYPE_ASCEND> {
 };
 
 template <>
-void* GetRuntimeContextT<DEVICE_TYPE_ASCEND>(int device_id);
+void* GetRuntimeContextT<DEVICE_TYPE_ASCEND>();
 
 }  // namespace ksana_llm

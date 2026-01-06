@@ -236,7 +236,7 @@ template DataType GetDataTypeT<DEVICE_TYPE_ZIXIAO>::impl<bool>();
 template DataType GetDataTypeT<DEVICE_TYPE_ZIXIAO>::impl<char>();
 
 template <>
-void* GetRuntimeContextT<DEVICE_TYPE_ZIXIAO>(int device_id) {
+void* GetRuntimeContextT<DEVICE_TYPE_ZIXIAO>() {
   return nullptr;
 }
 

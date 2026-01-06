@@ -46,8 +46,7 @@ Status EmbLookupLayer::Forward(const std::vector<Tensor>& input_tensors, std::ve
   if (input_tensors.size() > 4) {
     KLLM_THROW("Not supported position embedding on NPU.");
   } else {
-    reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
-        ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
+    reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
     atb_op_executor_.ResetVariantPack();
     atb_op_executor_.SetInputTensor(embedding_table.GetPtr<void>(), embedding_table.shape,
                                     static_cast<aclDataType>(DataType(embedding_table.dtype)));
@@ -55,7 +54,7 @@ Status EmbLookupLayer::Forward(const std::vector<Tensor>& input_tensors, std::ve
                                     static_cast<aclDataType>(DataType(input_ids.dtype)));
     atb_op_executor_.SetOutputTensor(output_tensors[0].GetPtr<void>(), output_tensors[0].shape,
                                      static_cast<aclDataType>(DataType(output_tensors[0].dtype)));
-    atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+    atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   }
 
   return Status();

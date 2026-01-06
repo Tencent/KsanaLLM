@@ -80,9 +80,6 @@ class ModelInput {
   // current request batchsize matches cudagraph catpure range
   bool is_cudagraph_batchsize_matched = false;
 
-  // if current req is cudagraph capture request
-  bool is_cudagraph_capture_request = false;
-
   // For cutoff layer
   int cutoff_layer = 0;
 

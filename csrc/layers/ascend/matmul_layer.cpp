@@ -34,8 +34,7 @@ Status MatMulLayer::Forward(const std::vector<Tensor>& input_tensors, std::vecto
                   : size_t(input_tensors[1].shape[1]);
   output_tensors[0].shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
   output_tensors[0].dtype = input_tensors[0].dtype;
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
-      ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
   atb_op_executor_.ResetVariantPack();
   atb_op_executor_.SetInputTensor(input_tensors[0].GetPtr<void>(), input_tensors[0].shape,
                                   static_cast<aclDataType>(DataType(input_tensors[0].dtype)),
@@ -46,7 +45,7 @@ Status MatMulLayer::Forward(const std::vector<Tensor>& input_tensors, std::vecto
   atb_op_executor_.SetOutputTensor(output_tensors[0].GetPtr<void>(), output_tensors[0].shape,
                                    static_cast<aclDataType>(DataType(output_tensors[0].dtype)),
                                    GetACLFormat(output_tensors[0].data_format));
-  atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+  atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   return Status();
 }
 

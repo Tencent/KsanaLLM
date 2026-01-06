@@ -27,11 +27,9 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
                        fmt::format("sizeof(uint32_t)({}) != sizeof(int)({})", sizeof(uint32_t), sizeof(int)));
 
   // need to allocate device buffer for sampling
-  SetDevice(rank_);
   const size_t max_logits_num =
       batch_scheduler_config.max_batch_size * batch_schedule_config_.max_decode_tokens_per_req;
   AlignedMemoryQueue aligned_memory_queue(kCudaMemAlignmentSize, [this](const size_t size) {
-    SetDevice(rank_);
     Malloc(&device_buffer_, size);
     return device_buffer_;
   });

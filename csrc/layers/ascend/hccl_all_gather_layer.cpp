@@ -38,21 +38,20 @@ Status HcclAllGatherLayer::Forward(const std::vector<Tensor>& input_tensors, std
   output_tensors[0].shape = {h, tp_size, w_per};
   std::vector<size_t> internal_tensor_shape = {tp_size, h, w_per};
   // all gather op
-  reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
-      ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
+  reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
   atb_all_gather_executor_.ResetVariantPack();
   atb_all_gather_executor_.SetInputTensor(input_tensors[0].GetPtr<void>(), input_tensors[0].shape,
                                           static_cast<aclDataType>(DataType(input_tensors[0].dtype)));
   atb_all_gather_executor_.SetOutputTensor(input_tensors[1].GetPtr<void>(), internal_tensor_shape,
                                            static_cast<aclDataType>(DataType(input_tensors[1].dtype)));
-  atb_all_gather_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+  atb_all_gather_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   // permute op
   atb_permute_executor_.ResetVariantPack();
   atb_permute_executor_.SetInputTensor(input_tensors[1].GetPtr<void>(), internal_tensor_shape,
                                        static_cast<aclDataType>(DataType(input_tensors[1].dtype)));
   atb_permute_executor_.SetOutputTensor(output_tensors[0].GetPtr<void>(), output_tensors[0].shape,
                                         static_cast<aclDataType>(DataType(output_tensors[0].dtype)));
-  atb_permute_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+  atb_permute_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   output_tensors[0].shape = {h, tp_size * w_per};
   return Status();
 }

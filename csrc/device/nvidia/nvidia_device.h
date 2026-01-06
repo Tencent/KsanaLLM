@@ -15,7 +15,7 @@ struct StreamTypeTraits<DEVICE_TYPE_NVIDIA> {
 template <>
 class StreamT<DEVICE_TYPE_NVIDIA> {
  public:
-  explicit StreamT(int device_id);
+  explicit StreamT();
 
   // Get the cuda stream by reference..
   cudaStream_t& Get();
@@ -24,9 +24,6 @@ class StreamT<DEVICE_TYPE_NVIDIA> {
   void Destroy();
 
  private:
-  // the related device with this stream.
-  int device_id_;
-
   // The cuda stream.
   cudaStream_t cuda_stream_;
 };
@@ -149,6 +146,6 @@ class GetDataTypeT<DEVICE_TYPE_NVIDIA> {
 };
 
 template <>
-void* GetRuntimeContextT<DEVICE_TYPE_NVIDIA>(int device_id);
+void* GetRuntimeContextT<DEVICE_TYPE_NVIDIA>();
 
 }  // namespace ksana_llm

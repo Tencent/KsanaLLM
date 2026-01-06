@@ -20,7 +20,7 @@ struct DeviceExtensionTypeTraits {
 template <int T>
 class DeviceContextT {
  public:
-  DeviceContextT(int node_device_num, int device_id);
+  DeviceContextT(int node_device_num);
   ~DeviceContextT();
 
   // Get current device id.

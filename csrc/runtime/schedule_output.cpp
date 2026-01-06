@@ -359,8 +359,6 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
 
     // ngram_dict, not supported.
 
-    // is_cudagraph_capture_request, not supported.
-
     // timestamp_in_ms, not supported.
 
     // req_ctx, not supported.
@@ -496,8 +494,6 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // flexible_cached_copy_tasks, not supported
 
     // ngram_dict, not supported.
-
-    // is_cudagraph_capture_request, not supported.
 
     // timestamp_in_ms, not supported.
 

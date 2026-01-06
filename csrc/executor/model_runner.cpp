@@ -9,8 +9,8 @@
 #include <algorithm>
 
 #include "executor/layer_progress_tracker.h"
-#include "utils/waiter.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
+#include "utils/waiter.h"
 
 namespace ksana_llm {
 
@@ -173,6 +173,7 @@ Status ModelRunner::HandleExecute() {
       model_output->hidden_unit = hidden_unit;  // hidden_unit will free in post process
       model_output_queue_->Put(model_output);
     } else {
+      StreamSynchronize(context_->device->GetPrimaryComputeStream());
       hidden_unit_buffer_pool_->FreeBuffer(hidden_unit);
     }
   }
@@ -209,7 +210,7 @@ Status ModelRunner::HandlePostprocess() {
       auto& result = generation_results[req->req_id];
       result.generated_tokens = req->generated_tokens;
       result.accepted_tokens = req->accepted_tokens;
-      
+
       // Check if request is finished (has structured generator and is terminated)
       if (req->structured_generator && req->structured_generator->IsTerminated()) {
         finished_req_ids.push_back(req->req_id);
@@ -218,10 +219,10 @@ Status ModelRunner::HandlePostprocess() {
 
     // Clean up finished generators using GenerationController
     if (!finished_req_ids.empty() && generation_controller) {
-        for (int64_t req_id : finished_req_ids) {
-          generation_controller->RemoveGenerator(req_id, model_output->schedule_output->executor_running_reqs);
-          KLLM_LOG_DEBUG << "Cleaned up generator for finished req_id: " << req_id;
-        }
+      for (int64_t req_id : finished_req_ids) {
+        generation_controller->RemoveGenerator(req_id, model_output->schedule_output->executor_running_reqs);
+        KLLM_LOG_DEBUG << "Cleaned up generator for finished req_id: " << req_id;
+      }
     }
 
     HiddenUnitDeviceBuffer* const hidden_unit = model_output->hidden_unit;

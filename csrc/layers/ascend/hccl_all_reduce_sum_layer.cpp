@@ -26,14 +26,13 @@ Status HcclAllReduceSumLayer::Forward(const std::vector<Tensor>& input_tensors, 
   output_tensors[0].dtype = input_tensors[0].dtype;
 
   if (context_->GetTensorParallelSize() > 1) {
-    reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_))
-        ->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
+    reinterpret_cast<atb::Context*>(GetRuntimeContext())->SetExecuteStream(context_->GetComputeStreams()[rank_].Get());
     atb_op_executor_.ResetVariantPack();
     atb_op_executor_.SetInputTensor(input_tensors[0].GetPtr<void>(), input_tensors[0].shape,
                                     static_cast<aclDataType>(DataType(input_tensors[0].dtype)));
     atb_op_executor_.SetOutputTensor(output_tensors[0].GetPtr<void>(), output_tensors[0].shape,
                                      static_cast<aclDataType>(DataType(output_tensors[0].dtype)));
-    atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext(rank_)), GetWorkSpaceFunc());
+    atb_op_executor_.Run(reinterpret_cast<atb::Context*>(GetRuntimeContext()), GetWorkSpaceFunc());
   } else {
     void* src = input_tensors[0].GetPtr<void>();
     void* dst = output_tensors[0].GetPtr<void>();

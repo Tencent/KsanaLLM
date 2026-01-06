@@ -10,15 +10,9 @@
 
 namespace ksana_llm {
 
-StreamT<DEVICE_TYPE_NVIDIA>::StreamT(int device_id) : device_id_(device_id) {
-  CUDA_CHECK(cudaSetDevice(device_id_));
-  CUDA_CHECK(cudaStreamCreate(&cuda_stream_));
-}
+StreamT<DEVICE_TYPE_NVIDIA>::StreamT() { CUDA_CHECK(cudaStreamCreate(&cuda_stream_)); }
 
-void StreamT<DEVICE_TYPE_NVIDIA>::Destroy() {
-  CUDA_CHECK(cudaSetDevice(device_id_));
-  CUDA_CHECK(cudaStreamDestroy(cuda_stream_));
-}
+void StreamT<DEVICE_TYPE_NVIDIA>::Destroy() { CUDA_CHECK(cudaStreamDestroy(cuda_stream_)); }
 
 cudaStream_t& StreamT<DEVICE_TYPE_NVIDIA>::Get() { return cuda_stream_; }
 
@@ -288,7 +282,7 @@ template DataType GetDataTypeT<DEVICE_TYPE_NVIDIA>::impl<__nv_fp8_e4m3>();
 #endif
 
 template <>
-void* GetRuntimeContextT<DEVICE_TYPE_NVIDIA>(int device_id) {
+void* GetRuntimeContextT<DEVICE_TYPE_NVIDIA>() {
   return nullptr;
 }
 
