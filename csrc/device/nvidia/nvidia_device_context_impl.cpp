@@ -135,9 +135,10 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   KLLM_LOG_DEBUG << "Init nvidia gpu relate handler on worker " << base_ptr_->device_id_;
   InitGpuMemoryPool();
   InitCublasHandle();
-  if (base_ptr_->device_id_ != 0 && llm_kernels::utils::GetNvLinkVersion(0, base_ptr_->device_id_) == 0) {
+  if (llm_kernels::utils::GetNvLinkVersion(0, base_ptr_->device_id_) == 0) {
     is_full_nvlink_ = false;
   }
+  KLLM_LOG_INFO << fmt::format("is_p2p_supported: {}, is_full_nvlink: {}", is_p2p_supported_, is_full_nvlink_);
 }
 
 template <int T>
