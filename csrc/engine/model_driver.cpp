@@ -379,10 +379,6 @@ Status ModelDriver::HandleSchedule() {
     if (context_->global->IsDistributedMaster()) {
       schedule_output_pool_->PutSendScheduleOutput(schedule_output.get());
     }
-
-    // NOTE: Just a workaround, to avoid ipc packet loss.
-    // Should fix the ipc bug of back-to-back packets.
-    std::this_thread::sleep_for(std::chrono::milliseconds(3));
   }
   return Status();
 }

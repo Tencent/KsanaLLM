@@ -27,17 +27,9 @@ class alignas(64) IpcProcessChannel {
     // Whether the channel should stopped.
     volatile bool stopped = false;
 
-    // Process number waiting for read/write.
-    int read_waiting_num = 0;
-    int write_waiting_num = 0;
-
-    // Set N-th bit to 1 if executor N is readed, support at most 64 executors.
-    uint64_t broadcast_flag = 0;
-
-    // The offset of write and read, maybe updated by any executor in broadcast mode.
-    // So must maintained in shared memory.
-    size_t read_offset = 0;
-    size_t write_offset = 0;
+    int write_offset = 0;
+    int read_offset[MAX_EXECUTOR_NUM];
+    int slot_read_write_flags[CHANNEL_SLOT_NUM][MAX_EXECUTOR_NUM];
   };
 
  public:
@@ -69,6 +61,11 @@ class alignas(64) IpcProcessChannel {
   void Lock();
   void Unlock();
 
+  bool CheckSlotReadFinish(int slot_id);
+  bool CheckSlotReadable(int slot_id);
+  void SetSlotWriteFinish(int slot_id);
+  void SetSlotReadFinish(int slot_id);
+
  private:
   // The meta and data memory pointers.
   SharedData* meta_ptr_ = nullptr;
@@ -78,8 +75,8 @@ class alignas(64) IpcProcessChannel {
   size_t executor_num_;
 
   bool is_broadcast_ = false;
-  uint64_t broadcast_executor_flag_ = 0;
-  uint64_t broadcast_checkall_flag_ = 0;
+  std::vector<int> read_finished_flags_;
+  std::vector<int> write_finished_flags_;
 
   // we should create or just attach ipc resource.
   bool is_engine_ = false;

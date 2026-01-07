@@ -93,10 +93,7 @@ TEST_F(IpcProcessChannelBasicTest, SharedMemoryInitialization) {
 
   EXPECT_EQ(shared_data->used_slot_num, 0);
   EXPECT_FALSE(shared_data->stopped);
-  EXPECT_EQ(shared_data->read_waiting_num, 0);
-  EXPECT_EQ(shared_data->write_waiting_num, 0);
-  EXPECT_EQ(shared_data->broadcast_flag, 0);
-  EXPECT_EQ(shared_data->read_offset, 0);
+  EXPECT_EQ(shared_data->read_offset[0], 0);
   EXPECT_EQ(shared_data->write_offset, 0);
 }
 
@@ -262,7 +259,7 @@ TEST_F(IpcProcessChannelBroadcastTest, BroadcastWaitAllReaders) {
   EXPECT_TRUE(executor1.WaitReadableAndLock());
   EXPECT_TRUE(executor1.ReadAndUnlock());
 
-  // Try the second write, should be blocked, because the second executor is not read yet.
+  // Try the second write, because slot_num of process channel is large than 1, so the write should be succ.
   std::atomic<bool> second_write_done{false};
   std::thread writer([&]() {
     engine_channel.WaitWritableAndLock();
@@ -271,7 +268,7 @@ TEST_F(IpcProcessChannelBroadcastTest, BroadcastWaitAllReaders) {
   });
 
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  EXPECT_FALSE(second_write_done);
+  EXPECT_TRUE(second_write_done);
 
   // The second executor start read.
   IpcProcessChannel executor2(shm_helper_->GetMetaPtr(), shm_helper_->GetDataPtr(), executor_num, 1, true, false);
@@ -405,7 +402,7 @@ TEST_F(IpcProcessChannelBoundaryTest, OffsetWraparound) {
   // Verify offset, should be looped.
   auto* shared_data = reinterpret_cast<IpcProcessChannel::SharedData*>(shm_helper_->GetMetaPtr());
   EXPECT_LT(shared_data->write_offset, CHANNEL_SLOT_NUM);
-  EXPECT_LT(shared_data->read_offset, CHANNEL_SLOT_NUM);
+  EXPECT_LT(shared_data->read_offset[0], CHANNEL_SLOT_NUM);
 }
 
 TEST_F(IpcProcessChannelBoundaryTest, MaxExecutorsBoundary) {

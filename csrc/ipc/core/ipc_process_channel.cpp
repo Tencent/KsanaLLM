@@ -19,6 +19,8 @@ IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_
   executor_id_ = executor_id;
   executor_num_ = executor_num;
   is_broadcast_ = is_broadcast;
+  read_finished_flags_.resize(executor_num_, 2);
+  write_finished_flags_.resize(executor_num_, 1);
 
   if (executor_num_ >= 64) {
     throw std::runtime_error(fmt::format("Support at most 64 executors, got {}.", executor_num_));
@@ -28,16 +30,11 @@ IpcProcessChannel::IpcProcessChannel(uint8_t* meta_ptr, uint8_t* data_ptr, size_
     throw std::runtime_error(fmt::format("Invalid executor_id: {}", executor_id_));
   }
 
-  if (is_broadcast_) {
-    broadcast_checkall_flag_ = (1ULL << executor_num_) - 1;
-    if (!is_engine_) {
-      broadcast_executor_flag_ = (1ULL << executor_id_);
-    }
-  }
-
   if (is_engine_) {
     // Inplace construction.
     new (meta_ptr_) SharedData();
+    memset(meta_ptr_->read_offset, 0, MAX_EXECUTOR_NUM * sizeof(int));
+    memset(meta_ptr_->slot_read_write_flags, 0, CHANNEL_SLOT_NUM * MAX_EXECUTOR_NUM * sizeof(int));
 
     // ipc mutex.
     pthread_mutexattr_t mutex_attr;
@@ -78,13 +75,25 @@ IpcProcessChannel::~IpcProcessChannel() {
   }
 }
 
+bool IpcProcessChannel::CheckSlotReadFinish(int slot_id) {
+  return !memcmp(meta_ptr_->slot_read_write_flags[slot_id], read_finished_flags_.data(), executor_num_ * sizeof(int));
+}
+
+bool IpcProcessChannel::CheckSlotReadable(int slot_id) {
+  return meta_ptr_->slot_read_write_flags[slot_id][executor_id_] == 1;
+}
+
+void IpcProcessChannel::SetSlotWriteFinish(int slot_id) {
+  memcpy(meta_ptr_->slot_read_write_flags[slot_id], write_finished_flags_.data(), executor_num_ * sizeof(int));
+}
+
+void IpcProcessChannel::SetSlotReadFinish(int slot_id) { meta_ptr_->slot_read_write_flags[slot_id][executor_id_] = 2; }
+
 bool IpcProcessChannel::WaitWritableAndLock() {
   Lock();
 
   // If in broadcast mode, wait util all executor finish reading.
-  meta_ptr_->write_waiting_num++;
-  while ((meta_ptr_->used_slot_num >= CHANNEL_SLOT_NUM || (is_broadcast_ && meta_ptr_->broadcast_flag != 0)) &&
-         !meta_ptr_->stopped) {
+  while (meta_ptr_->used_slot_num >= CHANNEL_SLOT_NUM && !meta_ptr_->stopped) {
     pthread_cond_wait(&meta_ptr_->write_cond, &meta_ptr_->mutex);
   }
 
@@ -103,15 +112,13 @@ bool IpcProcessChannel::WaitWritableAndLock() {
 bool IpcProcessChannel::WaitReadableAndLock() {
   Lock();
 
-  meta_ptr_->read_waiting_num++;
-  while ((meta_ptr_->used_slot_num <= 0 ||
-          (is_broadcast_ && (meta_ptr_->broadcast_flag & broadcast_executor_flag_) != 0)) &&
-         !meta_ptr_->stopped) {
+  while (
+      (meta_ptr_->used_slot_num <= 0 || (is_broadcast_ && !CheckSlotReadable(meta_ptr_->read_offset[executor_id_]))) &&
+      !meta_ptr_->stopped) {
     pthread_cond_wait(&meta_ptr_->read_cond, &meta_ptr_->mutex);
   }
 
   if (meta_ptr_->stopped) {
-    meta_ptr_->read_waiting_num--;
     Unlock();
     return false;
   }
@@ -128,12 +135,12 @@ bool IpcProcessChannel::WriteAndUnlock() {
 
   // The caller must hold the lock
   if (meta_ptr_->stopped) {
-    meta_ptr_->write_waiting_num--;
     Unlock();
     pthread_rwlock_unlock(&meta_ptr_->rwlock);
     return false;
   }
 
+  SetSlotWriteFinish(meta_ptr_->write_offset);
   meta_ptr_->used_slot_num++;
 
   // advance write offset.
@@ -142,15 +149,12 @@ bool IpcProcessChannel::WriteAndUnlock() {
   }
 
   // Notify reader.
-  if (meta_ptr_->read_waiting_num > 0) {
-    if (is_broadcast_) {
-      pthread_cond_broadcast(&meta_ptr_->read_cond);
-    } else {
-      pthread_cond_signal(&meta_ptr_->read_cond);
-    }
+  if (is_broadcast_) {
+    pthread_cond_broadcast(&meta_ptr_->read_cond);
+  } else {
+    pthread_cond_signal(&meta_ptr_->read_cond);
   }
 
-  meta_ptr_->write_waiting_num--;
   Unlock();
   pthread_rwlock_unlock(&meta_ptr_->rwlock);
   return true;
@@ -161,16 +165,20 @@ bool IpcProcessChannel::ReadAndUnlock() {
 
   // The caller must hold the lock
   if (meta_ptr_->stopped) {
-    meta_ptr_->read_waiting_num--;
     Unlock();
     pthread_rwlock_unlock(&meta_ptr_->rwlock);
     return false;
   }
 
+  // advance read offset.
+  int current_read_slot = meta_ptr_->read_offset[executor_id_];
+  if (++meta_ptr_->read_offset[executor_id_] == CHANNEL_SLOT_NUM) {
+    meta_ptr_->read_offset[executor_id_] = 0;
+  }
+
   if (is_broadcast_) {
-    meta_ptr_->broadcast_flag |= broadcast_executor_flag_;
-    if (meta_ptr_->broadcast_flag != broadcast_checkall_flag_) {
-      meta_ptr_->read_waiting_num--;
+    SetSlotReadFinish(current_read_slot);
+    if (!CheckSlotReadFinish(current_read_slot)) {
       Unlock();
       pthread_rwlock_unlock(&meta_ptr_->rwlock);
       return true;
@@ -179,22 +187,9 @@ bool IpcProcessChannel::ReadAndUnlock() {
 
   meta_ptr_->used_slot_num--;
 
-  // Reset broadcast flag if needed.
-  if (is_broadcast_) {
-    meta_ptr_->broadcast_flag = 0;
-  }
-
-  // advance read offset.
-  if (++meta_ptr_->read_offset == CHANNEL_SLOT_NUM) {
-    meta_ptr_->read_offset = 0;
-  }
-
   // Notify writer.
-  if (meta_ptr_->write_waiting_num > 0) {
-    pthread_cond_signal(&meta_ptr_->write_cond);
-  }
+  pthread_cond_signal(&meta_ptr_->write_cond);
 
-  meta_ptr_->read_waiting_num--;
   Unlock();
   pthread_rwlock_unlock(&meta_ptr_->rwlock);
   return true;
@@ -202,7 +197,7 @@ bool IpcProcessChannel::ReadAndUnlock() {
 
 void* IpcProcessChannel::GetWritePtr() { return data_ptr_ + (meta_ptr_->write_offset * CHANNEL_DATA_SIZE); }
 
-void* IpcProcessChannel::GetReadPtr() { return data_ptr_ + (meta_ptr_->read_offset * CHANNEL_DATA_SIZE); }
+void* IpcProcessChannel::GetReadPtr() { return data_ptr_ + (meta_ptr_->read_offset[executor_id_] * CHANNEL_DATA_SIZE); }
 
 void IpcProcessChannel::Stop() {
   // Wake up all blocking waiting.

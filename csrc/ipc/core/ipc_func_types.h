@@ -11,6 +11,7 @@
 #define SHARED_MEMORY_NAME "/ksana_llm_shm"
 
 #define CHANNEL_SLOT_NUM (2)
+#define MAX_EXECUTOR_NUM (8)
 #define CHANNEL_META_SIZE (1024 * 1024)
 // NOTE(jinxcwu) 多模态embedding数据比较大，设置成256M
 #define CHANNEL_DATA_SIZE (1024 * 1024 * 256)
