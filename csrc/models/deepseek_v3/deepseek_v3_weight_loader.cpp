@@ -6,6 +6,7 @@
 
 #include <regex>
 
+#include "configure/json_config_utils.h"
 #include "kernels/trans_layout.h"
 #include "model_loader/model_loader_utils.h"
 #include "utils/logger.h"
@@ -164,16 +165,20 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
   size_t expert_node_rank = expert_parallel_config.expert_node_rank;
   size_t global_expert_para_size = expert_parallel_config.expert_world_size * expert_parallel_config.expert_para_size;
   size_t num_experts_per_rank = DivRoundUp(num_experts, global_expert_para_size);
+
   // init expert map
-  std::vector<int> expert_map(num_experts, -1);
   size_t rank_expert_offset = expert_node_rank * expert_parallel_config.expert_para_size * num_experts_per_rank;
   size_t expert_offset =
       (global_expert_para_size > 1) ? ((dev_rank % deepseek_v3_config->expert_para_size) * num_experts_per_rank) : 0;
   size_t expert_start_id = rank_expert_offset + expert_offset;
   size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
-  for (size_t i = expert_start_id; i < expert_end_id; ++i) {
-    expert_map[i] = static_cast<int>(i - expert_start_id);
+  size_t num_layers = deepseek_v3_config->num_layer;
+  if (pipeline_config_.lower_nextn_layer_idx >= num_layers) {
+    num_layers += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
   }
+  std::vector<std::vector<int>> expert_map(num_layers, std::vector<int>(num_experts, -1));
+  InitExpertMap(num_experts, expert_start_id, expert_end_id, dev_rank, expert_map, device_model_weights);
+
   KLLM_LOG_INFO << fmt::format("expert_world_size = {}, expert_para_size = {}, global_expert_para_size = {}",
                                expert_parallel_config.expert_world_size, expert_parallel_config.expert_para_size,
                                global_expert_para_size);
@@ -235,7 +240,7 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
       if (layer_idx < 0 || expert_idx < 0) {
         continue;
       }
-      int expert_idx_ = expert_map[expert_idx];
+      int expert_idx_ = expert_map[layer_idx][expert_idx];
       if (expert_idx_ < 0) {
         // Skip load weight when the expert_id will be not used in current rank.
         continue;
@@ -621,7 +626,8 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
 
   // Load gptq weights here
   if (deepseek_v3_config->ContainGptqWeights()) {
-    weight_impl_->LoadInt4QuantWeight(host_gptq_weights, dev_rank, device_model_weights, deepseek_v3_config);
+    weight_impl_->LoadInt4QuantWeight(host_gptq_weights, dev_rank, device_model_weights, deepseek_v3_config,
+                                      expert_map);
   }
 
   return Status();
@@ -645,4 +651,74 @@ Status DeepSeekV3WeightLoader::InitWeightLoaderImpl(std::shared_ptr<DeepSeekV3Co
   }
   return Status();
 }
+
+Status DeepSeekV3WeightLoader::InitExpertMap(const size_t& num_experts, const size_t& expert_start_id,
+                                             const size_t& expert_end_id, int dev_rank,
+                                             std::vector<std::vector<int>>& expert_map,
+                                             std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // Load EPLB mapping configuration from JSON file
+  std::unordered_map<int, std::vector<int>> eplb_map;
+  if (runtime_config_.enable_load_eplb_config) {
+    nlohmann::json json_config = ReadJsonFromFile(runtime_config_.eplb_config_path);
+    if (json_config.empty()) {
+      KLLM_LOG_ERROR << fmt::format("Failed to load EPLB config file: {}. File not found or empty.",
+                                    runtime_config_.eplb_config_path);
+    } else {
+      for (auto& [key, value] : json_config.items()) {
+        if (key.substr(0, 6) == "layer_" && value.is_array()) {
+          int layer_idx = std::stoi(key.substr(6));  // 提取layer_后面的数字
+          std::vector<int> eplb_data = value.get<std::vector<int>>();
+          if (eplb_data.size() != num_experts) {
+            KLLM_LOG_ERROR << fmt::format(
+                "EPLB config file {} load failed in {}: wrong expert nums {} vs {}(actual model expert nums)",
+                runtime_config_.eplb_config_path, key, eplb_data.size(), num_experts);
+          } else {
+            eplb_map[layer_idx] = eplb_data;
+          }
+        }
+      }
+      KLLM_LOG_INFO << fmt::format("Successed to load EPLB map from {}.", runtime_config_.eplb_config_path);
+    }
+  }
+
+  int layer_num = static_cast<int>(expert_map.size());
+  if (!eplb_map.empty()) {
+    // 摊平 expert_map 到一维，以拷贝到 Device 空间
+    std::vector<int> full_expert_map(static_cast<size_t>(layer_num) * num_experts);
+    for (int layer_idx = 0; layer_idx < layer_num; layer_idx++) {
+      for (size_t i = 0; i < num_experts; ++i) {
+        if (eplb_map.find(layer_idx) != eplb_map.end()) {
+          if (i >= expert_start_id && i < expert_end_id) {
+            expert_map[layer_idx][eplb_map[layer_idx][i]] = static_cast<int>(i - expert_start_id);
+          }
+          full_expert_map[layer_idx * num_experts + eplb_map[layer_idx][i]] = static_cast<int>(i);
+        } else {
+          if (i >= expert_start_id && i < expert_end_id) {
+            expert_map[layer_idx][i] = static_cast<int>(i - expert_start_id);
+          }
+          full_expert_map[layer_idx * num_experts + i] = static_cast<int>(i);
+        }
+      }
+    }
+    std::string expert_map_name = "expert_map";
+    Tensor dev_tensor =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<size_t>(layer_num), num_experts}, nullptr,
+               &(context_->device->GetMemoryManageStream()));
+    MemcpyAsync(dev_tensor.GetPtr<void>(), full_expert_map.data(), full_expert_map.size() * sizeof(int),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    device_model_weights[expert_map_name] = dev_tensor;
+  } else {
+    // Without eplb map
+    for (int layer_idx = 0; layer_idx < layer_num; layer_idx++) {
+      for (size_t i = expert_start_id; i < expert_end_id; ++i) {
+        expert_map[layer_idx][i] = static_cast<int>(i - expert_start_id);
+      }
+    }
+    Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {0}, nullptr,
+                               &(context_->device->GetMemoryManageStream()), false, "expert_map");
+    device_model_weights["expert_map"] = dev_tensor;
+  }
+  return Status();
+}
+
 }  // namespace ksana_llm

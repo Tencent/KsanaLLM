@@ -31,6 +31,7 @@ Status CutlassMoeLayer::InitT(const std::vector<std::any>& parameters, const Run
   int parameter_index = 0;
   moe_scale_norm_mode_ = std::any_cast<const MoeScaleNormMode>(parameters[parameter_index++]);
   max_token_num_ = std::any_cast<const size_t>(parameters[parameter_index++]);
+  layer_idx_ = std::any_cast<int>(parameters[parameter_index++]);
   expert_num_per_node_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   expert_hidden_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   expert_inter_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
@@ -82,8 +83,15 @@ Status CutlassMoeLayer::InitT(const std::vector<std::any>& parameters, const Run
       1, 0, global_expert_para_size_, global_expert_para_rank_, 1, 0, expert_topk_);
   cutlass_moe_wrapper_->Init<T>();
 
-  // 初始化DeepEP的EP ExpertMap逆映射
-  if (using_deepep_) {
+  // EPLB data dump is off by default; when enabled, use the path from runtime_config
+  enable_dump_eplb_data_ = runtime_config.enable_dump_eplb_data;
+  if (enable_dump_eplb_data_) {
+    eplb_dump_path_ = runtime_config.dump_eplb_path;
+  }
+
+  // When EPLB acceleration is enabled or using deepep, initialize the expert_map_.
+  enable_load_eplb_config_ = runtime_config.enable_load_eplb_config;
+  if (enable_load_eplb_config_ || using_deepep_) {
     size_t total_expert_num = expert_num_per_node_ * global_expert_para_size_;
     expert_map_ = std::make_shared<llm_kernels::nvidia::moe::ExpertMap>(global_expert_para_size_,
                                                                         global_expert_para_rank_, total_expert_num);
@@ -305,8 +313,8 @@ Status CutlassMoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tens
   grouped_topk_input_tensors.push_back(input_tensors[1]);
 
   // 输入: e_bias (直接传递，让 GroupedTopkLayer 内部判断是否使用)
-  if (input_tensors.size() > 4) {
-    grouped_topk_input_tensors.push_back(input_tensors[4]);
+  if (input_tensors.size() > 5) {
+    grouped_topk_input_tensors.push_back(input_tensors[5]);
   }
 
   // 输出: topk_weights_ptr
@@ -322,6 +330,18 @@ Status CutlassMoeLayer::ExecuteGroupedTopk(const std::vector<Tensor>& input_tens
   if (!status.OK()) {
     KLLM_LOG_ERROR << fmt::format("ExecuteGroupedTopk ERROR: failed to forward grouped_topk_layer");
     return status;
+  }
+
+  if (enable_dump_eplb_data_) {
+    DumpEplbData(topk_ids_tensor);
+  }
+
+  if (enable_load_eplb_config_ && input_tensors[4].shape[0] > layer_idx_) {
+    size_t num_experts = input_tensors[4].shape[1];
+    void* layer_expert_ptr = input_tensors[4].GetPtr<void>() + layer_idx_ * num_experts * sizeof(int);
+    expert_map_->InvokeExpertMapInplace(static_cast<int32_t*>(topk_ids_ptr_), num_tokens * expert_topk_,
+                                        reinterpret_cast<int32_t*>(layer_expert_ptr),
+                                        context_->device->GetPrimaryComputeStream().Get());
   }
 
   // TODO(jinxcwu) 支持deepep的量化传输
@@ -349,6 +369,13 @@ Status CutlassMoeLayer::Dispatch(const std::vector<Tensor>& input_tensors, std::
 
 Status CutlassMoeLayer::Combine(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
   return expert_parallel_manager_->Combine(input_tensors, output_tensors, context_->device->GetPrimaryComputeStream());
+}
+
+Status CutlassMoeLayer::DumpEplbData(Tensor& topk_ids) {
+  topk_ids.SaveToNpyFile(
+      fmt::format("{}/layer_{}/topk_ids_{}_{}.npy", eplb_dump_path_, layer_idx_, eplb_dump_step_, rank_));
+  eplb_dump_step_ += 1;
+  return Status();
 }
 
 }  // namespace ksana_llm

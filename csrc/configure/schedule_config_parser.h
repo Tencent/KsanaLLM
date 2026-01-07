@@ -330,6 +330,13 @@ struct RuntimeConfig {
   bool enable_prefix_caching = false;  // Whether enable prefix caching.
   bool enable_flexible_caching = false;
 
+  // EPLB related configurations
+  bool enable_dump_eplb_data = false;  // Whether to dump EPLB topk_ids data
+  std::string dump_eplb_path;          // Path to dump EPLB data, default: ~/.cache/KsanaLLM/EPLB/
+
+  bool enable_load_eplb_config = false;  // Whether to load EPLB config
+  std::string eplb_config_path;          // Path to EPLB json config file
+
   // Backend type of w4afp8 moe
   W4AFP8_MOE_BACKEND w4afp8_moe_backend = W4AFP8_MOE_BACKEND::Default;
 

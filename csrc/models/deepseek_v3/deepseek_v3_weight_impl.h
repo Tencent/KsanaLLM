@@ -60,7 +60,8 @@ class DeepSeekV3WeightImplBase {
 
   virtual Status LoadInt4QuantWeight(std::unordered_map<std::string, Tensor>& host_gptq_weights, int dev_rank,
                                      std::unordered_map<std::string, Tensor>& device_model_weights,
-                                     std::shared_ptr<DeepSeekV3Config>& deepseek_v3_config) = 0;
+                                     std::shared_ptr<DeepSeekV3Config>& deepseek_v3_config,
+                                     std::vector<std::vector<int>>& expert_map) = 0;
 
 #if defined(ENABLE_FP8) && defined(ENABLE_FP8_TORCH)
   virtual Status PostProcessFp8E4m3BlockWiseQuantWeights(std::unordered_map<std::string, Tensor>& device_model_weights,
@@ -114,7 +115,8 @@ class DeepSeekV3WeightImpl : public DeepSeekV3WeightImplBase {
 
   Status LoadInt4QuantWeight(std::unordered_map<std::string, Tensor>& host_gptq_weights, int dev_rank,
                              std::unordered_map<std::string, Tensor>& device_model_weights,
-                             std::shared_ptr<DeepSeekV3Config>& deepseek_v3_config) override;
+                             std::shared_ptr<DeepSeekV3Config>& deepseek_v3_config,
+                             std::vector<std::vector<int>>& expert_map) override;
 
 #if defined(ENABLE_FP8) && defined(ENABLE_FP8_TORCH)
   Status PostProcessFp8E4m3BlockWiseQuantWeights(std::unordered_map<std::string, Tensor>& device_model_weights,

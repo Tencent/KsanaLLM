@@ -105,6 +105,39 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
     runtime_config_.parallel_basic_config.tensor_parallel_size = static_cast<size_t>(device_size);
   }
 
+  // Load EPLB-related environment variable configurations.
+  const char *enable_dump_eplb = std::getenv("ENABLE_DUMP_EPLB");
+  if (enable_dump_eplb) {
+    std::string enable_dump_str(enable_dump_eplb);
+    std::transform(enable_dump_str.begin(), enable_dump_str.end(), enable_dump_str.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    runtime_config_.enable_dump_eplb_data = (enable_dump_str == "true" || enable_dump_str == "1");
+  }
+
+  const char *dump_eplb_path = std::getenv("DUMP_EPLB_PATH");
+  if (dump_eplb_path) {
+    runtime_config_.dump_eplb_path = std::string(dump_eplb_path);
+  } else {
+    // Set default path: ~/.cache/KsanaLLM/EPLB/
+    const char *home_dir = std::getenv("HOME");
+    if (home_dir) {
+      runtime_config_.dump_eplb_path = std::string(home_dir) + "/.cache/KsanaLLM/EPLB/";
+    } else {
+      runtime_config_.dump_eplb_path = ".cache/KsanaLLM/EPLB/";
+    }
+  }
+
+  const char *eplb_config_path = std::getenv("EPLB_CONFIG_PATH");
+  if (eplb_config_path) {
+    runtime_config_.enable_load_eplb_config = true;
+    runtime_config_.eplb_config_path = std::string(eplb_config_path);
+  }
+
+  KLLM_LOG_INFO << "EPLB Configuration - enable_dump_eplb_data: " << runtime_config_.enable_dump_eplb_data
+                << ", dump_eplb_path: " << runtime_config_.dump_eplb_path
+                << ", enable_load_eplb_config: " << runtime_config_.enable_load_eplb_config
+                << ", eplb_config_path: " << runtime_config_.eplb_config_path;
+
   // Parsing w4afp8_moe_backend from env
   const char *w4afp8_moe_backend = std::getenv("W4AFP8_MOE_BACKEND");
   if (w4afp8_moe_backend) {
