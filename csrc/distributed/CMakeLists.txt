@@ -91,3 +91,6 @@ file(GLOB_RECURSE raw_socket_test_SRCS
 message(STATUS "raw_socket_test_SRCS: ${raw_socket_test_SRCS}")
 # cpp_test(distributed_raw_socket_test SRCS ${raw_socket_test_SRCS} DEPS utils runtime LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 
+
+cpp_test(control_channel_test SRCS ${PROJECT_SOURCE_DIR}/csrc/distributed/control_channel_test.cpp  DEPS utils runtime distributed executor LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY}) 
+

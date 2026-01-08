@@ -73,6 +73,10 @@ ControlChannel::~ControlChannel() {
       schedule_output_pool_->Stop();
     }
 
+    if (sampling_output_pool_) {
+      sampling_output_pool_->Stop();
+    }
+
     if (heartbeat_thread_) {
       heartbeat_thread_->join();
     }
@@ -709,7 +713,7 @@ Status ControlChannel::AddNode() {
 std::vector<AllocateLayerRequest> ControlChannel::GenerateLayerDistribution(const size_t num_layer,
                                                                             const size_t num_nextn_predict_layers,
                                                                             const size_t mtp_step_num,
-                                                                            const size_t master_offload_layer_num) {
+                                                                            const size_t sampling_node_offload_layer_num) {
   std::vector<AllocateLayerRequest> layer_distribution(world_size_);
 
   // Fast path for single node case
@@ -726,45 +730,50 @@ std::vector<AllocateLayerRequest> ControlChannel::GenerateLayerDistribution(cons
   int quotient = num_layer / world_size_;
   int remainder = num_layer % world_size_;
 
-  // Calculate how many layers the master node has
-  int master_layers = quotient;  // reminders are assigned to workers
+  // sampling_node is the last node (node_rank == world_size_ - 1)
+  // Calculate how many layers the sampling node has
+  int sampling_node_layers = quotient;  // reminders are assigned to other workers
 
-  // If offloading layers, assert that we're not trying to offload more layers than the master has (minus 1)
-  KLLM_CHECK_WITH_INFO(master_offload_layer_num < static_cast<size_t>(master_layers),
-                       "Cannot offload more layers than the master node has (minus 1)");
+  // If offloading layers, assert that we're not trying to offload more layers than the sampling node has (minus 1)
+  KLLM_CHECK_WITH_INFO(sampling_node_offload_layer_num < static_cast<size_t>(sampling_node_layers),
+                       "Cannot offload more layers than the sampling node has (minus 1)");
 
-  // Set master node's range (with or without offloading)
-  master_layers = master_layers - static_cast<int>(master_offload_layer_num);
-  layer_distribution[0].lower_layer_idx = 0;
-  layer_distribution[0].upper_layer_idx = master_layers - 1;
+  // Adjust sampling node layers with offloading
+  sampling_node_layers = sampling_node_layers - static_cast<int>(sampling_node_offload_layer_num);
 
-  // Distribute layers to worker nodes
-  int current_upper_layer = master_layers - 1;
+  // Recompute layer distribution for nodes before sampling node
+  const size_t nodes_before_sampling = world_size_ - 1;
+  int num_layer_for_others = num_layer - sampling_node_layers;
+  int quotient_others = num_layer_for_others / nodes_before_sampling;
+  int remainder_others = num_layer_for_others % nodes_before_sampling;
 
-  // Recompute layer distribution for remaining nodes
-  const size_t remaining_worker_nodes = world_size_ - 1;
-  int num_layer_left = num_layer - master_layers;
-  quotient = num_layer_left / remaining_worker_nodes;
-  remainder = num_layer_left % remaining_worker_nodes;
+  int current_upper_layer = -1;
 
-  for (size_t node_rank = 1; node_rank < world_size_; ++node_rank) {
+  // Distribute layers to nodes before sampling node (node_rank 0 to world_size_ - 2)
+  for (size_t node_rank = 0; node_rank < world_size_ - 1; ++node_rank) {
     int remainder_pad = 0;
-    if (remainder > 0) {
+    if (remainder_others > 0) {
       remainder_pad++;
-      remainder--;
+      remainder_others--;
     }
 
     const int lower_layer_idx = current_upper_layer + 1;
-    const int upper_layer_idx = lower_layer_idx + quotient - 1 + remainder_pad;
+    const int upper_layer_idx = lower_layer_idx + quotient_others - 1 + remainder_pad;
     current_upper_layer = upper_layer_idx;
 
     layer_distribution[node_rank].lower_layer_idx = lower_layer_idx;
     layer_distribution[node_rank].upper_layer_idx = upper_layer_idx;
-    // only last worker node do nextn predict
-    if (node_rank == world_size_ - 1 && num_nextn_predict_layers != 0 && mtp_step_num > 0) {
-      layer_distribution[node_rank].lower_nextn_layer_idx = num_layer;
-      layer_distribution[node_rank].upper_nextn_layer_idx = num_layer + num_nextn_predict_layers - 1;
-    }
+  }
+
+  // Set sampling node's range (last node: node_rank == world_size_ - 1)
+  const size_t sampling_node_rank = world_size_ - 1;
+  layer_distribution[sampling_node_rank].lower_layer_idx = current_upper_layer + 1;
+  layer_distribution[sampling_node_rank].upper_layer_idx = current_upper_layer + sampling_node_layers;
+
+  // only sampling node (last worker node) do nextn predict
+  if (num_nextn_predict_layers != 0 && mtp_step_num > 0) {
+    layer_distribution[sampling_node_rank].lower_nextn_layer_idx = num_layer;
+    layer_distribution[sampling_node_rank].upper_nextn_layer_idx = num_layer + num_nextn_predict_layers - 1;
   }
 
   return layer_distribution;
@@ -957,7 +966,7 @@ Status ControlChannel::SynchronizeEPCommunicationConfig(const std::vector<EPComm
 }
 
 Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
-                                             size_t master_offload_layer_num, std::vector<int16_t>& layer_indexes) {
+                                             size_t sampling_node_offload_layer_num, std::vector<int16_t>& layer_indexes) {
   if (node_rank_ != 0) {
     // for worker node, just wait master's result.
     std::unique_lock<std::mutex> lock(mutex_);
@@ -973,7 +982,7 @@ Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_n
 
   // Generate layer distribution for all nodes
   const auto layer_distribution =
-      GenerateLayerDistribution(layer_nums[0], layer_nums[1], mtp_step_num, master_offload_layer_num);
+      GenerateLayerDistribution(layer_nums[0], layer_nums[1], mtp_step_num, sampling_node_offload_layer_num);
 
   node_layer_indexes_.assign(4, -1);
   node_layer_indexes_[0] = layer_distribution[0].lower_layer_idx;

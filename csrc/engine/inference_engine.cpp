@@ -81,16 +81,16 @@ Status InferenceEngine::Initialize() {
   }
 
   if (!context_->global->IsStandalone()) {
-    const char *master_offload_layer_num_env = std::getenv("MASTER_OFFLOAD_LAYER_NUM");
-    size_t master_offload_layer_num = master_offload_layer_num_env ? std::stoi(master_offload_layer_num_env) : 0;
+    const char *sampling_node_offload_layer_num_env = std::getenv("SAMPLING_NODE_OFFLOAD_LAYER_NUM");
+    size_t sampling_node_offload_layer_num = sampling_node_offload_layer_num_env ? std::stoi(sampling_node_offload_layer_num_env) : 0;
 
     std::vector<int16_t> layer_nums = {static_cast<int16_t>(model_config.num_layer),
                                        static_cast<int16_t>(model_config.num_nextn_predict_layers)};
 
-    KLLM_LOG_INFO << "Start to synchronize node layers, master_offload_layer_num:" << master_offload_layer_num;
+    KLLM_LOG_INFO << "Start to synchronize node layers, sampling_node_offload_layer_num:" << sampling_node_offload_layer_num;
     std::vector<int16_t> layer_indexes;
     distributed_control_coordinator_->SynchronizeNodeLayers(layer_nums, runtime_config.mtp_step_num,
-                                                            master_offload_layer_num, layer_indexes);
+                                                            sampling_node_offload_layer_num, layer_indexes);
     pipeline_config.lower_layer_idx = layer_indexes[0];
     pipeline_config.upper_layer_idx = layer_indexes[1];
     pipeline_config.lower_nextn_layer_idx = layer_indexes[2];

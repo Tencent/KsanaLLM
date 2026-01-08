@@ -206,7 +206,7 @@ std::string KvCaches2Str(const std::vector<std::vector<int>>& kv_cache_blocks) {
 class FixPrefixBatchScheduler : public BatchSchedulerInterface {
  public:
   FixPrefixBatchScheduler(BatchSchedulerEnvironmentSimulator* env_simulator, int prefix_token_num, int tp_num)
-      : env_simulator_(env_simulator), prefix_token_num_(prefix_token_num), tp_num_(tp_num) {
+      : env_simulator_(env_simulator), prefix_token_num_(prefix_token_num), tp_num_(tp_num), schedule_id_(0) {
     block_token_num_ = env_simulator_->GetBlockManagerConfig().device_allocator_config.block_token_num;
     KLLM_CHECK_WITH_INFO(
         prefix_token_num % block_token_num_ == 0,
@@ -326,6 +326,7 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
 
     std::shared_ptr<ScheduleOutputGroup> schedule_output_group = std::make_shared<ScheduleOutputGroup>();
     schedule_output_group->outputs[0] = schedule_output;
+    schedule_output_group->schedule_id = schedule_id_++;
     return schedule_output_group;
   }
 
@@ -430,6 +431,7 @@ class FixPrefixBatchScheduler : public BatchSchedulerInterface {
   int prefix_token_num_;
   int tp_num_;
   int block_token_num_;
+  size_t schedule_id_;
 
   int step_ = 0;
   std::vector<std::shared_ptr<InferRequest>> waiting_reqs;

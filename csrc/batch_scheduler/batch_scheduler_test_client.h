@@ -5,6 +5,7 @@
 
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "batch_scheduler/schedule_processor.h"
 #include "batch_scheduler/batch_scheduler_interface.h"
@@ -276,12 +277,19 @@ class ParallelTester {
     // Wait for request enqueue
     std::this_thread::sleep_for(std::chrono::microseconds(1));
     // schedule and generate tokens
+    std::unordered_set<size_t> seen_schedule_ids;
     while (true) {
       std::shared_ptr<ScheduleResult> schedule_result = schedule_processor_->GetNextScheduleResult();
       if (!schedule_result) {
         // Only happen during stopping
         break;
       }
+
+      // Check that schedule_id is always unique (never repeated)
+      size_t current_schedule_id = schedule_result->schedule_output->schedule_id;
+      EXPECT_EQ(seen_schedule_ids.find(current_schedule_id), seen_schedule_ids.end())
+          << "Duplicate schedule_id detected: " << current_schedule_id;
+      seen_schedule_ids.insert(current_schedule_id);
 
       auto& scheduled_reqs = schedule_result->schedule_output->running_reqs;
       for (auto hook : hooks) {

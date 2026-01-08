@@ -69,11 +69,11 @@ class ControlChannel {
                                           std::vector<EPCommunicationConfig>& aggregated_configs);
 
   // Synchronize model layers for every node.
-  // If master_offload_layer_num > 0, offload that many layers from master node to other nodes evenly
+  // If sampling_node_offload_layer_num > 0, offload that many layers from sampling node (node_rank == world_size - 1) to other nodes evenly
   // input:  [num_layer, num_nextn_predict_layers]
   // output: [lower_layer_idx, upper_layer_idx, lower_nextn_layer_idx, upper_nextn_layer_idx]
   Status SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
-                               size_t master_offload_layer_num, std::vector<int16_t>& layer_indexes);
+                               size_t sampling_node_offload_layer_num, std::vector<int16_t>& layer_indexes);
 
   // Synchronize block num.
   // input:  [device_block_num, host_block_num]
@@ -153,11 +153,11 @@ class ControlChannel {
   virtual Status ProcessExpertParallelRequest(NodeInfo* node_info, Packet* req_packet) { return Status(); }
 
   // Generate layer distribution for all nodes
-  // If master_offload_layer_num > 0, offload that many layers from master node to other nodes evenly
+  // If sampling_node_offload_layer_num > 0, offload that many layers from sampling node (node_rank == world_size - 1) to other nodes evenly
   std::vector<AllocateLayerRequest> GenerateLayerDistribution(const size_t num_layer,
                                                               const size_t num_nextn_predict_layers,
                                                               const size_t mtp_step_num,
-                                                              const size_t master_offload_layer_num);
+                                                              const size_t sampling_node_offload_layer_num);
 
  private:
   std::shared_ptr<RawSocket> raw_socket_ = nullptr;
