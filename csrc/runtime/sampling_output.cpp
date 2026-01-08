@@ -39,6 +39,29 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
     }
   }
 
+  // target_logprobs
+  size_t target_logprobs_size = 0;
+  for (const auto& sampling_req : sampling_output->sampling_reqs) {
+      if (!sampling_req.logprobs->empty()) {
+        ++target_logprobs_size;
+      }
+    }
+  SerializePod<size_t>(target_logprobs_size, ptr, *bytes);
+  for (const auto& [req_id, req_logprobs] : sampling_output->target_logprobs) {
+    if (!req_logprobs.empty()) {
+      SerializePod<int64_t>(req_id, ptr, *bytes);
+      // Serialize std::vector<std::vector<std::pair<int, float>>>
+      SerializePod<size_t>(req_logprobs.size(), ptr, *bytes);
+      for (const auto& topk_logprobs : req_logprobs) {
+        SerializePod<size_t>(topk_logprobs.size(), ptr, *bytes);
+        for (const auto& [token_id, logprob] : topk_logprobs) {
+          SerializePod<int>(token_id, ptr, *bytes);
+          SerializePod<float>(logprob, ptr, *bytes);
+        }
+      }
+    }
+  }
+
   return Status();
 }
 
@@ -69,6 +92,27 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
       response.emplace(std::move(target), std::move(response_tensor));
     }
     sampling_output->target_responses.emplace(req_id, std::move(response));
+  }
+
+  // target_logprobs
+  sampling_output->target_logprobs.clear();
+  const size_t target_logprobs_size = DeserializePod<size_t>(ptr, offset);
+  for (size_t i = 0; i < target_logprobs_size; i++) {
+    const int64_t req_id = DeserializePod<int64_t>(ptr, offset);
+    const size_t req_logprobs_size = DeserializePod<size_t>(ptr, offset);
+    std::vector<std::vector<std::pair<int, float>>> req_logprobs;
+    // Deserialize std::vector<std::vector<std::pair<int, float>>>
+    for (size_t j = 0; j < req_logprobs_size; j++) {
+      const size_t topk_logprobs_size = DeserializePod<size_t>(ptr, offset);
+      std::vector<std::pair<int, float>> topk_logprobs;
+      for (size_t k = 0; k < topk_logprobs_size; k++) {
+        const int token_id = DeserializePod<int>(ptr, offset);
+        const float logprob = DeserializePod<float>(ptr, offset);
+        topk_logprobs.emplace_back(token_id, logprob);
+      }
+      req_logprobs.emplace_back(std::move(topk_logprobs));
+    }
+    sampling_output->target_logprobs.emplace(req_id, std::move(req_logprobs));
   }
 
   return Status();

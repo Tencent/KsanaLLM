@@ -210,7 +210,7 @@ Status ModelRunner::HandlePostprocess() {
       auto& result = generation_results[req->req_id];
       result.generated_tokens = req->generated_tokens;
       result.accepted_tokens = req->accepted_tokens;
-
+      sampling_output->target_logprobs[req->req_id] = req->logprobs;
       // Check if request is finished (has structured generator and is terminated)
       if (req->structured_generator && req->structured_generator->IsTerminated()) {
         finished_req_ids.push_back(req->req_id);

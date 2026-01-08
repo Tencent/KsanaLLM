@@ -417,6 +417,16 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   }
   sampling_output->target_responses.clear();
 
+  // update logprobs of request target
+  for (auto& result_it : sampling_output->target_logprobs) {
+    auto req_it = schedule_result->running_reqs.find(result_it.first);
+    if (req_it != schedule_result->running_reqs.end()) {
+      auto req = req_it->second;
+      req->logprobs.insert(req->logprobs.end(), result_it.second.begin(), result_it.second.end());
+    }
+  }
+  sampling_output->target_logprobs.clear();
+
   // 收集需要通过transfer_engine发送token的请求
   std::vector<std::tuple<std::string, int, std::vector<int>>> reqs_transfer_tokens;
 

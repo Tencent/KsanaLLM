@@ -59,6 +59,9 @@ class SamplingOutput {
   // The sampling result.
   std::unordered_map<int64_t, std::vector<int>> sampling_result;
 
+  // The samling top logprobs.
+  std::unordered_map<int64_t, std::vector<std::vector<std::pair<int, float>>>> target_logprobs;
+
   // The target responses.
   std::unordered_map<int64_t, std::unordered_map<std::string, PythonTensor>> target_responses;
 };

@@ -244,6 +244,9 @@ void Sampler::CopyProbsOutputToRequests(std::vector<SamplingRequest>& sampling_r
 
 Status Sampler::SamplingAndCalcLogprobs(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
                                         SamplingDeviceParameter& sampling_device_parameter, Stream& stream) {
+  if (rank_ != 0) {
+    return Status();
+  }
   for (auto& sampling_req : sampling_reqs) {
     if (sampling_req.enable_mtp_sampler) {
       // Do not calculate output token logprobs when sample req is mtp req.
