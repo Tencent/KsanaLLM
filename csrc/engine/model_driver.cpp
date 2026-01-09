@@ -418,7 +418,7 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   sampling_output->target_responses.clear();
 
   // update logprobs of request target
-  for (auto& result_it : sampling_output->target_logprobs) {
+  for (const auto& result_it : sampling_output->target_logprobs) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
     if (req_it != schedule_result->running_reqs.end()) {
       auto req = req_it->second;

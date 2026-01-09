@@ -132,7 +132,6 @@ inline std::vector<std::filesystem::path> getJitIncludeDirs() {
       includeDirs.push_back(dir_path);
     } else {
       std::filesystem::path dir_path(env_path_str);
-      dir_path = dir_path / detail_path;
       includeDirs.push_back(dir_path);
     }
   }
