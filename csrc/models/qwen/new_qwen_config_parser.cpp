@@ -8,6 +8,7 @@
 
 #include "configure/json_config_utils.h"
 #include "models/qwen/new_qwen_config.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -50,10 +51,8 @@ Status NewQwenConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   }
 
   // parse quantization config
-  // NOTE(jinxcwu): The last two parameters (yaml_weight_quant_method, yaml_gptq_backend) should be
-  // obtained from Environment, but they are not used in the current implementation of ParseQuantConfig.
-  // Passing empty strings to avoid Singleton<Environment> dependency.
-  ParseQuantConfig(config_json, new_qwen_model_config, "", "");
+  auto env  = Singleton<Environment>::GetInstance();
+  ParseQuantConfig(config_json, new_qwen_model_config, env->GetYamlWeightQuantMethod(), env->GetYamlGptqBackend());
   return Status();
 }
 
@@ -73,17 +72,42 @@ Status NewQwenConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
                                              std::shared_ptr<NewQwenConfig> new_qwen_config,
                                              const std::string &yaml_weight_quant_method,
                                              const std::string &yaml_gptq_backend) {
+  // Handle quantization config from config.json
   new_qwen_config->is_quant = config_json.contains("quantization_config");
   if (new_qwen_config->is_quant) {
     std::string quant_method = config_json["quantization_config"].at("quant_method");
     if (quant_method == "modelopt") {
       ParseModelOptQuantConfig(config_json["quantization_config"], new_qwen_config, new_qwen_config->quant_config);
+    } else if (quant_method == "fp8") {
+      // Handle static FP8 quantization from checkpoint
+      new_qwen_config->quant_config.method = QUANT_FP8_E4M3;
+      new_qwen_config->quant_config.is_checkpoint_fp8_serialized = true;
+      new_qwen_config->quant_config.is_activation_scheme_static =
+          config_json["quantization_config"].value("activation_scheme", "") == "static";
+      KLLM_LOG_INFO << fmt::format(
+          "using static fp8 quant model, is_checkpoint_fp8_serialized: {}, is_activation_scheme_static: {}",
+          new_qwen_config->quant_config.is_checkpoint_fp8_serialized,
+          new_qwen_config->quant_config.is_activation_scheme_static);
     } else {
       // TODO(jinxcwu) 支持所有量化类型后，需要修改回 KLLM_THROW
       KLLM_LOG_ERROR << fmt::format("Not support quant method: {}", quant_method);
     }
+  } else if (yaml_weight_quant_method != "auto" && !yaml_weight_quant_method.empty()) {
+    // Handle dynamic FP8 quantization from YAML config
+    if (yaml_weight_quant_method == "fp8_e4m3") {
+      new_qwen_config->is_quant = true;
+      new_qwen_config->quant_config.method = QUANT_FP8_E4M3;
+      new_qwen_config->quant_config.is_checkpoint_fp8_serialized = false;
+      new_qwen_config->quant_config.is_activation_scheme_static = false;
+      KLLM_LOG_INFO << fmt::format(
+          "using dynamic fp8 quant model, quant method: {}, is_checkpoint_fp8_serialized: {}, "
+          "is_activation_scheme_static: {}",
+          yaml_weight_quant_method, new_qwen_config->quant_config.is_checkpoint_fp8_serialized,
+          new_qwen_config->quant_config.is_activation_scheme_static);
+    } else {
+      KLLM_LOG_ERROR << fmt::format("Not support yaml quant_method: {}", yaml_weight_quant_method);
+    }
   }
   return Status();
 }
-
 }  // namespace ksana_llm

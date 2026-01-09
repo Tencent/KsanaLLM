@@ -36,7 +36,15 @@ NewQwenWeightLoader::NewQwenWeightLoader(std::shared_ptr<BaseModelConfig> model_
   env->GetPipelineConfig(pipeline_config_);
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
-  weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
+
+  // Initialize WeightMethod with QuantConfig for FP8 support
+  std::shared_ptr<NewQwenConfig> new_qwen_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config);
+  if (new_qwen_config && new_qwen_config->is_quant &&
+      new_qwen_config->quant_config.method == QUANT_FP8_E4M3) {
+    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, new_qwen_config->quant_config);
+  } else {
+    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
+  }
 }
 
 NewQwenWeightLoader::~NewQwenWeightLoader() {}
@@ -98,6 +106,9 @@ Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
 #define REGISTER_W4A8AWQ(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetW4A8AWQMethod().get(), \
                                                         &W4A8AWQMethod::key##_##weight_name)
+#define REGISTER_FP8E4M3(key, weight_name)                                                        \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetFp8E4m3Method().get(), \
+                                                        &Fp8E4m3Method::key##_##weight_name)
 
   if (new_qwen_config->quant_config.method == QUANT_W4A8_AWQ) {
     REGISTER_W4A8AWQ(load, attn_q_k_v_proj);
@@ -108,6 +119,15 @@ Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
     REGISTER_W4A8AWQ(process, attn_o_proj);
     REGISTER_W4A8AWQ(process, mlp_gate_up_proj);
     REGISTER_W4A8AWQ(process, mlp_down_proj);
+  } else if (new_qwen_config->quant_config.method == QUANT_FP8_E4M3) {
+    REGISTER_FP8E4M3(load, attn_q_k_v_proj);
+    REGISTER_FP8E4M3(load, attn_o_proj);
+    REGISTER_FP8E4M3(load, mlp_gate_up_proj);
+    REGISTER_FP8E4M3(load, mlp_down_proj);
+    REGISTER_FP8E4M3(process, attn_qkv_proj);
+    REGISTER_FP8E4M3(process, attn_o_proj);
+    REGISTER_FP8E4M3(process, mlp_gate_up_proj);
+    REGISTER_FP8E4M3(process, mlp_down_proj);
   } else {
     REGISTER_COMMON(load, attn_q_k_v_proj);
     REGISTER_COMMON(load, attn_o_proj);
@@ -128,6 +148,7 @@ Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
 
 #undef REGISTER_COMMON
 #undef REGISTER_W4A8AWQ
+#undef REGISTER_FP8E4M3
 
   return Status();
 }
@@ -221,6 +242,17 @@ Status NewQwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::st
 Status NewQwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                     int dev_rank) {
   auto registry = weight_method_->GetRegistry()["process"];
+
+  auto new_qwen_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config_);
+
+  // Cast weights that need to match config.torch_dtype:
+  // non-quantized, non-scale weights
+  for (auto& [weight_name, dev_tensor] : dev_weights_map) {
+    if (!CheckWeightNameMatched(weight_name, {".weight_scale", ".input_scale"}, MatchMode::PartialMatch)
+        && dev_tensor.dtype != TYPE_FP8_E4M3) {
+      common_weight_loader_->CastDeviceTensorType(dev_tensor, new_qwen_config->weight_data_type, dev_rank);
+    }
+  }
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; layer_idx++) {
     // 1. attn weights

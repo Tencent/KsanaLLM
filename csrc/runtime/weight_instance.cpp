@@ -23,7 +23,6 @@
 #include "models/llama/llama_weight.h"
 #include "models/llama4/llama4_weight.h"
 #include "models/mixtral/mixtral_weight.h"
-#include "models/qwen/qwen_weight.h"
 #include "models/qwen2_moe/qwen2_moe_weight.h"
 #include "models/qwen3_moe/qwen3_moe_weight.h"
 
@@ -32,9 +31,9 @@
 #include "utils/safetensors_file_tensor_loader.h"
 
 #include "models/deepseek_v3/deepseek_v3_config.h"
+#include "models/hunyuan_turbo/hunyuan_turbo_config.h"
 #include "models/llama/llama_model_config.h"
 #include "models/qwen/new_qwen_config.h"
-#include "models/hunyuan_turbo/hunyuan_turbo_config.h"
 
 namespace ksana_llm {
 
@@ -82,8 +81,6 @@ void WeightInstance::CreateWeightInstances() {
     CreateWeightInstance<Qwen3MoeWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("qwen2_moe") != std::string::npos) {
     CreateWeightInstance<Qwen2MoeWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
-  } else if (unified_model_type.find("qwen") != std::string::npos) {
-    CreateWeightInstance<QwenWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("baichuan") != std::string::npos) {
     CreateWeightInstance<BaichuanWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("chatglm") != std::string::npos) {
@@ -359,7 +356,8 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
 
     case ModelArchitecture::ARCH_QWEN: {
       std::shared_ptr<NewQwenConfig> new_qwen_model_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config);
-      if (new_qwen_model_config->is_quant && new_qwen_model_config->quant_config.method == QUANT_W4A8_AWQ) {
+      if (!new_qwen_model_config->is_quant || new_qwen_model_config->quant_config.method == QUANT_W4A8_AWQ ||
+          new_qwen_model_config->quant_config.method == QUANT_FP8_E4M3) {
         return true;
       }
       return false;
