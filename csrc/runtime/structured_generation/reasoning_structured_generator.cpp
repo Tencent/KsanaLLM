@@ -2,7 +2,7 @@
 
 ==============================================================================*/
 
-#include "csrc/runtime/structured_generation/reasoning_structured_generator.h"
+#include "runtime/structured_generation/reasoning_structured_generator.h"
 
 #include <stdexcept>
 

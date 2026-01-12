@@ -117,24 +117,24 @@ TEST_F(IpcFuncSerializationTest, TestMemorySerialization) {
   size_t offset = 0;
 
   // Prepare test data
-  const size_t data_size = 256;
-  uint8_t original_data[data_size];
-  uint8_t deserialized_data[data_size];
+  const size_t kDataSize = 256;
+  uint8_t original_data[kDataSize];
+  uint8_t deserialized_data[kDataSize];
 
   // Fill with sequential data
-  for (size_t i = 0; i < data_size; ++i) {
+  for (size_t i = 0; i < kDataSize; ++i) {
     original_data[i] = static_cast<uint8_t>(i % 256);
   }
 
   // Serialize
-  SerializeMemory(original_data, data_size, buffer, offset);
+  SerializeMemory(original_data, kDataSize, buffer, offset);
 
   // Deserialize
   offset = 0;
   DeserializeMemory(deserialized_data, buffer, offset);
 
   // Verify data consistency
-  EXPECT_EQ(0, std::memcmp(original_data, deserialized_data, data_size));
+  EXPECT_EQ(0, std::memcmp(original_data, deserialized_data, kDataSize));
 }
 
 // Test array serialization/deserialization
@@ -142,23 +142,23 @@ TEST_F(IpcFuncSerializationTest, TestArraySerialization) {
   size_t offset = 0;
 
   // Prepare test array
-  const size_t array_size = 10;
-  int32_t original_array[array_size];
-  int32_t deserialized_array[array_size];
+  const size_t kArraySize = 10;
+  int32_t original_array[kArraySize];
+  int32_t deserialized_array[kArraySize];
 
-  for (size_t i = 0; i < array_size; ++i) {
+  for (size_t i = 0; i < kArraySize; ++i) {
     original_array[i] = static_cast<int32_t>(i * 10);
   }
 
   // Serialize
-  SerializeArray<int32_t>(original_array, array_size, buffer, offset);
+  SerializeArray<int32_t>(original_array, kArraySize, buffer, offset);
 
   // Deserialize
   offset = 0;
   DeserializeArray<int32_t>(deserialized_array, buffer, offset);
 
   // Verify data consistency
-  for (size_t i = 0; i < array_size; ++i) {
+  for (size_t i = 0; i < kArraySize; ++i) {
     EXPECT_EQ(original_array[i], deserialized_array[i]);
   }
 }

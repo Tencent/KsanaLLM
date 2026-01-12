@@ -1,7 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "runtime/zixiao/zixiao_device_context_impl.h"
+#include "device/zixiao/zixiao_device_context_impl.h"
 
 #include <numeric>
 

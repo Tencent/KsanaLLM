@@ -17,7 +17,7 @@ std::unique_ptr<GrammarBackend> GrammarBackend::Create(const VocabInfo& vocab_in
     KLLM_LOG_ERROR << "VocabInfo not initialized";
     return nullptr;
   }
-  
+
   if (ACTIVE_DEVICE_TYPE == DEVICE_TYPE_NVIDIA) {
     return std::make_unique<GrammarBackendNvidia>(vocab_info);
   } else {

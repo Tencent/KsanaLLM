@@ -9,7 +9,6 @@
 
 #include "connector/device_info_manager.h"
 #include "device/device_utils.h"
-#include "transfer/transfer_engine.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {

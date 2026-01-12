@@ -2,11 +2,10 @@
 
 ==============================================================================*/
 
-#include "cache_manager/block_allocator/engine_block_allocator.h"
-
 #include <gtest/gtest.h>
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "cache_manager/block_allocator/engine_block_allocator.h"
 #include "device/device_types.h"
 #include "test.h"
 #include "utils/memory_allocator.h"

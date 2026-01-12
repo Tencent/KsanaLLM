@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-#include "csrc/runtime/structured_generation/structured_generator_interface.h"
+#include "runtime/structured_generation/structured_generator_interface.h"
 
 namespace ksana_llm {
 

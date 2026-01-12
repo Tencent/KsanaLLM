@@ -309,8 +309,8 @@ class TestWeight : public BaseWeight {
     }
     DataType weight_type = GetKsanaDataType<T>();
     for (auto& [tensor_name, shape] : add_tensor_map) {
-      weights_map_[tensor_name] = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, shape, 
-                                         nullptr, &(context_->device->GetMemoryManageStream()));
+      weights_map_[tensor_name] = Tensor(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, shape, nullptr,
+                                         &(context_->device->GetMemoryManageStream()));
       Tensor& tensor = weights_map_.at(tensor_name);
       std::vector<float> input_data(tensor.GetElementNumber());
       for (size_t i = 0; i < input_data.size(); i++) {

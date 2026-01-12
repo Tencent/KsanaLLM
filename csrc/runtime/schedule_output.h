@@ -99,7 +99,7 @@ struct ScheduleOutput {
   // Structured generator configs for creating generators on Executor side
   // Only transmitted on first inference or after preemption recovery
   std::unordered_map<int64_t, StructuredGeneratorConfig> structured_generator_configs;
-  
+
   // Request IDs that need to create generators on Executor side
   std::unordered_set<int64_t> need_create_generator_req_ids;
 };

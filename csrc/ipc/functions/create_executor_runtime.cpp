@@ -32,7 +32,7 @@ Status CreateExecutorRuntimeRequest::Serialize(void* ptr, size_t* bytes) const {
     SerializePod<bool>(vocab_info.add_prefix_space, ptr, *bytes);
     SerializePod<int>(vocab_info.think_end_token_id, ptr, *bytes);
   }
-  
+
   return Status();
 }
 
@@ -57,7 +57,7 @@ Status CreateExecutorRuntimeRequest::Deserialize(const void* ptr) {
     vocab_info.add_prefix_space = DeserializePod<bool>(ptr, offset);
     vocab_info.think_end_token_id = DeserializePod<int>(ptr, offset);
   }
-  
+
   return Status();
 }
 
@@ -77,12 +77,9 @@ void CreateExecutorRuntimeCallable::SetExecutorRuntime(std::shared_ptr<ExecutorR
   executor_runtime_ = executor_runtime;
 }
 
-void CreateExecutorRuntimeCallable::SetEnvironment(std::shared_ptr<Environment> env) {
-  env_ = env;
-}
+void CreateExecutorRuntimeCallable::SetEnvironment(std::shared_ptr<Environment> env) { env_ = env; }
 
-Status CreateExecutorRuntimeCallable::Call(const IpcRequest* request, IpcResponse* response,
-                                                    IpcContext* context) {
+Status CreateExecutorRuntimeCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   // Get vocab info from request and set to Environment
   const CreateExecutorRuntimeRequest* req = reinterpret_cast<const CreateExecutorRuntimeRequest*>(request);
   if (req->vocab_info.initialized && env_) {
@@ -96,8 +93,7 @@ Status CreateExecutorRuntimeCallable::Call(const IpcRequest* request, IpcRespons
 }
 
 Status CreateExecutorRuntimeCallback::Call(const IpcResponse* response, IpcContext* context) {
-  const CreateExecutorRuntimeResponse* rsp =
-      reinterpret_cast<const CreateExecutorRuntimeResponse*>(response);
+  const CreateExecutorRuntimeResponse* rsp = reinterpret_cast<const CreateExecutorRuntimeResponse*>(response);
   if (!rsp->result_status.OK()) {
     KLLM_LOG_ERROR << "Create executor runtime error: " << rsp->result_status.GetMessage();
     create_status = rsp->result_status;

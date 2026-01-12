@@ -782,9 +782,8 @@ TEST_F(LayerTest, MarlinMatMulLayerTest) {
 
   // 权重预处理
   std::vector<int64_t> repack_shape = GetMarlinGptqRepackMeta(max_k, max_n, bits);
-  Tensor weightPrePack =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-             {static_cast<unsigned long>(repack_shape[0]), static_cast<unsigned long>(repack_shape[1])});
+  Tensor weightPrePack = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                {static_cast<uint64_t>(repack_shape[0]), static_cast<uint64_t>(repack_shape[1])});
   InvokeMarlinGptqRepack(weight.GetPtr<void>(), nullptr, weightPrePack.GetPtr<void>(), 1, max_k, max_n, bits, false,
                          kDeviceRank, context_->device->GetPrimaryComputeStream().Get());
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -1133,7 +1132,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   // initialize input and weight tensor
   std::vector<Tensor> inputs(4);
   inputs[0] =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<uint64_t>(num_tokens), expert_hidden_size});
   inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {expert_num, expert_num});
   inputs[2] =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP8_E4M3, {expert_num, expert_inter_size * 2, expert_hidden_size});
@@ -1176,7 +1175,7 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   // initialize output tensor
   std::vector<Tensor> outputs(1);
   outputs[0] =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<uint64_t>(num_tokens), expert_hidden_size});
 
   // run moe_layer
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
@@ -1254,8 +1253,8 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
   // initialize input and weight tensor
   std::vector<Tensor> inputs(4);
   inputs[0] =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
-  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_num});
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<uint64_t>(num_tokens), expert_hidden_size});
+  inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<uint64_t>(num_tokens), expert_num});
   inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
                      {expert_num, expert_hidden_size / 16, 2 * expert_inter_size * (num_bits / 2)});
   inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
@@ -1291,7 +1290,7 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
   // initialize output tensor
   std::vector<Tensor> outputs(1);
   outputs[0] =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<unsigned long>(num_tokens), expert_hidden_size});
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {static_cast<uint64_t>(num_tokens), expert_hidden_size});
 
   // run moe_layer
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
@@ -1310,7 +1309,7 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
                                           {std::vector<int64_t>(outputs[0].shape.begin(), outputs[0].shape.end())},
                                           options.dtype(GetTorchTypeFromDataType(outputs[0].dtype)))
                              .cpu()
-                             .view({static_cast<long>(outputs[0].shape[0] * outputs[0].shape[1] / 16), 2, 8})
+                             .view({static_cast<int64_t>(outputs[0].shape[0] * outputs[0].shape[1] / 16), 2, 8})
                              .permute({1, 0, 2});
   EXPECT_TRUE(torch::all(torch::eq(tensor[0], 10.984)).item<bool>());
   EXPECT_TRUE(torch::all(torch::eq(tensor[1], 14.1)).item<bool>());
@@ -1698,12 +1697,12 @@ TEST_F(LayerTest, MoeLayerTest) {
     torch::Tensor w2_scales = torch::stack(all_w2_scales).to(torch::kBFloat16).view(GetTorchDataType<dtype>());
     auto w2_s_shape = w2_scales.sizes();
     torch::Tensor w2_scales_interleaved =
-        w2_scales.reshape({w2_s_shape[0], w2_s_shape[1], static_cast<long>(w2_s_shape[2] / interleave[1]),
-                           static_cast<long>(interleave[1])});
+        w2_scales.reshape({w2_s_shape[0], w2_s_shape[1], static_cast<int64_t>(w2_s_shape[2] / interleave[1]),
+                           static_cast<int64_t>(interleave[1])});
     w2_scales_interleaved = w2_scales_interleaved.permute({0, 2, 1, 3});
     w2_scales_interleaved =
-        w2_scales_interleaved.reshape({w2_s_shape[0], static_cast<long>(w2_s_shape[2] / interleave[1]),
-                                       static_cast<long>(w2_s_shape[1] * interleave[1])});
+        w2_scales_interleaved.reshape({w2_s_shape[0], static_cast<int64_t>(w2_s_shape[2] / interleave[1]),
+                                       static_cast<int64_t>(w2_s_shape[1] * interleave[1])});
     fc2_weight_scale.copy_(w2_scales_interleaved.contiguous());
     // 步骤6
     std::vector<torch::Tensor> all_w1_scales;
@@ -1717,13 +1716,13 @@ TEST_F(LayerTest, MoeLayerTest) {
     torch::Tensor all_w1_w3_scales = torch::cat({all_w1_scales_stack, all_w3_scales_stack}, -2);
     torch::Tensor w1_w3_scales = all_w1_w3_scales.to(torch::kBFloat16).view(GetTorchDataType<dtype>());
     auto w1_w3_s_shape = w1_w3_scales.sizes();
-    torch::Tensor w1_w3_scales_interleaved =
-        w1_w3_scales.reshape({w1_w3_s_shape[0], w1_w3_s_shape[1], static_cast<long>(w1_w3_s_shape[2] / interleave[0]),
-                              static_cast<long>(interleave[0])});
+    torch::Tensor w1_w3_scales_interleaved = w1_w3_scales.reshape(
+        {w1_w3_s_shape[0], w1_w3_s_shape[1], static_cast<int64_t>(w1_w3_s_shape[2] / interleave[0]),
+         static_cast<int64_t>(interleave[0])});
     w1_w3_scales_interleaved = w1_w3_scales_interleaved.permute({0, 2, 1, 3});
     w1_w3_scales_interleaved =
-        w1_w3_scales_interleaved.reshape({w1_w3_s_shape[0], static_cast<long>(w1_w3_s_shape[2] / interleave[0]),
-                                          static_cast<long>(w1_w3_s_shape[1] * interleave[0])});
+        w1_w3_scales_interleaved.reshape({w1_w3_s_shape[0], static_cast<int64_t>(w1_w3_s_shape[2] / interleave[0]),
+                                          static_cast<int64_t>(w1_w3_s_shape[1] * interleave[0])});
     fc13_weight_scale.copy_(w1_w3_scales_interleaved.contiguous());
     // 创建 cutlass moe layer
     std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);

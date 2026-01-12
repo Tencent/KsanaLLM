@@ -15,7 +15,7 @@ namespace ksana_llm {
 // A fast data channel implement using NCCL.
 class NcclDataChannel {
  public:
-  NcclDataChannel(std::shared_ptr<Context> context);
+  explicit NcclDataChannel(std::shared_ptr<Context> context);
   ~NcclDataChannel();
 
   Status InitializeNcclCluster(ncclUniqueId nccl_unique_id);

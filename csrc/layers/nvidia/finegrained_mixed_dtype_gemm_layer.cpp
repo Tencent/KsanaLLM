@@ -1,14 +1,14 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "csrc/layers/finegrained_mixed_dtype_gemm_layer.h"
+#include "layers/finegrained_mixed_dtype_gemm_layer.h"
 
-#include "csrc/kernels/nvidia/kernel_wrapper.h"
+#include "kernels/nvidia/kernel_wrapper.h"
 #include "csrc/kernels/nvidia/others/tensorrt-llm/dev/thop/utils.h"
-#include "csrc/profiler/timer.h"
-#include "csrc/utils/search_status.h"
-#include "csrc/utils/singleton.h"
-#include "csrc/utils/utils.h"
+#include "profiler/timer.h"
+#include "utils/search_status.h"
+#include "utils/singleton.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 

@@ -82,12 +82,14 @@ Status InferenceEngine::Initialize() {
 
   if (!context_->global->IsStandalone()) {
     const char *sampling_node_offload_layer_num_env = std::getenv("SAMPLING_NODE_OFFLOAD_LAYER_NUM");
-    size_t sampling_node_offload_layer_num = sampling_node_offload_layer_num_env ? std::stoi(sampling_node_offload_layer_num_env) : 0;
+    size_t sampling_node_offload_layer_num =
+        sampling_node_offload_layer_num_env ? std::stoi(sampling_node_offload_layer_num_env) : 0;
 
     std::vector<int16_t> layer_nums = {static_cast<int16_t>(model_config.num_layer),
                                        static_cast<int16_t>(model_config.num_nextn_predict_layers)};
 
-    KLLM_LOG_INFO << "Start to synchronize node layers, sampling_node_offload_layer_num:" << sampling_node_offload_layer_num;
+    KLLM_LOG_INFO << "Start to synchronize node layers, sampling_node_offload_layer_num:"
+                  << sampling_node_offload_layer_num;
     std::vector<int16_t> layer_indexes;
     distributed_control_coordinator_->SynchronizeNodeLayers(layer_nums, runtime_config.mtp_step_num,
                                                             sampling_node_offload_layer_num, layer_indexes);

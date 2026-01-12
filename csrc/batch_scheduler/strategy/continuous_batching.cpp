@@ -383,7 +383,7 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
                                                                                    : req->GetPlanningSequenceLen();
     // if (batch_scheduler_config_.ptp_step_num > 0) {
     //  When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
-    //  TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
+    // TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
     //  req_token_num = not_kv_cached_token_num;
     // }
 

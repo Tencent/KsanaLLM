@@ -4,17 +4,17 @@
 #pragma once
 
 #include <memory>
-#include <unordered_map>
 #include <mutex>
+#include <unordered_map>
 
 #include "executor/executor_request_manager.h"
 #include "executor/model_builder.h"
 #include "executor/model_executor.h"
 #include "executor/model_sampler.h"
+#include "runtime/generation_controller.h"
 #include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/structured_generation/structured_generator_factory.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
-#include "runtime/generation_controller.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 
@@ -34,15 +34,11 @@ class ExecutorRuntime {
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
-  
-  // Get structured generator factory for creating generators
-  std::shared_ptr<StructuredGeneratorFactory> GetStructuredGeneratorFactory() {
-    return structured_generator_factory_;
-  }
 
-  std::shared_ptr<GenerationController> GetGenerationController() {
-    return generation_controller_;
-  }
+  // Get structured generator factory for creating generators
+  std::shared_ptr<StructuredGeneratorFactory> GetStructuredGeneratorFactory() { return structured_generator_factory_; }
+
+  std::shared_ptr<GenerationController> GetGenerationController() { return generation_controller_; }
 
   Status BuildModelInput(std::shared_ptr<ScheduleOutput> schedule_output, std::shared_ptr<NewModelInput> model_input,
                          const RunMode run_mode);
@@ -77,13 +73,12 @@ class ExecutorRuntime {
 
   // Cache all necessary request informations.
   std::shared_ptr<ExecutorRequestManager> executor_request_manager_ = nullptr;
-  
+
   // Structured generator factory for creating generators on Executor side
   std::shared_ptr<StructuredGeneratorFactory> structured_generator_factory_ = nullptr;
 
   // The generation controller for inference engine.
   std::shared_ptr<GenerationController> generation_controller_ = nullptr;
-
 };
 
 }  // namespace ksana_llm

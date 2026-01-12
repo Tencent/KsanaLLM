@@ -1,7 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "utils/ascend/acl_utils.h"
+#include "device/ascend/acl_utils.h"
 
 namespace ksana_llm {
 

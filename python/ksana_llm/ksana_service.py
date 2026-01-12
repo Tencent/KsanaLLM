@@ -15,8 +15,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi import status as http_status
 from transformers import logging
 
-import libtorch_serving
-
 import ksana_llm
 from ksana_llm.arg_utils import EngineArgs
 

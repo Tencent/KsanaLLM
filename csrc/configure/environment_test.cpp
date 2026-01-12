@@ -1048,7 +1048,6 @@ TEST_F(EnvironmentTest, InitializeKVCacheConfigs) {
   // Case 4: Common models
   model_config.type = "qwen";
   attn_backend_config.kv_cache_dtype_str = model_config.weight_data_type;
-  ;
   model_config.use_mla = false;
   model_config.use_dsa = false;
   model_config.size_per_head = 128;

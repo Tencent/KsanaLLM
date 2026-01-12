@@ -85,7 +85,8 @@ Status DistributedControlCoordinator::SynchronizeEPCommunicationConfig(
 Status DistributedControlCoordinator::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
                                                             size_t sampling_node_offload_layer_num,
                                                             std::vector<int16_t>& layer_indexes) {
-  return control_channel_->SynchronizeNodeLayers(layer_nums, mtp_step_num, sampling_node_offload_layer_num, layer_indexes);
+  return control_channel_->SynchronizeNodeLayers(layer_nums, mtp_step_num, sampling_node_offload_layer_num,
+                                                 layer_indexes);
 }
 
 Status DistributedControlCoordinator::SynchronizeCacheBlockNum(const std::vector<size_t>& block_nums,

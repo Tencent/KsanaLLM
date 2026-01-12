@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "csrc/utils/nvidia/cuda_utils.h"
+#include "utils/nvidia/cuda_utils.h"
 #include "utils/nvidia/deepseek_deepgemm_bridge.h"
 #include "kernels/nvidia/deepseek_deepgemm_wrapper.h"
 

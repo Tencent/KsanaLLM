@@ -119,6 +119,7 @@ class DeepEPWrapper {
 
   const std::optional<torch::Tensor>& GetRecvHiddenStatesScales() const { return hidden_states_scales_; }
 #else
+
  public:
   int GetRecvNumTokens() const { KLLM_THROW("DeepEP is not available. GetRecvNumTokens() cannot be called."); }
 

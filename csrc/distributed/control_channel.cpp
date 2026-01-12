@@ -710,10 +710,9 @@ Status ControlChannel::AddNode() {
   return status;
 }
 
-std::vector<AllocateLayerRequest> ControlChannel::GenerateLayerDistribution(const size_t num_layer,
-                                                                            const size_t num_nextn_predict_layers,
-                                                                            const size_t mtp_step_num,
-                                                                            const size_t sampling_node_offload_layer_num) {
+std::vector<AllocateLayerRequest> ControlChannel::GenerateLayerDistribution(
+    const size_t num_layer, const size_t num_nextn_predict_layers, const size_t mtp_step_num,
+    const size_t sampling_node_offload_layer_num) {
   std::vector<AllocateLayerRequest> layer_distribution(world_size_);
 
   // Fast path for single node case
@@ -966,7 +965,8 @@ Status ControlChannel::SynchronizeEPCommunicationConfig(const std::vector<EPComm
 }
 
 Status ControlChannel::SynchronizeNodeLayers(const std::vector<int16_t>& layer_nums, size_t mtp_step_num,
-                                             size_t sampling_node_offload_layer_num, std::vector<int16_t>& layer_indexes) {
+                                             size_t sampling_node_offload_layer_num,
+                                             std::vector<int16_t>& layer_indexes) {
   if (node_rank_ != 0) {
     // for worker node, just wait master's result.
     std::unique_lock<std::mutex> lock(mutex_);

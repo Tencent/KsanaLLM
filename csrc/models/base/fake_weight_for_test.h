@@ -7,7 +7,7 @@
 #include "models/base/base_model.h"
 
 #ifdef ENABLE_CUDA
-#  include "csrc/device/nvidia/cuda_utils.h"
+#  include "device/nvidia/cuda_utils.h"
 #endif
 
 #include <iostream>

@@ -30,7 +30,7 @@ class GenerationController {
   void RestoreGenerators(std::shared_ptr<ScheduleOutput> schedule_output);
 
   // Remove generator for a finished request and clear the pointer in the request object
-  void RemoveGenerator(int64_t req_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs);
+  void RemoveGenerator(int64_t req_id, std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs);
 
   // Init generation state before sampling (for InferRequest vector)
   // Suggested to init before forwarding, so bitmask can be used in advance
@@ -56,4 +56,3 @@ class GenerationController {
 };
 
 }  // namespace ksana_llm
- 

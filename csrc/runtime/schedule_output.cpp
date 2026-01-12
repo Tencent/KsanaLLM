@@ -633,7 +633,7 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
     patch_req->kv_cached_token_num = req->kv_cached_token_num;
     patch_req->forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
 
-    // TODO: transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
+    // TODO(yancyliu): transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
     patch_req->forwarding_tokens_offset = 0;
     patch_req->delta_forwarding_tokens = req->forwarding_tokens;
 

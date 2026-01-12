@@ -32,7 +32,7 @@ void ExecutorRuntime::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPo
 Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
   BatchSchedulerConfig batch_scheduler_config;
   env_->GetBatchSchedulerConfig(batch_scheduler_config);
-  if(batch_scheduler_config.enable_xgrammar) {
+  if (batch_scheduler_config.enable_xgrammar) {
     const VocabInfo& vocab_info = env_->GetVocabInfoRef();
     if (!vocab_info.initialized) {
       KLLM_LOG_ERROR << "Vocab info not initialized in Environment";
@@ -43,7 +43,7 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
       structured_generator_factory_ = std::make_shared<StructuredGeneratorFactory>(vocab_info);
       KLLM_LOG_INFO << "Created structured generator factory with vocab_size: " << vocab_info.vocab_size
                     << ", think_end_token_id: " << vocab_info.think_end_token_id;
-      
+
       // Create GrammarGeneratorCreator with VocabInfo reference
       auto creator = std::make_unique<GrammarGeneratorCreator>(vocab_info);
       structured_generator_factory_->RegisterCreator(StructuredConstraintType::JSON, std::move(creator));
@@ -63,7 +63,7 @@ Status ExecutorRuntime::Initialize() {
 
   // Initialize structured generator factory if xgrammar is enabled
   Status status = InitializeStructuredGeneratorFactory();
-  if (!status.OK()){
+  if (!status.OK()) {
     return status;
   }
   model_builder_ = std::make_shared<ModelBuilder>(context_);

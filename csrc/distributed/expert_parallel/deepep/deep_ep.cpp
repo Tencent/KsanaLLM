@@ -28,10 +28,9 @@
 #include <ATen/cuda/CUDADataType.h>
 #include <cuda_runtime.h>
 #include <torch/python.h>
+#include <fmt/format.h>
 #include <chrono>
 #include <memory>
-
-#include <fmt/format.h>
 
 #include "distributed/expert_parallel/deepep/deep_ep.h"
 #include "utils/logger.h"

@@ -1,7 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "utils/ascend/ascend_device.h"
+#include "device/ascend/ascend_device.h"
 #include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
 #include "device/ascend/acl_utils.h"
 #include "device/device_utils.h"

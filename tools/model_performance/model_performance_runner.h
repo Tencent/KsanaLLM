@@ -85,7 +85,7 @@ class ModelPerformanceRunner {
   RuntimeConfig runtime_config_;
   std::shared_ptr<Context> context_ = nullptr;
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
-  std::shared_ptr<Worker> worker_= nullptr;
+  std::shared_ptr<Worker> worker_ = nullptr;
   std::vector<std::shared_ptr<CacheManagerInterface>> cache_managers_;
   std::shared_ptr<LlmRuntime> llm_runtime_ = nullptr;
   uint32_t attn_dp_worker_num_ = 0;

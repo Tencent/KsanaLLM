@@ -8,7 +8,7 @@ namespace ksana_llm {
 
 std::vector<std::string> g_detail_levels;
 
-static std::string s_log_filename;
+static const char* s_log_filename = nullptr;
 
 void SetLogFile(const std::string& postfix) {
   const char* default_log_file = "log/ksana_llm.log";
@@ -17,14 +17,17 @@ void SetLogFile(const std::string& postfix) {
   // Convert xxx.log to xxx<postfix>.log
   std::string base_filename = env_log_file ? env_log_file : default_log_file;
   auto pos = base_filename.find_last_of(".");
+  std::string log_filename;
   if (pos != std::string::npos) {
-    s_log_filename = base_filename.substr(0, pos) + postfix + base_filename.substr(pos);
+    log_filename = base_filename.substr(0, pos) + postfix + base_filename.substr(pos);
   } else {
-    s_log_filename = base_filename + postfix;
+    log_filename = base_filename + postfix;
   }
+  static std::string storage = log_filename;
+  s_log_filename = storage.c_str();
 }
 
-std::string GetLogFile() { return s_log_filename; }
+std::string GetLogFile() { return s_log_filename ? s_log_filename : "log/ksana_llm.log"; }
 
 void details_log_handler(void* user_data, const loguru::Message& message) {
   const std::string output_file = GetLogFile();

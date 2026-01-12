@@ -141,12 +141,12 @@ Status PagedAttentionLayer::ForwardT(const std::vector<Tensor>& input_tensors, s
 
   InvokePagedAttention<SCALAR_T, CACHE_T, KV_DTYPE>(
       skipped_context_out_ptr, skipped_context_query_ptr, k_list, v_list, context_lens.GetPtr<void>(), max_tokens,
-      this->context_->device->GetPrimaryComputeStream().Get(), cache_offset.GetPtr<void>(), batch_size, this->num_heads_,
-      this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_, this->k_scale_, this->v_scale_,
-      batch_size, rotary_embedding_pos.GetPtr<void>(), rotary_embedding_mask.GetPtr<void>(), total_tokens,
-      this->rotary_embedding_cuda_, workspace.GetPtr<void>(), this->layernorm_eps_, this->use_qk_norm_,
-      input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(), workspace.GetTotalBytes(), this->rank_,
-      this->alibi_slopes_, qkv_workspace.GetPtr<void>(),
+      this->context_->device->GetPrimaryComputeStream().Get(), cache_offset.GetPtr<void>(), batch_size,
+      this->num_heads_, this->head_size_, this->num_kv_heads_, this->stride_size_, this->block_token_num_,
+      this->k_scale_, this->v_scale_, batch_size, rotary_embedding_pos.GetPtr<void>(),
+      rotary_embedding_mask.GetPtr<void>(), total_tokens, this->rotary_embedding_cuda_, workspace.GetPtr<void>(),
+      this->layernorm_eps_, this->use_qk_norm_, input_tensors[9].GetPtr<void>(), input_tensors[10].GetPtr<void>(),
+      workspace.GetTotalBytes(), this->rank_, this->alibi_slopes_, qkv_workspace.GetPtr<void>(),
       shared_device_workspace_ != nullptr ? shared_device_workspace_->GetPtr<void>() : nullptr,
       shared_pinned_host_workspace_, k_cache_ptr, v_cache_ptr, block_table_ptr, kv_cache_block_num, max_blocks_per_seq,
       this->enable_qk_pre_norm_before_rotary_pos_, this->no_rope_, this->attn_temperature_tuning_, this->attn_scale_,

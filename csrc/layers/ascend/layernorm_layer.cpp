@@ -9,7 +9,7 @@
 #include "kernels/ascend/kernel_wrapper.h"
 
 #include "csrc/utils/ascend/common.h"
-#include "utils/ascend/acl_utils.h"
+#include "device/ascend/acl_utils.h"
 
 namespace ksana_llm {
 

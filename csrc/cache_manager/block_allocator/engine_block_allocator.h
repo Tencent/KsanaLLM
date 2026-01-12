@@ -12,7 +12,7 @@ namespace ksana_llm {
 
 class EngineBlockAllocator : public BlockAllocatorInterface {
  public:
-  EngineBlockAllocator(size_t block_num);
+  explicit EngineBlockAllocator(size_t block_num);
 
   virtual ~EngineBlockAllocator();
 

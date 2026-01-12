@@ -1,10 +1,7 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
- 
+
 ==============================================================================*/
 #pragma once
-
-#include "csrc/runtime/structured_generation/structured_generator_interface.h"
-#include "configure/environment.h"
 
 #include <functional>
 #include <memory>
@@ -12,6 +9,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "runtime/structured_generation/structured_generator_interface.h"
+#include "configure/environment.h"
 
 namespace ksana_llm {
 
@@ -38,38 +38,31 @@ class StructuredGeneratorFactory {
   explicit StructuredGeneratorFactory(const VocabInfo& vocab_info) : vocab_info_(vocab_info) {}
 
   std::shared_ptr<StructuredGeneratorInterface> CreateGenerator(const StructuredGeneratorConfig& config,
-                                                                 const bool enable_thinking = true);
+                                                                const bool enable_thinking = true);
 
   bool IsConstraintTypeSupported(StructuredConstraintType constraint_type);
- 
+
   std::vector<StructuredConstraintType> GetSupportedConstraintTypes();
- 
+
   void RegisterCreator(StructuredConstraintType constraint_type, std::unique_ptr<GeneratorCreator> creator);
 
   // Set vocab info (including think_end_token_id for reasoning mode)
-  void SetVocabInfo(const VocabInfo& vocab_info) {
-    vocab_info_ = vocab_info;
-  }
+  void SetVocabInfo(const VocabInfo& vocab_info) { vocab_info_ = vocab_info; }
 
   // Get vocab info
-  const VocabInfo& GetVocabInfo() const {
-    return vocab_info_;
-  }
+  const VocabInfo& GetVocabInfo() const { return vocab_info_; }
 
  private:
   void InitializeRegistry();
 
   // Check if reasoning mode is enabled
-  bool IsReasoningModeEnabled() const {
-    return vocab_info_.think_end_token_id >= 0;
-  }
+  bool IsReasoningModeEnabled() const { return vocab_info_.think_end_token_id >= 0; }
 
   std::unordered_map<StructuredConstraintType, std::unique_ptr<GeneratorCreator>> creator_registry_;
   std::mutex registry_mutex_;
 
   // Vocab info (including think_end_token_id for reasoning mode)
   VocabInfo vocab_info_;
-
 };
 
 }  // namespace ksana_llm

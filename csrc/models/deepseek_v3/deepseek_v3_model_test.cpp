@@ -360,13 +360,13 @@ class DeepSeekV3Test : public testing::Test {
     vocab_info.vocab_type = 0;  // RAW (default)
     vocab_info.add_prefix_space = false;
     vocab_info.think_end_token_id = -1;
-    
+
     // Detect tokenizer metadata if available
     Status metadata_status = tokenizer->DetectTokenizerMetadata(vocab_info);
     if (!metadata_status.OK()) {
       KLLM_LOG_WARNING << "Failed to detect tokenizer metadata, using defaults";
     }
-    
+
     grammar_backend_ = GrammarBackend::Create(vocab_info);
 
     std::string json_schema = R"({

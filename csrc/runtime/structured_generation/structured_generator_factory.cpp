@@ -8,8 +8,8 @@
 #include <mutex>
 #include <stdexcept>
 
-#include "csrc/runtime/structured_generation/reasoning_structured_generator.h"
-#include "csrc/runtime/structured_generation/xgrammar/xgrammar_structured_generator_creator.h"
+#include "runtime/structured_generation/reasoning_structured_generator.h"
+#include "runtime/structured_generation/xgrammar/xgrammar_structured_generator_creator.h"
 
 namespace ksana_llm {
 

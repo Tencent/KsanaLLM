@@ -1,7 +1,7 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "runtime/ascend/ascend_device_context_impl.h"
+#include "device/ascend/ascend_device_context_impl.h"
 
 #include <numeric>
 

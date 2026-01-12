@@ -35,7 +35,7 @@ struct StreamTypeTraits<DEVICE_TYPE_ASCEND> {
 template <>
 class StreamT<DEVICE_TYPE_ASCEND> {
  public:
-  explicit StreamT();
+  StreamT();
 
   aclrtStream& Get();
 

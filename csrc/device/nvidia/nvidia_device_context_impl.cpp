@@ -16,7 +16,7 @@ constexpr int CUDA_GEMM_SUPPORT_FP8_MIN_CUBLASLT_VERSION = 120103;
 
 template <int T>
 void NvidiaDeviceContextExtension<T>::InitGpuMemoryPool() {
-  // TODO: to optimize memory with multiple memory pool description
+  // TODO(yancyliu): to optimize memory with multiple memory pool description
   constexpr size_t kMemDescCount = 1;
   int device_supports_memory_pools = 0;
   CUDA_CHECK(

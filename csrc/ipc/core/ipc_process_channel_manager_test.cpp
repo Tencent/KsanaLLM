@@ -226,7 +226,6 @@ TEST_F(IpcProcessChannelManagerChannelAccessTest, ExecutorGetOwnChannelOnly) {
   EXPECT_THROW({ auto& channel = executor_manager.GetEngine2ExecutorChannel(0); }, std::exception);
 
   EXPECT_THROW({ auto& channel = executor_manager.GetExecutor2EngineChannel(2); }, std::exception);
-
 }
 
 // Test: Invalid device_id access

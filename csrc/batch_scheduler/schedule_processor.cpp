@@ -43,7 +43,7 @@ std::shared_ptr<ScheduleResult> ScheduleProcessor::GetNextScheduleResult() {
 void ScheduleProcessor::UpdateWithGenerationResult(const GenerationOutputGroup& generation_output) {
   size_t multi_batch_id = generation_output.multi_batch_id;
   batch_scheduler_->UpdateWithGenerationResult(multi_batch_id, generation_output);
-  
+
   // No need to lock here because only one thread will call UpdateWithGenerationResult
 
   // Async mode, check if there are any launchable schedule results

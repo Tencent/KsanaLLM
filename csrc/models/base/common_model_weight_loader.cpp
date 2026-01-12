@@ -6,7 +6,7 @@
 #include "kernels/permute.h"
 
 #ifdef ENABLE_CUDA
-#  include "csrc/kernels/nvidia/basic_kernel_wrapper.h"
+#  include "kernels/nvidia/basic_kernel_wrapper.h"
 #endif
 
 namespace ksana_llm {

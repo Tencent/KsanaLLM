@@ -51,7 +51,7 @@ struct HiddenUnitHostBuffer {
 // Helper class for distributed tcp mode only.
 class HiddenUnitBufferHelper {
  public:
-  HiddenUnitBufferHelper(std::shared_ptr<Environment> env);
+  explicit HiddenUnitBufferHelper(std::shared_ptr<Environment> env);
 
   // convert host hidden_unit_buffer to device.
   Status ConvertHostBufferToDevice(HiddenUnitDeviceBuffer* hidden_unit_dev, HiddenUnitHostBuffer* hidden_unit_host);

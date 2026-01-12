@@ -10,24 +10,28 @@ namespace ksana_llm {
 
 void GrammarOutput::Serialize(std::vector<uint8_t>& buffer) const {
   buffer.clear();
-  
+
   // 计算所需大小：4个 size_t + 3个动态数组
   const size_t req_count = structured_output_request_ids.size();
   const size_t bitmask_size = grammar_bitmask.size();
 
-  const size_t total_size = sizeof(size_t) * 4 +                      // 4个元数据字段
-                            req_count * sizeof(int64_t) +              // request_ids
-                            req_count * sizeof(size_t) +               // logits_offsets
-                            bitmask_size * sizeof(int32_t);            // grammar_bitmask
+  const size_t total_size = sizeof(size_t) * 4 +             // 4个元数据字段
+                            req_count * sizeof(int64_t) +    // request_ids
+                            req_count * sizeof(size_t) +     // logits_offsets
+                            bitmask_size * sizeof(int32_t);  // grammar_bitmask
 
   buffer.resize(total_size);
   uint8_t* ptr = buffer.data();
 
   // 写入元数据
-  std::memcpy(ptr, &batch_size, sizeof(size_t)); ptr += sizeof(size_t);
-  std::memcpy(ptr, &bitmask_elements, sizeof(size_t)); ptr += sizeof(size_t);
-  std::memcpy(ptr, &vocab_size, sizeof(size_t)); ptr += sizeof(size_t);
-  std::memcpy(ptr, &req_count, sizeof(size_t)); ptr += sizeof(size_t);
+  std::memcpy(ptr, &batch_size, sizeof(size_t));
+  ptr += sizeof(size_t);
+  std::memcpy(ptr, &bitmask_elements, sizeof(size_t));
+  ptr += sizeof(size_t);
+  std::memcpy(ptr, &vocab_size, sizeof(size_t));
+  ptr += sizeof(size_t);
+  std::memcpy(ptr, &req_count, sizeof(size_t));
+  ptr += sizeof(size_t);
 
   // 写入动态数组
   if (req_count > 0) {
@@ -51,12 +55,16 @@ void GrammarOutput::Deserialize(const std::vector<uint8_t>& buffer) {
   const uint8_t* ptr = buffer.data();
 
   // 读取元数据
-  std::memcpy(&batch_size, ptr, sizeof(size_t)); ptr += sizeof(size_t);
-  std::memcpy(&bitmask_elements, ptr, sizeof(size_t)); ptr += sizeof(size_t);
-  std::memcpy(&vocab_size, ptr, sizeof(size_t)); ptr += sizeof(size_t);
+  std::memcpy(&batch_size, ptr, sizeof(size_t));
+  ptr += sizeof(size_t);
+  std::memcpy(&bitmask_elements, ptr, sizeof(size_t));
+  ptr += sizeof(size_t);
+  std::memcpy(&vocab_size, ptr, sizeof(size_t));
+  ptr += sizeof(size_t);
 
   size_t req_count;
-  std::memcpy(&req_count, ptr, sizeof(size_t)); ptr += sizeof(size_t);
+  std::memcpy(&req_count, ptr, sizeof(size_t));
+  ptr += sizeof(size_t);
 
   // 读取动态数组（批量复制）
   structured_output_request_ids.resize(req_count);
@@ -78,4 +86,4 @@ void GrammarOutput::Deserialize(const std::vector<uint8_t>& buffer) {
   }
 }
 
-} // namespace ksana_llm
+}  // namespace ksana_llm

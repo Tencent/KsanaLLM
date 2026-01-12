@@ -3,13 +3,14 @@
 ==============================================================================*/
 
 #include "runtime/generation_controller.h"
-#include "runtime/structured_generation/reasoning_structured_generator.h"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <vector>
+
+#include "runtime/structured_generation/reasoning_structured_generator.h"
 
 namespace ksana_llm {
 
@@ -115,17 +116,17 @@ class GenerationControllerTest : public testing::Test {
 // Test CreateGenerators method
 TEST_F(GenerationControllerTest, CreateGenerators) {
   auto schedule_output = std::make_shared<ScheduleOutput>();
-  
+
   // Create a mock executor request with structured generator config
   auto exec_req = CreateMockExecutorInferRequest(1);
   exec_req->structured_generator_config.constraint_type = StructuredConstraintType::REGEX;
   exec_req->structured_generator_config.constraint_spec = "dummy";
-  
+
   schedule_output->executor_running_reqs.push_back(exec_req);
   schedule_output->need_create_generator_req_ids.insert(1);
 
   generation_controller_->CreateGenerators(schedule_output);
-  
+
   // Verify generator was created and assigned
   EXPECT_TRUE(exec_req->structured_generator != nullptr);
   EXPECT_TRUE(exec_req->structured_generator->IsValid());
@@ -153,8 +154,8 @@ TEST_F(GenerationControllerTest, UpdateGenerationState) {
   exec_req->draft_tokens.clear();
   generation_controller_->UpdateGenerationState(reqs);
   EXPECT_EQ(exec_req->accepted_tokens.size(), 0);
-  //  EXPECT_EQ(exec_req->generated_tokens[0], -1);  // TODO(robertyuan): scheduler doesn't handle this value. handle this
-  //  after generated_tokens is changed to a vector.
+  //  EXPECT_EQ(exec_req->generated_tokens[0], -1);  // TODO(robertyuan): scheduler doesn't handle this value. handle
+  //  this after generated_tokens is changed to a vector.
 
   // Expecting 2,3 to be generated, draft_tokens is 2 and sampling result is 2,3, so accepted_token is 2,
   // generated_tokens[0] is 3;
@@ -325,6 +326,4 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorFindJumpForwardToke
   EXPECT_FALSE(reasoner_generator->FindJumpForwardTokens(jump_tokens));
 }
 
-
 }  // namespace ksana_llm
- 

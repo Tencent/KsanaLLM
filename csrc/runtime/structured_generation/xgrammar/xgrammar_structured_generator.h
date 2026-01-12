@@ -1,16 +1,16 @@
- 
+
 /* Copyright 2025 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 #pragma once
- 
+
 #include <memory>
 #include <vector>
 
-#include "csrc/runtime/structured_generation/structured_generator_interface.h"
-#include "csrc/utils/grammar_matcher.h"
+#include "runtime/structured_generation/structured_generator_interface.h"
+#include "utils/grammar_matcher.h"
 
 namespace ksana_llm {
- 
+
 /*!
  * \\brief Grammar-based structured generator implementation.
  *
@@ -21,7 +21,7 @@ class GrammarStructuredGenerator : public StructuredGeneratorInterface {
  public:
   explicit GrammarStructuredGenerator(std::shared_ptr<CompiledGrammar> compiled_grammar);
   virtual ~GrammarStructuredGenerator() = default;
- 
+
   // StructuredGeneratorInterface implementation
   bool AcceptToken(int token_id) override;
   bool FillNextTokenBitmask(void* next_token_bitmask) override;

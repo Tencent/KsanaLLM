@@ -3,9 +3,9 @@
 ==============================================================================*/
 #pragma once
 
-#include "csrc/runtime/structured_generation/structured_generator_factory.h"
-#include "csrc/runtime/structured_generation/xgrammar/xgrammar_structured_generator.h"
-#include "csrc/utils/grammar_backend.h"
+#include "runtime/structured_generation/structured_generator_factory.h"
+#include "runtime/structured_generation/xgrammar/xgrammar_structured_generator.h"
+#include "utils/grammar_backend.h"
 
 namespace ksana_llm {
 

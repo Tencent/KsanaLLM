@@ -9,9 +9,9 @@
 
 #include "cache_manager/cache_manager_interface.h"
 #include "runtime/draft_generator/draft_tokens.h"
-#include "runtime/structured_generation/structured_generator_interface.h"
 #include "runtime/infer_stage.h"
 #include "runtime/model_instance.h"
+#include "runtime/structured_generation/structured_generator_interface.h"
 #include "utils/calc_intvec_hash.h"
 #include "utils/request.h"
 #include "utils/status.h"
@@ -239,7 +239,7 @@ class InferRequest {
 
   // Structured generator instance for this request (nullptr if not using structured output)
   std::shared_ptr<StructuredGeneratorInterface> structured_generator = nullptr;
-  
+
   // Flag indicating whether need to recreate generator on Executor side (after preemption recovery)
   bool need_recreate_generator = false;
 

@@ -1,8 +1,8 @@
 /* Copyright 2025 Tencent Inc.  All rights reserved.*/
 /* ==============================================================================*/
 
-#include "csrc/configure/environment.h"
-#include "csrc/utils/logger.h"
+#include "configure/environment.h"
+#include "utils/logger.h"
 #include "tests/test.h"
 #include "xgrammar_structured_generator_creator.h"
 

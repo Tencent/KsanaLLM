@@ -86,7 +86,6 @@ bool CommonWeight<T>::ShouldUseFusedGateUpWeights() {
 #ifdef ENABLE_CUDA
   const std::vector<std::string> enabled_type_list = {"deepseek_v3", "deepseek_v32", "kimi_k2",
                                                       "qwen3",       "qwen",         "llama"};
-  ;
   std::string unified_model_type = model_config_.type;
   // unify type to lower case
   std::transform(unified_model_type.begin(), unified_model_type.end(), unified_model_type.begin(),

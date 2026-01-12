@@ -108,23 +108,23 @@ Status Tokenizer::DetectTokenizerMetadata(VocabInfo& vocab_info) {
     // Check if it's PreTrainedTokenizerFast
     pybind11::module transformers = pybind11::module::import("transformers");
     pybind11::object fast_tokenizer_class = transformers.attr("PreTrainedTokenizerFast");
-    
+
     if (pybind11::isinstance(tokenizer_, fast_tokenizer_class)) {
       // Get backend_tokenizer.to_str()
       pybind11::object backend_tokenizer = tokenizer_.attr("backend_tokenizer");
       std::string backend_str = backend_tokenizer.attr("to_str")().cast<std::string>();
-      
+
       // Use XGrammar C++ API to detect metadata
       std::string metadata_str = xgrammar::TokenizerInfo::DetectMetadataFromHF(backend_str);
       KLLM_LOG_INFO << "XGrammar detected metadata: " << metadata_str;
-      
+
       // Parse metadata JSON: {"vocab_type": 1, "add_prefix_space": false}
       nlohmann::json metadata_json = nlohmann::json::parse(metadata_str);
-      
+
       if (metadata_json.contains("vocab_type")) {
         vocab_info.vocab_type = metadata_json["vocab_type"].get<int>();
       }
-      
+
       if (metadata_json.contains("add_prefix_space")) {
         vocab_info.add_prefix_space = metadata_json["add_prefix_space"].get<bool>();
       }
