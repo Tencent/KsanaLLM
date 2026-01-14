@@ -86,8 +86,6 @@ TEST_F(NcclDataChannelTest, TestDataChannel) {
   float master_value = 3.14;
   size_t worker_value = 63;
   size_t multi_batch_num = 1;
-  size_t master_multi_batch_id = 5;
-  size_t worker_multi_batch_id = 4;
 
   pid_t pid = fork();
   if (pid > 0) {

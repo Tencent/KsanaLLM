@@ -104,7 +104,6 @@ class HunyuanTurboTest : public testing::Test {
 
     std::shared_ptr<HunyuanTurboModel> hunyuan_turbo =
         std::make_shared<HunyuanTurboModel>(model_config, runtime_config, 0, context_, hunyuan_turbo_weight);
-    hunyuan_turbo->AllocResources(schedule_id);
 
     // ContextDecode
     ForwardRequest forward;

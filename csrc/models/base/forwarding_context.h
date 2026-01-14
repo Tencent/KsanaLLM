@@ -67,7 +67,7 @@ class ForwardingContext {
   ~ForwardingContext() {}
   void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
             const RuntimeConfig& runtime_config, const PipelineConfig& pipeline_config, ForwardingBuffers* buffers,
-            BufferManager* buffer_mgr, size_t multi_batch_id);
+            BufferManager* buffer_mgr);
 
   void UpdateBeforeForward(std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode);
 
@@ -85,10 +85,6 @@ class ForwardingContext {
   std::shared_ptr<ModelOutput>& GetModelOutput() { return model_output_; }
 
   std::shared_ptr<ModelInput>& GetModelInput() { return model_input_; }
-
-  inline const size_t GetMultiBatchId() const { return multi_batch_id_; }
-
-  inline void SetMultiBatchId(const size_t multi_batch_id) { multi_batch_id_ = multi_batch_id; }
 
   inline BatchRequestSchedInfo& GetBatchRequestSchedInfo() { return batch_event_info_; }
 
@@ -112,9 +108,6 @@ class ForwardingContext {
 
   // Current inference context
   std::shared_ptr<Context> context_;
-
-  // Current inference task related Multi-batch id
-  size_t multi_batch_id_ = DEFAULT_MULTI_BATCH_ID;
 
   // The model input information.
   std::shared_ptr<ModelInput> model_input_;

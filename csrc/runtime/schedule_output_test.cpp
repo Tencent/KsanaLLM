@@ -78,10 +78,6 @@ class ScheduleOutputTest : public testing::Test {
   }
 
   bool CheckScheduleOutput(ScheduleOutput* src_schedule_output, ScheduleOutput* dst_schedule_output) {
-    if (src_schedule_output->multi_batch_id != dst_schedule_output->multi_batch_id) {
-      return false;
-    }
-
     if (!CheckVectorsVector(src_schedule_output->finish_req_ids, dst_schedule_output->finish_req_ids)) {
       return false;
     }
@@ -205,8 +201,6 @@ class ScheduleOutputTest : public testing::Test {
     GenerateRequest();
     GenerateInferRequest();
 
-    schedule_output->multi_batch_id = 5;
-
     schedule_output->finish_req_ids = {{1, 3, 5, 7}};
 
     schedule_output->merged_swapout_req_ids = {{11, 13, 15}};
@@ -325,13 +319,9 @@ TEST_F(ScheduleOutputTest, ScheduleOutputPool) {
   ScheduleOutput* schedule_output = GetScheduleOutputPool()->GetFreeScheduleOutput();
   EXPECT_TRUE(schedule_output != nullptr);
 
-  // Set some value.
-  schedule_output->multi_batch_id = 235;
-
   // Put to recv and get again.
   GetScheduleOutputPool()->PutToRecvQueue(schedule_output);
   ScheduleOutput* recv_schedule_output = GetScheduleOutputPool()->GetFromRecvQueue();
-  EXPECT_EQ(schedule_output->multi_batch_id, recv_schedule_output->multi_batch_id);
 
   // Put to send and get again.
   GetScheduleOutputPool()->PutToSendQueue(schedule_output);
@@ -340,12 +330,9 @@ TEST_F(ScheduleOutputTest, ScheduleOutputPool) {
   ScheduleOutput* new_schedule_output = new ScheduleOutput();
   ScheduleOutputParser::DeserializeScheduleOutput(send_schedule_output_packet->body, new_schedule_output);
 
-  EXPECT_EQ(schedule_output->multi_batch_id, new_schedule_output->multi_batch_id);
-
   // Free to pool.
   GetScheduleOutputPool()->FreeScheduleOutput(new_schedule_output);
   ScheduleOutput* free_schedule_output = GetScheduleOutputPool()->GetFreeScheduleOutput();
-  EXPECT_EQ(schedule_output->multi_batch_id, free_schedule_output->multi_batch_id);
 
   DestroyScheduleOutputPool();
 }

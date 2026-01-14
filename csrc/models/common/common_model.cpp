@@ -58,23 +58,12 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 
   model_buffers_.Init(context_, rank_, model_config_, runtime_config_, GetBufferManager());
 
-  // Initialize the buffer of forwarding contexts based on max_pp_batch_num
-  forwarding_context_buffer_size_ = runtime_config_.max_pp_batch_num > 0 ? runtime_config_.max_pp_batch_num : 1;
-  // Clear any existing contexts in the buffer
   {
-    forwarding_context_buffer_.clear();
-
     // Initialize all forwarding contexts in the buffer
-    forwarding_context_buffer_.reserve(forwarding_context_buffer_size_);
-    for (size_t multi_batch_id = 0; multi_batch_id < forwarding_context_buffer_size_; ++multi_batch_id) {
-      auto forwarding_context = std::make_unique<ForwardingContext>();
-      // TODO(karlluo): each forwarding_context binding different model buffer
-      forwarding_context->Init(context_, rank_, model_config_, runtime_config_, pipeline_config_,
-                               model_buffers_.buffers_.get(), GetBufferManager(), multi_batch_id);
-      forwarding_context_buffer_.push_back(std::move(forwarding_context));
-    }
-
-    KLLM_LOG_DEBUG << "Initialized forwarding context buffer with " << forwarding_context_buffer_size_ << " contexts";
+    forwarding_context_ = std::make_unique<ForwardingContext>();
+    forwarding_context_->Init(context_, rank_, model_config_, runtime_config_, pipeline_config_,
+                              model_buffers_.buffers_.get(), GetBufferManager());
+    KLLM_LOG_DEBUG << "Initialized forwarding context buffer.";
   }
 
   int layer_num_on_node = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
@@ -171,9 +160,8 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
                 << "MB, free_device_mem_after_init=" << free_device_mem_after_init / (1024 * 1024) << "MB";
 }
 
-float* CommonModel::GetLogitsPtr(size_t multi_batch_id) {
-  ForwardingContext* forwarding_context = GetForwardingContext(multi_batch_id);
-  return forwarding_context->GetModelOutput()->logits_tensor.template GetPtr<float>(false);
+float* CommonModel::GetLogitsPtr() {
+  return forwarding_context_->GetModelOutput()->logits_tensor.template GetPtr<float>(false);
 }
 
 Status CommonModel::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<ForwardRequest>& forward_reqs,
@@ -318,89 +306,54 @@ void CommonModel::SetHiddenUnitBufferTensors(HiddenUnitDeviceBuffer* const hidde
 #endif
 }
 
-Status CommonModel::AllocResources(size_t multi_batch_id) {
-  if (!context_->global->IsDistributedWorker()) {
-    KLLM_CHECK_WITH_INFO(multi_batch_id < forwarding_context_buffer_size_,
-                         FormatStr("multi_batch_id: %d should be smaller than max_pp: %d.", multi_batch_id,
-                                   forwarding_context_buffer_size_));
-  }
-
-  size_t id = context_->global->IsDistributedWorker() ? 0 : multi_batch_id;
-  if (forwarding_context_buffer_.at(id)->GetMultiBatchId() == multi_batch_id) {
-    KLLM_LOG_DEBUG << "ForwardingContext for multi_batch_id=" << multi_batch_id << " already allocated";
-    return Status();
-  }
-  forwarding_context_buffer_.at(id)->SetMultiBatchId(multi_batch_id);
-  return Status();
-}
-
-Status CommonModel::FreeResources(size_t multi_batch_id) { return Status(); }
-
-ForwardingContext* CommonModel::GetForwardingContext(size_t multi_batch_id) {
-  if (!context_->global->IsDistributedWorker()) {
-    KLLM_CHECK_WITH_INFO(multi_batch_id < forwarding_context_buffer_size_,
-                         FormatStr("multi_batch_id: %d should be smaller than max_pp: %d.", multi_batch_id,
-                                   forwarding_context_buffer_size_));
-  }
-  size_t id = context_->global->IsDistributedWorker() ? 0 : multi_batch_id;
-  return forwarding_context_buffer_[id].get();
-}
-
-Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                             std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
                             const RunMode run_mode) {
   SetHiddenUnitBufferTensors(hidden_unit);
 
-  // Get the forwarding context for this multi_batch_id
   time_t start_time_ms = ProfileTimer::GetCurrentTimeInMs();
-  ForwardingContext* forwarding_context = GetForwardingContext(multi_batch_id);
-  KLLM_LOG_DEBUG << "start forward multi_batch_id=" << forwarding_context->GetMultiBatchId() << ", rank=" << rank_;
+  KLLM_LOG_DEBUG << "start forward, rank=" << rank_;
 
-  PROFILE_EVENT_SCOPE(
-      CommonModel_Forward,
-      fmt::format("CommonModel_Forward_{}_rank{}", multi_batch_id, forwarding_context->GetCurrentRank()),
-      forwarding_context->GetCurrentRank());
+  PROFILE_EVENT_SCOPE(CommonModel_Forward,
+                      fmt::format("CommonModel_Forward_rank{}", forwarding_context_->GetCurrentRank()),
+                      forwarding_context_->GetCurrentRank());
 
-  forwarding_context->GetBatchRequestSchedInfo() =
-      BuildBatchRequestSchedInfoFromForwardingReqs(forward_reqs, multi_batch_id);
-
-  forwarding_context->UpdateBeforeForward(forward_reqs, run_mode);
+  forwarding_context_->GetBatchRequestSchedInfo() = BuildBatchRequestSchedInfoFromForwardingReqs(forward_reqs);
+  forwarding_context_->UpdateBeforeForward(forward_reqs, run_mode);
 
   if (!context_->global->IsDistributedWorker()) {
-    RecordRequestSchedEventWithFContext(*forwarding_context, "PrepareForwarding", RequestEventPhase::End);
+    RecordRequestSchedEventWithFContext(*forwarding_context_, "PrepareForwarding", RequestEventPhase::End);
   }
 
   if (!context_->global->IsDistributedWorker() || (run_mode == RunMode::kNextN && context_->global->IsSamplingNode())) {
-    RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::Begin);
-    LookupEmbedding(*forwarding_context, base_weight, forward_reqs);
-    RecordRequestSchedEventWithFContext(*forwarding_context, "EmbLookup", RequestEventPhase::End);
+    RecordRequestSchedEventWithFContext(*forwarding_context_, "EmbLookup", RequestEventPhase::Begin);
+    LookupEmbedding(*forwarding_context_, base_weight, forward_reqs);
+    RecordRequestSchedEventWithFContext(*forwarding_context_, "EmbLookup", RequestEventPhase::End);
   }
-  forwarding_context->SetIsForwardingLayers(true);
+  forwarding_context_->SetIsForwardingLayers(true);
   if (!runtime_config_.is_profile_mode) {
-    LayerForward(*forwarding_context, run_mode);
+    LayerForward(*forwarding_context_, run_mode);
   } else {
     // Used for layer forwarding performance profile
     for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
-      LayerForward(*forwarding_context, run_mode);
+      LayerForward(*forwarding_context_, run_mode);
     }
   }
-  forwarding_context->SetIsForwardingLayers(false);
+  forwarding_context_->SetIsForwardingLayers(false);
 
   if (context_->global->IsSamplingNode()) {
-    LmHead(*forwarding_context, base_weight, forward_reqs, run_mode);
+    LmHead(*forwarding_context_, base_weight, forward_reqs, run_mode);
   }
 
   time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
-  KLLM_LOG_DEBUG << "CommonModel Forward multi_batch_id=" << multi_batch_id
-                 << ", time cost=" << end_time_ms - start_time_ms << "ms";
+  KLLM_LOG_DEBUG << "CommonModel Forward, time cost=" << end_time_ms - start_time_ms << "ms";
   return Status();
 }
 
 Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
                                     std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                                     std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
-  KLLM_LOG_DEBUG << "start lookup embedding multi_batch_id=" << forwarding_context.GetMultiBatchId()
-                 << ", rank=" << rank_ << "";
+  KLLM_LOG_DEBUG << "start lookup embedding, rank=" << rank_ << "";
   PROFILE_EVENT_SCOPE(CommonModel_LookupEmbedding, "CommonModel_LookupEmbedding", forwarding_context.GetCurrentRank());
   // CPU embedding lookup
   // The output is stored in `residual_buffer` for residual connection in common
@@ -481,8 +434,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
 #endif
 
   // lm_head
-  PROFILE_EVENT_SCOPE(CommonModel_LmHead_, fmt::format("CommonModel_LmHead_{}", forwarding_context.GetMultiBatchId()),
-                      forwarding_context.GetCurrentRank());
+  PROFILE_EVENT_SCOPE(CommonModel_LmHead_, "CommonModel_LmHead", forwarding_context.GetCurrentRank());
 
   if (forwarding_context.GetModelCommunicator() && runtime_config_.enable_full_shared_expert) {
     forwarding_context.GetModelCommunicator()->ReduceSum(hidden_buffer_tensors_0, hidden_buffer_tensors_1,
@@ -512,8 +464,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     }
   }
 
-  PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast_{}", forwarding_context.GetMultiBatchId()),
-                      forwarding_context.GetCurrentRank());
+  PROFILE_EVENT_SCOPE(CommonModel_Cast_, fmt::format("CommonModel_Cast"), forwarding_context.GetCurrentRank());
   forwarding_context.UpdateAfterForward(forward_reqs);
   std::vector<Tensor> logits_buffer{forwarding_context.GetModelOutput()->logits_tensor};
   STATUS_CHECK_RETURN(cast_layer_->Forward(

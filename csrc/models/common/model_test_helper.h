@@ -32,8 +32,7 @@ class FakeModel {
 
     buffers_.Init(context_, rank_, model_config, runtime_config, &buffer_mgr_);
     forwarding_context_.Init(context, rank, model_config, runtime_config, pipeline_config, buffers_.buffers_.get(),
-                             &buffer_mgr_,
-                             /*multi_batch_id*/ 0);
+                             &buffer_mgr_);
     // Initialize instances for each layer.
     layer_creation_context_.Init(base_weight, context, rank, pipeline_config, model_config, runtime_config,
                                  &buffer_mgr_);

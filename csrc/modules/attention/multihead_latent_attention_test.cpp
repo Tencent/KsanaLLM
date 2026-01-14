@@ -116,7 +116,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
   using CommonModel::context_;
   using CommonModel::model_config_;
 
-  ForwardingContext* forwarding_context_;
+  std::unique_ptr<ForwardingContext> forwarding_context_ = nullptr;
 
   using CommonModel::cast_layer_;
 
@@ -131,11 +131,12 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
     CommonModel::InitRunConfig(model_run_config, base_weight);
-    CommonModel::AllocResources(schedule_id);
-    forwarding_context_ = CommonModel::GetForwardingContext(schedule_id);
+    forwarding_context_ = std::make_unique<ForwardingContext>();
+    forwarding_context_->Init(context_, rank_, model_config_, runtime_config_, pipeline_config_,
+                              model_buffers_.buffers_.get(), GetBufferManager());
   }
 
-  ~MultiHeadLatentAttentionTestModel() { CommonModel::FreeResources(schedule_id); }
+  ~MultiHeadLatentAttentionTestModel() {}
 
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override {
     MultiHeadLatentAttention::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,

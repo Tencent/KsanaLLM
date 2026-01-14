@@ -21,11 +21,11 @@ class ModelSampler {
 
  private:
   // Build sampling request.
-  void BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>> &reqs,
-                            std::vector<SamplingRequest> &sampling_reqs, const bool enable_main_layers_sampler = true);
+  void BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+                            std::vector<SamplingRequest>& sampling_reqs, const bool enable_main_layers_sampler = true);
 
   // Generate and apply bitmask from Executor-side generators
-  Status GenerateAndApplyBitmask(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+  Status GenerateAndApplyBitmask(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                  std::vector<SamplingRequest>& sampling_reqs);
 
  private:

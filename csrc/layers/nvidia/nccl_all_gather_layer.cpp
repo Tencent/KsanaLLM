@@ -34,7 +34,7 @@ Status NcclAllGatherLayer::ForwardT(const std::vector<Tensor>& input_tensors, st
   }
 
   {
-    PROFILE_EVENT_SCOPE(nccl_allgather_multi_batch_id_, "nccl_allgather_multi_batch_id_{}", rank_);
+    PROFILE_EVENT_SCOPE(nccl_allgather_, "nccl_allgather_{}", rank_);
     void* output_ptr = gather_along_dim_0 ? output_tensors[0].GetPtr<void>() : input_tensors[1].GetPtr<void>();
     NCCL_CHECK(ncclGroupStart());
     ncclResult_t ncclError = ncclAllGather(reinterpret_cast<const void*>(input_tensors[0].GetPtr<void>()), output_ptr,

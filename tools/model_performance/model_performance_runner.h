@@ -90,8 +90,6 @@ class ModelPerformanceRunner {
   std::shared_ptr<LlmRuntime> llm_runtime_ = nullptr;
   uint32_t attn_dp_worker_num_ = 0;
 
-  size_t multi_batch_id_ = DEFAULT_MULTI_BATCH_ID;
-
   // requests
   std::shared_ptr<KsanaPythonInput> ksana_python_input_;
   std::vector<std::shared_ptr<InferRequest>> infer_reqs_;

@@ -75,16 +75,12 @@ class CommonModel : public BaseModel {
   // Initialize the run config.
   void InitRunConfig(const ModelRunConfig& model_run_config, std::shared_ptr<BaseWeight> base_weight);
 
-  float* GetLogitsPtr(size_t multi_batch_id) override;
+  float* GetLogitsPtr() override;
 
   // refer
   // github huggingface/transformers main/src/transformers/models/llama/modeling_llama.py#L942
-  Status Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                 std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
-                 const RunMode run_mode = RunMode::kMain) override;
-
-  Status AllocResources(size_t multi_batch_id) override;
-  Status FreeResources(size_t multi_batch_id) override;
+  Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                 HiddenUnitDeviceBuffer* hidden_unit, const RunMode run_mode = RunMode::kMain) override;
 
   // Update response. Stop inference when the return value is true.
   bool UpdateResponse(std::vector<ForwardRequest>& forward_reqs, Tensor& output, const std::string& stage);
@@ -105,8 +101,6 @@ class CommonModel : public BaseModel {
                         std::vector<ForwardRequest>& forward_reqs, RunMode run_mode);
 
  protected:
-  ForwardingContext* GetForwardingContext(size_t multi_batch_id);
-
   // Get tensors hidden buffer.
   std::vector<Tensor>& GetHiddenUnitBufferTensors(ForwardingContext& forwarding_context);
   void SetHiddenUnitBufferTensors(HiddenUnitDeviceBuffer* const hidden_unit);
@@ -154,8 +148,7 @@ class CommonModel : public BaseModel {
 
   ModelBuffers model_buffers_;
   // Buffer of forwarding contexts for parallel batch processing
-  std::vector<std::unique_ptr<ForwardingContext>> forwarding_context_buffer_;
-  size_t forwarding_context_buffer_size_;
+  std::unique_ptr<ForwardingContext> forwarding_context_ = nullptr;
 
   // Be a replacement of residual_buffer_, for distributed mode only.
   std::vector<Tensor> distributed_device_buffer_;

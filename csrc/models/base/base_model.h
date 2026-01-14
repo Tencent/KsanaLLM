@@ -28,16 +28,11 @@ class BaseModel {
   virtual ~BaseModel();
 
   // Forward model.
-  virtual Status Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
-                         std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
-                         RunMode run_mode = RunMode::kMain) = 0;
-
-  // Manage resources for different multi_batch_id because Forward is invoked multiple times to serve a multi_batch_id
-  virtual Status AllocResources(size_t multi_batch_id) = 0;
-  virtual Status FreeResources(size_t multi_batch_id) = 0;
+  virtual Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                         HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode = RunMode::kMain) = 0;
 
   // The output logits pointer on device, used by sampler to avoid memory copy.
-  virtual float* GetLogitsPtr(size_t multi_batch_id) = 0;
+  virtual float* GetLogitsPtr() = 0;
 
   BufferManager* GetBufferManager() { return &buffer_mgr_; }
 

@@ -212,13 +212,12 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
 
 void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
                              const RuntimeConfig& runtime_config, const PipelineConfig& pipeline_config,
-                             ForwardingBuffers* buffers, BufferManager* buffer_mgr, size_t multi_batch_id) {
+                             ForwardingBuffers* buffers, BufferManager* buffer_mgr) {
   pipeline_config_ = pipeline_config;
   context_ = context;
   rank_ = rank;
   attn_data_parallel_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
   buffers_ = buffers;
-  multi_batch_id_ = multi_batch_id;
 
   vocab_size_ = model_config.vocab_size;
   vocab_size_pad_ = DivRoundUp(model_config.vocab_size, runtime_config.parallel_basic_config.tensor_parallel_size) *

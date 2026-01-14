@@ -25,11 +25,9 @@ ModelPerformanceRunner::ModelPerformanceRunner(const std::string& config_path, c
                                                int16_t lower_layer_idx, int16_t upper_layer_idx) {
   InitEnvs(config_path, max_config, lower_layer_idx, upper_layer_idx);
   LoadModel();
-  model_instance_->AllocResources(multi_batch_id_);
 }
 
 ModelPerformanceRunner::~ModelPerformanceRunner() {
-  model_instance_->FreeResources(multi_batch_id_);
   model_instance_->Reset();
   py::finalize_interpreter();
 }
@@ -189,13 +187,13 @@ Status ModelPerformanceRunner::RunPerformanceForward(const PerfProfileConfig& pr
 
   std::vector<ForwardRequest> forward_reqs;
 
-  llm_runtime_->BuildForwardRequests(multi_batch_id_, infer_reqs_, forward_reqs);
+  llm_runtime_->BuildForwardRequests(infer_reqs_, forward_reqs);
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
   // warmup
   Status warmup_status = Status();
   for (size_t i = 0; i < profile_config.warmup_round; ++i) {
-    warmup_status = llm_runtime_->Forward(multi_batch_id_, infer_reqs_, false, forward_reqs);
+    warmup_status = llm_runtime_->Forward(infer_reqs_, false, forward_reqs);
   }
 
   // Sleep 100 ms to make nsys results easier to be analyzed
@@ -207,7 +205,7 @@ Status ModelPerformanceRunner::RunPerformanceForward(const PerfProfileConfig& pr
   g_profile_layer_forwarding_round = profile_config.layer_forward_round;
   Status result_status = Status();
   for (size_t i = 0; i < profile_config.profile_round; ++i) {
-    result_status = llm_runtime_->Forward(multi_batch_id_, infer_reqs_, false, forward_reqs);
+    result_status = llm_runtime_->Forward(infer_reqs_, false, forward_reqs);
     if (!result_status.OK()) {
       KLLM_LOG_ERROR << "Forward error. Msg: " << result_status.GetMessage();
       return result_status;

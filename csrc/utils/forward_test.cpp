@@ -127,7 +127,6 @@ class ForwardTest : public testing::Test {
     llama_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<LlamaModel> llama =
         std::make_shared<LlamaModel>(model_config, runtime_config, 0, context_, llama_weight);
-    llama->AllocResources(multi_batch_id);
 
     return {llama, llama_weight};
   }
@@ -167,7 +166,7 @@ class ForwardTest : public testing::Test {
 
     // 执行 Forward
     std::vector<ForwardRequest> forward_reqs = {forward};
-    Status status = llama->Forward(multi_batch_id, llama_weight, forward_reqs, nullptr, RunMode::kMain);
+    Status status = llama->Forward(llama_weight, forward_reqs, nullptr, RunMode::kMain);
     EXPECT_TRUE(status.OK()) << "Forward failed: " << status.GetMessage();
 
     // 输出 ForwardRequest 的 response
@@ -287,7 +286,7 @@ class ForwardTest : public testing::Test {
 
     // 执行 Forward
     std::vector<ForwardRequest> forward_reqs = {forward};
-    Status status = llama->Forward(multi_batch_id, llama_weight, forward_reqs, nullptr, RunMode::kMain);
+    Status status = llama->Forward(llama_weight, forward_reqs, nullptr, RunMode::kMain);
     EXPECT_TRUE(status.OK()) << "Forward failed: " << status.GetMessage();
 
     // 输出 ForwardRequest 的 response
@@ -364,7 +363,6 @@ class ForwardTest : public testing::Test {
   BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
   std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group_ = nullptr;
   std::shared_ptr<PrefixCacheManager> cache_manager_ = nullptr;
-  size_t multi_batch_id = 0;
 };
 
 TEST_F(ForwardTest, LogitsGatherAllTest) {

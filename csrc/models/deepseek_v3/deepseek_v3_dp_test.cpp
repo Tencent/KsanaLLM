@@ -35,7 +35,6 @@ class DeepSeekV3DPTest : public testing::Test {
   std::vector<std::shared_ptr<BlockAllocatorGroupInterface>> block_allocator_groups;
   std::vector<std::shared_ptr<PrefixCacheManager>> cache_managers;
   std::shared_ptr<Context> context{nullptr};
-  size_t multi_batch_id = 0;
   std::vector<std::shared_ptr<DeepSeekV3Model>> deepseek_v3_dps;
   std::vector<std::shared_ptr<BaseWeight>> deepseek_v3_weight_dps;
 
@@ -111,7 +110,6 @@ class DeepSeekV3DPTest : public testing::Test {
       std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
       std::shared_ptr<DeepSeekV3Model> deepseek_v3 =
           std::make_shared<DeepSeekV3Model>(model_config, runtime_config, device_id, context, deepseek_v3_weight);
-      deepseek_v3->AllocResources(multi_batch_id);
 
       deepseek_v3_dps.push_back(deepseek_v3);
       deepseek_v3_weight_dps.push_back(deepseek_v3_weight);
@@ -158,10 +156,9 @@ class DeepSeekV3DPTest : public testing::Test {
     for (int device_id : {0, 1}) {
       forward_threads.emplace_back([&, this, device_id]() {
         SetDevice(device_id);
-        EXPECT_TRUE(
-            deepseek_v3_dps[device_id]
-                ->Forward(multi_batch_id, deepseek_v3_weight_dps[device_id], forward_reqs, nullptr, RunMode::kMain)
-                .OK());
+        EXPECT_TRUE(deepseek_v3_dps[device_id]
+                        ->Forward(deepseek_v3_weight_dps[device_id], forward_reqs, nullptr, RunMode::kMain)
+                        .OK());
       });
     }
     for (auto &thread : forward_threads) {
@@ -217,7 +214,7 @@ class DeepSeekV3DPTest : public testing::Test {
     ExecuteForward(context_forward_reqs);
 
     // Chdck data hash.
-    float *logist_base_ptr = deepseek_v3_dps[0]->GetLogitsPtr(multi_batch_id);
+    float *logist_base_ptr = deepseek_v3_dps[0]->GetLogitsPtr();
     size_t context_hash0 = hash_fn(logist_base_ptr, model_config.vocab_size);
     size_t context_hash2 = hash_fn(logist_base_ptr + model_config.vocab_size, model_config.vocab_size);
     size_t context_hash1 = hash_fn(logist_base_ptr + (model_config.vocab_size * 2), model_config.vocab_size);

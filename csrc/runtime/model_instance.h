@@ -43,14 +43,14 @@ class ModelInstance {
   std::string name;
   std::string type;
 
-  Status Forward(size_t multi_batch_id, std::shared_ptr<BaseWeight> weight, InferStage stage,
-                 std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode);
+  Status Forward(std::shared_ptr<BaseWeight> weight, InferStage stage, std::vector<ForwardRequest>& forward_reqs,
+                 HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode);
 
   // Get  the data type.
   DataType GetWeightDataType() { return model_config_.weight_data_type; }
 
   // Get the base ptr of model's logits buf.
-  float* GetLogitsPtr(const size_t multi_batch_id);
+  float* GetLogitsPtr();
 
   const ModelConfig& GetModelConfig() { return model_config_; }
 
@@ -71,12 +71,6 @@ class ModelInstance {
     KLLM_LOG_INFO << "ModelInstance::Reset clear models and weights.";
     weight_instance_ = nullptr;
   }
-
-  // Allocate resources for a specific multi_batch_id
-  Status AllocResources(size_t multi_batch_id);
-
-  // Free resources for a specific multi_batch_id
-  Status FreeResources(size_t multi_batch_id);
 
   // Get the base model instance
   std::shared_ptr<BaseModel> GetBaseModel() { return model_instance_; }

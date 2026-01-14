@@ -454,8 +454,8 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
               MEMCPY_DEVICE_TO_HOST, stream);
 }
 
-Status Sampler::Sampling(size_t multi_batch_id, std::vector<SamplingRequest>& sampling_reqs, Stream& stream) {
-  PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}_{}", multi_batch_id, rank_), rank_);
+Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& stream) {
+  PROFILE_EVENT_SCOPE(Sampling_, fmt::format("Sampling_{}", rank_), rank_);
   float* device_logits = nullptr;
   SamplingDeviceParameter sampling_device_parameter;
   STATUS_CHECK_RETURN(PrepareDeviceLogitsAndParameter(sampling_reqs, sampling_device_parameter, device_logits, stream));

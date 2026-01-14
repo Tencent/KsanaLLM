@@ -17,10 +17,10 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
   vocab_size_ = env_->GetVocabSize();
 }
 
-void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+void ModelSampler::BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                         std::vector<SamplingRequest>& sampling_reqs,
                                         const bool enable_main_layers_sampler) {
-  PROFILE_EVENT_SCOPE(BuildSamplingRequest_, fmt::format("BuildSamplingRequest_{}", multi_batch_id));
+  PROFILE_EVENT_SCOPE(BuildSamplingRequest_, "BuildSamplingRequest");
   for (std::shared_ptr<ExecutorInferRequest> req_ptr : reqs) {
     SamplingRequest sampling_req;
     sampling_req.req_id = req_ptr->req_id;
@@ -35,7 +35,7 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
     sampling_req.request_target = std::make_shared<const decltype(req_ptr->request_target)>(req_ptr->request_target);
     sampling_req.logprobs = std::shared_ptr<decltype(req_ptr->logprobs)>(req_ptr, &req_ptr->logprobs);
     sampling_req.logits_offset = req_ptr->logits_offset;
-    sampling_req.logits_buf = req_ptr->model_instance->GetLogitsPtr(multi_batch_id);
+    sampling_req.logits_buf = req_ptr->model_instance->GetLogitsPtr();
     sampling_req.sampling_config = &(req_ptr->sampling_config);
     if (sampling_req.sampling_config->num_beams > 1) {
       sampling_req.sampling_config->logprobs_num =
@@ -51,8 +51,7 @@ void ModelSampler::BuildSamplingRequest(size_t multi_batch_id, std::vector<std::
   }
 }
 
-Status ModelSampler::GenerateAndApplyBitmask(size_t multi_batch_id,
-                                             std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
+Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
                                              std::vector<SamplingRequest>& sampling_reqs) {
   if (sampling_reqs.empty()) {
     return Status();
@@ -106,18 +105,15 @@ Status ModelSampler::GenerateAndApplyBitmask(size_t multi_batch_id,
 Status ModelSampler::Sampling(std::shared_ptr<NewModelOutput> model_output,
                               std::shared_ptr<SamplingOutput> sampling_output) {
   sampling_output->schedule_id = model_output->schedule_output->schedule_id;
-  sampling_output->multi_batch_id = model_output->multi_batch_id;
   sampling_output->schedule_output = model_output->schedule_output;
 
-  BuildSamplingRequest(model_output->multi_batch_id, model_output->schedule_output->executor_running_reqs,
-                       sampling_output->sampling_reqs, model_output->run_mode == RunMode::kMain);
+  BuildSamplingRequest(model_output->schedule_output->executor_running_reqs, sampling_output->sampling_reqs,
+                       model_output->run_mode == RunMode::kMain);
 
   // Generate and apply bitmask from Executor-side generators
-  GenerateAndApplyBitmask(model_output->multi_batch_id, model_output->schedule_output->executor_running_reqs,
-                          sampling_output->sampling_reqs);
+  GenerateAndApplyBitmask(model_output->schedule_output->executor_running_reqs, sampling_output->sampling_reqs);
 
-  sampler_->Sampling(model_output->multi_batch_id, sampling_output->sampling_reqs,
-                     context_->device->GetPrimaryComputeStream());
+  sampler_->Sampling(sampling_output->sampling_reqs, context_->device->GetPrimaryComputeStream());
   return Status();
 }
 

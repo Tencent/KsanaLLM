@@ -24,7 +24,6 @@ struct BatchRequestSchedInfo {
     size_t forwarding_token_num;
     size_t seq_len;
   };
-  size_t multi_batch_id;
   std::vector<RequestSchedInfo> req_info_list;
 };
 
@@ -63,9 +62,8 @@ class ScheduleEventTracer {
 };
 
 inline BatchRequestSchedInfo BuildBatchRequestSchedInfoFromInferReqs(
-    const std::vector<std::shared_ptr<InferRequest>>& reqs, size_t multi_batch_id) {
+    const std::vector<std::shared_ptr<InferRequest>>& reqs) {
   BatchRequestSchedInfo batch_info;
-  batch_info.multi_batch_id = multi_batch_id;
   batch_info.req_info_list.resize(reqs.size());
   for (size_t i = 0; i < reqs.size(); i++) {
     auto& req = reqs[i];
@@ -77,10 +75,8 @@ inline BatchRequestSchedInfo BuildBatchRequestSchedInfoFromInferReqs(
   return batch_info;
 }
 
-inline BatchRequestSchedInfo BuildBatchRequestSchedInfoFromForwardingReqs(const std::vector<ForwardRequest>& reqs,
-                                                                          size_t multi_batch_id) {
+inline BatchRequestSchedInfo BuildBatchRequestSchedInfoFromForwardingReqs(const std::vector<ForwardRequest>& reqs) {
   BatchRequestSchedInfo batch_info;
-  batch_info.multi_batch_id = multi_batch_id;
   batch_info.req_info_list.resize(reqs.size());
   for (size_t i = 0; i < reqs.size(); i++) {
     auto& req = reqs[i];
@@ -115,17 +111,15 @@ inline void RecordRequestSchedEvents(BatchRequestSchedInfo& batch_sched_info, in
 }
 
 inline void RecordRequestSchedEvents(const std::vector<std::shared_ptr<InferRequest>>& reqs, int rank,
-                                     size_t multi_batch_id, size_t attn_dp_group_id, const char* type,
-                                     RequestEventPhase phase) {
+                                     size_t attn_dp_group_id, const char* type, RequestEventPhase phase) {
   time_t time_ns = ProfileTimer::GetCurrentTimeInNs();
-  auto batch_info = BuildBatchRequestSchedInfoFromInferReqs(reqs, multi_batch_id);
+  auto batch_info = BuildBatchRequestSchedInfoFromInferReqs(reqs);
   RecordRequestSchedEventsWithTime(batch_info, rank, attn_dp_group_id, type, phase, time_ns);
 }
 
 inline void RecordRequestSchedEventsWithStartTime(std::vector<std::shared_ptr<InferRequest>> reqs, int rank,
-                                                  size_t multi_batch_id, size_t attn_dp_group_id, const char* type,
-                                                  time_t start_time_ns) {
-  auto batch_info = BuildBatchRequestSchedInfoFromInferReqs(reqs, multi_batch_id);
+                                                  size_t attn_dp_group_id, const char* type, time_t start_time_ns) {
+  auto batch_info = BuildBatchRequestSchedInfoFromInferReqs(reqs);
   RecordRequestSchedEventsWithTime(batch_info, rank, attn_dp_group_id, type, RequestEventPhase::Begin, start_time_ns);
   time_t time_ns = ProfileTimer::GetCurrentTimeInNs();
   RecordRequestSchedEventsWithTime(batch_info, rank, attn_dp_group_id, type, RequestEventPhase::End, time_ns);

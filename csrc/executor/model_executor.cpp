@@ -21,16 +21,12 @@ void ModelExecutor::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManag
 Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, HiddenUnitDeviceBuffer* hidden_unit,
                               std::shared_ptr<NewModelOutput> model_output) {
   model_output->schedule_output = model_input->schedule_output;
-  model_output->multi_batch_id = model_input->multi_batch_id;
   model_output->run_mode = model_input->run_mode;
-
-  // Alloc resources before forwarding
-  model_instance_->AllocResources(model_input->multi_batch_id);
 
   Status result_status = Status();
 #ifdef ENABLE_CUDA
-  result_status = model_instance_->Forward(model_input->multi_batch_id, model_weight_->GetWeight(), InferStage::kDecode,
-                                           model_input->reqs, hidden_unit, model_input->run_mode);
+  result_status = model_instance_->Forward(model_weight_->GetWeight(), InferStage::kDecode, model_input->reqs,
+                                           hidden_unit, model_input->run_mode);
 #else
   for (const auto& stage : {InferStage::kContext, InferStage::kDecode}) {
     std::vector<ForwardRequest> stage_reqs;
@@ -40,15 +36,13 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
         stage_reqs.emplace_back(req);
       }
     }
-    const Status status = model_instance_->Forward(model_input->multi_batch_id, model_weight_->GetWeight(), stage,
-                                                   stage_reqs, hidden_unit, model_input->run_mode);
+    const Status status =
+        model_instance_->Forward(model_weight_->GetWeight(), stage, stage_reqs, hidden_unit, model_input->run_mode);
     if (!status.OK()) {
       result_status = status;
     }
   }
 #endif
-
-  model_instance_->FreeResources(model_input->multi_batch_id);
   return result_status;
 }
 

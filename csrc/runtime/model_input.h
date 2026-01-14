@@ -12,9 +12,6 @@ namespace ksana_llm {
 
 class NewModelInput {
  public:
-  // The default batch_id, should remote later.
-  int multi_batch_id = 0;
-
   RunMode run_mode;
 
   // The schedule output.

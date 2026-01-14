@@ -132,7 +132,6 @@ class DeepSeekV3Test : public testing::Test {
   std::shared_ptr<BlockAllocatorGroupInterface> executor_block_group;
   std::shared_ptr<PrefixCacheManager> cache_manager = nullptr;
   std::shared_ptr<Context> context{nullptr};
-  size_t multi_batch_id = 0;
   std::vector<std::vector<int>> expected_tokens;
   std::shared_ptr<HiddenUnitBufferHelper> hidden_unit_buffer_helper = nullptr;
   HiddenUnitDeviceBuffer *hidden_unit = nullptr;
@@ -161,7 +160,6 @@ class DeepSeekV3Test : public testing::Test {
     std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
     std::shared_ptr<DeepSeekV3Model> deepseek_v3 =
         std::make_shared<DeepSeekV3Model>(model_config, runtime_config, device_id, context, deepseek_v3_weight);
-    deepseek_v3->AllocResources(multi_batch_id);
 
     // ContextDecode
     auto forward = std::make_unique<ForwardRequest>();
@@ -214,8 +212,7 @@ class DeepSeekV3Test : public testing::Test {
     decode_forward->infer_stage = InferStage::kDecode;
     decode_forward->kv_cached_token_num = decode_forward->forwarding_tokens->size() - 1;
     std::vector<ForwardRequest> forward_reqs = {*forward, *decode_forward};
-    EXPECT_TRUE(
-        deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kMain).OK());
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kMain).OK());
     StreamSynchronize(context->device->GetPrimaryComputeStream());
 
     auto forward_1 = std::make_unique<ForwardRequest>(*forward);
@@ -223,13 +220,13 @@ class DeepSeekV3Test : public testing::Test {
     std::vector<ForwardRequest> multi_forward_reqs = {*forward_1, *forward_2};
     // warmup
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, hidden_unit, RunMode::kMain);
+      deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, hidden_unit, RunMode::kMain);
       StreamSynchronize(context->device->GetPrimaryComputeStream());
     }
     // test performance
     EventRecord(start, context->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, hidden_unit, RunMode::kMain);
+      deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, hidden_unit, RunMode::kMain);
       StreamSynchronize(context->device->GetPrimaryComputeStream());
     }
     EventRecord(stop, context->device->GetPrimaryComputeStream());
@@ -254,7 +251,7 @@ class DeepSeekV3Test : public testing::Test {
     sample_req.sampling_result_tokens = &generated_tokens0;
     sample_req.logprobs = logprobs;
     sample_req.ngram_dict = &ngram_dict;
-    sample_req.logits_buf = deepseek_v3->GetLogitsPtr(multi_batch_id);
+    sample_req.logits_buf = deepseek_v3->GetLogitsPtr();
     SamplingConfig sample_config;
     sample_config.num_beams = 1;
     sample_config.topk = 1;
@@ -269,14 +266,14 @@ class DeepSeekV3Test : public testing::Test {
     SamplingRequest decode_sample_req = sample_req;
     decode_sample_req.sampling_result_tokens = &generated_tokens1;
     decode_sample_req.logits_offset = forward_reqs[1].logits_offset;
-    decode_sample_req.logits_buf = deepseek_v3->GetLogitsPtr(multi_batch_id);
+    decode_sample_req.logits_buf = deepseek_v3->GetLogitsPtr();
 
     BatchSchedulerConfig batch_scheduler_config;
     Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
 
     std::vector<SamplingRequest> sample_reqs = {sample_req, decode_sample_req};
     std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
-    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
+    sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -297,9 +294,8 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
-    EXPECT_TRUE(
-        deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kMain).OK());
-    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kMain).OK());
+    sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -326,7 +322,7 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, multi_forward_reqs, hidden_unit, RunMode::kMain);
+      deepseek_v3->Forward(deepseek_v3_weight, multi_forward_reqs, hidden_unit, RunMode::kMain);
     }
     EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
@@ -339,9 +335,8 @@ class DeepSeekV3Test : public testing::Test {
       forward_req.infer_stage = InferStage::kContext;
       forward_req.kv_cached_token_num = 0;
     }
-    EXPECT_TRUE(
-        deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kNextN).OK());
-    sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
+    EXPECT_TRUE(deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kNextN).OK());
+    sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
     // Check if generated tokens match any group of expected tokens
@@ -359,7 +354,7 @@ class DeepSeekV3Test : public testing::Test {
 
     EventRecord(start, context->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      deepseek_v3->Forward(multi_batch_id, deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kNextN);
+      deepseek_v3->Forward(deepseek_v3_weight, forward_reqs, hidden_unit, RunMode::kNextN);
       StreamSynchronize(context->device->GetPrimaryComputeStream());
     }
     EventRecord(stop, context->device->GetPrimaryComputeStream());

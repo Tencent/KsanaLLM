@@ -10,11 +10,11 @@
 #include "models/qwen/qwen_model.h"
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
+#include "test.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
-#include "test.h"
 
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/pytorch_file_tensor_loader.h"
@@ -92,7 +92,6 @@ class QwenTest : public testing::Test {
   std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
   std::shared_ptr<PrefixCacheManager> cache_manager = nullptr;
   std::shared_ptr<Context> context{nullptr};
-  size_t multi_batch_id = 0;
   std::vector<std::vector<int>> expected_tokens;
 
   template <typename weight_data_type>
@@ -116,7 +115,6 @@ class QwenTest : public testing::Test {
     std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight(/*rank*/);
     std::shared_ptr<QwenModel> qwen =
         std::make_shared<QwenModel>(model_config, runtime_config, device_id, context, qwen_weight);
-    qwen->AllocResources(multi_batch_id);
 
     // ContextDecode
     ForwardRequest forward;
@@ -171,17 +169,17 @@ class QwenTest : public testing::Test {
     Singleton<LayerProgressTracker>::GetInstance()->RegisterCallback([&](int device_id, int layer_index) {
       KLLM_LOG_INFO << "LayerProgressTracker : device_id: " << device_id << " , layer_index: " << layer_index;
     });
-    EXPECT_TRUE(qwen->Forward(multi_batch_id, qwen_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    EXPECT_TRUE(qwen->Forward(qwen_weight, forward_reqs, nullptr, RunMode::kMain).OK());
     Singleton<LayerProgressTracker>::GetInstance()->Cleanup();
     std::vector<ForwardRequest> multi_forward_reqs = {forward, forward};
     // warmup
     for (int i = 0; i < rounds; ++i) {
-      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
+      qwen->Forward(qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
     // test performance
     EventRecord(start, context->device->GetPrimaryComputeStream());
     for (int i = 0; i < rounds; ++i) {
-      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
+      qwen->Forward(qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
     EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);
@@ -204,7 +202,7 @@ class QwenTest : public testing::Test {
     sample_req.sampling_result_tokens = &generated_tokens0;
     sample_req.logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>(logprobs);
     sample_req.ngram_dict = &ngram_dict;
-    sample_req.logits_buf = qwen->GetLogitsPtr(multi_batch_id);
+    sample_req.logits_buf = qwen->GetLogitsPtr();
     sample_req.model_config = &model_config;
     SamplingConfig sample_config;
     sample_config.num_beams = 1;
@@ -219,7 +217,7 @@ class QwenTest : public testing::Test {
     SamplingRequest decode_sample_req = sample_req;
     decode_sample_req.sampling_result_tokens = &generated_tokens1;
     decode_sample_req.logits_offset = forward_reqs[1].logits_offset;
-    decode_sample_req.logits_buf = qwen->GetLogitsPtr(multi_batch_id);
+    decode_sample_req.logits_buf = qwen->GetLogitsPtr();
 
     BatchSchedulerConfig batch_scheduler_config;
     Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -247,7 +245,7 @@ class QwenTest : public testing::Test {
       forward_req.infer_stage = InferStage::kDecode;
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
-    EXPECT_TRUE(qwen->Forward(multi_batch_id, qwen_weight, forward_reqs, nullptr, RunMode::kMain).OK());
+    EXPECT_TRUE(qwen->Forward(qwen_weight, forward_reqs, nullptr, RunMode::kMain).OK());
     sampler->Sampling(0, sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
@@ -275,7 +273,7 @@ class QwenTest : public testing::Test {
       forward_req.kv_cached_token_num = forward_req.forwarding_tokens->size() - 1;
     }
     for (int i = 0; i < rounds; ++i) {
-      qwen->Forward(multi_batch_id, qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
+      qwen->Forward(qwen_weight, multi_forward_reqs, nullptr, RunMode::kMain);
     }
     EventRecord(stop, context->device->GetPrimaryComputeStream());
     EventSynchronize(stop);

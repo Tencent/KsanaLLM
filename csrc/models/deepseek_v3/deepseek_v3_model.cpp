@@ -320,8 +320,7 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
 }
 
 Status DeepSeekV3Model::LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode) {
-  PROFILE_EVENT_SCOPE(DS_LayerForward_, fmt::format("DS_LayerForward_{}", forwarding_context.GetMultiBatchId()),
-                      forwarding_context.GetCurrentRank());
+  PROFILE_EVENT_SCOPE(DS_LayerForward_, "DS_LayerForward", forwarding_context.GetCurrentRank());
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
 
   if (run_mode == RunMode::kMain) {
