@@ -34,6 +34,7 @@
 #include "layers/silu_mul_layer.h"
 #include "models/common_moe/moe_config.h"
 #include "test.h"
+#include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/search_status.h"
 #include "utils/singleton.h"
 
@@ -88,8 +89,19 @@ class LayerTest : public testing::Test {
     runtime_config.inter_data_type = model_config.weight_data_type;
     runtime_config.w4afp8_moe_backend = W4AFP8_MOE_BACKEND::Default;
 
-    Singleton<Environment>::GetInstance()->SetBlockManagerConfig(block_manager_config);
+    AttentionBackendManager::GetInstance()->Initialize();
+
+    const auto& env = Singleton<Environment>::GetInstance();
+    env->SetBlockManagerConfig(block_manager_config);
+
     context_ = std::make_shared<Context>();
+
+    context_->global.reset(new GlobalContext(1, 1, 1, env));
+    context_->global->InitDistributedConfig();
+
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device = std::make_shared<DeviceContext>(1);
+    context_->device->ext->InitNcclParam(nccl_uid);
   }
 
   // 在每个测试用例执行之后调用的函数
@@ -113,7 +125,6 @@ TEST_F(LayerTest, AttentionLayerTest) {
 #endif
 
 #ifdef ENABLE_CUDA
-  std::shared_ptr<Context> context = std::make_shared<Context>();
   FlashAttentionLayer flash_attention_layer;
   QuantMode quant_mode = QUANT_NONE;
   int head_num = 32;
@@ -176,7 +187,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          true,
                          mrope_section_ptr,
                          enable_qk_pre_norm_before_rotary_pos},
-                        runtime_config, context, 0)
+                        runtime_config, context_, 0)
                   .OK());
 
   Tensor qkv, input_len, prefix_offsets, pos, mask, forward_shape, flag_tensor, flexible_rotary_embedding_pos,
@@ -307,7 +318,7 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          false,
                          nullptr,
                          enable_qk_pre_norm_before_rotary_pos},
-                        runtime_config, context, 0)
+                        runtime_config, context_, 0)
                   .OK());
 #endif
 }
@@ -1479,6 +1490,7 @@ TEST_F(LayerTest, MoeLayerTest) {
   constexpr int kDeviceRank = 0;
   using dtype = __nv_bfloat16;
   using alpha_dtype = float;
+  setenv("QUANT_PROFILE", "0", 1);
 
   ModelConfig new_model_config = model_config;
   RuntimeConfig new_runtime_config = runtime_config;
@@ -1490,6 +1502,7 @@ TEST_F(LayerTest, MoeLayerTest) {
   // params
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;  // 用不到
   size_t max_token_num = 4096;
+  int layer_idx = 10;
   size_t expert_num = 32;
   size_t expert_hidden_size = 7168;
   size_t expert_inter_size = 2048;
@@ -1512,6 +1525,7 @@ TEST_F(LayerTest, MoeLayerTest) {
   std::vector<std::any> params;
   params.push_back(moe_scale_norm_mode);
   params.push_back(max_token_num);
+  params.push_back(layer_idx);
   params.push_back(expert_num);
   params.push_back(expert_hidden_size);
   params.push_back(expert_inter_size);
@@ -1939,6 +1953,8 @@ TEST_F(LayerTest, MoeLayerTest) {
       torch_output.index_add_(0, activated_tokens.nonzero().squeeze(), (fc2 * final_scale).to(torch_output.dtype()));
     }
   }
+
+  unsetenv("QUANT_PROFILE");
 #endif
 }
 
@@ -1949,9 +1965,12 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
   }
   constexpr int kDeviceRank = 0;
 
+  setenv("QUANT_PROFILE", "10", 1);
+
   // params
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;  // 用不到
   size_t max_token_num = 4096;
+  int layer_idx = 10;
   size_t expert_num = 32;
   size_t expert_hidden_size = 7168;
   size_t expert_inter_size = 2048;
@@ -1974,6 +1993,7 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
   std::vector<std::any> params;
   params.push_back(moe_scale_norm_mode);
   params.push_back(max_token_num);
+  params.push_back(layer_idx);
   params.push_back(expert_num);
   params.push_back(expert_hidden_size);
   params.push_back(expert_inter_size);
@@ -2031,13 +2051,15 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
 
   // 有缓存，创建多次耗时不应该增加太多
   EXPECT_TRUE(2 * duration12.count() > duration23.count());
+
+  unsetenv("QUANT_PROFILE");
 #endif
 }
 
 TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
 #ifdef ENABLE_CUDA
   // 仅在 SM90 架构上运行此测试
-  if (context_->ext->GetComputeCapacity() != 90) {
+  if (context_->device->ext->GetComputeCapacity() != 90) {
     return;
   }
 

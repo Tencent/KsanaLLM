@@ -42,7 +42,8 @@ if(WITH_TOPS)
 endif()
 
 add_library(layers STATIC ${layers_SRCS} ${layers_nvidia_SRCS} ${layers_ascend_SRCS} ${layers_zixiao_SRCS})
-target_link_libraries(layers PUBLIC 
+
+target_link_libraries(layers PUBLIC
   kernels ${layers_nvidia_LIBS} ${layers_ascend_LIBS} layer_progress_tracker runtime
 )
 
@@ -62,4 +63,4 @@ endif()
 file(GLOB_RECURSE layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/*test.cpp
   ${layers_test_nvidia_SRCS} ${layers_test_ascend_SRCS})
 message(STATUS "layers_test_SRCS: ${layers_test_SRCS}")
-# cpp_test(layers_test SRCS ${layers_test_SRCS} DEPS layers runtime utils)
+cpp_test(layers_test SRCS ${layers_test_SRCS} DEPS layers runtime utils executor)
