@@ -47,9 +47,6 @@ class MultiHeadLatentAttention {
   static Status CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, MlaBuffers& mla_buffers);
 
-  Status AcquireBuffers(ForwardingContext& forwarding_context);
-  Status ReleaseBuffers();
-
  private:
   const int layer_idx_;
   const int tensor_parallel_size_;

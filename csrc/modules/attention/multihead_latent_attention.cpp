@@ -141,19 +141,6 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   return Status();
 }
 
-Status MultiHeadLatentAttention::AcquireBuffers(ForwardingContext& forwarding_context) {
-  // TODO(yancyliu): Get tensors from kv_lora_or_q_nope_rope_buffer, q_nope_buffer, q_rope_buffer,
-  // kv_buffer, k_rope_buffer, topk_indices_buffer in mla_buffers_. Reset its shape from batch_size and token_num, and
-  // then allocate tensor memory.
-  return Status();
-}
-
-Status MultiHeadLatentAttention::ReleaseBuffers() {
-  // TODO(yancyliu): Get tensor from kv_lora_or_q_nope_rope_buffer, q_nope_buffer, q_rope_buffer,
-  // kv_buffer, k_rope_buffer, topk_indices_buffer in mla_buffers_. Then release tenosr memory.
-  return Status();
-}
-
 Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                          std::vector<Tensor>& reduce_buffer_tensors,
                                          std::shared_ptr<TpCommunicator> tp_comm, bool is_multi_token_forward,

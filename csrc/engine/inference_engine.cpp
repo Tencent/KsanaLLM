@@ -19,8 +19,6 @@
 #include "runtime/weight_instance.h"
 #include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
-#include "utils/dynamic_memory_counter.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -34,14 +32,6 @@ namespace ksana_llm {
 InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue,
                                  std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
     : env_(env), context_(context), request_queue_(request_queue) {
-#ifdef ENABLE_ACL
-  // Disable dynamic memory buffer for ascend device, because atb attention maybe crash in this.
-  DeviceMemoryPool::Disable();
-#else
-  // TODO(yancyliu): Enable memory pool later.
-  DeviceMemoryPool::Disable();
-#endif
-
   schedule_output_pool_ = std::make_shared<ScheduleOutputPool>();
   if (!context_->global->IsDistributedWorker()) {
     sampling_output_pool_ = std::make_shared<SamplingOutputPool>();

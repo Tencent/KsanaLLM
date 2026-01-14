@@ -3,7 +3,6 @@
  * ==============================================================================*/
 #include "model_performance/model_performance_runner.h"
 #include "model_performance/perf_profile_config_builder_for_json.h"
-#include "utils/dynamic_memory_pool.h"
 #include "tests/test.h"
 
 using namespace ksana_llm;
@@ -12,7 +11,6 @@ class ModelPerformanceRunnerTest : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
-    DeviceMemoryPool::Disable();
 
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();

@@ -365,8 +365,6 @@ Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::Ba
       BuildBatchRequestSchedInfoFromForwardingReqs(forward_reqs, multi_batch_id);
 
   forwarding_context->UpdateBeforeForward(forward_reqs, run_mode);
-  forwarding_context->AcquireBuffers();
-  model_buffers_.AcquireBuffers(forwarding_context->GetModelInput());
 
   if (!context_->global->IsDistributedWorker()) {
     RecordRequestSchedEventWithFContext(*forwarding_context, "PrepareForwarding", RequestEventPhase::End);
@@ -391,9 +389,6 @@ Status CommonModel::Forward(size_t multi_batch_id, std::shared_ptr<ksana_llm::Ba
   if (context_->global->IsSamplingNode()) {
     LmHead(*forwarding_context, base_weight, forward_reqs, run_mode);
   }
-
-  model_buffers_.ReleaseBuffers();
-  forwarding_context->ReleaseBuffers();
 
   time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
   KLLM_LOG_DEBUG << "CommonModel Forward multi_batch_id=" << multi_batch_id

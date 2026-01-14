@@ -19,7 +19,6 @@
 #include "configure/environment.h"
 #include "device/device_types.h"
 #include "profiler/profile_event.h"
-#include "utils/dynamic_memory_counter.h"
 #include "utils/singleton.h"
 
 namespace ksana_llm {

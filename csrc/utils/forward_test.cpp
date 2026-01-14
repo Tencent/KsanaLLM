@@ -12,7 +12,6 @@
 #include "samplers/sampler.h"
 #include "tests/test.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
@@ -46,8 +45,6 @@ bool ExpectNearRelative(float expected, float actual, float rel_error) {
 class ForwardTest : public testing::Test {
  protected:
   void SetUp() override {
-    DeviceMemoryPool::Disable();
-
     context_ = std::make_shared<Context>();
     // 解析 config.json，初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;

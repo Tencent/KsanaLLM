@@ -16,9 +16,6 @@ class CustomAllReduceSumLayer : public BaseLayer {
 
   void Clear() override;
 
-  void ResetInputBuffer(void* input);
-  void ResetSignalBuffer(void* signal, size_t signal_sz);
-
  private:
   template <typename T>
   Status ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors);

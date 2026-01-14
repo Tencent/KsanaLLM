@@ -10,7 +10,6 @@
 #include "models/qwen/qwen_model.h"
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
@@ -27,7 +26,6 @@ class QwenTest : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
-    DeviceMemoryPool::Disable();
     const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
     std::string model_path = "/model/qwen1.5-hf/0.5B-Chat";

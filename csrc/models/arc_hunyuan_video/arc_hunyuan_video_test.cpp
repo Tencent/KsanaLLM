@@ -10,7 +10,6 @@
 #include "runtime/weight_instance.h"
 #include "test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
 
@@ -20,7 +19,6 @@ class ArcHunyuanVideoTest : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
-    DeviceMemoryPool::Disable();
     const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     const std::string test_name = test_info->name();
     std::string model_path = "/model/ARC-Hunyuan-Video-7B";

@@ -60,9 +60,6 @@ struct ModelBuffers {
 
   void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
             const RuntimeConfig& runtime_config, BufferManager* buffer_mgr);
-
-  Status AcquireBuffers(std::shared_ptr<ModelInput>& model_input);
-  Status ReleaseBuffers();
 };
 
 class ForwardingContext {
@@ -108,9 +105,6 @@ class ForwardingContext {
   inline void SetCurrentRank(const int rank) { rank_ = rank; }
 
   inline const PipelineConfig& GetPipelineConfig() { return pipeline_config_; }
-
-  Status AcquireBuffers();
-  Status ReleaseBuffers();
 
  private:
   // Rank of current inference device

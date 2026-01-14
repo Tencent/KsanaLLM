@@ -12,7 +12,6 @@
 #include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
@@ -26,10 +25,7 @@ using namespace ksana_llm;
 
 class DeepSeekV3DPTest : public testing::Test {
  protected:
-  void SetUp() override {
-    InitLoguru();
-    DeviceMemoryPool::Disable();
-  }
+  void SetUp() override { InitLoguru(); }
 
   void TearDown() override {}
 

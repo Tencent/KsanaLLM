@@ -88,18 +88,6 @@ void ModelCommunicator::InitTensorParaCustomAllReduceSumLayer(Tensor* input, con
       runtime_config, context_, rank_);
 }
 
-void ModelCommunicator::AcquireSignalBuffer(size_t max_size) {
-  size_t largest_part = max_size / tp_size_ + max_size % tp_size_;
-  size_t signal_sz = sizeof(llm_kernels::nvidia::Signal) + largest_part;
-  tp_signal_tensor_.shape = {signal_sz};
-  tp_signal_tensor_.Acquire();
-  tp_custom_all_reduce_sum_layer_->ResetSignalBuffer(tp_signal_tensor_.GetPtr<void>(), signal_sz);
-}
-
-void ModelCommunicator::ReleaseSignalBuffer() { tp_signal_tensor_.Release(); }
-
-void ModelCommunicator::ResetInputBuffer(void* input) { tp_custom_all_reduce_sum_layer_->ResetInputBuffer(input); }
-
 #endif
 
 ModelCommunicator::~ModelCommunicator() {

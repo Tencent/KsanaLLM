@@ -7,7 +7,6 @@
 #include "device/device_types.h"
 #include "device/device_utils.h"
 #include "fmt/core.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/logger.h"
 #include "utils/string_utils.h"
 
@@ -50,11 +49,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
   if (location_ == MemoryLocation::LOCATION_DEVICE) {
     use_continuous_memory = true;
     size_t dev_bytes = (block_num_ + 1) * block_size_;
-    if (!DeviceMemoryPool::Empty()) {
-      base_mem_ptr = DeviceMemoryPool::GetMemoryPool()->Allocate(dev_bytes, true);
-    } else {
-      malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), dev_bytes);
-    }
+    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), dev_bytes);
     blocks_base_ptr_ = base_mem_ptr;
   }
 #endif
@@ -66,11 +61,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
     if (use_continuous_memory) {
       memory_ptr = reinterpret_cast<uint8_t*>(base_mem_ptr) + block_id * block_size_;
     } else {
-      if (location_ == MemoryLocation::LOCATION_DEVICE && !DeviceMemoryPool::Empty()) {
-        memory_ptr = DeviceMemoryPool::GetMemoryPool()->Allocate(block_size_, true);
-      } else {
-        malloc_fn_(&memory_ptr, block_size_);
-      }
+      malloc_fn_(&memory_ptr, block_size_);
     }
     allocated_blocks_.emplace(block_id, memory_ptr);
   }
@@ -86,11 +77,7 @@ void ExecutorBlockAllocator::Clear() {
     std::unique_lock<std::mutex> lock(mutex_);
 
     if (blocks_base_ptr_ != nullptr) {
-      if (location_ == MemoryLocation::LOCATION_DEVICE && !DeviceMemoryPool::Empty()) {
-        DeviceMemoryPool::GetMemoryPool()->Free(blocks_base_ptr_);
-      } else {
-        free_fn_(blocks_base_ptr_);
-      }
+      free_fn_(blocks_base_ptr_);
       blocks_base_ptr_ = nullptr;
     }
     allocated_blocks_.clear();
@@ -101,11 +88,7 @@ void ExecutorBlockAllocator::Clear() {
   {
     auto clear_fn = [&](std::unordered_map<int, void*>& blocks) -> void {
       for (auto it = blocks.begin(); it != blocks.end();) {
-        if (location_ == MemoryLocation::LOCATION_DEVICE && !DeviceMemoryPool::Empty()) {
-          DeviceMemoryPool::GetMemoryPool()->Free(it->second);
-        } else {
-          free_fn_(it->second);
-        }
+        free_fn_(it->second);
         it = blocks.erase(it);
       }
     };

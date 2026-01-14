@@ -17,8 +17,6 @@
 #include "device/device_utils.h"
 #include "models/common/common_config.h"
 #include "models/common_moe/moe_config.h"
-#include "utils/dynamic_memory_counter.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/gguf_file_tensor_loader.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
@@ -806,15 +804,8 @@ Status ScheduleConfigParser::CalculateBlockNumber(size_t device_free, size_t dev
         alignment_bytes;
   } else {
     size_t reserved_memory_size = 0;
-    if (!DeviceMemoryPool::Empty()) {
-      reserved_memory_size =
-          DivRoundUp(DynamicMemoryCounter::GetMemoryBytes(0) * block_manager_config_.dynamic_reusable_memory_ratio,
-                     alignment_bytes) *
-          alignment_bytes;
-    } else {
-      float device_reserved_ratio = block_manager_config_.reserved_device_memory_ratio;
-      reserved_memory_size = DivRoundUp((device_total * device_reserved_ratio), alignment_bytes) * alignment_bytes;
-    }
+    float device_reserved_ratio = block_manager_config_.reserved_device_memory_ratio;
+    reserved_memory_size = DivRoundUp((device_total * device_reserved_ratio), alignment_bytes) * alignment_bytes;
 
     device_block_memory_size =
         DivRoundDown((reserved_memory_size < device_free ? device_free - reserved_memory_size : 0ul), alignment_bytes) *

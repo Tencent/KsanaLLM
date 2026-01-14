@@ -8,7 +8,6 @@
 
 #include "csrc/kernels/nvidia/all_reduce/custom_all_reduce.h"
 #include "kernels/nvidia/kernel_wrapper.h"
-#include "utils/dynamic_memory_pool.h"
 
 namespace ksana_llm {
 
@@ -93,14 +92,6 @@ void CustomAllReduceSumLayer::Clear() {
       }
     }
   }
-}
-
-void CustomAllReduceSumLayer::ResetInputBuffer(void* input) { input_handles_[rank_] = input; }
-
-void CustomAllReduceSumLayer::ResetSignalBuffer(void* signal, size_t signal_sz) {
-  // The threads in reduce group must be barriered, otherwise the reduce myabe hanged.
-  CUDA_CHECK(cudaMemset(signal, 0x0, signal_sz));
-  signals_[rank_] = signal;
 }
 
 template <typename T>

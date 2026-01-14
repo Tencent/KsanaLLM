@@ -715,7 +715,7 @@ Status DeepSeekV3WeightLoader::InitExpertMap(const size_t& num_experts, const si
       }
     }
     Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {0}, nullptr,
-                               &(context_->device->GetMemoryManageStream()), false, "expert_map");
+                               &(context_->device->GetMemoryManageStream()), "expert_map");
     device_model_weights["expert_map"] = dev_tensor;
   }
   return Status();

@@ -88,9 +88,7 @@ Status DeepSeekV3DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   }
 
   // Mla
-  mla_->AcquireBuffers(forwarding_context);
   mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_, is_multi_token_forward, forwarding_context);
-  mla_->ReleaseBuffers();
 
   // Mla all reduce
   if (forwarding_context.GetModelCommunicator() && enable_full_shared_expert_) {

@@ -14,7 +14,6 @@
 #include "3rdparty/LLM_kernels/csrc/utils/common.h"
 #include "device/common_device.h"
 #include "device/device_types.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
@@ -23,7 +22,7 @@ namespace ksana_llm {
 Tensor::Tensor(const std::string& name) : name(name) {}
 
 Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, void* data_ptr,
-               Stream* stream, bool lazy_allocate, const std::string& name)
+               Stream* stream, const std::string& name)
     : name(name), location(location), dtype(dtype), shape(shape), data_ptr(data_ptr), stream_(stream) {
   if (dtype == DataType::TYPE_INVALID) {
     // For dummy tensor, with type TYPE_INVALID, checker is disabled.
@@ -44,9 +43,7 @@ Tensor::Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t
     is_shared_buffer_ = true;
   } else if (GetElementNumber() == 0) {
     this->data_ptr = nullptr;
-  } else if (!lazy_allocate ||
-             (location != MemoryLocation::LOCATION_DEVICE && location != MemoryLocation::LOCATION_DEVICE_IPC) ||
-             DeviceMemoryPool::IsDisabled()) {  // Do not allocate memory if lazy_allocate enabled.
+  } else {
     AcquireImpl();
   }
 
@@ -87,44 +84,14 @@ void Tensor::AcquireImpl() {
       total_bytes = RoundUp(total_bytes, 1ul << 21);
     }
     if (location == MemoryLocation::LOCATION_DEVICE || location == MemoryLocation::LOCATION_DEVICE_IPC) {
-      if (!DeviceMemoryPool::Empty()) {
-        constexpr size_t head_meta_bytes = 4096;
-        constexpr size_t tail_meta_bytes = 4096;
-        if (MemoryChecker::Enabled()) {
-          total_bytes += (head_meta_bytes + tail_meta_bytes);
-        }
-
-        data_ptr = DeviceMemoryPool::GetMemoryPool()->Allocate(total_bytes, false);
-
-        if (MemoryChecker::Enabled()) {
-          data_ptr += head_meta_bytes;
-          total_bytes -= (head_meta_bytes + tail_meta_bytes);
-          std::string tensor_name = name.empty() ? std::to_string(reinterpret_cast<uintptr_t>(this)) : name;
-          KLLM_LOG_DEBUG << "Add tensor " << tensor_name << " to check list.";
-
-          Memset(data_ptr - head_meta_bytes, 0, head_meta_bytes);
-          Memset(data_ptr + total_bytes, 0, tail_meta_bytes);
-
-          MemoryChecker::AddMemoryBlock(tensor_name, data_ptr - head_meta_bytes, head_meta_bytes,
-                                        data_ptr + total_bytes, tail_meta_bytes, 0);
-        }
+      if (stream_ != nullptr) {
+        MallocAsync(&data_ptr, total_bytes, *stream_);
       } else {
-        if (stream_ != nullptr) {
-          MallocAsync(&data_ptr, total_bytes, *stream_);
-        } else {
-          Malloc(&data_ptr, total_bytes);
-        }
+        Malloc(&data_ptr, total_bytes);
       }
     } else if (location == MemoryLocation::LOCATION_HOST) {
       HostAlloc(&data_ptr, total_bytes);
     }
-  }
-}
-
-void Tensor::Acquire() {
-  // Allocate memory only if memory pool is enabled.
-  if (DeviceMemoryPool::IsEnabled()) {
-    AcquireImpl();
   }
 }
 
@@ -139,33 +106,15 @@ void Tensor::ReallocateMemory(MemoryLocation location, DataType dtype, const std
 void Tensor::ReleaseImpl() {
   if (data_ptr != nullptr && !is_shared_buffer_) {
     if (location == MemoryLocation::LOCATION_DEVICE || location == MemoryLocation::LOCATION_DEVICE_IPC) {
-      if (!DeviceMemoryPool::Empty()) {
-        constexpr size_t head_meta_bytes = 4096;
-        if (MemoryChecker::Enabled()) {
-          std::string tensor_name = name.empty() ? std::to_string(reinterpret_cast<uintptr_t>(this)) : name;
-          KLLM_LOG_DEBUG << "Remove tensor " << tensor_name << " from check list.";
-          MemoryChecker::RemoveMemoryBlock(tensor_name);
-          data_ptr -= head_meta_bytes;
-        }
-        DeviceMemoryPool::GetMemoryPool()->Free(data_ptr);
+      if (stream_ != nullptr) {
+        FreeAsync(data_ptr, *stream_);
       } else {
-        if (stream_ != nullptr) {
-          FreeAsync(data_ptr, *stream_);
-        } else {
-          Free(data_ptr);
-        }
+        Free(data_ptr);
       }
     } else if (location == MemoryLocation::LOCATION_HOST) {
       HostFree(data_ptr);
     }
     data_ptr = nullptr;
-  }
-}
-
-void Tensor::Release() {
-  // Release memory only if memory pool is enabled.
-  if (DeviceMemoryPool::IsEnabled()) {
-    ReleaseImpl();
   }
 }
 
@@ -220,13 +169,6 @@ size_t Tensor::GetTotalBytes() const {
 }
 
 Tensor Tensor::GetView(const std::vector<size_t>& shape, const size_t offset) const {
-  if (MemoryChecker::Enabled()) {
-    KLLM_CHECK_WITH_INFO(
-        offset + std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) <=
-            GetElementNumber(),
-        fmt::format("Check device memory {} error, out of memory bound.", name));
-  }
-
   return Tensor(location, dtype, shape, reinterpret_cast<void*>(GetPtr<uint8_t>() + offset * GetDTypeSize()));
 }
 
@@ -414,77 +356,6 @@ void Tensor::LoadFromNpyFile(const std::string& file_path) {
 
   free(file_host_data_ptr);
   fclose(f_ptr);
-}
-
-MemoryChecker::MemoryChecker() {}
-
-bool MemoryChecker::Enabled() { return enabled_; }
-
-void MemoryChecker::AddMemoryBlock(const std::string& name, void* head_ptr, size_t head_bytes, void* tail_ptr,
-                                   size_t tail_bytes, uint8_t expect_value) {
-  if (!Enabled()) {
-    return;
-  }
-
-  MemoryChecker::MemoryMeta memory_meta{head_ptr, head_bytes, tail_ptr, tail_bytes, expect_value};
-  check_memory_map_[name] = memory_meta;
-}
-
-void MemoryChecker::RemoveMemoryBlock(const std::string& name) {
-  if (!Enabled()) {
-    return;
-  }
-
-  if (check_memory_map_.find(name) != check_memory_map_.end()) {
-    check_memory_map_.erase(name);
-  }
-}
-
-void MemoryChecker::CheckMemory(bool synchronize_device) {
-  if (!Enabled()) {
-    return;
-  }
-
-  if (synchronize_device) {
-    DeviceSynchronize();
-  }
-
-  bool check_result = true;
-  std::unordered_map<std::string, MemoryMeta>& check_map = check_memory_map_;
-  for (const auto& [name, memory_meta] : check_map) {
-    if (memory_meta.head_ptr == nullptr || memory_meta.tail_ptr == nullptr) {
-      KLLM_LOG_ERROR << "Check device memory " << name << " error, null pointer found.";
-      continue;
-    }
-
-    bool check_head = CheckMemoryValueImpl(memory_meta.head_ptr, memory_meta.head_bytes, memory_meta.expect_value);
-    bool check_tail = CheckMemoryValueImpl(memory_meta.tail_ptr, memory_meta.tail_bytes, memory_meta.expect_value);
-    if (!check_head) {
-      check_result = false;
-      KLLM_LOG_ERROR << "Check device memory " << name << " error, overwrite by other memory.";
-    } else if (!check_tail) {
-      check_result = false;
-      KLLM_LOG_ERROR << "Check device memory " << name << " error, out of memory bound.";
-    }
-  }
-
-  if (!check_result) {
-    throw std::runtime_error("CheckMemory error, out of memory bound is found.");
-  }
-}
-
-bool MemoryChecker::CheckMemoryValueImpl(void* check_ptr, size_t check_bytes, uint8_t expect_value) {
-  std::vector<uint8_t> vec(check_bytes);
-  Memcpy(vec.data(), check_ptr, check_bytes, MEMCPY_DEVICE_TO_HOST);
-
-  bool check_succ = true;
-  for (const auto& v : vec) {
-    if (v != expect_value) {
-      check_succ = false;
-      break;
-    }
-  }
-  return check_succ;
 }
 
 }  // namespace ksana_llm

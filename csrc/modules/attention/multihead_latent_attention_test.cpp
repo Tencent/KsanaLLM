@@ -14,7 +14,6 @@
 #include "samplers/sampler.h"
 #include "tests/test.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/dynamic_memory_pool.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
 #include "utils/search_path.h"
@@ -336,7 +335,6 @@ class MlaTest : public testing::Test {
   void SetUp() override {
     origin_stderr_verbosity = loguru::g_stderr_verbosity;
     loguru::g_stderr_verbosity = loguru::Verbosity_MAX;
-    DeviceMemoryPool::Disable();
 
     const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     test_name = test_info->name();
