@@ -209,6 +209,8 @@ Status HunyuanTurboWeightLoader::ProcessModelWeights(const std::unordered_map<st
 
 Status HunyuanTurboWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                                          int dev_rank) {
+  std::shared_ptr<HunyuanTurboConfig> hunyuan_turbo_config =
+      std::dynamic_pointer_cast<HunyuanTurboConfig>(model_config_);
   auto registry = weight_method_->GetRegistry()["process"];
 
   KLLM_CHECK_WITH_INFO(is_attn_qkv_store_type_initialized_, "attn_qkv weight store type is not initialized");
@@ -243,6 +245,14 @@ Status HunyuanTurboWeightLoader::PostProcessModelWeights(std::unordered_map<std:
   // 3. lm_head weights
   const std::string lm_head_name = "lm_head.";
   registry["lm_head"].Run<Status>(dev_weights_map, lm_head_name, dev_rank);
+
+  for (auto& [weight_name, weight_tensor] : dev_weights_map) {
+    if (weight_tensor.dtype != hunyuan_turbo_config->weight_data_type) {
+      KLLM_LOG_DEBUG << fmt::format("Dev_rank-{}, cast weight {}, from {} to {}\n", dev_rank, weight_name,
+                                    weight_tensor.dtype, hunyuan_turbo_config->weight_data_type);
+      CastDeviceTensorType(weight_tensor, hunyuan_turbo_config->weight_data_type, dev_rank);
+    }
+  }
 
   return Status();
 }
