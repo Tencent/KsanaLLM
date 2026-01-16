@@ -312,6 +312,7 @@ void ModelDriver::SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> sc
       KLLM_LOG_DEBUG << "Erase req " << req_id << " from local cache(recomputed).";
     }
   }
+
   for (const auto& v : schedule_output->finish_req_ids) {
     for (const int64_t& req_id : v) {
       req_ids_cache.erase(req_id);
@@ -323,10 +324,10 @@ void ModelDriver::SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> sc
     if (req_ids_cache.count(req->req_id) == 0) {
       req_ids_cache.insert(req->req_id);
       KLLM_LOG_DEBUG << "Cache req " << req->req_id << " to local cache.";
-      req->patch_transfer = true;
+      req->patch_transfer = false;
     } else {
       KLLM_LOG_DEBUG << "req " << req->req_id << " already in local cache.";
-      req->patch_transfer = false;
+      req->patch_transfer = true;
     }
   }
 }
@@ -340,6 +341,8 @@ Status ModelDriver::HandleSchedule() {
       KLLM_LOG_INFO << "HandleSchedule stopped.";
       break;
     }
+
+    SetInferRequestTransferMode(schedule_output);
 
     // Prepare structured generator configs for Executor-side generation
     if (!schedule_output->running_reqs.empty()) {
