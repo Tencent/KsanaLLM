@@ -10,7 +10,7 @@
 #include "models/hunyuan_turbo/hunyuan_turbo_config_parser.h"
 #include "models/llama/llama_model_config_parser.h"
 #include "models/mixtral/mixtral_config_parser.h"
-#include "models/qwen/new_qwen_config_parser.h"
+#include "models/qwen/qwen_config_parser.h"
 #include "models/qwen2_moe/new_qwen2_moe_config_parser.h"
 #include "models/qwen3_moe/new_qwen3_moe_config_parser.h"
 #include "utils/string_utils.h"
@@ -29,7 +29,7 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_QWEN: {
-      model_config_parser = std::make_shared<NewQwenConfigParser>();
+      model_config_parser = std::make_shared<QwenConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_QWEN2_MOE: {

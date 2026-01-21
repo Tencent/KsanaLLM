@@ -13,8 +13,8 @@
 namespace ksana_llm {
 
 // Model config for qwen-dense architecture.
-struct NewQwenConfig : public BaseModelConfig {
-  virtual ~NewQwenConfig() {}
+struct QwenConfig : public BaseModelConfig {
+  virtual ~QwenConfig() {}
 
   // Type of weight
   DataType weight_data_type;

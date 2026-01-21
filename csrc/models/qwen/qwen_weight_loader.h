@@ -11,16 +11,24 @@
 
 #include "models/base/base_model_weight_loader.h"
 #include "models/base/common_model_weight_loader.h"
-#include "models/qwen/new_qwen_config.h"
+#include "models/qwen/qwen_config.h"
 #include "models/weight_method/weight_method.h"
 
 namespace ksana_llm {
+
+// Dictionary mapping quantization methods to their weight suffixes that need to be filtered
+static const std::unordered_map<QuantMode, std::vector<std::string>> kQuantWeightSuffixFilters = {
+    {QUANT_AWQ, {".qweight", ".qzeros", ".scales", ".zeros"}},
+    {QUANT_FP8_E4M3, {".weight_scale", ".input_scale"}},
+    {QUANT_W4A8_AWQ, {".input_scale", ".weight_scale", ".weight_scale_2", ".pre_quant_scale"}},
+};
+
 // Qwen weight loader
-class NewQwenWeightLoader : public BaseModelWeightLoader {
+class QwenWeightLoader : public BaseModelWeightLoader {
  public:
-  NewQwenWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
-                      std::shared_ptr<Context> context);
-  virtual ~NewQwenWeightLoader() override;
+  QwenWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
+                   std::shared_ptr<Context> context);
+  virtual ~QwenWeightLoader() override;
 
   // Do some filter on model weight names.
   virtual Status FilterWeightNames(std::vector<std::string>& weight_names) override;

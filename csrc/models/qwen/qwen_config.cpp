@@ -2,6 +2,6 @@
 
 ==============================================================================*/
 
-#include "models/qwen/new_qwen_config.h"
+#include "models/qwen/qwen_config.h"
 
 namespace ksana_llm {}  // namespace ksana_llm

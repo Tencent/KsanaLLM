@@ -2,12 +2,12 @@
 
 ==============================================================================*/
 
-#include "models/qwen/new_qwen_config_parser.h"
+#include "models/qwen/qwen_config_parser.h"
 
 #include <memory>
 #include <string>
 
-#include "models/qwen/new_qwen_config.h"
+#include "models/qwen/qwen_config.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
 #include "utils/environment.h"
@@ -15,11 +15,11 @@
 
 using namespace ksana_llm;
 
-class NewQwenConfigParserTest : public testing::Test {
+class QwenConfigParserTest : public testing::Test {
  protected:
   void SetUp() override {
     InitLoguru();
-    parser_ = std::make_unique<NewQwenConfigParser>();
+    parser_ = std::make_unique<QwenConfigParser>();
   }
 
   void TearDown() override { parser_.reset(); }
@@ -42,21 +42,21 @@ class NewQwenConfigParserTest : public testing::Test {
             {"vocab_size", 151936}};
   }
 
-  // Helper: Parse config and return NewQwenConfig
-  std::shared_ptr<NewQwenConfig> ParseConfig(const nlohmann::json& config_json) {
+  // Helper: Parse config and return QwenConfig
+  std::shared_ptr<QwenConfig> ParseConfig(const nlohmann::json& config_json) {
     ParallelismBasicConfig parallel_basic_config;
     parallel_basic_config.tensor_parallel_size = 1;
     std::shared_ptr<BaseModelConfig> model_config;
     Status status = parser_->ParseModelConfig(config_json, parallel_basic_config, "", model_config);
     EXPECT_TRUE(status.OK());
-    return std::dynamic_pointer_cast<NewQwenConfig>(model_config);
+    return std::dynamic_pointer_cast<QwenConfig>(model_config);
   }
 
-  std::unique_ptr<NewQwenConfigParser> parser_;
+  std::unique_ptr<QwenConfigParser> parser_;
 };
 
 // Test basic model config parsing with and without quantization
-TEST_F(NewQwenConfigParserTest, ParseModelConfigBasic) {
+TEST_F(QwenConfigParserTest, ParseModelConfigBasic) {
   // Test with quantization
   nlohmann::json config_with_quant = CreateBaseConfig();
   config_with_quant["quantization_config"] = {{"quant_method", "modelopt"},
@@ -93,7 +93,7 @@ TEST_F(NewQwenConfigParserTest, ParseModelConfigBasic) {
 }
 
 // Test special field handling: head_dim, tie_word_embeddings, visual
-TEST_F(NewQwenConfigParserTest, ParseModelConfigSpecialFields) {
+TEST_F(QwenConfigParserTest, ParseModelConfigSpecialFields) {
   // Test missing head_dim
   nlohmann::json config = CreateBaseConfig();
   config.erase("head_dim");
@@ -122,8 +122,8 @@ TEST_F(NewQwenConfigParserTest, ParseModelConfigSpecialFields) {
 }
 
 // Test quantization config parsing
-TEST_F(NewQwenConfigParserTest, ParseQuantConfig) {
-  std::shared_ptr<NewQwenConfig> qwen_config = std::make_shared<NewQwenConfig>();
+TEST_F(QwenConfigParserTest, ParseQuantConfig) {
+  std::shared_ptr<QwenConfig> qwen_config = std::make_shared<QwenConfig>();
 
   // Test W4A8_AWQ quantization
   nlohmann::json config_w4a8 = {
@@ -134,33 +134,33 @@ TEST_F(NewQwenConfigParserTest, ParseQuantConfig) {
   EXPECT_EQ(qwen_config->quant_config.method, QUANT_W4A8_AWQ);
 
   // Test no quantization
-  qwen_config = std::make_shared<NewQwenConfig>();
+  qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_no_quant = {{"model_type", "qwen3"}};
   parser_->ParseQuantConfig(config_no_quant, qwen_config, "", "");
   EXPECT_FALSE(qwen_config->is_quant);
 
   // Test unsupported quant_method (now logs error instead of throwing)
-  qwen_config = std::make_shared<NewQwenConfig>();
+  qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_unsupported = {{"quantization_config", {{"quant_method", "unsupported"}}}};
   parser_->ParseQuantConfig(config_unsupported, qwen_config, "", "");
   EXPECT_TRUE(qwen_config->is_quant);  // is_quant is set, but quant_config is not properly configured
 
   // Test unsupported quant_algo in modelopt (now logs error instead of throwing)
-  qwen_config = std::make_shared<NewQwenConfig>();
+  qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_bad_algo = {
       {"quantization_config", {{"quant_method", "modelopt"}, {"quant_algo", "UNSUPPORTED"}}}};
   parser_->ParseQuantConfig(config_bad_algo, qwen_config, "", "");
   EXPECT_TRUE(qwen_config->is_quant);  // is_quant is set, but quant_config is not properly configured
 
   // Test missing quant_algo in modelopt (will throw due to missing key in json)
-  qwen_config = std::make_shared<NewQwenConfig>();
+  qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_missing_algo = {{"quantization_config", {{"quant_method", "modelopt"}}}};
   parser_->ParseQuantConfig(config_missing_algo, qwen_config, "", "");
   EXPECT_TRUE(qwen_config->is_quant);  // is_quant is set, but quant_config is not properly configured
 }
 
 // Test default values and comprehensive config
-TEST_F(NewQwenConfigParserTest, ParseModelConfigDefaultsAndComprehensive) {
+TEST_F(QwenConfigParserTest, ParseModelConfigDefaultsAndComprehensive) {
   // Test with minimal config (should use defaults)
   nlohmann::json minimal_config = {{"model_type", "qwen3"}};
   auto qwen_config = ParseConfig(minimal_config);

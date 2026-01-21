@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "models/weight_method/awq_method.h"
 #include "models/weight_method/common_method.h"
 #include "models/weight_method/fp8_e4m3_method.h"
 #include "models/weight_method/w4a8_awq_method.h"
@@ -60,6 +61,7 @@ class WeightMethod {
   WeightMethod(std::shared_ptr<CommonModelWeightLoader> common_weight_loader, int tp, const QuantConfig& quant_config);
 
   std::shared_ptr<CommonMethod> GetCommonMethod() const { return common_method_; }
+  std::shared_ptr<AwqMethod> GetAwqMethod() const { return awq_method_; }
   std::shared_ptr<W4A8AWQMethod> GetW4A8AWQMethod() const { return w4a8_awq_method_; }
   std::shared_ptr<Fp8E4m3Method> GetFp8E4m3Method() const { return fp8_e4m3_method_; }
   RegistryType& GetRegistry() { return registry_; }
@@ -70,6 +72,7 @@ class WeightMethod {
 
  private:
   std::shared_ptr<CommonMethod> common_method_;
+  std::shared_ptr<AwqMethod> awq_method_;
   std::shared_ptr<W4A8AWQMethod> w4a8_awq_method_;
   std::shared_ptr<Fp8E4m3Method> fp8_e4m3_method_;
 };

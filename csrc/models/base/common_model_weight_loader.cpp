@@ -203,7 +203,7 @@ Tensor CommonModelWeightLoader::TensorParallelSplit(const Tensor& input_tensor, 
 }
 
 Tensor CommonModelWeightLoader::LmHeadTensorParallelSplit(const Tensor& input_tensor, int dev_rank, size_t para_size,
-                                                      TensorParallelMode tp_mode) {
+                                                          TensorParallelMode tp_mode) {
   KLLM_CHECK_WITH_INFO(input_tensor.shape.size() == 2, "lm_head.weight should be a 2D tensor.");
   KLLM_CHECK_WITH_INFO(tp_mode == TensorParallelMode::RowPara, "lm_head.weight should split on dim 0.");
 
@@ -231,30 +231,56 @@ Tensor CommonModelWeightLoader::LmHeadTensorParallelSplit(const Tensor& input_te
   // 创建目标tensor并执行拷贝
   Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, input_tensor.dtype, lm_head_shape);
   MemcpyKind memcpy_kind = GetMemcpyKind(input_tensor, dev_tensor);
-  MemcpyAsync(dev_tensor.GetPtr<void>(), src_ptr, slice_bytes, memcpy_kind,
-              context_->device->GetMemoryManageStream());
+  MemcpyAsync(dev_tensor.GetPtr<void>(), src_ptr, slice_bytes, memcpy_kind, context_->device->GetMemoryManageStream());
   return dev_tensor;
 }
 
-Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank) {
+Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank,
+                                       int dim) {
   // 计算shape
-  std::vector<size_t> shape = {0};
-  if (inputs_tensor[0].shape.size() == 2) {
-    shape.push_back(inputs_tensor[0].shape[1]);
+  std::vector<size_t> shape;
+  if (dim == 0) {
+    // 在dim=0上合并：shape[0]累加，shape[1]保持不变
+    shape = {0};
+    if (inputs_tensor[0].shape.size() == 2) {
+      shape.push_back(inputs_tensor[0].shape[1]);
+    }
+    for (size_t i = 0; i < inputs_tensor.size(); i++) {
+      shape[0] += inputs_tensor[i].shape[0];
+    }
+  } else if (dim == 1) {
+    // 在dim=1上合并：shape[0]保持不变，shape[1]累加
+    if (inputs_tensor[0].shape.size() != 2) {
+      return Status(RetCode::RET_INVALID_ARGUMENT, "Concat on dim=1 requires 2D tensors");
+    }
+    shape = {inputs_tensor[0].shape[0], 0};
+    for (size_t i = 0; i < inputs_tensor.size(); i++) {
+      shape[1] += inputs_tensor[i].shape[1];
+    }
+  } else {
+    return Status(RetCode::RET_INVALID_ARGUMENT, fmt::format("Unsupported concat dim: {}", dim));
   }
-  for (size_t i = 0; i < inputs_tensor.size(); i++) {
-    shape[0] += inputs_tensor[i].shape[0];
-  }
+
   // 创建tensor（目标tensor始终在device上）
   Tensor concat = Tensor(MemoryLocation::LOCATION_DEVICE, inputs_tensor[0].dtype, shape);
-  // 逐个拷贝，根据源tensor的location自动判断拷贝方向
-  size_t offset = 0;
+
+
+  const size_t type_size = GetTypeSize(inputs_tensor[0].dtype);
+  const size_t dst_pitch = shape[1] * type_size;
+
+  size_t col_offset = 0;
   for (size_t i = 0; i < inputs_tensor.size(); i++) {
+    const size_t src_pitch = inputs_tensor[i].shape[1] * type_size;
+    const size_t width = inputs_tensor[i].shape[1] * type_size;
+    const size_t height = inputs_tensor[i].shape[0];
+
+    // 使用Memcpy2D进行拷贝
     MemcpyKind memcpy_kind = GetMemcpyKind(inputs_tensor[i], concat);
-    MemcpyAsync(concat.GetPtr<void>() + offset, inputs_tensor[i].GetPtr<void>(), inputs_tensor[i].GetTotalBytes(),
-                memcpy_kind, context_->device->GetMemoryManageStream());
-    offset += inputs_tensor[i].GetTotalBytes();
+    Memcpy2DAsync(concat.GetPtr<uint8_t>() + col_offset, dst_pitch, inputs_tensor[i].GetPtr<void>(), src_pitch, width,
+                  height, memcpy_kind, context_->device->GetMemoryManageStream());
+    col_offset += (dim == 1 ? width : width * height);
   }
+
   output = concat;
   return Status();
 }
@@ -268,8 +294,8 @@ Tensor CommonModelWeightLoader::MoveToDevice(const Tensor& host_tensor, int dev_
 
 Status CommonModelWeightLoader::AutoMergeWeight(const std::vector<std::string>& inputs_weight_name,
                                                 const std::string& merge_weight_name,
-                                                std::unordered_map<std::string, Tensor>& dev_weights_map,
-                                                int dev_rank) {
+                                                std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank,
+                                                int dim) {
   std::vector<Tensor> input_tensors;
   for (const auto& name : inputs_weight_name) {
     if (dev_weights_map.find(name) == dev_weights_map.end()) {
@@ -279,7 +305,7 @@ Status CommonModelWeightLoader::AutoMergeWeight(const std::vector<std::string>& 
   }
 
   Tensor merge_weight_tensor;
-  STATUS_CHECK_RETURN(Concat(input_tensors, merge_weight_tensor, dev_rank));
+  STATUS_CHECK_RETURN(Concat(input_tensors, merge_weight_tensor, dev_rank, dim));
   dev_weights_map[merge_weight_name] = merge_weight_tensor;
 
   for (const auto& name : inputs_weight_name) {

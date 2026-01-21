@@ -14,8 +14,8 @@
 #include "model_loader/model_loader_utils.h"
 #include "models/base/model_arch.h"
 #include "models/base/model_format.h"
-#include "models/qwen/new_qwen_config.h"
-#include "models/qwen/new_qwen_weight_loader.h"
+#include "models/qwen/qwen_config.h"
+#include "models/qwen/qwen_weight_loader.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/ret_code.h"
@@ -29,30 +29,32 @@
 
 namespace ksana_llm {
 
-NewQwenWeightLoader::NewQwenWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
-                                         std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
+QwenWeightLoader::QwenWeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
+                                   std::shared_ptr<Context> context)
     : BaseModelWeightLoader(model_config, env, context),
       common_weight_loader_(std::make_shared<CommonModelWeightLoader>(model_config, env, context)) {
   env->GetPipelineConfig(pipeline_config_);
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
 
-  // Initialize WeightMethod with QuantConfig for FP8 support
-  std::shared_ptr<NewQwenConfig> new_qwen_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config);
-  if (new_qwen_config && new_qwen_config->is_quant &&
-      new_qwen_config->quant_config.method == QUANT_FP8_E4M3) {
-    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, new_qwen_config->quant_config);
+  // Initialize WeightMethod with QuantConfig for FP8/AWQ support
+  std::shared_ptr<QwenConfig> qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config);
+  if (qwen_config && qwen_config->is_quant &&
+      (qwen_config->quant_config.method == QUANT_FP8_E4M3 || qwen_config->quant_config.method == QUANT_AWQ)) {
+    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, qwen_config->quant_config);
   } else {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
   }
 }
 
-NewQwenWeightLoader::~NewQwenWeightLoader() {}
+QwenWeightLoader::~QwenWeightLoader() {}
 
-Status NewQwenWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
+Status QwenWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   std::vector<std::string> skip_list = {"self_attn.rotary_emb.inv_freq"};
   std::vector<std::string> master_only_list = {"model.embed_tokens.weight"};
   std::vector<std::string> tail_only_list = {"lm_head.weight"};
+
+  std::shared_ptr<QwenConfig> qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config_);
 
   int lower_layer_idx = pipeline_config_.lower_layer_idx;
   int upper_layer_idx = pipeline_config_.upper_layer_idx;
@@ -76,11 +78,13 @@ Status NewQwenWeightLoader::FilterWeightNames(std::vector<std::string>& weight_n
     }
 
     if (!context_->global->IsStandalone()) {
-      // Skip embedding on if not master mode.
+      // Skip embedding on if it's not master mode or tail mode when tie_word_embeddings is true.
       if (context_->global->IsDistributedWorker()) {
         if (CheckWeightNameMatched(*it, master_only_list, false)) {
-          weight_names.erase(it);
-          continue;
+          if (!(qwen_config && qwen_config->tie_word_embeddings && context_->global->IsDistributedLastWorker())) {
+            weight_names.erase(it);
+            continue;
+          }
         }
       }
 
@@ -97,12 +101,15 @@ Status NewQwenWeightLoader::FilterWeightNames(std::vector<std::string>& weight_n
   return Status();
 }
 
-Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights) {
-  std::shared_ptr<NewQwenConfig> new_qwen_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config_);
+Status QwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights) {
+  std::shared_ptr<QwenConfig> qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config_);
 
 #define REGISTER_COMMON(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetCommonMethod().get(), \
                                                         &CommonMethod::key##_##weight_name)
+#define REGISTER_AWQ(key, weight_name)                                                        \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetAwqMethod().get(), \
+                                                        &AwqMethod::key##_##weight_name)
 #define REGISTER_W4A8AWQ(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetW4A8AWQMethod().get(), \
                                                         &W4A8AWQMethod::key##_##weight_name)
@@ -110,7 +117,16 @@ Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetFp8E4m3Method().get(), \
                                                         &Fp8E4m3Method::key##_##weight_name)
 
-  if (new_qwen_config->quant_config.method == QUANT_W4A8_AWQ) {
+  if (qwen_config->quant_config.method == QUANT_AWQ) {
+    REGISTER_AWQ(load, attn_q_k_v_proj);
+    REGISTER_AWQ(load, attn_o_proj);
+    REGISTER_AWQ(load, mlp_gate_up_proj);
+    REGISTER_AWQ(load, mlp_down_proj);
+    REGISTER_AWQ(process, attn_qkv_proj);
+    REGISTER_AWQ(process, attn_o_proj);
+    REGISTER_AWQ(process, mlp_gate_up_proj);
+    REGISTER_AWQ(process, mlp_down_proj);
+  } else if (qwen_config->quant_config.method == QUANT_W4A8_AWQ) {
     REGISTER_W4A8AWQ(load, attn_q_k_v_proj);
     REGISTER_W4A8AWQ(load, attn_o_proj);
     REGISTER_W4A8AWQ(load, mlp_gate_up_proj);
@@ -119,7 +135,7 @@ Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
     REGISTER_W4A8AWQ(process, attn_o_proj);
     REGISTER_W4A8AWQ(process, mlp_gate_up_proj);
     REGISTER_W4A8AWQ(process, mlp_down_proj);
-  } else if (new_qwen_config->quant_config.method == QUANT_FP8_E4M3) {
+  } else if (qwen_config->quant_config.method == QUANT_FP8_E4M3) {
     REGISTER_FP8E4M3(load, attn_q_k_v_proj);
     REGISTER_FP8E4M3(load, attn_o_proj);
     REGISTER_FP8E4M3(load, mlp_gate_up_proj);
@@ -147,17 +163,19 @@ Status NewQwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std:
   REGISTER_COMMON(process, lm_head);
 
 #undef REGISTER_COMMON
+#undef REGISTER_AWQ
 #undef REGISTER_W4A8AWQ
 #undef REGISTER_FP8E4M3
 
   return Status();
 }
 
-Status NewQwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
-                                                int dev_rank,
-                                                std::unordered_map<std::string, Tensor>& device_model_weights,
-                                                std::unordered_map<std::string, Tensor>& left_host_weights) {
+Status QwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
+                                             int dev_rank,
+                                             std::unordered_map<std::string, Tensor>& device_model_weights,
+                                             std::unordered_map<std::string, Tensor>& left_host_weights) {
   auto registry = weight_method_->GetRegistry()["load"];
+  auto qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config_);
 
   for (auto& [host_weight_name, host_weight_tensor] : host_model_weights) {
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, processing weight: {}, shape: {}", dev_rank, host_weight_name,
@@ -198,9 +216,19 @@ Status NewQwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::st
 
     // 4. embedding weights && lm_head weights
     if (CheckWeightNameMatched(host_weight_name, {"model.embed_tokens"}, MatchMode::PartialMatch)) {
-      registry["embed_tokens"].Run<Status>(device_model_weights, host_weight_name, host_weight_tensor, dev_rank);
+      // Load embed_tokens if it's the master node
+      if (!context_->global->IsDistributedWorker()) {
+        registry["embed_tokens"].Run<Status>(device_model_weights, host_weight_name, host_weight_tensor, dev_rank);
+      }
+      // When tie_word_embeddings is true, standalone or tail worker needs to load lm_head as well
+      if (qwen_config->tie_word_embeddings &&
+          (context_->global->IsDistributedLastWorker() || context_->global->IsStandalone())) {
+        const std::string lm_head_weight_name = "lm_head.weight";
+        registry["lm_head"].Run<Status>(device_model_weights, lm_head_weight_name, host_weight_tensor, dev_rank);
+      }
       continue;
     }
+
     if (CheckWeightNameMatched(host_weight_name, {"lm_head"}, MatchMode::PartialMatch)) {
       registry["lm_head"].Run<Status>(device_model_weights, host_weight_name, host_weight_tensor, dev_rank);
       continue;
@@ -239,19 +267,32 @@ Status NewQwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::st
   return Status();
 }
 
-Status NewQwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
-                                                    int dev_rank) {
+Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                 int dev_rank) {
   auto registry = weight_method_->GetRegistry()["process"];
 
-  auto new_qwen_config = std::dynamic_pointer_cast<NewQwenConfig>(model_config_);
+  auto qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config_);
 
-  // Cast weights that need to match config.torch_dtype:
-  // non-quantized, non-scale weights
+  // Cast weights that need to match config.torch_dtype.
   for (auto& [weight_name, dev_tensor] : dev_weights_map) {
-    if (!CheckWeightNameMatched(weight_name, {".weight_scale", ".input_scale"}, MatchMode::PartialMatch)
-        && dev_tensor.dtype != TYPE_FP8_E4M3) {
-      common_weight_loader_->CastDeviceTensorType(dev_tensor, new_qwen_config->weight_data_type, dev_rank);
+    // Get the filter suffixes for current quantization method.
+    // Skip quantization-specific weights based on the filter dictionary.
+    if (qwen_config->is_quant) {
+      auto it = kQuantWeightSuffixFilters.find(qwen_config->quant_config.method);
+      if (it != kQuantWeightSuffixFilters.end() &&
+          CheckWeightNameMatched(weight_name, it->second, MatchMode::PartialMatch)) {
+        continue;
+      }
     }
+
+    // Only cast FP16/BF16 weights to the target weight_data_type.
+    if (!(dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
+      continue;
+    }
+
+    KLLM_LOG_DEBUG << fmt::format("Dev_rank {}, cast weight {}, from {} to {}", dev_rank, weight_name, dev_tensor.dtype,
+                                  qwen_config->weight_data_type);
+    common_weight_loader_->CastDeviceTensorType(dev_tensor, qwen_config->weight_data_type, dev_rank);
   }
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; layer_idx++) {
@@ -265,6 +306,12 @@ Status NewQwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::stri
     // 2. mlp weights
     const std::string gate_proj_name = fmt::format("model.layers.{}.mlp.gate_proj.", layer_idx);
     registry["mlp_gate_up_proj"].Run<Status>(dev_weights_map, gate_proj_name, dev_rank);
+
+    // Should process gate_proj and up_proj separately in awq quant mode
+    if (qwen_config->quant_config.method == QUANT_AWQ) {
+      const std::string up_proj_name = fmt::format("model.layers.{}.mlp.up_proj.", layer_idx);
+      registry["mlp_gate_up_proj"].Run<Status>(dev_weights_map, up_proj_name, dev_rank);
+    }
 
     const std::string down_proj_name = fmt::format("model.layers.{}.mlp.down_proj.", layer_idx);
     registry["mlp_down_proj"].Run<Status>(dev_weights_map, down_proj_name, dev_rank);

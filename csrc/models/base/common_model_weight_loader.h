@@ -63,9 +63,9 @@ class CommonModelWeightLoader {
   // 将主机张量拷贝到指定设备（GPU）
   Tensor MoveToDevice(const Tensor& host_tensor, int dev_rank);
 
-  // 自动合并多个权重张量为一个，并从权重映射中删除原权重
+  // 自动合并多个权重张量为一个，并从权重映射中删除原权重，支持dim=0或dim=1两种拼接维度
   Status AutoMergeWeight(const std::vector<std::string>& inputs_weight_name, const std::string& merge_weight_name,
-                         std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank);
+                         std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank, int dim = 0);
 
   // 转换设备张量的数据类型（支持FP32/FP16/BF16之间的转换）
   Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_rank);
@@ -79,8 +79,10 @@ class CommonModelWeightLoader {
   // 获取context指针
   std::shared_ptr<Context> GetContext() const { return context_; }
 
-  // 沿第0维拼接多个张量（要求第1维大小相同）
-  Status Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank);
+  // 张量拼接方法，支持两种拼接维度：
+  // - 沿第0维拼接多个张量（要求第1维大小相同）
+  // - 沿第1维拼接多个张量（要求第0维大小相同）
+  Status Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank, int dim = 0);
 
  private:
   // 根据源张量和目标张量的内存位置自动判断内存拷贝类型（Host/Device）
