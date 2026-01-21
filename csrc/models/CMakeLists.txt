@@ -61,6 +61,7 @@ if(WITH_STANDALONE_TEST)
   # cpp_test(simple_decoder_layer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common/simple_decoder_layer_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   if(WITH_CUDA)
     cpp_test(hunyuan_turbo_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/hunyuan_turbo/hunyuan_turbo_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(mixtral_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/mixtral/mixtral_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     # cpp_test(qwen_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen/qwen_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
     # cpp_test(new_qwen_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen/new_qwen_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 

@@ -7,11 +7,12 @@
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config_parser.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_config_parser.h"
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
+#include "models/hunyuan_turbo/hunyuan_turbo_config_parser.h"
 #include "models/llama/llama_model_config_parser.h"
+#include "models/mixtral/mixtral_config_parser.h"
 #include "models/qwen/new_qwen_config_parser.h"
 #include "models/qwen2_moe/new_qwen2_moe_config_parser.h"
 #include "models/qwen3_moe/new_qwen3_moe_config_parser.h"
-#include "models/hunyuan_turbo/hunyuan_turbo_config_parser.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -37,6 +38,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_QWEN3_MOE: {
       model_config_parser = std::make_shared<NewQwen3MoeConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_MIXTRAL: {
+      model_config_parser = std::make_shared<MixtralConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO: {

@@ -22,7 +22,6 @@
 #include "models/internlm2/internlm2_weight.h"
 #include "models/llama/llama_weight.h"
 #include "models/llama4/llama4_weight.h"
-#include "models/mixtral/mixtral_weight.h"
 #include "models/qwen2_moe/qwen2_moe_weight.h"
 #include "models/qwen3_moe/qwen3_moe_weight.h"
 
@@ -88,8 +87,6 @@ void WeightInstance::CreateWeightInstances() {
   } else if (unified_model_type.find("gpt") != std::string::npos ||
              unified_model_type.find("fairseq-transformer") != std::string::npos) {
     CreateWeightInstance<GPTWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
-  } else if (unified_model_type.find("mixtral") != std::string::npos) {
-    CreateWeightInstance<MixtralWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("internvl_chat") != std::string::npos ||
              unified_model_type.find("internlm2") != std::string::npos ||
              unified_model_type.find("internlmxcomposer2") != std::string::npos) {
@@ -370,6 +367,8 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
     case ModelArchitecture::ARCH_QWEN2_MOE:
       [[fallthrough]];
     case ModelArchitecture::ARCH_QWEN3_MOE:
+      [[fallthrough]];
+    case ModelArchitecture::ARCH_MIXTRAL:
       [[fallthrough]];
     case ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO:
       return true;
