@@ -129,17 +129,21 @@ if(GIT_FOUND AND ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
         if(NOT GIT_SUBMODULE_RESULT EQUAL 0)
             message(WARNING "Failed to update DeepGEMM submodules.")
         endif()
-        message(STATUS "Checking out DeepGEMM to version v2.1.0...")
+        message(STATUS "Checking out DeepGEMM to commit 0f5f2662027f0db05d4e3f6a94e56e2d8fc45c51")
         execute_process(
-            COMMAND ${GIT_EXECUTABLE} checkout v2.1.0
+            COMMAND ${GIT_EXECUTABLE} checkout 0f5f2662027f0db05d4e3f6a94e56e2d8fc45c51
             WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}
             RESULT_VARIABLE GIT_CHECKOUT_RESULT
         )
         if(NOT GIT_CHECKOUT_RESULT EQUAL 0)
-            message(WARNING "Failed to checkout DeepGEMM to v2.1.0, using current branch.")
+            message(WARNING "Failed to checkout DeepGEMM to 0f5f2662027f0db05d4e3f6a94e56e2d8fc45c51, using current branch.")
         endif()
 
         message(STATUS "Building and installing DeepGEMM...")
+        # Set DG_USE_LOCAL_VERSION=0 to skip git clean check in setup.py
+        set(ENV{DG_USE_LOCAL_VERSION} "0")
+        message(STATUS "Creating scripts/__init__.py for DeepGEMM...")
+        file(WRITE ${DEEPGEMM_SOURCE_DIR}/scripts/__init__.py "")
         execute_process(
             COMMAND bash develop.sh
             WORKING_DIRECTORY ${DEEPGEMM_SOURCE_DIR}

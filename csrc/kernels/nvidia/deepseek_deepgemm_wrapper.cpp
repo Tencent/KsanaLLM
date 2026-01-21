@@ -80,19 +80,23 @@ void DeepSeekDeepGEMMWrapper::Fp8MqaLogits(const torch::Tensor& q_fp8,
   constexpr int seq_len_alignment = 4;
   constexpr int block_kv = 256;
   const int aligned_seq_len = RoundUp(seq_len, seq_len_alignment);
-  const int aligned_seq_len_kv = RoundUp(seq_len_kv + block_kv, seq_len_alignment);
+
+  // NOTE(jinxcwu) max_seqlen_k用于控制压缩
+  // https://github.com/deepseek-ai/DeepGEMM/pull/231/files#diff-59e30829961e1b429bc12115673562f6f15d2ed347cac8d27a879bf101e977cbL105
+  const int max_seqlen_k = 0;
+  const int stride_logits = RoundUp(seq_len_kv + block_kv, 4);
   KLLM_CHECK_WITH_INFO(logits.device() == q_fp8.device(), "logits tensor must be on the same device as q");
   KLLM_CHECK_WITH_INFO(logits.scalar_type() == torch::kFloat, "logits tensor must be float32");
   KLLM_CHECK_WITH_INFO(logits.dim() == 2, "logits tensor must have rank 2");
   KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(0)) >= aligned_seq_len,
                        "logits rows must be at least the aligned sequence length");
-  KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(1)) >= aligned_seq_len_kv,
+  KLLM_CHECK_WITH_INFO(static_cast<int>(logits.size(1)) >= stride_logits,
                        "logits cols must be at least the aligned kv length");
   KLLM_CHECK_WITH_INFO(logits.stride(1) == 1, "logits tensor must be contiguous on the last dimension");
   logits = logits.narrow(0, 0, seq_len).narrow(1, 0, seq_len_kv);
-  CUDA_CHECK_LAST_ERROR(deepseek::SmxxFp8MqaLogits(q_fp8, kv_fp8.first, kv_fp8.second, weights, cu_seq_len_k_start,
-                                                   cu_seq_len_k_end, logits, seq_len, seq_len_kv, aligned_seq_len_kv,
-                                                   num_heads, head_dim, seq_len_alignment, clean_logits));
+  CUDA_CHECK_LAST_ERROR(deepseek::SmxxFp8MqaLogits(
+      q_fp8, kv_fp8.first, kv_fp8.second, weights, cu_seq_len_k_start, cu_seq_len_k_end, logits, seq_len, seq_len_kv,
+      max_seqlen_k, stride_logits, num_heads, head_dim, seq_len_alignment, clean_logits));
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif
@@ -106,7 +110,9 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
   KLLM_CHECK_WITH_INFO(q_fp8.dim() == 4, "Expect q tensor of shape [batch_size, next_n, num_heads, head_dim]");
   KLLM_CHECK_WITH_INFO(fused_kv_cache.dim() == 4, "Expect fused_kv_cache tensor of rank 4");
   KLLM_CHECK_WITH_INFO(weights.dim() == 2, "Expect weights tensor of rank 2");
-  KLLM_CHECK_WITH_INFO(context_lens.dim() == 1, "Expect context_lens tensor of rank 1");
+  // NOTE(jinxcwu)
+  // https://github.com/deepseek-ai/DeepGEMM/pull/231/files#diff-59e30829961e1b429bc12115673562f6f15d2ed347cac8d27a879bf101e977cbL160
+  const bool is_context_lens_2d = context_lens.dim() == 2;
   KLLM_CHECK_WITH_INFO(block_table.dim() == 2, "Expect block_table tensor of rank 2");
   KLLM_CHECK_WITH_INFO(schedule_meta.dim() == 2, "Expect schedule_meta tensor of rank 2");
 
@@ -172,8 +178,10 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
       torch::from_blob(fused_kv_cache.data_ptr<uint8_t>() + block_kv * head_dim, {num_kv_blocks, block_kv},
                        {static_cast<int64_t>(kv_cache_stride_bytes / static_cast<int>(sizeof(float))), 1}, f32_options);
 
-  constexpr int num_math_warp_groups = 4;
-  const int aligned_max_context_len = RoundUp(max_context_len, num_math_warp_groups * block_kv);
+  // NOTE(jinxcwu)
+  // https://github.com/deepseek-ai/DeepGEMM/pull/280/files#diff-59e30829961e1b429bc12115673562f6f15d2ed347cac8d27a879bf101e977cbR233
+  constexpr int split_kv = 256;
+  const int aligned_max_context_len = RoundUp(max_context_len, split_kv);
 
   KLLM_CHECK_WITH_INFO(logits.device() == q_fp8.device(), "logits tensor must be on the same device as q");
   KLLM_CHECK_WITH_INFO(logits.scalar_type() == torch::kFloat, "logits tensor must be float32");
@@ -186,8 +194,8 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
   logits = logits.narrow(-1, 0, max_context_len);
   CUDA_CHECK_LAST_ERROR(deepseek::SmxxFp8PagedMqaLogits(
       q_fp8, kv_cache, kv_cache_scales, weights, context_lens, logits, block_table, schedule_meta, batch_size, next_n,
-      num_heads, head_dim, num_kv_blocks, block_kv, kv_cache_stride_bytes, aligned_max_context_len, block_table_stride,
-      num_sms, num_math_warp_groups, clean_logits, max_context_len));
+      num_heads, head_dim, num_kv_blocks, block_kv, is_context_lens_2d, kv_cache_stride_bytes, aligned_max_context_len,
+      block_table_stride, num_sms, split_kv, clean_logits, max_context_len));
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif
@@ -196,10 +204,20 @@ void DeepSeekDeepGEMMWrapper::Fp8PagedMqaLogits(const torch::Tensor& q_fp8, cons
 void DeepSeekDeepGEMMWrapper::PagedMqaLogitsMetadata(const torch::Tensor& context_lens,
                                                      torch::Tensor& schedule_metadata, int batch_size, int block_kv) {
 #if ENABLE_DEEPSEEK_DEEPGEMM
+  // NOTE(jinxcwu)
+  // https://github.com/deepseek-ai/DeepGEMM/pull/231/files#diff-59e30829961e1b429bc12115673562f6f15d2ed347cac8d27a879bf101e977cbL125
+  const bool is_context_lens_2d = context_lens.dim() == 2;
+  int batch_size_ = 0, next_n = 0;
+  if (is_context_lens_2d) {
+    batch_size_ = context_lens.size(0);
+    next_n = context_lens.size(1);
+  } else {
+    KLLM_CHECK_WITH_INFO(context_lens.dim() == 1, "context_lens must be rank 1");
+    batch_size_ = context_lens.size(0);
+  }
   KLLM_CHECK_WITH_INFO(context_lens.scalar_type() == torch::kInt, "context_lens tensor must be int32");
   KLLM_CHECK_WITH_INFO(context_lens.is_contiguous(), "context_lens must be contiguous");
-  KLLM_CHECK_WITH_INFO(context_lens.dim() == 1, "context_lens must be rank 1");
-  KLLM_CHECK_WITH_INFO(static_cast<int>(context_lens.size(0)) == batch_size, "context_lens size must equal batch_size");
+  KLLM_CHECK_WITH_INFO(batch_size_ == batch_size, "context_lens size(0) must equal batch_size");
 
   KLLM_CHECK_WITH_INFO(schedule_metadata.scalar_type() == torch::kInt, "schedule_metadata tensor must be int32");
   KLLM_CHECK_WITH_INFO(schedule_metadata.dim() == 2, "schedule_metadata must be rank 2");
@@ -207,8 +225,8 @@ void DeepSeekDeepGEMMWrapper::PagedMqaLogitsMetadata(const torch::Tensor& contex
                        "schedule_metadata rows must equal num_sms + 1");
   KLLM_CHECK_WITH_INFO(static_cast<int>(schedule_metadata.size(1)) == 2, "schedule_metadata cols must equal 2");
 
-  CUDA_CHECK_LAST_ERROR(
-      deepseek::SmxxPagedMqaLogitsMetadata(context_lens, schedule_metadata, batch_size, block_kv, num_device_sms_));
+  CUDA_CHECK_LAST_ERROR(deepseek::SmxxPagedMqaLogitsMetadata(context_lens, schedule_metadata, batch_size, next_n,
+                                                             block_kv, num_device_sms_, is_context_lens_2d));
 #else
   KLLM_KERNEL_THROW("ENABLE_DEEPSEEK_DEEPGEMM=0, skipping DeepSeek DeepGEMM kernel.");
 #endif
