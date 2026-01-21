@@ -29,6 +29,7 @@ void ExecutorRequestManager::UpdateInferRequest(int64_t req_id, std::shared_ptr<
   executor_request.infer_request->forwarding_tokens_draft_num = infer_req_patch->forwarding_tokens_draft_num;
   executor_request.infer_request->kv_cached_token_num = infer_req_patch->kv_cached_token_num;
   executor_request.infer_request->prefix_cache_len = infer_req_patch->prefix_cache_len;
+  executor_request.infer_request->sampling_token_num = infer_req_patch->sampling_token_num;
 
   // TODO(yancyliu): transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
   executor_request.infer_request->forwarding_tokens = infer_req_patch->delta_forwarding_tokens;

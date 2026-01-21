@@ -259,6 +259,9 @@ class InferRequestPatch {
 
   // The decode step, 0 for context decode, and then 1, 2, 3...
   int step = 0;
+
+  // The number of tokens to sample
+  size_t sampling_token_num = kStepGenerateTokenNum;
 };
 
 }  // namespace ksana_llm

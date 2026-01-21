@@ -555,7 +555,10 @@ static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<Inf
     SerializeEnum<InferStage>(req->infer_stage, ptr, offset);
 
     // step
-    req->step = DeserializePod<int>(ptr, offset);
+    SerializePod<int>(req->step, ptr, offset);
+
+    // sampling_token_num
+    SerializePod<size_t>(req->sampling_token_num, ptr, offset);
   }
 
   return Status();
@@ -599,6 +602,9 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
     // step
     req_patch->step = DeserializePod<int>(ptr, offset);
 
+    // sampling_token_num
+    req_patch->sampling_token_num = DeserializePod<size_t>(ptr, offset);
+
     infer_req_patches.push_back(req_patch);
   }
 
@@ -632,6 +638,7 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
     patch_req->prefix_cache_len = req->prefix_cache_len;
     patch_req->kv_cached_token_num = req->kv_cached_token_num;
     patch_req->forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
+    patch_req->sampling_token_num = req->sampling_token_num;
 
     // TODO(yancyliu): transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
     patch_req->forwarding_tokens_offset = 0;
