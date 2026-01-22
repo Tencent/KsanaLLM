@@ -17,7 +17,15 @@ BgeRerankerMinicpmWeightLoader::BgeRerankerMinicpmWeightLoader(std::shared_ptr<B
   env->GetPipelineConfig(pipeline_config_);
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
-  weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
+
+  // Initialize WeightMethod with QuantConfig for FP8 support
+  auto bge_reranker_minicpm_config = std::dynamic_pointer_cast<BgeRerankerMinicpmConfig>(model_config_);
+  if (bge_reranker_minicpm_config->is_quant && bge_reranker_minicpm_config->quant_config.method == QUANT_FP8_E4M3) {
+    weight_method_ =
+        std::make_shared<WeightMethod>(common_weight_loader_, tp_, bge_reranker_minicpm_config->quant_config);
+  } else {
+    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
+  }
 }
 
 Status BgeRerankerMinicpmWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
@@ -70,25 +78,45 @@ Status BgeRerankerMinicpmWeightLoader::FilterWeightNames(std::vector<std::string
 
 Status BgeRerankerMinicpmWeightLoader::PreProcessModelWeights(
     const std::unordered_map<std::string, Tensor>& host_model_weights) {
+  auto bge_reranker_minicpm_config = std::dynamic_pointer_cast<BgeRerankerMinicpmConfig>(model_config_);
 #define REGISTER_COMMON(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetCommonMethod().get(), \
                                                         &CommonMethod::key##_##weight_name)
+#define REGISTER_FP8E4M3(key, weight_name)                                                        \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetFp8E4m3Method().get(), \
+                                                        &Fp8E4m3Method::key##_##weight_name)
 
-  // Register common weight methods
-  REGISTER_COMMON(load, attn_q_k_v_proj);
-  REGISTER_COMMON(load, attn_o_proj);
-  REGISTER_COMMON(load, mlp_gate_up_proj);
-  REGISTER_COMMON(load, mlp_down_proj);
+  if (bge_reranker_minicpm_config->quant_config.method == QUANT_FP8_E4M3) {
+    // Register fp8_e4m3 weight methods
+    REGISTER_FP8E4M3(load, attn_q_k_v_proj);
+    REGISTER_FP8E4M3(load, attn_o_proj);
+    REGISTER_FP8E4M3(load, mlp_gate_up_proj);
+    REGISTER_FP8E4M3(load, mlp_down_proj);
+
+    REGISTER_FP8E4M3(process, attn_qkv_proj);
+    REGISTER_FP8E4M3(process, attn_o_proj);
+    REGISTER_FP8E4M3(process, mlp_gate_up_proj);
+    REGISTER_FP8E4M3(process, mlp_down_proj);
+  } else {
+    // Register common weight methods
+    REGISTER_COMMON(load, attn_q_k_v_proj);
+    REGISTER_COMMON(load, attn_o_proj);
+    REGISTER_COMMON(load, mlp_gate_up_proj);
+    REGISTER_COMMON(load, mlp_down_proj);
+
+    REGISTER_COMMON(process, attn_qkv_proj);
+    REGISTER_COMMON(process, attn_o_proj);
+    REGISTER_COMMON(process, mlp_gate_up_proj);
+    REGISTER_COMMON(process, mlp_down_proj);
+  }
+
   REGISTER_COMMON(load, norm);
   REGISTER_COMMON(load, embed_tokens);
 
-  REGISTER_COMMON(process, attn_qkv_proj);
-  REGISTER_COMMON(process, mlp_gate_up_proj);
-  REGISTER_COMMON(process, mlp_down_proj);
-  REGISTER_COMMON(process, attn_o_proj);
   REGISTER_COMMON(process, lm_head);
 
 #undef REGISTER_COMMON
+#undef REGISTER_FP8E4M3
   return Status();
 }
 
