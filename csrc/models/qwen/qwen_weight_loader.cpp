@@ -160,6 +160,7 @@ Status QwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std::st
   REGISTER_COMMON(load, embed_tokens);
   REGISTER_COMMON(load, lm_head);
 
+  REGISTER_COMMON(process, attn_qkv_bias);
   REGISTER_COMMON(process, lm_head);
 
 #undef REGISTER_COMMON
@@ -299,6 +300,7 @@ Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
     // 1. attn weights
     const std::string q_proj_name = fmt::format("model.layers.{}.self_attn.q_proj.", layer_idx);
     registry["attn_qkv_proj"].Run<Status>(dev_weights_map, q_proj_name, dev_rank);
+    registry["attn_qkv_bias"].Run<Status>(dev_weights_map, q_proj_name, dev_rank);
 
     const std::string o_proj_name = fmt::format("model.layers.{}.self_attn.o_proj.", layer_idx);
     registry["attn_o_proj"].Run<Status>(dev_weights_map, o_proj_name, dev_rank);

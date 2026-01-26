@@ -14,6 +14,10 @@ from typing import List, Optional
 import torch
 import libtorch_serving
 
+from utilize.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 @dataclass
 class PluginConfig:
@@ -31,6 +35,9 @@ class PluginConfig:
     # such as InternVL2_5 and InternVL2, then we need to specify the vit model type so that 
     # we can share the same ksana_plugin.py
     vit_model_type: str = ""
+    # Multimodal Encoder separation parameters
+    encoder_url: Optional[str] = None  # URL of remote Encoder service (e.g., 'tcp://localhost:5555')
+    encoder_timeout: int = 30  # Timeout for encoder requests in seconds
 
 
 class KsanaPlugin(object):
@@ -47,9 +54,11 @@ class KsanaPlugin(object):
         """
         plugin_path = KsanaPlugin.search_plugin_path(config.model_dir,
                                                      config.plugin_name)
-        self._ksana_plugin = self.load_plugin(plugin_path)
+        self._ksana_plugin = KsanaPlugin.load_plugin(plugin_path)
         if hasattr(self._ksana_plugin, 'init_plugin'):
             kwargs = {
+                "encoder_url": config.encoder_url,
+                "encoder_timeout": config.encoder_timeout,
                 "preprocess": True,
                 "postprocess": True,
                 "model_path": config.model_dir,
@@ -61,7 +70,7 @@ class KsanaPlugin(object):
             try:
                 self._ksana_plugin.init_plugin(**kwargs)
             except Exception as e:  # pylint: disable=broad-except
-                print(f"[E] Init plugin failed: {e}") 
+                logger.error(f"Init plugin failed: {e}")
                 self._ksana_plugin = None
         if self._ksana_plugin is None:
             return
@@ -74,7 +83,7 @@ class KsanaPlugin(object):
         # inference task from competing for GPU memory and computational resources.
         # When `plugin_thread_pool_size > 1`, the preprocess and postprocess methods in the
         # plugin must be **thread-safe**.
-        print(f"[I] Plugin thread pool size is set to {config.thread_pool_size}")
+        logger.info(f"Plugin thread pool size is set to {config.thread_pool_size}")
         self._thread_pool = futures.ThreadPoolExecutor(config.thread_pool_size)
 
         # Initialize a non-default stream pool.
@@ -91,7 +100,8 @@ class KsanaPlugin(object):
         if hasattr(self, "_thread_pool"):
             self._thread_pool.shutdown(wait=True)
 
-    def load_plugin(self, plugin_path: Optional[str]):
+    @staticmethod
+    def load_plugin(plugin_path: Optional[str]):
         """
         Dynamically loads the plugin module located at the specified path.
 
@@ -104,20 +114,20 @@ class KsanaPlugin(object):
         try:
             spec = importlib.util.spec_from_file_location("ksana_plugin", plugin_path)
             if spec is None:
-                print(f"[W] Load plugin failed: {plugin_path} can not be imported.")
+                logger.warning(f"Load plugin failed: {plugin_path} can not be imported.")
                 return None
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             class_name = "KsanaPlugin"
             if hasattr(module, class_name):
                 ksana_plugin = getattr(module, class_name)
-                print("[I] Plugin is loaded.")
+                logger.info("Plugin is loaded.")
                 return ksana_plugin()
             else:
-                print("[W] Load plugin failed: the plugin does not have KsanaPlugin class.")
+                logger.warning("Load plugin failed: the plugin does not have KsanaPlugin class.")
                 return None
         except Exception as e:  # pylint: disable=broad-except
-            print(f"[W] Load plugin failed: {e}")
+            logger.warning(f"Load plugin failed: {e}")
             return None
 
     def _get_thread_id(self):

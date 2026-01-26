@@ -29,13 +29,17 @@ from safetensors.torch import load_file as safetensors_load_file
 
 import torch
 
-# parent_dir: ./KsanaLLM/csrc/python/ksana_plugin
 current_dir = os.path.dirname(os.path.abspath(__file__))
+# parent_dir: ./KsanaLLM/csrc/python/ksana_plugin
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
 sys.path.append(parent_dir)
+# parent2_dir: ./KsanaLLM/csrc/python
+parent2_dir = os.path.abspath(os.path.join(parent_dir, os.pardir))
+sys.path.append(parent2_dir)
 
 from arc_hunyuan_video.video_audio_encoder import VideoAudioEncoder
-from plugin_utils import free_cache, adjust_device_memory_ratio
+from plugin_utils import free_cache
+from ksana_encoder.encoder_client import EncoderClient
 
 
 class VideoProcessorConfig:
@@ -88,70 +92,77 @@ class KsanaPlugin:
 
     def __init__(self):
         self.device = "cuda:0"
-        self.vision_config = None
-        self.processor = None
+        torch.cuda.set_device(self.device)
+
+        self.mm_encoder = None
+        self.using_remote_encoder = False
 
     # Plugin initialization is automatically invoked upon service startup.
     def init_plugin(self, **kwargs):
         if "preprocess" in kwargs:
-            model_path = kwargs["model_path"]
-            # TODO: Support inference by TensorRT
-            enable_trt = False  # kwargs.get('enable_trt', True)
+            self.encoder_url = kwargs.get("encoder_url", None)
+            if self.encoder_url is not None:
+                self.using_remote_encoder = True
+                self.encoder_timeout = 1000 * kwargs["encoder_timeout"]
 
-            self.trt = False
-            if enable_trt:
-                try:
-                    self.visual = self._init_trt(model_path)
-                    self.trt = True
-                    print("[I] Initializing the TensorRT model successfully!")
-                except Exception as e:
-                    print(f"[E] Failed to initialize TensorRT model : {e}")
+            self.model_path = kwargs["model_path"]
 
-            if not self.trt:
-                self.config = AutoConfig.from_pretrained(model_path)
-                self.vision_config = VideoProcessorConfig()
-                self.wav_processor = WhisperFeatureExtractor.from_pretrained(model_path)
-                self.mm_encoder = self._init_mm_encoder(
-                    model_path, self.config, self.device
-                )
-                self.processor = ARCHunyuanVideoProcessor.from_pretrained(model_path)
-                print("[I] Initializing the Torch model successfully!")
+            self.config = AutoConfig.from_pretrained(self.model_path)
+            self.vision_config = VideoProcessorConfig()
+            self.wav_processor = WhisperFeatureExtractor.from_pretrained(
+                self.model_path
+            )
+            self.processor = ARCHunyuanVideoProcessor.from_pretrained(self.model_path)
+
+            self.init_encoder()
+
+            print("[I] Initializing the Torch model successfully!")
 
             free_cache()
 
-            # Adjust device memory ratio for video model (may need more memory)
-            adjust_device_memory_ratio(
-                kwargs["config_file"], 0.01 if self.trt else 0.06
-            )
-
             # Ensure the result is a dictionary
-            return {
-                "plugin_trt": self.trt,
-            }
+            return {"plugin_trt": False}
 
         if "postprocess" in kwargs:
             return
 
-    # Method for pre-processing
-    def preprocess(self, **kwargs):
-        """
-        预处理视频输入
+    def _init_local_encoder(self):
+        self.mm_encoder = self._init_mm_encoder(
+            self.model_path, self.config, self.device
+        )
 
-        Args:
-            ksana_python_input: KsanaLLM输入对象
-            messages: 消息列表（OpenAI格式）
-            additional_params: 额外参数
-        """
-        if not self.check_input(["ksana_python_input", "messages"], **kwargs):
-            raise RuntimeError(f"Plugin preprocess wrong input.")
+    def _init_remote_encoder(self):
+        self.mm_encoder = EncoderClient(
+            encoder_url=self.encoder_url, timeout=self.encoder_timeout
+        )
 
-        messages: Optional[List[Dict]] = kwargs["messages"]
-        if messages is None:
-            return
+    def init_encoder(self):
+        if not self.using_remote_encoder:
+            self._init_local_encoder()
+        else:
+            self._init_remote_encoder()
 
+    def _local_encode(self, inputs: Dict) -> Dict:
+        pixel_values = inputs["pixel_values"]
+        audio_features = inputs["audio_features"]
+        duration = inputs["duration"]
+        embeddings = self._forward_mm_encoder(pixel_values, audio_features, duration)
+        return {"embeddings": embeddings}
+
+    def _remote_encode(self, inputs: Dict) -> Dict:
+        return self.mm_encoder(inputs)
+
+    def encode(self, inputs: Dict) -> Dict:
+        if not self.using_remote_encoder:
+            return self._local_encode(inputs)
+        else:
+            return self._remote_encode(inputs)
+
+    def _preprocess(self, messages: List[Dict], additional_params: Dict):
+        """Internal preprocessing method that processes messages and returns results as tuple."""
         # Convert OpenAI format messages to model-specific format
         question, video_path, audio_path, task = KsanaPlugin.convert_openai_messages(
-            messages, kwargs["additional_params"]
+            messages, additional_params
         )
 
         # 解析视频和音频
@@ -172,7 +183,13 @@ class KsanaPlugin:
         )
 
         # 多模态encoder
-        embeddings = self._forward_mm_encoder(pixel_values, audio_features, duration)
+        encode_input = {
+            "pixel_values": pixel_values,
+            "audio_features": audio_features,
+            "duration": duration,
+        }
+        encode_output = self.encode(encode_input)
+        embeddings = encode_output["embeddings"]
 
         # grid构建
         num_patches = self.config.vision_config.force_image_size // 32 // 2
@@ -186,7 +203,7 @@ class KsanaPlugin:
 
         # 类型转换
         input_tokens = inputs["input_ids"].tolist()
-        video_embeds = [embedding.cpu().float() for embedding in embeddings]
+        video_embeds = embeddings.cpu()
 
         # 查找多模态token位置
         video_start = [
@@ -206,11 +223,38 @@ class KsanaPlugin:
             seq_len=None,
         )
 
-        # 绑定数据
+        return (
+            input_tokens,
+            video_start,
+            video_embeds,
+            llm_positions,
+            mrope_position_delta,
+        )
+
+    # Method for pre-processing
+    def preprocess(self, **kwargs):
+        """Preprocess method that extracts parameters, calls _preprocess, and writes results."""
+        if not self.check_input(["ksana_python_input", "messages"], **kwargs):
+            raise RuntimeError("Plugin preprocess wrong input.")
+
+        messages: Optional[List[Dict]] = kwargs["messages"]
+        if messages is None:
+            return
+
+        additional_params = kwargs.get("additional_params", {})
         ksana_python_input = kwargs["ksana_python_input"]
+
+        # Call _preprocess to get results
+        input_tokens, video_start, video_embeds, llm_positions, mrope_position_delta = (
+            self._preprocess(messages, additional_params)
+        )
+
+        # Write results to ksana_python_input
         ksana_python_input.input_tokens = input_tokens
         ksana_python_input.input_refit_embedding.pos = video_start
-        ksana_python_input.input_refit_embedding.embedding_tensors = video_embeds
+        ksana_python_input.input_refit_embedding.embedding_tensors = list(
+            torch.unbind(video_embeds, dim=0)
+        )
         ksana_python_input.input_refit_embedding.additional_tensors = [
             llm_positions,
             mrope_position_delta,
@@ -326,7 +370,7 @@ class KsanaPlugin:
                     current_pos += 1
 
                     # Calculate row and column for 2D layout
-                    vision_tokens_between = (end_idx - start_idx - 2)
+                    vision_tokens_between = end_idx - start_idx - 2
                     if llm_grid_h > 0:
                         tokens_per_row = llm_grid_w
                         num_rows = llm_grid_h
@@ -348,8 +392,8 @@ class KsanaPlugin:
         llm_positions = llm_positions[:, context_len:seq_len]
 
         # llm_positions 原始shape是(4,num_token)为了方便算子计算转置成(num_token,4)
-        # mrope_position_delta 在解析的时候按照torch.Tensor解析的，额外包装一下
-        return llm_positions.t().contiguous(), torch.Tensor([mrope_position_delta])
+        # mrope_position_delta 在解析的时候按照torch.LongTensor解析的，额外包装一下
+        return llm_positions.t().contiguous(), torch.LongTensor([mrope_position_delta])
 
     def _get_image_replace(self, num_image_token):
         IMG_START = "<img>"
@@ -391,7 +435,7 @@ class KsanaPlugin:
 
             mixed_embeds = self.mm_encoder(pixel_values, audio_values, duration)
 
-            mixed_embeds = mixed_embeds.to(device="cpu").float().share_memory_()
+            mixed_embeds = mixed_embeds.to(device="cpu", dtype=self.config.torch_dtype)
 
         return mixed_embeds
 

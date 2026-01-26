@@ -81,11 +81,11 @@ struct __attribute__((visibility("default"))) EmbeddingSlice {
 
   // The same as embeddings but is python object
   std::vector<py::object> embedding_pyobjects;
-  std::vector<torch::Tensor> embedding_tensors;
+  std::vector<Tensor> embedding_tensors;
 
   // Additional tensors computed on Python side and required by C++ for further processing.
   std::vector<py::object> additional_pyobjects;
-  std::vector<torch::Tensor> additional_tensors;
+  std::vector<Tensor> additional_tensors;
 };
 
 enum TokenReduceMode {

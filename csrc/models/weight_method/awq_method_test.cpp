@@ -11,9 +11,9 @@
 #include "helpers/model_test_helper.h"
 #include "test.h"
 
-#include "models/base/common_model_weight_loader.h"
 #include "configure/context.h"
 #include "configure/environment.h"
+#include "models/base/common_model_weight_loader.h"
 #include "utils/singleton.h"
 #include "utils/tensor.h"
 
@@ -86,8 +86,8 @@ TEST_F(AwqMethodTest, TestLoadAndProcessAttnQKVProj_Cutlass) {
   const auto quant_config = CreateAwqQuantConfig(CUTLASS_LINEAR_BACKEND);
   auto awq_method = std::make_shared<AwqMethod>(common_weight_loader_, tp_, quant_config);
 
-  const size_t N = 256;  // out features
-  const size_t K = 128;  // in features
+  const size_t N = 256;           // out features
+  const size_t K = 128;           // in features
   const size_t group_size = 128;  // AWQ group size
 
   const std::string q_prefix = "model.layers.0.self_attn.q_proj.";
@@ -99,36 +99,26 @@ TEST_F(AwqMethodTest, TestLoadAndProcessAttnQKVProj_Cutlass) {
     Tensor qweight(MemoryLocation::LOCATION_HOST, DataType::TYPE_INT32, {N, K / 8});
     Tensor qzeros(MemoryLocation::LOCATION_HOST, DataType::TYPE_INT32, {N / group_size, K / 8});
     Tensor scales(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N / group_size, K});
-    Tensor bias(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP16, {N});
 
     awq_method->load_attn_q_k_v_proj(device_model_weights_, prefix + "qweight", qweight, dev_rank_);
     awq_method->load_attn_q_k_v_proj(device_model_weights_, prefix + "qzeros", qzeros, dev_rank_);
     awq_method->load_attn_q_k_v_proj(device_model_weights_, prefix + "scales", scales, dev_rank_);
-    awq_method->load_attn_q_k_v_proj(device_model_weights_, prefix + "bias", bias, dev_rank_);
 
     EXPECT_TRUE(device_model_weights_.find(prefix + "qweight") != device_model_weights_.end());
     EXPECT_TRUE(device_model_weights_.find(prefix + "qzeros") != device_model_weights_.end());
     EXPECT_TRUE(device_model_weights_.find(prefix + "scales") != device_model_weights_.end());
-    EXPECT_TRUE(device_model_weights_.find(prefix + "bias") != device_model_weights_.end());
 
     // After preprocessing: qweight shape becomes [N, K/2] (packed int4), qzeros becomes [N/group_size, K] (fp16).
     EXPECT_EQ(device_model_weights_[prefix + "qweight"].shape[1], (K / 2) / tp_);
     EXPECT_EQ(device_model_weights_[prefix + "qzeros"].shape[1], K / tp_);
     EXPECT_EQ(device_model_weights_[prefix + "scales"].shape[1], K / tp_);
-
-    EXPECT_EQ(device_model_weights_[prefix + "bias"].shape[0], N / tp_);
   }
 
-  // process qkv: merge and convert/bind (also reshapes bias if exists).
+  // process qkv: merge and convert/bind.
   awq_method->process_attn_qkv_proj(device_model_weights_, q_prefix, dev_rank_);
 
   const std::string qkv_prefix = "model.layers.0.self_attn.query_key_value.";
   ExpectAwqProcessedAndBound(device_model_weights_, qkv_prefix);
-
-  // The merged bias should exist and be reshaped.
-  const std::string qkv_bias = qkv_prefix + "bias";
-  EXPECT_TRUE(device_model_weights_.find(qkv_bias) != device_model_weights_.end());
-  EXPECT_EQ(device_model_weights_[qkv_bias].shape.size(), 3);
 #endif
 }
 

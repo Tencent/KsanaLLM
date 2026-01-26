@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "device/device_types.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -50,6 +51,9 @@ c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type) {
     case TYPE_INT32:
       torch_type = torch::kInt32;
       break;
+    case TYPE_INT64:
+      torch_type = torch::kInt64;
+      break;
 #if defined(ENABLE_CUDA)
     case TYPE_INT8:
       torch_type = torch::kInt8;
@@ -67,7 +71,7 @@ c10::ScalarType GetTorchTypeFromDataType(const DataType& data_type) {
 #  endif
 #endif
     default:
-      break;
+      KLLM_THROW(fmt::format("Unsupported DataType: {} in GetTorchTypeFromDataType", GetTypeString(data_type)));
   }
   return torch_type;
 }
@@ -87,6 +91,9 @@ DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type) {
     case torch::kInt32:
       data_type = TYPE_INT32;
       break;
+    case torch::kInt64:
+      data_type = TYPE_INT64;
+      break;
     case torch::kInt8:
       data_type = TYPE_INT8;
       break;
@@ -94,7 +101,8 @@ DataType GetDataTypeFromTorchType(const c10::ScalarType& torch_type) {
       data_type = TYPE_UINT8;
       break;
     default:
-      break;
+      KLLM_THROW(
+          fmt::format("Unsupported torch::ScalarType: {} in GetDataTypeFromTorchType", static_cast<int>(torch_type)));
   }
   return data_type;
 }

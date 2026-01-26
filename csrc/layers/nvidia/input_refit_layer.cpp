@@ -12,39 +12,39 @@ Status InputRefitLayer::Forward(const std::vector<Tensor>& input_tensors, std::v
 
 template <typename T>
 Status InputRefitLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) {
-  size_t pos_num = input_tensors[1].shape[0];
-  if (pos_num <= 0) return Status();
-  void* output_ptr = output_tensors[0].GetPtr<void>();
-  size_t hidden_units = output_tensors[0].shape[1];
-  int64_t* cpu_input_refit_pos_pair = reinterpret_cast<int64_t*>(input_tensors[0].GetPtr<void>());
-  void** cpu_input_refit_emb_fp32_ptr = reinterpret_cast<void**>(input_tensors[1].GetPtr<void>());
-  auto float32_options = torch::TensorOptions().dtype(torch::kFloat32);
-  auto output_options = float32_options;
-  // Switch the output options based on the data type of the output tensor
-  switch (output_tensors[0].dtype) {
-    case TYPE_BF16:
-      output_options = torch::TensorOptions().dtype(c10::kBFloat16);
-      break;
-    case TYPE_FP16:
-      output_options = torch::TensorOptions().dtype(torch::kFloat16);
-      break;
-    case TYPE_FP32:
-      output_options = torch::TensorOptions().dtype(torch::kFloat32);
-      break;
-    default:
-      break;
+  // input_tensors: emb0, emb1, ..., embN, pos
+  if (input_tensors.size() <= 1) {
+    return Status();
   }
+  cast_cache_.clear();
+
+  const Tensor& pos_tensor = input_tensors[input_tensors.size() - 1];
+  const size_t pos_num = pos_tensor.shape[0];
+  const int64_t* pos_ptr = pos_tensor.GetPtr<int64_t>();
+  KLLM_CHECK(input_tensors.size() == pos_num + 1);
+
+  const size_t hidden_units = output_tensors[0].shape[1];
+  void* output_ptr = output_tensors[0].GetPtr<void>();
+
   for (size_t i = 0; i < pos_num; i++) {
-    int64_t pos = cpu_input_refit_pos_pair[i * 2];
-    int64_t len = cpu_input_refit_pos_pair[i * 2 + 1];
-    torch::Tensor tensor_fp32 = torch::from_blob(cpu_input_refit_emb_fp32_ptr[i], {len}, float32_options);
-    torch::Tensor cast_tensor = tensor_fp32.to(output_options);
-    // Ensure that the data is not released before completing the data transfer to the GPU.
-    cast_tensor_vec_.push_back(cast_tensor);
-    // Copy the cast tensor data to the output tensor.
-    if (pos * hidden_units + len <= output_tensors[0].GetElementNumber()) {
-      MemcpyAsync(output_ptr + pos * hidden_units * sizeof(T), cast_tensor.data_ptr(), len * sizeof(T),
-                  MEMCPY_HOST_TO_DEVICE, context_->device->GetPrimaryComputeStream());
+    const int64_t token_pos = pos_ptr[i];
+    const Tensor& embedding = input_tensors[i];
+    const int64_t len = embedding.GetElementNumber();
+    void* embedding_ptr = embedding.GetPtr<void>();
+    // 智能cast
+    if (embedding.dtype != output_tensors[0].dtype) {
+      KLLM_LOG_DEBUG << "Casting input refit embedding data type";
+      auto input_option = torch::TensorOptions().dtype(GetTorchTypeFromDataType(embedding.dtype));
+      torch::Tensor src_tensor = torch::from_blob(embedding_ptr, {len}, input_option);
+      torch::Tensor dst_tensor = src_tensor.to(GetTorchTypeFromDataType(output_tensors[0].dtype));
+      cast_cache_.push_back(dst_tensor);  // 需要cache住避免提前释放
+      embedding_ptr = dst_tensor.data_ptr();
+    }
+    // 拷贝
+    const size_t output_offset = token_pos * hidden_units;
+    if (output_offset + len <= output_tensors[0].GetElementNumber()) {
+      MemcpyAsync(output_ptr + output_offset * sizeof(T), embedding_ptr, len * sizeof(T), MEMCPY_HOST_TO_DEVICE,
+                  context_->device->GetPrimaryComputeStream());
     }
   }
   return Status();

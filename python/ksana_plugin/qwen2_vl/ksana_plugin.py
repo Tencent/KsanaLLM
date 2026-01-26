@@ -5,18 +5,40 @@
 import os
 import sys
 from typing import Dict, List, Optional, Union
-from qwen_vl_utils import process_vision_info
-from transformers import AutoProcessor
 
 import torch
+from qwen_vl_utils import process_vision_info
+from transformers import AutoProcessor, AutoConfig
+from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VisionTransformerPretrainedModel
+from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionTransformerPretrainedModel
 
-# parent_dir: ./KsanaLLM/src/ksana_llm/python/ksana_plugin
 current_dir = os.path.dirname(os.path.abspath(__file__))
+# parent_dir: ./KsanaLLM/src/ksana_llm/python/ksana_plugin
 parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
 sys.path.append(parent_dir)
+# parent2_dir: ./KsanaLLM/csrc/python
+parent2_dir = os.path.abspath(os.path.join(parent_dir, os.pardir))
+sys.path.append(parent2_dir)
 
-from qwen2_vl.ksana_plugin_model import VITModel
-from plugin_utils import free_cache, adjust_device_memory_ratio
+from plugin_utils import free_cache
+from plugin_utils import load_safetensors, get_weight_map
+from plugin_utils import check_intput
+from ksana_encoder.encoder_client import EncoderClient
+
+
+def load_state_dict_from_safetensors(model_path):
+    weight_map_files = get_weight_map(model_path, "visual.")
+    visual_weights = {}
+    for weight_map_file in weight_map_files:
+        weight_file = os.path.join(model_path, weight_map_file)
+        if os.path.splitext(weight_file)[1] == ".safetensors":
+            weights = load_safetensors(weight_file)
+        else:
+            weights = torch.load(weight_file, map_location=torch.device('cpu'))
+        for name, tensor in weights.items():
+            if "visual." in name:
+                visual_weights[name.replace("visual.", "")] = tensor
+    return visual_weights
 
 
 class KsanaPlugin:
@@ -24,59 +46,94 @@ class KsanaPlugin:
     Define a class named KsanaPlugin
     """
     def __init__(self):
-        pass
+        self.device = torch.device("cuda:0")
+        torch.cuda.set_device(self.device)
+
+        self.mm_encoder = None
+        self.using_remote_encoder = False
 
     # Plugin initialization is automatically invoked upon service startup.
     def init_plugin(self, **kwargs):
         if "preprocess" in kwargs:
-            model_path = kwargs["model_path"]
-            # TODO(yfjin): Support inference ViT by TensorRT
-            enable_trt = False  # kwargs.get('enable_trt', True)
+            self.encoder_url = kwargs.get("encoder_url", None)
+            if self.encoder_url is not None:
+                self.using_remote_encoder = True
+                self.encoder_timeout = 1000 * kwargs["encoder_timeout"]
 
-            # init processor
-            self.processor = AutoProcessor.from_pretrained(model_path)
+            self.model_path = kwargs["model_path"]
 
-            # Initializing a model instance
-            self.model = VITModel(model_path)
-            self.visual = None
+            self.config = AutoConfig.from_pretrained(self.model_path, trust_remote_code=True)
+            self.processor = AutoProcessor.from_pretrained(self.model_path)
+            self.precision = self.config.dtype
 
-            self.trt = False
-            if enable_trt:
-                try:
-                    self.visual = self._init_trt(model_path)
-                    self.trt = True
-                    print(f"[I] Initializing the TensorRT model successfully!")
-                except Exception as e:  # pylint: disable=broad-except
-                    print(f"[E] Failed to initialize TensorRT model : {e}")
+            self.init_encoder()
 
-            if not self.trt:
-                self.visual = self._init_torch(model_path)
-                print(f"[I] Initializing the Torch model successfully!")
+            print("[I] Initializing the Torch model successfully!")
 
             free_cache()
 
-            adjust_device_memory_ratio(kwargs["config_file"], 0.01 if self.trt else 0.04)
-
             # Ensure the result is a dictionary
-            return {
-                       'plugin_trt' : self.trt,
-                   }
+            return {'plugin_trt' : False}
 
         if "postprocess" in kwargs:
             return
 
+    def _init_local_encoder(self):
+        if self.config.model_type == "qwen2_5_vl":
+            visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(
+                self.config.vision_config,
+                dtype=self.precision)
+        else:
+            visual = Qwen2VisionTransformerPretrainedModel._from_config(
+                self.config.vision_config,
+                attn_implementation="sdpa",
+                dtype=self.precision)
+        visual = visual.to(dtype=self.precision)
+        visual.load_state_dict(load_state_dict_from_safetensors(self.model_path))
+        visual = visual.to(device=self.device)
+        self.mm_encoder = visual
+
+    def _init_remote_encoder(self):
+        self.mm_encoder = EncoderClient(
+            encoder_url=self.encoder_url, timeout=self.encoder_timeout
+        )
+
+    def init_encoder(self):
+        if not self.using_remote_encoder:
+            self._init_local_encoder()
+        else:
+            self._init_remote_encoder()
+
+    @torch.no_grad()
+    def _local_encode(self, inputs: Dict) -> Dict:
+        pixel_values = inputs["pixel_values"].to(self.device)
+        grid_thw = inputs["grid_thw"].to(self.device)
+        embeds = self.mm_encoder(pixel_values, grid_thw)
+        return {"embeds": embeds.cpu()}
+
+    def _remote_encode(self, inputs: Dict) -> Dict:
+        return self.mm_encoder(inputs)
+
+    def encode(self, inputs: Dict) -> Dict:
+        if not self.using_remote_encoder:
+            return self._local_encode(inputs)
+        else:
+            return self._remote_encode(inputs)
+
     # Method for pre-processing
     def preprocess(self, **kwargs):
-        if not self.check_intput(['ksana_python_input', 'messages'], **kwargs):
-            raise RuntimeError(f"Plugin preprocess wrong input.")
+        if not check_intput(['ksana_python_input', 'messages'], **kwargs):
+            raise RuntimeError("Plugin preprocess wrong input.")
 
         messages: Optional[List[Dict]] = kwargs['messages']
         if messages is None:
             return
-        messages = KsanaPlugin.convert_openai_messages(messages, kwargs['additional_params'])
+        additional_params = kwargs.get('additional_params', {})
+        messages = KsanaPlugin.convert_openai_messages(messages, additional_params)
 
         ksana_python_input = kwargs['ksana_python_input']
-        config = self.model.config
+
+        config = self.config
 
         text = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
@@ -90,8 +147,6 @@ class KsanaPlugin:
             return_tensors="pt",
         )
         input_tokens = inputs["input_ids"][0].tolist()
-        ksana_python_input.input_tokens = input_tokens
-        inputs = inputs.to(self.model.device)
 
         vision_srt = [int(pos + 1) for pos, id in enumerate(input_tokens) if id == config.vision_start_token_id]
         vision_end = [int(pos - 1) for pos, id in enumerate(input_tokens) if id == config.vision_end_token_id]
@@ -106,9 +161,17 @@ class KsanaPlugin:
 
             grid_thw = []
             if pixel_values_tag in inputs:
-                pixel_values = inputs[pixel_values_tag].type(self.visual.get_dtype())
+                pixel_values = inputs[pixel_values_tag].to(dtype=self.precision)
                 grid_thw = inputs[grid_thw_tag]
-                embeds = self._infer_torch(pixel_values, grid_thw)
+
+                # 多模态encoder
+                encode_input = {
+                    "pixel_values": pixel_values,
+                    "grid_thw": grid_thw,
+                }
+                encode_output = self.encode(encode_input)
+                embeds = encode_output["embeds"]
+
                 sections, idx = [], []
                 for i, srt in enumerate(vision_srt):
                     if input_tokens[srt] == token_id:
@@ -124,33 +187,21 @@ class KsanaPlugin:
 
         embeds = []
         for i in range(len(permute)):
-            embeds.append(permute[i].cpu().float())
-        ksana_python_input.input_refit_embedding.pos = vision_srt
-        ksana_python_input.input_refit_embedding.embedding_tensors = embeds
+            embeds.append(permute[i])
 
         position_ids, mrope_position_deltas = self._get_input_positions(input_tokens, image_grid_thw, video_grid_thw)
-        ksana_python_input.input_refit_embedding.additional_tensors = [
-            position_ids.squeeze(0).contiguous(), mrope_position_deltas]
+        position_ids = position_ids.squeeze(0).contiguous()
+        mrope_position_deltas = torch.LongTensor([mrope_position_deltas.item()])
+
+        # Write results to ksana_python_input
+        ksana_python_input.input_tokens = input_tokens
+        ksana_python_input.input_refit_embedding.pos = vision_srt
+        ksana_python_input.input_refit_embedding.embedding_tensors = embeds
+        ksana_python_input.input_refit_embedding.additional_tensors = [position_ids, mrope_position_deltas]
 
     # Method for post-processing
     def postprocess(self, **kwargs):
         return
-
-    def check_intput(self, input_list: List[str], **kwargs) -> bool:
-        for input_name in input_list:
-            if input_name not in kwargs:
-                print(f"[E] Input {input_name} not found.")
-                return False
-        return True
-
-    def _init_torch(self, model_path):
-        model = self.model.get_model(model_path)
-        return model
-
-    def _infer_torch(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor):
-        with torch.no_grad():
-            visual_embedding = self.visual(hidden_states, grid_thw)
-        return visual_embedding
 
     def _get_input_positions(
         self,
@@ -163,7 +214,7 @@ class KsanaPlugin:
         Adapted from
         https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/rotary_embedding.py#L840
         """
-        config = self.model.config
+        config = self.config
         spatial_merge_size = config.vision_config.spatial_merge_size
         image_token_id = config.image_token_id
         video_token_id = config.video_token_id

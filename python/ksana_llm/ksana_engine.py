@@ -146,7 +146,9 @@ class KsanaLLMEngine:
             plugin_name=args.model_type,
             enable_trt=args.plugin_model_enable_trt,
             thread_pool_size=args.plugin_thread_pool_size,
-            vit_model_type=args.multi_modal_vit_model_type
+            vit_model_type=args.multimodal_vit_model_type,
+            encoder_url=args.encoder_url,
+            encoder_timeout=args.encoder_timeout,
         )
 
         endpoint_config = EndpointConfig(
@@ -412,10 +414,15 @@ class KsanaLLMEngine:
         generation_config = self._build_generator_config(
             request_dict.get("sampling_config", {}))
 
-        # Build the ksana_python_input object
-        ksana_python_input = self._build_python_input(
-            request_dict, generation_config)
+        # Build the ksana_python_input object in executor to avoid blocking event loop
+        # This is especially important for KsanaPluginEPD which makes synchronous ZMQ calls
         loop = asyncio.get_running_loop()
+        ksana_python_input = await loop.run_in_executor(
+            model_executor,
+            self._build_python_input,
+            request_dict,
+            generation_config
+        )
         if streamer:
             status, streaming_iterator = await loop.run_in_executor(
                 model_executor,

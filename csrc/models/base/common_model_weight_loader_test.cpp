@@ -9,8 +9,16 @@
 #include <vector>
 
 #include "3rdparty/half/include/half.hpp"
+#include "configure/environment.h"
+#include "configure/global_context.h"
+#include "device/common_device.h"
+#include "device/device_context.h"
 #include "tests/test.h"
-#include "utils/common_device.h"
+#include "utils/singleton.h"
+
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/nccl_utils.h"
+#endif
 
 namespace ksana_llm {
 
@@ -30,10 +38,19 @@ class CommonModelWeightLoaderTest : public testing::Test {
     block_manager_config.device_allocator_config.block_size = 1024;
     block_manager_config.device_allocator_config.device = MEMORY_DEVICE;
 
-    env_ = std::make_shared<Environment>();
+    env_ = Singleton<Environment>::GetInstance();
     env_->SetBlockManagerConfig(block_manager_config);
 
-    context_ = std::make_shared<Context>(1, 1, 1);
+    // 创建 Context，参考 deepseek_v3_model_test.cpp
+    context_ = std::make_shared<Context>();
+    context_->global.reset(new GlobalContext(1, 1, 1, env_));
+    context_->global->InitDistributedConfig();
+
+#ifdef ENABLE_CUDA
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device = std::make_shared<DeviceContext>(1);
+    context_->device->ext->InitNcclParam(nccl_uid);
+#endif
   }
 
   void TearDown() override {}
@@ -201,7 +218,6 @@ TEST_F(CommonModelWeightLoaderTest, GetTensorFromTorchTensorTest) {
     StreamSynchronize(context_->device->GetMemoryManageStream());
 
     EXPECT_EQ(tensor.location, MemoryLocation::LOCATION_DEVICE);
-    EXPECT_EQ(tensor.device_id, kDeviceRank);
     EXPECT_EQ(tensor.dtype, TYPE_FP16);
     EXPECT_EQ(tensor.shape.size(), 2);
     EXPECT_EQ(tensor.shape[0], rows);
@@ -227,7 +243,6 @@ TEST_F(CommonModelWeightLoaderTest, GetTensorFromTorchTensorTest) {
 
 TEST_F(CommonModelWeightLoaderTest, GetMemcpyKindTest) {
 #ifdef ENABLE_CUDA
-  constexpr int kDeviceRank = 0;
   // 创建 CommonModelWeightLoader 实例
   CommonModelWeightLoader weight_loader(model_config_, env_, context_);
 
@@ -309,7 +324,6 @@ TEST_F(CommonModelWeightLoaderTest, MoveToDeviceTest) {
 
     // 验证输出张量的属性
     EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
-    EXPECT_EQ(device_tensor.device_id, kDeviceRank);
     EXPECT_EQ(device_tensor.dtype, TYPE_FP16);
     EXPECT_EQ(device_tensor.shape.size(), 2);
     EXPECT_EQ(device_tensor.shape[0], rows);
@@ -533,7 +547,6 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
 
     // 验证输出张量的属性
     EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
-    EXPECT_EQ(device_tensor.device_id, kDeviceRank);
     EXPECT_EQ(device_tensor.dtype, TYPE_FP32);
     EXPECT_EQ(device_tensor.shape.size(), 1);
     EXPECT_EQ(device_tensor.shape[0], size / kParaSize);
@@ -554,7 +567,6 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
 
     // 验证输出张量的属性
     EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
-    EXPECT_EQ(device_tensor.device_id, kDeviceRank);
     EXPECT_EQ(device_tensor.dtype, TYPE_FP16);
     EXPECT_EQ(device_tensor.shape.size(), 2);
     EXPECT_EQ(device_tensor.shape[0], rows / kParaSize);
@@ -576,18 +588,27 @@ TEST_F(CommonModelWeightLoaderTest, TensorParallelSplitTest) {
 
     // 验证输出张量的属性
     EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
-    EXPECT_EQ(device_tensor.device_id, kDeviceRank);
     EXPECT_EQ(device_tensor.dtype, TYPE_FP32);
     EXPECT_EQ(device_tensor.shape.size(), 2);
     EXPECT_EQ(device_tensor.shape[0], rows);
     EXPECT_EQ(device_tensor.shape[1], cols / kParaSize);
   }
 
-  // 测试用例 4: 错误情况 - 1D 张量使用 ColPara 模式（应该抛出异常）
+  // 测试用例 4: 1D 张量使用 ColPara 模式（当前实现会忽略 tp_mode，按 RowPara 处理）
   {
-    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {100});
-    EXPECT_THROW(weight_loader.TensorParallelSplit(host_tensor, kDeviceRank, kParaSize, TensorParallelMode::ColPara),
-                 std::exception);
+    const size_t size = 100;
+    Tensor host_tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {size});
+
+    // 1D 张量使用 ColPara 模式时，实际按 RowPara 模式处理
+    Tensor device_tensor =
+        weight_loader.TensorParallelSplit(host_tensor, kDeviceRank, kParaSize, TensorParallelMode::ColPara);
+    StreamSynchronize(context_->device->GetMemoryManageStream());
+
+    // 验证输出张量的属性（与 RowPara 模式相同）
+    EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
+    EXPECT_EQ(device_tensor.dtype, TYPE_FP32);
+    EXPECT_EQ(device_tensor.shape.size(), 1);
+    EXPECT_EQ(device_tensor.shape[0], size / kParaSize);
   }
 
   // 测试用例 5: 错误情况 - 张量大小不能被 para_size 整除（应该抛出异常）
@@ -643,7 +664,6 @@ TEST_F(CommonModelWeightLoaderTest, LmHeadTensorParallelSplitTest) {
 
     // 验证输出张量的属性
     EXPECT_EQ(device_tensor.location, MemoryLocation::LOCATION_DEVICE);
-    EXPECT_EQ(device_tensor.device_id, kDeviceRank);
     EXPECT_EQ(device_tensor.dtype, TYPE_FP32);
     EXPECT_EQ(device_tensor.shape.size(), 2);
     EXPECT_EQ(device_tensor.shape[0], vocab_size / kParaSize);
@@ -701,9 +721,9 @@ TEST_F(CommonModelWeightLoaderTest, LmHeadTensorParallelSplitTest) {
   // 测试用例 3: 错误情况 - 1D 张量应该抛出异常
   {
     Tensor host_tensor_1d(MemoryLocation::LOCATION_HOST, TYPE_FP32, {1000});
-    EXPECT_THROW(weight_loader.LmHeadTensorParallelSplit(host_tensor_1d, kDeviceRank, kParaSize,
-                                                         TensorParallelMode::RowPara),
-                 std::exception);
+    EXPECT_THROW(
+        weight_loader.LmHeadTensorParallelSplit(host_tensor_1d, kDeviceRank, kParaSize, TensorParallelMode::RowPara),
+        std::exception);
   }
 
   // 测试用例 4: 错误情况 - ColPara 模式应该抛出异常

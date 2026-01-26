@@ -143,7 +143,8 @@ class ModelInput {
 
   // Tensors to hold pairs(pos, data_length) and embeddings ptr of positions for input_refit on the CPU.
   struct {
-    Tensor pos_pair_tensor, emb_fp32_ptr_tensor;
+    Tensor pos_tensor;
+    std::vector<Tensor> emb_tensors;
   } cpu_input_refit_tensor;
 
   // IXC model use PLoRA

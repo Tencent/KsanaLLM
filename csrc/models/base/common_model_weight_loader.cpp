@@ -219,7 +219,7 @@ Tensor CommonModelWeightLoader::LmHeadTensorParallelSplit(const Tensor& input_te
 
   // 最后一张卡需要计算实际可用大小，防止越界
   size_t split_vocab_size = vocab_size_per_tp;
-  if (rank_offset == context_->global->GetTensorParallelSize() - 1) {
+  if (rank_offset == para_size - 1) {
     split_vocab_size = vocab_size - rank_offset * vocab_size_per_tp;
   }
 
@@ -237,52 +237,56 @@ Tensor CommonModelWeightLoader::LmHeadTensorParallelSplit(const Tensor& input_te
 
 Status CommonModelWeightLoader::Concat(const std::vector<Tensor>& inputs_tensor, Tensor& output, int dev_rank,
                                        int dim) {
-  // 计算shape
-  std::vector<size_t> shape;
   if (dim == 0) {
-    // 在dim=0上合并：shape[0]累加，shape[1]保持不变
-    shape = {0};
+    // 计算shape
+    std::vector<size_t> shape = {0};
     if (inputs_tensor[0].shape.size() == 2) {
       shape.push_back(inputs_tensor[0].shape[1]);
     }
     for (size_t i = 0; i < inputs_tensor.size(); i++) {
       shape[0] += inputs_tensor[i].shape[0];
     }
+    // 创建tensor（目标tensor始终在device上）
+    Tensor concat = Tensor(MemoryLocation::LOCATION_DEVICE, inputs_tensor[0].dtype, shape);
+    // 逐个拷贝，根据源tensor的location自动判断拷贝方向
+    size_t offset = 0;
+    for (size_t i = 0; i < inputs_tensor.size(); i++) {
+      MemcpyKind memcpy_kind = GetMemcpyKind(inputs_tensor[i], concat);
+      MemcpyAsync(concat.GetPtr<uint8_t>() + offset, inputs_tensor[i].GetPtr<void>(), inputs_tensor[i].GetTotalBytes(),
+                  memcpy_kind, context_->device->GetMemoryManageStream());
+      offset += inputs_tensor[i].GetTotalBytes();
+    }
+    output = concat;
+    return Status();
   } else if (dim == 1) {
-    // 在dim=1上合并：shape[0]保持不变，shape[1]累加
+    // 计算shape
     if (inputs_tensor[0].shape.size() != 2) {
       return Status(RetCode::RET_INVALID_ARGUMENT, "Concat on dim=1 requires 2D tensors");
     }
-    shape = {inputs_tensor[0].shape[0], 0};
+    std::vector<size_t> shape = {inputs_tensor[0].shape[0], 0};
     for (size_t i = 0; i < inputs_tensor.size(); i++) {
       shape[1] += inputs_tensor[i].shape[1];
     }
+    // 创建tensor（目标tensor始终在device上）
+    Tensor concat = Tensor(MemoryLocation::LOCATION_DEVICE, inputs_tensor[0].dtype, shape);
+    // 逐个拷贝
+    const size_t type_size = GetTypeSize(inputs_tensor[0].dtype);
+    const size_t dst_pitch = shape[1] * type_size;
+    size_t col_offset = 0;
+    for (size_t i = 0; i < inputs_tensor.size(); i++) {
+      const size_t src_pitch = inputs_tensor[i].shape[1] * type_size;
+      const size_t width = inputs_tensor[i].shape[1] * type_size;
+      const size_t height = inputs_tensor[i].shape[0];
+      MemcpyKind memcpy_kind = GetMemcpyKind(inputs_tensor[i], concat);
+      Memcpy2DAsync(concat.GetPtr<uint8_t>() + col_offset, dst_pitch, inputs_tensor[i].GetPtr<void>(), src_pitch, width,
+                    height, memcpy_kind, context_->device->GetMemoryManageStream());
+      col_offset += width;
+    }
+    output = concat;
+    return Status();
   } else {
     return Status(RetCode::RET_INVALID_ARGUMENT, fmt::format("Unsupported concat dim: {}", dim));
   }
-
-  // 创建tensor（目标tensor始终在device上）
-  Tensor concat = Tensor(MemoryLocation::LOCATION_DEVICE, inputs_tensor[0].dtype, shape);
-
-
-  const size_t type_size = GetTypeSize(inputs_tensor[0].dtype);
-  const size_t dst_pitch = shape[1] * type_size;
-
-  size_t col_offset = 0;
-  for (size_t i = 0; i < inputs_tensor.size(); i++) {
-    const size_t src_pitch = inputs_tensor[i].shape[1] * type_size;
-    const size_t width = inputs_tensor[i].shape[1] * type_size;
-    const size_t height = inputs_tensor[i].shape[0];
-
-    // 使用Memcpy2D进行拷贝
-    MemcpyKind memcpy_kind = GetMemcpyKind(inputs_tensor[i], concat);
-    Memcpy2DAsync(concat.GetPtr<uint8_t>() + col_offset, dst_pitch, inputs_tensor[i].GetPtr<void>(), src_pitch, width,
-                  height, memcpy_kind, context_->device->GetMemoryManageStream());
-    col_offset += (dim == 1 ? width : width * height);
-  }
-
-  output = concat;
-  return Status();
 }
 
 Tensor CommonModelWeightLoader::MoveToDevice(const Tensor& host_tensor, int dev_rank) {

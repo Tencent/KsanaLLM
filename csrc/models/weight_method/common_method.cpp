@@ -117,6 +117,22 @@ Status CommonMethod::process_attn_qkv_proj(std::unordered_map<std::string, Tenso
   return Status();
 }
 
+Status CommonMethod::process_attn_qkv_bias(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                           const std::string& weight_prefix_name, int dev_rank) {
+  const std::string q_bias_name = weight_prefix_name + "bias";
+  const std::string k_bias_name = WeightNameReplace(q_bias_name, "q_proj", "k_proj");
+  const std::string v_bias_name = WeightNameReplace(q_bias_name, "q_proj", "v_proj");
+  const std::string qkv_bias_name = WeightNameReplace(q_bias_name, "q_proj", "query_key_value");
+  if (device_model_weights.find(q_bias_name) != device_model_weights.end()) {
+    size_t kv_head_dims = device_model_weights[k_bias_name].shape[0];
+    size_t q_head_dims = device_model_weights[q_bias_name].shape[0];
+    common_weight_loader_->AutoMergeWeight({q_bias_name, k_bias_name, v_bias_name}, qkv_bias_name, device_model_weights,
+                                           dev_rank);
+    device_model_weights.at(qkv_bias_name).shape = {1, q_head_dims / kv_head_dims + 2, kv_head_dims};
+  }
+  return Status();
+}
+
 Status CommonMethod::process_mlp_gate_up_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                                               const std::string& weight_prefix_name, int dev_rank) {
   const std::string gate_proj_name = weight_prefix_name;

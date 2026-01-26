@@ -29,7 +29,13 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
   // Get model arch
   std::string model_type = config_json.at("model_type");
 
-  if (model_type.find("hunyuan") != std::string::npos) {
+  if (model_type == "qwen2_vl" || model_type == "qwen2_5_vl") {
+    KLLM_LOG_INFO << fmt::format("Reset model_type: {} to qwen2", model_type);
+    // qwen2-vl/qwen2.5-vl的LLM部分本质上就是qwen2
+    model_type = "qwen2";
+  }
+
+  if (model_type != "arc_hunyuan_video" && model_type.find("hunyuan") != std::string::npos) {
     int num_experts = config_json.value("num_experts", 1);
     if (config_json.value("use_mixed_mlp_moe", false)) {
       model_type = "hunyuan_large";

@@ -70,6 +70,11 @@ DEFAULT_LOGGING_CONFIG = {
             "level": "DEBUG",
             "propagate": False,
         },
+        "ksana_encoder": {
+            "handlers": ["file"],
+            "level": "INFO",
+            "propagate": False,
+        },
         "multimodal": {
             "handlers": ["console", "file"],
             "level": "DEBUG",

@@ -138,7 +138,7 @@ Status BaseModelWeightLoader::InitRegexPatterns(const std::string& model_path, c
 
   // Unify "hunyuan_large" and "hunyuan_turbo" to "hunyuan"
   std::string unified_model_type = model_type;
-  if (model_type.find("hunyuan") != std::string::npos) {
+  if (model_type != "arc_hunyuan_video" && model_type.find("hunyuan") != std::string::npos) {
     unified_model_type = "hunyuan";
   }
 

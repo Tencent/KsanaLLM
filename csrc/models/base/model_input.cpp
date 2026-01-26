@@ -176,8 +176,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   }
 #endif
 
-  cpu_input_refit_tensor.pos_pair_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {input_ids.shape[0], 2});
-  cpu_input_refit_tensor.emb_fp32_ptr_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_POINTER, input_ids.shape);
+  cpu_input_refit_tensor.pos_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {input_ids.shape[0]});
 
   if (runtime_config_.enable_flexible_caching) {
     dp_flexible_rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
@@ -426,7 +425,7 @@ void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_req
   PROFILE_EVENT_SCOPE(PrepareVLRequest, "PrepareVLRequest", rank_);
   if (model_config_.type == "internlmxcomposer2") {
     is_mask = false;
-    size_t pos_num = cpu_input_refit_tensor.pos_pair_tensor.shape[0];
+    size_t pos_num = cpu_input_refit_tensor.pos_tensor.shape[0];
     if ((multi_token_request_num > 0) && (pos_num > 0)) {
 #ifdef ENABLE_CUDA
       DataType weight_data_type_ = model_config_.weight_data_type;
@@ -507,56 +506,31 @@ void ModelInput::PrepareCudagraphParams(const std::vector<ForwardRequest>& forwa
  */
 void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_reqs) {
   size_t pos_offset = 0;
-  size_t cpu_input_refit_pos_pair_idx = 0;
-  // Get pointers to the CPU input_refit position pair and CPU input_refit embedding float32 tensors
-  int64_t* cpu_input_refit_pos_pair = cpu_input_refit_tensor.pos_pair_tensor.GetPtr<int64_t>();
-  float** cpu_input_refit_emb_fp32_ptr = cpu_input_refit_tensor.emb_fp32_ptr_tensor.GetPtr<float*>();
+  size_t cpu_input_refit_pos_idx = 0;
+
+  int64_t* cpu_input_refit_pos_pair = cpu_input_refit_tensor.pos_tensor.GetPtr<int64_t>();
+  std::vector<Tensor>& emb_tensors = cpu_input_refit_tensor.emb_tensors;
+  emb_tensors.clear();
 
   for (const auto& forward_req : forward_reqs) {
     // Only handle input refit for prefill requests
     if (forward_req.GetType() == ForwardRequestType::kFlash) {
       const std::vector<int>& input_refit_pos = (*forward_req.input_refit_embedding).pos;
-      std::vector<std::vector<float>>& input_refit_embeddings = (*forward_req.input_refit_embedding).embeddings;
-      std::vector<torch::Tensor>& input_refit_embedding_tensors =
-          (*forward_req.input_refit_embedding).embedding_tensors;
-      KLLM_CHECK_WITH_INFO(input_refit_pos.size() == input_refit_embeddings.size() ||
-                               input_refit_pos.size() == input_refit_embedding_tensors.size(),
-                           "`input_refit_pos.size()` should be equal to `input_refit_embeddings.size()` or "
-                           "`input_refit_embedding_tensors.size()`.");
+      const std::vector<Tensor>& input_refit_embedding_tensors = (*forward_req.input_refit_embedding).embedding_tensors;
+      KLLM_CHECK_WITH_INFO(input_refit_pos.size() == input_refit_embedding_tensors.size(),
+                           "`input_refit_pos.size()` should be equal to `input_refit_embedding_tensors.size()`.");
 
       // Iterate over the input_refit positions and embeddings
       for (size_t input_refit_idx = 0; input_refit_idx < input_refit_pos.size(); input_refit_idx++) {
         int64_t input_refit_pos_offset = input_refit_pos[input_refit_idx] + pos_offset;
-        int64_t input_refit_size = 0;
-        float* input_refit_fp32_ptr = nullptr;
-
-        if (!input_refit_embedding_tensors.empty()) {
-          // Get pointers from input refit embedding tensors first
-          torch::Tensor input_refit_embedding_tensor = input_refit_embedding_tensors[input_refit_idx];
-          if (input_refit_embedding_tensor.get_device() != -1) {
-            KLLM_THROW("Input refit embedding tensor on GPU is not supported.");
-          }
-          // The input refit embedding tensor is on CPU.
-          input_refit_size = input_refit_embedding_tensor.numel();
-          input_refit_fp32_ptr = reinterpret_cast<float*>(input_refit_embedding_tensor.data_ptr());
-        } else {
-          // Get pointers from input refit embeddings
-          input_refit_size = input_refit_embeddings[input_refit_idx].size();
-          input_refit_fp32_ptr = input_refit_embeddings[input_refit_idx].data();
-        }
-
-        // Store the input refit information
-        cpu_input_refit_pos_pair[cpu_input_refit_pos_pair_idx] = input_refit_pos_offset;
-        cpu_input_refit_pos_pair[cpu_input_refit_pos_pair_idx + 1] = input_refit_size;
-        cpu_input_refit_emb_fp32_ptr[cpu_input_refit_pos_pair_idx / 2] = input_refit_fp32_ptr;
-        cpu_input_refit_pos_pair_idx += 2;
+        cpu_input_refit_pos_pair[cpu_input_refit_pos_idx++] = input_refit_pos_offset;
+        emb_tensors.push_back(input_refit_embedding_tensors[input_refit_idx]);
       }
     }
     pos_offset += forward_req.GetInputIdsLength();
   }
 
-  cpu_input_refit_tensor.emb_fp32_ptr_tensor.shape = {cpu_input_refit_pos_pair_idx / 2};
-  cpu_input_refit_tensor.pos_pair_tensor.shape = {cpu_input_refit_pos_pair_idx / 2, 2};
+  cpu_input_refit_tensor.pos_tensor.shape = {cpu_input_refit_pos_idx};
 }
 
 /**
@@ -566,46 +540,57 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
  * (`dp_mrotary_embedding_pos`), and record the offset value (`additional_tensors[1]`).
  */
 void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs) {
-  int64_t dp_mrotary_embedding_pos_size = 0;
+  constexpr int kMRotaryEmbeddingPosFactor = 3;
+  std::vector<int64_t> mrotary_embedding_pos_host;
 
   for (size_t bs_idx = 0; bs_idx < forward_reqs.size(); ++bs_idx) {
-    // qwen2_vl only needs to handle the prefill requests in its dp group
-    if (forward_reqs[bs_idx].GetType() == ForwardRequestType::kFlash &&
-        forward_reqs[bs_idx].attn_dp_group_id == attn_dp_group_id_) {
-      std::vector<torch::Tensor>& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
-      // This is a plain text input.
-      if (additional_tensors.empty()) {
-        int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * 3;
-        std::vector<int64_t> dp_mrotary_embedding_pos_list(list_size);
-        for (int64_t i = 0; i < list_size; i += 3) {
-          dp_mrotary_embedding_pos_list[i] = dp_mrotary_embedding_pos_list[i + 1] =
-              dp_mrotary_embedding_pos_list[i + 2] = i;
+    const std::vector<Tensor>& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
+    if (additional_tensors.empty()) {
+      *forward_reqs[bs_idx].mrotary_embedding_pos_offset = 0;
+    } else {
+      KLLM_CHECK_WITH_INFO(
+          additional_tensors.size() == 2,
+          "For visual inputs, additional_tensors must contain 2 tensors: position tensor and offset tensor.");
+      *forward_reqs[bs_idx].mrotary_embedding_pos_offset = additional_tensors[1].GetPtr<int64_t>()[0];
+    }
+    // only needs to handle the prefill requests in its dp group
+    if (forward_reqs[bs_idx].GetType() != ForwardRequestType::kFlash ||
+        forward_reqs[bs_idx].attn_dp_group_id != attn_dp_group_id_) {
+      continue;
+    }
+    if (forward_reqs[bs_idx].kv_cached_token_num == 0) {  // 首token的prefill情况
+      if (additional_tensors.empty()) {                   // This is a plain text input.
+        int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * kMRotaryEmbeddingPosFactor;
+        mrotary_embedding_pos_host.reserve(mrotary_embedding_pos_host.size() + list_size);
+        for (int64_t i = 0; i < list_size; i += kMRotaryEmbeddingPosFactor) {
+          for (int t = 0; t < kMRotaryEmbeddingPosFactor; ++t) {
+            mrotary_embedding_pos_host.emplace_back(i);
+          }
         }
-        MemcpyAsync(dp_mrotary_embedding_pos.GetPtr<void>() + sizeof(int64_t) * dp_mrotary_embedding_pos_size,
-                    dp_mrotary_embedding_pos_list.data(), sizeof(int64_t) * list_size, MEMCPY_HOST_TO_DEVICE,
-                    context_->device->GetD2HStream());
-        dp_mrotary_embedding_pos_size += list_size;
-        *forward_reqs[bs_idx].mrotary_embedding_pos_offset = 0;
-#ifdef ENABLE_ACL
-        StreamSynchronize(context_->device->GetD2HStream());
-#endif
         continue;
+      } else {  // This is a input with visual information.
+        int64_t tensor_size = additional_tensors[0].GetElementNumber();
+        int64_t mrotart_embedding_pos_index = mrotary_embedding_pos_host.size();
+        mrotary_embedding_pos_host.resize(mrotary_embedding_pos_host.size() + tensor_size);
+        std::memcpy(mrotary_embedding_pos_host.data() + mrotart_embedding_pos_index,
+                    additional_tensors[0].GetPtr<void>(), sizeof(int64_t) * tensor_size);
       }
-      KLLM_CHECK_WITH_INFO(additional_tensors.size() >= 2,
-                           "For visual inputs, additional_tensors should contain at least 2 tensors: position tensor "
-                           "and offset tensor.");
-      // This is a input with visual information.
-      torch::Tensor dp_mrotary_embedding_pos_tensor = additional_tensors[0];
-      int64_t tensor_size = dp_mrotary_embedding_pos_tensor.numel();
-      MemcpyAsync(dp_mrotary_embedding_pos.GetPtr<void>() + sizeof(int64_t) * dp_mrotary_embedding_pos_size,
-                  dp_mrotary_embedding_pos_tensor.data_ptr(), sizeof(int64_t) * tensor_size, MEMCPY_HOST_TO_DEVICE,
-                  context_->device->GetD2HStream());
-      dp_mrotary_embedding_pos_size += tensor_size;
-
-      torch::Tensor dp_mrotary_embedding_pos_offset_tensor = additional_tensors[1];
-      *forward_reqs[bs_idx].mrotary_embedding_pos_offset = dp_mrotary_embedding_pos_offset_tensor.item().toLong();
+    } else {  // decode情况，对应get_next_input_positions
+      const size_t input_len =
+          forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].kv_cached_token_num;
+      const auto pos_offset = *forward_reqs[bs_idx].mrotary_embedding_pos_offset;
+      mrotary_embedding_pos_host.reserve(mrotary_embedding_pos_host.size() + kMRotaryEmbeddingPosFactor * input_len);
+      for (int i = 0; i < input_len; ++i) {
+        for (int t = 0; t < kMRotaryEmbeddingPosFactor; ++t) {
+          mrotary_embedding_pos_host.emplace_back(forward_reqs[bs_idx].kv_cached_token_num + pos_offset + i);
+        }
+      }
     }
   }
+  MemcpyAsync(dp_mrotary_embedding_pos.GetPtr<void>(), mrotary_embedding_pos_host.data(),
+              sizeof(int64_t) * mrotary_embedding_pos_host.size(), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetD2HStream());
+
 #ifdef ENABLE_ACL
   StreamSynchronize(context_->device->GetD2HStream());
 #endif
@@ -621,15 +606,22 @@ void ModelInput::PrepareXDRopePos(const std::vector<ForwardRequest>& forward_req
   std::vector<int64_t> xdrotary_embedding_pos_host;
 
   for (size_t bs_idx = 0; bs_idx < forward_reqs.size(); ++bs_idx) {
+    const std::vector<Tensor>& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
+    if (additional_tensors.empty()) {
+      *forward_reqs[bs_idx].xdrotary_embedding_pos_offset = 0;
+    } else {
+      KLLM_CHECK_WITH_INFO(
+          additional_tensors.size() == 2,
+          "For visual inputs, additional_tensors must contain 2 tensors: position tensor and offset tensor.");
+      *forward_reqs[bs_idx].xdrotary_embedding_pos_offset = additional_tensors[1].GetPtr<int64_t>()[0];
+    }
     // only needs to handle the prefill requests in its dp group
     if (forward_reqs[bs_idx].GetType() != ForwardRequestType::kFlash ||
         forward_reqs[bs_idx].attn_dp_group_id != attn_dp_group_id_) {
       continue;
     }
     if (forward_reqs[bs_idx].kv_cached_token_num == 0) {  // 首token的prefill情况
-      std::vector<torch::Tensor>& additional_tensors = (*forward_reqs[bs_idx].input_refit_embedding).additional_tensors;
-      // This is a plain text input.
-      if (additional_tensors.empty()) {
+      if (additional_tensors.empty()) {                   // This is a plain text input.
         int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * kXDRotaryEmbeddingPosFactor;
         xdrotary_embedding_pos_host.reserve(xdrotary_embedding_pos_host.size() + list_size);
         for (int64_t i = 0; i < list_size; i += kXDRotaryEmbeddingPosFactor) {
@@ -637,21 +629,14 @@ void ModelInput::PrepareXDRopePos(const std::vector<ForwardRequest>& forward_req
             xdrotary_embedding_pos_host.emplace_back(i);
           }
         }
-        *forward_reqs[bs_idx].xdrotary_embedding_pos_offset = 0;
         continue;
+      } else {  // This is a input with visual information.
+        int64_t tensor_size = additional_tensors[0].GetElementNumber();
+        int64_t xdrotart_embedding_pos_index = xdrotary_embedding_pos_host.size();
+        xdrotary_embedding_pos_host.resize(xdrotary_embedding_pos_host.size() + tensor_size);
+        std::memcpy(xdrotary_embedding_pos_host.data() + xdrotart_embedding_pos_index,
+                    additional_tensors[0].GetPtr<void>(), sizeof(int64_t) * tensor_size);
       }
-      KLLM_CHECK_WITH_INFO(
-          additional_tensors.size() == 2,
-          "For visual inputs, additional_tensors must contain 2 tensors: position tensor and offset tensor.");
-      // This is a input with visual information.
-      torch::Tensor dp_xdrotary_embedding_pos_tensor = additional_tensors[0];
-      int64_t tensor_size = dp_xdrotary_embedding_pos_tensor.numel();
-      int64_t xdrotart_embedding_pos_index = xdrotary_embedding_pos_host.size();
-      xdrotary_embedding_pos_host.resize(xdrotary_embedding_pos_host.size() + tensor_size);
-      std::memcpy(xdrotary_embedding_pos_host.data() + xdrotart_embedding_pos_index,
-                  dp_xdrotary_embedding_pos_tensor.data_ptr(), sizeof(int64_t) * tensor_size);
-      torch::Tensor dp_xdrotary_embedding_pos_offset_tensor = additional_tensors[1];
-      *forward_reqs[bs_idx].xdrotary_embedding_pos_offset = dp_xdrotary_embedding_pos_offset_tensor.item().toLong();
     } else {  // decode情况，对应get_next_input_positions
       const size_t input_len =
           forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].kv_cached_token_num;
@@ -851,7 +836,7 @@ void ModelInput::PrepareUseCache(input_info& input) {
 template <typename T>
 void ModelInput::PrepareImgMask(size_t pos_num) {
   std::vector<T> mask(input_ids.shape[0], 0.0f);
-  int64_t* cpu_input_refit_pos_pair = reinterpret_cast<int64_t*>(cpu_input_refit_tensor.pos_pair_tensor.GetPtr<void>());
+  int64_t* cpu_input_refit_pos_pair = reinterpret_cast<int64_t*>(cpu_input_refit_tensor.pos_tensor.GetPtr<void>());
   size_t hidden_size = model_config_.hidden_units;
   for (size_t i = 0; i < pos_num; i++) {
     int64_t pos = cpu_input_refit_pos_pair[i * 2];

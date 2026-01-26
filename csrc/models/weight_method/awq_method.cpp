@@ -183,19 +183,6 @@ Status AwqMethod::process_attn_qkv_proj(std::unordered_map<std::string, Tensor>&
     }
   }
 
-  // Merge q/k/v bias on dim=0 and reshape
-  {
-    const std::string bias_suffix = "bias";
-    if (device_model_weights.find(q_proj_name + bias_suffix) != device_model_weights.end()) {
-      size_t kv_head_dims = device_model_weights[k_proj_name + bias_suffix].shape[0];
-      size_t q_head_dims = device_model_weights[q_proj_name + bias_suffix].shape[0];
-      common_weight_loader_->AutoMergeWeight(
-          {q_proj_name + bias_suffix, k_proj_name + bias_suffix, v_proj_name + bias_suffix},
-          qkv_proj_name + bias_suffix, device_model_weights, dev_rank, 0);
-      device_model_weights[qkv_proj_name + bias_suffix].shape = {1, q_head_dims / kv_head_dims + 2, kv_head_dims};
-    }
-  }
-
   return convert_weight_and_bind(device_model_weights, qkv_proj_name, dev_rank);
 }
 

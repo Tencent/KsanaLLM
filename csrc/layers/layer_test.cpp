@@ -21,6 +21,7 @@
 #include "layers/flash_attention_layer.h"
 #include "layers/flashinfer_resource_manager.h"
 #include "layers/grouped_topk_layer.h"
+#include "layers/input_refit_layer.h"
 #include "layers/layer_workspace_manager.h"
 #include "layers/layernorm_layer.h"
 #include "layers/machete_matmul_layer.h"
@@ -2250,6 +2251,129 @@ TEST_F(LayerTest, FlashInferResourceManagerTest) {
   FlashInferResourceManager::FreeAllResources();
 #else
   GTEST_SKIP() << "FlashInferResourceManager requires CUDA support";
+#endif
+}
+
+TEST_F(LayerTest, InputRefitLayerTest) {
+#ifdef ENABLE_CUDA
+  constexpr int kDeviceRank = 0;
+  using dtype = half_float::half;
+  using device_type = half;
+
+  // 测试参数
+  const size_t num_tokens = 4;
+  const size_t hidden_size = 128;
+  const size_t num_embeddings = 2;  // 测试2个embedding的refit
+
+  // 创建 InputRefitLayer
+  InputRefitLayer input_refit_layer;
+  EXPECT_TRUE(input_refit_layer.Init({}, runtime_config, context_, kDeviceRank).OK());
+
+  // 准备输出张量 - 初始化为全0
+  Tensor output_tensor;
+  output_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {num_tokens, hidden_size});
+  Memset(output_tensor.GetPtr<void>(), 0, output_tensor.GetTotalBytes());
+
+  // 准备位置张量 - 指定每个embedding要写入的位置
+  Tensor pos_tensor;
+  pos_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {num_embeddings});
+  int64_t* pos_ptr = pos_tensor.GetPtr<int64_t>();
+  pos_ptr[0] = 1;  // 第一个embedding写入位置1
+  pos_ptr[1] = 3;  // 第二个embedding写入位置3
+
+  // 准备embedding张量 - 在host上创建，因为InputRefitLayer会从host拷贝到device
+  std::vector<dtype> emb0_host(hidden_size);
+  std::vector<dtype> emb1_host(hidden_size);
+  std::default_random_engine eng(42);
+  std::uniform_real_distribution<float> random_range(-1, 1);
+
+  for (size_t i = 0; i < hidden_size; ++i) {
+    emb0_host[i] = static_cast<dtype>(random_range(eng));
+    emb1_host[i] = static_cast<dtype>(random_range(eng));
+  }
+
+  Tensor emb0_tensor;
+  emb0_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {hidden_size});
+  Memcpy(emb0_tensor.GetPtr<void>(), emb0_host.data(), hidden_size * sizeof(dtype), MEMCPY_HOST_TO_HOST);
+
+  Tensor emb1_tensor;
+  emb1_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP16, {hidden_size});
+  Memcpy(emb1_tensor.GetPtr<void>(), emb1_host.data(), hidden_size * sizeof(dtype), MEMCPY_HOST_TO_HOST);
+
+  // 构建输入: emb0, emb1, pos
+  std::vector<Tensor> input_tensors = {emb0_tensor, emb1_tensor, pos_tensor};
+  std::vector<Tensor> output_tensors = {output_tensor};
+
+  // 执行Forward
+  EXPECT_TRUE(input_refit_layer.Forward(input_tensors, output_tensors).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // 验证结果
+  std::vector<dtype> output_host(num_tokens * hidden_size);
+  Memcpy(output_host.data(), output_tensor.GetPtr<void>(), output_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+
+  // 验证位置0应该是0（未被写入）
+  for (size_t i = 0; i < hidden_size; ++i) {
+    EXPECT_FLOAT_EQ(static_cast<float>(output_host[0 * hidden_size + i]), 0.0f);
+  }
+
+  // 验证位置1应该是emb0的值
+  for (size_t i = 0; i < hidden_size; ++i) {
+    EXPECT_FLOAT_EQ(static_cast<float>(output_host[1 * hidden_size + i]), static_cast<float>(emb0_host[i]));
+  }
+
+  // 验证位置2应该是0（未被写入）
+  for (size_t i = 0; i < hidden_size; ++i) {
+    EXPECT_FLOAT_EQ(static_cast<float>(output_host[2 * hidden_size + i]), 0.0f);
+  }
+
+  // 验证位置3应该是emb1的值
+  for (size_t i = 0; i < hidden_size; ++i) {
+    EXPECT_FLOAT_EQ(static_cast<float>(output_host[3 * hidden_size + i]), static_cast<float>(emb1_host[i]));
+  }
+
+  // 测试Clear功能
+  input_refit_layer.Clear();
+  EXPECT_TRUE(input_refit_layer.cast_cache_.empty());
+
+  // 测试空输入情况（只有pos张量）
+  std::vector<Tensor> empty_input_tensors = {pos_tensor};
+  EXPECT_TRUE(input_refit_layer.Forward(empty_input_tensors, output_tensors).OK());
+
+  // 测试数据类型转换功能 - 使用FP32输入，FP16输出
+  Tensor emb_fp32_tensor;
+  emb_fp32_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_FP32, {hidden_size});
+  std::vector<float> emb_fp32_host(hidden_size);
+  for (size_t i = 0; i < hidden_size; ++i) {
+    emb_fp32_host[i] = random_range(eng);
+  }
+  Memcpy(emb_fp32_tensor.GetPtr<void>(), emb_fp32_host.data(), hidden_size * sizeof(float), MEMCPY_HOST_TO_HOST);
+
+  // 重置输出张量
+  Memset(output_tensor.GetPtr<void>(), 0, output_tensor.GetTotalBytes());
+
+  // 只使用一个embedding进行类型转换测试
+  Tensor single_pos_tensor;
+  single_pos_tensor = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1});
+  single_pos_tensor.GetPtr<int64_t>()[0] = 2;  // 写入位置2
+
+  std::vector<Tensor> cast_input_tensors = {emb_fp32_tensor, single_pos_tensor};
+  EXPECT_TRUE(input_refit_layer.Forward(cast_input_tensors, output_tensors).OK());
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  // 验证类型转换后的结果
+  Memcpy(output_host.data(), output_tensor.GetPtr<void>(), output_tensor.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
+  for (size_t i = 0; i < hidden_size; ++i) {
+    // FP32转FP16会有精度损失，使用EXPECT_NEAR
+    EXPECT_NEAR(static_cast<float>(output_host[2 * hidden_size + i]), emb_fp32_host[i], 1e-2);
+  }
+
+  // 验证cast_cache不为空（因为进行了类型转换）
+  EXPECT_FALSE(input_refit_layer.cast_cache_.empty());
+
+  KLLM_LOG_INFO << "InputRefitLayerTest passed successfully!";
+#else
+  GTEST_SKIP() << "InputRefitLayer requires CUDA support";
 #endif
 }
 

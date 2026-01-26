@@ -201,27 +201,42 @@ Status ModelDriver::Stop() {
 }
 
 void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
+  const std::vector<std::vector<float>>& embeddings = req->input_refit_embedding.embeddings;
   const std::vector<py::object>& embedding_pyobjects = req->input_refit_embedding.embedding_pyobjects;
   const std::vector<py::object>& additional_pyobjects = req->input_refit_embedding.additional_pyobjects;
-  if (!embedding_pyobjects.empty() || !additional_pyobjects.empty()) {
-    KLLM_LOG_DEBUG << "Converting mm embedding data from py::object to torch::Tensor";
-    std::vector<torch::Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
-    std::vector<torch::Tensor>& additional_tensors = req->input_refit_embedding.additional_tensors;
-    embedding_tensors.reserve(embedding_pyobjects.size());
-    additional_tensors.reserve(additional_pyobjects.size());
+  if (!embeddings.empty()) {
+    KLLM_LOG_DEBUG << "Converting multimodal embedding data from vector<float> to Tensor";
+    std::vector<Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
+    embedding_tensors.resize(embeddings.size());
+    for (size_t i = 0; i < embeddings.size(); i++) {
+      const std::vector<float>& embedding = embeddings[i];
+      embedding_tensors[i].ReallocateMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32,
+                                            std::vector<size_t>{embedding.size()});
+      memcpy(embedding_tensors[i].GetPtr<void>(), embedding.data(), embedding_tensors[i].GetTotalBytes());
+    }
+  } else if (!embedding_pyobjects.empty() || !additional_pyobjects.empty()) {
+    KLLM_LOG_DEBUG << "Converting multimodal embedding data from py::object to Tensor";
+    std::vector<Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
+    std::vector<Tensor>& additional_tensors = req->input_refit_embedding.additional_tensors;
+    embedding_tensors.resize(embedding_pyobjects.size());
+    additional_tensors.resize(additional_pyobjects.size());
     {
       py::gil_scoped_acquire acquire;
       // embedding_tensors
       for (size_t i = 0; i < embedding_pyobjects.size(); i++) {
         torch::Tensor py_tensor = THPVariable_Unpack(embedding_pyobjects[i].ptr());
-        torch::Tensor cloned_tensor = py_tensor.clone();
-        embedding_tensors.push_back(cloned_tensor);
+        embedding_tensors[i].ReallocateMemory(MemoryLocation::LOCATION_HOST,
+                                              GetDataTypeFromTorchType(py_tensor.scalar_type()),
+                                              std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
+        memcpy(embedding_tensors[i].GetPtr<void>(), py_tensor.data_ptr(), embedding_tensors[i].GetTotalBytes());
       }
       // additional_tensors
       for (size_t i = 0; i < additional_pyobjects.size(); i++) {
         torch::Tensor py_tensor = THPVariable_Unpack(additional_pyobjects[i].ptr());
-        torch::Tensor cloned_tensor = py_tensor.clone();
-        additional_tensors.push_back(cloned_tensor);
+        additional_tensors[i].ReallocateMemory(MemoryLocation::LOCATION_HOST,
+                                               GetDataTypeFromTorchType(py_tensor.scalar_type()),
+                                               std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
+        memcpy(additional_tensors[i].GetPtr<void>(), py_tensor.data_ptr(), additional_tensors[i].GetTotalBytes());
       }
     }
   }

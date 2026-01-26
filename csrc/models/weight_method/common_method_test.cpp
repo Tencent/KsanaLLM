@@ -8,11 +8,13 @@
 #include <string>
 #include <unordered_map>
 
-#include "tests/test.h"
+#include "helpers/model_test_helper.h"
+#include "test.h"
 
+#include "configure/context.h"
+#include "configure/environment.h"
 #include "models/base/common_model_weight_loader.h"
-#include "utils/context.h"
-#include "utils/environment.h"
+#include "utils/singleton.h"
 #include "utils/tensor.h"
 
 using namespace ksana_llm;
@@ -20,14 +22,20 @@ using namespace ksana_llm;
 class CommonMethodTest : public testing::Test {
  protected:
   void SetUp() override {
-    // 初始化环境和上下文
-    context_ = std::make_shared<Context>(1, 1, 1);
-    env_ = std::make_shared<Environment>();
+    InitLoguru();
 
-    // 创建模型配置
+    const auto& env = Singleton<Environment>::GetInstance();
+
+    context_ = std::make_shared<Context>();
+    context_->global.reset(new GlobalContext(1, 1, 1, env));
+    context_->global->InitDistributedConfig();
+
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device = std::make_shared<DeviceContext>(1);
+    context_->device->ext->InitNcclParam(nccl_uid);
+
+    env_ = env;
     model_config_ = std::make_shared<BaseModelConfig>();
-
-    // 创建 CommonModelWeightLoader
     common_weight_loader_ = std::make_shared<CommonModelWeightLoader>(model_config_, env_, context_);
 
     // 创建 CommonMethod 实例
@@ -378,5 +386,85 @@ TEST_F(CommonMethodTest, TestLoadAndProcessLmHead) {
   // process 只做 Permute2D 转置：(N/tp, K) -> (K, N/tp)
   EXPECT_EQ(processed_lm_head.shape[0], K);
   EXPECT_EQ(processed_lm_head.shape[1], expected_N_split);
+#endif
+}
+
+// 测试 process_attn_qkv_bias 的测试
+TEST_F(CommonMethodTest, TestProcessAttnQKVBias) {
+#ifdef ENABLE_CUDA
+  // 定义测试参数 - 使用不同的 q、k、v bias 大小
+  // q_bias 大小为 3584，k_bias 和 v_bias 大小为 512
+  const size_t q_bias_size = 3584;
+  const size_t k_bias_size = 512;
+  const size_t v_bias_size = 512;
+
+  // 创建 q_proj.bias, k_proj.bias, v_proj.bias 的权重名称
+  std::string q_bias_name = "model.layers.0.self_attn.q_proj.bias";
+  std::string k_bias_name = "model.layers.0.self_attn.k_proj.bias";
+  std::string v_bias_name = "model.layers.0.self_attn.v_proj.bias";
+
+  // 创建测试张量，形状为一维，类型为 BF16
+  Tensor q_bias(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {q_bias_size});
+  Tensor k_bias(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {k_bias_size});
+  Tensor v_bias(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {v_bias_size});
+
+  // 使用 load_attn_q_k_v_proj 方法加载 bias（该方法也处理 bias）
+  common_method_->load_attn_q_k_v_proj(device_model_weights_, q_bias_name, q_bias, dev_rank_);
+  EXPECT_TRUE(device_model_weights_.find(q_bias_name) != device_model_weights_.end());
+
+  common_method_->load_attn_q_k_v_proj(device_model_weights_, k_bias_name, k_bias, dev_rank_);
+  EXPECT_TRUE(device_model_weights_.find(k_bias_name) != device_model_weights_.end());
+
+  common_method_->load_attn_q_k_v_proj(device_model_weights_, v_bias_name, v_bias, dev_rank_);
+  EXPECT_TRUE(device_model_weights_.find(v_bias_name) != device_model_weights_.end());
+
+  // 验证加载后的张量形状（应该被 tensor parallel split）
+  const Tensor& loaded_q_bias = device_model_weights_[q_bias_name];
+  const Tensor& loaded_k_bias = device_model_weights_[k_bias_name];
+  const Tensor& loaded_v_bias = device_model_weights_[v_bias_name];
+
+  // 由于使用了 RowPara 模式，bias 应该被分割
+  size_t expected_q_bias_split = q_bias_size / tp_;  // 3584 / 2 = 1792
+  size_t expected_k_bias_split = k_bias_size / tp_;  // 512 / 2 = 256
+  size_t expected_v_bias_split = v_bias_size / tp_;  // 512 / 2 = 256
+
+  EXPECT_EQ(loaded_q_bias.shape.size(), 1);
+  EXPECT_EQ(loaded_q_bias.shape[0], expected_q_bias_split);
+  EXPECT_EQ(loaded_k_bias.shape.size(), 1);
+  EXPECT_EQ(loaded_k_bias.shape[0], expected_k_bias_split);
+  EXPECT_EQ(loaded_v_bias.shape.size(), 1);
+  EXPECT_EQ(loaded_v_bias.shape[0], expected_v_bias_split);
+
+  // 验证数据类型为 BF16
+  EXPECT_EQ(loaded_q_bias.dtype, DataType::TYPE_BF16);
+  EXPECT_EQ(loaded_k_bias.dtype, DataType::TYPE_BF16);
+  EXPECT_EQ(loaded_v_bias.dtype, DataType::TYPE_BF16);
+
+  // 测试 process_attn_qkv_bias 方法
+  // 注意：weight_prefix_name 应该是 "model.layers.0.self_attn.q_proj."，不包含 "bias"
+  std::string weight_prefix_name = "model.layers.0.self_attn.q_proj.";
+  common_method_->process_attn_qkv_bias(device_model_weights_, weight_prefix_name, dev_rank_);
+
+  // 验证合并后的 qkv bias 存在
+  std::string qkv_bias_name = "model.layers.0.self_attn.query_key_value.bias";
+  EXPECT_TRUE(device_model_weights_.find(qkv_bias_name) != device_model_weights_.end());
+
+  // 验证合并后的张量形状
+  const Tensor& merged_qkv_bias = device_model_weights_[qkv_bias_name];
+
+  // 根据 process_attn_qkv_bias 的实现：
+  // kv_head_dims = k_bias.shape[0] = 256
+  // q_head_dims = q_bias.shape[0] = 1792
+  // shape = {1, q_head_dims / kv_head_dims + 2, kv_head_dims}
+  //       = {1, 1792 / 256 + 2, 256}
+  //       = {1, 7 + 2, 256}
+  //       = {1, 9, 256}
+  EXPECT_EQ(merged_qkv_bias.shape.size(), 3);
+  EXPECT_EQ(merged_qkv_bias.shape[0], 1);
+  EXPECT_EQ(merged_qkv_bias.shape[1], expected_q_bias_split / expected_k_bias_split + 2);  // 1792/256 + 2 = 9
+  EXPECT_EQ(merged_qkv_bias.shape[2], expected_k_bias_split);                              // 256
+
+  // 验证数据类型保持为 BF16
+  EXPECT_EQ(merged_qkv_bias.dtype, DataType::TYPE_BF16);
 #endif
 }

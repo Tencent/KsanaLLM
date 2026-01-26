@@ -374,9 +374,10 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
     std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-    input_refit_layer_->Forward({forwarding_context.GetModelInput()->cpu_input_refit_tensor.pos_pair_tensor,
-                                 forwarding_context.GetModelInput()->cpu_input_refit_tensor.emb_fp32_ptr_tensor},
-                                residual_buffer);
+    std::vector<Tensor>& emb_tensors = forwarding_context.GetModelInput()->cpu_input_refit_tensor.emb_tensors;
+    emb_tensors.push_back(forwarding_context.GetModelInput()->cpu_input_refit_tensor.pos_tensor);
+    input_refit_layer_->Forward(emb_tensors, residual_buffer);
+    emb_tensors.pop_back();
   }
   return Status();
 }

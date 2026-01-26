@@ -437,6 +437,11 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
     model_config.type = config_json.at("model_type");
     auto architectures = config_json.at("architectures");
 
+    if (model_config.type == "qwen2_5_vl") {
+      model_config.type = "qwen2_vl";
+      KLLM_LOG_INFO << "model type changed from qwen2_5_vl to qwen2_vl";
+    }
+
     if (model_config.type == "internlm2") {
       if (std::find(architectures.begin(), architectures.end(), "InternLMXComposer2ForCausalLM") !=
           architectures.end()) {
@@ -480,7 +485,10 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
     } else if (model_config.type == "mixtral") {
       PrepareMixtralAttributes(config_json, model_config);
     } else if (model_config.type.find("hunyuan") != std::string::npos) {
-      if (config_json.value("use_mixed_mlp_moe", false)) {
+      if (model_config.type == "arc_hunyuan_video") {
+        config_json = config_json["text_config"];
+        PrepareArcHunyuanVideoAttributes(config_json, model_config);
+      } else if (config_json.value("use_mixed_mlp_moe", false)) {
         PrepareHunyuanLargeAttributes(config_json, model_config);
       } else {
         PrepareHunyuanTurboAttributes(config_json, model_config);
@@ -490,9 +498,6 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       PrepareDeepSeekV3Attributes(config_json, model_config);
     } else if (model_config.type == "minicpm") {
       PrepareBgeRerankerMinicpmAttributes(config_json, model_config);
-    } else if (model_config.type == "arc_hunyuan_video") {
-      config_json = config_json["text_config"];
-      PrepareArcHunyuanVideoAttributes(config_json, model_config);
     } else {
       if (config_json.at("model_type") == "internvl_chat") {
         config_json = config_json.at("llm_config");

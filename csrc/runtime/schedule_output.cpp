@@ -17,66 +17,50 @@ namespace ksana_llm {
 // The global batch scheduler, used to make mutex of serialization and schedule.
 std::shared_ptr<BatchSchedulerInterface> ScheduleOutputParser::batch_scheduler_ = nullptr;
 
-void SerializeTHTensor(const torch::Tensor& tensor, void* ptr, size_t& offset) {
-  KLLM_CHECK_WITH_INFO(tensor.is_cpu(), "Only supports serializing cpu tensor.");
-  KLLM_CHECK_WITH_INFO(tensor.is_contiguous(), "Only supports serializing contiguous tensors.");
+void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset) {
+  KLLM_CHECK_WITH_INFO(tensor.location == MemoryLocation::LOCATION_HOST, "Only supports serializing host tensor.");
 
-  // 1. 序列化shape
-  int64_t ndim = tensor.dim();
-  SerializePod<int64_t>(ndim, ptr, offset);
-  for (int64_t i = 0; i < ndim; i++) {
-    SerializePod<int64_t>(tensor.size(i), ptr, offset);
-  }
+  SerializeVector<size_t>(tensor.shape, ptr, offset);
 
-  // 2. 序列化 dtype (使用 ScalarType 的整数值)
-  int32_t dtype_value = static_cast<int32_t>(tensor.scalar_type());
+  int32_t dtype_value = static_cast<int32_t>(tensor.dtype);
   SerializePod<int32_t>(dtype_value, ptr, offset);
 
-  // 3. 序列化数据大小和数据内容
-  size_t data_size = tensor.numel() * tensor.element_size();
+  size_t data_size = tensor.GetTotalBytes();
   SerializePod<size_t>(data_size, ptr, offset);
 
-  // 4. 拷贝数据
   uint8_t* dst = reinterpret_cast<uint8_t*>(ptr);
-  std::memcpy(dst + offset, tensor.data_ptr(), data_size);
+  std::memcpy(dst + offset, tensor.GetPtr<void>(), data_size);
   offset += data_size;
 }
 
-torch::Tensor DeserializeTHTensor(const void* ptr, size_t& offset) {
-  // 1. 反序列化shape
-  int64_t ndim = DeserializePod<int64_t>(ptr, offset);
-  std::vector<int64_t> shape(ndim);
-  for (int64_t i = 0; i < ndim; i++) {
-    shape[i] = DeserializePod<int64_t>(ptr, offset);
-  }
+void DeserializeTensor(Tensor& tensor, const void* ptr, size_t& offset) {
+  std::vector<size_t> shape;
+  DeserializeVector<size_t>(shape, ptr, offset);
 
-  // 2. 反序列化 dtype
   int32_t dtype_value = DeserializePod<int32_t>(ptr, offset);
-  torch::ScalarType dtype = static_cast<torch::ScalarType>(dtype_value);
+  DataType dtype = static_cast<DataType>(dtype_value);
 
-  // 3. 反序列化数据大小
   size_t data_size = DeserializePod<size_t>(ptr, offset);
 
-  // 4. 创建 tensor
   const uint8_t* src = reinterpret_cast<const uint8_t*>(ptr);
-  torch::Tensor tensor = torch::empty(shape, torch::TensorOptions().dtype(dtype));
-  std::memcpy(tensor.data_ptr(), src + offset, data_size);
+
+  tensor.ReallocateMemory(MemoryLocation::LOCATION_HOST, dtype, shape);
+  std::memcpy(tensor.GetPtr<void>(), src + offset, data_size);
   offset += data_size;
-  return tensor;
 }
 
-void SerializeVectorOfTHTensor(const std::vector<torch::Tensor>& tensors, void* ptr, size_t& offset) {
+void SerializeVectorOfTensor(const std::vector<Tensor>& tensors, void* ptr, size_t& offset) {
   SerializePod<size_t>(tensors.size(), ptr, offset);
   for (size_t i = 0; i < tensors.size(); i++) {
-    SerializeTHTensor(tensors[i], ptr, offset);
+    SerializeTensor(tensors[i], ptr, offset);
   }
 }
 
-void DeSerializeVectorOfTHTensor(std::vector<torch::Tensor>& tensors, const void* ptr, size_t& offset) {
+void DeserializeVectorOfTensor(std::vector<Tensor>& tensors, const void* ptr, size_t& offset) {
   size_t nums = DeserializePod<size_t>(ptr, offset);
-  tensors.clear();
+  tensors.resize(nums);
   for (size_t i = 0; i < nums; ++i) {
-    tensors.push_back(DeserializeTHTensor(ptr, offset));
+    DeserializeTensor(tensors[i], ptr, offset);
   }
 }
 
@@ -88,10 +72,10 @@ static Status SerializeEmbeddingSlice(const EmbeddingSlice& embedding_slice, voi
   SerializeVectorOfVector<float>(embedding_slice.embeddings, ptr, offset);
 
   // embedding_tensors
-  SerializeVectorOfTHTensor(embedding_slice.embedding_tensors, ptr, offset);
+  SerializeVectorOfTensor(embedding_slice.embedding_tensors, ptr, offset);
 
   // additional_tensors
-  SerializeVectorOfTHTensor(embedding_slice.additional_tensors, ptr, offset);
+  SerializeVectorOfTensor(embedding_slice.additional_tensors, ptr, offset);
 
   return Status();
 }
@@ -104,10 +88,10 @@ static Status DeserializeEmbeddingSlice(EmbeddingSlice& embedding_slice, const v
   DeserializeVectorOfVector<float>(embedding_slice.embeddings, ptr, offset);
 
   // embedding_tensors
-  DeSerializeVectorOfTHTensor(embedding_slice.embedding_tensors, ptr, offset);
+  DeserializeVectorOfTensor(embedding_slice.embedding_tensors, ptr, offset);
 
   // additional_tensors
-  DeSerializeVectorOfTHTensor(embedding_slice.additional_tensors, ptr, offset);
+  DeserializeVectorOfTensor(embedding_slice.additional_tensors, ptr, offset);
 
   return Status();
 }
@@ -368,6 +352,7 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
 
     // input_refit_embedding
     // NOTE(jinxcwu) 只在context需要多模态数据，需要放在infer_stage后面
+    // TODO(jinxcwu) 这里好像只调用一次，可以不用做判断
     if (req->infer_stage == InferStage::kContext) {
       SerializeEmbeddingSlice(req->input_refit_embedding, ptr, offset);
     }

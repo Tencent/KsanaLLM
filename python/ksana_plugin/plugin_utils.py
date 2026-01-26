@@ -2,6 +2,8 @@
 #
 # ==============================================================================
 import os
+from typing import List
+
 import torch
 
 
@@ -67,6 +69,14 @@ def adjust_device_memory_ratio(config_file: str, reserved_device_memory_ratio: f
                            yaml_data)
     with open(config_file, "w", encoding="utf-8") as yaml_file:
         yaml_file.write(yaml_data)
+
+
+def check_intput(input_list: List[str], **kwargs) -> bool:
+    for input_name in input_list:
+        if input_name not in kwargs:
+            print(f"[E] Input {input_name} not found.")
+            return False
+    return True
 
 
 def build_trt_process(plugin_dir, model_path):

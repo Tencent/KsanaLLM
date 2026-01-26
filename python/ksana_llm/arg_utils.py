@@ -26,7 +26,10 @@ class EngineArgs:
     ssl_certfile: Optional[str] = None
     root_path: Optional[str] = None
     tokenization: Optional[Dict[str, Dict[str, bool]]] = None
-    multi_modal_vit_model_type: Optional[str] = None
+    multimodal_vit_model_type: Optional[str] = None
+    # EPD (Encoder-Prefill-Decode) separation parameters
+    encoder_url: Optional[str] = None
+    encoder_timeout: int = 30
     # OpenAI Adapter related parameters
     tool_call_parser: Optional[str] = None
     reasoning_parser: Optional[str] = None
@@ -90,6 +93,8 @@ class EngineArgs:
         model_type = model_config["model_type"]
         if model_type == "qwen" and "visual" in model_config:
             model_type = "qwen_vl"
+        if model_type == "qwen2_5_vl":
+            model_type = "qwen2_vl"
 
         # Adjust model type for internlmxcomposer2 and internvl_chat
         def determine_model_and_vit_model_type(model_type: str, model_config: dict) -> tuple:
@@ -110,9 +115,7 @@ class EngineArgs:
             return model_type, vit_model_type
 
         model_type, vit_model_type = determine_model_and_vit_model_type(model_type, model_config)
-        multi_modal_vit_model_type = (
-            vit_model_type
-        )
+        multimodal_vit_model_type = vit_model_type
 
         # Initialize EngineArgs with default values from the config file
         return cls(
@@ -127,7 +130,7 @@ class EngineArgs:
             max_token_len=max_token_len,
             plugin_model_enable_trt=plugin_model_enable_trt,
             plugin_thread_pool_size=plugin_thread_pool_size,
-            multi_modal_vit_model_type=multi_modal_vit_model_type
+            multimodal_vit_model_type=multimodal_vit_model_type
         )
 
     @classmethod
@@ -205,6 +208,20 @@ class EngineArgs:
             default=None,
             help="Content format for the chat template. "
         )
+        # EPD (Encoder-Prefill-Decode) separation parameters
+        parser.add_argument(
+            "--encoder-url",
+            type=str,
+            default=None,
+            help="URL of remote Encoder service for EPD separation (e.g., 'tcp://localhost:5555'). "
+                 "If not provided, vision encoder will run locally (traditional mode).",
+        )
+        parser.add_argument(
+            "--encoder-timeout",
+            type=int,
+            default=30,
+            help="Timeout for encoder requests in seconds (default: 30).",
+        )
         # Default values for CLI arguments
         parser.set_defaults(access_log=True)
 
@@ -247,5 +264,11 @@ class EngineArgs:
             engine_args.chat_template = args.chat_template
         if args.chat_template_content_format is not None:
             engine_args.chat_template_content_format = args.chat_template_content_format
+        
+        # EPD separation parameters
+        if args.encoder_url is not None:
+            engine_args.encoder_url = args.encoder_url
+        if args.encoder_timeout is not None:
+            engine_args.encoder_timeout = args.encoder_timeout
 
         return engine_args
