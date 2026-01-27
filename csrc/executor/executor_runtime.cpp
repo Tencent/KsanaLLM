@@ -90,6 +90,8 @@ void ExecutorRuntime::UpdateCachedRequests(std::shared_ptr<ScheduleOutput> sched
     executor_request_manager_->AddInferRequest(req->req_id, req);
   }
 
+  // Guard infer_req against MTPForward
+  std::lock_guard<std::mutex> infer_req_lock(infer_req_mutex_);
   for (auto& req_patch : schedule_output->running_req_patches) {
     executor_request_manager_->UpdateInferRequest(req_patch->req_id, req_patch);
   }
@@ -146,6 +148,8 @@ Status ExecutorRuntime::MtpForward(const size_t mtp_step_num, std::vector<std::s
     infer_req->sampling_token_num = kStepGenerateTokenNum;
   }
 
+  // Guard infer_req against UpdateInferRequest
+  std::lock_guard<std::mutex> infer_req_lock(infer_req_mutex_);
   for (size_t mtp_step = 0; mtp_step < mtp_step_num; ++mtp_step) {
     KLLM_LOG_DEBUG << "MTP forward step: " << mtp_step;
     std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();

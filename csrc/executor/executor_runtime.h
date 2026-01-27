@@ -79,6 +79,9 @@ class ExecutorRuntime {
 
   // The generation controller for inference engine.
   std::shared_ptr<GenerationController> generation_controller_ = nullptr;
+
+  // Prevent concurrent modification of infer_request by MTPForward and UpdateInferRequest
+  std::mutex infer_req_mutex_;
 };
 
 }  // namespace ksana_llm
