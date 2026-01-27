@@ -36,10 +36,10 @@ class CreateBlockManagerCallable : public IpcCallable {
   virtual ~CreateBlockManagerCallable() {}
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
 
-  void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager);
 
  private:
-  std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+  std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager_ = nullptr;
 };
 
 class CreateBlockManagerCallback : public IpcCallback, public IpcWaiter {

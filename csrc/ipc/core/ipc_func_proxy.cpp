@@ -205,7 +205,7 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
 
   while (!stopped_) {
     if (!ipc_channel->WaitReadableAndLock()) {
-      KLLM_LOG_WARNING << "ExecuteIpcPackets error, channel stopped, break..";
+      KLLM_LOG_WARNING << "ExecuteIpcPackets error, executor " << executor_id << " channel stopped, break..";
       break;
     }
 

@@ -317,9 +317,40 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
 
     stat_.swapout_succ_num += device_blocks.size();
     return Status();
+  }
+
+  Status BatchSwapOut(int index, const std::vector<int>& host_block_ids,
+                      const std::vector<int>& device_block_ids) override {
+    if (device_block_ids.size() != host_block_ids.size()) {
+      return Status(RET_RUNTIME_FAILED, "BatchSwapOut error, device and host block count mismatch.");
+    }
+
+    for (size_t i = 0; i < device_block_ids.size(); ++i) {
+      Status status = SwapOut(index, host_block_ids[i], device_block_ids[i]);
+      if (!status.OK()) {
+        return status;
+      }
+    }
 
     return Status();
   }
+
+  Status BatchSwapIn(int index, const std::vector<int>& device_block_ids,
+                     const std::vector<int>& host_block_ids) override {
+    if (device_block_ids.size() != host_block_ids.size()) {
+      return Status(RET_RUNTIME_FAILED, "BatchSwapIn error, device and host block count mismatch.");
+    }
+
+    for (size_t i = 0; i < device_block_ids.size(); ++i) {
+      Status status = SwapIn(index, device_block_ids[i], host_block_ids[i]);
+      if (!status.OK()) {
+        return status;
+      }
+    }
+
+    return Status();
+  }
+
 
   virtual const BlockAllocatorGroupConfig& GetBlockAllocatorGroupConfig() const override {
     return block_allocator_group_config_;

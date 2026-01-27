@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <atomic>
+
 #include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/distributed_control_coordinator.h"
@@ -10,6 +12,7 @@
 #include "executor/executor_runtime.h"
 #include "ipc/core/ipc_func_proxy.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/functions/batch_swap.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
@@ -47,6 +50,9 @@ enum {
 
   IPC_FUNC_GET_EP_COMMUNICATION_CONFIG,
   IPC_FUNC_SET_EP_COMMUNICATION_CONFIG,
+
+  IPC_FUNC_BATCH_SWAP,
+  IPC_FUNC_BATCH_SWAP_COMPLETION,
 };
 
 // Used to call some pre-defined functions in different process.
@@ -100,7 +106,8 @@ class IpcFuncWrapper {
   Status SetEnvironment(std::shared_ptr<Environment> env);
 
   // Engine to executor, blocking.
-  Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  Status SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager,
+                                  int dp_group_id);
   Status CreateBlockAllocatorManager(const BlockAllocatorManagerConfig& block_allocator_manager_config);
 
   // Engine to executor, blocking.
@@ -122,6 +129,11 @@ class IpcFuncWrapper {
   // Executor to engine - 报告层进度
   Status SetLayerProgressRecvQueue(std::shared_ptr<BlockingQueue<LayerProgressInfo>> layer_progress_queue);
   Status ReportLayerProgress(int device_id, int layer_index);
+
+  // Send BatchSwap request to executor and wait for completion (engine side, blocking)
+  // op_id is generated internally
+  Status BatchSwap(int executor_id, bool is_swapin, const std::vector<int>& device_block_ids,
+                   const std::vector<int>& host_block_ids);
 
 #ifdef ENABLE_CUDA
   // Connector NCCL operations through IPC - Engine to executor
@@ -162,6 +174,8 @@ class IpcFuncWrapper {
 
  private:
   void SetIpcFunctions();
+  // Get the BatchSwapCompletionCallable for registering waiters (engine side)
+  std::shared_ptr<BatchSwapCompletionCallable> GetBatchSwapCompletionCallable();
 
  private:
   int executor_id_ = -1;
@@ -169,6 +183,9 @@ class IpcFuncWrapper {
 
   // The func proxy.
   std::shared_ptr<IpcFuncProxy> ipc_func_proxy_ = nullptr;
+
+  // Atomic counter for generating unique op_id for BatchSwap operations
+  std::atomic<int64_t> batch_swap_op_id_counter_{0};
 };
 
 }  // namespace ksana_llm

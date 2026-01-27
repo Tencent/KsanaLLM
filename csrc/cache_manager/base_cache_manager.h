@@ -40,7 +40,12 @@ class BaseCacheManager {
 
     block_device_num_ = block_allocator_group_->GetBlockAllocatorDevices().size();
 
-    threadpool_ = std::make_shared<ThreadPool>(cache_manager_config_.swap_threadpool_size);
+    // Ensure threadpool size is at least block_device_num_ + 1 to avoid deadlock.
+    // SwapoutCachedBlocksByDevice is called from a threadpool task and internally submits
+    // block_device_num_ more tasks, so we need at least block_device_num_ + 1 threads.
+    size_t min_threadpool_size = block_device_num_ + 1;
+    size_t actual_threadpool_size = std::max(cache_manager_config_.swap_threadpool_size, min_threadpool_size);
+    threadpool_ = std::make_shared<ThreadPool>(actual_threadpool_size);
     threadpool_->Start();
   }
 
@@ -178,6 +183,116 @@ class BaseCacheManager {
     return Status();
   }
 
+  // Swap out cached blocks for a specific device.
+  // The input dev_cached_blocks and host_cached_blocks are organized as [block_index],
+  // where each block contains memory_block_ids indexed by device.
+  // This method only processes blocks for the specified device_id, calling BatchSwapOut.
+  Status SwapoutCachedBlockByDevice(size_t device_id, std::vector<CachedBlockType*>& dev_cached_blocks,
+                                    std::vector<CachedBlockType*>& host_cached_blocks) {
+    if (dev_cached_blocks.size() != host_cached_blocks.size()) {
+      return Status(RET_RUNTIME_FAILED, "SwapoutCachedBlockByDevice: dev and host block count mismatch.");
+    }
+
+    if (device_id >= block_device_num_) {
+      return Status(RET_RUNTIME_FAILED,
+                    FormatStr("SwapoutCachedBlockByDevice: device_id %d exceeds block_device_num %d.", device_id,
+                              block_device_num_));
+    }
+
+    size_t block_count = dev_cached_blocks.size();
+    if (block_count == 0) {
+      return Status();
+    }
+
+    // Collect device and host block ids for the specified device.
+    std::vector<int> device_block_ids_for_device;
+    std::vector<int> host_block_ids_for_device;
+    device_block_ids_for_device.reserve(block_count);
+    host_block_ids_for_device.reserve(block_count);
+
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      device_block_ids_for_device.push_back(dev_cached_blocks[block_idx]->memory_block_ids[device_id]);
+      host_block_ids_for_device.push_back(host_cached_blocks[block_idx]->memory_block_ids[device_id]);
+    }
+
+    // Batch swap out for the specified device.
+    Status status =
+        block_allocator_group_->BatchSwapOut(device_id, host_block_ids_for_device, device_block_ids_for_device);
+    if (!status.OK()) {
+      return status;
+    }
+
+    // Update memory block ids after swap for the specified device.
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      dev_cached_blocks[block_idx]->memory_block_ids[device_id] =
+          host_cached_blocks[block_idx]->memory_block_ids[device_id];
+    }
+
+    return Status();
+  }
+
+  // Swap out all cached blocks by iterating over devices concurrently.
+  // This method uses threadpool to parallelize SwapoutCachedBlockByDevice for each device.
+  Status SwapoutCachedBlocksByDevice(std::vector<CachedBlockType*>& dev_cached_blocks,
+                                     std::vector<CachedBlockType*>& host_cached_blocks) {
+    if (dev_cached_blocks.size() != host_cached_blocks.size()) {
+      return Status(RET_RUNTIME_FAILED, "SwapoutCachedBlocksByDevice: dev and host block count mismatch.");
+    }
+
+    size_t block_count = dev_cached_blocks.size();
+    if (block_count == 0) {
+      return Status();
+    }
+
+    // Save original device block ids before swap for later reuse.
+    std::vector<std::vector<int>> original_dev_block_ids(block_count);
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      original_dev_block_ids[block_idx] = dev_cached_blocks[block_idx]->memory_block_ids;
+    }
+
+    // Submit swap tasks for each device concurrently.
+    std::vector<std::future<Status>> futures;
+    futures.reserve(block_device_num_);
+    for (size_t device_id = 0; device_id < block_device_num_; ++device_id) {
+      futures.push_back(threadpool_->Submit([this, device_id, &dev_cached_blocks, &host_cached_blocks]() -> Status {
+        return SwapoutCachedBlockByDevice(device_id, dev_cached_blocks, host_cached_blocks);
+      }));
+    }
+
+    // Wait for all device swap tasks to complete and check status.
+    Status final_status;
+    for (size_t device_id = 0; device_id < block_device_num_; ++device_id) {
+      try {
+        Status status = futures[device_id].get();
+        if (!status.OK() && final_status.OK()) {
+          final_status = status;
+        }
+      } catch (const std::exception& e) {
+        KLLM_LOG_FATAL << "Exception in SwapoutCachedBlocksByDevice for device " << device_id << ": " << e.what();
+        if (final_status.OK()) {
+          final_status =
+              Status(RET_RUNTIME_FAILED, FormatStr("Exception in swap for device %d: %s", device_id, e.what()));
+        }
+      }
+    }
+
+    if (!final_status.OK()) {
+      return final_status;
+    }
+
+    // Finalize: update is_device_location and reuse the memory blocks.
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      dev_cached_blocks[block_idx]->is_device_location = false;
+
+      // Reuse the memory blocks.
+      host_cached_blocks[block_idx]->block_id = dev_cached_blocks[block_idx]->block_id;
+      host_cached_blocks[block_idx]->memory_block_ids = original_dev_block_ids[block_idx];
+      host_cached_blocks[block_idx]->is_device_location = true;
+    }
+
+    return Status();
+  }
+
   Status SwapinCachedBlock(CachedBlockType* dev_cached_block, CachedBlockType* host_cached_block) {
     // Check whether current block has been processed by another thread.
     if (host_cached_block->is_device_location) {
@@ -198,6 +313,124 @@ class BaseCacheManager {
 
     // Remove usless cached block.
     delete dev_cached_block;
+
+    return Status();
+  }
+
+  // Swap in cached blocks for a specific device.
+  // The input dev_cached_blocks and host_cached_blocks are organized as [block_index],
+  // where each block contains memory_block_ids indexed by device.
+  // This method only processes blocks for the specified device_id, calling BatchSwapIn.
+  Status SwapinCachedBlockByDevice(size_t device_id, std::vector<CachedBlockType*>& dev_cached_blocks,
+                                   std::vector<CachedBlockType*>& host_cached_blocks) {
+    if (dev_cached_blocks.size() != host_cached_blocks.size()) {
+      return Status(RET_RUNTIME_FAILED, "SwapinCachedBlockByDevice: dev and host block count mismatch.");
+    }
+
+    if (device_id >= block_device_num_) {
+      return Status(RET_RUNTIME_FAILED,
+                    FormatStr("SwapinCachedBlockByDevice: device_id %d exceeds block_device_num %d.", device_id,
+                              block_device_num_));
+    }
+
+    size_t block_count = dev_cached_blocks.size();
+    if (block_count == 0) {
+      return Status();
+    }
+
+    // Collect device and host block ids for the specified device.
+    std::vector<int> device_block_ids_for_device;
+    std::vector<int> host_block_ids_for_device;
+    device_block_ids_for_device.reserve(block_count);
+    host_block_ids_for_device.reserve(block_count);
+
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      device_block_ids_for_device.push_back(dev_cached_blocks[block_idx]->memory_block_ids[device_id]);
+      host_block_ids_for_device.push_back(host_cached_blocks[block_idx]->memory_block_ids[device_id]);
+    }
+
+    // Batch swap in for the specified device.
+    Status status =
+        block_allocator_group_->BatchSwapIn(device_id, device_block_ids_for_device, host_block_ids_for_device);
+    if (!status.OK()) {
+      return status;
+    }
+
+    // Free the host memory and update memory block ids after swap for the specified device.
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(
+          {host_cached_blocks[block_idx]->memory_block_ids[device_id]});
+      host_cached_blocks[block_idx]->memory_block_ids[device_id] =
+          dev_cached_blocks[block_idx]->memory_block_ids[device_id];
+    }
+
+    return Status();
+  }
+
+  // Swap in all cached blocks by iterating over devices concurrently.
+  // This method uses threadpool to parallelize SwapinCachedBlockByDevice for each device.
+  Status SwapinCachedBlocksByDevice(std::vector<CachedBlockType*>& dev_cached_blocks,
+                                    std::vector<CachedBlockType*>& host_cached_blocks) {
+    if (dev_cached_blocks.size() != host_cached_blocks.size()) {
+      return Status(RET_RUNTIME_FAILED, "SwapinCachedBlocksByDevice: dev and host block count mismatch.");
+    }
+
+    size_t block_count = dev_cached_blocks.size();
+    if (block_count == 0) {
+      return Status();
+    }
+
+    // Check whether blocks have already been processed.
+    // For swapin, every block maybe processed by multiple threads, so we need to check.
+    bool all_processed = true;
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      if (!host_cached_blocks[block_idx]->is_device_location) {
+        all_processed = false;
+        break;
+      }
+    }
+    if (all_processed) {
+      return Status();
+    }
+
+    // Submit swap tasks for each device concurrently.
+    std::vector<std::future<Status>> futures;
+    futures.reserve(block_device_num_);
+    for (size_t device_id = 0; device_id < block_device_num_; ++device_id) {
+      futures.push_back(threadpool_->Submit([this, device_id, &dev_cached_blocks, &host_cached_blocks]() -> Status {
+        return SwapinCachedBlockByDevice(device_id, dev_cached_blocks, host_cached_blocks);
+      }));
+    }
+
+    // Wait for all device swap tasks to complete and check status.
+    Status final_status;
+    for (size_t device_id = 0; device_id < block_device_num_; ++device_id) {
+      try {
+        Status status = futures[device_id].get();
+        if (!status.OK() && final_status.OK()) {
+          final_status = status;
+        }
+      } catch (const std::exception& e) {
+        KLLM_LOG_FATAL << "Exception in SwapinCachedBlocksByDevice for device " << device_id << ": " << e.what();
+        if (final_status.OK()) {
+          final_status =
+              Status(RET_RUNTIME_FAILED, FormatStr("Exception in swapin for device %d: %s", device_id, e.what()));
+        }
+      }
+    }
+
+    if (!final_status.OK()) {
+      return final_status;
+    }
+
+    // Finalize: update is_device_location and delete dev_cached_blocks.
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      host_cached_blocks[block_idx]->block_id = dev_cached_blocks[block_idx]->block_id;
+      host_cached_blocks[block_idx]->is_device_location = true;
+
+      // Remove useless cached block.
+      delete dev_cached_blocks[block_idx];
+    }
 
     return Status();
   }

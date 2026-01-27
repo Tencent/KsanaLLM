@@ -31,5 +31,5 @@ if (WITH_CUDA)
   cpp_test(xgrammar_generator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/structured_generation/xgrammar/xgrammar_structured_generator_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 endif()
 
-cpp_test(generation_controller_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/generation_controller_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+cpp_test(generation_controller_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/generation_controller_test.cpp DEPS ${MODELS_TEST_DEPS} ipc LIBS ${MODELS_TEST_LIBS})
 

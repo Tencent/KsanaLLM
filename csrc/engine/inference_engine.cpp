@@ -194,7 +194,9 @@ Status InferenceEngine::Initialize() {
   // Create cache manager.
   if (!context_->global->IsDistributedWorker()) {
     std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
+    // Pass ipc_func_wrapper_ to BlockAllocatorManager for engine-side BatchSwap IPC support
+    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
+                                                  nullptr, nullptr, ipc_func_wrapper_);
 
     CacheManagerConfig cache_manager_config;
     STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_manager_config));

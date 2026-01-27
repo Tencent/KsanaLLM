@@ -59,13 +59,12 @@ Status CreateBlockManagerResponse::Deserialize(const void* ptr) {
 }
 
 void CreateBlockManagerCallable::SetBlockAllocatorManager(
-    std::shared_ptr<BlockAllocatorManager> block_allocator_manager) {
+    std::shared_ptr<BlockAllocatorManagerInterface> block_allocator_manager) {
   block_allocator_manager_ = block_allocator_manager;
 }
 
 Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
   const CreateBlockManagerRequest* real_req = reinterpret_cast<const CreateBlockManagerRequest*>(request);
-
   block_allocator_manager_->Initialize(real_req->block_allocator_manager_config);
   return Status();
 }

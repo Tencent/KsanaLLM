@@ -913,11 +913,8 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
   }
 
-  swapout_task_queue_[req_id] = threadpool_->Submit([=] {
-    for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
-      SwapoutCachedBlock(dev_swapout_blocks[i], host_swapout_blocks[i]);
-    }
-  });
+  swapout_task_queue_[req_id] = threadpool_->Submit(
+      [=, this]() mutable { SwapoutCachedBlocksByDevice(dev_swapout_blocks, host_swapout_blocks); });
 
   return Status();
 }
@@ -986,15 +983,8 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     it->second->cached_blocks.push_back(cached_block);
   }
 
-  swapin_task_queue_[req_id] = threadpool_->Submit([=] {
-    for (size_t i = 0; i < swapin_host_blocks.size(); ++i) {
-      {
-        // For swapin, every block maybe processed by multiple thread, protect it.
-        std::lock_guard<std::mutex> guard(swapin_host_blocks[i]->swapin_mutex);
-        SwapinCachedBlock(swapin_dev_blocks[i], swapin_host_blocks[i]);
-      }
-    }
-  });
+  swapin_task_queue_[req_id] =
+      threadpool_->Submit([=, this]() mutable { SwapinCachedBlocksByDevice(swapin_dev_blocks, swapin_host_blocks); });
 
   return Status();
 }
