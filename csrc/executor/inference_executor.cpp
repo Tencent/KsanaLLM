@@ -103,7 +103,9 @@ Status InferenceExecutor::Initialize() {
 
 #ifdef ENABLE_CUDA
   // Create NCCL executor handler for this executor's GPU
-  nccl_executor_handler_ = std::make_shared<NcclExecutorHandler>(context_->device->GetDeviceId());
+  ConnectorConfig connector_config;
+  env_->GetConnectorConfigs(connector_config);
+  nccl_executor_handler_ = std::make_shared<NcclExecutorHandler>(context_->device->GetDeviceId(), connector_config);
 
   // Set NCCL handler to all Connector NCCL IPC callables
   auto init_callable =
@@ -195,7 +197,8 @@ Status InferenceExecutor::Initialize() {
   // For standalone mode, the first argument is nullptr.
   hidden_unit_buffer_pool_ = std::make_shared<HiddenUnitBufferPool>(distributed_data_coordinator_, env_, context_);
   model_runner_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool_);
-  Singleton<LayerProgressTracker>::GetInstance()->Initialize(context_->device->GetDeviceId(), model_config.num_layer);
+  Singleton<LayerProgressTracker>::GetInstance()->Initialize(
+      context_->device->GetDeviceId(), model_config.num_layer + context_->global->GetMtpStepNum());
   Singleton<LayerProgressTracker>::GetInstance()->SetIpcFuncWrapper(ipc_func_wrapper_);
   KLLM_LOG_INFO << "InferenceExecutor::Initialize finished.";
   return Status();

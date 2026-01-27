@@ -28,7 +28,7 @@ namespace ksana_llm {
 class NcclIpcProxy {
  public:
   explicit NcclIpcProxy(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
-  ~NcclIpcProxy();
+  virtual ~NcclIpcProxy();
 
   /**
    * @brief 初始化NCCL通信组（通过IPC）
@@ -40,8 +40,8 @@ class NcclIpcProxy {
    * @param executor_id 目标executor ID
    * @return Status
    */
-  Status InitializeCommGroup(const std::string& group_key, const ncclUniqueId& comm_id, int rank, int world_size,
-                             int executor_id);
+  virtual Status InitializeCommGroup(const std::string& group_key, const ncclUniqueId& comm_id, int rank,
+                                     int world_size, int executor_id);
 
   /**
    * @brief 发送数据（通过IPC）- 传输数据内容而非GPU指针
@@ -53,8 +53,8 @@ class NcclIpcProxy {
    * @param executor_id 目标executor ID
    * @return Status
    */
-  Status Send(const std::string& group_key, int peer_rank, const std::vector<uint8_t>& data, DataType dtype,
-              int executor_id);
+  virtual Status Send(const std::string& group_key, int peer_rank, const std::vector<uint8_t>& data, DataType dtype,
+                      int executor_id);
 
   /**
    * @brief 接收数据（通过IPC）- 返回数据内容而非写入GPU指针
@@ -67,8 +67,8 @@ class NcclIpcProxy {
    * @param data 输出：接收到的数据内容
    * @return Status
    */
-  Status Recv(const std::string& group_key, int peer_rank, size_t count, DataType dtype, int executor_id,
-              std::vector<uint8_t>& data);
+  virtual Status Recv(const std::string& group_key, int peer_rank, size_t count, DataType dtype, int executor_id,
+                      std::vector<uint8_t>& data);
 
   /**
    * @brief 批量发送数据（通过IPC，使用block_id和offset）
@@ -82,9 +82,9 @@ class NcclIpcProxy {
    * @param executor_id 目标executor ID
    * @return Status
    */
-  Status SendGroup(const std::string& group_key, int peer_rank, const std::vector<int>& block_ids,
-                   const std::vector<int64_t>& offsets, const std::vector<size_t>& counts, DataType dtype,
-                   int executor_id);
+  virtual Status SendGroup(const std::string& group_key, int peer_rank, const std::vector<int>& block_ids,
+                           const std::vector<int64_t>& offsets, const std::vector<size_t>& counts, DataType dtype,
+                           int executor_id);
 
   /**
    * @brief 批量接收数据（通过IPC，使用block_id和offset）
@@ -98,9 +98,9 @@ class NcclIpcProxy {
    * @param executor_id 目标executor ID
    * @return Status
    */
-  Status RecvGroup(const std::string& group_key, int peer_rank, const std::vector<int>& block_ids,
-                   const std::vector<int64_t>& offsets, const std::vector<size_t>& counts, DataType dtype,
-                   int executor_id);
+  virtual Status RecvGroup(const std::string& group_key, int peer_rank, const std::vector<int>& block_ids,
+                           const std::vector<int64_t>& offsets, const std::vector<size_t>& counts, DataType dtype,
+                           int executor_id);
 
   /**
    * @brief 获取通信组信息（通过IPC查询）
@@ -111,7 +111,7 @@ class NcclIpcProxy {
    * @param world_size 输出：总rank数
    * @return Status
    */
-  Status GetCommGroupInfo(const std::string& group_key, int executor_id, int& rank, int& world_size);
+  virtual Status GetCommGroupInfo(const std::string& group_key, int executor_id, int& rank, int& world_size);
 
  private:
   std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_;

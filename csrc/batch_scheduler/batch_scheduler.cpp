@@ -269,6 +269,7 @@ void BatchScheduler::BalanceWaitingReqs() {
 
       // Note(TJ): 最好可以使用每个req的tokens总和
       running_size += batch_state->schedule_output->running_reqs.size();
+      running_size += batch_state->decoding_queue.size();
       waiting_size += batch_state->waiting_queue.size();
     }
     // 计算负载，根据优先级分配不同权重，数值越低，权重越低

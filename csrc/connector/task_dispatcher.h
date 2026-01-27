@@ -203,7 +203,6 @@ class TaskDispatcher {
 
   /** @brief Communicator manager（所有权转移） */
   std::shared_ptr<CommunicatorManager> comm_manager_;
-  std::unique_ptr<PinnedMemoryBufferPool> buffer_pool_;
 #ifdef ENABLE_CUDA
   // cudaStream_t copy_stream = nullptr;
   std::map<int, cudaStream_t> device_streams_;

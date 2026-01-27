@@ -6,12 +6,27 @@
 
 #ifdef ENABLE_CUDA
 #  include "cache_manager/block_allocator/block_allocator_manager.h"
+#  include "connector/task_key.h"
 #  include "device/nvidia/cuda_utils.h"
 #  include "device/nvidia/nccl_utils.h"
 
 namespace ksana_llm {
 
-NcclExecutorHandler::NcclExecutorHandler(int device_id) : device_id_(device_id) {
+NcclExecutorHandler::NcclExecutorHandler(int device_id, ConnectorConfig connector_config)
+    : device_id_(device_id), connector_config_(connector_config) {
+  // 初始化GPU显存池(Send/Recv)
+  size_t buffer_pool_size = connector_config.send_thread_num << 1;
+  gpu_buffer_pool_ = std::make_unique<BlockingQueue<void*>>(buffer_pool_size);
+  size_t allocated_buffer_size = connector_config.transfer_batch * sizeof(TaskKey);
+
+  // 预分配显存块并放入池中
+  for (size_t i = 0; i < buffer_pool_size; ++i) {
+    void* gpu_buf = nullptr;
+    CUDA_CHECK(cudaMalloc(&gpu_buf, allocated_buffer_size));
+    gpu_buffer_pool_->Put(gpu_buf);
+    KLLM_LOG_INFO << "Allocated GPU buffer " << i << " of size " << allocated_buffer_size << " bytes at " << gpu_buf;
+  }
+
   KLLM_LOG_INFO << "NcclExecutorHandler created for device " << device_id_;
 }
 
@@ -31,6 +46,21 @@ NcclExecutorHandler::~NcclExecutorHandler() {
     }
   }
   comm_groups_.clear();
+
+  // 释放GPU显存池
+  if (gpu_buffer_pool_) {
+    size_t buffer_pool_size = connector_config_.send_thread_num << 1;
+    while (buffer_pool_size != 0) {
+      void* gpu_buf = gpu_buffer_pool_->Get();
+      if (gpu_buf != nullptr) {
+        CUDA_CHECK(cudaFree(gpu_buf));
+        buffer_pool_size--;
+      }
+    }
+    gpu_buffer_pool_->Stop();
+    KLLM_LOG_INFO << "Freed " << (connector_config_.send_thread_num << 1) << " GPU buffers";
+  }
+
   KLLM_LOG_INFO << "NcclExecutorHandler destroyed for device " << device_id_;
 }
 
@@ -54,7 +84,8 @@ Status NcclExecutorHandler::InitializeCommGroup(const std::string& group_key, co
     KLLM_LOG_WARNING << "Communication group " << group_key << " already exists";
     return Status();
   }
-
+  KLLM_LOG_INFO << "Initializing NCCL comm group " << group_key << " on device " << device_id_ << " with rank " << rank
+                << "/" << world_size;
   auto group_info = std::make_unique<CommGroupInfo>();
   group_info->rank = rank;
   group_info->world_size = world_size;
@@ -92,10 +123,11 @@ Status NcclExecutorHandler::Send(const std::string& group_key, int peer_rank, co
   // 使用group_info中的send_stream
   cudaStream_t stream = group_info->send_stream;
 
-  // 分配GPU内存
-  // TODO(zakwang): 使用PinnedMemoryBufferBlock
-  void* gpu_buf = nullptr;
-  CUDA_CHECK(cudaMalloc(&gpu_buf, count));
+  // 从显存池获取GPU内存
+  void* gpu_buf = gpu_buffer_pool_->Get();
+  if (gpu_buf == nullptr) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Failed to get GPU buffer from pool");
+  }
 
   // 将host数据复制到GPU
   CUDA_CHECK(cudaMemcpyAsync(gpu_buf, host_buf, count, cudaMemcpyHostToDevice, stream));
@@ -103,15 +135,17 @@ Status NcclExecutorHandler::Send(const std::string& group_key, int peer_rank, co
   // 执行NCCL Send
   ncclDataType_t nccl_dtype;
   GetNcclDataType(dtype, nccl_dtype);
-  KLLM_LOG_DEBUG << "NCCL Send: group=" << group_key << ", peer_rank=" << peer_rank << ", count=" << count
-                 << ", device=" << device_id_ << ", dtype=" << nccl_dtype << ", stream=" << stream
-                 << ", gpu_buf=" << gpu_buf;
-  NCCL_CHECK(ncclSend(gpu_buf, count, nccl_dtype, peer_rank, group_info->comm, stream));
-
-  // 同步并清理
+  peer_rank = (group_info->world_size / 2 + peer_rank + (group_info->rank - device_id_)) % group_info->world_size;
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  CUDA_CHECK(cudaFree(gpu_buf));
-
+  KLLM_LOG_DEBUG << "NCCL Send: group=" << group_key << ", peer_rank=" << peer_rank << ", rank=" << group_info->rank
+                 << ", count=" << count << ", device=" << device_id_ << ", dtype=" << nccl_dtype
+                 << ", stream=" << stream << ", gpu_buf=" << gpu_buf;
+  NCCL_CHECK(ncclSend(gpu_buf, count, nccl_dtype, peer_rank, group_info->comm, stream));
+  // 同步并归还缓冲区到池中
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  gpu_buffer_pool_->Put(gpu_buf);
+  KLLM_LOG_DEBUG << "NCCL Send: group=" << group_key << ", peer_rank=" << peer_rank << ", count=" << count
+                 << ", device=" << device_id_;
   return Status();
 }
 
@@ -129,25 +163,27 @@ Status NcclExecutorHandler::Recv(const std::string& group_key, int peer_rank, vo
   // 使用group_info中的recv_stream
   cudaStream_t stream = group_info->recv_stream;
 
-  // 分配GPU内存
-  // TODO(zakwang): 使用PinnedMemoryBufferBlock
-  void* gpu_buf = nullptr;
-  CUDA_CHECK(cudaMalloc(&gpu_buf, count));
+  // 从显存池获取GPU内存
+  void* gpu_buf = gpu_buffer_pool_->Get();
+  if (gpu_buf == nullptr) {
+    return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Failed to get GPU buffer from pool");
+  }
 
   // 执行NCCL Recv
   ncclDataType_t nccl_dtype;
   GetNcclDataType(dtype, nccl_dtype);
-  KLLM_LOG_DEBUG << "NCCL Recv: group=" << group_key << ", peer_rank=" << peer_rank << ", count=" << count
-                 << ", device=" << device_id_ << ", dtype=" << nccl_dtype << ", stream=" << stream
-                 << ", gpu_buf=" << gpu_buf;
+  peer_rank = (group_info->world_size / 2 + peer_rank + (group_info->rank - device_id_)) % group_info->world_size;
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  KLLM_LOG_DEBUG << "NCCL Recv: group=" << group_key << ", peer_rank=" << peer_rank << ", rank=" << group_info->rank
+                 << ", count=" << count << ", device=" << device_id_ << ", dtype=" << nccl_dtype
+                 << ", stream=" << stream << ", gpu_buf=" << gpu_buf;
   NCCL_CHECK(ncclRecv(gpu_buf, count, nccl_dtype, peer_rank, group_info->comm, stream));
-
   // 将GPU数据复制到host
   CUDA_CHECK(cudaMemcpyAsync(host_buf, gpu_buf, count, cudaMemcpyDeviceToHost, stream));
 
-  // 同步并清理
+  // 同步并归还缓冲区到池中
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  CUDA_CHECK(cudaFree(gpu_buf));
+  gpu_buffer_pool_->Put(gpu_buf);
 
   KLLM_LOG_DEBUG << "NCCL Recv: group=" << group_key << ", peer_rank=" << peer_rank << ", count=" << count
                  << ", device=" << device_id_;
@@ -183,8 +219,8 @@ Status NcclExecutorHandler::SendGroup(const std::string& group_key, int peer_ran
 
   ncclDataType_t nccl_dtype;
   GetNcclDataType(dtype, nccl_dtype);
-
   NCCL_CHECK(ncclGroupStart());
+  peer_rank = (group_info->world_size / 2 + peer_rank + (group_info->rank - device_id_)) % group_info->world_size;
   for (size_t i = 0; i < buffers.size(); ++i) {
     NCCL_CHECK(ncclSend(buffers[i], counts[i], nccl_dtype, peer_rank, group_info->comm, stream));
   }
@@ -228,6 +264,7 @@ Status NcclExecutorHandler::RecvGroup(const std::string& group_key, int peer_ran
   ncclDataType_t nccl_dtype;
   GetNcclDataType(dtype, nccl_dtype);
 
+  peer_rank = (group_info->world_size / 2 + peer_rank + (group_info->rank - device_id_)) % group_info->world_size;
   NCCL_CHECK(ncclGroupStart());
   for (size_t i = 0; i < buffers.size(); ++i) {
     NCCL_CHECK(ncclRecv(buffers[i], counts[i], nccl_dtype, peer_rank, group_info->comm, stream));

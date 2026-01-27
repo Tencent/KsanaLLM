@@ -12,6 +12,12 @@ NcclCommunicator::~NcclCommunicator() { Shutdown(); }
 void NcclCommunicator::DoSetReceiveCallback(const ReceiveCallback& callback) { receive_callback_ = callback; }
 
 void NcclCommunicator::Shutdown() {
+  // Stop the thread pool if it exists
+  if (init_thread_pool_) {
+    init_thread_pool_->Stop();
+    init_thread_pool_.reset();
+  }
+
   // Close all NCCL resources
   for (auto& [group_key, comm_group] : comm_groups_) {
     KLLM_LOG_INFO << "Shutting down NCCL group: " << group_key;
@@ -57,22 +63,53 @@ Status NcclCommunicator::InitializeNcclCommsOnExecutors(const std::string& group
   // 计算全局 world size（两组）
   const int global_world_size = 2 * world_size_;
 
-  // Initialize NCCL communicator on each executor
+  // 预分配 device_ranks_ 空间，避免多线程写入时的竞争
+  comm_group->device_ranks_.resize(device_count_);
+
+  // 存储每个设备的状态结果
+  std::vector<Status> device_statuses(device_count_);
+
+  // 创建并启动线程池（如果尚未创建）
+  if (!init_thread_pool_) {
+    init_thread_pool_ = std::make_unique<ThreadPool>(device_count_);
+    init_thread_pool_->Start();
+  }
+
+  // 使用 ThreadPool 并行初始化每个设备的 NCCL 通信器，防止串行初始化时卡住
+  std::vector<std::future<void>> futures;
+  futures.reserve(device_count_);
+
   for (int dev_id = 0; dev_id < device_count_; ++dev_id) {
-    NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, dev_id);
+    futures.emplace_back(init_thread_pool_->Submit(
+        [this, &group_key, &comm_id, &comm_group, &device_statuses, global_world_size, dev_id]() {
+          KLLM_LOG_DEBUG << "Initializing NCCL communicator on executor for device " << dev_id;
+          NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, dev_id);
 
-    // Store rank information in comm_group
-    comm_group->device_ranks_.push_back(ranks.cur_rank);
+          // Store rank information in comm_group (每个线程写入不同的索引位置，无需加锁)
+          comm_group->device_ranks_[dev_id] = ranks.cur_rank;
 
-    // Initialize NCCL communicator on executor via IPC
-    int executor_id = GetExecutorIdForDevice(dev_id);
-    Status status =
-        nccl_ipc_proxy_->InitializeCommGroup(group_key, comm_id, ranks.cur_rank, global_world_size, executor_id);
+          // Initialize NCCL communicator on executor via IPC
+          int executor_id = GetExecutorIdForDevice(dev_id);
+          Status status =
+              nccl_ipc_proxy_->InitializeCommGroup(group_key, comm_id, ranks.cur_rank, global_world_size, executor_id);
 
-    if (!status.OK()) {
-      KLLM_LOG_ERROR << "Failed to initialize NCCL communicator on executor " << executor_id << ": "
-                     << status.GetMessage();
-      return status;
+          if (!status.OK()) {
+            KLLM_LOG_ERROR << "Failed to initialize NCCL communicator on executor " << executor_id << ": "
+                           << status.GetMessage();
+          }
+          device_statuses[dev_id] = status;
+        }));
+  }
+
+  // 等待所有任务完成
+  for (auto& future : futures) {
+    future.get();
+  }
+
+  // 检查所有设备的执行结果
+  for (int dev_id = 0; dev_id < device_count_; ++dev_id) {
+    if (!device_statuses[dev_id].OK()) {
+      return device_statuses[dev_id];
     }
   }
 
@@ -226,6 +263,8 @@ Status NcclCommunicator::RecvGroup(const std::string& group_key, int src_dev_id,
 
 Status NcclCommunicator::Send(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
                               const void* buf, size_t count, DataType dtype) {
+  // TODO(zakwang): 暂未查清楚卡住原因，保持双方卡号一致
+  local_dev_id = peer_dev_id;
   KLLM_LOG_DEBUG << "[NCCL] Sending data to group_key=" << group_key << ", local_dev_id=" << local_dev_id
                  << ", peer_dev_id=" << peer_dev_id << ", count=" << count;
 
@@ -241,18 +280,13 @@ Status NcclCommunicator::Send(const std::string& group_key, int local_dev_id, in
   // 将整个Send逻辑转发到executor端处理
   int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
-  // peer_dev_id参数在这里实际上没有使用，因为点对点通信是基于相同设备ID的
-  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
-  int peer_rank = ranks.peer_rank;  // 使用peer_rank字段，它指向对方组中对应的rank
-
-  KLLM_LOG_DEBUG << "[NCCL] Send: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
-
-  return nccl_ipc_proxy_->Send(group_key, peer_rank, data, dtype, executor_id);
+  return nccl_ipc_proxy_->Send(group_key, peer_dev_id, data, dtype, executor_id);
 }
 
 Status NcclCommunicator::Recv(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
                               void* buf, size_t count, DataType dtype) {
+  // TODO(zakwang): 暂未查清楚卡住原因，保持双方卡号一致
+  peer_dev_id = local_dev_id;
   KLLM_LOG_DEBUG << "[NCCL] Receiving data from group_key=" << group_key << ", local_dev_id=" << local_dev_id
                  << ", peer_dev_id=" << peer_dev_id << ", count=" << count;
 
@@ -263,14 +297,8 @@ Status NcclCommunicator::Recv(const std::string& group_key, int local_dev_id, in
   // 将整个Recv逻辑转发到executor端处理
   int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
-  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
-  int peer_rank = ranks.peer_rank;  // 使用peer_rank字段，它指向对方组中对应的rank
-
-  KLLM_LOG_DEBUG << "[NCCL] Recv: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
-
   std::vector<uint8_t> data;
-  Status status = nccl_ipc_proxy_->Recv(group_key, peer_rank, count, dtype, executor_id, data);
+  Status status = nccl_ipc_proxy_->Recv(group_key, peer_dev_id, count, dtype, executor_id, data);
 
   if (status.OK() && !data.empty()) {
     // 将接收到的数据复制到buf指向的主机内存
@@ -283,6 +311,8 @@ Status NcclCommunicator::Recv(const std::string& group_key, int local_dev_id, in
 Status NcclCommunicator::SendGroup(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
                                    const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
                                    const std::vector<size_t>& counts, DataType dtype) {
+  // TODO(zakwang): 暂未查清楚卡住原因，保持双方卡号一致
+  local_dev_id = peer_dev_id;
   KLLM_LOG_DEBUG << "[NCCL] SendGroup starting for group_key=" << group_key << ", local_dev_id=" << local_dev_id
                  << ", peer_dev_id=" << peer_dev_id << ", buffer_count=" << block_ids.size();
 
@@ -303,18 +333,14 @@ Status NcclCommunicator::SendGroup(const std::string& group_key, int local_dev_i
   // 将整个SendGroup逻辑转发到executor端处理
   int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
-  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
-  int peer_rank = ranks.peer_rank;
-
-  KLLM_LOG_DEBUG << "[NCCL] SendGroup: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
-
-  return nccl_ipc_proxy_->SendGroup(group_key, peer_rank, block_ids, offsets, counts, dtype, executor_id);
+  return nccl_ipc_proxy_->SendGroup(group_key, peer_dev_id, block_ids, offsets, counts, dtype, executor_id);
 }
 
 Status NcclCommunicator::RecvGroup(const std::string& group_key, int local_dev_id, int peer_dev_id, cudaStream_t stream,
                                    const std::vector<int>& block_ids, const std::vector<int64_t>& offsets,
                                    const std::vector<size_t>& counts, DataType dtype) {
+  // TODO(zakwang): 暂未查清楚卡住原因，保持双方卡号一致
+  peer_dev_id = local_dev_id;
   KLLM_LOG_DEBUG << "[NCCL] RecvGroup starting for group_key=" << group_key << ", local_dev_id=" << local_dev_id
                  << ", peer_dev_id=" << peer_dev_id << ", buffer_count=" << block_ids.size();
 
@@ -331,13 +357,7 @@ Status NcclCommunicator::RecvGroup(const std::string& group_key, int local_dev_i
   // 将整个RecvGroup逻辑转发到executor端处理
   int executor_id = GetExecutorIdForDevice(local_dev_id);
 
-  // 计算peer_rank：使用local_dev_id来计算对方组中对应设备的rank
-  NcclRankInfo ranks = CalcNcclRanks(config_.group_role, node_rank_, world_size_, device_count_, local_dev_id);
-  int peer_rank = ranks.peer_rank;
-
-  KLLM_LOG_DEBUG << "[NCCL] RecvGroup: local_dev_id=" << local_dev_id << ", peer_rank=" << peer_rank;
-
-  return nccl_ipc_proxy_->RecvGroup(group_key, peer_rank, block_ids, offsets, counts, dtype, executor_id);
+  return nccl_ipc_proxy_->RecvGroup(group_key, peer_dev_id, block_ids, offsets, counts, dtype, executor_id);
 }
 
 // 获取通信组指针（只读，不转移所有权）

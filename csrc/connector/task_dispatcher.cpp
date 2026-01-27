@@ -73,6 +73,11 @@ Status TaskDispatcher::Initialize(std::shared_ptr<DeviceInfoManager> device_info
 
   // 初始化线程池，线程数量优先使用配置中的send_thread_num
   int thread_count = config_.send_thread_num;
+  // TODO(zakwang): 暂时只使用1个线程
+  if (thread_count != 1) {
+    thread_count = 1;
+    KLLM_LOG_WARNING << "send_thread_num is not 1, using 1 thread";
+  }
   KLLM_LOG_INFO << "Initializing task processing thread pool with " << thread_count << " threads";
   send_thread_pool_ = std::make_unique<ThreadPool>(thread_count);
   send_thread_pool_->Start();
@@ -87,9 +92,6 @@ Status TaskDispatcher::Initialize(std::shared_ptr<DeviceInfoManager> device_info
   if (!zmq_communicator_) {
     return Status(RetCode::RET_INTERNAL_UNKNOWN_ERROR, "Failed to get ZMQ communicator");
   }
-
-  buffer_pool_ = std::make_unique<PinnedMemoryBufferPool>(config_.device_count, config_.send_thread_num * 2,
-                                                          config_.transfer_batch * sizeof(TaskKey));
 
   // 只在NCCL模式下才初始化NCCL
 #ifdef ENABLE_CUDA

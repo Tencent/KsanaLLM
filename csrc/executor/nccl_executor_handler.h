@@ -14,6 +14,7 @@
 
 #  include "configure/schedule_config_parser.h"
 #  include "connector/communicator/nvida/nccl_communicator.h"
+#  include "utils/blocking_queue.h"
 #  include "utils/logger.h"
 #  include "utils/status.h"
 
@@ -30,7 +31,7 @@ class BlockAllocatorInterface;
  */
 class NcclExecutorHandler {
  public:
-  explicit NcclExecutorHandler(int device_id);
+  NcclExecutorHandler(int device_id, ConnectorConfig connector_config);
   ~NcclExecutorHandler();
 
   /**
@@ -143,6 +144,7 @@ class NcclExecutorHandler {
   Status EnsureDeviceAllocatorInitialized();
 
   int device_id_;
+  ConnectorConfig connector_config_;
   std::mutex mutex_;
   std::unordered_map<std::string, std::unique_ptr<CommGroupInfo>> comm_groups_;
 
@@ -151,6 +153,8 @@ class NcclExecutorHandler {
   int rank_ = -1;
   int attn_tensor_parallel_size_ = -1;
   std::shared_ptr<BlockAllocatorInterface> device_allocator_;
+
+  std::unique_ptr<BlockingQueue<void*>> gpu_buffer_pool_;
 };
 
 }  // namespace ksana_llm

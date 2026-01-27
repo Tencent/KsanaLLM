@@ -10,6 +10,7 @@
 #include <mutex>
 #include <vector>
 #include "connector/communicator/communicator.h"
+#include "runtime/threadpool.h"
 #include "utils/logger.h"
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
@@ -147,6 +148,9 @@ class NcclCommunicator : public Communicator {
 
   // IPC proxy for communicating with executors
   std::shared_ptr<NcclIpcProxy> nccl_ipc_proxy_ = nullptr;
+
+  // ThreadPool for parallel NCCL initialization
+  std::unique_ptr<ThreadPool> init_thread_pool_ = nullptr;
 };
 
 #endif  // ENABLE_CUDA

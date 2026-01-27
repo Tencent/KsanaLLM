@@ -78,3 +78,10 @@ endif()
 #     endif()
 #     add_test(NAME connector_test COMMAND connector_test)
 # endif()
+
+# NcclCommunicator test - tests the engine-side NCCL communication logic
+if(WITH_TESTING AND WITH_CUDA)
+    cpp_test(nccl_communicator_test
+        SRCS ${PROJECT_SOURCE_DIR}/csrc/connector/communicator/nvida/nccl_communicator_test.cpp
+        DEPS connector ipc)
+endif()
