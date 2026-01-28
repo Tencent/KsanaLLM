@@ -579,12 +579,12 @@ void Sampler::UpdateGrammarState(std::vector<SamplingRequest>& sampling_reqs) {
 
 void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
                                          const std::vector<size_t>& logits_offsets, Stream& stream) {
+  const int bitmask_stride = (vocab_size + kBitsPerInt - 1) / kBitsPerInt;
   KLLM_LOG_DEBUG << "BitmaskSelective parameters: vocab_size=" << vocab_size
                  << ", num_requests=" << logits_offsets.size()
-                 << ", bitmask_stride=" << static_cast<int>(std::ceil(vocab_size / kBitsPerInt));
+                 << ", bitmask_stride=" << bitmask_stride;
 
 #ifdef ENABLE_CUDA
-  const int bitmask_stride = static_cast<int>(std::ceil(vocab_size / kBitsPerInt));
 
   // Apply bitmask to each grammar-enabled request individually
   for (size_t i = 0; i < logits_offsets.size(); ++i) {

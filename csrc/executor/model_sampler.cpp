@@ -4,7 +4,11 @@
 
 #include "executor/model_sampler.h"
 
+#include <climits>
+
 namespace ksana_llm {
+
+constexpr int kBitsPerInt = sizeof(int) * CHAR_BIT;
 
 ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Context> context) {
   env_ = env;
@@ -15,6 +19,7 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
   sampler_ = std::make_shared<Sampler>(batch_scheduler_config, context_->device->GetDeviceId(), context_);
 
   vocab_size_ = env_->GetVocabSize();
+  bitmask_stride_ = (vocab_size_ + kBitsPerInt - 1) / kBitsPerInt;
 }
 
 void ModelSampler::BuildSamplingRequest(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs,
@@ -70,9 +75,8 @@ Status ModelSampler::GenerateAndApplyBitmask(std::vector<std::shared_ptr<Executo
                        << ", skipping bitmask generation";
         continue;
       }
-
-      // Generate bitmask for this request using cached vocab_size_
-      std::vector<int32_t> bitmask(vocab_size_, 0);
+      // Generate bitmask for this request using the stride expected by ApplyTokenBitmaskSelective
+      std::vector<int32_t> bitmask(bitmask_stride_, 0);
       bool need_constraint = req->structured_generator->FillNextTokenBitmask(bitmask.data());
       if (need_constraint) {
         logits_offsets.push_back(sampling_reqs[i].logits_offset);

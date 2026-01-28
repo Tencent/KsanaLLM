@@ -18,6 +18,7 @@ class GrammarMatcherWrapperNvidia : public GrammarMatcherWrapper {
   explicit GrammarMatcherWrapperNvidia(std::shared_ptr<CompiledGrammar> compiled_grammar);
   ~GrammarMatcherWrapperNvidia() override;
 
+  // DLTensor next_token_bitmask, shape: (vocab_size + 31) / 32, dtype: int32
   // Implement pure virtual methods from base class
   bool FillNextTokenBitmask(void* bitmask_data, int batch_index = 0) override;
   bool AcceptToken(int token_id) override;

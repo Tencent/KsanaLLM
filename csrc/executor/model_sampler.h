@@ -37,6 +37,7 @@ class ModelSampler {
 
   // vocab size for bitmask generation
   size_t vocab_size_ = 0;
+  size_t bitmask_stride_ = 0;
 };
 
 }  // namespace ksana_llm
