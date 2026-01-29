@@ -333,4 +333,182 @@ Status Fp8E4m3Method::process_mlp_down_proj(std::unordered_map<std::string, Tens
   return ProcessProjWeight(device_model_weights, weight_prefix_name, dev_rank);
 }
 
+// only support static fp8 with both weight scale and input scale.
+Status Fp8E4m3Method::process_experts_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                           const std::string& weight_prefix_name, int dev_rank, int num_experts) {
+  // process up_gate_proj.
+  // Step 1: Create up_gate input_scale and weight_scale tensors.
+  const std::string up_gate_input_scale_name = weight_prefix_name + "up_gate_proj.input_scale";
+  const std::string up_gate_weight_scale_name = weight_prefix_name + "up_gate_proj.weight_scale";
+
+  Tensor up_gate_input_scale(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+  Tensor up_gate_weight_scale(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)});
+  device_model_weights[up_gate_input_scale_name] = up_gate_input_scale;
+  device_model_weights[up_gate_weight_scale_name] = up_gate_weight_scale;
+
+  torch::Tensor up_gate_input_scale_tensor =
+      common_weight_loader_->GetTorchTensorFromTensor(device_model_weights[up_gate_input_scale_name]);
+  torch::Tensor up_gate_weight_scale_tensor =
+      common_weight_loader_->GetTorchTensorFromTensor(device_model_weights[up_gate_weight_scale_name]);
+
+  // Step 2: Process each expert's gate_proj and up_proj.
+  // - rescale weights with max value of gate_proj and up_proj's weight_scales.
+  // - collect weight names for merging.
+  std::vector<std::string> expert_up_gate_names;
+  const std::string first_gate_proj_name = fmt::format("{}0.gate_proj.", weight_prefix_name);
+  Tensor& first_gate_weight = device_model_weights[first_gate_proj_name + "weight"];
+  const size_t inter_size = first_gate_weight.shape[0];
+  const size_t hidden_units = first_gate_weight.shape[1];
+
+  for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
+    const std::string gate_proj_name = fmt::format("{}{}.gate_proj.", weight_prefix_name, expert_idx);
+    const std::string up_proj_name = fmt::format("{}{}.up_proj.", weight_prefix_name, expert_idx);
+
+    const std::string gate_weight_scale_name = gate_proj_name + "weight_scale";
+    const std::string up_weight_scale_name = up_proj_name + "weight_scale";
+    const std::string gate_input_scale_name = gate_proj_name + "input_scale";
+    const std::string up_input_scale_name = up_proj_name + "input_scale";
+
+    // Get max value of gate_proj and up_proj's weight_scales for each expert.
+    float* gate_weight_scale = static_cast<float*>(device_model_weights[gate_weight_scale_name].GetPtr<void>());
+    float* up_weight_scale = static_cast<float*>(device_model_weights[up_weight_scale_name].GetPtr<void>());
+    float* expert_weight_scale = up_gate_weight_scale_tensor.data_ptr<float>() + expert_idx;
+
+    Max(expert_weight_scale, gate_weight_scale, up_weight_scale, 1,
+        common_weight_loader_->GetContext()->device->GetDeviceId());
+
+    // Rescale gate_proj and up_proj weights.
+    Tensor& gate_weight = device_model_weights[gate_proj_name + "weight"];
+    Tensor& up_weight = device_model_weights[up_proj_name + "weight"];
+    RescaleFp8E4m3(gate_weight.GetPtr<void>(), gate_weight.GetPtr<void>(), gate_weight.GetElementNumber(),
+                   gate_weight_scale, expert_weight_scale,
+                   common_weight_loader_->GetContext()->device->GetMemoryManageStream().Get());
+    RescaleFp8E4m3(up_weight.GetPtr<void>(), up_weight.GetPtr<void>(), up_weight.GetElementNumber(), up_weight_scale,
+                   expert_weight_scale, common_weight_loader_->GetContext()->device->GetMemoryManageStream().Get());
+
+    // Collect weight names for merging (order: [up, gate] for each expert).
+    expert_up_gate_names.push_back(up_proj_name + "weight");
+    expert_up_gate_names.push_back(gate_proj_name + "weight");
+
+    // Get max value of gate_proj and up_proj's input_scales for each layer.
+    if (device_model_weights.find(gate_input_scale_name) != device_model_weights.end() &&
+        device_model_weights.find(up_input_scale_name) != device_model_weights.end()) {
+      float* gate_input_scale = static_cast<float*>(device_model_weights[gate_input_scale_name].GetPtr<void>());
+      float* up_input_scale = static_cast<float*>(device_model_weights[up_input_scale_name].GetPtr<void>());
+      float* merged_input_scale = up_gate_input_scale_tensor.data_ptr<float>();
+
+      if (expert_idx == 0) {
+        Max(merged_input_scale, gate_input_scale, up_input_scale, 1,
+            common_weight_loader_->GetContext()->device->GetDeviceId());
+      } else {
+        Max(merged_input_scale, merged_input_scale, gate_input_scale, 1,
+            common_weight_loader_->GetContext()->device->GetDeviceId());
+        Max(merged_input_scale, merged_input_scale, up_input_scale, 1,
+            common_weight_loader_->GetContext()->device->GetDeviceId());
+      }
+
+      device_model_weights.erase(gate_input_scale_name);
+      device_model_weights.erase(up_input_scale_name);
+    }
+
+    device_model_weights.erase(gate_weight_scale_name);
+    device_model_weights.erase(up_weight_scale_name);
+  }
+
+  // Step 3: Concat all experts' gate_proj weights and up_proj weights on dim=0.
+  const std::string up_gate_weight_name = weight_prefix_name + "up_gate_proj.weight";
+  common_weight_loader_->AutoMergeWeight(expert_up_gate_names, up_gate_weight_name, device_model_weights, dev_rank);
+  // Reshape from [num_experts * 2 * inter_size, hidden_units] to [num_experts, 2 * inter_size, hidden_units]
+  device_model_weights[up_gate_weight_name].shape = {static_cast<size_t>(num_experts), 2 * inter_size, hidden_units};
+
+  // Step 4: Update weight_scale: weight_scale[expert_idx] *= input_scale.
+  float* up_gate_weight_scale_base = up_gate_weight_scale_tensor.data_ptr<float>();
+  float* merged_input_scale = up_gate_input_scale_tensor.data_ptr<float>();
+  for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
+    InvokeMul(up_gate_weight_scale_base + expert_idx, merged_input_scale, up_gate_weight_scale_base + expert_idx, 1,
+              common_weight_loader_->GetContext()->device->GetDeviceId());
+  }
+
+  // Step 5: Bind scales to up_gate weight.
+  device_model_weights[up_gate_weight_name].weight_scales = &device_model_weights[up_gate_weight_scale_name];
+  device_model_weights[up_gate_weight_name].input_scales = &device_model_weights[up_gate_input_scale_name];
+
+  // Process down_proj.
+  // Step 1: Create merged input_scale and weight_scale tensors.
+  const std::string merged_down_input_scale_name = weight_prefix_name + "down_proj.input_scale";
+  const std::string merged_down_weight_scale_name = weight_prefix_name + "down_proj.weight_scale";
+
+  Tensor merged_down_input_scale(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+  Tensor merged_down_weight_scale(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)});
+  device_model_weights[merged_down_input_scale_name] = merged_down_input_scale;
+  device_model_weights[merged_down_weight_scale_name] = merged_down_weight_scale;
+
+  torch::Tensor merged_down_input_scale_tensor =
+      common_weight_loader_->GetTorchTensorFromTensor(device_model_weights[merged_down_input_scale_name]);
+  torch::Tensor merged_down_weight_scale_tensor =
+      common_weight_loader_->GetTorchTensorFromTensor(device_model_weights[merged_down_weight_scale_name]);
+
+  // Step 2: Process each expert's down_proj.
+  // - collect weight names for merging.
+  std::vector<std::string> expert_down_names;
+  const std::string first_down_proj_name = fmt::format("{}0.down_proj.", weight_prefix_name);
+  Tensor& first_down_weight = device_model_weights[first_down_proj_name + "weight"];
+  const size_t down_hidden_units = first_down_weight.shape[0];
+  const size_t down_inter_size = first_down_weight.shape[1];
+
+  for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
+    const std::string down_proj_name = fmt::format("{}{}.down_proj.", weight_prefix_name, expert_idx);
+    const std::string down_weight_scale_name = down_proj_name + "weight_scale";
+    const std::string down_input_scale_name = down_proj_name + "input_scale";
+
+    // Copy down_proj's weight_scale for each expert.
+    float* down_weight_scale = static_cast<float*>(device_model_weights[down_weight_scale_name].GetPtr<void>());
+    float* expert_weight_scale = merged_down_weight_scale_tensor.data_ptr<float>() + expert_idx;
+    cudaMemcpy(expert_weight_scale, down_weight_scale, sizeof(float), cudaMemcpyDeviceToDevice);
+
+    // Collect names for merging.
+    expert_down_names.push_back(down_proj_name + "weight");
+
+    // Get max value of down_proj's input_scale for each layer.
+    if (device_model_weights.find(down_input_scale_name) != device_model_weights.end()) {
+      float* down_input_scale = static_cast<float*>(device_model_weights[down_input_scale_name].GetPtr<void>());
+      float* merged_input_scale = merged_down_input_scale_tensor.data_ptr<float>();
+
+      if (expert_idx == 0) {
+        cudaMemcpy(merged_input_scale, down_input_scale, sizeof(float), cudaMemcpyDeviceToDevice);
+      } else {
+        Max(merged_input_scale, merged_input_scale, down_input_scale, 1,
+            common_weight_loader_->GetContext()->device->GetDeviceId());
+      }
+
+      device_model_weights.erase(down_input_scale_name);
+    }
+
+    device_model_weights.erase(down_weight_scale_name);
+  }
+
+  // Step 3: Concat all experts' down_proj weights on dim=0.
+  const std::string merged_down_name = weight_prefix_name + "down_proj.weight";
+  common_weight_loader_->AutoMergeWeight(expert_down_names, merged_down_name, device_model_weights, dev_rank);
+  // Reshape from [num_experts * hidden_units, inter_size] to [num_experts, hidden_units, inter_size].
+  device_model_weights[merged_down_name].shape = {static_cast<size_t>(num_experts), down_hidden_units, down_inter_size};
+
+  // Step 4: Update weight_scale: weight_scale[expert_idx] *= input_scale.
+  float* down_weight_scale = merged_down_weight_scale_tensor.data_ptr<float>();
+  float* down_input_scale = merged_down_input_scale_tensor.data_ptr<float>();
+  for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
+    InvokeMul(down_weight_scale + expert_idx, down_input_scale, down_weight_scale + expert_idx, 1,
+              common_weight_loader_->GetContext()->device->GetDeviceId());
+  }
+
+  // Take reciprocal of down_input_scale.
+  Reciprocal(down_input_scale, down_input_scale, 1, common_weight_loader_->GetContext()->device->GetDeviceId());
+
+  // Step 5: Bind scales to merged weight.
+  device_model_weights[merged_down_name].weight_scales = &device_model_weights[merged_down_weight_scale_name];
+  device_model_weights[merged_down_name].input_scales = &device_model_weights[merged_down_input_scale_name];
+
+  return Status();
+}
+
 }  // namespace ksana_llm

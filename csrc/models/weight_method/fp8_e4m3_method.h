@@ -44,6 +44,9 @@ class Fp8E4m3Method {
   Status process_mlp_down_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
                                const std::string& weight_prefix_name, int dev_rank);
 
+  Status process_experts_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                              const std::string& weight_prefix_name, int dev_rank, int num_experts);
+
  private:
   // Check if weight is FP8 serialized checkpoint (static quantization)
   bool IsCheckpointFp8Serialized() const { return is_checkpoint_fp8_serialized_; }

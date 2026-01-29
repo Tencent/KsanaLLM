@@ -11,8 +11,8 @@
 namespace ksana_llm {
 
 // Model config for qwen3-moe architecture.
-struct NewQwen3MoeConfig : public BaseModelConfig {
-  virtual ~NewQwen3MoeConfig() {}
+struct Qwen3MoeConfig : public BaseModelConfig {
+  virtual ~Qwen3MoeConfig() {}
 
   // Type of weight
   DataType weight_data_type;

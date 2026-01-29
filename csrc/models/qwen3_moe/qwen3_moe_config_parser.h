@@ -5,12 +5,12 @@
 #pragma once
 
 #include "models/base/base_model_config_parser.h"
-#include "models/qwen3_moe/new_qwen3_moe_config.h"
+#include "models/qwen3_moe/qwen3_moe_config.h"
 
 namespace ksana_llm {
 
 // Model config parser for Qwen3Moe loader.
-class NewQwen3MoeConfigParser : public BaseModelConfigParser {
+class Qwen3MoeConfigParser : public BaseModelConfigParser {
  public:
   // Parse config from config.json
   virtual Status ParseModelConfig(const nlohmann::json &config_json,
@@ -19,7 +19,9 @@ class NewQwen3MoeConfigParser : public BaseModelConfigParser {
 
  private:
   // Parse MoE config
-  Status ParseMoeConfig(const nlohmann::json &config_json, std::shared_ptr<NewQwen3MoeConfig> new_qwen3_moe_config);
+  Status ParseMoeConfig(const nlohmann::json &config_json, std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config);
+  Status ParseQuantConfig(const nlohmann::json &config_json, std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config,
+                          const std::string &yaml_weight_quant_method, const std::string &yaml_gptq_backend);
 };
 
 }  // namespace ksana_llm

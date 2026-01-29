@@ -17,7 +17,7 @@
 #include "models/mixtral/mixtral_weight_loader.h"
 #include "models/qwen/qwen_weight_loader.h"
 #include "models/qwen2_moe/new_qwen2_moe_weight_loader.h"
-#include "models/qwen3_moe/new_qwen3_moe_weight_loader.h"
+#include "models/qwen3_moe/qwen3_moe_weight_loader.h"
 
 namespace ksana_llm {
 
@@ -44,7 +44,7 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_QWEN3_MOE: {
-      model_weight_loader = std::make_shared<NewQwen3MoeWeightLoader>(model_config, env, context);
+      model_weight_loader = std::make_shared<Qwen3MoeWeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_MIXTRAL: {

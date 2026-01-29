@@ -2,24 +2,30 @@
 
 ==============================================================================*/
 
-#include "models/qwen3_moe/new_qwen3_moe_weight_loader.h"
+#include "models/qwen3_moe/qwen3_moe_weight_loader.h"
 
 #include "model_loader/model_loader_utils.h"
-#include "models/qwen3_moe/new_qwen3_moe_config.h"
+#include "models/qwen3_moe/qwen3_moe_config.h"
 
 namespace ksana_llm {
 
-NewQwen3MoeWeightLoader::NewQwen3MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
-                                                 std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
+Qwen3MoeWeightLoader::Qwen3MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
+                                           std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
     : BaseModelWeightLoader(model_config, env, context),
       common_weight_loader_(std::make_shared<CommonModelWeightLoader>(model_config, env, context)) {
   env->GetPipelineConfig(pipeline_config_);
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
   weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
+  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config);
+  if (qwen3_moe_config && qwen3_moe_config->is_quant && qwen3_moe_config->quant_config.method == QUANT_FP8_E4M3) {
+    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, qwen3_moe_config->quant_config);
+  } else {
+    weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
+  }
 }
 
-Status NewQwen3MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
+Status Qwen3MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
   std::vector<std::string> skip_list = {};
   std::vector<std::string> master_only_list = {"model.embed_tokens.weight"};
   std::vector<std::string> tail_only_list = {"lm_head.weight"};
@@ -67,16 +73,23 @@ Status NewQwen3MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weig
   return Status();
 }
 
-Status NewQwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
-                                                     const std::string& weight_prefix_name, int dev_rank) {
-  std::shared_ptr<NewQwen3MoeConfig> new_qwen3_moe_config = std::dynamic_pointer_cast<NewQwen3MoeConfig>(model_config_);
+Status Qwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::string, Tensor>& device_model_weights,
+                                                  const std::string& weight_prefix_name, int dev_rank) {
+  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config_);
+  size_t num_experts = qwen3_moe_config->moe_config.num_experts;
+  // call Fp8E4m3Method if quant method is fp8_e4m3
+  if (qwen3_moe_config->quant_config.method == QUANT_FP8_E4M3) {
+    return weight_method_->GetFp8E4m3Method()->process_experts_proj(device_model_weights, weight_prefix_name, dev_rank,
+                                                                    num_experts);
+  }
+
   // 合并gate_up
   {
     const std::string gate_up_proj_name = fmt::format("{}up_gate_proj.", weight_prefix_name);
     const std::vector<std::string> weight_suffixs = {"weight"};
     for (const std::string& weight_suffix : weight_suffixs) {
       std::vector<std::string> concat_names;
-      for (int expert_idx = 0; expert_idx < new_qwen3_moe_config->moe_config.num_experts; expert_idx++) {
+      for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
         concat_names.push_back(fmt::format("{}{}.up_proj.{}", weight_prefix_name, expert_idx, weight_suffix));
         concat_names.push_back(fmt::format("{}{}.gate_proj.{}", weight_prefix_name, expert_idx, weight_suffix));
       }
@@ -84,9 +97,9 @@ Status NewQwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::str
                                              dev_rank);
       // shape检查与调整
       const std::vector<size_t> old_shape = device_model_weights.at(gate_up_proj_name + weight_suffix).shape;
-      const std::vector<size_t> new_shape = {new_qwen3_moe_config->moe_config.num_experts,
-                                             2 * new_qwen3_moe_config->moe_config.moe_inter_size / tp_,
-                                             new_qwen3_moe_config->hidden_units};
+      const std::vector<size_t> new_shape = {qwen3_moe_config->moe_config.num_experts,
+                                             2 * qwen3_moe_config->moe_config.moe_inter_size / tp_,
+                                             qwen3_moe_config->hidden_units};
       KLLM_CHECK((old_shape[0] == (new_shape[0] * new_shape[1])) && (old_shape[1] == new_shape[2]));
       device_model_weights.at(gate_up_proj_name + weight_suffix).shape = new_shape;
     }
@@ -97,16 +110,15 @@ Status NewQwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::str
     const std::vector<std::string> weight_suffixs = {"weight"};
     for (const std::string& weight_suffix : weight_suffixs) {
       std::vector<std::string> concat_names;
-      for (int expert_idx = 0; expert_idx < new_qwen3_moe_config->moe_config.num_experts; expert_idx++) {
+      for (int expert_idx = 0; expert_idx < num_experts; expert_idx++) {
         concat_names.push_back(fmt::format("{}{}.down_proj.{}", weight_prefix_name, expert_idx, weight_suffix));
       }
       common_weight_loader_->AutoMergeWeight(concat_names, down_proj_name + weight_suffix, device_model_weights,
                                              dev_rank);
       // shape检查与调整
       const std::vector<size_t> old_shape = device_model_weights.at(down_proj_name + weight_suffix).shape;
-      const std::vector<size_t> new_shape = {new_qwen3_moe_config->moe_config.num_experts,
-                                             new_qwen3_moe_config->hidden_units,
-                                             new_qwen3_moe_config->moe_config.moe_inter_size / tp_};
+      const std::vector<size_t> new_shape = {qwen3_moe_config->moe_config.num_experts, qwen3_moe_config->hidden_units,
+                                             qwen3_moe_config->moe_config.moe_inter_size / tp_};
       KLLM_CHECK((old_shape[0] == (new_shape[0] * new_shape[1])) && (old_shape[1] == new_shape[2]));
       device_model_weights.at(down_proj_name + weight_suffix).shape = new_shape;
     }
@@ -114,41 +126,57 @@ Status NewQwen3MoeWeightLoader::process_experts_proj(std::unordered_map<std::str
   return Status();
 }
 
-Status NewQwen3MoeWeightLoader::PreProcessModelWeights(
-    const std::unordered_map<std::string, Tensor>& host_model_weights) {
+Status Qwen3MoeWeightLoader::PreProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights) {
+  std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config = std::dynamic_pointer_cast<Qwen3MoeConfig>(model_config_);
+
 #define REGISTER_COMMON(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetCommonMethod().get(), \
                                                         &CommonMethod::key##_##weight_name)
-#define REGISTER_CUSTOM(key, weight_name) \
-  weight_method_->GetRegistry()[#key][#weight_name].Add(this, &NewQwen3MoeWeightLoader::key##_##weight_name)
 
-  // Register common weight processing methods
-  REGISTER_COMMON(load, attn_q_k_v_proj);
-  REGISTER_COMMON(load, attn_o_proj);
+#define REGISTER_FP8E4M3(key, weight_name)                                                        \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetFp8E4m3Method().get(), \
+                                                        &Fp8E4m3Method::key##_##weight_name)
+
+#define REGISTER_CUSTOM(key, weight_name) \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(this, &Qwen3MoeWeightLoader::key##_##weight_name)
+
+  if (qwen3_moe_config->quant_config.method == QUANT_FP8_E4M3) {
+    REGISTER_FP8E4M3(load, attn_q_k_v_proj);
+    REGISTER_FP8E4M3(load, attn_o_proj);
+    REGISTER_FP8E4M3(load, mlp_gate_up_proj);
+    REGISTER_FP8E4M3(load, mlp_down_proj);
+
+    REGISTER_FP8E4M3(process, attn_qkv_proj);
+    REGISTER_FP8E4M3(process, attn_o_proj);
+  } else {
+    REGISTER_COMMON(load, attn_q_k_v_proj);
+    REGISTER_COMMON(load, attn_o_proj);
+    REGISTER_COMMON(load, mlp_gate_up_proj);
+    REGISTER_COMMON(load, mlp_down_proj);
+
+    REGISTER_COMMON(process, attn_qkv_proj);
+    REGISTER_COMMON(process, attn_o_proj);
+  }
+
   REGISTER_COMMON(load, attn_norm);
-  REGISTER_COMMON(load, experts_gate);
-  REGISTER_COMMON(load, mlp_gate_up_proj);
-  REGISTER_COMMON(load, mlp_down_proj);
   REGISTER_COMMON(load, norm);
   REGISTER_COMMON(load, embed_tokens);
   REGISTER_COMMON(load, lm_head);
+  REGISTER_COMMON(load, experts_gate);
 
-  REGISTER_COMMON(process, attn_qkv_proj);
-  REGISTER_COMMON(process, attn_o_proj);
-  REGISTER_COMMON(process, experts_gate);
   REGISTER_COMMON(process, lm_head);
-
   REGISTER_CUSTOM(process, experts_proj);
+  REGISTER_COMMON(process, experts_gate);
 
 #undef REGISTER_COMMON
 #undef REGISTER_CUSTOM
   return Status();
 }
 
-Status NewQwen3MoeWeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
-                                                    int dev_rank,
-                                                    std::unordered_map<std::string, Tensor>& device_model_weights,
-                                                    std::unordered_map<std::string, Tensor>& left_host_weights) {
+Status Qwen3MoeWeightLoader::ProcessModelWeights(const std::unordered_map<std::string, Tensor>& host_model_weights,
+                                                 int dev_rank,
+                                                 std::unordered_map<std::string, Tensor>& device_model_weights,
+                                                 std::unordered_map<std::string, Tensor>& left_host_weights) {
   auto registry = weight_method_->GetRegistry()["load"];
 
   for (auto& [host_weight_name, host_weight_tensor] : host_model_weights) {
@@ -207,8 +235,8 @@ Status NewQwen3MoeWeightLoader::ProcessModelWeights(const std::unordered_map<std
   return Status();
 }
 
-Status NewQwen3MoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
-                                                        int dev_rank) {
+Status Qwen3MoeWeightLoader::PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
+                                                     int dev_rank) {
   auto registry = weight_method_->GetRegistry()["process"];
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; layer_idx++) {

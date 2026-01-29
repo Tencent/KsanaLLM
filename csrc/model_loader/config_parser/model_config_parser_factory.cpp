@@ -12,7 +12,7 @@
 #include "models/mixtral/mixtral_config_parser.h"
 #include "models/qwen/qwen_config_parser.h"
 #include "models/qwen2_moe/new_qwen2_moe_config_parser.h"
-#include "models/qwen3_moe/new_qwen3_moe_config_parser.h"
+#include "models/qwen3_moe/qwen3_moe_config_parser.h"
 #include "utils/string_utils.h"
 
 namespace ksana_llm {
@@ -37,7 +37,7 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
       break;
     }
     case ModelArchitecture::ARCH_QWEN3_MOE: {
-      model_config_parser = std::make_shared<NewQwen3MoeConfigParser>();
+      model_config_parser = std::make_shared<Qwen3MoeConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_MIXTRAL: {
