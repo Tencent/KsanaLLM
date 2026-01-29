@@ -33,3 +33,5 @@ endif()
 
 cpp_test(generation_controller_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/generation_controller_test.cpp DEPS ${MODELS_TEST_DEPS} ipc LIBS ${MODELS_TEST_LIBS})
 
+cpp_test(schedule_output_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/schedule_output_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+

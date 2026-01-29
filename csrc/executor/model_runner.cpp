@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "executor/executor_block_manager.h"
 #include "executor/layer_progress_tracker.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
 #include "utils/waiter.h"
@@ -44,6 +45,10 @@ void ModelRunner::SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_
 void ModelRunner::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager) {
   block_allocator_manager_ = block_allocator_manager;
   executor_runtime_->SetBlockAllocatorManager(block_allocator_manager_);
+}
+
+void ModelRunner::SetExecutorBlockManager(std::shared_ptr<ExecutorBlockManager> executor_block_manager) {
+  executor_block_manager_ = executor_block_manager;
 }
 
 void ModelRunner::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool) {
@@ -113,6 +118,23 @@ Status ModelRunner::HandlePreprocess() {
     if (!schedule_output) {
       KLLM_LOG_INFO << "HandlePreprocess stopped.";
       break;
+    }
+
+    if (executor_block_manager_ != nullptr) {
+      Status status = executor_block_manager_->SwapoutRequestMemoryBlockAsync(schedule_output->swapout_req_block_ids);
+      if (!status.OK()) {
+        KLLM_LOG_ERROR << "HandlePreprocess swapout request failed: " << status.ToString()
+                       << ", schedule_id=" << schedule_output->schedule_id;
+        _exit(EXIT_FAILURE);
+      }
+      executor_block_manager_->WaitSwapoutRequestMemoryBlock(schedule_output->merged_swapout_req_ids);
+      status = executor_block_manager_->SwapinRequestMemoryBlockAsync(schedule_output->swapin_req_block_ids);
+      if (!status.OK()) {
+        KLLM_LOG_ERROR << "HandlePreprocess swapin request failed: " << status.ToString()
+                       << ", schedule_id=" << schedule_output->schedule_id;
+        _exit(EXIT_FAILURE);
+      }
+      executor_block_manager_->WaitSwapinRequestMemoryBlock(schedule_output->merged_swapin_req_ids);
     }
 
     executor_runtime_->UpdateCachedRequests(schedule_output);

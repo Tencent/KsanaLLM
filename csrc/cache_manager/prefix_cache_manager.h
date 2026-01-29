@@ -138,9 +138,11 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // Swap out/in specific request async.
   Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
-                             std::vector<int>& swapped_memory_block_ids) override;
+                             std::vector<int>& swapped_memory_block_ids,
+                             std::vector<std::vector<int>>& host_block_ids) override;
   Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<std::vector<int>>& req_block_ids,
-                            std::vector<int>& swapped_memory_block_ids) override;
+                            std::vector<int>& swapped_memory_block_ids,
+                            std::vector<std::vector<int>>& host_block_ids) override;
 
   // Waiting until at lease on swap out/in task done, return the pending task number.
   Status WaitSwapoutRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) override;
@@ -163,14 +165,6 @@ class PrefixCacheManager : public CacheManagerInterface,
   // Free at least block_num cached blocks that could resued, reserve some blocks if needed.
   bool FreeCachedBlocks(size_t block_num, size_t& free_block_num,
                         const std::vector<PrefixCachedBlock*>& reserved_blocks = {});
-
-  // Swap out/in memory blocks referenced by req_id.
-  Status SwapoutRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) override;
-  Status SwapinRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) override;
-
-  // Wait until all memory block swappness referenced by req_ids finished.
-  Status WaitSwapoutRequestMemoryBlock(const std::vector<int64_t>& req_ids) override;
-  Status WaitSwapinRequestMemoryBlock(const std::vector<int64_t>& req_ids) override;
 
   bool IsPrefixCachingEnabled() override;
 

@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <memory>
+#include <utility>
 
 #include "base_strategy.h"
 #include "batch_scheduler/state/scheduler_tick_tok.h"
@@ -957,16 +958,21 @@ void ContinuousBatchingStrategy::SyncSwapoutRequest(std::shared_ptr<InferRequest
   size_t free_block_num = 0;
   size_t swapped_block_num = 0;
   std::vector<int> swapout_memory_blocks;
+  std::vector<std::vector<int>> swapout_host_block_ids;
   Status status =
-      cache_manager_->SwapoutRequestAsync(req->req_id, swapped_block_num, free_block_num, swapout_memory_blocks);
+      cache_manager_->SwapoutRequestAsync(req->req_id, swapped_block_num, free_block_num, swapout_memory_blocks,
+                                          swapout_host_block_ids);
   if (status.OK()) {
     batch_state_->swapout_pending_requests[req->req_id] = req;
 
     // Record swapout operation.
-    if (req->attn_dp_group_id == batch_state_->schedule_output->swapout_req_block_ids.size()) {
-      batch_state_->schedule_output->swapout_req_block_ids.push_back(std::unordered_map<int64_t, std::vector<int>>());
+    if (batch_state_->schedule_output->swapout_req_block_ids.empty()) {
+      batch_state_->schedule_output->swapout_req_block_ids.emplace_back(
+          std::unordered_map<int64_t, SwapReqBlockInfo>());
     }
-    batch_state_->schedule_output->swapout_req_block_ids[req->attn_dp_group_id][req->req_id] = swapout_memory_blocks;
+    auto& swapout_info = batch_state_->schedule_output->swapout_req_block_ids[0][req->req_id];
+    swapout_info.dev_block_ids = std::move(swapout_memory_blocks);
+    swapout_info.host_block_ids = std::move(swapout_host_block_ids);
 
     // Mark that structured generator needs to be recreated after swapin
     // because the generator state is not preserved during swap
@@ -975,7 +981,7 @@ void ContinuousBatchingStrategy::SyncSwapoutRequest(std::shared_ptr<InferRequest
       KLLM_LOG_DEBUG << "Marked req_id=" << req->req_id << " to recreate structured generator after swapin";
     }
   } else {
-    KLLM_LOG_ERROR << "SyncSwapoutRequest error, recompute req_id=" << req->req_id;
+    KLLM_LOG_ERROR << "SyncSwapoutRequest error, recompute req_id=" << req->req_id << ", msg=" << status.GetMessage();
     SyncRecomputeRequest(req);
   }
 }
@@ -1064,18 +1070,21 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
 
     if (swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       std::vector<int> swapin_memory_blocks;
+      std::vector<std::vector<int>> swapin_host_block_ids;
       status = cache_manager_->SwapinRequestAsync(req->req_id, swapin_needed_block_num, req->kv_cache_blocks,
-                                                  swapin_memory_blocks);
+                                                  swapin_memory_blocks, swapin_host_block_ids);
       if (status.OK()) {
         batch_state_->swapin_pending_requests[req->req_id] = req;
         it = batch_state_->swapped_queue.erase(it);
         KLLM_LOG_INFO << "Start async swapin req_id=" << req->req_id;
         // Record swapin operation.
-        if (req->attn_dp_group_id == batch_state_->schedule_output->swapin_req_block_ids.size()) {
-          batch_state_->schedule_output->swapin_req_block_ids.push_back(
-              std::unordered_map<int64_t, std::vector<int>>());
+        if (batch_state_->schedule_output->swapin_req_block_ids.empty()) {
+          batch_state_->schedule_output->swapin_req_block_ids.emplace_back(
+              std::unordered_map<int64_t, SwapReqBlockInfo>());
         }
-        batch_state_->schedule_output->swapin_req_block_ids[req->attn_dp_group_id][req->req_id] = swapin_memory_blocks;
+        auto& swapin_info = batch_state_->schedule_output->swapin_req_block_ids[0][req->req_id];
+        swapin_info.dev_block_ids = std::move(swapin_memory_blocks);
+        swapin_info.host_block_ids = std::move(swapin_host_block_ids);
         continue;
       }
 
@@ -1121,7 +1130,10 @@ Status ContinuousBatchingStrategy::MergePendingSwapinRequests(bool blocking, boo
       }
 
       // Record merged swapin request.
-      batch_state_->merged_swapin_req_ids.push_back(req->req_id);
+      if (batch_state_->schedule_output->merged_swapin_req_ids.empty()) {
+        batch_state_->schedule_output->merged_swapin_req_ids.emplace_back();
+      }
+      batch_state_->schedule_output->merged_swapin_req_ids[0].push_back(req->req_id);
 
       KLLM_LOG_INFO << "Swapin finished. req_id=" << req->req_id;
 
@@ -1165,7 +1177,10 @@ Status ContinuousBatchingStrategy::MergePendingSwapoutRequests(bool blocking, bo
       }
 
       // Record merged swapout request.
-      batch_state_->merged_swapout_req_ids.push_back(req->req_id);
+      if (batch_state_->schedule_output->merged_swapout_req_ids.empty()) {
+        batch_state_->schedule_output->merged_swapout_req_ids.emplace_back();
+      }
+      batch_state_->schedule_output->merged_swapout_req_ids[0].push_back(req->req_id);
 
       batch_state_->swapped_queue[req->req_id] = req;
       batch_state_->swapout_pending_requests.erase(it);

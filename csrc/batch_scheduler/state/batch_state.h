@@ -164,9 +164,6 @@ struct BatchState {
   std::unordered_map<int64_t, std::shared_ptr<InferRequest>> async_recomputed_reqs;
   std::unordered_map<int64_t, std::shared_ptr<InferRequest>> async_swapout_reqs;
 
-  std::vector<int64_t> merged_swapout_req_ids;
-  std::vector<int64_t> merged_swapin_req_ids;
-
   // The swapped queue, sorted map.
   std::map<int, std::shared_ptr<InferRequest>> swapped_queue;
 

@@ -16,6 +16,8 @@
 
 namespace ksana_llm {
 
+class ExecutorBlockManager;
+
 // Used to execute really inference calculation on the device.
 class ModelRunner {
  public:
@@ -26,6 +28,7 @@ class ModelRunner {
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
+  void SetExecutorBlockManager(std::shared_ptr<ExecutorBlockManager> executor_block_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
   void SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> sampling_output_pool);
 
@@ -54,6 +57,7 @@ class ModelRunner {
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
   std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+  std::shared_ptr<ExecutorBlockManager> executor_block_manager_ = nullptr;
 
   // The really executor runtime.
   std::shared_ptr<ExecutorRuntime> executor_runtime_ = nullptr;

@@ -9,13 +9,13 @@
 #include <utility>
 
 #include "runtime/request_state.h"
+#include "test.h"
 #include "utils/logger.h"
 #include "utils/memory_allocator.h"
 #include "utils/memory_utils.h"
 #include "utils/singleton.h"
 #include "utils/status.h"
 #include "utils/string_utils.h"
-#include "test.h"
 
 #include "cache_manager/prefix_cache_manager_test_helper.h"
 
@@ -170,7 +170,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t swapped_block_num = 0;
   size_t free_block_num = 0;
   std::vector<int> swapped_memory_block_ids;
-  status = cache_manager->SwapoutRequestAsync(req_id, swapped_block_num, free_block_num, swapped_memory_block_ids);
+  std::vector<std::vector<int>> host_block_ids;
+  status = cache_manager->SwapoutRequestAsync(req_id, swapped_block_num, free_block_num, swapped_memory_block_ids,
+                                              host_block_ids);
   EXPECT_TRUE(status.OK());
 
   // Check swapped and free block num.
@@ -230,7 +232,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   // Start to swapin.
   size_t swapin_block_num;
   std::vector<int> swapped_in_memory_block_ids;
-  status = cache_manager->SwapinRequestAsync(req_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids);
+  std::vector<std::vector<int>> swapin_host_block_ids;
+  status = cache_manager->SwapinRequestAsync(req_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids,
+                                             swapin_host_block_ids);
   EXPECT_TRUE(status.OK());
 
   // check swapin block num.
@@ -418,8 +422,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t swapped_block_num_2 = 0;
   size_t free_block_num_2 = 0;
   std::vector<int> swapped_memory_block_ids_2;
-  status =
-      cache_manager->SwapoutRequestAsync(req_id_2, swapped_block_num_2, free_block_num_2, swapped_memory_block_ids_2);
+  std::vector<std::vector<int>> host_block_ids_2;
+  status = cache_manager->SwapoutRequestAsync(req_id_2, swapped_block_num_2, free_block_num_2,
+                                              swapped_memory_block_ids_2, host_block_ids_2);
   EXPECT_TRUE(status.OK());
 
   // Swap out req 3.
@@ -433,8 +438,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t swapped_block_num_3 = 0;
   size_t free_block_num_3 = 0;
   std::vector<int> swapped_memory_block_ids_3;
-  status =
-      cache_manager->SwapoutRequestAsync(req_id_3, swapped_block_num_3, free_block_num_3, swapped_memory_block_ids_3);
+  std::vector<std::vector<int>> host_block_ids_3;
+  status = cache_manager->SwapoutRequestAsync(req_id_3, swapped_block_num_3, free_block_num_3,
+                                              swapped_memory_block_ids_3, host_block_ids_3);
   EXPECT_TRUE(status.OK());
 
   // 5 used, (2 shared) + (1 mergee) + 2 * (1 unique) = 5, the 1 unmatched was free when swapped out.
@@ -487,8 +493,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   size_t swapin_block_num_2;
   std::vector<int> swapped_in_memory_block_ids_2;
-  status =
-      cache_manager->SwapinRequestAsync(req_id_2, swapin_block_num_2, req_block_ids_2, swapped_in_memory_block_ids_2);
+  std::vector<std::vector<int>> swapin_host_block_ids_2;
+  status = cache_manager->SwapinRequestAsync(req_id_2, swapin_block_num_2, req_block_ids_2,
+                                             swapped_in_memory_block_ids_2, swapin_host_block_ids_2);
   EXPECT_TRUE(status.OK());
 
   // Wait req 2 swapped in.
@@ -631,7 +638,9 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
   size_t swapped_block_num = 0;
   size_t free_block_num = 0;
   std::vector<int> swapped_memory_block_ids;
-  status = cache_manager->SwapoutRequestAsync(req_id, swapped_block_num, free_block_num, swapped_memory_block_ids);
+  std::vector<std::vector<int>> host_block_ids;
+  status = cache_manager->SwapoutRequestAsync(req_id, swapped_block_num, free_block_num, swapped_memory_block_ids,
+                                              host_block_ids);
   EXPECT_TRUE(status.OK());
 
   // req 1 |prefix cache tokens|prefix_last_token|delete_token|flexible_cache_toeken|
@@ -684,12 +693,16 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   size_t swapped_block_num = 0;
   size_t free_block_num = 0;
   std::vector<int> swapped_memory_block_ids;
-  status = cache_manager->SwapoutRequestAsync(invalid_id, swapped_block_num, free_block_num, swapped_memory_block_ids);
+  std::vector<std::vector<int>> host_block_ids;
+  status = cache_manager->SwapoutRequestAsync(invalid_id, swapped_block_num, free_block_num, swapped_memory_block_ids,
+                                              host_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   size_t swapin_block_num;
   std::vector<int> swapped_in_memory_block_ids;
-  status = cache_manager->SwapinRequestAsync(invalid_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids);
+  std::vector<std::vector<int>> swapin_host_block_ids;
+  status = cache_manager->SwapinRequestAsync(invalid_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids,
+                                             swapin_host_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   status = cache_manager->MergeSwapinRequest(invalid_id, req_block_ids);

@@ -760,7 +760,7 @@ Status IpcFuncWrapper::BatchSwap(int executor_id, bool is_swapin, const std::vec
 
   // Cleanup and return result
   completion_callable->UnregisterWaiter(op_id);
-  KLLM_LOG_INFO << "BatchSwap finished. op_id=" << op_id;
+  KLLM_LOG_SCHEDULER << "BatchSwap finished. op_id=" << op_id << ", executor_id=" << executor_id;
   return waiter->status;
 }
 

@@ -28,6 +28,11 @@ add_library(executor STATIC ${executor_SRCS})
 add_dependencies(executor layer_progress_tracker)
 target_link_libraries(executor PUBLIC layer_progress_tracker)
 
+# executor block manager test
+cpp_test(executor_block_manager_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/executor_block_manager_test.cpp
+  DEPS executor cache_manager utils)
+
 # for test
 # file(GLOB_RECURSE executor_test_SRCS
 #   ${PROJECT_SOURCE_DIR}/csrc/executor/*test.cpp)

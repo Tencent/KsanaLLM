@@ -206,7 +206,8 @@ Status DirectCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_i
 }
 
 Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
-                                               std::vector<int>& swapped_memory_block_ids) {
+                                               std::vector<int>& swapped_memory_block_ids,
+                                               std::vector<std::vector<int>>& host_block_ids) {
   {
     if (!swapin_task_queue_.empty() || !swapin_cached_block_buffer_.empty() || !finish_swapin_request_.empty()) {
       return Status(RET_RUNTIME_FAILED, FormatStr("Cannot swapout req %d, some swapin jobs is in progress.", req_id));
@@ -239,11 +240,14 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
                             block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
+  host_block_ids.clear();
+  host_block_ids.reserve(dev_swapout_blocks.size());
   std::vector<DirectCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     DirectCachedBlock* cached_block = CreateEmptyCachedBlock();
     block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, cached_block->memory_block_ids);
     host_swapout_blocks.push_back(cached_block);
+    host_block_ids.push_back(cached_block->memory_block_ids);
 
     // Append new cached block to buffer list.
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
@@ -257,7 +261,8 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 
 Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
                                               std::vector<std::vector<int>>& req_block_ids,
-                                              std::vector<int>& swapped_memory_block_ids) {
+                                              std::vector<int>& swapped_memory_block_ids,
+                                              std::vector<std::vector<int>>& host_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Swap in req %d error, some swapout jobs is in progress.", req_id));
   }
@@ -269,9 +274,12 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
                   FormatStr("Error in SwapinRequestAsync for req id %d error, is not exist.", req_id));
   }
 
+  host_block_ids.clear();
+  host_block_ids.reserve(it->second->cached_blocks.size());
   std::vector<DirectCachedBlock*> swapin_host_blocks;
   for (DirectCachedBlock* cb : it->second->cached_blocks) {
     swapin_host_blocks.push_back(cb);
+    host_block_ids.push_back(cb->memory_block_ids);
   }
 
   // Allocate block for next step.
@@ -376,24 +384,6 @@ void DirectCacheManager::DestroySwappedRequest(int64_t req_id) {
   }
 
   cached_requests_.erase(it);
-}
-
-Status DirectCacheManager::SwapoutRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
-  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::SwapoutRequestMemoryBlockAsync(req_id,
-                                                                                                  memory_block_ids);
-}
-
-Status DirectCacheManager::SwapinRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
-  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::SwapinRequestMemoryBlockAsync(req_id,
-                                                                                                 memory_block_ids);
-}
-
-Status DirectCacheManager::WaitSwapoutRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::WaitSwapoutRequestMemoryBlock(req_ids);
-}
-
-Status DirectCacheManager::WaitSwapinRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::WaitSwapinRequestMemoryBlock(req_ids);
 }
 
 bool DirectCacheManager::IsPrefixCachingEnabled() {

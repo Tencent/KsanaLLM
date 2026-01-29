@@ -435,107 +435,6 @@ class BaseCacheManager {
     return Status();
   }
 
-  // Swap out/in memory blocks referenced by req_id.
-  Status SwapoutRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
-    RequestMemoryBlockSwappinessTask req_memory_block_swappiness;
-
-    req_memory_block_swappiness.device_memory_blocks = memory_block_ids;
-    for (size_t i = 0; i < memory_block_ids.size(); ++i) {
-      std::vector<int> host_block_ids;
-      Status status =
-          block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, host_block_ids);
-      if (!status.OK()) {
-        return status;
-      }
-
-      req_memory_block_swappiness.host_memory_blocks.push_back(host_block_ids);
-    }
-    request_memory_block_swap_task_[req_id] = req_memory_block_swappiness;
-
-    request_memory_block_swap_result_[req_id] = threadpool_->Submit([=] {
-      for (size_t i = 0; i < memory_block_ids.size(); ++i) {
-        int dev_block_id = memory_block_ids[i];
-        for (size_t j = 0; j < block_device_num_; ++j) {
-          block_allocator_group_->SwapOut(j, req_memory_block_swappiness.host_memory_blocks[i][j], dev_block_id);
-        }
-      }
-    });
-
-    return Status();
-  }
-
-  Status SwapinRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
-    auto it = request_memory_block_swap_task_.find(req_id);
-    if (it == request_memory_block_swap_task_.end()) {
-      return Status(RET_RUNTIME_FAILED, FormatStr("SwapinRequestMemoryBlockAsync req_id %d not found.", req_id));
-    }
-
-    auto it2 = request_memory_block_swap_result_.find(req_id);
-    if (it2 != request_memory_block_swap_result_.end()) {
-      return Status(RET_RUNTIME_FAILED,
-                    FormatStr("SwapinRequestMemoryBlockAsync Swapin req %d fail, please merge swapout first.", req_id));
-    }
-
-    RequestMemoryBlockSwappinessTask& req_memory_block_swappiness = it->second;
-    req_memory_block_swappiness.device_memory_blocks = memory_block_ids;
-
-    request_memory_block_swap_result_[req_id] = threadpool_->Submit([=] {
-      for (size_t i = 0; i < memory_block_ids.size(); ++i) {
-        for (size_t j = 0; j < block_device_num_; ++j) {
-          block_allocator_group_->SwapIn(j, req_memory_block_swappiness.device_memory_blocks[j],
-                                         req_memory_block_swappiness.host_memory_blocks[i][j]);
-          block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(
-              {req_memory_block_swappiness.host_memory_blocks[i][j]});
-        }
-      }
-    });
-
-    return Status();
-  }
-
-  // Wait until all memory block swappness referenced by req_ids finished.
-  Status WaitSwappinessRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-    for (int64_t req_id : req_ids) {
-      auto it = request_memory_block_swap_result_.find(req_id);
-      if (it == request_memory_block_swap_result_.end()) {
-        KLLM_LOG_WARNING << "Wait swapout request " << req_id << " not found.";
-        continue;
-      }
-
-      try {
-        it->second.get();
-      } catch (const std::exception& e) {
-        KLLM_LOG_FATAL << "Exception in swapout, info: " << e.what();
-      }
-    }
-
-    return Status();
-  }
-
-  // Wait until all memory block swappness referenced by req_ids finished.
-  // The task will be removed after wait() finished.
-  Status WaitSwapoutRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-    Status status = WaitSwappinessRequestMemoryBlock(req_ids);
-    for (int64_t req_id : req_ids) {
-      // Keep request_memory_block_swap_task_ for following swapin.
-      request_memory_block_swap_result_.erase(req_id);
-    }
-
-    return Status();
-  }
-
-  // Wait until all memory block swappness referenced by req_ids finished.
-  // The task will be removed after wait() finished.
-  Status WaitSwapinRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-    Status status = WaitSwappinessRequestMemoryBlock(req_ids);
-    for (int64_t req_id : req_ids) {
-      request_memory_block_swap_task_.erase(req_id);
-      request_memory_block_swap_result_.erase(req_id);
-    }
-
-    return Status();
-  }
-
   bool IsPrefixCachingEnabled() { return cache_manager_config_.enable_prefix_caching; }
 
  protected:
@@ -568,10 +467,6 @@ class BaseCacheManager {
   // The key is request id.
   std::unordered_map<int64_t, std::vector<CachedBlockType*>> swapout_cached_block_buffer_;
   std::unordered_map<int64_t, std::vector<CachedBlockType*>> swapin_cached_block_buffer_;
-
-  // The future result of memory swap.
-  std::unordered_map<int64_t, RequestMemoryBlockSwappinessTask> request_memory_block_swap_task_;
-  std::unordered_map<int64_t, std::future<void>> request_memory_block_swap_result_;
 };
 
 }  // namespace ksana_llm

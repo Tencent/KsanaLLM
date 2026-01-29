@@ -197,7 +197,7 @@ void BlockAllocatorGroup::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_
 Status BlockAllocatorGroup::BatchSwapViaIpc(int index, bool is_swapin, const std::vector<int>& device_block_ids,
                                             const std::vector<int>& host_block_ids) {
   int executor_id = block_allocator_group_config_.devices[index];
-  KLLM_LOG_INFO << "BatchSwapViaIpc, index:" << index << ", is_swapin:" << is_swapin
+  KLLM_LOG_SCHEDULER << "BatchSwapViaIpc, index:" << index << ", is_swapin:" << is_swapin
                 << ", device_block_ids:" << device_block_ids << ", host_block_ids:" << host_block_ids;
   if (!ipc_func_wrapper_) {
     return Status(RET_RUNTIME_FAILED, "BatchSwapViaIpc error, IPC not configured.");

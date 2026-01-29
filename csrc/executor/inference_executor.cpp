@@ -142,7 +142,16 @@ Status InferenceExecutor::Initialize() {
   std::shared_ptr<MemoryAllocatorInterface> memory_allocator = std::make_shared<MemoryAllocator>();
   block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
   int dp_group_id = context_->device->GetDeviceId() / context_->global->GetAttentionTensorParallelSize();
+  int device_idx_in_dp_group = context_->device->GetDeviceId() % context_->global->GetAttentionTensorParallelSize();
   ipc_func_wrapper_->SetBlockAllocatorManager(block_allocator_manager_, dp_group_id);
+
+  if (context_->global->IsDistributedWorker()) {
+    CacheManagerConfig cache_manager_config;
+    STATUS_CHECK_RETURN(env_->GetCacheManagerConfig(cache_manager_config));
+    executor_block_manager_ = std::make_shared<ExecutorBlockManager>(
+        dp_group_id, device_idx_in_dp_group, block_allocator_manager_, cache_manager_config.swap_threadpool_size);
+    model_runner_->SetExecutorBlockManager(executor_block_manager_);
+  }
 
 #ifdef ENABLE_CUDA
   // Set BlockAllocatorManager to NcclExecutorHandler for pointer resolution

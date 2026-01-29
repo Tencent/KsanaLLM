@@ -10,6 +10,7 @@
 #include "configure/environment.h"
 #include "distributed/distributed_control_coordinator.h"
 #include "distributed/distributed_data_coordinator.h"
+#include "executor/executor_block_manager.h"
 #include "executor/model_runner.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/hidden_unit_buffer_pool.h"
@@ -71,6 +72,7 @@ class InferenceExecutor {
 
   // The block allocator manager, used to manage device memory and kv block.
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
+  std::shared_ptr<ExecutorBlockManager> executor_block_manager_ = nullptr;
 
   // The executor runtime object.
   std::shared_ptr<ExecutorRuntime> executor_runtime_ = nullptr;

@@ -827,7 +827,8 @@ Status PrefixCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_i
 }
 
 Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
-                                               std::vector<int>& swapped_memory_block_ids) {
+                                               std::vector<int>& swapped_memory_block_ids,
+                                               std::vector<std::vector<int>>& host_block_ids) {
   if (!swapin_task_queue_.empty() || !swapin_cached_block_buffer_.empty() || !finish_swapin_request_.empty()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Cannot swapout req %d, some swapin jobs is in progress.", req_id));
   }
@@ -903,11 +904,14 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
     }
   }
 
+  host_block_ids.clear();
+  host_block_ids.reserve(dev_swapout_blocks.size());
   std::vector<PrefixCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     PrefixCachedBlock* cached_block = CreateEmptyCachedBlock();
     block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, cached_block->memory_block_ids);
     host_swapout_blocks.push_back(cached_block);
+    host_block_ids.push_back(cached_block->memory_block_ids);
 
     // Append new cached block to buffer list.
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
@@ -921,7 +925,8 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 
 Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
                                               std::vector<std::vector<int>>& req_block_ids,
-                                              std::vector<int>& swapped_memory_block_ids) {
+                                              std::vector<int>& swapped_memory_block_ids,
+                                              std::vector<std::vector<int>>& host_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
     return Status(RET_RUNTIME_FAILED,
                   FormatStr("Swap in req %d error, some swapout jobs is in progress. swapout_task_queue_=%d, "
@@ -935,11 +940,14 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     return Status(RET_RUNTIME_FAILED, FormatStr("Swap in req %d error, req is not exist.", req_id));
   }
 
+  host_block_ids.clear();
+  host_block_ids.reserve(it->second->cached_blocks.size());
   std::vector<PrefixCachedBlock*> swapin_host_blocks;
   for (PrefixCachedBlock* cb : it->second->cached_blocks) {
     // Swapin block only if location is host.
     if (!cb->is_device_location) {
       swapin_host_blocks.push_back(cb);
+      host_block_ids.push_back(cb->memory_block_ids);
     }
   }
 
@@ -1088,24 +1096,6 @@ void PrefixCacheManager::DestroySwappedRequest(int64_t req_id) {
   }
 
   cached_requests_.erase(it);
-}
-
-Status PrefixCacheManager::SwapoutRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
-  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::SwapoutRequestMemoryBlockAsync(req_id,
-                                                                                                  memory_block_ids);
-}
-
-Status PrefixCacheManager::SwapinRequestMemoryBlockAsync(int64_t req_id, const std::vector<int>& memory_block_ids) {
-  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::SwapinRequestMemoryBlockAsync(req_id,
-                                                                                                 memory_block_ids);
-}
-
-Status PrefixCacheManager::WaitSwapoutRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::WaitSwapoutRequestMemoryBlock(req_ids);
-}
-
-Status PrefixCacheManager::WaitSwapinRequestMemoryBlock(const std::vector<int64_t>& req_ids) {
-  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::WaitSwapinRequestMemoryBlock(req_ids);
 }
 
 bool PrefixCacheManager::IsPrefixCachingEnabled() {

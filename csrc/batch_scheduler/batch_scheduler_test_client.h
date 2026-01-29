@@ -135,6 +135,8 @@ class ParallelTester {
    public:
     virtual void CheckRequestsBeforeAStep(const std::vector<std::shared_ptr<InferRequest>>& reqs) {}
 
+    virtual void CheckScheduleResult(const std::shared_ptr<ScheduleResult>& schedule_result) {}
+
     virtual void CheckRequestsAfterExecution(const std::vector<RequestInfo>& reqs) {}
 
    public:
@@ -202,6 +204,60 @@ class ParallelTester {
     std::unordered_map<int, int> req_split_step_;
     size_t split_fuse_token_num_;
     size_t prefix_token_num_;
+  };
+
+  class SwapCheckHook : public ExeHookInterface {
+   public:
+    explicit SwapCheckHook(bool expect_swap) : expect_swap_(expect_swap) {}
+    ~SwapCheckHook() {
+      if (expect_swap_) {
+        // all swapout and swapin requests are merged and same number
+        EXPECT_GT(swapout_req_num_, 0);
+        EXPECT_EQ(swapout_req_num_, swapin_req_num_);
+        EXPECT_EQ(swapout_req_num_, merged_swapout_req_num_);
+        EXPECT_EQ(swapout_req_num_, merged_swapin_req_num_);
+      } else {
+        EXPECT_EQ(swapout_req_num_, 0);
+        EXPECT_EQ(swapin_req_num_, 0);
+        EXPECT_EQ(merged_swapout_req_num_, 0);
+        EXPECT_EQ(merged_swapin_req_num_, 0);
+      }
+    }
+
+    void CheckScheduleResult(const std::shared_ptr<ScheduleResult>& schedule_result) override {
+      if (!schedule_result || !schedule_result->schedule_output) {
+        return;
+      }
+      const auto& schedule_output = schedule_result->schedule_output;
+      merged_swapout_req_num_ += CountMergedReqs(schedule_output->merged_swapout_req_ids);
+      merged_swapin_req_num_ += CountMergedReqs(schedule_output->merged_swapin_req_ids);
+      swapout_req_num_ += CountSwapReqs(schedule_output->swapout_req_block_ids);
+      swapin_req_num_ += CountSwapReqs(schedule_output->swapin_req_block_ids);
+    }
+
+   private:
+    static size_t CountMergedReqs(const std::vector<std::vector<int64_t>>& merged_req_ids) {
+      size_t total = 0;
+      for (const auto& ids : merged_req_ids) {
+        total += ids.size();
+      }
+      return total;
+    }
+
+    static size_t CountSwapReqs(const std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>>& swap_req_block_ids) {
+      size_t total = 0;
+      for (const auto& req_map : swap_req_block_ids) {
+        total += req_map.size();
+      }
+      return total;
+    }
+
+   private:
+    const bool expect_swap_;
+    size_t merged_swapout_req_num_ = 0;
+    size_t merged_swapin_req_num_ = 0;
+    size_t swapout_req_num_ = 0;
+    size_t swapin_req_num_ = 0;
   };
 
   // Generate RequestInfos
@@ -290,6 +346,10 @@ class ParallelTester {
       EXPECT_EQ(seen_schedule_ids.find(current_schedule_id), seen_schedule_ids.end())
           << "Duplicate schedule_id detected: " << current_schedule_id;
       seen_schedule_ids.insert(current_schedule_id);
+
+      for (auto hook : hooks) {
+        hook->CheckScheduleResult(schedule_result);
+      }
 
       auto& scheduled_reqs = schedule_result->schedule_output->running_reqs;
       for (auto hook : hooks) {
@@ -420,7 +480,7 @@ class FixPrefixTestCase {
     ASSERT_LT(client_num * (max_input_num + max_expect_output_num), block_num * block_token_num);
 
     RunTest(request_num, client_num, min_expect_output_num, max_expect_output_num, min_input_num, max_input_num,
-            prefix_token_num);
+            prefix_token_num, false);
 
     auto& stat = env_simulator_->GetBlockManagerStat();
     EXPECT_EQ(stat.swapout_succ_num, 0);
@@ -449,7 +509,7 @@ class FixPrefixTestCase {
     ASSERT_GT(request_num, client_num);
 
     RunTest(request_num, client_num, min_expect_output_num, max_expect_output_num, min_input_num, max_input_num,
-            prefix_token_num);
+            prefix_token_num, enable_swap_);
 
     auto& stat = env_simulator_->GetBlockManagerStat();
     if (enable_swap_) {
@@ -561,18 +621,20 @@ class FixPrefixTestCase {
   };
 
   void RunTest(int request_num, int client_num, int min_expect_output_num, int max_expect_output_num, int min_input_num,
-               int max_input_num, int prefix_token_num) {
+               int max_input_num, int prefix_token_num, bool expect_swap) {
     ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
 
     std::vector<ParallelTester::ExeHookInterface*> hooks;
     ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
     ParallelTester::SplitFuseCheckHook splitfuse_check_hook(splitfuse_token_num_, prefix_token_num);
+    ParallelTester::SwapCheckHook swap_check_hook(expect_swap);
     //    PrintStepHook print_hook(true);
     SamePrefixCacheNoMergeBeforeFirstBatchCheckHook prefix_check_hook(
         prefix_token_num / block_manager_config_.device_allocator_config.block_token_num,
         block_manager_config_.device_allocator_config.block_token_num, device_num_);
     hooks.push_back(&default_hook);
     hooks.push_back(&splitfuse_check_hook);
+    hooks.push_back(&swap_check_hook);
     //    hooks.push_back(&print_hook);
     hooks.push_back(&prefix_check_hook);
 

@@ -1,338 +1,302 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
-
-==============================================================================*/
+ *
+ * ==============================================================================*/
 
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
+#include "batch_scheduler/batch_scheduler_interface.h"
 #include "runtime/infer_request.h"
 #include "runtime/infer_stage.h"
+#include "runtime/schedule_output.h"
 #include "test.h"
-#include "utils/logger.h"
-#include "utils/singleton.h"
 
-using namespace ksana_llm;
+namespace ksana_llm {
+namespace {
 
-class ScheduleOutputTest : public testing::Test {
- protected:
-  void SetUp() override { schedule_output = new ScheduleOutput(); }
-
-  void TearDown() override { delete schedule_output; }
-
-  void GenerateRequest() {
-    std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
-    ksana_python_input->model_name = "schedule_output_test";
-    ksana_python_input->input_tokens = {1001, 1003, 1005};
-
-    std::shared_ptr<std::unordered_map<std::string, std::string>> req_ctx =
-        std::make_shared<std::unordered_map<std::string, std::string>>();
-
-    request = std::make_shared<Request>(ksana_python_input, req_ctx);
+class DummyBatchScheduler : public BatchSchedulerInterface {
+ public:
+  std::shared_ptr<ScheduleOutputGroup> Schedule(size_t) override { return nullptr; }
+  bool TryToLaunchPlannedScheduleOutput(size_t, ScheduleOutput&, std::vector<std::shared_ptr<InferRequest>>&) override {
+    return false;
   }
+  void UpdateWithGenerationResult(size_t, const GenerationOutputGroup&) override {}
+  Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>>&) override { return Status(); }
+  void SetCacheManager(std::shared_ptr<CacheManagerInterface>, int) override {}
+  std::shared_ptr<CacheManagerInterface>& GetCacheManager(int) override { return cache_manager_; }
+  bool IsIdle(size_t) override { return true; }
+  void WaitUntilHaveReqs(size_t) override {}
+  void Stop() override {}
 
-  void GenerateInferRequest() {
-    infer_req = std::make_shared<InferRequest>(request, 0);
-
-    infer_req->req_id = 123;
-    infer_req->model_name = "schedule_output_test";
-    infer_req->output_tokens = {1001, 1003, 1005};
-    infer_req->infer_stage = InferStage::kContext;
-    infer_req->step = 3;
-    infer_req->kv_cache_blocks = {{101, 103, 105}, {101, 103, 105}};
-    infer_req->prefix_cache_len = 10;
-  }
-
-  bool CheckInferRequest(std::shared_ptr<InferRequest> infer_req,
-                         std::shared_ptr<WorkerInferRequest> worker_infer_req) {
-    if (infer_req->req_id != worker_infer_req->req_id) {
-      return false;
-    }
-
-    if (infer_req->model_name != worker_infer_req->model_name) {
-      return false;
-    }
-
-    if (infer_req->forwarding_tokens != worker_infer_req->forwarding_tokens) {
-      return false;
-    }
-
-    if (infer_req->infer_stage != worker_infer_req->infer_stage) {
-      return false;
-    }
-
-    if (infer_req->step != worker_infer_req->step) {
-      return false;
-    }
-
-    if (infer_req->kv_cache_blocks != worker_infer_req->kv_cache_blocks) {
-      return false;
-    }
-
-    if (infer_req->prefix_cache_len != worker_infer_req->prefix_cache_len) {
-      return false;
-    }
-
-    return true;
-  }
-
-  bool CheckScheduleOutput(ScheduleOutput* src_schedule_output, ScheduleOutput* dst_schedule_output) {
-    if (!CheckVectorsVector(src_schedule_output->finish_req_ids, dst_schedule_output->finish_req_ids)) {
-      return false;
-    }
-
-    if (!CheckVectorsVector(src_schedule_output->merged_swapout_req_ids, dst_schedule_output->merged_swapout_req_ids)) {
-      return false;
-    }
-
-    if (!CheckVectorsVector(src_schedule_output->merged_swapin_req_ids, dst_schedule_output->merged_swapin_req_ids)) {
-      return false;
-    }
-
-    if (!CheckVectorsKeyToVector(src_schedule_output->swapout_req_block_ids,
-                                 dst_schedule_output->swapout_req_block_ids)) {
-      return false;
-    }
-
-    if (!CheckVectorsKeyToVector(src_schedule_output->swapin_req_block_ids,
-                                 dst_schedule_output->swapin_req_block_ids)) {
-      return false;
-    }
-
-    if (src_schedule_output->running_reqs.size() != dst_schedule_output->worker_running_reqs.size()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < src_schedule_output->running_reqs.size(); ++i) {
-      if (!CheckInferRequest(src_schedule_output->running_reqs[i], dst_schedule_output->worker_running_reqs[i])) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  // Check whether two vector<vector> is equal.
-  template <typename T>
-  bool CheckVectorsVector(const std::vector<std::vector<T>>& src_vec, const std::vector<std::vector<T>>& dst_vec) {
-    if (src_vec.size() != dst_vec.size()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < src_vec.size(); ++i) {
-      if (!CheckVector(src_vec[i], dst_vec[i])) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  // Check whether two vector is equal.
-  template <typename T>
-  bool CheckVector(const std::vector<T>& src_vec, const std::vector<T>& dst_vec) {
-    if (src_vec.size() != dst_vec.size()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < src_vec.size(); ++i) {
-      if (src_vec[i] != dst_vec[i]) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  bool CheckVectorsKeyToVector(const std::vector<std::unordered_map<int64_t, std::vector<int>>>& src_dict,
-                               const std::vector<std::unordered_map<int64_t, std::vector<int>>>& dst_dict) {
-    if (src_dict.size() != dst_dict.size()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < src_dict.size(); ++i) {
-      if (!CheckKeyToVector(src_dict[i], dst_dict[i])) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  bool CheckKeyToVector(const std::unordered_map<int64_t, std::vector<int>>& src_dict,
-                        const std::unordered_map<int64_t, std::vector<int>>& dst_dict) {
-    if (src_dict.size() != dst_dict.size()) {
-      return false;
-    }
-
-    for (auto it = src_dict.begin(); it != src_dict.end(); ++it) {
-      int64_t key = it->first;
-      if (dst_dict.find(key) == dst_dict.end()) {
-        return false;
-      }
-
-      const std::vector<int>& src_vec = it->second;
-      const std::vector<int>& dst_vec = dst_dict.at(key);
-      if (!CheckVector(src_vec, dst_vec)) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  bool CheckVectorOfVector(const std::vector<std::vector<int>>& src_vecs,
-                           const std::vector<std::vector<int>>& dst_vecs) {
-    if (src_vecs.size() != dst_vecs.size()) {
-      return false;
-    }
-
-    for (size_t i = 0; i < src_vecs.size(); ++i) {
-      if (!CheckVector(src_vecs[i], dst_vecs[i])) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  void GenerateScheduleOutput() {
-    GenerateRequest();
-    GenerateInferRequest();
-
-    schedule_output->finish_req_ids = {{1, 3, 5, 7}};
-
-    schedule_output->merged_swapout_req_ids = {{11, 13, 15}};
-    schedule_output->merged_swapin_req_ids = {{12, 14, 16}};
-
-    std::unordered_map<int64_t, std::vector<int>> dp_swapout_req_block_ids;
-    dp_swapout_req_block_ids[101] = {111, 113, 115};
-    schedule_output->swapout_req_block_ids.push_back(dp_swapout_req_block_ids);
-    std::unordered_map<int64_t, std::vector<int>> dp_swapin_req_block_ids;
-    dp_swapin_req_block_ids[102] = {112, 114, 116};
-    schedule_output->swapin_req_block_ids.push_back(dp_swapin_req_block_ids);
-
-    schedule_output->running_reqs = {infer_req};
-  }
-
- protected:
-  // Used to initialize infer request.
-  std::shared_ptr<Request> request = nullptr;
-  std::shared_ptr<InferRequest> infer_req = nullptr;
-  std::shared_ptr<WorkerInferRequest> worker_infer_req = nullptr;
-
-  ScheduleOutput* schedule_output = nullptr;
-
-  int device_num_ = -1;
+ private:
+  std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
 };
 
-TEST_F(ScheduleOutputTest, SerializeVector) {
-  char memory[4096];
-  std::vector<int> src_vec = {1, 2, 3, 4, 5};
-
-  size_t serialize_bytes;
-  ScheduleOutputParser::SerializeVector(src_vec, memory, serialize_bytes);
-
-  size_t deserialize_bytes;
-  std::vector<int> dst_vec;
-  ScheduleOutputParser::DeserializeVector(memory, dst_vec, deserialize_bytes);
-
-  EXPECT_EQ(serialize_bytes, deserialize_bytes);
-  EXPECT_TRUE(CheckVector(src_vec, dst_vec));
+template <typename T>
+bool CheckVectorsVector(const std::vector<std::vector<T>>& src, const std::vector<std::vector<T>>& dst) {
+  return src == dst;
 }
 
-TEST_F(ScheduleOutputTest, SerializeKeyToVector) {
-  char memory[4096];
-
-  std::unordered_map<int64_t, std::vector<int>> src_dict;
-  src_dict[1] = {1, 3, 5, 7};
-  src_dict[2] = {2, 4, 6, 8};
-
-  size_t serialize_bytes;
-  ScheduleOutputParser::SerializeKeyToVector(src_dict, memory, serialize_bytes);
-
-  size_t deserialize_bytes;
-  std::unordered_map<int64_t, std::vector<int>> dst_dict;
-  ScheduleOutputParser::DeserializeKeyToVector(memory, dst_dict, deserialize_bytes);
-
-  EXPECT_EQ(serialize_bytes, deserialize_bytes);
-  EXPECT_TRUE(CheckKeyToVector(src_dict, dst_dict));
+bool CheckSwapReqBlockInfo(const SwapReqBlockInfo& src, const SwapReqBlockInfo& dst) {
+  return src.dev_block_ids == dst.dev_block_ids && src.host_block_ids == dst.host_block_ids;
 }
 
-TEST_F(ScheduleOutputTest, SerializeVectorOfVector) {
-  char memory[4096];
-
-  std::vector<std::vector<int>> src_vecs = {{1, 3, 5, 7}, {2, 4, 6, 8}};
-
-  size_t serialize_bytes;
-  ScheduleOutputParser::SerializeVectorOfVector(src_vecs, memory, serialize_bytes);
-
-  size_t deserialize_bytes;
-  std::vector<std::vector<int>> dst_vecs;
-  ScheduleOutputParser::DeserializeVectorOfVector(memory, dst_vecs, deserialize_bytes);
-
-  EXPECT_EQ(serialize_bytes, deserialize_bytes);
-  EXPECT_TRUE(CheckVectorOfVector(src_vecs, dst_vecs));
+bool CheckSwapReqBlockMaps(const std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>>& src,
+                           const std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>>& dst) {
+  if (src.size() != dst.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < src.size(); ++i) {
+    if (src[i].size() != dst[i].size()) {
+      return false;
+    }
+    for (const auto& [req_id, info] : src[i]) {
+      auto it = dst[i].find(req_id);
+      if (it == dst[i].end()) {
+        return false;
+      }
+      if (!CheckSwapReqBlockInfo(info, it->second)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
-TEST_F(ScheduleOutputTest, SerializeInferRequest) {
-  GenerateRequest();
-  GenerateInferRequest();
-
-  char memory[4096];
-  size_t serialize_bytes;
-
-  std::vector<std::shared_ptr<InferRequest>> src_infer_reqs = {infer_req};
-  ScheduleOutputParser::SerializeAsWorkerInferRequest(src_infer_reqs, memory, serialize_bytes);
-
-  size_t deserialize_bytes;
-  std::vector<std::shared_ptr<WorkerInferRequest>> dst_infer_reqs;
-  ScheduleOutputParser::DeserializeWorkerInferRequest(memory, dst_infer_reqs, deserialize_bytes);
-
-  EXPECT_EQ(serialize_bytes, deserialize_bytes);
-  EXPECT_EQ(src_infer_reqs.size(), dst_infer_reqs.size());
-  EXPECT_TRUE(CheckInferRequest(src_infer_reqs[0], dst_infer_reqs[0]));
+TargetDescribe BuildTargetDescribe() {
+  TargetDescribe target;
+  target.cutoff_layer = {1, 3};
+  target.token_id = {42};
+  target.slice_pos = {{0, 1}};
+  target.token_reduce_mode = TokenReduceMode::GATHER_ALL;
+  return target;
 }
 
-TEST_F(ScheduleOutputTest, SerializeScheduleOutput) {
-  GenerateScheduleOutput();
+std::shared_ptr<Request> BuildRequest() {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->model_name = "schedule_output_test";
+  input->input_tokens = {101, 103, 105};
+  input->sampling_config.topk = 3;
+  input->sampling_config.temperature = 0.7f;
+  input->sampling_config.stop_token_ids = {7, 9};
+  input->request_target["logits"] = BuildTargetDescribe();
 
-  size_t bytes = ScheduleOutputParser::GetSerializedSize(schedule_output);
-  void* memory = malloc(bytes);
+  auto ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  return std::make_shared<Request>(input, ctx);
+}
 
-  ScheduleOutputParser::SerializeScheduleOutput(schedule_output, memory);
+std::shared_ptr<InferRequest> BuildInferRequest(std::shared_ptr<Request>& request, int64_t req_id,
+                                                bool patch_transfer) {
+  auto infer_req = std::make_shared<InferRequest>(request, 0);
+  infer_req->req_id = req_id;
+  infer_req->logits_custom_length = 12;
+  infer_req->sampling_token_num = 2;
+  infer_req->last_step_token_num = 1;
+  infer_req->mrotary_embedding_pos_offset = 3;
+  infer_req->xdrotary_embedding_pos_offset = 4;
+  infer_req->output_tokens = {201, 203};
+  infer_req->draft_tokens.mtp = {301};
+  infer_req->accepted_tokens = {401};
+  infer_req->forwarding_tokens_draft_num = 1;
+  infer_req->generated_tokens = {501, 503};
+  infer_req->attn_dp_group_id = 2;
+  infer_req->kv_comm_request_id = 1234;
+  infer_req->kv_comm_group_key = "group_key";
+  infer_req->forwarding_tokens = {601, 603, 605};
+  infer_req->sampling_result_tokens = {701};
+  infer_req->infer_stage = InferStage::kDecode;
+  infer_req->step = 5;
+  infer_req->kv_cached_token_num = 2;
+  infer_req->kv_cache_blocks = {{11, 13}, {21}};
+  infer_req->block_token_num = 16;
+  infer_req->logits_offset = 7;
+  infer_req->swap_pending = true;
+  infer_req->prefix_cache_len = 9;
+  infer_req->incremental_decoded_str = "partial";
+  infer_req->need_recreate_generator = false;
+  infer_req->patch_transfer = patch_transfer;
+  return infer_req;
+}
+
+bool CheckRequestTarget(const std::unordered_map<std::string, TargetDescribe>& src,
+                        const std::unordered_map<std::string, TargetDescribe>& dst) {
+  if (src.size() != dst.size()) {
+    return false;
+  }
+  for (const auto& [key, value] : src) {
+    auto it = dst.find(key);
+    if (it == dst.end()) {
+      return false;
+    }
+    const auto& other = it->second;
+    if (value.cutoff_layer != other.cutoff_layer || value.token_id != other.token_id ||
+        value.slice_pos != other.slice_pos || value.token_reduce_mode != other.token_reduce_mode) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ScheduleOutput BuildScheduleOutput() {
+  ScheduleOutput output;
+  output.schedule_id = 42;
+  output.finish_req_ids = {{1, 3, 5}, {7}};
+  output.merged_swapout_req_ids = {{11, 13}, {15}};
+  output.merged_swapin_req_ids = {{12, 14}, {16}};
+
+  std::unordered_map<int64_t, SwapReqBlockInfo> swapout_map;
+  swapout_map[101] = {{111, 113}, {{211, 212}, {213, 214}}};
+  swapout_map[102] = {{115}, {{215, 216}}};
+  output.swapout_req_block_ids.push_back(swapout_map);
+
+  std::unordered_map<int64_t, SwapReqBlockInfo> swapin_map;
+  swapin_map[201] = {{121, 123}, {{221, 222}, {223, 224}}};
+  swapin_map[202] = {{125}, {{225, 226}}};
+  output.swapin_req_block_ids.push_back(swapin_map);
+
+  return output;
+}
+
+TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  ScheduleOutputParser::SetBatchScheduler(scheduler);
+
+  ScheduleOutput src = BuildScheduleOutput();
+  size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
+  std::vector<uint8_t> buffer(bytes);
+
+  size_t serialized_bytes = 0;
+  Status status = ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &serialized_bytes);
+  EXPECT_TRUE(status.OK());
+  EXPECT_GT(serialized_bytes, 0u);
+
+  ScheduleOutput dst;
+  status = ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst);
+  EXPECT_TRUE(status.OK());
+
+  EXPECT_EQ(src.schedule_id, dst.schedule_id);
+  EXPECT_TRUE(CheckVectorsVector(src.finish_req_ids, dst.finish_req_ids));
+  EXPECT_TRUE(CheckVectorsVector(src.merged_swapout_req_ids, dst.merged_swapout_req_ids));
+  EXPECT_TRUE(CheckVectorsVector(src.merged_swapin_req_ids, dst.merged_swapin_req_ids));
+  EXPECT_TRUE(CheckSwapReqBlockMaps(src.swapout_req_block_ids, dst.swapout_req_block_ids));
+  EXPECT_TRUE(CheckSwapReqBlockMaps(src.swapin_req_block_ids, dst.swapin_req_block_ids));
+  EXPECT_TRUE(dst.executor_running_reqs.empty());
+  EXPECT_TRUE(dst.running_req_patches.empty());
+}
+
+TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  ScheduleOutputParser::SetBatchScheduler(scheduler);
+
+  auto request = BuildRequest();
+  auto full_req = BuildInferRequest(request, 1001, false);
+  auto patch_req = BuildInferRequest(request, 1002, true);
+  patch_req->forwarding_tokens = {901, 903};
+  patch_req->kv_cache_blocks = {{31, 33}};
+  patch_req->kv_cached_token_num = 3;
+  patch_req->forwarding_tokens_draft_num = 2;
+  patch_req->sampling_token_num = 4;
+  patch_req->prefix_cache_len = 11;
+  patch_req->infer_stage = InferStage::kContext;
+  patch_req->step = 1;
+
+  ScheduleOutput src = BuildScheduleOutput();
+  src.running_reqs = {full_req, patch_req};
+
+  size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
+  std::vector<uint8_t> buffer(bytes);
+
+  size_t serialized_bytes = 0;
+  Status status = ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &serialized_bytes);
+  EXPECT_TRUE(status.OK());
+
+  ScheduleOutput dst;
+  status = ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst);
+  EXPECT_TRUE(status.OK());
+
+  ASSERT_EQ(dst.executor_running_reqs.size(), 1u);
+  ASSERT_EQ(dst.running_req_patches.size(), 1u);
+
+  const auto& exec_req = dst.executor_running_reqs[0];
+  EXPECT_EQ(exec_req->req_id, full_req->req_id);
+  EXPECT_EQ(exec_req->logits_custom_length, full_req->logits_custom_length);
+  EXPECT_EQ(exec_req->last_step_token_num, full_req->last_step_token_num);
+  EXPECT_EQ(exec_req->input_tokens, full_req->input_tokens);
+  EXPECT_EQ(exec_req->mrotary_embedding_pos_offset, full_req->mrotary_embedding_pos_offset);
+  EXPECT_EQ(exec_req->xdrotary_embedding_pos_offset, full_req->xdrotary_embedding_pos_offset);
+  EXPECT_EQ(exec_req->output_tokens, full_req->output_tokens);
+  EXPECT_EQ(exec_req->draft_tokens.mtp, full_req->draft_tokens.mtp);
+  EXPECT_EQ(exec_req->accepted_tokens, full_req->accepted_tokens);
+  EXPECT_EQ(exec_req->forwarding_tokens_draft_num, full_req->forwarding_tokens_draft_num);
+  EXPECT_EQ(exec_req->generated_tokens, full_req->generated_tokens);
+  EXPECT_EQ(exec_req->forwarding_tokens, full_req->forwarding_tokens);
+  EXPECT_EQ(exec_req->sampling_result_tokens, full_req->sampling_result_tokens);
+  EXPECT_EQ(exec_req->kv_cache_blocks, full_req->kv_cache_blocks);
+  EXPECT_EQ(exec_req->block_token_num, full_req->block_token_num);
+  EXPECT_EQ(exec_req->logits_offset, full_req->logits_offset);
+  EXPECT_EQ(exec_req->swap_pending, full_req->swap_pending);
+  EXPECT_EQ(exec_req->prefix_cache_len, full_req->prefix_cache_len);
+  EXPECT_EQ(exec_req->infer_stage, full_req->infer_stage);
+  EXPECT_EQ(exec_req->step, full_req->step);
+  EXPECT_EQ(exec_req->kv_cached_token_num, full_req->kv_cached_token_num);
+  EXPECT_EQ(exec_req->kv_comm_request_id, full_req->kv_comm_request_id);
+  EXPECT_EQ(exec_req->kv_comm_group_key, full_req->kv_comm_group_key);
+  EXPECT_EQ(exec_req->attn_dp_group_id, full_req->attn_dp_group_id);
+  EXPECT_EQ(exec_req->sampling_token_num, full_req->sampling_token_num);
+  EXPECT_EQ(exec_req->incremental_decoded_str, full_req->incremental_decoded_str);
+  EXPECT_EQ(exec_req->need_create_generator, full_req->need_recreate_generator);
+  EXPECT_TRUE(CheckRequestTarget(full_req->request_target, exec_req->request_target));
+  EXPECT_EQ(exec_req->sampling_config.topk, full_req->sampling_config.topk);
+  EXPECT_EQ(exec_req->sampling_config.temperature, full_req->sampling_config.temperature);
+  EXPECT_EQ(exec_req->sampling_config.stop_token_ids, full_req->sampling_config.stop_token_ids);
+
+  const auto& patch = dst.running_req_patches[0];
+  EXPECT_EQ(patch->req_id, patch_req->req_id);
+  EXPECT_EQ(patch->delta_forwarding_tokens, patch_req->forwarding_tokens);
+  EXPECT_EQ(patch->forwarding_tokens_offset, 0u);
+  EXPECT_EQ(patch->forwarding_tokens_draft_num, patch_req->forwarding_tokens_draft_num);
+  EXPECT_EQ(patch->kv_cached_token_num, patch_req->kv_cached_token_num);
+  EXPECT_EQ(patch->prefix_cache_len, patch_req->prefix_cache_len);
+  EXPECT_EQ(patch->delta_kv_cache_blocks, patch_req->kv_cache_blocks);
+  EXPECT_EQ(patch->kv_cache_blocks_offset, 0u);
+  EXPECT_EQ(patch->infer_stage, patch_req->infer_stage);
+  EXPECT_EQ(patch->step, patch_req->step);
+  EXPECT_EQ(patch->sampling_token_num, patch_req->sampling_token_num);
+}
+
+TEST(ScheduleOutputTest, ScheduleOutputPool) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  ScheduleOutputParser::SetBatchScheduler(scheduler);
+
+  ScheduleOutputPool schedule_output_pool;
+  ScheduleOutput* schedule_output = schedule_output_pool.GetFreeScheduleOutput();
+  ASSERT_NE(schedule_output, nullptr);
+  *schedule_output = BuildScheduleOutput();
+
+  schedule_output_pool.PutSendScheduleOutput(schedule_output);
+  Packet* send_schedule_output_packet = schedule_output_pool.GetSendSerializedPacket();
+  ASSERT_NE(send_schedule_output_packet, nullptr);
 
   ScheduleOutput* new_schedule_output = new ScheduleOutput();
-  ScheduleOutputParser::DeserializeScheduleOutput(memory, new_schedule_output);
+  Status status =
+      ScheduleOutputParser::DeserializeScheduleOutput(send_schedule_output_packet->body, new_schedule_output);
+  EXPECT_TRUE(status.OK());
 
-  EXPECT_TRUE(CheckScheduleOutput(schedule_output, new_schedule_output));
+  EXPECT_EQ(schedule_output->schedule_id, new_schedule_output->schedule_id);
+  EXPECT_TRUE(CheckVectorsVector(schedule_output->finish_req_ids, new_schedule_output->finish_req_ids));
+  EXPECT_TRUE(CheckVectorsVector(schedule_output->merged_swapout_req_ids, new_schedule_output->merged_swapout_req_ids));
+  EXPECT_TRUE(CheckVectorsVector(schedule_output->merged_swapin_req_ids, new_schedule_output->merged_swapin_req_ids));
+  EXPECT_TRUE(
+      CheckSwapReqBlockMaps(schedule_output->swapout_req_block_ids, new_schedule_output->swapout_req_block_ids));
+  EXPECT_TRUE(CheckSwapReqBlockMaps(schedule_output->swapin_req_block_ids, new_schedule_output->swapin_req_block_ids));
 
-  free(memory);
-  delete new_schedule_output;
+  schedule_output_pool.FreeScheduleOutput(new_schedule_output);
+  ScheduleOutput* free_schedule_output = schedule_output_pool.GetFreeScheduleOutput();
+  (void)free_schedule_output;
 }
 
-TEST_F(ScheduleOutputTest, ScheduleOutputPool) {
-  InitializeScheduleOutputPool();
-
-  // Get a new output.
-  ScheduleOutput* schedule_output = GetScheduleOutputPool()->GetFreeScheduleOutput();
-  EXPECT_TRUE(schedule_output != nullptr);
-
-  // Put to recv and get again.
-  GetScheduleOutputPool()->PutToRecvQueue(schedule_output);
-  ScheduleOutput* recv_schedule_output = GetScheduleOutputPool()->GetFromRecvQueue();
-
-  // Put to send and get again.
-  GetScheduleOutputPool()->PutToSendQueue(schedule_output);
-  Packet* send_schedule_output_packet = GetScheduleOutputPool()->GetFromSendQueue();
-
-  ScheduleOutput* new_schedule_output = new ScheduleOutput();
-  ScheduleOutputParser::DeserializeScheduleOutput(send_schedule_output_packet->body, new_schedule_output);
-
-  // Free to pool.
-  GetScheduleOutputPool()->FreeScheduleOutput(new_schedule_output);
-  ScheduleOutput* free_schedule_output = GetScheduleOutputPool()->GetFreeScheduleOutput();
-
-  DestroyScheduleOutputPool();
-}
+}  // namespace
+}  // namespace ksana_llm
