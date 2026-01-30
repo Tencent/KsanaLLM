@@ -65,9 +65,6 @@ Status TrtAllReduceSumLayer::ForwardT(const std::vector<Tensor>& input_tensors, 
       InitTrtAllReduceWorkspace(rank_, context_->device->ext->GetTrtAllReduceBuffers(),
                                 context_->device->ext->GetTrtAllReduceFlags(),
                                 context_->device->ext->GetTrtAllReduceWorkspaces(), *stream);
-
-      // Must sync, otherwise the RunTrtAllReduce maybe hanged.
-      cudaStreamSynchronize(*stream);
       is_init_ = true;
     }
     const size_t token_num = input_tensors[0].shape[0];

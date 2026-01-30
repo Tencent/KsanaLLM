@@ -10,6 +10,7 @@
 #include "modules/basic/linear.h"
 #include "modules/basic/moe.h"
 #include "modules/ffn/two_layered_ffn.h"
+#include "modules/basic/all_reduce_fused_norm_add.h"
 
 namespace ksana_llm {
 class DeepSeekV3DecoderLayer {
@@ -36,6 +37,8 @@ class DeepSeekV3DecoderLayer {
   std::shared_ptr<Layernorm> input_layernorm_;
   std::shared_ptr<AddNorm> pre_attention_add_norm_;
   std::shared_ptr<AddNorm> post_attention_add_norm_;
+  std::shared_ptr<FusedAllReduceNormAdd> fused_all_reduce_norm_add_pre_attn_;
+  std::shared_ptr<FusedAllReduceNormAdd> fused_all_reduce_norm_add_post_attn_;
   std::shared_ptr<Add> add_;
   std::shared_ptr<TpCommunicator> tp_comm_;
 

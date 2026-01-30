@@ -3,6 +3,7 @@
 ==============================================================================*/
 
 #include "ipc/ipc_func_wrapper.h"
+
 #include <unistd.h>
 
 #include "ipc/core/ipc_func_types.h"
@@ -17,6 +18,7 @@
 #include "ipc/functions/get_ep_communication_config.h"
 #include "ipc/functions/init_custom_communication.h"
 #include "ipc/functions/init_device_communication.h"
+#include "ipc/functions/init_multicast_communication.h"
 #include "ipc/functions/init_reporter_channel.h"
 #include "ipc/functions/listen_tcp_data_channel.h"
 #include "ipc/functions/load_model.h"
@@ -26,6 +28,7 @@
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
 #include "ipc/functions/set_ep_communication_config.h"
+#include "utils/random_generator.h"
 #include "utils/status.h"
 
 namespace ksana_llm {
@@ -57,6 +60,11 @@ void IpcFuncWrapper::SetIpcFunctions() {
   ipc_func_proxy_->SetFuncInfo<InitCustomCommunicationCallable, InitCustomCommunicationRequest,
                                InitCustomCommunicationResponse, InitCustomCommunicationCallback>(
       IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
+
+  // broadcast init mutlicast communications.
+  ipc_func_proxy_->SetFuncInfo<InitMulticastCommunicationCallable, InitMulticastCommunicationRequest,
+                               InitMulticastCommunicationResponse, InitMulticastCommunicationCallback>(
+      IPC_FUNC_INIT_MULTICAST_COMMUNICATION);
 
   // get device info.
   ipc_func_proxy_
@@ -210,7 +218,7 @@ Status IpcFuncWrapper::SetCustomCommunicationContext(std::shared_ptr<Context> co
   return Status();
 }
 
-Status IpcFuncWrapper::InitCustomCommunication(std::shared_ptr<Context> context) {
+Status IpcFuncWrapper::InitCustomCommunication() {
 #ifdef ENABLE_CUDA
   auto callback =
       ipc_func_proxy_->GetSharedIpcFuncCallback<InitCustomCommunicationCallback>(IPC_FUNC_INIT_CUSTOM_COMMUNICATION);
@@ -235,6 +243,54 @@ Status IpcFuncWrapper::InitCustomCommunication(std::shared_ptr<Context> context)
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   callback->Wait();
 #endif
+  return Status();
+}
+
+Status IpcFuncWrapper::SetMulticastCommunicationContext(std::shared_ptr<Context> context) {
+  auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<InitMulticastCommunicationCallable>(
+      IPC_FUNC_INIT_MULTICAST_COMMUNICATION);
+  callable->SetContext(context);
+  return Status();
+}
+
+Status IpcFuncWrapper::InitMulticastCommunication() {
+  auto callback = ipc_func_proxy_->GetSharedIpcFuncCallback<InitMulticastCommunicationCallback>(
+      IPC_FUNC_INIT_MULTICAST_COMMUNICATION);
+
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateBroadcastContext(IPC_FUNC_INIT_MULTICAST_COMMUNICATION, true, false, true, true);
+  std::shared_ptr<InitMulticastCommunicationRequest> request = std::make_shared<InitMulticastCommunicationRequest>();
+
+  static RandomGenerator<uint64_t> gen;
+  // Generate a random number to initialize the IPC socket in each executor
+  // Ensure positive
+  request->unique_op_id = static_cast<int64_t>(gen());
+  callback->Reset(executor_num_);
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+
+  request->unique_op_id = -1;
+  const int node_device_num = executor_num_;
+  for (int broadcast_id = 0; broadcast_id <= node_device_num; broadcast_id++) {
+    // Executor `broadcast_id`: Sends the IPC handle file descriptor
+    request->broadcast_id = broadcast_id;
+    callback->Reset(executor_num_);
+    STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+    callback->Wait();
+
+    // Other executors: receive the IPC handle file descriptor
+    request->broadcast_id = -broadcast_id - 1;
+    callback->Reset(executor_num_);
+    STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+    callback->Wait();
+  }
+
+  // Initialize multicast memory and close the IPC socket
+  request->broadcast_id = node_device_num + 1;
+  callback->Reset(executor_num_);
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
+  callback->Wait();
+
   return Status();
 }
 

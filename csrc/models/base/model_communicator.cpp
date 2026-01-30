@@ -41,7 +41,10 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
       InitTensorParaCustomAllReduceSumLayer(input, runtime_config);
     }
 
-    if (tp_size_ == 2) {
+    // TODO(yfnjin): Temporarily disable trt reduce for mla-based models due to precision issues
+    ModelConfig model_config;
+    Singleton<Environment>::GetInstance()->GetModelConfig(model_config);
+    if (tp_size_ == 2 && !model_config.use_mla) {
       // When nvlink is not available, lower the threshold for using trt allreduce
       if (!context_->device->ext->IsFullNvLink()) {
         kTrtReduceThreshold >>= 1;
@@ -132,7 +135,7 @@ Status ModelCommunicator::ReduceSum(const std::vector<Tensor>& input_tensors, st
     STATUS_CHECK_RETURN(tp_trt_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
   } else if (use_custom && tp_custom_all_reduce_sum_layer_ != nullptr &&
              !(select_all_reduce_by_size_ && data_size > kAllReduceThreshold)) {
-    // custom all reduct mayed hanged in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
+    // custom all reduce may hang in dynamic buffer mode, disable it temporarily. Reopen it after this bug fixed.
     STATUS_CHECK_RETURN(tp_custom_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));
   } else {
     STATUS_CHECK_RETURN(nccl_all_reduce_sum_layer_->Forward(input_tensors, output_tensors));

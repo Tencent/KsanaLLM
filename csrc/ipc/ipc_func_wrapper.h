@@ -35,6 +35,7 @@ enum {
 
   IPC_FUNC_INIT_DEVICE_COMMUNICATION,
   IPC_FUNC_INIT_CUSTOM_COMMUNICATION,
+  IPC_FUNC_INIT_MULTICAST_COMMUNICATION,
   IPC_FUNC_LISTEN_TCP_DATA_CHANNEL,
   IPC_FUNC_CONNECT_TCP_DATA_CHANNEL,
   IPC_FUNC_CONNECT_NCCL_DATA_CHANNEL,
@@ -67,7 +68,10 @@ class IpcFuncWrapper {
 
   // Exchange between executor and engine: broadcast IPC pointers for custom communication
   Status SetCustomCommunicationContext(std::shared_ptr<Context> context);
-  Status InitCustomCommunication(std::shared_ptr<Context> context);
+  Status InitCustomCommunication();
+
+  Status SetMulticastCommunicationContext(std::shared_ptr<Context> context);
+  Status InitMulticastCommunication();
 
   // Engine to executor.
   Status GetDeviceMemory(size_t* device_free, size_t* device_total);

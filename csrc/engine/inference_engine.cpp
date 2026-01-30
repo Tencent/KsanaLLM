@@ -138,8 +138,9 @@ Status InferenceEngine::Initialize() {
   STATUS_CHECK_RETURN(model_driver_->LoadModel());
   KLLM_LOG_INFO << "InferenceEngine load model finished.";
 
-  // Initialize custom communications after loading model.
-  STATUS_CHECK_RETURN(model_driver_->InitCustomCommunication(context_));
+  // Initialize custom/multicast communications after loading model.
+  STATUS_CHECK_RETURN(model_driver_->InitCustomCommunication());
+  STATUS_CHECK_RETURN(model_driver_->InitMulticastCommunication());
 
   ProfilerConfig profiler_config;
   STATUS_CHECK_RETURN(env_->GetProfilerConfig(profiler_config));

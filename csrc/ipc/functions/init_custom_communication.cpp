@@ -68,6 +68,10 @@ Status InitCustomCommunicationResponse::Deserialize(const void* ptr) {
 void InitCustomCommunicationCallable::SetContext(std::shared_ptr<Context> context) { context_ = context; }
 
 Status InitCustomCommunicationCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
+  if (!context_->device->ext->IsP2PAccessSupported()) {
+    return Status();
+  }
+
 #ifdef ENABLE_CUDA
   const InitCustomCommunicationRequest* real_req = reinterpret_cast<const InitCustomCommunicationRequest*>(request);
   InitCustomCommunicationResponse* real_rsp = reinterpret_cast<InitCustomCommunicationResponse*>(response);
@@ -83,6 +87,10 @@ Status InitCustomCommunicationCallable::Call(const IpcRequest* request, IpcRespo
         context_->device->ext->GetTrtAllReduceBuffers()[2 * node_device_num + rank],
         context_->device->ext->GetTrtAllReduceFlags()[rank],
         context_->device->ext->GetTrtAllReduceWorkspaces()[rank]};
+    if (context_->device->ext->IsMulticastSupported()) {
+      // When using multicast, the reduce input does not need to be exported
+      pointers[1] = nullptr;
+    }
     KLLM_CHECK(pointers.size() == kCustomIpcHandleCount);
     for (size_t i = 0; i < kCustomIpcHandleCount; i++) {
       if (pointers[i] != nullptr) {

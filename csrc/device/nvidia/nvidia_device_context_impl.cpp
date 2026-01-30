@@ -120,8 +120,6 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   cuda_ver_ = static_cast<uint32_t>(cuda_ver_tmp);
   KLLM_LOG_INFO << fmt::format("Get SM: {}, cuda version: {}", sm_, cuda_ver_);
 
-  is_p2p_supported_ = CheckGpuP2PAccess();
-  KLLM_LOG_DEBUG << "Init nvidia gpu, check p2p supported: " << is_p2p_supported_;
   // Resize shared pointers for custom all reduce
   const size_t node_device_num = base_ptr_->node_device_num_;
   reduce_signals_.resize(node_device_num);
@@ -135,10 +133,23 @@ void NvidiaDeviceContextExtension<T>::Initialize() {
   KLLM_LOG_DEBUG << "Init nvidia gpu relate handler on worker " << base_ptr_->device_id_;
   InitGpuMemoryPool();
   InitCublasHandle();
+  is_p2p_supported_ = CheckGpuP2PAccess();
   if (llm_kernels::utils::GetNvLinkVersion(0, base_ptr_->device_id_) == 0) {
     is_full_nvlink_ = false;
   }
-  KLLM_LOG_INFO << fmt::format("is_p2p_supported: {}, is_full_nvlink: {}", is_p2p_supported_, is_full_nvlink_);
+  // For performance reasons, enable multicast only when using more than 4 GPUs
+  is_multicast_supported_ = (node_device_num > 4);
+  for (size_t worker_id = 0; worker_id < node_device_num && is_multicast_supported_; ++worker_id) {
+    int multicast_supported = 0;
+    CU_CHECK(cuDeviceGetAttribute(&multicast_supported, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, worker_id));
+    is_multicast_supported_ &= (multicast_supported != 0);
+  }
+  if (is_multicast_supported_) {
+    // Init nvls mcast memory if required
+    NvlsMcastMemory::GetInstance()->Initialize(node_device_num);
+  }
+  KLLM_LOG_INFO << fmt::format("is_p2p_supported: {}, is_full_nvlink: {}, is_multicast_supported: {}",
+                               is_p2p_supported_, is_full_nvlink_, is_multicast_supported_);
 }
 
 template <int T>

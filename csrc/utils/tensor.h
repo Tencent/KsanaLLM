@@ -3,13 +3,11 @@
 ==============================================================================*/
 #pragma once
 
-#include <filesystem>
 #include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "c10/core/ScalarType.h"
 #include "device/device_types.h"
 #include "device/device_utils.h"
 #include "utils/logger.h"
@@ -35,8 +33,6 @@ class Tensor {
   Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, void* data_ptr,
          const std::string& name = "")
       : Tensor(location, dtype, shape, data_ptr, nullptr, name) {}
-
-  Tensor(MemoryLocation location, DataType dtype, const std::vector<size_t>& shape, int device_id) = delete;
 
   ~Tensor();
 

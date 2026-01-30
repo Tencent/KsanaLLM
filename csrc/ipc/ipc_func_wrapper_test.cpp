@@ -1,4 +1,4 @@
-/* Copyright 2025 Tencent Inc.  All rights reserved.
+/* Copyright 2026 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 
@@ -333,6 +333,105 @@ TEST_F(IpcFuncWrapperBatchSwapTest, BatchSwapInAndOutOperations) {
     int child_status;
     waitpid(pid, &child_status, 0);
     EXPECT_EQ(WEXITSTATUS(child_status), 0);
+  }
+}
+
+// ============================================================================
+// Test Fixture
+// ============================================================================
+
+class IpcFuncWrapperCommunicationTest : public ::testing::Test {
+ protected:
+  void SetUp() override { nccl_uid = GenerateNCCLUniqueID(); }
+
+  void TearDown() override {}
+
+ protected:
+  const size_t executor_num = 2;
+  ncclUniqueId nccl_uid;
+};
+
+// ============================================================================
+// Basic Multicast Tests
+// ============================================================================
+
+TEST_F(IpcFuncWrapperCommunicationTest, MulticastCommunicationTest) {
+  auto ExecutorFunc = [&](const int executor_id) {
+    SetDevice(executor_id);
+    auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
+
+    // Initialize context
+    auto context = std::make_shared<Context>();
+    context->global.reset(new GlobalContext(executor_num, 1, 1, Singleton<Environment>::GetInstance()));
+    context->global->InitDistributedConfig();
+
+    context->device = std::make_shared<DeviceContext>(executor_num);
+    context->device->ext->InitNcclParam(nccl_uid);
+    // Force multicast for testing
+    context->device->ext->is_multicast_supported_ = true;
+
+    executor_wrapper->SetMulticastCommunicationContext(context);
+    // Wait NCCL init
+    static_cast<void>(context->device->ext->GetNCCLParam());
+
+    // Initialize and allocate multicast memory
+    auto nvls_mcast_memory = NvlsMcastMemory::GetInstance();
+    nvls_mcast_memory->Initialize(executor_num);
+    auto& ipc_handles = nvls_mcast_memory->GetIpcHandles();
+    EXPECT_EQ(ipc_handles.size(), executor_num + 1);
+    [[maybe_unused]] Tensor input(MemoryLocation::LOCATION_MULTICAST, TYPE_FP16, {1024});
+    auto nvls_handle = nvls_mcast_memory->GetNvlsHandle();
+    EXPECT_NE(nvls_handle, nullptr);
+
+    // Sync executor
+    executor_wrapper->AddExecutor();
+
+    // Await completion of multicast initialization
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // Check IPC handle
+    EXPECT_EQ(nvls_handle->peer_uc_vas.size(), executor_num);
+    EXPECT_EQ(nvls_handle->peer_uc_handles.size(), executor_num);
+    EXPECT_NE(nvls_mcast_memory->GetSignalPadsDev(), nullptr);
+    EXPECT_NE(nvls_handle->uc_ptr, 0);
+    EXPECT_NE(nvls_handle->mc_ptr, 0);
+    for (const auto& ipc_handle : ipc_handles) {
+      EXPECT_GE(ipc_handle.fd, 0);
+    }
+
+    std::exit(0);
+  };
+
+  auto EngineFunc = [&]() {
+    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    // Wait for executor to be ready
+    std::vector<int64_t> executor_pids;
+    engine_wrapper->WaitAllExecutorsReady(executor_pids);
+    EXPECT_EQ(executor_pids.size(), executor_num);
+
+    // Call the tested IPC function
+    EXPECT_TRUE(engine_wrapper->InitMulticastCommunication().OK());
+  };
+
+  std::vector<pid_t> pids;
+  pids.reserve(executor_num);
+  for (size_t executor_id = 0; executor_id < executor_num; executor_id++) {
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0) << "Fork failed";
+    if (pid == 0) {  // Child process
+      ExecutorFunc(executor_id);
+    }
+    pids.push_back(pid);
+  }
+
+  EngineFunc();
+
+  // Wait and check child process
+  for (pid_t pid : pids) {
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
   }
 }
 

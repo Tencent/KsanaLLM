@@ -22,15 +22,6 @@ namespace llm_kernels {
 namespace nvidia {
 namespace test {
 
-#define NCCLCHECK(cmd)                                                                      \
-  do {                                                                                      \
-    ncclResult_t r = cmd;                                                                   \
-    if (r != ncclSuccess) {                                                                 \
-      printf("Failed, NCCL error %s:%d '%s'\n", __FILE__, __LINE__, ncclGetErrorString(r)); \
-      exit(EXIT_FAILURE);                                                                   \
-    }                                                                                       \
-  } while (0)
-
 class LlamaNvidiaTrtllmAllReduceTestSuit : public NvidiaTestSuitBase {
  public:
   void SetUp() override {

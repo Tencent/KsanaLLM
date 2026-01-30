@@ -6,6 +6,7 @@
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
+#include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cuda_runtime.h>
 #include <nvtx3/nvToolsExt.h>
@@ -13,7 +14,9 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "device/nvidia/ipc_socket.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
 
@@ -85,6 +88,17 @@ void CheckCUDAError(T result, const char* func, const char* file, const int line
     return status;                \
   }
 
+#define CU_CHECK(cmd)                                                                                 \
+  do {                                                                                                \
+    CUresult r = cmd;                                                                                 \
+    if (r != CUDA_SUCCESS) {                                                                          \
+      const char* error_string;                                                                       \
+      cuGetErrorString(r, &error_string);                                                             \
+      KLLM_LOG_ERROR << fmt::format("Failed: Cuda error:{} {}:{}", error_string, __FILE__, __LINE__); \
+      exit(RetCode::RET_INVALID_ARGUMENT);                                                            \
+    }                                                                                                 \
+  } while (0)
+
 // Adapted from
 // https://github.com/NVIDIA/nvbench/blob/main/nvbench/detail/l2flush.cuh
 // Used to flush the L2 cache for more precise measurements
@@ -148,5 +162,75 @@ float MeasureCudaExecutionTime(Func&& func, cudaStream_t stream, int warmups = 1
 
   return cost_time / iterations;
 }
+
+// File descriptor for local IPC or fabric handle for remote access
+union IpcMemHandle {
+  uint64_t fd;
+  CUmemFabricHandle fh;
+};
+
+struct NvlsHandle {
+  // Unicast/Multicast object meta
+  size_t size = 0;
+  size_t granularity = 0;
+  size_t mc_granularity = 0;
+  size_t signal_pad_offset = 0;
+  CUmemAllocationHandleType mem_handle_type;
+  CUmemAccessDesc access_desc;
+  CUmulticastObjectProp mcprop;
+  // Unicast/Multicast device pointers
+  uintptr_t uc_ptr = 0;
+  uintptr_t mc_ptr = 0;
+  CUdeviceptr uc_va;
+  CUdeviceptr mc_va;
+  std::vector<CUdeviceptr> peer_uc_vas;
+  // Unicast/Multicast device allocation handles
+  std::vector<CUmemGenericAllocationHandle> peer_uc_handles;
+  CUmemGenericAllocationHandle uc_handle;
+  CUmemGenericAllocationHandle mc_handle;
+};
+
+// Manages multicast memory for efficient inter-GPU communication
+// with per-rank unicast pointers and a shared multicast pointer
+class NvlsMcastMemory {
+ public:
+  static NvlsMcastMemory* GetInstance();
+
+  void Initialize(const size_t device_count);
+
+  // Get private members
+  std::shared_ptr<NcclIpcSocket>& GetNcclIpcSocket();
+  NvlsHandle* GetNvlsHandle();
+  std::vector<IpcMemHandle>& GetIpcHandles();
+  // Get the raw array of signal pad pointers to all ranks (including self)
+  // Used for synchronization across devices
+  void** GetSignalPadsDev();
+
+  // Allocate multicast memory required for multimem NVLinkSharp instructions
+  void AllocMcastMemory(const size_t size);
+
+  // Initialize the multicast memory used in multimem allreduce after allocation is finished
+  void InitMcastMemory();
+
+  // Free the multicast memory used in multimem allreduce
+  void FreeMcastMemory();
+
+ private:
+  NvlsMcastMemory() = default;
+
+  // Return CU_MEM_HANDLE_TYPE_FABRIC if GPU Fabric is available for fast inter-node memory sharing,
+  // otherwise CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+  CUmemAllocationHandleType GetMemHandleType(const int device_id);
+
+  // Used to share fd of ipc_handle across processes
+  std::shared_ptr<NcclIpcSocket> nccl_ipc_socket_;
+
+  // Used to store unicast/multicast info for multimem based communication
+  NvlsHandle* nvls_handle_{nullptr};
+  std::vector<IpcMemHandle> ipc_handles_;
+  void** signal_pads_dev_{nullptr};
+
+  static constexpr size_t kSignalPadSize = 2048;
+};
 
 }  // namespace ksana_llm

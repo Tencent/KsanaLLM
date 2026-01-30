@@ -100,6 +100,7 @@ Status InferenceExecutor::Initialize() {
   ipc_func_wrapper_->SetEnvironment(env_);
   ipc_func_wrapper_->SetDeviceCommunicationContext(context_);
   ipc_func_wrapper_->SetCustomCommunicationContext(context_);
+  ipc_func_wrapper_->SetMulticastCommunicationContext(context_);
 
 #ifdef ENABLE_CUDA
   // Create NCCL executor handler for this executor's GPU

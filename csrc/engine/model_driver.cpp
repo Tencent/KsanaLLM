@@ -29,9 +29,9 @@ void ModelDriver::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wra
 
 Status ModelDriver::InitDeviceCommunication() { return ipc_func_wrapper_->InitDeviceCommunication(); }
 
-Status ModelDriver::InitCustomCommunication(std::shared_ptr<Context> context) {
-  return ipc_func_wrapper_->InitCustomCommunication(context);
-}
+Status ModelDriver::InitCustomCommunication() { return ipc_func_wrapper_->InitCustomCommunication(); }
+
+Status ModelDriver::InitMulticastCommunication() { return ipc_func_wrapper_->InitMulticastCommunication(); }
 
 void ModelDriver::SetTransferEngine(std::shared_ptr<TransferEngine> transfer_engine) {
   transfer_engine_ = transfer_engine;

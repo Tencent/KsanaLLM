@@ -14,6 +14,8 @@ struct AscendDeviceContextExtension {
  public:
   explicit AscendDeviceContextExtension(DeviceContextT<T>* base_ptr) { base_ptr_ = base_ptr; }
 
+  const bool IsMulticastSupported() const { return false; }
+
   // Initialize and destroy extension.
   void Initialize();
   void Destroy();

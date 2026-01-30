@@ -2,15 +2,18 @@
 
 ==============================================================================*/
 #include <algorithm>
+#include <atomic>
 #include <numeric>
 #include <random>
 #include <set>
+#include <thread>
 
 #include "3rdparty/half/include/half.hpp"
 #include "device/common_device.h"
 #include "device/device_types.h"
 #include "layers/activation_layer.h"
 #include "layers/add_layer.h"
+#include "layers/all_reduce_residual_add_norm_layer.h"
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/attention_layer.h"
 #include "layers/batched_matmul_layer.h"
@@ -2374,6 +2377,149 @@ TEST_F(LayerTest, InputRefitLayerTest) {
   KLLM_LOG_INFO << "InputRefitLayerTest passed successfully!";
 #else
   GTEST_SKIP() << "InputRefitLayer requires CUDA support";
+#endif
+}
+
+TEST_F(LayerTest, AllReduceResidualAddNormLayerTest) {
+  int device_count = 0;
+  GetDeviceCount(&device_count);
+  if (device_count < 2) {
+    GTEST_SKIP() << "Skip all reduce test since device count less than 2";
+  }
+  device_count = std::min(2, device_count);
+#ifdef ENABLE_CUDA
+  using dtype = half_float::half;
+  for (int rank = 0; rank < device_count; rank++) {
+    int multicast_supported = 0;
+    CU_CHECK(cuDeviceGetAttribute(&multicast_supported, CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, rank));
+    if (!multicast_supported) {
+      GTEST_SKIP() << "Skip all reduce test since device does not support multicast";
+    }
+  }
+
+  ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+
+  // Collect ipc handles from all ranks
+  std::vector<IpcMemHandle> global_ipc_handles(device_count + 1);
+
+  const float rms_norm_eps = 1e-6;
+  const size_t token_num = 4;
+  const size_t hidden_size = 1024;
+  auto RunAllReduce = [&](const int rank) {
+    SetDevice(rank);
+    std::default_random_engine eng;
+    std::uniform_real_distribution<float> random_range(-1, 1);
+
+    auto context = std::make_shared<Context>();
+    context->global.reset(new GlobalContext(device_count, 1, 1, Singleton<Environment>::GetInstance()));
+    context->global->InitDistributedConfig();
+
+    context->device = std::make_shared<DeviceContext>(device_count);
+    context->device->ext->InitNcclParam(nccl_uid);
+    // Force multicast for testing
+    context->device->ext->is_multicast_supported_ = true;
+
+    Tensor rms_norm_weight(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {hidden_size});
+    std::vector<dtype> rms_norm_weight_host(hidden_size);
+    for (auto& val : rms_norm_weight_host) {
+      val = static_cast<dtype>(random_range(eng));
+    }
+    MemcpyAsync(rms_norm_weight.GetPtr<void>(), rms_norm_weight_host.data(), rms_norm_weight.GetTotalBytes(),
+                MEMCPY_HOST_TO_DEVICE, context->device->GetPrimaryComputeStream());
+
+    // Use a local instance instead of the global singleton
+    NvlsMcastMemory nvls_mcast_memory;
+    nvls_mcast_memory.Initialize(device_count);
+    // Wait NCCL init
+    static_cast<void>(context->device->ext->GetNCCLParam());
+
+    nvls_mcast_memory.AllocMcastMemory(token_num * hidden_size * GetTypeSize(TYPE_FP16));
+    Tensor input(MemoryLocation::LOCATION_MULTICAST, TYPE_FP16, {token_num, hidden_size},
+                 reinterpret_cast<void*>(nvls_mcast_memory.GetNvlsHandle()->uc_ptr));
+    Tensor residual(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {token_num, hidden_size});
+    std::vector<dtype> input_host(token_num * hidden_size);
+    for (auto& val : input_host) {
+      val = static_cast<dtype>(random_range(eng));
+    }
+    MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetPrimaryComputeStream());
+    std::vector<dtype> residual_host(token_num * hidden_size);
+    for (auto& val : residual_host) {
+      val = static_cast<dtype>(random_range(eng));
+    }
+    MemcpyAsync(residual.GetPtr<void>(), residual_host.data(), residual.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                context->device->GetPrimaryComputeStream());
+
+    auto& ipc_handles = nvls_mcast_memory.GetIpcHandles();
+    EXPECT_TRUE(ipc_handles.size() == static_cast<size_t>(device_count + 1));
+    global_ipc_handles[rank].fd = ipc_handles[rank].fd;
+    if (rank == 0) {
+      global_ipc_handles[device_count].fd = ipc_handles[device_count].fd;
+    }
+    // Sync after setting global_ipc_handles
+    static std::atomic<size_t> wg_ipc_handle{0};
+    for (wg_ipc_handle.fetch_add(1, std::memory_order_relaxed);
+         wg_ipc_handle.load(std::memory_order_relaxed) % device_count > 0;) {
+      std::this_thread::yield();
+    }
+
+    for (int peer = 0; peer < device_count; peer++) {
+      if (peer != rank) {
+        ipc_handles[peer].fd = global_ipc_handles[peer].fd;
+      }
+    }
+    if (rank != 0) {
+      ipc_handles[device_count].fd = global_ipc_handles[device_count].fd;
+    }
+    // Init multicast memory before forwarding
+    nvls_mcast_memory.InitMcastMemory();
+    // Sync after initializing multicast memory
+    static std::atomic<size_t> wg_mcast_init{0};
+    for (wg_mcast_init.fetch_add(1, std::memory_order_relaxed);
+         wg_mcast_init.load(std::memory_order_relaxed) % device_count > 0;) {
+      std::this_thread::yield();
+    }
+
+    AllReduceResidualAddNormLayer all_reduce_residual_add_norm_layer;
+    EXPECT_TRUE(
+        all_reduce_residual_add_norm_layer.Init({rms_norm_eps, rms_norm_weight}, runtime_config, context, rank).OK());
+    all_reduce_residual_add_norm_layer.nvls_mcast_memory_ = &nvls_mcast_memory;
+
+    // Reduce + Residual
+    std::vector<Tensor> outputs{residual};
+    EXPECT_TRUE(all_reduce_residual_add_norm_layer.Forward({input}, outputs).OK());
+    // Verify output
+    std::vector<dtype> output_host(token_num * hidden_size);
+    MemcpyAsync(output_host.data(), outputs[0].GetPtr<void>(), outputs[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context->device->GetPrimaryComputeStream());
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    for (size_t i = 0; i < token_num * hidden_size; i++) {
+      EXPECT_NEAR(output_host[i], input_host[i] * device_count + residual_host[i], 1e-3);
+    }
+
+    // Reduce + Residual + Norm
+    outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {token_num, hidden_size});
+    EXPECT_TRUE(all_reduce_residual_add_norm_layer.Forward({input, residual}, outputs).OK());
+    // Validate the first few elements
+    MemcpyAsync(output_host.data(), outputs[0].GetPtr<void>(), outputs[0].GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+                context->device->GetPrimaryComputeStream());
+    std::vector<float> output_ref_host{0.58203,  -0.88671, 0.00791,  0.16882,  0.03298,
+                                       0.108398, -0.10589, -0.30102, -0.31982, 1.52344};
+    StreamSynchronize(context->device->GetPrimaryComputeStream());
+    for (size_t i = 0; i < output_ref_host.size(); i++) {
+      EXPECT_NEAR(output_host[i], output_ref_host[i], 1e-3);
+    }
+
+    nvls_mcast_memory.FreeMcastMemory();
+  };
+
+  std::vector<std::unique_ptr<std::thread>> run_threads;
+  for (int cur_rank = 0; cur_rank < device_count; cur_rank++) {
+    run_threads.emplace_back(std::make_unique<std::thread>(RunAllReduce, cur_rank));
+  }
+  for (int cur_rank = 0; cur_rank < device_count; cur_rank++) {
+    run_threads[cur_rank]->join();
+  }
 #endif
 }
 

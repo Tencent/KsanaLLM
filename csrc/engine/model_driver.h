@@ -36,7 +36,10 @@ class ModelDriver {
   Status GetDeviceMemory(size_t* device_free, size_t* device_total);
 
   // Initialize custom communication.
-  Status InitCustomCommunication(std::shared_ptr<Context> context);
+  Status InitCustomCommunication();
+
+  // Initialize multicast communication.
+  Status InitMulticastCommunication();
 
   // Load weight and model, blocked until all executor finished.
   Status LoadWeight();

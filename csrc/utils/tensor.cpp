@@ -7,15 +7,14 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
-#include <stdexcept>
 #include <string>
-#include <unordered_map>
 
 #include "3rdparty/LLM_kernels/csrc/utils/common.h"
 #include "device/common_device.h"
 #include "device/device_types.h"
-#include "utils/ret_code.h"
-#include "utils/status.h"
+#ifdef ENABLE_CUDA
+#  include "device/nvidia/cuda_utils.h"
+#endif
 
 namespace ksana_llm {
 
@@ -89,8 +88,19 @@ void Tensor::AcquireImpl() {
       } else {
         Malloc(&data_ptr, total_bytes);
       }
+#ifdef ENABLE_CUDA
+    } else if (location == MemoryLocation::LOCATION_MULTICAST) {
+      // NOTE: Use singleton to access NvlsMcastMemory without modifying base APIs
+      auto nvls_mcast_memory = NvlsMcastMemory::GetInstance();
+      KLLM_CHECK(nvls_mcast_memory->GetNvlsHandle() == nullptr);
+      nvls_mcast_memory->AllocMcastMemory(GetTotalBytes());
+      // Set to the unicast pointer for this rank
+      data_ptr = reinterpret_cast<void*>(nvls_mcast_memory->GetNvlsHandle()->uc_ptr);
+#endif
     } else if (location == MemoryLocation::LOCATION_HOST) {
       HostAlloc(&data_ptr, total_bytes);
+    } else {
+      KLLM_THROW(fmt::format("Unexpected memory location: {}", location));
     }
   }
 }
@@ -111,6 +121,10 @@ void Tensor::ReleaseImpl() {
       } else {
         Free(data_ptr);
       }
+#ifdef ENABLE_CUDA
+    } else if (location == MemoryLocation::LOCATION_MULTICAST) {
+      NvlsMcastMemory::GetInstance()->FreeMcastMemory();
+#endif
     } else if (location == MemoryLocation::LOCATION_HOST) {
       HostFree(data_ptr);
     }
