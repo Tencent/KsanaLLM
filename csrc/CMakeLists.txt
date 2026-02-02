@@ -62,8 +62,10 @@ target_link_libraries(ksana_llm_libs INTERFACE
   service
   supervisor
   engine
+  -Wl,--start-group
   executor
   ipc
+  -Wl,--end-group
   utils
   connector
   batch_scheduler

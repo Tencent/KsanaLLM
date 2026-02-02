@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <list>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_interface.h"
+#include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "configure/context.h"
 #include "device/device_types.h"
 #include "utils/memory_allocator_interface.h"
@@ -57,17 +59,20 @@ class FakedBlockAllocator : public BlockAllocatorInterface {
   virtual ~FakedBlockAllocator() {}
 
   virtual void PreAllocateBlocks() override {
+    std::lock_guard<std::mutex> guard(mutex_);
     for (size_t i = 0; i < block_num_; ++i) {
       free_blocks_.push_back(i);
     }
   }
 
   virtual void Clear() override {
+    std::lock_guard<std::mutex> guard(mutex_);
     free_blocks_.clear();
     used_blocks_.clear();
   }
 
   virtual Status AllocateBlocks(size_t block_num, std::vector<int>& blocks) override {
+    std::lock_guard<std::mutex> guard(mutex_);
     blocks.clear();
     size_t needed_block_num = block_num;
     while (needed_block_num > 0 && !free_blocks_.empty()) {
@@ -85,6 +90,7 @@ class FakedBlockAllocator : public BlockAllocatorInterface {
   }
 
   virtual Status FreeBlocks(const std::vector<int>& blocks) override {
+    std::lock_guard<std::mutex> guard(mutex_);
     for (int block_id : blocks) {
       auto it = std::find(used_blocks_.begin(), used_blocks_.end(), block_id);
       if (it != used_blocks_.end()) {
@@ -105,9 +111,15 @@ class FakedBlockAllocator : public BlockAllocatorInterface {
 
   virtual int GetBlocksBaseId() override { return 0; }
 
-  virtual size_t GetFreeBlockNumber() override { return free_blocks_.size(); }
+  virtual size_t GetFreeBlockNumber() override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return free_blocks_.size();
+  }
 
-  virtual size_t GetUsedBlockNumber() override { return used_blocks_.size(); }
+  virtual size_t GetUsedBlockNumber() override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return used_blocks_.size();
+  }
 
  private:
   MemoryLocation location_ = MemoryLocation::LOCATION_HOST;
@@ -124,6 +136,86 @@ class FakedBlockAllocator : public BlockAllocatorInterface {
 
   std::list<int> free_blocks_;
   std::list<int> used_blocks_;
+  std::mutex mutex_;
+};
+
+class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
+ public:
+  FakedBlockAllocatorGroup(const BlockAllocatorGroupConfig& block_allocator_group_config,
+                           std::shared_ptr<MemoryAllocatorInterface> memory_allocator, std::shared_ptr<Context> context,
+                           BlockAllocatorCreationFunc block_allocator_creation_fn)
+      : block_allocator_group_config_(block_allocator_group_config),
+        memory_allocator_(memory_allocator),
+        context_(context),
+        block_allocator_creation_fn_(block_allocator_creation_fn) {
+    Initialize();
+  }
+
+  virtual ~FakedBlockAllocatorGroup() {}
+
+  virtual std::vector<int> GetBlockAllocatorDevices() const override { return block_allocator_group_config_.devices; }
+
+  virtual std::shared_ptr<BlockAllocatorInterface> GetHostBlockAllocator() const override { return host_allocator_; }
+
+  virtual std::shared_ptr<BlockAllocatorInterface> GetDeviceBlockAllocator(int index = 0) const override {
+    size_t ull_idx = static_cast<size_t>(index);
+    if (ull_idx >= block_allocator_group_config_.devices.size()) {
+      return nullptr;
+    }
+    int device_id = block_allocator_group_config_.devices[ull_idx];
+    auto device_it = dev_allocators_.find(device_id);
+    if (device_it == dev_allocators_.end()) {
+      return nullptr;
+    }
+    return device_it->second;
+  }
+
+  virtual Status SwapIn(int index, int device_block_id, int host_block_id) override { return Status(); }
+
+  virtual Status SwapOut(int index, int host_block_id, int device_block_id) override { return Status(); }
+
+  virtual Status BatchSwapOut(int index, const std::vector<int>& host_block_ids,
+                              const std::vector<int>& device_block_ids) override {
+    if (device_block_ids.size() != host_block_ids.size()) {
+      return Status(RET_RUNTIME_FAILED, "BatchSwapOut error, device and host block count mismatch.");
+    }
+    return Status();
+  }
+
+  virtual Status BatchSwapIn(int index, const std::vector<int>& device_block_ids,
+                             const std::vector<int>& host_block_ids) override {
+    if (device_block_ids.size() != host_block_ids.size()) {
+      return Status(RET_RUNTIME_FAILED, "BatchSwapIn error, device and host block count mismatch.");
+    }
+    return Status();
+  }
+
+  virtual const BlockAllocatorGroupConfig& GetBlockAllocatorGroupConfig() const override {
+    return block_allocator_group_config_;
+  }
+
+ private:
+  void Initialize() {
+    host_allocator_ =
+        block_allocator_creation_fn_(MemoryLocation::LOCATION_HOST, block_allocator_group_config_.host_block_num,
+                                     block_allocator_group_config_.block_size,
+                                     /*rank=*/0, memory_allocator_, context_);
+    host_allocator_->PreAllocateBlocks();
+    for (int device_id : block_allocator_group_config_.devices) {
+      dev_allocators_[device_id] = block_allocator_creation_fn_(
+          MemoryLocation::LOCATION_DEVICE, block_allocator_group_config_.device_block_num,
+          block_allocator_group_config_.block_size, device_id, memory_allocator_, context_);
+      dev_allocators_[device_id]->PreAllocateBlocks();
+    }
+  }
+
+ private:
+  BlockAllocatorGroupConfig block_allocator_group_config_;
+  std::shared_ptr<BlockAllocatorInterface> host_allocator_ = nullptr;
+  std::unordered_map<int, std::shared_ptr<BlockAllocatorInterface>> dev_allocators_;
+  std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
+  std::shared_ptr<Context> context_ = nullptr;
+  BlockAllocatorCreationFunc block_allocator_creation_fn_ = nullptr;
 };
 
 // A faked token generator.

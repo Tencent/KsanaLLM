@@ -30,9 +30,6 @@ class PrefixCacheManagerTest : public testing::Test {
     group_1_config.host_block_num = host_block_num;
     group_1_config.block_size = block_token_num * 1024 * 1024;
 
-    BlockAllocatorManagerConfig block_allocator_manager_config;
-    block_allocator_manager_config[1] = group_1_config;
-
     block_allocator_creation_fn_ = [](MemoryLocation location, size_t block_num, size_t block_size, int rank,
                                       std::shared_ptr<MemoryAllocatorInterface> memory_allocator,
                                       std::shared_ptr<Context> context) {
@@ -41,15 +38,14 @@ class PrefixCacheManagerTest : public testing::Test {
 
     context_ = std::make_shared<Context>();
     memory_allocator_ = std::make_shared<FakedMemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
-                                                  block_allocator_creation_fn_);
 
     cache_manager_config.block_token_num = 16;
     cache_manager_config.tensor_para_size = 2;
     cache_manager_config.swap_threadpool_size = 2;
     cache_manager_config.enable_prefix_caching = true;
 
-    block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
+    block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(group_1_config, memory_allocator_, context_,
+                                                                        block_allocator_creation_fn_);
     cache_manager = new PrefixCacheManager(cache_manager_config, block_allocator_group_);
     faked_token_generator = new FakedTokenGenerator();
   }
@@ -123,8 +119,8 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t shared_token_num;
   size_t shared_block_num;
   size_t unique_block_num;
-  cache_manager->GetRequestPrefixBlockNumber(req_id, output_token_ids, shared_block_num, unique_block_num,
-                                             shared_token_num);
+  cache_manager->GetRequestPrefixBlockNumber(req_id, output_token_ids, output_token_ids.size(), shared_block_num,
+                                             unique_block_num, shared_token_num);
 
   // Check request state.
   EXPECT_EQ(cache_manager->cached_requests_.size(), 1);
@@ -154,7 +150,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // Generate new token and update request.
   faked_token_generator->GenerateOneToken(1, output_token_ids);
-  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, output_token_ids.size() - 1, req_block_ids);
+  bool block_merged = false;
+  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, output_token_ids.size() - 1, req_block_ids,
+                                              block_merged);
   EXPECT_TRUE(status.OK());
 
   // All blocks except last should be on tree, check state of every block.
@@ -311,8 +309,8 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t shared_token_num_2 = 0;
   size_t shared_block_num_2 = 0;
   size_t unique_block_num_2 = 0;
-  cache_manager->GetRequestPrefixBlockNumber(req_id_2, output_token_ids_2, shared_block_num_2, unique_block_num_2,
-                                             shared_token_num_2);
+  cache_manager->GetRequestPrefixBlockNumber(req_id_2, output_token_ids_2, output_token_ids_2.size(),
+                                             shared_block_num_2, unique_block_num_2, shared_token_num_2);
 
   // Should be 2 matched blocks and 2 unique block.
   EXPECT_EQ(shared_block_num_2, 2);
@@ -332,8 +330,8 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t shared_token_num_3 = 0;
   size_t shared_block_num_3 = 0;
   size_t unique_block_num_3 = 0;
-  cache_manager->GetRequestPrefixBlockNumber(req_id_3, output_token_ids_3, shared_block_num_3, unique_block_num_3,
-                                             shared_token_num_3);
+  cache_manager->GetRequestPrefixBlockNumber(req_id_3, output_token_ids_3, output_token_ids_3.size(),
+                                             shared_block_num_3, unique_block_num_3, shared_token_num_3);
 
   // Should be 2 matched blocks and 2 unique block.
   EXPECT_EQ(shared_block_num_3, 2);
@@ -348,8 +346,8 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t shared_token_num_5 = 0;
   size_t shared_block_num_5 = 0;
   size_t unique_block_num_5 = 0;
-  cache_manager->GetRequestPrefixBlockNumber(req_id_5, output_token_ids_5, shared_block_num_5, unique_block_num_5,
-                                             shared_token_num_5);
+  cache_manager->GetRequestPrefixBlockNumber(req_id_5, output_token_ids_5, output_token_ids_5.size(),
+                                             shared_block_num_5, unique_block_num_5, shared_token_num_5);
 
   // Should be 2 matched blocks and 2 unique block, used to check recalc of prefix.
   EXPECT_EQ(shared_block_num_5, 2);
@@ -383,18 +381,20 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   faked_token_generator->GenerateOneToken(1, output_token_ids_3);
 
   // update first request token.
-  status =
-      cache_manager->UpdateRequestTokens(req_id_2, output_token_ids_2, output_token_ids_2.size() - 1, req_block_ids_2);
+  block_merged = false;
+  status = cache_manager->UpdateRequestTokens(req_id_2, output_token_ids_2, output_token_ids_2.size() - 1,
+                                              req_block_ids_2, block_merged);
   EXPECT_TRUE(status.OK());
 
   // update second request token, then the 3rd block should be merged.
-  status =
-      cache_manager->UpdateRequestTokens(req_id_3, output_token_ids_3, output_token_ids_3.size() - 1, req_block_ids_3);
+  block_merged = false;
+  status = cache_manager->UpdateRequestTokens(req_id_3, output_token_ids_3, output_token_ids_3.size() - 1,
+                                              req_block_ids_3, block_merged);
   EXPECT_TRUE(status.OK());
 
   // Recheck prefix block of req 5, should be changed.
-  cache_manager->GetRequestPrefixBlockNumber(req_id_5, output_token_ids_5, shared_block_num_5, unique_block_num_5,
-                                             shared_token_num_5);
+  cache_manager->GetRequestPrefixBlockNumber(req_id_5, output_token_ids_5, output_token_ids_5.size(),
+                                             shared_block_num_5, unique_block_num_5, shared_token_num_5);
 
   // Should be 3 matched blocks and 1 unique block, becuase new block generated by req 2 and 3
   EXPECT_EQ(shared_block_num_5, 3);
@@ -473,8 +473,8 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t shared_token_num_4 = 0;
   size_t shared_block_num_4 = 0;
   size_t unique_block_num_4 = 0;
-  cache_manager->GetRequestPrefixBlockNumber(req_id_4, output_token_ids_4, shared_block_num_4, unique_block_num_4,
-                                             shared_token_num_4);
+  cache_manager->GetRequestPrefixBlockNumber(req_id_4, output_token_ids_4, output_token_ids_4.size(),
+                                             shared_block_num_4, unique_block_num_4, shared_token_num_4);
 
   std::vector<std::vector<int>> req_block_ids_4;
   req_block_ids_4.resize(tensor_para_size);
@@ -482,8 +482,9 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_TRUE(status.OK());
 
   // The req 4 have same data with req 2/3.
-  status =
-      cache_manager->UpdateRequestTokens(req_id_4, output_token_ids_4, output_token_ids_4.size() - 1, req_block_ids_4);
+  block_merged = false;
+  status = cache_manager->UpdateRequestTokens(req_id_4, output_token_ids_4, output_token_ids_4.size() - 1,
+                                              req_block_ids_4, block_merged);
   EXPECT_TRUE(status.OK());
 
   // Swap in req 2.
@@ -587,8 +588,8 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
   size_t shared_token_num;
   size_t shared_block_num;
   size_t unique_block_num;
-  cache_manager->GetRequestPrefixBlockNumber(req_id, output_token_ids, shared_block_num, unique_block_num,
-                                             shared_token_num);
+  cache_manager->GetRequestPrefixBlockNumber(req_id, output_token_ids, output_token_ids.size(), shared_block_num,
+                                             unique_block_num, shared_token_num);
 
   // Allocate request block.
   std::vector<std::vector<int>> req_block_ids;
@@ -598,15 +599,17 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
 
   // Generate new token and update request.
   faked_token_generator->GenerateOneToken(1, output_token_ids);
-  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, output_token_ids.size() - 1, req_block_ids);
+  bool block_merged = false;
+  status = cache_manager->UpdateRequestTokens(req_id, output_token_ids, output_token_ids.size() - 1, req_block_ids,
+                                              block_merged);
   EXPECT_TRUE(status.OK());
   int req_id_2 = 2;
   std::vector<int> dst_prefix16_tokens = output_token_ids;
   for (int i = block_token_num; i < dst_prefix16_tokens.size(); i++) {
     dst_prefix16_tokens[i] = (dst_prefix16_tokens[i] + 1) % faked_token_generator->GetVocabSize();
   }
-  cache_manager->GetRequestPrefixBlockNumber(req_id_2, dst_prefix16_tokens, shared_block_num, unique_block_num,
-                                             shared_token_num);
+  cache_manager->GetRequestPrefixBlockNumber(req_id_2, dst_prefix16_tokens, dst_prefix16_tokens.size(),
+                                             shared_block_num, unique_block_num, shared_token_num);
   status = cache_manager->AllocateRequestBlocks(req_id_2, unique_block_num, req_block_ids);
   // req 1 |prefix cache tokens|prefix_last_token|delete_token|flexible_cache_token|
   // req 2 |prefix cache tokens|prefix_last_token|flexible_cache_token|
@@ -677,7 +680,8 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   std::vector<int> output_token_ids;
-  status = cache_manager->UpdateRequestTokens(invalid_id, output_token_ids, 0, req_block_ids);
+  bool block_merged = false;
+  status = cache_manager->UpdateRequestTokens(invalid_id, output_token_ids, 0, req_block_ids, block_merged);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   status = cache_manager->UpdateCachedRequestState(invalid_id, RequestState::kWaiting);

@@ -6,6 +6,7 @@
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/block_allocator/engine_block_allocator.h"
+#include "cache_manager/block_allocator/executor_block_allocator.h"
 #include "device/device_types.h"
 #include "test.h"
 #include "utils/memory_allocator.h"
@@ -32,57 +33,71 @@ class BlockAllocatorTest : public testing::Test {
   std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
 };
 
-TEST_F(BlockAllocatorTest, TestBlockAllocator) {
-  for (MemoryLocation location : {MemoryLocation::LOCATION_HOST, MemoryLocation::LOCATION_DEVICE}) {
-    size_t block_num = 20;
-    size_t block_size = 1024 * 1024;
-    block_allocator_ = std::make_shared<EngineBlockAllocator>(block_num);
-    block_allocator_->PreAllocateBlocks();
+TEST_F(BlockAllocatorTest, TestEngineBlockAllocator) {
+  size_t block_num = 20;
+  block_allocator_ = std::make_shared<EngineBlockAllocator>(block_num);
+  block_allocator_->PreAllocateBlocks();
 
-    // Check block number.
-    EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 20);
-    EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 0);
+  // Check block number.
+  EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 20);
+  EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 0);
 
-    // Allocate
-    std::vector<int> blocks;
-    Status status = block_allocator_->AllocateBlocks(3, blocks);
-    EXPECT_TRUE(status.OK());
+  // Allocate
+  std::vector<int> blocks;
+  Status status = block_allocator_->AllocateBlocks(3, blocks);
+  EXPECT_TRUE(status.OK());
 
-    EXPECT_EQ(blocks.size(), 3);
-    EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 17);
-    EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 3);
+  EXPECT_EQ(blocks.size(), 3);
+  EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 17);
+  EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 3);
 
-    // Free a block
-    block_allocator_->FreeBlocks({*blocks.begin()});
-    blocks.erase(blocks.begin());
+  // Free a block
+  block_allocator_->FreeBlocks({*blocks.begin()});
+  blocks.erase(blocks.begin());
 
-    EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 18);
-    EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 2);
+  EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 18);
+  EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 2);
 
-    // Get ptrs
-    std::vector<void*> addrs;
-    status = block_allocator_->GetBlockPtrs(blocks, addrs);
-    EXPECT_TRUE(status.OK());
+  // EngineBlockAllocator does not implement address helpers.
+  std::vector<void*> addrs;
+  EXPECT_ANY_THROW(block_allocator_->GetBlockPtrs(blocks, addrs));
+  EXPECT_ANY_THROW(block_allocator_->GetBlocksBasePtr());
+  EXPECT_ANY_THROW(block_allocator_->GetBlocksBaseId());
 
-    EXPECT_EQ(addrs.size(), 2);
-    EXPECT_TRUE(addrs[0] != nullptr);
-    EXPECT_TRUE(addrs[1] != nullptr);
+  // Clear
+  block_allocator_->Clear();
+  EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 0);
+  EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 0);
+}
 
-    // Get base ptr
-    void* base_ptr = block_allocator_->GetBlocksBasePtr();
-    if (location == MemoryLocation::LOCATION_HOST) {
-      EXPECT_EQ(base_ptr, nullptr);
-    }
+TEST_F(BlockAllocatorTest, TestExecutorBlockAllocator) {
+  size_t block_num = 4;
+  size_t block_size = 1024;
+  auto executor_allocator = std::make_shared<ExecutorBlockAllocator>(
+      MemoryLocation::LOCATION_HOST, block_num, block_size, /*rank=*/0, memory_allocator_, context_);
+  executor_allocator->PreAllocateBlocks();
 
-    // Get base id
-    int base_id = block_allocator_->GetBlocksBaseId();
-    EXPECT_EQ(base_id, 0);
+  // Address query is supported for executor allocator.
+  std::vector<void*> addrs;
+  Status status = executor_allocator->GetBlockPtrs({0, 1, 2}, addrs);
+  EXPECT_TRUE(status.OK());
+  EXPECT_EQ(addrs.size(), 3);
+  EXPECT_TRUE(addrs[0] != nullptr);
+  EXPECT_TRUE(addrs[1] != nullptr);
+  EXPECT_TRUE(addrs[2] != nullptr);
 
-    // Clear
-    block_allocator_->Clear();
-    EXPECT_EQ(block_allocator_->GetFreeBlockNumber(), 0);
-    EXPECT_EQ(block_allocator_->GetUsedBlockNumber(), 0);
-  }
+  // Base pointer/id are only meaningful in continuous device mode.
+  EXPECT_EQ(executor_allocator->GetBlocksBasePtr(), nullptr);
+  EXPECT_EQ(executor_allocator->GetBlocksBaseId(), 0);
+
+  // Allocation and counters are not implemented for executor allocator.
+  std::vector<int> blocks;
+  EXPECT_ANY_THROW(executor_allocator->AllocateBlocks(1, blocks));
+  EXPECT_ANY_THROW(executor_allocator->FreeBlocks({0}));
+  EXPECT_ANY_THROW(executor_allocator->GetFreeBlockNumber());
+  EXPECT_ANY_THROW(executor_allocator->GetUsedBlockNumber());
+
+  executor_allocator->Clear();
 }
 
 TEST_F(BlockAllocatorTest, TestBlockAllocatorManager) {

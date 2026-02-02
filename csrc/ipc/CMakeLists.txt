@@ -11,6 +11,7 @@ list(FILTER ipc_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "ipc_SRCS: ${ipc_SRCS}")
 
 add_library(ipc STATIC ${ipc_SRCS})
+target_link_libraries(ipc PUBLIC executor)
 
 # for test
 set(IPC_TEST_DEPS ipc runtime device utils executor distributed
