@@ -261,10 +261,10 @@ Status IpcFuncWrapper::InitMulticastCommunication() {
       CreateBroadcastContext(IPC_FUNC_INIT_MULTICAST_COMMUNICATION, true, false, true, true);
   std::shared_ptr<InitMulticastCommunicationRequest> request = std::make_shared<InitMulticastCommunicationRequest>();
 
-  static RandomGenerator<uint64_t> gen;
+  static RandomGenerator<int64_t> gen;
   // Generate a random number to initialize the IPC socket in each executor
   // Ensure positive
-  request->unique_op_id = static_cast<int64_t>(gen());
+  request->unique_op_id = std::abs(gen());
   callback->Reset(executor_num_);
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get()));
   callback->Wait();

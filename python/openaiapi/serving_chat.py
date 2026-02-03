@@ -601,16 +601,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                     current_token_ids=current_token_ids,
                                     delta_token_ids=output_tokenids,
                                     request=request))
-                            # Check tool parser returned content length is abnormal
-                            if delta_message and delta_message.content:
-                                if output_tokenids:
-                                    recalculated_delta_text = self.tokenizer.decode(
-                                        list(output_tokenids), skip_special_tokens=request.skip_special_tokens
-                                        ).rstrip('\ufffd')
-                                    if len(delta_message.content) > len(recalculated_delta_text):
-                                        delta_text = recalculated_delta_text
-                                        delta_message.content = recalculated_delta_text
-                            
+
                             # Post-process tool calls for streaming (DeltaToolCall)
                             if delta_message and delta_message.tool_calls:
                                 self.post_process_tool_calls(delta_message.tool_calls, history_tool_call_cnt)
