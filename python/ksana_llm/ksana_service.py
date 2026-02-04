@@ -33,6 +33,7 @@ CONFIG = {
         "x-remote-ip",
         "kv-comm-group-key",
         "kv-comm-request-id",
+        "traceparent",
         'Content-Type'],
     "DEFAULT_LOG_LEVEL": "INFO",
 }

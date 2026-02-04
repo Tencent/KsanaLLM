@@ -325,7 +325,20 @@ std::string InferRequest::ScheduleStateToStr() const {
      << ", forwarding_tokens.size=" << forwarding_tokens.size() << ", generated_tokens=" << Vector2Str(generated_tokens)
      << ", accepted_tokens=" << Vector2Str(accepted_tokens)
      << ", draft_tokens=" << Vector2Str(draft_tokens.GetDraftTokens())
-     << ", output_tokens.size=" << output_tokens.size() << ", is_eos_generated=" << is_eos_generated_ << " }";
+     << ", output_tokens.size=" << output_tokens.size() << ", is_eos_generated=" << is_eos_generated_;
+
+  // Print request context headers
+  if (req_ctx) {
+    auto it_ip = req_ctx->find("x-remote-ip");
+    auto it_group = req_ctx->find("kv-comm-group-key");
+    auto it_reqid = req_ctx->find("kv-comm-request-id");
+    auto it_trace = req_ctx->find("traceparent");
+    ss << ", x_remote_ip=" << (it_ip != req_ctx->end() ? it_ip->second : "-")
+       << ", kv_comm_group_key=" << (it_group != req_ctx->end() ? it_group->second : "-")
+       << ", kv_comm_request_id=" << (it_reqid != req_ctx->end() ? it_reqid->second : "-")
+       << ", traceparent=" << (it_trace != req_ctx->end() ? it_trace->second : "-");
+  }
+  ss << " }";
   return ss.str();
 }
 

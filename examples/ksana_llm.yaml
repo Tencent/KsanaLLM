@@ -24,6 +24,16 @@ setting:
     # scatter是scatter模式，当node0推理完前面任务时，node0上device0发送数据给node1上device0，device1，device2等等。
     pipeline_para_comm_type: "default"
 
+  # 日志配置
+  log:
+    # 日志目录路径
+    log_dir: "log/"
+    # 单个日志文件最大大小，支持人类可读格式：512mb, 1gb, 100KB 等
+    # 也支持纯数字（字节），默认 512mb
+    max_file_size: "512mb"
+    # 最大备份文件数，默认 2
+    max_backup_count: 2
+
   # 调度相关配置
   batch_scheduler:
     # 调度策略，0表示continuous_batching，默认为0

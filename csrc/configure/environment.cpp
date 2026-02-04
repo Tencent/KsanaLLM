@@ -96,6 +96,18 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     const std::string &value = it->second.as<std::string>();
     profiler_config_.resource_attributes[key] = value;
   }
+
+  // Read log config.
+  LogConfig log_config;
+  log_config.log_dir = yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.log.log_dir", "log/");
+  // 支持人类可读格式，如 "512mb", "1gb"，也支持纯数字（字节）
+  std::string max_file_size_str =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "setting.log.max_file_size", "512mb");
+  log_config.max_file_size = ParseFileSize(max_file_size_str);
+  log_config.max_backup_count =
+      yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.log.max_backup_count", 2);
+  SetLogConfig(log_config);
+
   // quantization_config in yaml takes effect when quantization_config in
   // config.json is null.
   yaml_weight_quant_method_ = yaml_reader.GetScalar<std::string>(

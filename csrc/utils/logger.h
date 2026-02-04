@@ -12,6 +12,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "configure/log_config.h"
 #include "loguru.hpp"
 
 namespace ksana_llm {
@@ -32,7 +34,10 @@ enum Level {
   MULTI_BATCH = 11
 };
 
-extern std::vector<std::string> g_detail_levels;
+// 使用 getter 函数访问 detail levels，避免全局字符串变量
+std::vector<std::string>& GetDetailLevels();
+void ClearDetailLevels();
+void AddDetailLevel(const std::string& level);
 
 // Get log level from environment, this function called only once.
 static std::vector<std::string> GetLogLevels() {
@@ -75,13 +80,32 @@ static std::vector<std::string> GetLogLevels() {
   return valid_levels;
 }
 
+// Set log configuration from LogConfig struct
+void SetLogConfig(const LogConfig& config);
+
+// Get log configuration
+const LogConfig& GetLogConfig();
+
 // Set log filename with postfix, called once.
+// postfix: "_engine", "_executor0", "_python" etc.
 void SetLogFile(const std::string& postfix = "");
 
 // Get log filename from environment, called once.
 std::string GetLogFile();
 
+// Get max log file size (from config or default 100MB)
+size_t GetLogMaxFileSize();
+
+// Get max backup count (from config or default 5)
+int GetLogMaxBackupCount();
+
+// Check and rotate log file if needed (called periodically)
+void RotateLogFiles();
+
 void details_log_handler(void* user_data, const loguru::Message& message);
+
+// Log file callback - writes to file and handles rotation
+void log_file_callback(void* user_data, const loguru::Message& message);
 
 // Init logrun instance.
 // base log level: INFO, DEBUG, WARNING, ERROR, FATAL
@@ -130,22 +154,26 @@ inline void InitLoguru(bool force = false, const std::string& postfix = "") {
     // Set current log file first.
     SetLogFile(postfix);
 
+    // 使用自定义 callback 写入文件，支持日志切割后自动重新打开文件
+    // 不使用 loguru::add_file()，因为它持有文件描述符，切割后会继续写入旧文件
     if (verbosity == loguru::Verbosity_MAX) {
-      g_detail_levels.clear();
+      ClearDetailLevels();
       if (has_debug) {
-        g_detail_levels.push_back("DEBUG");
+        AddDetailLevel("DEBUG");
         for (auto& level : all_details_levels) {
-          g_detail_levels.push_back(level);
+          AddDetailLevel(level);
         }
       } else {
         for (auto& level : input_log_levels) {
-          g_detail_levels.push_back(level);
+          AddDetailLevel(level);
         }
       }
-      loguru::add_file(GetLogFile().c_str(), loguru::Append, loguru::Verbosity_INFO);
+      // 使用自定义 callback 处理所有日志（包括基本级别和 detail 级别）
+      loguru::add_callback("LOG_FILE", log_file_callback, nullptr, loguru::Verbosity_INFO);
       loguru::add_callback("CATEGORY", details_log_handler, nullptr, verbosity);
     } else {
-      loguru::add_file(GetLogFile().c_str(), loguru::Append, verbosity);
+      // 使用自定义 callback 写入文件
+      loguru::add_callback("LOG_FILE", log_file_callback, nullptr, verbosity);
     }
     kIsLoggerInitialized = true;
   }

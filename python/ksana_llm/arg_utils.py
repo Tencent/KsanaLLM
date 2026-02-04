@@ -8,6 +8,8 @@ from typing import Optional, Dict
 import yaml
 from transformers import AutoConfig
 
+from utilize.logger import update_log_config_from_yaml
+
 
 @dataclass
 class EngineArgs:
@@ -45,6 +47,9 @@ class EngineArgs:
 
         with open(config_file, "r") as yaml_file:
             yaml_config = yaml.safe_load(yaml_file)
+
+        # Update log configuration from YAML
+        update_log_config_from_yaml(yaml_config)
 
         # Extract configurations from the YAML file
         model_dir = os.path.abspath(

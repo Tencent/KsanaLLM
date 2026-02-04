@@ -4,184 +4,193 @@
 # [vLLM Project]
 # https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/entrypoints/logger.py
 import datetime
-import json
 import logging
+import logging.handlers
 import os
 import sys
 from collections.abc import Hashable
 from functools import lru_cache, partial
 from logging import Logger
-from logging.config import dictConfig
-from os import path
 from types import MethodType
-from typing import Any, Optional, cast
+from typing import Optional, cast
 
 
-# Configuration variables
-KSANA_CONFIGURE_LOGGING = True
-KSANA_LOGGING_CONFIG_PATH = ""
-KSANA_LOGGING_LEVEL =  "INFO"
+# 日志配置（可从 YAML 读取）
+KSANA_LOG_DIR = "log/"
+KSANA_LOG_FILE = "log/ksana_python.log"
+KSANA_LOG_MAX_SIZE = 536870912  # 512MB
+KSANA_LOG_BACKUP_COUNT = 2
+
+
+def _parse_file_size(size_str) -> int:
+    """
+    解析人类可读的文件大小格式，如 "100mb", "1gb", "512KB"
+    支持: B, KB, MB, GB (大小写不敏感)
+    如果是纯数字，则直接作为字节数
+    """
+    if size_str is None:
+        return 536870912  # 默认 512MB
+    
+    if isinstance(size_str, (int, float)):
+        return int(size_str)
+    
+    size_str = str(size_str).strip().upper()
+    if not size_str:
+        return 536870912
+    
+    # 提取数字和单位
+    import re
+    match = re.match(r'^([\d.]+)\s*([A-Z]*)$', size_str)
+    if not match:
+        return 536870912
+    
+    value = float(match.group(1))
+    unit = match.group(2)
+    
+    multipliers = {
+        '': 1,
+        'B': 1,
+        'K': 1024,
+        'KB': 1024,
+        'M': 1024 * 1024,
+        'MB': 1024 * 1024,
+        'G': 1024 * 1024 * 1024,
+        'GB': 1024 * 1024 * 1024,
+    }
+    
+    return int(value * multipliers.get(unit, 1))
+
 KSANA_LOGGING_PREFIX = "[KSANA] "
-KSANA_LOG_FILE = "ksana.log"
-
 _FORMAT = (f"{KSANA_LOGGING_PREFIX}%(levelname)s %(asctime)s "
            "[%(filename)s:%(lineno)d] %(message)s")
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 
-class NewLineFormatter(logging.Formatter):
-    """Formatter that ensures each log record starts on a new line."""
+def _get_log_level_from_env() -> str:
+    """
+    Get log level from KLLM_LOG_LEVEL environment variable.
     
-    def format(self, record):
-        msg = super().format(record)
-        if record.message != "":
-            parts = msg.split(record.message)
-            msg = msg.replace("\n", "\n" + parts[0])
-        return msg
+    Supports C++ style log levels: DEBUG, INFO, WARNING, ERROR, FATAL
+    Also supports comma-separated values like "INFO,ATTENTION,DEBUG"
+    Returns the most verbose level found.
+    """
+    env_level = os.environ.get("KLLM_LOG_LEVEL", "INFO")
+    
+    # 解析逗号分隔的级别
+    levels = [l.strip().upper() for l in env_level.split(",")]
+    
+    # C++ 到 Python 日志级别映射
+    level_map = {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+        "FATAL": logging.CRITICAL,
+        # 特殊级别（如 ATTENTION, SCHEDULER 等）视为 DEBUG
+        "ATTENTION": logging.DEBUG,
+        "COMMUNICATION": logging.DEBUG,
+        "MOE": logging.DEBUG,
+        "MODEL": logging.DEBUG,
+        "SCHEDULER": logging.DEBUG,
+        "MAIN": logging.DEBUG,
+        "MULTI_BATCH": logging.DEBUG,
+    }
+    
+    # 找到最详细的级别（数值最小）
+    min_level = logging.INFO  # 默认 INFO
+    for level in levels:
+        if level in level_map:
+            min_level = min(min_level, level_map[level])
+    
+    # 转换回字符串
+    level_to_name = {
+        logging.DEBUG: "DEBUG",
+        logging.INFO: "INFO",
+        logging.WARNING: "WARNING",
+        logging.ERROR: "ERROR",
+        logging.CRITICAL: "FATAL",
+    }
+    return level_to_name.get(min_level, "INFO")
 
 
-DEFAULT_LOGGING_CONFIG = {
-    "formatters": {
-        "ksana": {
-            "class": "logging.Formatter",
-            "datefmt": _DATE_FORMAT,
-            "format": _FORMAT,
-        },
-    },
-    "handlers": {
-        "console": {
-            "class": "logging.StreamHandler",
-            "formatter": "ksana",
-            "level": "DEBUG",
-            "stream": "ext://sys.stdout",
-        },
-        "file": {
-            "class": "logging.FileHandler",
-            "formatter": "ksana",
-            "level": "DEBUG",
-            "filename": KSANA_LOG_FILE,
-            "mode": "a",
-            "encoding": "utf-8",
-        },
-    },
-    "loggers": {
-        "ksana": {
-            "handlers": ["console", "file"],
-            "level": "DEBUG",
-            "propagate": False,
-        },
-        "ksana_encoder": {
-            "handlers": ["file"],
-            "level": "INFO",
-            "propagate": False,
-        },
-        "multimodal": {
-            "handlers": ["console", "file"],
-            "level": "DEBUG",
-            "propagate": False,
-        },
-        "openaiapi": {
-            "handlers": ["console", "file"],
-            "level": "INFO",
-            "propagate": False,
-        },
-    },
-    "version": 1,
-    "disable_existing_loggers": False
-}
+# 从环境变量获取日志级别
+KSANA_LOGGING_LEVEL = _get_log_level_from_env()
+
+# 延迟初始化标志
+_LOGGING_INITIALIZED = False
 
 
 @lru_cache
 def _print_info_once(logger: Logger, msg: str, *args: Hashable) -> None:
     """Print info message only once."""
-    # Set the stacklevel to 2 to print the original caller's line info
     logger.info(msg, *args, stacklevel=2)
 
 
 @lru_cache
 def _print_warning_once(logger: Logger, msg: str, *args: Hashable) -> None:
     """Print warning message only once."""
-    # Set the stacklevel to 2 to print the original caller's line info
     logger.warning(msg, *args, stacklevel=2)
 
 
 @lru_cache
 def _print_error_once(logger: Logger, msg: str, *args: Hashable) -> None:
     """Print error message only once."""
-    # Set the stacklevel to 2 to print the original caller's line info
     logger.error(msg, *args, stacklevel=2)
 
 
 class _KsanaLogger(Logger):
-    """
-    Enhanced logger with additional methods.
-    
-    Note:
-        This class is just to provide type information.
-        We actually patch the methods directly on the [`logging.Logger`][]
-        instance to avoid conflicting with other libraries.
-    """
+    """Enhanced logger with additional methods."""
 
     def info_once(self, msg: str, *args: Hashable) -> None:
-        """
-        As [`info`][logging.Logger.info], but subsequent calls with
-        the same message are silently dropped.
-        """
         _print_info_once(self, msg, *args)
 
     def warning_once(self, msg: str, *args: Hashable) -> None:
-        """
-        As [`warning`][logging.Logger.warning], but subsequent calls with
-        the same message are silently dropped.
-        """
         _print_warning_once(self, msg, *args)
     
     def error_once(self, msg: str, *args: Hashable) -> None:
-        """
-        As [`error`][logging.Logger.error], but subsequent calls with
-        the same message are silently dropped.
-        """
         _print_error_once(self, msg, *args)
 
 
-def _configure_ksana_root_logger() -> None:
-    """Configure the root logger for KsanaLLM."""
-    logging_config = dict[str, Any]()
-
-    if not KSANA_CONFIGURE_LOGGING and KSANA_LOGGING_CONFIG_PATH:
-        raise RuntimeError(
-            "KSANA_CONFIGURE_LOGGING evaluated to false, but "
-            "KSANA_LOGGING_CONFIG_PATH was given. KSANA_LOGGING_CONFIG_PATH "
-            "implies KSANA_CONFIGURE_LOGGING. Please enable "
-            "KSANA_CONFIGURE_LOGGING or unset KSANA_LOGGING_CONFIG_PATH.")
-
-    if KSANA_CONFIGURE_LOGGING:
-        logging_config = DEFAULT_LOGGING_CONFIG
-
-    if KSANA_LOGGING_CONFIG_PATH:
-        if not path.exists(KSANA_LOGGING_CONFIG_PATH):
-            raise RuntimeError(
-                "Could not load logging config. File does not exist: %s",
-                KSANA_LOGGING_CONFIG_PATH)
-        with open(KSANA_LOGGING_CONFIG_PATH, encoding="utf-8") as file:
-            custom_config = json.loads(file.read())
-
-        if not isinstance(custom_config, dict):
-            raise ValueError("Invalid logging config. Expected dict, got %s.",
-                             type(custom_config).__name__)
-        logging_config = custom_config
-
-    if logging_config:
-        dictConfig(logging_config)
+def _configure_logging() -> None:
+    """Configure logging with current settings."""
+    log_level = getattr(logging, KSANA_LOGGING_LEVEL, logging.INFO)
+    formatter = logging.Formatter(_FORMAT, _DATE_FORMAT)
+    
+    # 确保日志目录存在
+    os.makedirs(os.path.dirname(KSANA_LOG_FILE), exist_ok=True)
+    
+    # 配置的 logger 名称列表
+    logger_names = ['ksana', 'ksana_llm', 'utilize', 'multimodal', 'openaiapi']
+    
+    for logger_name in logger_names:
+        log = logging.getLogger(logger_name)
+        log.setLevel(log_level)
+        log.propagate = False
+        
+        # 清除已有的 handlers
+        log.handlers.clear()
+        
+        # Console handler
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(formatter)
+        console_handler.setLevel(log_level)
+        log.addHandler(console_handler)
+        
+        # File handler (RotatingFileHandler)
+        file_handler = logging.handlers.RotatingFileHandler(
+            filename=KSANA_LOG_FILE,
+            maxBytes=KSANA_LOG_MAX_SIZE,
+            backupCount=KSANA_LOG_BACKUP_COUNT,
+            encoding='utf-8'
+        )
+        file_handler.setFormatter(formatter)
+        file_handler.setLevel(log_level)
+        log.addHandler(file_handler)
 
 
 def init_logger(name: str) -> _KsanaLogger:
     """
     Initialize a logger with enhanced functionality.
-    
-    The main purpose of this function is to ensure that loggers are
-    retrieved in such a way that we can be sure the root ksana logger has
-    already been configured.
     
     Args:
         name: The name of the logger (typically __name__)
@@ -204,17 +213,72 @@ def init_logger(name: str) -> _KsanaLogger:
     return cast(_KsanaLogger, logger)
 
 
+def update_log_config(log_dir: str = None,
+                      max_file_size: int = None,
+                      max_backup_count: int = None) -> None:
+    """
+    Update logging configuration from YAML settings.
+    
+    This should be called after parsing the YAML config file.
+    
+    Args:
+        log_dir: Log directory path
+        max_file_size: Maximum log file size in bytes
+        max_backup_count: Maximum number of backup files
+    """
+    global KSANA_LOG_DIR, KSANA_LOG_FILE, KSANA_LOG_MAX_SIZE, KSANA_LOG_BACKUP_COUNT
+    global _LOGGING_INITIALIZED
+    
+    if log_dir is not None:
+        KSANA_LOG_DIR = log_dir
+        if not KSANA_LOG_DIR.endswith('/'):
+            KSANA_LOG_DIR += '/'
+        KSANA_LOG_FILE = KSANA_LOG_DIR + "ksana_python.log"
+    
+    if max_file_size is not None:
+        KSANA_LOG_MAX_SIZE = max_file_size
+    
+    if max_backup_count is not None:
+        KSANA_LOG_BACKUP_COUNT = max_backup_count
+    
+    # 配置 logger
+    _configure_logging()
+    _LOGGING_INITIALIZED = True
+
+
+def update_log_config_from_yaml(yaml_config: dict) -> None:
+    """
+    Update logging configuration from parsed YAML config.
+    
+    Args:
+        yaml_config: Parsed YAML configuration dictionary
+    """
+    try:
+        setting = yaml_config.get('setting', {})
+        log_config = setting.get('log', {})
+        
+        # 支持人类可读格式，如 "512mb", "1gb"
+        max_file_size = log_config.get('max_file_size')
+        if max_file_size is not None:
+            max_file_size = _parse_file_size(max_file_size)
+        
+        update_log_config(
+            log_dir=log_config.get('log_dir'),
+            max_file_size=max_file_size,
+            max_backup_count=log_config.get('max_backup_count')
+        )
+    except Exception as e:   # pylint: disable=broad-except
+        logger.warning(f"Failed to parse log config from YAML: {e}")
+
+
 def _trace_calls(log_path, root_dir, frame, event, arg=None):
     """Trace function calls for debugging."""
     if event in ['call', 'return']:
-        # Extract the filename, line number, function name, and the code object
         filename = frame.f_code.co_filename
         lineno = frame.f_lineno
         func_name = frame.f_code.co_name
         if not filename.startswith(root_dir):
-            # only log the functions in the specified root_dir
             return
-        # Log every function call or return
         try:
             last_frame = frame.f_back
             if last_frame is not None:
@@ -222,74 +286,43 @@ def _trace_calls(log_path, root_dir, frame, event, arg=None):
                 last_lineno = last_frame.f_lineno
                 last_func_name = last_frame.f_code.co_name
             else:
-                # initial frame
                 last_filename = ""
                 last_lineno = 0
                 last_func_name = ""
             with open(log_path, 'a') as f:
                 ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
                 if event == 'call':
-                    f.write(f"{ts} Call to"
-                            f" {func_name} in {filename}:{lineno}"
-                            f" from {last_func_name} in {last_filename}:"
-                            f"{last_lineno}\n")
+                    f.write(f"{ts} Call to {func_name} in {filename}:{lineno} "
+                            f"from {last_func_name} in {last_filename}:{last_lineno}\n")
                 else:
-                    f.write(f"{ts} Return from"
-                            f" {func_name} in {filename}:{lineno}"
-                            f" to {last_func_name} in {last_filename}:"
-                            f"{last_lineno}\n")
+                    f.write(f"{ts} Return from {func_name} in {filename}:{lineno} "
+                            f"to {last_func_name} in {last_filename}:{last_lineno}\n")
         except NameError:
-            # modules are deleted during shutdown
             pass
     return partial(_trace_calls, log_path, root_dir)
 
 
-def enable_trace_function_call(log_file_path: str,
-                               root_dir: Optional[str] = None):
+def enable_trace_function_call(log_file_path: str, root_dir: Optional[str] = None):
     """
     Enable tracing of every function call in code under `root_dir`.
-    This is useful for debugging hangs or crashes.
     
     Args:
         log_file_path: The path to the log file.
-        root_dir: The root directory of the code to trace. If None, it is the
-                  ksana_llm root directory.
-
-    Note:
-        This call is thread-level, any threads calling this function
-        will have the trace enabled. Other threads will not be affected.
+        root_dir: The root directory of the code to trace.
     """
     logger.warning(
-        "KSANA_TRACE_FUNCTION is enabled. It will record every"
-        " function executed by Python. This will slow down the code. It "
-        "is suggested to be used for debugging hang or crashes only.")
+        "KSANA_TRACE_FUNCTION is enabled. It will record every "
+        "function executed by Python. This will slow down the code.")
     logger.info("Trace frame log is saved to %s", log_file_path)
     if root_dir is None:
-        # by default, this is the ksana_llm root directory
         root_dir = os.path.dirname(os.path.dirname(__file__))
     sys.settrace(partial(_trace_calls, log_file_path, root_dir))
 
-
-# The root logger is initialized when the module is imported.
-# This is thread-safe as the module is only imported once,
-# guaranteed by the Python GIL.
-_configure_ksana_root_logger()
 
 # Create a logger for this module
 logger = init_logger(__name__)
 
 
-# 便捷函数，用于快速获取logger
 def get_logger(name: str) -> _KsanaLogger:
-    """
-    Get a logger instance.
-    
-    This is a convenience function that wraps init_logger.
-    
-    Args:
-        name: The name of the logger (typically __name__)
-        
-    Returns:
-        An enhanced logger instance
-    """
+    """Get a logger instance."""
     return init_logger(name)

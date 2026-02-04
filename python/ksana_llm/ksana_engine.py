@@ -2,6 +2,7 @@
 #
 # ==============================================================================
 import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
@@ -9,9 +10,12 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 import libtorch_serving
 from transformers import GenerationConfig, PreTrainedTokenizerFast
 
+from utilize.logger import init_logger
 from .arg_utils import EngineArgs
 from .ksana_plugin import KsanaPlugin, PluginConfig
 from .processor_op_base import TokenizerProcessorOpBase
+
+logger = init_logger(__name__)
 
 # Adjust the max_workers to a reasonable number based on the number of CPUs
 model_executor = ThreadPoolExecutor(max_workers=256)
@@ -33,10 +37,17 @@ class PyAsyncStreamingIterator:
         serving_iterator: libtorch_serving.StreamingIterator,
         ksana_plugin: KsanaPlugin,
         ksana_python_input: libtorch_serving.KsanaPythonInput,
+        start_time: float = None,
+        input_tokens: int = 0,
+        headers_info: str = "",
     ):
         self._serving_iterator = serving_iterator
         self._ksana_plugin = ksana_plugin
         self._ksana_python_input = ksana_python_input
+        self._start_time = start_time or time.time()
+        self._input_tokens = input_tokens
+        self._headers_info = headers_info
+        self._output_tokens = 0
 
     def __aiter__(self):
         return self
@@ -57,16 +68,24 @@ class PyAsyncStreamingIterator:
             self._ksana_plugin.postprocess(
                 self._ksana_python_input, ksana_python_output
             )
+            # 累加输出 token 数（每次迭代返回的是新增的 token）
+            if hasattr(ksana_python_output, 'output_tokens') and ksana_python_output.output_tokens:
+                self._output_tokens = len(ksana_python_output.output_tokens)
             return ksana_python_output
         elif status.GetCode() == libtorch_serving.RetCode.RET_STOP_ITERATION:
-            # If the iteration has finished, raise a StopAsyncIteration
-            # exception
+            # If the iteration has finished, log completion and raise StopAsyncIteration
+            elapsed_ms = (time.time() - self._start_time) * 1000
+            logger.info(f"ACCESS| streaming=true input_tokens={self._input_tokens} "
+                       f"output_tokens={self._output_tokens} status=OK elapsed={elapsed_ms:.2f}ms {self._headers_info}")
             raise StopAsyncIteration(
                 f"Iterator finished, ret code {status.GetCode()}, message {status.GetMessage()}."
             )
         else:
-            # If an error occurred during iteration, raise a RuntimeError
-            # exception
+            # If an error occurred during iteration, log error and raise RuntimeError
+            elapsed_ms = (time.time() - self._start_time) * 1000
+            logger.info(f"ACCESS| streaming=true input_tokens={self._input_tokens} "
+                       f"output_tokens={self._output_tokens} status=FAILED "
+                       f"elapsed={elapsed_ms:.2f}ms {self._headers_info}")
             raise RuntimeError(
                 f"Iterator error, ret code {status.GetCode()}, message {status.GetMessage()}."
             )
@@ -91,11 +110,16 @@ class KsanaLLMEngine:
             pre_post_processor: The pre/post processor that contains the tokenizer.
         """
         self._config_file = config_file
+        
+        import os
+        log_level = os.environ.get("KLLM_LOG_LEVEL", "INFO")
+        logger.debug(f"KsanaLLMEngine initializing with config_file={config_file}, KLLM_LOG_LEVEL={log_level}")
 
         # The serving instance.
         self._serving = libtorch_serving.Serving(self._config_file, True, -1)
 
         self._ksana_plugin = KsanaPlugin(plugin_config)
+        logger.debug(f"KsanaPlugin initialized with plugin_name={plugin_config.plugin_name}")
 
         if endpoint_config.endpoint != "python":
             self._serving.endpoint_config.type = libtorch_serving.EndpointType.RPC
@@ -398,6 +422,25 @@ class KsanaLLMEngine:
     def _call_serving_forward(self, request_bytes, req_ctx):
         return self._serving.forward(request_bytes, req_ctx)
 
+    def _format_access_log_headers(self, req_ctx: Dict[str, str]) -> str:
+        """Format request headers for access log."""
+        # 要记录的 header 字段
+        header_fields = [
+            "x-remote-ip",
+            "kv-comm-group-key", 
+            "kv-comm-request-id",
+            "traceparent",
+        ]
+        
+        parts = []
+        for field in header_fields:
+            value = req_ctx.get(field, "-") if req_ctx else "-"
+            # 将 header 名称转换为下划线格式
+            key = field.replace("-", "_")
+            parts.append(f"{key}={value}")
+        
+        return " ".join(parts)
+
     async def generate(
         self,
         request_dict: Dict[str, Any],
@@ -406,13 +449,22 @@ class KsanaLLMEngine:
         req_ctx: Optional[Dict[str, str]] = None,
     ) -> Tuple[Any, Union[Dict[str, Any], AsyncGenerator]]:
         """The model generate interface."""
+        start_time = time.time()
+
         if req_ctx is None:
             req_ctx = {}
+
+        # 格式化 header 信息用于 access log
+        headers_info = self._format_access_log_headers(req_ctx)
 
         # Build a  transformers generation_config from the request_dict
         # used to validate the values
         generation_config = self._build_generator_config(
             request_dict.get("sampling_config", {}))
+        
+        logger.debug(f"generation_config: max_new_tokens={generation_config.max_new_tokens}, "
+                    f"temperature={generation_config.temperature}, "
+                    f"top_p={generation_config.top_p}, top_k={generation_config.top_k}")
 
         # Build the ksana_python_input object in executor to avoid blocking event loop
         # This is especially important for KsanaPluginEPD which makes synchronous ZMQ calls
@@ -423,6 +475,9 @@ class KsanaLLMEngine:
             request_dict,
             generation_config
         )
+        
+        # 获取输入 token 数量（用于 access log）
+        input_tokens = len(ksana_python_input.input_tokens) if ksana_python_input.input_tokens else 0
         if streamer:
             status, streaming_iterator = await loop.run_in_executor(
                 model_executor,
@@ -432,10 +487,15 @@ class KsanaLLMEngine:
             )
 
             if not status.OK():
+                elapsed_ms = (time.time() - start_time) * 1000
+                logger.info(f"ACCESS| streaming=true input_tokens={input_tokens} "
+                           f"status=FAILED elapsed={elapsed_ms:.2f}ms {headers_info}")
                 return status, None
 
+            # streaming 模式返回迭代器，完成日志在迭代器结束时记录
             return status, PyAsyncStreamingIterator(
-                streaming_iterator, self._ksana_plugin, ksana_python_input
+                streaming_iterator, self._ksana_plugin, ksana_python_input,
+                start_time=start_time, input_tokens=input_tokens, headers_info=headers_info
             )
 
         status, ksana_python_output = await loop.run_in_executor(
@@ -444,9 +504,23 @@ class KsanaLLMEngine:
             ksana_python_input,
             req_ctx
         )
+        
+        elapsed_ms = (time.time() - start_time) * 1000
+        
         if not status.OK():
+            logger.info(f"ACCESS| streaming=false input_tokens={input_tokens} "
+                       f"output_tokens=0 status=FAILED elapsed={elapsed_ms:.2f}ms {headers_info}")
             return status, None
+        
         self._ksana_plugin.postprocess(ksana_python_input, ksana_python_output)
+        
+        # 获取输出 token 数量
+        output_tokens = len(ksana_python_output.output_tokens) \
+            if hasattr(ksana_python_output, 'output_tokens') \
+                and ksana_python_output.output_tokens else 0
+        
+        logger.info(f"ACCESS| streaming=false input_tokens={input_tokens} "
+                   f"output_tokens={output_tokens} status=OK elapsed={elapsed_ms:.2f}ms {headers_info}")
 
         return status, ksana_python_output
 
