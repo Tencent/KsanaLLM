@@ -41,6 +41,9 @@ struct IpcContext {
   // Whehter it is a one-way invocation, no waiting and skip result if it is true.
   bool is_oneway = false;
 
+  // Whether it is a heavy invoke, that should execute in a separate threadpool.
+  bool is_heavy = false;
+
   // whether all executors share the same callable object.
   bool share_callable = false;
 
@@ -92,6 +95,7 @@ struct IpcFuncInfo {
   std::shared_ptr<IpcResponse> response;
   std::shared_ptr<IpcCallable> callable;
   std::shared_ptr<IpcCallback> callback;
+  std::shared_ptr<std::mutex> mutex;
 };
 
 // The serialized ipc packet, request or response, include contex.

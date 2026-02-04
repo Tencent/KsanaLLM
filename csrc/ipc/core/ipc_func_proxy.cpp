@@ -4,12 +4,17 @@
 
 #include "ipc/core/ipc_func_proxy.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #include "device/device_utils.h"
+#include "distributed/packet_type.h"
 #include "ipc/core/ipc_func_types.h"
 
 namespace ksana_llm {
+
+// The thread num of ipc long task.
+const size_t LONG_TASK_THREAD_NUM = 4;
 
 IpcFuncProxy::IpcFuncProxy(size_t executor_num, bool is_engine, int executor_id, bool initialize_device) {
   executor_num_ = executor_num;
@@ -54,9 +59,19 @@ void IpcFuncProxy::Initialize() {
     ipc_broadcast_exec_thread_ = std::unique_ptr<std::thread>(
         new std::thread(&IpcFuncProxy::ExecuteIpcPackets, this, -1, ipc_channel_manager_->GetBroadcastChannel()));
   }
+
+  ipc_long_task_exec_threads_.resize(LONG_TASK_THREAD_NUM);
+  for (size_t i = 0; i < LONG_TASK_THREAD_NUM; ++i) {
+    ipc_long_task_exec_threads_[i] =
+        std::unique_ptr<std::thread>(new std::thread(&IpcFuncProxy::ExecuteIpcLongTasks, this));
+  }
 }
 
 void IpcFuncProxy::Destroy() {
+  if (destroyed_) {
+    return;
+  }
+  destroyed_ = true;
   stopped_ = true;
 
   // broadcast.
@@ -83,6 +98,13 @@ void IpcFuncProxy::Destroy() {
     ipc_channel_manager_->GetEngine2ExecutorChannel(ipc_executor_id_)->Stop();
     ipc_channel_manager_->GetExecutor2EngineChannel(ipc_executor_id_)->Stop();
   }
+
+  ipc_long_task_queue_.Stop();
+  for (size_t i = 0; i < LONG_TASK_THREAD_NUM; ++i) {
+    if (ipc_long_task_exec_threads_[i] && ipc_long_task_exec_threads_[i]->joinable()) {
+      ipc_long_task_exec_threads_[i]->join();
+    }
+  }
 }
 
 Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
@@ -104,11 +126,20 @@ Status IpcFuncProxy::Invoke(const IpcRequest* request, IpcResponse* response, Ip
       return Status(RET_INVALID_ARGUMENT, "IpcFuncProxy error, response can not be null in sync mode.");
     }
 
-    ipc_notifiers_[context->exec_seq] = std::make_shared<IpcNotifier>(response);
-    WaitingUntilIpcFuncFinished(ipc_notifiers_[context->exec_seq]);
+    std::shared_ptr<IpcNotifier> ipc_notifier = std::make_shared<IpcNotifier>(response);
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ipc_notifiers_[context->exec_seq] = ipc_notifier;
+    }
+
+    WaitingUntilIpcFuncFinished(ipc_notifier);
 
     // Clear notifier when finished.
-    ipc_notifiers_.erase(context->exec_seq);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ipc_notifiers_.erase(context->exec_seq);
+    }
   }
 
   return Status();
@@ -194,6 +225,107 @@ void IpcFuncProxy::SendIpcResponse(const IpcResponse* response, IpcContext* cont
   }
 }
 
+void IpcFuncProxy::ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcContext* context_ptr, void* data_ptr) {
+  // Deserialize and execution.
+  if (!context_ptr->is_response) {
+    int func_info_id = context_ptr->share_callable ? -1 : executor_id;
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(context_ptr->func_id, func_info_id);
+
+    // Heavy tasks are executed by multiple threads concurrently, so we must lock
+    // to protect shared request/response objects even when share_callable is false.
+    // Normal tasks are executed serially in a single thread, so no lock is needed.
+    bool need_lock = context_ptr->share_callable || context_ptr->is_heavy;
+
+    if (need_lock) {
+      ipc_func_info.mutex->lock();
+    }
+
+    // This will change ipc_func_info.request state, so it is not thread-safe.
+    ipc_func_info.request->Deserialize(data_ptr);
+    ipc_func_info.request->role = ipc_role_;
+    ipc_func_info.request->rank = current_rank;
+    ipc_func_info.callable->Call(ipc_func_info.request.get(), ipc_func_info.response.get(), context_ptr);
+
+    // Send response only if not in oneway invocation.
+    if (!context_ptr->is_oneway) {
+      SendIpcResponse(ipc_func_info.response.get(), context_ptr);
+    }
+
+    if (need_lock) {
+      ipc_func_info.mutex->unlock();
+    }
+  } else {
+    int func_info_id = context_ptr->share_callback ? -1 : executor_id;
+    IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(context_ptr->func_id, func_info_id);
+
+    // async mode, callback.
+    if (context_ptr->is_async) {
+      // Heavy task callbacks may also be executed concurrently
+      bool need_lock = context_ptr->share_callback || context_ptr->is_heavy;
+
+      if (need_lock) {
+        ipc_func_info.mutex->lock();
+      }
+
+      ipc_func_info.response->Deserialize(data_ptr);
+      ipc_func_info.response->role = ipc_role_;
+      ipc_func_info.response->rank = current_rank;
+      ipc_func_info.callback->Call(ipc_func_info.response.get(), context_ptr);
+
+      if (need_lock) {
+        ipc_func_info.mutex->unlock();
+      }
+
+    } else {
+      // sync mode, weakup waiting caller.
+      std::shared_ptr<IpcNotifier> ipc_notifier = GetIpcNotifier(context_ptr->exec_seq);
+      ipc_notifier->response->Deserialize(data_ptr);
+      ipc_notifier->response->role = ipc_role_;
+      ipc_notifier->response->rank = current_rank;
+      NotifyWaitingIpcFunc(ipc_notifier);
+    }
+  }
+}
+
+void IpcFuncProxy::AppendLongTaskQueue(int executor_id, void* serialized_packet, size_t bytes) {
+  IpcTask ipc_task;
+  ipc_task.executor_id = executor_id;
+  ipc_task.packet = malloc(bytes);
+  if (!ipc_task.packet) {
+    KLLM_THROW(fmt::format("AppendLongTaskQueue error, malloc {} bytes error.", bytes));
+  }
+
+  memcpy(ipc_task.packet, serialized_packet, bytes);
+  ipc_long_task_queue_.Put(ipc_task);
+}
+
+Status IpcFuncProxy::ExecuteIpcLongTasks() {
+  int current_rank = 0;
+  if (ipc_role_ == IpcRole::IPC_ROLE_EXECUTOR) {
+    if (initialize_device_) {
+      SetDevice(ipc_executor_id_);
+    }
+    current_rank = ipc_executor_id_;
+  }
+
+  while (!stopped_) {
+    IpcTask ipc_task = ipc_long_task_queue_.Get();
+    void* packet = ipc_task.packet;
+    if (!packet) {
+      KLLM_LOG_INFO << "ExecuteIpcLongTasks stopped.";
+      break;
+    }
+
+    IpcContext* context_ptr = reinterpret_cast<IpcContext*>(packet);
+    void* data_ptr = reinterpret_cast<void*>(context_ptr + 1);
+
+    int executor_id = ipc_task.executor_id;
+    ExecuteIpcPacketsImpl(executor_id, current_rank, context_ptr, data_ptr);
+    free(packet);
+  }
+  return Status();
+}
+
 Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProcessChannel> ipc_channel) {
   int current_rank = 0;
   if (ipc_role_ == IpcRole::IPC_ROLE_EXECUTOR) {
@@ -214,56 +346,11 @@ Status IpcFuncProxy::ExecuteIpcPackets(int executor_id, std::shared_ptr<IpcProce
     IpcContext* context_ptr = reinterpret_cast<IpcContext*>(size_ptr + 1);
     void* data_ptr = reinterpret_cast<void*>(context_ptr + 1);
 
-    // Deserialize and execution.
-    if (!context_ptr->is_response) {
-      int func_info_id = context_ptr->share_callable ? -1 : executor_id;
-      IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(context_ptr->func_id, func_info_id);
-
-      if (context_ptr->share_callable) {
-        share_mutex_.lock();
-      }
-
-      // This will change ipc_func_info.request state, so it is not thread-safe.
-      ipc_func_info.request->Deserialize(data_ptr);
-      ipc_func_info.request->role = ipc_role_;
-      ipc_func_info.request->rank = current_rank;
-      ipc_func_info.callable->Call(ipc_func_info.request.get(), ipc_func_info.response.get(), context_ptr);
-
-      if (context_ptr->share_callable) {
-        share_mutex_.unlock();
-      }
-
-      // Send response only if not in oneway invocation.
-      if (!context_ptr->is_oneway) {
-        SendIpcResponse(ipc_func_info.response.get(), context_ptr);
-      }
+    if (!context_ptr->is_heavy) {
+      ExecuteIpcPacketsImpl(executor_id, current_rank, context_ptr, data_ptr);
     } else {
-      int func_info_id = context_ptr->share_callback ? -1 : executor_id;
-      IpcFuncInfo& ipc_func_info = GetIpcFuncInfo(context_ptr->func_id, func_info_id);
-
-      // async mode, callback.
-      if (context_ptr->is_async) {
-        if (context_ptr->share_callback) {
-          share_mutex_.lock();
-        }
-
-        ipc_func_info.response->Deserialize(data_ptr);
-        ipc_func_info.response->role = ipc_role_;
-        ipc_func_info.response->rank = current_rank;
-        ipc_func_info.callback->Call(ipc_func_info.response.get(), context_ptr);
-
-        if (context_ptr->share_callback) {
-          share_mutex_.unlock();
-        }
-
-      } else {
-        // sync mode, weakup waiting caller.
-        std::shared_ptr<IpcNotifier>& ipc_notifier = GetIpcNotifier(context_ptr->exec_seq);
-        ipc_notifier->response->Deserialize(data_ptr);
-        ipc_notifier->response->role = ipc_role_;
-        ipc_notifier->response->rank = current_rank;
-        NotifyWaitingIpcFunc(ipc_notifier);
-      }
+      // The value of size_ptr is not including the sizeof(size_t) bytes itself.
+      AppendLongTaskQueue(executor_id, context_ptr, *size_ptr);
     }
 
     if (!ipc_channel->ReadAndUnlock()) {
@@ -285,7 +372,8 @@ IpcFuncInfo& IpcFuncProxy::GetIpcFuncInfo(int func_id, int executor_id) {
   return ipc_func_infos_[func_id][executor_id];
 }
 
-std::shared_ptr<IpcNotifier>& IpcFuncProxy::GetIpcNotifier(size_t exec_seq) {
+std::shared_ptr<IpcNotifier> IpcFuncProxy::GetIpcNotifier(size_t exec_seq) {
+  std::lock_guard<std::mutex> lock(mutex_);
   if (ipc_notifiers_.find(exec_seq) == ipc_notifiers_.end()) {
     KLLM_THROW(fmt::format("GetIpcNotifier error, the exec seq {} is not existed.", exec_seq));
   }

@@ -176,6 +176,10 @@ class IpcFuncWrapper {
   // Get IPC function proxy for accessing callables
   std::shared_ptr<IpcFuncProxy> GetIpcFuncProxy() { return ipc_func_proxy_; }
 
+  // Stop all channels and join threads without destroying; use before waitpid in
+  // tests so the child can exit while mutexes are still valid.
+  void Shutdown();
+
  private:
   void SetIpcFunctions();
   // Get the BatchSwapCompletionCallable for registering waiters (engine side)

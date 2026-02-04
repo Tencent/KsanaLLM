@@ -839,4 +839,574 @@ TEST_F(IpcFuncProxyTest, DestroyAndCleanup) {
   delete proxy;
 }
 
+// ============================================================================
+// Long Task Tests
+// ============================================================================
+
+// Heavy task callable that simulates long-running operations
+class HeavyTaskCallable : public IpcCallable {
+ public:
+  Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override {
+    const SimpleTestRequest* req = static_cast<const SimpleTestRequest*>(request);
+    SimpleTestResponse* rsp = static_cast<SimpleTestResponse*>(response);
+
+    // Simulate heavy computation
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    rsp->result = req->value * 3;
+    rsp->success = true;
+
+    // Update test state
+    {
+      std::lock_guard<std::mutex> lock(g_test_state.mutex);
+      g_test_state.actual_value = req->value;  // Use assignment instead of accumulation
+      g_test_state.invoked = true;
+      g_test_state.invoke_count++;
+      g_test_state.cv.notify_all();
+    }
+
+    return Status();
+  }
+};
+
+// Heavy task callback
+class HeavyTaskCallback : public IpcCallback {
+ public:
+  Status Call(const IpcResponse* response, IpcContext* context) override {
+    const SimpleTestResponse* rsp = static_cast<const SimpleTestResponse*>(response);
+
+    {
+      std::lock_guard<std::mutex> lock(g_test_state.mutex);
+      g_test_state.actual_value += rsp->result;
+      g_test_state.invoked = true;
+      g_test_state.invoke_count++;
+      g_test_state.cv.notify_all();
+    }
+
+    return Status();
+  }
+};
+
+constexpr int TEST_FUNC_HEAVY = 2000;
+
+TEST_F(IpcFuncProxyTest, HeavyTaskSyncInvocation) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for invocation
+      g_test_state.WaitForInvocation(1, 10000);
+
+      EXPECT_EQ(g_test_state.actual_value, 50);
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Prepare heavy task request
+    SimpleTestRequest request;
+    request.value = 50;
+    request.message = "heavy task";
+
+    SimpleTestResponse response;
+
+    IpcContext context;
+    context.func_id = TEST_FUNC_HEAVY;
+    context.from_rank = 0;
+    context.to_rank = 0;
+    context.is_async = false;
+    context.is_oneway = false;
+    context.is_heavy = true;  // Mark as heavy task
+
+    // Invoke synchronously
+    Status status = engine_proxy.Invoke(&request, &response, &context);
+    EXPECT_TRUE(status.OK());
+    EXPECT_EQ(response.result, 150);  // 50 * 3
+    EXPECT_TRUE(response.success);
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+TEST_F(IpcFuncProxyTest, HeavyTaskAsyncInvocation) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for invocation
+      g_test_state.WaitForInvocation(1, 10000);
+
+      EXPECT_EQ(g_test_state.actual_value, 60);
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Prepare heavy task request
+    SimpleTestRequest request;
+    request.value = 60;
+    request.message = "async heavy task";
+
+    IpcContext context;
+    context.func_id = TEST_FUNC_HEAVY;
+    context.from_rank = 0;
+    context.to_rank = 0;
+    context.is_async = true;
+    context.is_oneway = false;
+    context.is_heavy = true;  // Mark as heavy task
+
+    // Invoke asynchronously
+    Status status = engine_proxy.Invoke(&request, nullptr, &context);
+    EXPECT_TRUE(status.OK());
+
+    // Wait for callback (only callback runs in parent process)
+    g_test_state.WaitForInvocation(1, 10000);
+    EXPECT_EQ(g_test_state.actual_value, 180);  // 60*3 (only callback result in parent process)
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+TEST_F(IpcFuncProxyTest, MultipleHeavyTasksConcurrent) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for multiple invocations
+      g_test_state.WaitForInvocation(5, 10000);
+
+      // Verify all tasks were executed
+      EXPECT_EQ(g_test_state.actual_value, 10 + 20 + 30 + 40 + 50);
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Send multiple heavy tasks
+    std::vector<int> values = {10, 20, 30, 40, 50};
+    for (int val : values) {
+      SimpleTestRequest request;
+      request.value = val;
+      SimpleTestResponse response;
+
+      IpcContext context;
+      context.func_id = TEST_FUNC_HEAVY;
+      context.from_rank = 0;
+      context.to_rank = 0;
+      context.is_async = false;
+      context.is_oneway = false;
+      context.is_heavy = true;
+
+      Status status = engine_proxy.Invoke(&request, &response, &context);
+      EXPECT_TRUE(status.OK());
+      EXPECT_EQ(response.result, val * 3);
+    }
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+TEST_F(IpcFuncProxyTest, MixedHeavyAndNormalTasks) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<SimpleTestCallable, SimpleTestRequest, SimpleTestResponse, SimpleTestCallback>(
+          TEST_FUNC_SIMPLE);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for both normal and heavy tasks
+      g_test_state.WaitForInvocation(6, 10000);  // 3 normal + 3 heavy
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<SimpleTestCallable, SimpleTestRequest, SimpleTestResponse, SimpleTestCallback>(
+        TEST_FUNC_SIMPLE);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Send mixed tasks
+    for (int i = 0; i < 3; ++i) {
+      // Normal task
+      {
+        SimpleTestRequest request;
+        request.value = i;
+        SimpleTestResponse response;
+
+        IpcContext context;
+        context.func_id = TEST_FUNC_SIMPLE;
+        context.from_rank = 0;
+        context.to_rank = 0;
+        context.is_async = false;
+        context.is_heavy = false;
+
+        Status status = engine_proxy.Invoke(&request, &response, &context);
+        EXPECT_TRUE(status.OK());
+      }
+
+      // Heavy task
+      {
+        SimpleTestRequest request;
+        request.value = i + 10;
+        SimpleTestResponse response;
+
+        IpcContext context;
+        context.func_id = TEST_FUNC_HEAVY;
+        context.from_rank = 0;
+        context.to_rank = 0;
+        context.is_async = false;
+        context.is_heavy = true;
+
+        Status status = engine_proxy.Invoke(&request, &response, &context);
+        EXPECT_TRUE(status.OK());
+      }
+    }
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+TEST_F(IpcFuncProxyTest, HeavyTaskOnewayInvocation) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for invocation
+      g_test_state.WaitForInvocation(1, 10000);
+
+      EXPECT_EQ(g_test_state.actual_value, 88);
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Prepare heavy task request
+    SimpleTestRequest request;
+    request.value = 88;
+    request.message = "oneway heavy task";
+
+    IpcContext context;
+    context.func_id = TEST_FUNC_HEAVY;
+    context.from_rank = 0;
+    context.to_rank = 0;
+    context.is_async = true;
+    context.is_oneway = true;
+    context.is_heavy = true;  // Mark as heavy task
+
+    // Invoke oneway
+    Status status = engine_proxy.Invoke(&request, nullptr, &context);
+    EXPECT_TRUE(status.OK());
+
+    // Give time for task to be processed
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+TEST_F(IpcFuncProxyTest, HeavyTaskBroadcast) {
+  std::vector<pid_t> child_pids;
+
+  // Create multiple executors
+  for (size_t i = 0; i < executor_num_; ++i) {
+    pid_t pid = fork();
+    ASSERT_NE(pid, -1);
+
+    if (pid == 0) {
+      // Child process: Executor
+      try {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        IpcFuncProxy executor_proxy(executor_num_, false, i, false);
+        executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+            TEST_FUNC_HEAVY);
+
+        // Wait for invocation
+        g_test_state.WaitForInvocation(1, 10000);
+
+        EXPECT_EQ(g_test_state.actual_value, 75);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        executor_proxy.Destroy();
+        exit(0);
+      } catch (...) {
+        exit(1);
+      }
+    } else {
+      child_pids.push_back(pid);
+    }
+  }
+
+  // Parent process: Engine
+  IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+  engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+      TEST_FUNC_HEAVY);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+  // Prepare broadcast heavy task request
+  SimpleTestRequest request;
+  request.value = 75;
+  request.message = "broadcast heavy task";
+
+  IpcContext context;
+  context.func_id = TEST_FUNC_HEAVY;
+  context.from_rank = 0;
+  context.to_rank = -1;  // Broadcast to all
+  context.is_async = true;
+  context.is_oneway = false;
+  context.is_heavy = true;  // Mark as heavy task
+
+  // Invoke broadcast
+  Status status = engine_proxy.Invoke(&request, nullptr, &context);
+  EXPECT_TRUE(status.OK());
+
+  // Wait for all callbacks
+  g_test_state.WaitForInvocation(executor_num_, 10000);  // Only callbacks run in parent process
+
+  // Verify accumulated result (only callback results in parent process)
+  EXPECT_EQ(g_test_state.actual_value, 75 * 3 * executor_num_);  // 75*3*2 = 450
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  engine_proxy.Destroy();
+
+  // Wait for all children
+  for (pid_t pid : child_pids) {
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+TEST_F(IpcFuncProxyTest, HeavyTaskStressTest) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for many invocations
+      g_test_state.WaitForInvocation(20, 30000);
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    // Send many heavy tasks rapidly
+    for (int i = 0; i < 20; ++i) {
+      SimpleTestRequest request;
+      request.value = i;
+      SimpleTestResponse response;
+
+      IpcContext context;
+      context.func_id = TEST_FUNC_HEAVY;
+      context.from_rank = 0;
+      context.to_rank = 0;
+      context.is_async = false;
+      context.is_heavy = true;
+
+      Status status = engine_proxy.Invoke(&request, &response, &context);
+      EXPECT_TRUE(status.OK());
+      EXPECT_EQ(response.result, i * 3);
+    }
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
+// Test to verify that normal and heavy tasks can truly execute in parallel
+// Note: Due to IpcFuncInfo mutex, same func_id calls are serialized.
+// This test verifies that DIFFERENT func_ids (normal vs heavy) can execute in parallel.
+TEST_F(IpcFuncProxyTest, ParallelExecutionOfNormalAndHeavyTasks) {
+  pid_t pid = fork();
+  ASSERT_NE(pid, -1);
+
+  if (pid == 0) {
+    // Child process: Executor
+    try {
+      IpcFuncProxy executor_proxy(executor_num_, false, 0, false);
+      executor_proxy.SetFuncInfo<SimpleTestCallable, SimpleTestRequest, SimpleTestResponse, SimpleTestCallback>(
+          TEST_FUNC_SIMPLE);
+      executor_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+          TEST_FUNC_HEAVY);
+
+      // Wait for all tasks to complete
+      // 1 heavy task + 5 normal tasks = 6 total
+      g_test_state.WaitForInvocation(6, 15000);
+
+      executor_proxy.Destroy();
+      exit(0);
+    } catch (...) {
+      exit(1);
+    }
+  } else {
+    // Parent process: Engine
+    IpcFuncProxy engine_proxy(executor_num_, true, 0, false);
+    engine_proxy.SetFuncInfo<SimpleTestCallable, SimpleTestRequest, SimpleTestResponse, SimpleTestCallback>(
+        TEST_FUNC_SIMPLE);
+    engine_proxy.SetFuncInfo<HeavyTaskCallable, SimpleTestRequest, SimpleTestResponse, HeavyTaskCallback>(
+        TEST_FUNC_HEAVY);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    auto start_time = std::chrono::steady_clock::now();
+
+    // Send 1 heavy task (takes ~100ms) - will be executed by long task thread
+    std::thread heavy_task_thread([&engine_proxy]() {
+      SimpleTestRequest request;
+      request.value = 100;
+      SimpleTestResponse response;
+
+      IpcContext context;
+      context.func_id = TEST_FUNC_HEAVY;
+      context.from_rank = 0;
+      context.to_rank = 0;
+      context.is_async = false;
+      context.is_heavy = true;
+
+      Status status = engine_proxy.Invoke(&request, &response, &context);
+      EXPECT_TRUE(status.OK());
+    });
+
+    // Immediately send 5 normal tasks sequentially (should complete quickly)
+    // These should NOT be blocked by the heavy task because they use different func_id
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));  // Small delay to ensure heavy task is queued
+
+    for (int i = 0; i < 5; ++i) {
+      SimpleTestRequest request;
+      request.value = i;
+      SimpleTestResponse response;
+
+      IpcContext context;
+      context.func_id = TEST_FUNC_SIMPLE;
+      context.from_rank = 0;
+      context.to_rank = 0;
+      context.is_async = false;
+      context.is_heavy = false;
+
+      Status status = engine_proxy.Invoke(&request, &response, &context);
+      EXPECT_TRUE(status.OK());
+      EXPECT_EQ(response.result, i * 2);
+    }
+
+    auto normal_tasks_end_time = std::chrono::steady_clock::now();
+    auto normal_tasks_duration =
+        std::chrono::duration_cast<std::chrono::milliseconds>(normal_tasks_end_time - start_time).count();
+
+    // Normal tasks should complete quickly (< 100ms) even though heavy task is running
+    // If normal tasks were blocked by heavy task, it would take > 100ms
+    // Since same func_id is serialized, we send normal tasks sequentially, so they should be very fast
+    EXPECT_LT(normal_tasks_duration, 100)
+        << "Normal tasks took " << normal_tasks_duration
+        << "ms, suggesting they were blocked by heavy task. Expected < 100ms for parallel execution.";
+
+    KLLM_LOG_INFO << "Normal tasks completed in " << normal_tasks_duration << "ms (expected < 100ms)";
+
+    // Wait for heavy task to complete
+    heavy_task_thread.join();
+
+    auto total_duration =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time).count();
+
+    KLLM_LOG_INFO << "Total execution time: " << total_duration << "ms";
+
+    // Total time should be dominated by heavy task (~100ms)
+    // If tasks were sequential, it would be much longer
+    EXPECT_LT(total_duration, 200) << "Total execution took " << total_duration
+                                   << "ms, suggesting poor parallelism. Expected < 200ms.";
+
+    engine_proxy.Destroy();
+    EXPECT_TRUE(WaitForChild(pid));
+  }
+}
+
 }  // namespace ksana_llm

@@ -37,15 +37,18 @@ class IpcWaiter {
 };
 
 void SetIpcContext(std::shared_ptr<IpcContext> context, int func_id, bool is_async, bool is_oneway,
-                   bool share_callable = false, bool share_callback = false);
+                   bool share_callable = false, bool share_callback = false, bool is_heavy = false);
 
 std::shared_ptr<IpcContext> CreateBroadcastContext(int func_id, bool is_async, bool is_oneway,
-                                                   bool share_callable = false, bool share_callback = false);
+                                                   bool share_callable = false, bool share_callback = false,
+                                                   bool is_heavy = false);
 
 std::shared_ptr<IpcContext> CreateEngine2ExecutorContext(int func_id, int executor_id, bool is_async, bool is_oneway,
-                                                         bool share_callable = false, bool share_callback = false);
+                                                         bool share_callable = false, bool share_callback = false,
+                                                         bool is_heavy = false);
 
 std::shared_ptr<IpcContext> CreateExecutor2EngineContext(int func_id, int executor_id, bool is_async, bool is_oneway,
-                                                         bool share_callable = false, bool share_callback = false);
+                                                         bool share_callable = false, bool share_callback = false,
+                                                         bool is_heavy = false);
 
 }  // namespace ksana_llm

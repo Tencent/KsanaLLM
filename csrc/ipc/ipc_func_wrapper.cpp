@@ -167,6 +167,12 @@ void IpcFuncWrapper::SetIpcFunctions() {
 #endif
 }
 
+void IpcFuncWrapper::Shutdown() {
+  if (ipc_func_proxy_) {
+    ipc_func_proxy_->Destroy();
+  }
+}
+
 Status IpcFuncWrapper::WaitAllExecutorsReady(std::vector<int64_t>& executor_pids) {
   auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<AddExecutorCallable>(IPC_FUNC_ADD_EXECUTOR);
   callable->Reset(executor_num_);

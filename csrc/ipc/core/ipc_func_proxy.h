@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "ipc/core/ipc_func_types.h"
@@ -45,6 +46,7 @@ class IpcFuncProxy {
       ipc_func_info.request = std::make_shared<RequestType>();
       ipc_func_info.response = std::make_shared<ResponseType>();
       ipc_func_info.callback = std::make_shared<CallbackType>();
+      ipc_func_info.mutex = std::make_shared<std::mutex>();
 
       if (executor_id == -1) {
         ipc_shared_func_infos_[func_id] = ipc_func_info;
@@ -105,11 +107,27 @@ class IpcFuncProxy {
   IpcFuncInfo& GetIpcFuncInfo(int func_id, int executor_id);
 
   // Get notifier through execute sequence.
-  std::shared_ptr<IpcNotifier>& GetIpcNotifier(size_t exec_seq);
+  std::shared_ptr<IpcNotifier> GetIpcNotifier(size_t exec_seq);
 
   // Waiting and notify ipc function.
   Status WaitingUntilIpcFuncFinished(std::shared_ptr<IpcNotifier>& ipc_notifier);
   Status NotifyWaitingIpcFunc(std::shared_ptr<IpcNotifier>& ipc_notifier);
+
+  // Append packet to task queeu.
+  void AppendLongTaskQueue(int executor_id, void* serialized_packet, size_t bytes);
+
+  // Fetch task from queue, and execute it.
+  Status ExecuteIpcLongTasks();
+
+  // Fast mode, access shared memory and static func_info directly.
+  void ExecuteIpcPacketsImpl(int executor_id, int current_rank, IpcContext* context_ptr, void* data_ptr);
+
+ private:
+  // An ipc task engity, executor id identify which channel if from.
+  struct IpcTask {
+    int executor_id = -1;
+    void* packet = nullptr;
+  };
 
  private:
   size_t executor_num_ = 0;
@@ -127,6 +145,9 @@ class IpcFuncProxy {
   // Whether the ipc function should be stopped.
   bool stopped_ = false;
 
+  // Whether Destroy() has been called (for idempotent shutdown).
+  bool destroyed_ = false;
+
   // For test only, whether initialize device context.
   bool initialize_device_ = true;
 
@@ -140,14 +161,20 @@ class IpcFuncProxy {
   // The execute thread
   std::vector<std::unique_ptr<std::thread>> ipc_exec_threads_;
 
+  // The threads used to execute heavy long task only.
+  std::vector<std::unique_ptr<std::thread>> ipc_long_task_exec_threads_;
+
+  // The serialized packet that need to executed.
+  BlockingQueue<IpcTask> ipc_long_task_queue_;
+
   // The broadcast execute thread, only for executor.
   std::unique_ptr<std::thread> ipc_broadcast_exec_thread_ = nullptr;
 
-  // For thread-safe if broadcast response.
-  std::mutex share_mutex_;
-
   // exec seq id to notifier.
   std::unordered_map<size_t, std::shared_ptr<IpcNotifier>> ipc_notifiers_;
+
+  // Protect the notifiers.
+  std::mutex mutex_;
 };
 
 }  // namespace ksana_llm
