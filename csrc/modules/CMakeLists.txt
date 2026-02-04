@@ -16,7 +16,6 @@ if(WITH_CUDA)
   list(APPEND kernels_nvidia_LIBS llm_kernels_nvidia_kernel_asymmetric_gemm)
 endif()
 
-
 if(WITH_ACL)
  list(APPEND kernels_ascend_LIBS atb_plugin_operations)
 endif()
@@ -25,23 +24,17 @@ add_library(modules STATIC ${modules_SRCS})
 target_link_libraries(modules PUBLIC 
   -Wl,--whole-archive
   layers ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS}
-  -Wl,--no-whole-archive
-  )
+  -Wl,--no-whole-archive)
 
 # for test
 if(WITH_STANDALONE_TEST)
-  set(MODELS_TEST_DEPS modules models runtime)
+  set(MODELS_TEST_DEPS modules models executor ipc distributed)
   set(MODEL_TEST_MAIN ${PROJECT_SOURCE_DIR}/tests/test.cpp)
 
-  
   if(WITH_CUDA)
-    set(MODELS_TEST_LIBS ${TORCH_LIBRARIES}  ${TORCH_PYTHON_LIBRARY})
-  else()
-    set(MODELS_TEST_LIBS  samplers ${kernels_ascend_LIBS})
+    set(MODELS_TEST_LIBS ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
+    cpp_test(module_mla_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/multihead_latent_attention_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+    cpp_test(module_bmm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/bmm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
- # if(WITH_CUDA)
- #  cpp_test(module_mla_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/attention/multihead_latent_attention_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS} -Wl,--whole-archive -Wl,--no-whole-archive)
- #  cpp_test(module_bmm_test SRCS ${PROJECT_SOURCE_DIR}/csrc/modules/basic/bmm_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
- #  endif()
 endif()
 

@@ -26,6 +26,7 @@ struct FlashMlaInputData {
   const Tensor& q_tensor;
   const Tensor& k_tensor;
   const Tensor& weights_tensor;
+  uint8_t* quant_workspace_ptr;
   const Tensor& rotary_pos;
   const Tensor& rotary_mask;
   const Tensor& indexer_kv_list_tensor;
@@ -111,9 +112,9 @@ Status FlashSparseMlaIndexerLayer::Forward(const std::vector<Tensor>& input_tens
 template <typename SCALAR_T>
 static FlashMlaInputData<SCALAR_T> ParseInputTensors(const std::vector<Tensor>& input_tensors,
                                                      std::shared_ptr<Context> context, int rank) {
-  if (input_tensors.size() < 15) {
+  if (input_tensors.size() < 16) {
     KLLM_THROW(
-        fmt::format("FlashSparseMlaIndexerLayer requires at least 15 input tensors, got {}", input_tensors.size()));
+        fmt::format("FlashSparseMlaIndexerLayer requires at least 16 input tensors, got {}", input_tensors.size()));
   }
   auto input_iter = input_tensors.cbegin();
 
@@ -121,18 +122,19 @@ static FlashMlaInputData<SCALAR_T> ParseInputTensors(const std::vector<Tensor>& 
   const Tensor& q_tensor = *input_iter++;                              // 0: query
   const Tensor& k_tensor = *input_iter++;                              // 1: key
   const Tensor& weights_tensor = *input_iter++;                        // 2: weights
-  const Tensor& rotary_pos = *input_iter++;                            // 3: rotary pos
-  const Tensor& rotary_mask = *input_iter++;                           // 4: rotary mask
-  const Tensor& indexer_kv_list_tensor = *input_iter++;                // 5: indexer_kv_list
-  const Tensor& indexer_kv_cache_offset_tensor = *input_iter++;        // 6: indexer_kv_cache_offset
-  const Tensor& without_prefix_offset_tensor = *input_iter++;          // 7: dp_prefill_q_offset (without_prefix)
-  const Tensor& prefix_offsets_tensor = *input_iter++;                 // 8: dp_input_prefix (prefix)
-  const Tensor& seq_len_offset_tensor = *input_iter++;                 // 9: dp_input_offset (seq_len)
-  const Tensor* block_table_tensor = &(*input_iter++);                 // 10: block_table
-  const Tensor* cur_seq_len_start_tensor = &(*input_iter++);           // 11: cur_seq_len_start
-  const Tensor* cur_seq_len_end_tensor = &(*input_iter++);             // 12: cur_seq_len_end
-  const Tensor* layer_indexer_kv_cache_ptr_tensor = &(*input_iter++);  // 13: layer_indexer_kv_cache_ptr
-  const Tensor* forward_shape_tensor = &(*input_iter++);               // 14: forward_shape
+  const Tensor& quant_workspace_tensor = *input_iter++;                // 3: quant_workspace
+  const Tensor& rotary_pos = *input_iter++;                            // 4: rotary pos
+  const Tensor& rotary_mask = *input_iter++;                           // 5: rotary mask
+  const Tensor& indexer_kv_list_tensor = *input_iter++;                // 6: indexer_kv_list
+  const Tensor& indexer_kv_cache_offset_tensor = *input_iter++;        // 7: indexer_kv_cache_offset
+  const Tensor& without_prefix_offset_tensor = *input_iter++;          // 8: dp_prefill_q_offset (without_prefix)
+  const Tensor& prefix_offsets_tensor = *input_iter++;                 // 9: dp_input_prefix (prefix)
+  const Tensor& seq_len_offset_tensor = *input_iter++;                 // 10: dp_input_offset (seq_len)
+  const Tensor* block_table_tensor = &(*input_iter++);                 // 11: block_table
+  const Tensor* cur_seq_len_start_tensor = &(*input_iter++);           // 12: cur_seq_len_start
+  const Tensor* cur_seq_len_end_tensor = &(*input_iter++);             // 13: cur_seq_len_end
+  const Tensor* layer_indexer_kv_cache_ptr_tensor = &(*input_iter++);  // 14: layer_indexer_kv_cache_ptr
+  const Tensor* forward_shape_tensor = &(*input_iter++);               // 15: forward_shape
 
   // 从 forward_shape 获取 total_prefix_tokens (shape[12]) 和 batch_size (shape[8])
   int total_prefix_tokens = 0;
@@ -146,6 +148,7 @@ static FlashMlaInputData<SCALAR_T> ParseInputTensors(const std::vector<Tensor>& 
   FlashMlaInputData<SCALAR_T> data{.q_tensor = q_tensor,
                                    .k_tensor = k_tensor,
                                    .weights_tensor = weights_tensor,
+                                   .quant_workspace_ptr = quant_workspace_tensor.GetPtr<uint8_t>(),
                                    .rotary_pos = rotary_pos,
                                    .rotary_mask = rotary_mask,
                                    .indexer_kv_list_tensor = indexer_kv_list_tensor,
@@ -192,13 +195,12 @@ static Status ApplyRoPE(SCALAR_T* q_ptr, SCALAR_T* k_ptr, const Tensor& rotary_p
                                   head_dim,            // query_head_size
                                   head_dim);           // key_head_size
   CUDA_CHECK_LAST_ERROR(rotary_embedding_cuda->Forward<SCALAR_T>());
-  KLLM_LOG_DEBUG << "RoPE computation completed";
 
   return Status();
 }
 
 static void PrepareQuantWorkspace(size_t total_q_tokens, size_t total_tokens, FlashQuantWorkspace& workspace,
-                                  std::shared_ptr<Tensor> workspace_buffer, int n_heads, int head_dim,
+                                  uint8_t* quant_workspace_ptr, float* logits_workspace_ptr, int n_heads, int head_dim,
                                   int quant_block_size, int block_size) {
   // Calculate FP8 quantization buffer sizes
   // total_q_tokens = new tokens without prefix
@@ -210,34 +212,18 @@ static void PrepareQuantWorkspace(size_t total_q_tokens, size_t total_tokens, Fl
   size_t q_scale_bytes = total_q_tokens * n_heads * q_scale_groups * sizeof(float);
   // K/V buffers need to accommodate all tokens (new + prefix)
   size_t k_fp8_bytes = total_tokens * head_dim;
-  size_t k_scale_bytes = total_tokens * q_scale_groups * sizeof(float);
 
-  // Calculate logits space requirements for DeepGEMM
-  const int block_kv = 256;
-  const int seq_len_alignment = 4;
+  constexpr int block_kv = 256;
+  constexpr int seq_len_alignment = 4;
   const int aligned_seq_len = RoundUp(static_cast<int>(total_q_tokens), seq_len_alignment);
-  const int aligned_seq_len_kv = RoundUp(static_cast<int>(total_tokens) + block_kv, seq_len_alignment);
-  size_t logits_bytes = static_cast<size_t>(aligned_seq_len) * static_cast<size_t>(aligned_seq_len_kv) * sizeof(float);
-
-  // Calculate offsets with 256-byte alignment
-  size_t quant_data_bytes = q_fp8_bytes + q_scale_bytes + k_fp8_bytes + k_scale_bytes;
-  size_t logits_offset = RoundUp(quant_data_bytes, static_cast<size_t>(256));
-  size_t total_workspace_bytes = logits_offset + logits_bytes;
-
-  KLLM_CHECK_WITH_INFO(
-      workspace_buffer->GetTotalBytes() >= total_workspace_bytes,
-      fmt::format(
-          "workspace_buffer_ not large enough. Required: {} (quant_data: {} + padding: {} + logits: {}), Available: {}",
-          total_workspace_bytes, quant_data_bytes, logits_offset - quant_data_bytes, logits_bytes,
-          workspace_buffer->GetTotalBytes()));
+  const int aligned_seq_len_kv = RoundUp(static_cast<int>(total_tokens) + block_kv, 4);
 
   // Setup workspace pointers
-  uint8_t* workspace_ptr = workspace_buffer->GetPtr<uint8_t>();
-  workspace.q_fp8_ptr = workspace_ptr;
-  workspace.q_scale_ptr = reinterpret_cast<float*>(workspace_ptr + q_fp8_bytes);
-  workspace.k_fp8_ptr = workspace_ptr + q_fp8_bytes + q_scale_bytes;
-  workspace.k_scale_ptr = reinterpret_cast<float*>(workspace_ptr + q_fp8_bytes + q_scale_bytes + k_fp8_bytes);
-  workspace.logits_ptr = reinterpret_cast<float*>(workspace_ptr + logits_offset);
+  workspace.q_fp8_ptr = quant_workspace_ptr;
+  workspace.q_scale_ptr = reinterpret_cast<float*>(quant_workspace_ptr + q_fp8_bytes);
+  workspace.k_fp8_ptr = quant_workspace_ptr + q_fp8_bytes + q_scale_bytes;
+  workspace.k_scale_ptr = reinterpret_cast<float*>(quant_workspace_ptr + q_fp8_bytes + q_scale_bytes + k_fp8_bytes);
+  workspace.logits_ptr = logits_workspace_ptr;
   workspace.aligned_seq_len = aligned_seq_len;
   workspace.aligned_seq_len_kv = aligned_seq_len_kv;
 }
@@ -254,7 +240,6 @@ static Status QuantizeQK(SCALAR_T* q_ptr, SCALAR_T* k_ptr, FlashQuantWorkspace& 
   InvokePerTokenGroupQuantFp8E4m3<SCALAR_T>(k_ptr, workspace.k_fp8_ptr, workspace.k_scale_ptr, total_q_tokens, head_dim,
                                             /*is_column_major=*/false, stream, quant_block_size);
 
-  KLLM_LOG_DEBUG << "FP8 quantization completed";
   return Status();
 }
 
@@ -267,7 +252,6 @@ static Status ApplyWeightScaling(SCALAR_T* weights_ptr, FlashQuantWorkspace& wor
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeWeightScale<SCALAR_T>(
       weights_ptr, workspace.q_scale_ptr, n_heads_inv_sqrt, softmax_scale, static_cast<int>(total_q_tokens), n_heads,
       stream));
-  KLLM_LOG_DEBUG << "Weight scaling completed";
 
   return Status();
 }
@@ -304,7 +288,7 @@ static Status StoreKVCache(const FlashMlaInputData<SCALAR_T>& input_data, FlashQ
       input_data.indexer_kv_cache_offset_tensor.template GetPtr<int>(), static_cast<int>(block_size),
       input_data.batch_size, static_cast<int>(input_data.total_q_tokens), k_stride_size, v_stride_size,
       input_data.stream));
-  KLLM_LOG_DEBUG << "KV cache copy (new tokens) completed";
+
   // Step 2: If prefix cache exists, extract all KV (new + prefix) from cache blocks
   if (input_data.total_prefix_tokens > 0) {
     const size_t total_tokens = input_data.total_q_tokens + input_data.total_prefix_tokens;
@@ -319,50 +303,41 @@ static Status StoreKVCache(const FlashMlaInputData<SCALAR_T>& input_data, FlashQ
         input_data.seq_len_offset_tensor.template GetPtr<size_t>(),  // seq_len_offset: ALL tokens cumsum
         input_data.indexer_kv_cache_offset_tensor.template GetPtr<int>(), static_cast<int>(block_size),
         input_data.batch_size, static_cast<int>(total_tokens), k_stride_size, v_stride_size, input_data.stream));
-    KLLM_LOG_DEBUG << "All KV cache reverse copy (new + prefix) completed";
   }
+
   return Status();
 }
 
 template <typename SCALAR_T>
 static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, FlashQuantWorkspace& workspace, int rank,
-                               int n_heads, int head_dim, int total_tokens) {
-  const int seq_len = static_cast<int>(input_data.total_q_tokens);
+                               int n_heads, int head_dim, int total_tokens, size_t chunk_start, size_t chunk_size) {
+  const int seq_len = input_data.total_q_tokens;
   const int seq_len_kv = total_tokens;
 
-  KLLM_CHECK_WITH_INFO(input_data.cur_seq_len_start_tensor != nullptr && input_data.cur_seq_len_end_tensor != nullptr,
-                       "cur_seq_len tensors must be provided from model input");
-  KLLM_CHECK_WITH_INFO(input_data.cur_seq_len_start_tensor->shape[0] == static_cast<size_t>(seq_len),
-                       fmt::format("cur_seq_len_start shape mismatch: {} vs {}",
-                                   input_data.cur_seq_len_start_tensor->shape[0], seq_len));
-  KLLM_CHECK_WITH_INFO(
-      input_data.cur_seq_len_end_tensor->shape[0] == static_cast<size_t>(seq_len),
-      fmt::format("cur_seq_len_end shape mismatch: {} vs {}", input_data.cur_seq_len_end_tensor->shape[0], seq_len));
-
   // Prepare aligned dimensions for DeepGEMM
-  const int seq_len_alignment = 4;
-  const int block_kv = 256;
+  constexpr int seq_len_alignment = 4;
+  constexpr int block_kv = 256;
   const int aligned_seq_len = RoundUp(seq_len, seq_len_alignment);
-  const int aligned_seq_len_kv = RoundUp(seq_len_kv + block_kv, seq_len_alignment);
-  auto device = torch::Device(torch::kCUDA, rank);
+  const int aligned_seq_len_kv = RoundUp(seq_len_kv + block_kv, 4);
+  const auto device = torch::Device(torch::kCUDA, rank);
 
   // Create torch tensors from workspace pointers
-  auto q_torch = torch::from_blob(const_cast<uint8_t*>(workspace.q_fp8_ptr),
-                                  std::vector<int64_t>{static_cast<int64_t>(seq_len), static_cast<int64_t>(n_heads),
-                                                       static_cast<int64_t>(head_dim)},
-                                  torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device));
+  auto q_torch = torch::from_blob(
+      const_cast<uint8_t*>(workspace.q_fp8_ptr + chunk_start * n_heads * head_dim),
+      {static_cast<int64_t>(chunk_size), static_cast<int64_t>(n_heads), static_cast<int64_t>(head_dim)},
+      torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device));
 
-  auto weights_torch = torch::from_blob(
-      workspace.q_scale_ptr, std::vector<int64_t>{static_cast<int64_t>(seq_len), static_cast<int64_t>(n_heads)},
-      torch::TensorOptions().dtype(torch::kFloat32).device(device));
+  auto weights_torch = torch::from_blob(workspace.q_scale_ptr + chunk_start * n_heads,
+                                        {static_cast<int64_t>(chunk_size), static_cast<int64_t>(n_heads)},
+                                        torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
-  auto cur_seq_len_start_torch =
-      torch::from_blob(const_cast<int32_t*>(input_data.cur_seq_len_start_tensor->template GetPtr<int32_t>()),
-                       {static_cast<int64_t>(seq_len)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+  auto cur_seq_len_start_torch = torch::from_blob(
+      const_cast<int32_t*>(input_data.cur_seq_len_start_tensor->template GetPtr<int32_t>() + chunk_start),
+      {static_cast<int64_t>(chunk_size)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
 
-  auto cur_seq_len_end_torch =
-      torch::from_blob(const_cast<int32_t*>(input_data.cur_seq_len_end_tensor->template GetPtr<int32_t>()),
-                       {static_cast<int64_t>(seq_len)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+  auto cur_seq_len_end_torch = torch::from_blob(
+      const_cast<int32_t*>(input_data.cur_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_start),
+      {static_cast<int64_t>(chunk_size)}, torch::TensorOptions().dtype(torch::kInt32).device(device));
 
   auto logits_torch_aligned = torch::from_blob(
       workspace.logits_ptr,
@@ -389,22 +364,16 @@ static Status ComputeMqaLogits(const FlashMlaInputData<SCALAR_T>& input_data, Fl
 
 template <typename SCALAR_T>
 static Status SelectTopK(const FlashMlaInputData<SCALAR_T>& input_data, const FlashQuantWorkspace& workspace,
-                         Tensor& topk_indices, int index_topk) {
-  KLLM_CHECK_WITH_INFO(input_data.cur_seq_len_start_tensor != nullptr && input_data.cur_seq_len_end_tensor != nullptr,
-                       "cur_seq_len tensors are required for TopK selection");
-
+                         Tensor& topk_indices, int index_topk, size_t chunk_start, size_t chunk_size) {
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFastTopK(
-      workspace.logits_ptr,                                             // logits
-      input_data.cur_seq_len_start_tensor->template GetPtr<int32_t>(),  // cur_seq_len_start
-      input_data.cur_seq_len_end_tensor->template GetPtr<int32_t>(),    // cur_seq_len_end
-      topk_indices.template GetPtr<int32_t>(),                          // topk_indices
-      input_data.total_q_tokens,                                        // numRows
-      static_cast<int64_t>(workspace.aligned_seq_len_kv),               // stride0
-      static_cast<int64_t>(1),                                          // stride1
-      input_data.stream));                                              // stream
-
-  KLLM_LOG_DEBUG << fmt::format("TopK selection completed for total_q_tokens={}, topk={}, seq_len_kv={}",
-                                input_data.total_q_tokens, index_topk, input_data.total_q_tokens);
+      workspace.logits_ptr,                                                           // logits
+      input_data.cur_seq_len_start_tensor->template GetPtr<int32_t>() + chunk_start,  // cur_seq_len_start
+      input_data.cur_seq_len_end_tensor->template GetPtr<int32_t>() + chunk_start,    // cur_seq_len_end
+      topk_indices.template GetPtr<int32_t>() + chunk_start * index_topk,             // topk_indices
+      chunk_size,                                                                     // numRows
+      static_cast<int64_t>(workspace.aligned_seq_len_kv),                             // stride0
+      static_cast<int64_t>(1),                                                        // stride1
+      input_data.stream));                                                            // stream
 
   return Status();
 }
@@ -432,8 +401,8 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const std::vector<Tensor>& input_ten
   // Step 3: Prepare workspace
   const size_t total_tokens = input_data.total_q_tokens + input_data.total_prefix_tokens;
   FlashQuantWorkspace workspace;
-  PrepareQuantWorkspace(input_data.total_q_tokens, total_tokens, workspace, workspace_buffer_, n_heads_, head_dim_,
-                        quant_block_size_, block_size_);
+  PrepareQuantWorkspace(input_data.total_q_tokens, total_tokens, workspace, input_data.quant_workspace_ptr,
+                        workspace_buffer_->GetPtr<float>(), n_heads_, head_dim_, quant_block_size_, block_size_);
 
   // Step 4: Quantize Q/K
   QuantizeQK<SCALAR_T>(q_ptr, k_ptr, workspace, input_data.total_q_tokens, input_data.stream, n_heads_, head_dim_,
@@ -446,58 +415,41 @@ Status FlashSparseMlaIndexerLayer::ForwardT(const std::vector<Tensor>& input_ten
   ApplyWeightScaling<SCALAR_T>(weights_ptr, workspace, input_data.total_q_tokens, input_data.stream, n_heads_,
                                softmax_scale_);
 
-  // Step 7: Compute MQA logits
-  ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, total_tokens);
+  // Process in chunks: [chunk_start, chunk_start + current_chunk_size)
+  for (size_t chunk_start = 0; chunk_start < input_data.total_q_tokens; chunk_start += chunk_size_) {
+    const size_t current_chunk_size = std::min(chunk_size_, input_data.total_q_tokens - chunk_start);
 
-  // Step 8: TopK selection
-  SelectTopK<SCALAR_T>(input_data, workspace, topk_indices, index_topk_);
+    // Step 7: Compute MQA logits
+    ComputeMqaLogits<SCALAR_T>(input_data, workspace, rank_, n_heads_, head_dim_, total_tokens, chunk_start,
+                               current_chunk_size);
+
+    // Step 8: TopK selection
+    SelectTopK<SCALAR_T>(input_data, workspace, topk_indices, index_topk_, chunk_start, current_chunk_size);
+  }
 
   return Status();
 }
 
 size_t FlashSparseMlaIndexerLayer::GetWorkspaceSize() {
-  // Calculate workspace size needed for FP8 quantization and logits (with alignment)
-  // Layout: [q_fp8 | q_scale | k_fp8 | k_scale | padding | logits(aligned to 256 bytes)]
-  // Use max_step_token_num_ from runtime_config for more accurate calculation
-  // max_step_token_num_ should be able to accommodate total_q_tokens + total_prefix_tokens
+  // Calculate workspace size needed for logits (with alignment)
+  // Layout: [logits(aligned to 256 bytes)]
+  // Set chunk_size_ to roughly cap the logits buffer size at 4 GB
+  constexpr size_t kMaxLogitsBytes = 4ul << 30;
+  chunk_size_ = kMaxLogitsBytes / max_seq_len_ / sizeof(float);
+  const size_t max_total_tokens = std::min(max_step_token_num_, chunk_size_);
 
-  const size_t max_total_tokens = max_step_token_num_;
-
-  // FP8 quantization workspace requirements:
-  // 1. Q FP8 data: [max_total_tokens, n_heads_, head_dim_] * sizeof(uint8_t)
-  size_t q_fp8_bytes = max_total_tokens * n_heads_ * head_dim_;
-
-  // 2. Q scale data: [max_total_tokens, n_heads_] * sizeof(float)
-  // (assuming q_scale_groups = 1 based on the check in ForwardT)
-  size_t q_scale_bytes = max_total_tokens * n_heads_ * sizeof(float);
-
-  // 3. K FP8 data: [max_total_tokens, head_dim_] * sizeof(uint8_t)
-  // NOTE: K/V buffers need to accommodate all tokens (new + prefix), so we use max_total_tokens
-  size_t k_fp8_bytes = max_total_tokens * head_dim_;
-
-  // 4. K scale data: [max_total_tokens] * sizeof(float)
-  size_t k_scale_bytes = max_total_tokens * sizeof(float);
-
-  // 5. Logits data: [aligned_seq_len, aligned_seq_len_kv] * sizeof(float), aligned to 256 bytes
-  const int block_kv = 256;
-  const int seq_len_alignment = 4;
+  // Logits data: [aligned_seq_len, aligned_seq_len_kv] * sizeof(float), aligned to 256 bytes
+  constexpr int block_kv = 256;
+  constexpr int seq_len_alignment = 4;
   const int aligned_seq_len = RoundUp(static_cast<int>(max_total_tokens), seq_len_alignment);
-  const int aligned_seq_len_kv = RoundUp(static_cast<int>(max_total_tokens) + block_kv, seq_len_alignment);
-  size_t logits_bytes = static_cast<size_t>(aligned_seq_len) * static_cast<size_t>(aligned_seq_len_kv) * sizeof(float);
+  const int aligned_seq_len_kv = RoundUp(max_seq_len_ + block_kv, 4);
+  const size_t logits_bytes =
+      static_cast<size_t>(aligned_seq_len) * static_cast<size_t>(aligned_seq_len_kv) * sizeof(float);
 
-  // Calculate total size with 256-byte alignment for logits (same as ForwardT)
-  size_t quant_data_bytes = q_fp8_bytes + q_scale_bytes + k_fp8_bytes + k_scale_bytes;
-  size_t logits_offset = RoundUp(quant_data_bytes, static_cast<size_t>(256));  // Align to 256 bytes
-  size_t padding_bytes = logits_offset - quant_data_bytes;
-  size_t total_workspace_size = logits_offset + logits_bytes;
+  KLLM_LOG_DEBUG << fmt::format("FlashSparseMlaIndexerLayer GetWorkspaceSize: max_total_tokens={}, logits={}",
+                                max_total_tokens, logits_bytes);
 
-  KLLM_LOG_DEBUG << fmt::format(
-      "FlashSparseMlaIndexerLayer GetWorkspaceSize: max_total_tokens={}, q_fp8={}, q_scale={}, k_fp8={}, k_scale={}, "
-      "padding={}, logits={}, total={}",
-      max_total_tokens, q_fp8_bytes, q_scale_bytes, k_fp8_bytes, k_scale_bytes, padding_bytes, logits_bytes,
-      total_workspace_size);
-
-  return total_workspace_size;
+  return logits_bytes;
 }
 
 }  // namespace ksana_llm

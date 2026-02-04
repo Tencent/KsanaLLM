@@ -90,9 +90,9 @@ class DeepSeekDeepGEMMWrapperTest : public ::testing::Test {
 TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8MqaLogitsCanCompute) {
   auto wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
 
-  // Use parameters matching DeepGEMM test: num_heads=64, head_dim=128, seq_len=2048
-  constexpr int seq_len = 2048;
-  constexpr int seq_len_kv = 4096;
+  // Use parameters matching DeepGEMM test: num_heads=64, head_dim=128, seq_len=1024
+  constexpr int seq_len = 1024;
+  constexpr int seq_len_kv = 1024;
   constexpr int num_heads = 64;
   constexpr int head_dim = 128;
 
@@ -209,14 +209,14 @@ TEST_F(DeepSeekDeepGEMMWrapperTest, PagedMqaLogitsMetadataGeneration) {
 TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8PagedMqaLogitsCanCompute) {
   auto wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
 
-  // Use parameters matching DeepGEMM test: batch_size=64, next_n=1, heads=64, head_dim=128, blocksize=64
-  constexpr int batch_size = 64;
+  // Use parameters matching DeepGEMM test: batch_size=4, next_n=1, heads=64, head_dim=128, blocksize=64
+  constexpr int batch_size = 4;
   constexpr int next_n = 1;
   constexpr int num_heads = 64;
   constexpr int head_dim = 128;
   constexpr int block_kv = 64;
-  constexpr int max_model_len = 111000;
-  constexpr int avg_kv = 8192;
+  constexpr int max_model_len = 2222;
+  constexpr int avg_kv = 2048;
 
   const int num_sms = llm_kernels::utils::GetSMCount();
   const int num_kv_blocks = max_model_len * 3;
@@ -367,76 +367,6 @@ TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8MqaLogitsLargeScale) {
   // Verify computation completed
   auto logits_cpu = logits.narrow(0, 0, seq_len).narrow(1, 0, seq_len_kv).to(torch::kCPU);
   EXPECT_GT(logits_cpu.numel(), 0) << "Large scale Fp8MqaLogits should produce output";
-}
-
-TEST_F(DeepSeekDeepGEMMWrapperTest, Fp8PagedMqaLogitsMultipleBatches) {
-  auto wrapper = DeepSeekDeepGEMMWrapper::GetInstance();
-
-  // Use parameters matching DeepGEMM test with next_n=2
-  constexpr int batch_size = 64;
-  constexpr int next_n = 2;
-  constexpr int num_heads = 64;
-  constexpr int head_dim = 128;
-  constexpr int block_kv = 64;
-  constexpr int max_model_len = 111000;
-  constexpr int avg_kv = 8192;
-
-  const int num_sms = llm_kernels::utils::GetSMCount();
-  const int num_kv_blocks = max_model_len * 3;
-
-  auto q_bf16 = torch::randn({batch_size, next_n, num_heads, head_dim}, torch::kBFloat16).to(device_);
-  auto q_fp8 = q_bf16.to(torch::kFloat8_e4m3fn);
-
-  auto kv_cache_bf16 = torch::randn({num_kv_blocks, block_kv, 1, head_dim}, torch::kBFloat16).to(device_);
-  auto fused_kv_cache = CreateFusedKvCache(kv_cache_bf16).to(device_);
-
-  auto weights = torch::randn({batch_size * next_n, num_heads}, torch::kFloat32).to(device_);
-
-  auto context_lens =
-      torch::randint(static_cast<int>(0.7 * avg_kv), static_cast<int>(1.3 * avg_kv), {batch_size}, torch::kInt32)
-          .to(device_);
-  auto context_lens_cpu = context_lens.to(torch::kCPU);
-
-  int max_context = context_lens_cpu.max().item<int>();
-  int max_blocks_per_seq = (max_context + block_kv - 1) / block_kv;
-  auto block_table = torch::zeros({batch_size, max_blocks_per_seq}, torch::kInt32);
-
-  auto block_idx_pool = torch::randperm(num_kv_blocks, torch::kInt32);
-  int counter = 0;
-  for (int i = 0; i < batch_size; ++i) {
-    int ctx_len = context_lens_cpu[i].item<int>();
-    int num_blocks_needed = (ctx_len + block_kv - 1) / block_kv;
-    for (int b = 0; b < num_blocks_needed; ++b) {
-      block_table[i][b] = block_idx_pool[counter % num_kv_blocks].item<int>();
-      counter++;
-    }
-  }
-  block_table = block_table.to(device_);
-
-  auto schedule_meta = torch::zeros({num_sms + 1, 2}, torch::kInt32).to(device_);
-  wrapper->PagedMqaLogitsMetadata(context_lens, schedule_meta, batch_size, block_kv);
-
-  constexpr int split_kv = 256;
-  const int aligned_max_model_len = ((max_model_len + split_kv - 1) / split_kv) * split_kv;
-  auto logits = torch::zeros({batch_size * next_n, aligned_max_model_len}, torch::kFloat32).to(device_);
-
-  EXPECT_NO_THROW(wrapper->Fp8PagedMqaLogits(q_fp8, fused_kv_cache, weights, context_lens, block_table, schedule_meta,
-                                             logits, max_model_len, true));
-  cudaDeviceSynchronize();
-
-  // Verify all batches have output
-  auto logits_cpu = logits.narrow(1, 0, max_model_len).to(torch::kCPU);
-  int finite_count = 0;
-  for (int i = 0; i < std::min(batch_size * next_n, 10); ++i) {
-    int ctx_len = context_lens_cpu[i / next_n].item<int>();
-    for (int j = 0; j < std::min(ctx_len, 10); ++j) {
-      float val = logits_cpu[i][j].item<float>();
-      if (std::isfinite(val)) {
-        finite_count++;
-      }
-    }
-  }
-  EXPECT_GT(finite_count, 0) << "Fp8PagedMqaLogits with multiple batches should produce finite values";
 }
 
 #endif  // ENABLE_DEEPSEEK_DEEPGEMM

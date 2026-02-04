@@ -23,9 +23,7 @@ DataType GetKsanaDataType();
 GET_KSANA_DATA_TYPE(int32_t, TYPE_INT32);
 GET_KSANA_DATA_TYPE(float, TYPE_FP32);
 GET_KSANA_DATA_TYPE(half, TYPE_FP16);
-#ifdef ENABLE_BFLOAT16
 GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
-#endif
 #undef GET_KSANA_DATA_TYPE
 
 void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector) {
@@ -110,9 +108,17 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
 
   RuntimeConfig runtime_config;
   runtime_config.inter_data_type = GetKsanaDataType<T>();
+  auto env = Singleton<Environment>::GetInstance();
+  env->schedule_config_parser_.runtime_config_ = runtime_config;
 
   int rank = 0;
   auto ctx = std::make_shared<Context>();
+  ctx->global.reset(new GlobalContext(1, 1, 1, env));
+  ctx->global->InitDistributedConfig();
+
+  ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+  ctx->device = std::make_shared<DeviceContext>(1);
+  ctx->device->ext->InitNcclParam(nccl_uid);
 
   // weight
   size_t elem_count1 = heads * qk_nope_dim * kv_lora_rank;

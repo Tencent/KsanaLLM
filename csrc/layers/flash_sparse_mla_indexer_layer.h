@@ -44,6 +44,7 @@ class FlashSparseMlaIndexerLayer : public BaseLayer {
   int max_position_embeddings_;  // max position embeddings
   int layer_index_;              // layer index
   size_t max_step_token_num_;    // max step token num from runtime_config
+  size_t chunk_size_;            // chunk size for logits computation to avoid a large logits buffer
 
 #ifdef ENABLE_CUDA
   // RoPE embedding

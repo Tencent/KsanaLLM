@@ -8,11 +8,13 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "helpers/model_test_helper.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "models/base/model_weight.h"
 #include "modules/attention/multihead_latent_attention.h"
 #include "samplers/sampler.h"
 #include "tests/test.h"
+#include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/calc_intvec_hash.h"
 #include "utils/get_custom_weight_name.h"
 #include "utils/memory_allocator.h"
@@ -36,8 +38,7 @@ GET_KSANA_DATA_TYPE(__nv_bfloat16, TYPE_BF16);
 
 size_t schedule_id = 0;
 
-Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_rank,
-                            std::shared_ptr<Context>& context_) {
+Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_rank, std::shared_ptr<Context>& context) {
 #ifdef ENABLE_ACL
   KLLM_THROW(fmt::format("Unsupported tensor cast for Ascend device"));
 #elif ENABLE_TOPS
@@ -49,42 +50,42 @@ Status CastDeviceTensorType(Tensor& input_tensor, DataType new_dtype, int dev_ra
 #ifdef ENABLE_CUDA
   if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_FP16) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
-                               &(context_->device->GetMemoryManageStream()));
-    CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToHalf(
-        input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float16>(),
-        context_->device->GetMemoryManageStream().Get()));
+                               &(context->device->GetMemoryManageStream()));
+    CUDA_CHECK_LAST_ERROR(
+        llm_kernels::nvidia::FloatToHalf(input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(),
+                                         new_tensor.GetPtr<float16>(), context->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP32 && new_dtype == DataType::TYPE_BF16) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
-                               &(context_->device->GetMemoryManageStream()));
+                               &(context->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::FloatToBFloat16(
         input_tensor.GetPtr<float>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<bfloat16>(),
-        context_->device->GetMemoryManageStream().Get()));
+        context->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_FP32) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
-                               &(context_->device->GetMemoryManageStream()));
+                               &(context->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToFloat(input_tensor.GetPtr<float16>(),
                                                            input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
-                                                           context_->device->GetMemoryManageStream().Get()));
+                                                           context->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP32) {
     Tensor new_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape, nullptr,
-                               &(context_->device->GetMemoryManageStream()));
+                               &(context->device->GetMemoryManageStream()));
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToFloat(
         input_tensor.GetPtr<bfloat16>(), input_tensor.GetElementNumber(), new_tensor.GetPtr<float>(),
-        context_->device->GetMemoryManageStream().Get()));
+        context->device->GetMemoryManageStream().Get()));
     input_tensor = new_tensor;
   } else if (input_tensor.dtype == DataType::TYPE_BF16 && new_dtype == DataType::TYPE_FP16) {
     input_tensor.dtype = new_dtype;
     // Inplace cast
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::BFloat16ToHalf(
-        input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context_->device->GetMemoryManageStream().Get()));
+        input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context->device->GetMemoryManageStream().Get()));
   } else if (input_tensor.dtype == DataType::TYPE_FP16 && new_dtype == DataType::TYPE_BF16) {
     input_tensor.dtype = new_dtype;
     // Inplace cast
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::HalfToBFloat16(
-        input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context_->device->GetMemoryManageStream().Get()));
+        input_tensor.GetPtr<void>(), input_tensor.GetElementNumber(), context->device->GetMemoryManageStream().Get()));
   } else {
     KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
   }
@@ -122,7 +123,6 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
 
   std::shared_ptr<MultiHeadLatentAttention> mla_;
   MlaBuffers mla_buffers_;
-  IndexerBuffers indexer_buffers_;
 
   MultiHeadLatentAttentionTestModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
                                     const int rank, std::shared_ptr<Context> context,
@@ -141,14 +141,10 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override {
     MultiHeadLatentAttention::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                                             creation_context.runtime_config, mla_buffers_);
-    if (model_creation_config.attn_config.model_config.use_dsa) {
-      SparseMlaIndexer::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
-                                      creation_context.runtime_config, indexer_buffers_);
-    }
     bool is_neox = true;
     int layer_idx = 0;
     mla_ = std::make_shared<MultiHeadLatentAttention>(layer_idx, is_neox, creation_context, model_creation_config,
-                                                      mla_buffers_, indexer_buffers_);
+                                                      mla_buffers_);
     return Status();
   }
 
@@ -188,8 +184,8 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     size_t count = 0;
     for (const auto& req : forward_reqs) {
       // Skip cached prefix
-      count += req->prefix_cache_len * model_config_.hidden_units;
-      for (size_t i = 0; i < req->GetInputIdsLength(); i++) {
+      count += req.prefix_cache_len * model_config_.hidden_units;
+      for (size_t i = 0; i < req.GetInputIdsLength(); i++) {
         for (size_t j = 0; j < model_config_.hidden_units; j++) {
           input_data.push_back(1.0f / (count % 97 * 0.1f + 1.0f) * pow(-1, (count % 7)));
           ++count;
@@ -214,15 +210,16 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     }
     std::vector<float> output;
     if (model_config_.use_dsa) {
-      // DSA (Sparse MLA with Indexer) test - values to be filled after test run
+      // The numerical difference here is due to sparse mla applies weight absorption for prefill tokens,
+      // while in this test, weights w_uk_t/w_uv and kv_b_nope_proj/v_head_proj are not equivalent
       if (is_multi_token_forward) {
-        // Prefill phase (no prefix cache for DSA test)
-        // The numerical difference here is due to sparse mla applies weight absorption for prefill tokens,
-        // while in this test, weights w_uk_t/w_uv and kv_b_nope_proj/v_head_proj are not equivalent
-        output = {1416, 65.5, -1248, -2672, 856, -692};
+        if (forwarding_context_->model_input_->dp_total_prefix_len == 0) {
+          output = {1416, 65.5, -1248, -2672, 856, -692};
+        } else {
+          output = {604, 880, 374, -474, 134, -708};
+        }
       } else {
-        // Decode phase
-        output = {552, 944, 366, -49.25, -77.5, -568};
+        output = {744, 748, 118, -684, 201, -716};
       }
     } else if (is_multi_token_forward) {
       if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_E4M3) {
@@ -298,12 +295,12 @@ class TestWeight : public BaseWeight {
       add_tensor_map[fmt::format("model.layers.{}.self_attn.w_uk_t.weight", i)] = {16, 128, 512};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.w_uv.weight", i)] = {16, 512, 128};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.q_b_nope_rope_proj.weight", i)] = {2048, 3072};
+      add_tensor_map[fmt::format("model.layers.{}.self_attn.q_a_proj.weight", i)] = {2048, 1536};
+      add_tensor_map[fmt::format("model.layers.{}.self_attn.q_a_layernorm.weight", i)] = {1536};
       // Add indexer weights
-      add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.wq_b.weight", i)] = {8192, 1536};
-      add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.wq_b.weight_scale_inv", i)] = {64, 12};
+      add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.wq_b.weight", i)] = {4096, 1536};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.wk.weight", i)] = {128, 2048};
-      add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.wk.weight_scale_inv", i)] = {1, 16};
-      add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.weights_proj.weight", i)] = {64, 2048};
+      add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.weights_proj.weight", i)] = {32, 2048};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.k_norm.weight", i)] = {128};
       add_tensor_map[fmt::format("model.layers.{}.self_attn.indexer.k_norm.bias", i)] = {128};
     }
@@ -321,13 +318,6 @@ class TestWeight : public BaseWeight {
       CastDeviceTensorType(tensor, weight_type, device_id, context_);
     }
   }
-
-  void SaveToNpy() {
-    const std::string save_prefix = "Tensors_new/";
-    for (auto& [tensor_name, tensor] : weights_map_) {
-      tensor.SaveToNpyFile(save_prefix + tensor_name + "_" + std::to_string(static_cast<int>(tensor.dtype)) + ".npy");
-    }
-  }
 };
 
 // 定义一个 MlaTest 类,继承自 testing::Test
@@ -340,31 +330,39 @@ class MlaTest : public testing::Test {
     const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     test_name = test_info->name();
 
-    context_ = std::make_shared<Context>();
     // 解析 config.json,初始化 ModelConfig 以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
-    std::filesystem::path config_path_relate = parent_path / "../../../../examples/ksana_llm_deepseekv2.yaml";
+    std::filesystem::path config_path_relate = parent_path / "../../../examples/ksana_llm_deepseekv2.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
+    AttentionBackendManager::GetInstance()->Initialize();
     const auto& env = Singleton<Environment>::GetInstance();
-    env->ParseConfig(config_path, std::filesystem::absolute(parent_path / "../../../../examples/deepseekv2/").string());
+    context = std::make_shared<Context>();
+    context->global.reset(new GlobalContext(1, 1, 1, env));
+    context->global->InitDistributedConfig();
 
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context->device = std::make_shared<DeviceContext>(1);
+    context->device->ext->InitNcclParam(nccl_uid);
+
+    env->ParseConfig(config_path, std::filesystem::absolute(config_path_relate.parent_path() / "deepseekv2").string());
     env->GetModelConfig(model_config);
 
     // kv_cache_dtype must be set before calling env->InitializeBlockManagerConfig()
     if (test_name.find("FlashMlaKvFP8") != std::string::npos) {
-      env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype_str = "fp8_e4m3";
+      env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
     } else if (test_name.find("FlashDsa") != std::string::npos) {
       // For DSA test, we need to set use_dsa BEFORE InitializeBlockManagerConfig
       // so that indexer kv_cache_config can be properly initialized
       model_config.use_dsa = true;
       model_config.dsa_config.index_head_dim = 128;
-      model_config.dsa_config.index_n_heads = 64;
+      model_config.dsa_config.index_n_heads = 32;
       model_config.dsa_config.index_topk = 2048;
+      model_config.mla_config.q_lora_rank = 1536;
       // Update the environment's model config
       env->SetModelConfig(model_config);
-      env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype_str = "fp8_ds_mla";
+      env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
     }
     env->InitializeBlockManagerConfig();
     BlockManagerConfig block_manager_config;
@@ -381,26 +379,33 @@ class MlaTest : public testing::Test {
     runtime_config.max_seq_len = 20;
     runtime_config.max_step_token_num = 40;
     runtime_config.enable_prefix_caching = true;
+    env->schedule_config_parser_.runtime_config_ = runtime_config;
 
-    BlockAllocatorGroupConfig group_1_config;
-    group_1_config.devices = {0};
-    group_1_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
-    group_1_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
-    group_1_config.block_size = block_manager_config.device_allocator_config.block_size;
+    env->GetPipelineConfig(pipeline_config);
+
+    BlockAllocatorGroupConfig group_0_config;
+    group_0_config.devices = {0};
+    group_0_config.device_block_num = block_manager_config.device_allocator_config.blocks_num;
+    group_0_config.host_block_num = block_manager_config.host_allocator_config.blocks_num;
+    group_0_config.block_size = block_manager_config.device_allocator_config.block_size;
 
     BlockAllocatorManagerConfig block_allocator_manager_config;
-    block_allocator_manager_config[1] = group_1_config;
+    block_allocator_manager_config[0] = group_0_config;
 
-    std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = std::make_shared<MemoryAllocator>();
-    BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_);
-    block_allocator_group = block_allocator_manager.GetBlockAllocatorGroup(1);
+    auto memory_allocator_ = std::make_shared<MemoryAllocator>();
+    engine_block_manager =
+        std::make_shared<BlockAllocatorManager>(true, block_allocator_manager_config, memory_allocator_, context);
+    engine_block_group = engine_block_manager->GetBlockAllocatorGroup(0);
+    executor_block_manager =
+        std::make_shared<BlockAllocatorManager>(false, block_allocator_manager_config, memory_allocator_, context);
+    executor_block_group = executor_block_manager->GetBlockAllocatorGroup(0);
 
     CacheManagerConfig cache_manager_config;
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.swap_threadpool_size = 2;
     cache_manager_config.enable_prefix_caching = true;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
+    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
   }
 
   void TearDown() override { loguru::g_stderr_verbosity = origin_stderr_verbosity; }
@@ -410,33 +415,34 @@ class MlaTest : public testing::Test {
   std::string test_name;
   ModelConfig model_config;
   RuntimeConfig runtime_config;
-  std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group;
-  std::shared_ptr<PrefixCacheManager> cache_manager = nullptr;
+  PipelineConfig pipeline_config;
+  std::shared_ptr<BlockAllocatorManager> engine_block_manager;
+  std::shared_ptr<BlockAllocatorManager> executor_block_manager;
+  std::shared_ptr<BlockAllocatorGroupInterface> engine_block_group;
+  std::shared_ptr<BlockAllocatorGroupInterface> executor_block_group;
+  std::shared_ptr<Context> context;
 
-  std::shared_ptr<Context> context_{nullptr};
+  std::shared_ptr<PrefixCacheManager> cache_manager;
 
   template <typename weight_data_type>
   void TestMlaForward(int device_id = 0) {
     SetDevice(device_id);
     std::shared_ptr<TestWeight<weight_data_type>> base_weight =
-        std::make_shared<TestWeight<weight_data_type>>(model_config, runtime_config, 0, context_);
+        std::make_shared<TestWeight<weight_data_type>>(model_config, runtime_config, 0, context);
     base_weight->AddMlaWeight(device_id);
 
     std::shared_ptr<ksana_llm::BaseWeight> bs1 = base_weight;
     std::shared_ptr<MultiHeadLatentAttentionTestModel<weight_data_type>> test_mla_model =
-        std::make_shared<MultiHeadLatentAttentionTestModel<weight_data_type>>(model_config, runtime_config, 0, context_,
+        std::make_shared<MultiHeadLatentAttentionTestModel<weight_data_type>>(model_config, runtime_config, 0, context,
                                                                               bs1);
 
     // ContextDecode
-    SamplingConfig sampling_config;
     ForwardRequest forward;
-    forward.attn_dp_group_id = 0;
+    forward.block_allocator_manager = executor_block_manager;
     std::vector<int> input_ids = {233, 1681};
     forward.forwarding_tokens = std::make_shared<std::vector<int>>(input_ids);
-    forward.sampling_config = &sampling_config;
     std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
     forward.flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
-    forward.logits_offset = 0;
     std::vector<int> input_refit_pos;
     std::vector<std::vector<float>> input_refit_embedding;
     EmbeddingSlice embedding_slice;
@@ -444,29 +450,25 @@ class MlaTest : public testing::Test {
     embedding_slice.embeddings = input_refit_embedding;
     forward.input_refit_embedding = &embedding_slice;
     std::vector<int> block_ids;
-    block_allocator_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
-    forward.kv_cache_ptrs.resize(1);
-    block_allocator_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
-#if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE)
-    // for rank_0
-    forward.atb_kv_cache_base_blk_ids.clear();
-    forward.atb_kv_cache_base_blk_ids.resize(1);
-#endif
+    engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
+    forward.kv_cache_ptrs.resize(1);  // rank num = 1
+    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
+    forward.atb_kv_cache_base_blk_ids.assign(1, {});
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
+                             forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
+
     test_mla_model->CommonAttention(0, bs1, true, {forward});
 
-    // For DSA and FP8 tests, skip prefix caching test
-    if (test_name.find("FlashDsa") == std::string::npos && test_name.find("FlashMlaKvFP8Test") == std::string::npos) {
-      // Test Prefix caching
-      forward->forwarding_tokens->push_back(321);
-      forward->prefix_cache_len = 1;
-      forward->kv_cached_token_num = 1;
-      test_mla_model->CommonAttention(0, bs1, true, {forward.get()});
-      forward->forwarding_tokens->pop_back();
-    }
+    // Test Prefix caching
+    forward.forwarding_tokens->push_back(321);
+    forward.prefix_cache_len = 1;
+    forward.kv_cached_token_num = 1;
+    test_mla_model->CommonAttention(0, bs1, true, {forward});
+    forward.forwarding_tokens->pop_back();
 
     // Decode
     forward.forwarding_tokens->push_back(321);
-    forward->prefix_cache_len = 0;
+    forward.prefix_cache_len = 0;
     forward.kv_cached_token_num = 2;
     test_mla_model->CommonAttention(0, bs1, false, {forward});
   }
@@ -498,7 +500,6 @@ TEST_F(MlaTest, ForwardWithFlashMlaTest) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
-  // TODO(zakwang): 支持更多类型
   // 运行时检测 GPU 架构，只有在 Hopper 架构时才运行测试
   if (!IsHopperSupported()) {
     GTEST_SKIP_("Test requires FA3 support or Hopper architecture (SM >= 9.0)");
@@ -507,8 +508,10 @@ TEST_F(MlaTest, ForwardWithFlashMlaTest) {
   // fp16 forward
   model_config.is_quant = false;
   model_config.weight_data_type = TYPE_FP16;
-  runtime_config.inter_data_type = model_config.weight_data_type;
   model_config.quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config.weight_data_type;
+  const auto& env = Singleton<Environment>::GetInstance();
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestMlaForward<float16>();
   return;
@@ -518,7 +521,6 @@ TEST_F(MlaTest, ForwardWithFlashMlaKvFP8Test) {
 #ifdef ENABLE_TOPS
   GTEST_SKIP_("ZiXiao not support this test temporary.");
 #endif
-
   // 运行时检测 GPU 架构，只有在支持 FA3 或 Hopper 架构时才运行测试
   if (!IsHopperSupported()) {
     GTEST_SKIP_("Test requires FA3 support or Hopper architecture (SM >= 9.0)");
@@ -527,8 +529,10 @@ TEST_F(MlaTest, ForwardWithFlashMlaKvFP8Test) {
   // bf16 forward, FA3 only supports BF16 output for FP8 input
   model_config.is_quant = false;
   model_config.weight_data_type = TYPE_BF16;
-  runtime_config.inter_data_type = model_config.weight_data_type;
   model_config.quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config.weight_data_type;
+  const auto& env = Singleton<Environment>::GetInstance();
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   TestMlaForward<bfloat16>();
 
@@ -553,8 +557,10 @@ TEST_F(MlaTest, ForwardWithFlashDsaTest) {
   // BF16 forward, DeepSeek Sparse MLA only supports BF16
   model_config.is_quant = false;
   model_config.weight_data_type = TYPE_BF16;
-  runtime_config.inter_data_type = model_config.weight_data_type;
   model_config.quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config.weight_data_type;
+  const auto& env = Singleton<Environment>::GetInstance();
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   TestMlaForward<bfloat16>();
   return;

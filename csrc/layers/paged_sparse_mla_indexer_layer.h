@@ -30,22 +30,23 @@ class PagedSparseMlaIndexerLayer : public BaseLayer {
 
  private:
   // Model parameters
-  int dim_;                      // hidden dimension
-  int n_heads_;                  // number of index heads
-  int head_dim_;                 // index head dimension
-  int rope_head_dim_;            // rope head dimension
-  int index_topk_;               // top-k value
-  int block_size_;               // kv block size: number of tokens in one block
-  int quant_block_size_;         // quantization block size: number of tokens sharing one quantization parameter
-  DataType kv_cache_dtype_;      // kv cache data type
-  float softmax_scale_;          // softmax scale = head_dim ** -0.5
-  int max_batch_size_;           // max batch size
-  int max_seq_len_;              // max sequence length
-  int max_position_embeddings_;  // max position embeddings
-  int layer_index_;              // layer index
-  size_t max_step_token_num_;    // max step token num from runtime_config
-  int layer_num_;                // number of layers on this node
-  int block_size_per_layer_;     // block size per layer = block_size / layer_num
+  int dim_;                        // hidden dimension
+  int n_heads_;                    // number of index heads
+  int head_dim_;                   // index head dimension
+  int rope_head_dim_;              // rope head dimension
+  int index_topk_;                 // top-k value
+  int block_size_;                 // kv block size: number of tokens in one block
+  int quant_block_size_;           // quantization block size: number of tokens sharing one quantization parameter
+  DataType kv_cache_dtype_;        // kv cache data type
+  float softmax_scale_;            // softmax scale = head_dim ** -0.5
+  int max_batch_size_;             // max batch size
+  int max_seq_len_;                // max sequence length
+  int max_position_embeddings_;    // max position embeddings
+  int layer_index_;                // layer index
+  size_t max_step_token_num_;      // max step token num from runtime_config
+  int layer_num_;                  // number of layers on this node
+  int max_decode_tokens_per_req_;  // number of tokens per request requiring decode computation
+  int block_size_per_layer_;       // block size per layer = block_size / layer_num
 
 #ifdef ENABLE_CUDA
   // RoPE embedding
