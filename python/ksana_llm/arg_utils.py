@@ -4,7 +4,7 @@
 import argparse
 import os
 from dataclasses import dataclass
-from typing import Optional, Dict
+from typing import Optional, Dict, List
 import yaml
 from transformers import AutoConfig
 
@@ -23,15 +23,16 @@ class EngineArgs:
     access_log: bool
     max_token_len: int = 2048
     plugin_model_enable_trt: bool = True
-    plugin_thread_pool_size: int = 1
+    plugin_num_threads_per_encoder: int = 1
     ssl_keyfile: Optional[str] = None
     ssl_certfile: Optional[str] = None
     root_path: Optional[str] = None
     tokenization: Optional[Dict[str, Dict[str, bool]]] = None
     multimodal_vit_model_type: Optional[str] = None
     # EPD (Encoder-Prefill-Decode) separation parameters
-    encoder_url: Optional[str] = None
+    encoder_url: Optional[List[str]] = None
     encoder_timeout: int = 30
+    multimodal_cache_size: float = -1.0
     # OpenAI Adapter related parameters
     tool_call_parser: Optional[str] = None
     reasoning_parser: Optional[str] = None
@@ -69,10 +70,16 @@ class EngineArgs:
             .get("enable_tensorrt", True)
         )
 
-        plugin_thread_pool_size = (
+        plugin_num_threads_per_encoder = (
             yaml_config["model_spec"]
             .get("plugin_model", {})
-            .get("thread_pool_size", 1)
+            .get("num_threads_per_encoder", 4)
+        )
+
+        multimodal_cache_size = (
+            yaml_config["model_spec"]
+            .get("plugin_model", {})
+            .get("multimodal_cache_size", -1.0)
         )
 
         endpoint = yaml_config["setting"].get("endpoint_type", "python").lower()
@@ -134,8 +141,9 @@ class EngineArgs:
             access_log=True,
             max_token_len=max_token_len,
             plugin_model_enable_trt=plugin_model_enable_trt,
-            plugin_thread_pool_size=plugin_thread_pool_size,
-            multimodal_vit_model_type=multimodal_vit_model_type
+            plugin_num_threads_per_encoder=plugin_num_threads_per_encoder,
+            multimodal_vit_model_type=multimodal_vit_model_type,
+            multimodal_cache_size=multimodal_cache_size
         )
 
     @classmethod
@@ -217,9 +225,10 @@ class EngineArgs:
         parser.add_argument(
             "--encoder-url",
             type=str,
+            nargs='+',
             default=None,
-            help="URL of remote Encoder service for EPD separation (e.g., 'tcp://localhost:5555'). "
-                 "If not provided, vision encoder will run locally (traditional mode).",
+            help="URLs of remote Encoder services for EPD separation (e.g., 'tcp://localhost:5555'). "
+                 "Multiple URLs can be provided. If not provided, vision encoder will run locally (traditional mode).",
         )
         parser.add_argument(
             "--encoder-timeout",

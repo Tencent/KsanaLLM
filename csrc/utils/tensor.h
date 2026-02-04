@@ -17,6 +17,14 @@
 
 namespace ksana_llm {
 
+// Host 内存来源枚举，用于区分释放路径
+// 仅当 location == LOCATION_HOST 且 data_ptr 由 HostMemoryPool::Allocate() 获得时为 POOL
+// 其他情况（device、shared buffer、直分配 host）为 DIRECT
+enum class HostMemorySource {
+  DIRECT,  // 直接分配（HostAlloc/HostFree）
+  POOL     // 内存池分配（HostMemoryPool）
+};
+
 // The tensor define, only support contigous memory layout.
 class Tensor {
  public:
@@ -90,6 +98,18 @@ class Tensor {
   // The data format, for ascend only now.
   DataFormat data_format = DataFormat::FORMAT_DEFAULT;
 
+ public:
+  // 获取 host 内存来源
+  HostMemorySource GetHostMemorySource() const { return host_memory_source_; }
+
+  // 便捷方法：判断是否来自内存池
+  bool IsHostFromPool() const { return host_memory_source_ == HostMemorySource::POOL; }
+
+  // 获取 host 内存来源的字符串表示（用于日志和调试）
+  std::string GetHostMemorySourceString() const {
+    return host_memory_source_ == HostMemorySource::POOL ? "pool" : "direct";
+  }
+
  private:
   // Get location in string.
   std::string GetLocationString() const;
@@ -112,6 +132,10 @@ class Tensor {
   bool is_shared_buffer_ = false;
 
   std::shared_ptr<int> reference_ = nullptr;
+
+  // Host 内存来源标记，用于区分释放路径
+  // 仅当 location == LOCATION_HOST 时有意义
+  HostMemorySource host_memory_source_ = HostMemorySource::DIRECT;
 
   // NOTE(karlluo): for NVIDIA GPU ref
   // https://developer.nvidia.com/blog/using-cuda-stream-ordered-memory-allocator-part-1/

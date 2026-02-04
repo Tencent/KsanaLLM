@@ -44,7 +44,7 @@ void DeserializeTensor(Tensor& tensor, const void* ptr, size_t& offset) {
 
   const uint8_t* src = reinterpret_cast<const uint8_t*>(ptr);
 
-  tensor.ReallocateMemory(MemoryLocation::LOCATION_HOST, dtype, shape);
+  tensor = Tensor(MemoryLocation::LOCATION_HOST, dtype, shape);
   std::memcpy(tensor.GetPtr<void>(), src + offset, data_size);
   offset += data_size;
 }

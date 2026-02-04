@@ -175,5 +175,7 @@ model_spec:
     # 默认为true。设置为false则回退为Torch推理。注：TensorRT推理
     # 可能出现异常（NaN），该配置允许手动调整为Torch推理。
     enable_tensorrt: true
-    # 用于推理插件中模型的线程数，默认为1。设置为大于1时需保证线程安全。
-    plugin_thread_pool_size: 1
+    # encoder分离下每个多模态encoder的处理线程数，默认为4。非分离情况会自动修改为1
+    num_threads_per_encoder: 4
+    # 用于多模态embedding cache的空间，默认为-1不开启缓存，值单位为GB
+    multimodal_cache_size: -1

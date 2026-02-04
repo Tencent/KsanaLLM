@@ -3,18 +3,18 @@
 # ==============================================================================
 
 import importlib.util
-import multiprocessing
 import os
 import sys
 from concurrent import futures
+import itertools
 from dataclasses import dataclass
-from threading import current_thread
 from typing import List, Optional
 
 import torch
 import libtorch_serving
 
 from utilize.logger import get_logger
+from ksana_encoder.multimodal_cache import MultimodalCache
 
 logger = get_logger(__name__)
 
@@ -29,15 +29,24 @@ class PluginConfig:
     # you need to manually configure it in yaml to adjust to False to use
     # the Torch inference.
     enable_trt: bool = True
-    thread_pool_size: int = 1  # The thread pool size for running plugins
+    num_threads_per_encoder: int = 1  # The thread size for each multimodal encoder
     # The type of the vit model
     # Some models shares the same base LLM model architecture but have different vit model 
     # such as InternVL2_5 and InternVL2, then we need to specify the vit model type so that 
     # we can share the same ksana_plugin.py
     vit_model_type: str = ""
     # Multimodal Encoder separation parameters
-    encoder_url: Optional[str] = None  # URL of remote Encoder service (e.g., 'tcp://localhost:5555')
+    encoder_url: Optional[List[str]] = None  # URLs of remote Encoder services (e.g., ['tcp://localhost:5555'])
     encoder_timeout: int = 30  # Timeout for encoder requests in seconds
+    multimodal_cache_size: float = -1.0  # Cache size in GB (-1.0 means disabled)
+
+
+class SimplePluginRouter:
+    def __init__(self, max_server_num: int):
+        self._cycle = itertools.cycle(range(max_server_num))
+
+    def get_next(self):
+        return next(self._cycle)
 
 
 class KsanaPlugin(object):
@@ -52,46 +61,69 @@ class KsanaPlugin(object):
 
         :param plugin_config: The specified plugin configuration.
         """
+        self.remote_mode = config.encoder_url is not None
+        if not self.remote_mode:
+            config.num_threads_per_encoder = 1
+        else:
+            config.num_threads_per_encoder = len(config.encoder_url) * config.num_threads_per_encoder
+
+        self.preprocess_router = SimplePluginRouter(config.num_threads_per_encoder)
+        self.postprocess_router = SimplePluginRouter(config.num_threads_per_encoder)
+
+        if config.multimodal_cache_size > 0:
+            self.multimodal_cache = MultimodalCache(max_size_gb=config.multimodal_cache_size)
+            logger.info(f"Multimodal cache created with size {config.multimodal_cache_size} GB")
+        else:
+            self.multimodal_cache = None
+            logger.info("Multimodal cache is disabled")
+
+        # 批量创建
         plugin_path = KsanaPlugin.search_plugin_path(config.model_dir,
                                                      config.plugin_name)
-        self._ksana_plugin = KsanaPlugin.load_plugin(plugin_path)
-        if hasattr(self._ksana_plugin, 'init_plugin'):
-            kwargs = {
-                "encoder_url": config.encoder_url,
-                "encoder_timeout": config.encoder_timeout,
-                "preprocess": True,
-                "postprocess": True,
-                "model_path": config.model_dir,
-                "config_file": config.config_file,
-                "enable_trt": config.enable_trt,
-                "model_type": config.plugin_name,
-                "vit_model_type": config.vit_model_type
-            }
-            try:
-                self._ksana_plugin.init_plugin(**kwargs)
-            except Exception as e:  # pylint: disable=broad-except
-                logger.error(f"Init plugin failed: {e}")
-                self._ksana_plugin = None
-        if self._ksana_plugin is None:
-            return
+        self._ksana_plugin = []
+        for _ in range(config.num_threads_per_encoder):
+            cur_ksana_plugin = KsanaPlugin.load_plugin(plugin_path)
+            if hasattr(cur_ksana_plugin, 'init_plugin'):
+                kwargs = {
+                    "encoder_url": (
+                        config.encoder_url[
+                            self.preprocess_router.get_next() % len(config.encoder_url)
+                        ]
+                        if self.remote_mode
+                        else None
+                    ),
+                    "encoder_timeout": config.encoder_timeout,
+                    "preprocess": True,
+                    "postprocess": True,
+                    "model_path": config.model_dir,
+                    "config_file": config.config_file,
+                    "enable_trt": config.enable_trt,
+                    "model_type": config.plugin_name,
+                    "vit_model_type": config.vit_model_type,
+                    "multimodal_cache": self.multimodal_cache
+                }
+                try:
+                    cur_ksana_plugin.init_plugin(**kwargs)
+                except Exception as e:  # pylint: disable=broad-except
+                    logger.error(f"Init plugin failed: {e}")
+                    cur_ksana_plugin = None
+            if cur_ksana_plugin is not None:
+                self._ksana_plugin.append(cur_ksana_plugin)
+        if len(self._ksana_plugin) != config.num_threads_per_encoder:
+            self._ksana_plugin = None
 
-        # Adjust the thread pool size to a reasonable number based on the number of CPUs.
-        config.thread_pool_size = min(config.thread_pool_size,
-                                      min(32, (multiprocessing.cpu_count() or 1) * 5))
         # We utilize a thread pool to manage the execution of plugin operations, to control
         # the level of concurrency. This is primarily aimed at preventing concurrent model
         # inference task from competing for GPU memory and computational resources.
-        # When `plugin_thread_pool_size > 1`, the preprocess and postprocess methods in the
+        # When `num_threads_per_encoder > 1`, the preprocess and postprocess methods in the
         # plugin must be **thread-safe**.
-        logger.info(f"Plugin thread pool size is set to {config.thread_pool_size}")
-        self._thread_pool = futures.ThreadPoolExecutor(config.thread_pool_size)
+        logger.info(f"Plugin thread pool size is set to {config.num_threads_per_encoder}")
+        self._thread_pool = futures.ThreadPoolExecutor(config.num_threads_per_encoder)
 
         # Initialize a non-default stream pool.
         # We place all computations within the plugin in these streams, to avoid affecting
         # the computations in KsanaLLM that use the default stream.
-        self.streams = [torch.cuda.Stream() for _ in range(config.thread_pool_size)]
-        # Map thread to 0-indexed stream id to get the corresponding stream.
-        self.stream_id_map = {}
+        self.streams = [torch.cuda.Stream() for _ in range(config.num_threads_per_encoder)]
 
     def __del__(self):
         """
@@ -130,18 +162,12 @@ class KsanaPlugin(object):
             logger.warning(f"Load plugin failed: {e}")
             return None
 
-    def _get_thread_id(self):
-        """
-        Get the 0-indexed thread ID based on the thread identifier.
-        """
-        return self.stream_id_map.setdefault(current_thread().ident, len(self.stream_id_map))
-
-    def _preprocess(self, **kwargs):
+    def _preprocess(self, router_id, **kwargs):
         """
         This is a wrapper around the preprocess method of the loaded plugin to run in a non-default stream.
         """
-        with torch.cuda.stream(self.streams[self._get_thread_id()]):
-            self._ksana_plugin.preprocess(**kwargs)
+        with torch.cuda.stream(self.streams[router_id]):
+            self._ksana_plugin[router_id].preprocess(**kwargs)
 
     def preprocess(self,
                    ksana_python_input: libtorch_serving.KsanaPythonInput,
@@ -155,15 +181,15 @@ class KsanaPlugin(object):
         kwargs.update({
             "ksana_python_input": ksana_python_input,
         })
-        future = self._thread_pool.submit(self._preprocess, **kwargs)
+        future = self._thread_pool.submit(self._preprocess, self.preprocess_router.get_next(), **kwargs)
         return future.result()
 
-    def _postprocess(self, **kwargs):
+    def _postprocess(self, router_id, **kwargs):
         """
         This is a wrapper around the postprocess method of the loaded plugin to run in a non-default stream.
         """
-        with torch.cuda.stream(self.streams[self._get_thread_id()]):
-            self._ksana_plugin.postprocess(**kwargs)
+        with torch.cuda.stream(self.streams[router_id]):
+            self._ksana_plugin[router_id].postprocess(**kwargs)
 
     def postprocess(self,
                     ksana_python_input: libtorch_serving.KsanaPythonInput,
@@ -179,7 +205,7 @@ class KsanaPlugin(object):
             "ksana_python_input": ksana_python_input,
             "ksana_python_output": ksana_python_output,
         })
-        future = self._thread_pool.submit(self._postprocess, **kwargs)
+        future = self._thread_pool.submit(self._postprocess, self.postprocess_router.get_next(), **kwargs)
         return future.result()
 
     @staticmethod

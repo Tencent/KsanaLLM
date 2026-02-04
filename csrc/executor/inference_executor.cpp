@@ -12,6 +12,7 @@
 
 #include "executor/layer_progress_tracker.h"
 #include "runtime/weight_instance.h"
+#include "utils/host_memory_pool.h"
 #include "utils/memory_allocator.h"
 
 #ifdef ENABLE_CUDA
@@ -53,6 +54,13 @@ void InferenceExecutor::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_fu
 
 void InferenceExecutor::Start() {
   KLLM_LOG_INFO << "InferenceExecutor::Start invoked.";
+
+  // NOTE(jinxcwu)
+  // 在处理请求之前初始化 host 内存池。
+  // 这确保了在初始化阶段 host tensor 使用动态分配，
+  // 而在请求处理阶段 host tensor 使用内存池分配。
+  HostMemoryPool::GetInstance()->Initialize();
+
   STATUS_CHECK_FAILURE(model_runner_->Start());
   KLLM_LOG_INFO << "InferenceExecutor::Start finished.";
 }

@@ -29,7 +29,6 @@ if(WITH_STANDALONE_TEST)
     ${PROJECT_SOURCE_DIR}/csrc/utils/*test.cpp
     ${PROJECT_SOURCE_DIR}/tests/test.cpp)
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*environment_test.cpp")
-  list(FILTER utils_test_SRCS EXCLUDE REGEX ".*tensor_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*grammar_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*forward_test.cpp")
   list(FILTER utils_test_SRCS EXCLUDE REGEX ".*tokenizer_test.cpp")

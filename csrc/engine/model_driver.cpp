@@ -210,8 +210,8 @@ void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
     embedding_tensors.resize(embeddings.size());
     for (size_t i = 0; i < embeddings.size(); i++) {
       const std::vector<float>& embedding = embeddings[i];
-      embedding_tensors[i].ReallocateMemory(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32,
-                                            std::vector<size_t>{embedding.size()});
+      embedding_tensors[i] =
+          Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, std::vector<size_t>{embedding.size()});
       memcpy(embedding_tensors[i].GetPtr<void>(), embedding.data(), embedding_tensors[i].GetTotalBytes());
     }
   } else if (!embedding_pyobjects.empty() || !additional_pyobjects.empty()) {
@@ -225,17 +225,15 @@ void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
       // embedding_tensors
       for (size_t i = 0; i < embedding_pyobjects.size(); i++) {
         torch::Tensor py_tensor = THPVariable_Unpack(embedding_pyobjects[i].ptr());
-        embedding_tensors[i].ReallocateMemory(MemoryLocation::LOCATION_HOST,
-                                              GetDataTypeFromTorchType(py_tensor.scalar_type()),
-                                              std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
+        embedding_tensors[i] = Tensor(MemoryLocation::LOCATION_HOST, GetDataTypeFromTorchType(py_tensor.scalar_type()),
+                                      std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
         memcpy(embedding_tensors[i].GetPtr<void>(), py_tensor.data_ptr(), embedding_tensors[i].GetTotalBytes());
       }
       // additional_tensors
       for (size_t i = 0; i < additional_pyobjects.size(); i++) {
         torch::Tensor py_tensor = THPVariable_Unpack(additional_pyobjects[i].ptr());
-        additional_tensors[i].ReallocateMemory(MemoryLocation::LOCATION_HOST,
-                                               GetDataTypeFromTorchType(py_tensor.scalar_type()),
-                                               std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
+        additional_tensors[i] = Tensor(MemoryLocation::LOCATION_HOST, GetDataTypeFromTorchType(py_tensor.scalar_type()),
+                                       std::vector<size_t>(py_tensor.sizes().begin(), py_tensor.sizes().end()));
         memcpy(additional_tensors[i].GetPtr<void>(), py_tensor.data_ptr(), additional_tensors[i].GetTotalBytes());
       }
     }

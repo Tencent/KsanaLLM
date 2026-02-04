@@ -46,7 +46,7 @@ async def test_concurrent_performance(mock_libtorch):
         mock_engine_args.port = 8080
         mock_engine_args.access_log = True
         mock_engine_args.plugin_model_enable_trt = True
-        mock_engine_args.plugin_thread_pool_size = 1
+        mock_engine_args.plugin_num_threads_per_encoder = 1
         mock_engine_args.ssl_keyfile = None
         mock_engine_args.ssl_certfile = None
         mock_engine_args.root_path = None

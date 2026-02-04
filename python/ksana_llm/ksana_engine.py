@@ -18,6 +18,7 @@ from .processor_op_base import TokenizerProcessorOpBase
 logger = init_logger(__name__)
 
 # Adjust the max_workers to a reasonable number based on the number of CPUs
+plugin_executor = ThreadPoolExecutor(max_workers=32)
 model_executor = ThreadPoolExecutor(max_workers=256)
 
 
@@ -169,10 +170,11 @@ class KsanaLLMEngine:
             config_file=args.config_file,
             plugin_name=args.model_type,
             enable_trt=args.plugin_model_enable_trt,
-            thread_pool_size=args.plugin_thread_pool_size,
+            num_threads_per_encoder=args.plugin_num_threads_per_encoder,
             vit_model_type=args.multimodal_vit_model_type,
             encoder_url=args.encoder_url,
             encoder_timeout=args.encoder_timeout,
+            multimodal_cache_size=args.multimodal_cache_size,
         )
 
         endpoint_config = EndpointConfig(
@@ -470,7 +472,7 @@ class KsanaLLMEngine:
         # This is especially important for KsanaPluginEPD which makes synchronous ZMQ calls
         loop = asyncio.get_running_loop()
         ksana_python_input = await loop.run_in_executor(
-            model_executor,
+            plugin_executor,
             self._build_python_input,
             request_dict,
             generation_config

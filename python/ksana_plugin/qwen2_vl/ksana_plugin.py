@@ -51,6 +51,7 @@ class KsanaPlugin:
 
         self.mm_encoder = None
         self.using_remote_encoder = False
+        self.multimodal_cache = None
 
     # Plugin initialization is automatically invoked upon service startup.
     def init_plugin(self, **kwargs):
@@ -59,6 +60,8 @@ class KsanaPlugin:
             if self.encoder_url is not None:
                 self.using_remote_encoder = True
                 self.encoder_timeout = 1000 * kwargs["encoder_timeout"]
+
+            self.multimodal_cache = kwargs.get("multimodal_cache", None)
 
             self.model_path = kwargs["model_path"]
 
@@ -82,11 +85,12 @@ class KsanaPlugin:
         if self.config.model_type == "qwen2_5_vl":
             visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(
                 self.config.vision_config,
+                attn_implementation="flash_attention_2",
                 dtype=self.precision)
         else:
             visual = Qwen2VisionTransformerPretrainedModel._from_config(
                 self.config.vision_config,
-                attn_implementation="sdpa",
+                attn_implementation="flash_attention_2",
                 dtype=self.precision)
         visual = visual.to(dtype=self.precision)
         visual.load_state_dict(load_state_dict_from_safetensors(self.model_path))
@@ -115,10 +119,22 @@ class KsanaPlugin:
         return self.mm_encoder(inputs)
 
     def encode(self, inputs: Dict) -> Dict:
+        cache_key = inputs.get("mm_item_key", None)
+        use_cache = cache_key is not None and self.multimodal_cache is not None
+
+        if use_cache:
+            cached_result = self.multimodal_cache.get(cache_key)
+            if cached_result is not None:
+                return cached_result
+
         if not self.using_remote_encoder:
-            return self._local_encode(inputs)
+            result = self._local_encode(inputs)
         else:
-            return self._remote_encode(inputs)
+            result = self._remote_encode(inputs)
+
+        if use_cache:
+            self.multimodal_cache.put(cache_key, result)
+        return result
 
     # Method for pre-processing
     def preprocess(self, **kwargs):

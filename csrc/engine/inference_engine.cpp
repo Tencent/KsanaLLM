@@ -19,6 +19,7 @@
 #include "runtime/weight_instance.h"
 #include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
+#include "utils/host_memory_pool.h"
 #include "utils/memory_allocator.h"
 #include "utils/ret_code.h"
 #include "utils/singleton.h"
@@ -40,7 +41,10 @@ InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Reque
   model_driver_ = std::make_shared<ModelDriver>(request_queue_, schedule_output_pool_, sampling_output_pool_, context_);
 }
 
-InferenceEngine::~InferenceEngine() { KLLM_LOG_DEBUG << "InferenceEngine destroyed."; }
+InferenceEngine::~InferenceEngine() {
+  HostMemoryPool::GetInstance()->Destroy();
+  KLLM_LOG_DEBUG << "InferenceEngine destroyed.";
+}
 
 void InferenceEngine::SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper) {
   ipc_func_wrapper_ = ipc_func_wrapper;
@@ -379,6 +383,12 @@ Status InferenceEngine::DoWarmupRun() {
 }
 
 Status InferenceEngine::Start() {
+  // NOTE(jinxcwu)
+  // 在处理请求之前初始化 host 内存池。
+  // 这确保了在初始化阶段 host tensor 使用动态分配，
+  // 而在请求处理阶段 host tensor 使用内存池分配。
+  HostMemoryPool::GetInstance()->Initialize();
+
   // Initialize cached block tree only for chief node.
   if (!context_->global->IsDistributedWorker()) {
     for (auto &cache_manager : cache_managers_) {
