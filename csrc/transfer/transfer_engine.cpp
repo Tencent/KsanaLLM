@@ -155,8 +155,7 @@ void TransferEngine::AddTransferMeta(const std::string& kv_comm_group_key, int r
   transfer_meta->gpu_block_locations = std::move(gpu_block_locations);
   transfer_meta->kv_comm_group_key = kv_comm_group_key;
 
-  if (group_role_ == GroupRole::DECODE &&
-      !device_info_manager_->FindAndInsert(kv_comm_group_key, attn_data_parallel_size_, tensor_parallel_size_)) {
+  if (group_role_ == GroupRole::DECODE) {
     connector_->SendConfigToPrefill(kv_comm_group_key, attn_data_parallel_size_, tensor_parallel_size_);
     KLLM_LOG_DEBUG << "SendConfigToPrefill for kv_comm_group_key: " << kv_comm_group_key
                    << ", ADP: " << attn_data_parallel_size_ << ", total_dev: " << tensor_parallel_size_;
@@ -253,9 +252,7 @@ std::vector<int> TransferEngine::IsRecvDone(int request_id) {
     size_t expected_tasks = block_num * chunks_per_device * device_num;
     if (group_role_ == GroupRole::PREFILL) {
       std::pair<int, int> decode_dev_config;
-      if (!device_info_manager_->TryGet(meta->kv_comm_group_key, decode_dev_config)) {
-        device_info_manager_->WaitFor(meta->kv_comm_group_key, decode_dev_config);
-      }
+      device_info_manager_->FindAndWait(meta->kv_comm_group_key, decode_dev_config);
       KLLM_LOG_DEBUG << "Wait for config from Decode for kv_comm_group_key: " << meta->kv_comm_group_key
                      << ", ADP: " << decode_dev_config.first << ", total_dev: " << decode_dev_config.second;
       int decode_dp_num = decode_dev_config.first;
@@ -379,10 +376,9 @@ void TransferEngine::Send(int device_idx, int layer_idx) {
 
     std::pair<int, int> decode_dev_config;
     if (!device_info_manager_->Find(meta->kv_comm_group_key, decode_dev_config)) {
-      device_info_manager_->WaitFor(meta->kv_comm_group_key, decode_dev_config);
-      KLLM_LOG_DEBUG << "WaitForConfigFromDecode for kv_comm_group_key: " << meta->kv_comm_group_key
-                     << ", ADP: " << decode_dev_config.first << ", total_dev: " << decode_dev_config.second;
+      continue;
     }
+    KLLM_LOG_DEBUG << "group_key: " << meta->kv_comm_group_key << ", total_dev: " << decode_dev_config.second;
     int decode_dp_num = decode_dev_config.first;
     int deocode_device_num = decode_dev_config.second;
     // 判断P端的taskkey是否复制或跳过

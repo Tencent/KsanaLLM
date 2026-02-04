@@ -76,7 +76,7 @@ class MockTransferEngine : public TransferEngine {
   }
 
   void InsertReciveDeviceInfo(const std::string& group_key, int adp_num, int dev_total_num) {
-    device_info_manager_->Insert(group_key, adp_num, dev_total_num);
+    device_info_manager_->FindAndInsert(group_key, adp_num, dev_total_num);
   }
 
   void SetSelfDeviceInfo(int adp_num, int dev_total_num) {
@@ -392,6 +392,62 @@ TEST_F(TransferEngineTest, SendWithDecodeRole) {
   int layer_idx = 1;
   transfer_engine_->Send(device_idx, layer_idx);
   ASSERT_FALSE(transfer_engine_->IsRecvDone(123) != std::vector<int>(MAX_TRANSFER_TOKENS, -1));
+}
+
+// 测试Find失败的情况（device_info_manager中没有对应的group_key）
+TEST_F(TransferEngineTest, SendWithPrefillRoleDeviceInfoNotFound) {
+  // 初始化引擎为PREFILL角色
+  transfer_engine_->Initialize(GroupRole::PREFILL);
+
+  // 修改 pipeline_config_ 以使 ValidateLayerIndex 返回 true
+  mock_env_->pipeline_config_.lower_layer_idx = 0;
+  mock_env_->pipeline_config_.upper_layer_idx = 3;
+
+  // 重新初始化引擎以应用新的配置
+  transfer_engine_->Initialize(GroupRole::PREFILL);
+
+  // 创建测试数据
+  int request_id = 456;
+  size_t shared_block_num = 0;
+  std::vector<std::vector<GpuBlockLocation>> gpu_block_locations;
+  std::vector<int> kv_occupied_devices = {0};
+  // 创建一个设备，有2个块
+  gpu_block_locations.resize(1);
+  gpu_block_locations[0].resize(2);
+  for (size_t j = 0; j < 2; ++j) {
+    gpu_block_locations[0][j] = GpuBlockLocation(j, 0);
+  }
+
+  // 使用一个特定的kv_comm_group_key
+  std::string kv_comm_group_key = "test_group_key_not_exist";
+
+  // 添加传输元数据
+  transfer_engine_->AddTransferMeta(kv_comm_group_key, request_id, shared_block_num, gpu_block_locations,
+                                    kv_occupied_devices);
+
+  // 验证元数据已添加
+  auto meta = transfer_engine_->GetTransferMeta(request_id);
+  ASSERT_NE(meta, nullptr);
+  ASSERT_EQ(meta->kv_comm_group_key, kv_comm_group_key);
+
+  // 注意：这里故意不调用 InsertReciveDeviceInfo，使得 device_info_manager_->Find() 返回 false
+  // transfer_engine_->InsertReciveDeviceInfo(kv_comm_group_key, 2, 2);
+
+  // 发送特定设备和层的数据
+  int device_idx = 0;
+  int layer_idx = 1;  // chunk的最后一层，会触发发送
+  transfer_engine_->Send(device_idx, layer_idx);
+
+  // 验证元数据仍然存在
+  meta = transfer_engine_->GetTransferMeta(request_id);
+  ASSERT_NE(meta, nullptr);
+
+  // 由于 Find 返回 false，代码会执行 continue，因此不会创建任何传输任务
+  // 验证 transfer_tasks_deque_ 应该为空
+  ASSERT_EQ(meta->transfer_tasks_deque_.size(), 0);
+
+  // 清理测试数据
+  transfer_engine_->CleanupTransferMeta(request_id);
 }
 
 // 测试发送功能（无效层索引）

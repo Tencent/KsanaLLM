@@ -4,13 +4,16 @@
 #pragma once
 
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace ksana_llm {
+
+// 前向声明，隐藏实现细节
+class DeviceInfoManagerImpl;
 
 /**
  * @brief 存储 Decode 节点的DP组和总设备数信息
@@ -23,30 +26,41 @@ namespace ksana_llm {
 
 class DeviceInfoManager {
  public:
-  DeviceInfoManager() = default;
-  ~DeviceInfoManager() = default;
+  DeviceInfoManager();
+  ~DeviceInfoManager();
 
   DeviceInfoManager(const DeviceInfoManager&) = delete;
   DeviceInfoManager& operator=(const DeviceInfoManager&) = delete;
 
-  DeviceInfoManager(DeviceInfoManager&&) = default;
-  DeviceInfoManager& operator=(DeviceInfoManager&&) = default;
+  DeviceInfoManager(DeviceInfoManager&&) noexcept;
+  DeviceInfoManager& operator=(DeviceInfoManager&&) noexcept;
 
-  void Insert(const std::string& group_key, int adp_num, int dev_total_num);
-
+  /**
+   * @brief Prefill端专用：无锁查找设备信息
+   * @param group_key 通信组键
+   * @param device_info_pair 输出参数，返回找到的设备信息
+   * @return true 如果找到，false 如果未找到
+   */
   bool Find(const std::string& group_key, std::pair<int, int>& device_info_pair) const;
 
-  bool FindAndInsert(const std::string& group_key, int adp_num, int dev_total_num);
+  /**
+   * @brief Prefill端专用：查找设备信息，不存在则插入，存在且值不同则更新
+   * @param group_key 通信组键
+   * @param adp_num ADP数量
+   * @param dev_total_num 总设备数量
+   */
+  void FindAndInsert(const std::string& group_key, int adp_num, int dev_total_num);
 
-  void WaitFor(const std::string& group_key, std::pair<int, int>& device_info_pair);
-
-  bool TryGet(const std::string& group_key, std::pair<int, int>& device_info_pair) const;
+  /**
+   * @brief Prefill端专用：查找设备信息，不存在则等待，存在则直接返回
+   * @param group_key 通信组键
+   * @param device_info_pair 输出参数，返回找到的设备信息
+   */
+  void FindAndWait(const std::string& group_key, std::pair<int, int>& device_info_pair);
 
  private:
-  // key 为 kv_comm_group_key, value 为 <decode_dp_num, decode_total_device_num>
-  std::unordered_map<std::string, std::pair<int, int>> decode_dev_config_map_;
-  mutable std::mutex map_mutex_;
-  mutable std::condition_variable cv_;
+  // 使用 Pimpl 模式隐藏实现细节
+  std::unique_ptr<DeviceInfoManagerImpl> impl_;
 };
 
 }  // namespace ksana_llm

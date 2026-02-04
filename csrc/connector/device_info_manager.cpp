@@ -2,53 +2,79 @@
 
 ==============================================================================*/
 
-#include <chrono>
 #include "connector/device_info_manager.h"
+#include <oneapi/tbb/concurrent_hash_map.h>
+#include <chrono>
 #include "utils/logger.h"
 
 namespace ksana_llm {
 
-// 主要用在Prefill端, 接收Decode端传输的设备信息后插入到map中
-void DeviceInfoManager::Insert(const std::string& group_key, int adp_num, int dev_total_num) {
-  {
-    std::lock_guard<std::mutex> lock(map_mutex_);
-    decode_dev_config_map_[group_key] = std::make_pair(adp_num, dev_total_num);
-  }
-  cv_.notify_all();
-}
+// Pimpl 实现类，避免向上暴露TBB
+class DeviceInfoManagerImpl {
+ public:
+  using const_accessor = tbb::concurrent_hash_map<std::string, std::pair<int, int>>::const_accessor;
+
+  // key 为 kv_comm_group_key, value 为 <decode_dp_num, decode_total_device_num>
+  tbb::concurrent_hash_map<std::string, std::pair<int, int>> decode_dev_config_map_;
+
+  std::mutex wait_mutex_;
+  std::condition_variable cv_;
+};
+
+DeviceInfoManager::DeviceInfoManager() : impl_(std::make_unique<DeviceInfoManagerImpl>()) {}
+
+DeviceInfoManager::~DeviceInfoManager() = default;
+
+DeviceInfoManager::DeviceInfoManager(DeviceInfoManager&&) noexcept = default;
+
+DeviceInfoManager& DeviceInfoManager::operator=(DeviceInfoManager&&) noexcept = default;
 
 bool DeviceInfoManager::Find(const std::string& group_key, std::pair<int, int>& device_info_pair) const {
-  std::lock_guard<std::mutex> lock(map_mutex_);
-  auto it = decode_dev_config_map_.find(group_key);
-  if (it != decode_dev_config_map_.end()) {
-    device_info_pair = it->second;
+  DeviceInfoManagerImpl::const_accessor accessor;
+  if (impl_->decode_dev_config_map_.find(accessor, group_key)) {
+    device_info_pair = accessor->second;
     return true;
   }
   return false;
 }
 
-// 主要用在Decode端, 便于确认设备信息是否已经传输
-bool DeviceInfoManager::FindAndInsert(const std::string& group_key, int adp_num, int dev_total_num) {
-  std::lock_guard<std::mutex> lock(map_mutex_);
-  auto it = decode_dev_config_map_.find(group_key);
-  if (it == decode_dev_config_map_.end()) {
-    decode_dev_config_map_[group_key] = std::make_pair(adp_num, dev_total_num);
-    return false;
+void DeviceInfoManager::FindAndInsert(const std::string& group_key, int adp_num, int dev_total_num) {
+  typename decltype(impl_->decode_dev_config_map_)::accessor accessor;
+  bool is_new_insert = impl_->decode_dev_config_map_.insert(accessor, group_key);
+  auto new_value = std::make_pair(adp_num, dev_total_num);
+
+  if (is_new_insert) {
+    accessor->second = new_value;
+    impl_->cv_.notify_all();
+    return;
   }
-  return true;
+
+  if (accessor->second != new_value) {
+    accessor->second = new_value;
+  }
+
+  impl_->cv_.notify_all();
 }
 
-// 主要用在Prefill端, 等待Decode端传输设备信息
-void DeviceInfoManager::WaitFor(const std::string& group_key, std::pair<int, int>& device_info_pair) {
-  std::unique_lock<std::mutex> lock(map_mutex_);
-  cv_.wait(lock,
-           [this, &group_key]() { return decode_dev_config_map_.find(group_key) != decode_dev_config_map_.end(); });
-  device_info_pair = decode_dev_config_map_[group_key];
-}
+void DeviceInfoManager::FindAndWait(const std::string& group_key, std::pair<int, int>& device_info_pair) {
+  DeviceInfoManagerImpl::const_accessor accessor;
+  if (impl_->decode_dev_config_map_.find(accessor, group_key)) {
+    device_info_pair = accessor->second;
+    return;
+  }
 
-// 主要用在Prefill端, 尝试获取设备信息
-bool DeviceInfoManager::TryGet(const std::string& group_key, std::pair<int, int>& device_info_pair) const {
-  return Find(group_key, device_info_pair);
+  // 查找不到时加锁等待
+  std::unique_lock<std::mutex> lock(impl_->wait_mutex_);
+  impl_->cv_.wait(lock, [this, &group_key]() {
+    DeviceInfoManagerImpl::const_accessor tmp_accessor;
+    return impl_->decode_dev_config_map_.find(tmp_accessor, group_key);
+  });
+
+  // 等待返回后，再次查找获取数据
+  DeviceInfoManagerImpl::const_accessor final_accessor;
+  if (impl_->decode_dev_config_map_.find(final_accessor, group_key)) {
+    device_info_pair = final_accessor->second;
+  }
 }
 
 }  // namespace ksana_llm

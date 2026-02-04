@@ -251,7 +251,7 @@ void TaskDispatcher::RegisterPrefillRecv() {
                      << ", size: " << size;
       auto [group_key, device_config_pair] = ParseConnectionId(signal);
       auto [decode_dev_num, decode_adp_num] = device_config_pair;
-      device_info_manager_->Insert(group_key, decode_adp_num, decode_dev_num);
+      device_info_manager_->FindAndInsert(group_key, decode_adp_num, decode_dev_num);
       KLLM_LOG_DEBUG << "Step_Prepare_2: Prefill insert device config signal to device_info_manager with group_key:"
                      << group_key << ", decode_adp_num:" << decode_adp_num << ", decode_dev_num:" << decode_dev_num;
     } else {

@@ -450,6 +450,50 @@ TEST_F(TaskDispatcherTest, RegisterPrefillRecv) {
   task_dispatcher_->RegisterPrefillRecv();
 }
 
+// Test RegisterPrefillRecv callback with device config signal
+TEST_F(TaskDispatcherTest, RegisterPrefillRecv_DeviceConfigSignal) {
+  CreateTaskDispatcher();
+
+  // Set up expectations for Initialize() call
+  EXPECT_CALL(*mock_comm_manager_, IsInitialized()).WillOnce(testing::Return(false));
+  EXPECT_CALL(*mock_comm_manager_, Initialize()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, CreateZmqCommunicator()).WillOnce(testing::Return(Status()));
+  EXPECT_CALL(*mock_comm_manager_, GetZmqCommunicator())
+      .WillRepeatedly(testing::Return(reinterpret_cast<ZmqCommunicator*>(mock_zmq_communicator_.get())));
+
+  task_dispatcher_->Initialize(device_info_manager_);
+
+  // Create a device config signal that matches the condition:
+  // - Contains '_' and '-'
+  // - Size == DEFAULT_TRANSFER_CONFIG_SIZE (35 bytes)
+  // Format: group_key_adp_num-device_num
+  std::string device_config_signal = "prefill_group_1__decode_group_1_1-2";  // 35 characters
+  ASSERT_EQ(device_config_signal.size(), DEFAULT_TRANSFER_CONFIG_SIZE)
+      << "Device config signal must be exactly 35 bytes";
+
+  // Capture the callback registered by RegisterPrefillRecv and execute it with device config signal
+  Communicator::ReceiveCallback captured_callback;
+  EXPECT_CALL(*mock_zmq_communicator_, DoSetReceiveCallback(testing::_))
+      .WillOnce(testing::DoAll(testing::SaveArg<0>(&captured_callback),
+                               testing::Invoke([&device_config_signal](const Communicator::ReceiveCallback& callback) {
+                                 // Execute the callback with device config signal
+                                 // This should trigger the FindAndInsert branch
+                                 callback(device_config_signal.data(), device_config_signal.size(), 0, nullptr);
+                               }),
+                               testing::Return()));
+
+  task_dispatcher_->RegisterPrefillRecv();
+
+  // Verify callback was captured
+  ASSERT_TRUE(static_cast<bool>(captured_callback)) << "Callback should be captured";
+
+  // The signal "prefill_group_1__decode_group_1_1-2" should parse to:
+  // group_key = "prefill_group_1__decode_group_1"
+  // decode_dev_num = 2 (src_device_idx from ParseConnectionId)
+  // decode_adp_num = 1 (dst_device_idx from ParseConnectionId)
+  // FindAndInsert is called with (group_key, decode_adp_num, decode_dev_num)
+}
+
 TEST_F(TaskDispatcherTest, RegisterDecodeRecv) {
   CreateTaskDispatcher();
 
