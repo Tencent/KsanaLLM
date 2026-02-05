@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "utils/status.h"
 
@@ -32,6 +33,10 @@ enum class ModelArchitecture {
   ARCH_MIXTRAL,
   // DeepSeek V2/V3/R1/V32 or Kimi K2
   ARCH_DEEPSEEK,
+  // internlm2
+  ARCH_INTERNLM2,
+  // internlmxcomposer2
+  ARCH_INTERNLMXCOMPOSER2,
   // arc_hunyuan_video
   ARCH_ARC_HUNYUAN_VIDEO,
   // Hunyuan Large
@@ -43,7 +48,9 @@ enum class ModelArchitecture {
 };
 
 // Get model architecture.
-Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch);
+// If architectures list is provided, it may be used to resolve ambiguous model types.
+Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch,
+                                      const std::vector<std::string>& architectures = {});
 
 // Get model type string.
 Status GetModelTypeFromArchitecture(ModelArchitecture model_arch, std::string& model_type);

@@ -4,6 +4,8 @@
 
 #include "model_loader/config_parser/model_config_parser_factory.h"
 
+#include "models/internlm2/new_internlm2_config_parser.h"
+#include "models/internlmxcomposer2/new_internlmxcomposer2_config_parser.h"
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config_parser.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_config_parser.h"
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
@@ -30,6 +32,14 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_QWEN: {
       model_config_parser = std::make_shared<QwenConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_INTERNLM2: {
+      model_config_parser = std::make_shared<Internlm2ConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_INTERNLMXCOMPOSER2: {
+      model_config_parser = std::make_shared<InternlmxComposer2ConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_QWEN2_MOE: {

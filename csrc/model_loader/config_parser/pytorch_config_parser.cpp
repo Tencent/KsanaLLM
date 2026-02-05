@@ -4,6 +4,8 @@
 
 #include "model_loader/config_parser/pytorch_config_parser.h"
 
+#include <vector>
+
 #include "configure/json_config_utils.h"
 #include "model_loader/model_loader_utils.h"
 #include "utils/string_utils.h"
@@ -29,6 +31,12 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
   // Get model arch
   std::string model_type = config_json.at("model_type");
 
+  // Get architectures if available for resolving ambiguous model types
+  std::vector<std::string> architectures;
+  if (config_json.contains("architectures")) {
+    architectures = config_json["architectures"].get<std::vector<std::string>>();
+  }
+
   if (model_type == "qwen2_vl" || model_type == "qwen2_5_vl") {
     KLLM_LOG_INFO << fmt::format("Reset model_type: {} to qwen2", model_type);
     // qwen2-vl/qwen2.5-vl的LLM部分本质上就是qwen2
@@ -46,7 +54,7 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     }
   }
 
-  Status status = GetModelArchitectureFromString(model_type, model_arch);
+  Status status = GetModelArchitectureFromString(model_type, model_arch, architectures);
   if (!status.OK()) {
     return status;
   }

@@ -19,7 +19,6 @@
 #include "models/chatglm/chatglm_weight.h"
 #include "models/gpt/gpt_weight.h"
 #include "models/hunyuan_large/hunyuan_large_weight.h"
-#include "models/internlm2/internlm2_weight.h"
 #include "models/llama/llama_weight.h"
 #include "models/llama4/llama4_weight.h"
 #include "models/qwen2_moe/qwen2_moe_weight.h"
@@ -29,6 +28,8 @@
 #include "utils/pytorch_file_tensor_loader.h"
 #include "utils/safetensors_file_tensor_loader.h"
 
+#include "models/internlm2/internlm2_config.h"
+#include "models/internlmxcomposer2/internlmxcomposer2_config.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_config.h"
 #include "models/llama/llama_model_config.h"
@@ -87,10 +88,6 @@ void WeightInstance::CreateWeightInstances() {
   } else if (unified_model_type.find("gpt") != std::string::npos ||
              unified_model_type.find("fairseq-transformer") != std::string::npos) {
     CreateWeightInstance<GPTWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
-  } else if (unified_model_type.find("internvl_chat") != std::string::npos ||
-             unified_model_type.find("internlm2") != std::string::npos ||
-             unified_model_type.find("internlmxcomposer2") != std::string::npos) {
-    CreateWeightInstance<Internlm2Weight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("hunyuan") != std::string::npos && model_config_.is_moe) {
     CreateWeightInstance<HunyuanLargeWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else {
@@ -362,6 +359,10 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
       return false;
     }
 
+    case ModelArchitecture::ARCH_INTERNLM2:
+      [[fallthrough]];
+    case ModelArchitecture::ARCH_INTERNLMXCOMPOSER2:
+      [[fallthrough]];
     case ModelArchitecture::ARCH_MINICPM:
       [[fallthrough]];
     case ModelArchitecture::ARCH_DEEPSEEK:

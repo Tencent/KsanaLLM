@@ -1,8 +1,8 @@
-/* Copyright 2024 Tencent Inc.  All rights reserved.
+/* Copyright 2025 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
 
-#include "models/internlm2/internlm_model.h"
+#include "models/internlm2/internlm2_model.h"
 
 #include <memory>
 #include <vector>

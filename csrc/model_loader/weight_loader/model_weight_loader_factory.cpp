@@ -9,6 +9,8 @@
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
+#include "models/internlm2/new_internlm2_weight_loader.h"
+#include "models/internlmxcomposer2/new_internlmxcomposer2_weight_loader.h"
 #include "models/arc_hunyuan_video/arc_hunyuan_video_weight_loader.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_weight_loader.h"
 #include "models/deepseek_v3/deepseek_v3_weight_loader.h"
@@ -37,6 +39,14 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_QWEN: {
       model_weight_loader = std::make_shared<QwenWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_INTERNLM2: {
+      model_weight_loader = std::make_shared<NewInternlm2WeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_INTERNLMXCOMPOSER2: {
+      model_weight_loader = std::make_shared<NewInternlmxComposer2WeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_QWEN2_MOE: {

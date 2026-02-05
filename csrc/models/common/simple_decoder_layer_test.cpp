@@ -11,7 +11,7 @@
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_weight.h"
 #include "models/gpt/gpt_model.h"
 #include "models/hunyuan_large/hunyuan_large_model.h"
-#include "models/internlm2/internlm_model.h"
+#include "models/internlm2/internlm2_model.h"
 #include "models/internlmxcomposer2/internlmxcomposer2_model.h"
 #include "models/llama/llama_model.h"
 #include "models/llama4/llama4_model.h"

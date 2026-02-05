@@ -4,9 +4,12 @@
 
 #include "models/base/model_arch.h"
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "utils/logger.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
@@ -31,6 +34,8 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"deepseek_v3", ModelArchitecture::ARCH_DEEPSEEK},
     {"deepseek_v32", ModelArchitecture::ARCH_DEEPSEEK},
     {"kimi_k2", ModelArchitecture::ARCH_DEEPSEEK},
+    {"internlm2", ModelArchitecture::ARCH_INTERNLM2},
+    {"internlmxcomposer2", ModelArchitecture::ARCH_INTERNLMXCOMPOSER2},
     {"arc_hunyuan_video", ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO},
     {"hunyuan_large", ModelArchitecture::ARCH_HUNYUAN_LARGE},
     {"hunyuan_turbo", ModelArchitecture::ARCH_HUNYUAN_TURBO}};
@@ -47,15 +52,30 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_MIXTRAL, "mixtral"},
     {ModelArchitecture::ARCH_QWEN3_MOE, "qwen3_moe"},
     {ModelArchitecture::ARCH_DEEPSEEK, "deepseek_v3"},
+    {ModelArchitecture::ARCH_INTERNLM2, "internlm2"},
+    {ModelArchitecture::ARCH_INTERNLMXCOMPOSER2, "internlmxcomposer2"},
     {ModelArchitecture::ARCH_ARC_HUNYUAN_VIDEO, "arc_hunyuan_video"},
     {ModelArchitecture::ARCH_HUNYUAN_LARGE, "hunyuan_large"},
     {ModelArchitecture::ARCH_HUNYUAN_TURBO, "hunyuan_turbo"}};
 
-Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch) {
-  const auto it = model_type_to_archs.find(model_type);
-  if (it != model_type_to_archs.end()) {
-    model_arch = it->second;
-    return Status();
+Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch,
+                                      const std::vector<std::string>& architectures) {
+  std::string resolved_type = model_type;
+
+  // Check architectures field for InternLMXComposer2
+  // The model_type in config.json is "internlm2" but architectures contains "InternLMXComposer2ForCausalLM"
+  if (model_type == "internlm2" && !architectures.empty()) {
+    if (std::find(architectures.begin(), architectures.end(), "InternLMXComposer2ForCausalLM") != architectures.end()) {
+      resolved_type = "internlmxcomposer2";
+      KLLM_LOG_INFO << "model type changed from internlm2 to internlmxcomposer2";
+    }
+  }
+
+  for (const auto& [key, value] : model_type_to_archs) {
+    if (resolved_type == key) {
+      model_arch = value;
+      return Status();
+    }
   }
   return Status(RET_INVALID_ARGUMENT, fmt::format("Not supported model type: {}", model_type));
 }
