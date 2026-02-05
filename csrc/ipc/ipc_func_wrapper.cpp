@@ -125,10 +125,6 @@ void IpcFuncWrapper::SetIpcFunctions() {
   ipc_func_proxy_->SetFuncInfo<BatchSwapCallable, BatchSwapRequest, BatchSwapResponse, BatchSwapCallback>(
       IPC_FUNC_BATCH_SWAP);
 
-  // batch swap completion: executor to engine, engine receives completion notification.
-  ipc_func_proxy_->SetFuncInfo<BatchSwapCompletionCallable, BatchSwapCompletionRequest, BatchSwapCompletionResponse,
-                               BatchSwapCompletionCallback>(IPC_FUNC_BATCH_SWAP_COMPLETION);
-
 #ifdef ENABLE_CUDA
   // Connector NCCL operations
   ipc_func_proxy_->SetFuncInfo<ConnectorInitNcclCommGroupCallable, ConnectorInitNcclCommGroupRequest,
@@ -528,8 +524,6 @@ Status IpcFuncWrapper::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMa
   // Set on executor side - the callable that executes the swap
   auto swap_callable = ipc_func_proxy_->GetSharedIpcFuncCallable<BatchSwapCallable>(IPC_FUNC_BATCH_SWAP);
   swap_callable->SetBlockAllocatorManager(block_allocator_manager, dp_group_id);
-  swap_callable->SetIpcFuncProxy(ipc_func_proxy_);
-  swap_callable->SetExecutorId(executor_id_);
   return Status();
 }
 
@@ -780,50 +774,27 @@ Status IpcFuncWrapper::ConnectorGetNcclCommInfo(const std::string& group_key, in
 }
 #endif
 
-std::shared_ptr<BatchSwapCompletionCallable> IpcFuncWrapper::GetBatchSwapCompletionCallable() {
-  // Get on engine side - the callable that receives completion notifications
-  return ipc_func_proxy_->GetSharedIpcFuncCallable<BatchSwapCompletionCallable>(IPC_FUNC_BATCH_SWAP_COMPLETION);
-}
-
 Status IpcFuncWrapper::BatchSwap(int executor_id, bool is_swapin, const std::vector<int>& device_block_ids,
                                  const std::vector<int>& host_block_ids) {
-  // Generate unique op_id internally
-  int64_t op_id = batch_swap_op_id_counter_.fetch_add(1);
-
-  // Get completion callable for waiter registration
-  auto completion_callable = GetBatchSwapCompletionCallable();
-  if (!completion_callable) {
-    return Status(RET_RUNTIME_FAILED, "BatchSwap error, completion callable not available.");
-  }
-
-  // Create and register waiter
-  auto waiter = std::make_shared<BatchSwapWaiter>();
-  completion_callable->RegisterWaiter(op_id, waiter);
-
-  // Send swap request to executor
   std::shared_ptr<IpcContext> ipc_context =
-      CreateEngine2ExecutorContext(IPC_FUNC_BATCH_SWAP, executor_id, /*is_async=*/false, /*is_oneway=*/true,
-                                   /*share_callable=*/true, /*share_callback=*/true);
+      CreateEngine2ExecutorContext(IPC_FUNC_BATCH_SWAP, executor_id, /*is_async=*/false, /*is_oneway=*/false,
+                                   /*share_callable=*/true, /*share_callback=*/true, /*is_heavy=*/true);
   std::shared_ptr<BatchSwapRequest> request = std::make_shared<BatchSwapRequest>();
-  request->op_id = op_id;
   request->index = executor_id;
   request->is_swapin = is_swapin;
   request->device_block_ids = device_block_ids;
   request->host_block_ids = host_block_ids;
+  std::shared_ptr<BatchSwapResponse> response = std::make_shared<BatchSwapResponse>();
 
-  Status send_status = ipc_func_proxy_->Invoke(request.get(), nullptr, ipc_context.get());
+  Status send_status = ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get());
   if (!send_status.OK()) {
-    completion_callable->UnregisterWaiter(op_id);
     return send_status;
   }
 
-  // Wait for completion
-  waiter->Wait();
-
-  // Cleanup and return result
-  completion_callable->UnregisterWaiter(op_id);
-  KLLM_LOG_SCHEDULER << "BatchSwap finished. op_id=" << op_id << ", executor_id=" << executor_id;
-  return waiter->status;
+  KLLM_LOG_SCHEDULER << "BatchSwap finished. executor_id=" << executor_id << ", is_swapin=" << is_swapin
+                     << ", device_block_ids=" << device_block_ids << ", host_block_ids=" << host_block_ids
+                     << ", status=" << response->swap_status.GetMessage();
+  return response->swap_status;
 }
 
 }  // namespace ksana_llm

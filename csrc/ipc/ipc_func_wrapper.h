@@ -3,8 +3,6 @@
 ==============================================================================*/
 #pragma once
 
-#include <atomic>
-
 #include "configure/environment.h"
 #include "distributed/control_message.h"
 #include "distributed/distributed_control_coordinator.h"
@@ -53,7 +51,6 @@ enum {
   IPC_FUNC_SET_EP_COMMUNICATION_CONFIG,
 
   IPC_FUNC_BATCH_SWAP,
-  IPC_FUNC_BATCH_SWAP_COMPLETION,
 };
 
 // Used to call some pre-defined functions in different process.
@@ -135,7 +132,6 @@ class IpcFuncWrapper {
   Status ReportLayerProgress(int device_id, int layer_index);
 
   // Send BatchSwap request to executor and wait for completion (engine side, blocking)
-  // op_id is generated internally
   Status BatchSwap(int executor_id, bool is_swapin, const std::vector<int>& device_block_ids,
                    const std::vector<int>& host_block_ids);
 
@@ -182,8 +178,6 @@ class IpcFuncWrapper {
 
  private:
   void SetIpcFunctions();
-  // Get the BatchSwapCompletionCallable for registering waiters (engine side)
-  std::shared_ptr<BatchSwapCompletionCallable> GetBatchSwapCompletionCallable();
 
  private:
   int executor_id_ = -1;
@@ -191,9 +185,6 @@ class IpcFuncWrapper {
 
   // The func proxy.
   std::shared_ptr<IpcFuncProxy> ipc_func_proxy_ = nullptr;
-
-  // Atomic counter for generating unique op_id for BatchSwap operations
-  std::atomic<int64_t> batch_swap_op_id_counter_{0};
 };
 
 }  // namespace ksana_llm

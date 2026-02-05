@@ -203,7 +203,7 @@ Status BlockAllocatorGroup::BatchSwapViaIpc(int index, bool is_swapin, const std
     return Status(RET_RUNTIME_FAILED, "BatchSwapViaIpc error, IPC not configured.");
   }
 
-  // IpcFuncWrapper::BatchSwap handles op_id generation, waiter registration, and waiting internally
+  // IpcFuncWrapper::BatchSwap blocks until the swap completes on executor side.
   return ipc_func_wrapper_->BatchSwap(executor_id, is_swapin, device_block_ids, host_block_ids);
 }
 
