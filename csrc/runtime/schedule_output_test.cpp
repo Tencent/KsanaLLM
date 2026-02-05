@@ -148,13 +148,13 @@ ScheduleOutput BuildScheduleOutput() {
   output.merged_swapin_req_ids = {{12, 14}, {16}};
 
   std::unordered_map<int64_t, SwapReqBlockInfo> swapout_map;
-  swapout_map[101] = {{111, 113}, {{211, 212}, {213, 214}}};
-  swapout_map[102] = {{115}, {{215, 216}}};
+  swapout_map[101] = {{111, 113}, {211, 213}};
+  swapout_map[102] = {{115}, {215}};
   output.swapout_req_block_ids.push_back(swapout_map);
 
   std::unordered_map<int64_t, SwapReqBlockInfo> swapin_map;
-  swapin_map[201] = {{121, 123}, {{221, 222}, {223, 224}}};
-  swapin_map[202] = {{125}, {{225, 226}}};
+  swapin_map[201] = {{121, 123}, {221, 223}};
+  swapin_map[202] = {{125}, {225}};
   output.swapin_req_block_ids.push_back(swapin_map);
 
   return output;

@@ -163,29 +163,8 @@ class BaseCacheManager {
     return Status();
   }
 
-  // Swap out/in a cached block.
-  Status SwapoutCachedBlock(CachedBlockType* dev_cached_block, CachedBlockType* host_cached_block) {
-    // For swapout, every block is process by only one thread, no need to protect.
-    std::vector<int> dev_block_ids = dev_cached_block->memory_block_ids;
-
-    // Swap out cached block to host.
-    for (size_t i = 0; i < block_device_num_; ++i) {
-      block_allocator_group_->SwapOut(i, host_cached_block->memory_block_ids[i], dev_cached_block->memory_block_ids[i]);
-      dev_cached_block->memory_block_ids[i] = host_cached_block->memory_block_ids[i];
-    }
-    dev_cached_block->is_device_location = false;
-
-    // Reuse the memory blocks.
-    host_cached_block->block_id = dev_cached_block->block_id;
-    host_cached_block->memory_block_ids = dev_block_ids;
-    host_cached_block->is_device_location = true;
-
-    return Status();
-  }
-
   // Swap out cached blocks for a specific device.
-  // The input dev_cached_blocks and host_cached_blocks are organized as [block_index],
-  // where each block contains memory_block_ids indexed by device.
+  // The input dev_cached_blocks and host_cached_blocks are organized as [block_index].
   // This method only processes blocks for the specified device_id, calling BatchSwapOut.
   Status SwapoutCachedBlockByDevice(size_t device_id, std::vector<CachedBlockType*>& dev_cached_blocks,
                                     std::vector<CachedBlockType*>& host_cached_blocks) {
@@ -211,8 +190,8 @@ class BaseCacheManager {
     host_block_ids_for_device.reserve(block_count);
 
     for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
-      device_block_ids_for_device.push_back(dev_cached_blocks[block_idx]->memory_block_ids[device_id]);
-      host_block_ids_for_device.push_back(host_cached_blocks[block_idx]->memory_block_ids[device_id]);
+      device_block_ids_for_device.push_back(dev_cached_blocks[block_idx]->memory_block_id);
+      host_block_ids_for_device.push_back(host_cached_blocks[block_idx]->memory_block_id);
     }
 
     // Batch swap out for the specified device.
@@ -220,12 +199,6 @@ class BaseCacheManager {
         block_allocator_group_->BatchSwapOut(device_id, host_block_ids_for_device, device_block_ids_for_device);
     if (!status.OK()) {
       return status;
-    }
-
-    // Update memory block ids after swap for the specified device.
-    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
-      dev_cached_blocks[block_idx]->memory_block_ids[device_id] =
-          host_cached_blocks[block_idx]->memory_block_ids[device_id];
     }
 
     return Status();
@@ -245,9 +218,9 @@ class BaseCacheManager {
     }
 
     // Save original device block ids before swap for later reuse.
-    std::vector<std::vector<int>> original_dev_block_ids(block_count);
+    std::vector<int> original_dev_block_ids(block_count);
     for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
-      original_dev_block_ids[block_idx] = dev_cached_blocks[block_idx]->memory_block_ids;
+      original_dev_block_ids[block_idx] = dev_cached_blocks[block_idx]->memory_block_id;
     }
 
     // Submit swap tasks for each device concurrently.
@@ -283,10 +256,11 @@ class BaseCacheManager {
     // Finalize: update is_device_location and reuse the memory blocks.
     for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
       dev_cached_blocks[block_idx]->is_device_location = false;
+      dev_cached_blocks[block_idx]->memory_block_id = host_cached_blocks[block_idx]->memory_block_id;
 
       // Reuse the memory blocks.
       host_cached_blocks[block_idx]->block_id = dev_cached_blocks[block_idx]->block_id;
-      host_cached_blocks[block_idx]->memory_block_ids = original_dev_block_ids[block_idx];
+      host_cached_blocks[block_idx]->memory_block_id = original_dev_block_ids[block_idx];
       host_cached_blocks[block_idx]->is_device_location = true;
     }
 
@@ -299,15 +273,15 @@ class BaseCacheManager {
       return Status();
     }
 
+    int host_block_id = host_cached_block->memory_block_id;
+
     // Swap in cached block to dev.
     for (size_t i = 0; i < block_device_num_; ++i) {
-      block_allocator_group_->SwapIn(i, dev_cached_block->memory_block_ids[i], host_cached_block->memory_block_ids[i]);
+      block_allocator_group_->SwapIn(i, dev_cached_block->memory_block_id, host_cached_block->memory_block_id);
 
-      // Free the host memory.
-      block_allocator_group_->GetHostBlockAllocator()->FreeBlocks({host_cached_block->memory_block_ids[i]});
-
-      host_cached_block->memory_block_ids[i] = dev_cached_block->memory_block_ids[i];
+      host_cached_block->memory_block_id = dev_cached_block->memory_block_id;
     }
+    block_allocator_group_->GetHostBlockAllocator()->FreeBlocks({host_block_id});
     host_cached_block->block_id = dev_cached_block->block_id;
     host_cached_block->is_device_location = true;
 
@@ -318,8 +292,7 @@ class BaseCacheManager {
   }
 
   // Swap in cached blocks for a specific device.
-  // The input dev_cached_blocks and host_cached_blocks are organized as [block_index],
-  // where each block contains memory_block_ids indexed by device.
+  // The input dev_cached_blocks and host_cached_blocks are organized as [block_index].
   // This method only processes blocks for the specified device_id, calling BatchSwapIn.
   Status SwapinCachedBlockByDevice(size_t device_id, std::vector<CachedBlockType*>& dev_cached_blocks,
                                    std::vector<CachedBlockType*>& host_cached_blocks) {
@@ -345,8 +318,8 @@ class BaseCacheManager {
     host_block_ids_for_device.reserve(block_count);
 
     for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
-      device_block_ids_for_device.push_back(dev_cached_blocks[block_idx]->memory_block_ids[device_id]);
-      host_block_ids_for_device.push_back(host_cached_blocks[block_idx]->memory_block_ids[device_id]);
+      device_block_ids_for_device.push_back(dev_cached_blocks[block_idx]->memory_block_id);
+      host_block_ids_for_device.push_back(host_cached_blocks[block_idx]->memory_block_id);
     }
 
     // Batch swap in for the specified device.
@@ -355,15 +328,6 @@ class BaseCacheManager {
     if (!status.OK()) {
       return status;
     }
-
-    // Free the host memory and update memory block ids after swap for the specified device.
-    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
-      block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(
-          {host_cached_blocks[block_idx]->memory_block_ids[device_id]});
-      host_cached_blocks[block_idx]->memory_block_ids[device_id] =
-          dev_cached_blocks[block_idx]->memory_block_ids[device_id];
-    }
-
     return Status();
   }
 
@@ -391,6 +355,13 @@ class BaseCacheManager {
     }
     if (all_processed) {
       return Status();
+    }
+
+    // Collect host block ids for one-time free after swap.
+    std::vector<int> host_block_ids_to_free;
+    host_block_ids_to_free.reserve(block_count);
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      host_block_ids_to_free.push_back(host_cached_blocks[block_idx]->memory_block_id);
     }
 
     // Submit swap tasks for each device concurrently.
@@ -423,9 +394,15 @@ class BaseCacheManager {
       return final_status;
     }
 
+    // Free host blocks once per cached block.
+    for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
+      block_allocator_group_->GetHostBlockAllocator()->FreeBlocks({host_block_ids_to_free[block_idx]});
+    }
+
     // Finalize: update is_device_location and delete dev_cached_blocks.
     for (size_t block_idx = 0; block_idx < block_count; ++block_idx) {
       host_cached_blocks[block_idx]->block_id = dev_cached_blocks[block_idx]->block_id;
+      host_cached_blocks[block_idx]->memory_block_id = dev_cached_blocks[block_idx]->memory_block_id;
       host_cached_blocks[block_idx]->is_device_location = true;
 
       // Remove useless cached block.

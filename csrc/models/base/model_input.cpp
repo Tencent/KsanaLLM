@@ -1246,8 +1246,8 @@ void ModelInput::PrepareFlexibleCache(input_info& input) {
     flexible_offset_uint64_cpu.emplace_back(flexible_offset_uint64_cpu.back() + req->prefix_cache_len -
                                             req->flexible_cache_len);
     for (const auto& task : *req->flexible_cached_copy_tasks) {
-      dst_flexible_kv_cache_id_cpu.emplace_back(task.dst_block_id_[attn_dp_rank_id_]);
-      src_flexible_kv_cache_id_cpu.emplace_back(task.src_block_id_[attn_dp_rank_id_]);
+      dst_flexible_kv_cache_id_cpu.emplace_back(task.dst_block_id_);
+      src_flexible_kv_cache_id_cpu.emplace_back(task.src_block_id_);
       dst_flexible_token_idx_cpu.emplace_back(task.dst_token_idx_);
       src_flexible_token_idx_cpu.emplace_back(task.src_token_idx_);
     }

@@ -168,7 +168,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t swapped_block_num = 0;
   size_t free_block_num = 0;
   std::vector<int> swapped_memory_block_ids;
-  std::vector<std::vector<int>> host_block_ids;
+  std::vector<int> host_block_ids;
   status = cache_manager->SwapoutRequestAsync(req_id, swapped_block_num, free_block_num, swapped_memory_block_ids,
                                               host_block_ids);
   EXPECT_TRUE(status.OK());
@@ -206,7 +206,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // Recheck block num, the block is not usable before merged.
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - unique_block_num);
-  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (unique_block_num * tensor_para_size));
+  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - unique_block_num);
 
   // Merge swapped blocks.
   for (int64_t req_id : req_ids) {
@@ -216,7 +216,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // Recheck block num, now the block should usable again.
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
-  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (unique_block_num * tensor_para_size));
+  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - unique_block_num);
 
   // Swap in request again.
 
@@ -230,7 +230,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   // Start to swapin.
   size_t swapin_block_num;
   std::vector<int> swapped_in_memory_block_ids;
-  std::vector<std::vector<int>> swapin_host_block_ids;
+  std::vector<int> swapin_host_block_ids;
   status = cache_manager->SwapinRequestAsync(req_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids,
                                              swapin_host_block_ids);
   EXPECT_TRUE(status.OK());
@@ -422,7 +422,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t swapped_block_num_2 = 0;
   size_t free_block_num_2 = 0;
   std::vector<int> swapped_memory_block_ids_2;
-  std::vector<std::vector<int>> host_block_ids_2;
+  std::vector<int> host_block_ids_2;
   status = cache_manager->SwapoutRequestAsync(req_id_2, swapped_block_num_2, free_block_num_2,
                                               swapped_memory_block_ids_2, host_block_ids_2);
   EXPECT_TRUE(status.OK());
@@ -438,14 +438,14 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   size_t swapped_block_num_3 = 0;
   size_t free_block_num_3 = 0;
   std::vector<int> swapped_memory_block_ids_3;
-  std::vector<std::vector<int>> host_block_ids_3;
+  std::vector<int> host_block_ids_3;
   status = cache_manager->SwapoutRequestAsync(req_id_3, swapped_block_num_3, free_block_num_3,
                                               swapped_memory_block_ids_3, host_block_ids_3);
   EXPECT_TRUE(status.OK());
 
   // 5 used, (2 shared) + (1 mergee) + 2 * (1 unique) = 5, the 1 unmatched was free when swapped out.
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - 5);
-  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (5 * 2));
+  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - 5);
 
   // Wait all requests merge done.
   size_t left_req_num_2 = 0;
@@ -463,7 +463,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // Now all block is usable.
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
-  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (5 * 2));
+  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - 5);
 
   // Create req 4 that have same sequence with 2 and 3.
   std::vector<int> output_token_ids_4;
@@ -494,7 +494,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   size_t swapin_block_num_2;
   std::vector<int> swapped_in_memory_block_ids_2;
-  std::vector<std::vector<int>> swapin_host_block_ids_2;
+  std::vector<int> swapin_host_block_ids_2;
   status = cache_manager->SwapinRequestAsync(req_id_2, swapin_block_num_2, req_block_ids_2,
                                              swapped_in_memory_block_ids_2, swapin_host_block_ids_2);
   EXPECT_TRUE(status.OK());
@@ -507,8 +507,8 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // 4 blocks for req 2 and req 4
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - (4 + 4));
-  // only 1 unqiue block(2 device) for req 3 in host.
-  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (1 * 2));
+  // only 1 unqiue block for req 3 in host.
+  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - 1);
 
   // Merge swapin req 2.
   for (int64_t req_id : swapin_req_ids_2) {
@@ -534,7 +534,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   // 3 shared + 2 * (1 unique)
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - (3 + 1 + 1));
   // 1 unqiue of req 3
-  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - (1 * 2));
+  EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num - 1);
 
   // Drop swapped req 3.
   cache_manager->DestroySwappedRequest(req_id_3);
@@ -556,7 +556,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   cache_manager->cached_requests_[req_id_6] = std::make_unique<PrefixCachedRequest>();
   for (size_t i = 0; i < 5; ++i) {
     PrefixCachedBlock* block = new PrefixCachedBlock();
-    block->memory_block_ids.resize(tensor_para_size);
+    block->memory_block_id = 0;
     cache_manager->cached_requests_[req_id_6]->cached_blocks.emplace_back(block);
   }
 
@@ -641,7 +641,7 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
   size_t swapped_block_num = 0;
   size_t free_block_num = 0;
   std::vector<int> swapped_memory_block_ids;
-  std::vector<std::vector<int>> host_block_ids;
+  std::vector<int> host_block_ids;
   status = cache_manager->SwapoutRequestAsync(req_id, swapped_block_num, free_block_num, swapped_memory_block_ids,
                                               host_block_ids);
   EXPECT_TRUE(status.OK());
@@ -697,14 +697,14 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   size_t swapped_block_num = 0;
   size_t free_block_num = 0;
   std::vector<int> swapped_memory_block_ids;
-  std::vector<std::vector<int>> host_block_ids;
+  std::vector<int> host_block_ids;
   status = cache_manager->SwapoutRequestAsync(invalid_id, swapped_block_num, free_block_num, swapped_memory_block_ids,
                                               host_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 
   size_t swapin_block_num;
   std::vector<int> swapped_in_memory_block_ids;
-  std::vector<std::vector<int>> swapin_host_block_ids;
+  std::vector<int> swapin_host_block_ids;
   status = cache_manager->SwapinRequestAsync(invalid_id, swapin_block_num, req_block_ids, swapped_in_memory_block_ids,
                                              swapin_host_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);

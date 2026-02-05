@@ -18,7 +18,7 @@ namespace ksana_llm {
 
 struct SwapReqBlockInfo {
   std::vector<int> dev_block_ids;
-  std::vector<std::vector<int>> host_block_ids;
+  std::vector<int> host_block_ids;
 };
 
 // The scheduler output of every step.

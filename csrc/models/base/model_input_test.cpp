@@ -272,16 +272,16 @@ TEST_F(ModelInputTest, PrepareFlashRotaryMlaFlexibleCacheTest) {
   // Dummy input req
   const int block_token_num = 2;
   const int batch_size = 2;
-  std::vector<int> dummy_block_memory_ids(1, 0);
+  int dummy_block_memory_id = 0;
   std::vector<int> forwarding_tokens_1 = {0, 1, 2, 4, 5, 6, 7};     // hit {0, 1, 2, 3, 4, 5}
   std::vector<int> forwarding_tokens_2 = {10, 11, 14, 15, 16, 17};  // hit {10, 11, 12, 13, 14, 15}
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks_1(3);
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks_2(2);
-  flexible_cached_copy_tasks_1[0].Update(2, 2, dummy_block_memory_ids, dummy_block_memory_ids);
-  flexible_cached_copy_tasks_1[1].Update(3, 4, dummy_block_memory_ids, dummy_block_memory_ids);
-  flexible_cached_copy_tasks_1[2].Update(4, 5, dummy_block_memory_ids, dummy_block_memory_ids);
-  flexible_cached_copy_tasks_2[0].Update(2, 4, dummy_block_memory_ids, dummy_block_memory_ids);
-  flexible_cached_copy_tasks_2[1].Update(3, 5, dummy_block_memory_ids, dummy_block_memory_ids);
+  flexible_cached_copy_tasks_1[0].Update(2, 2, dummy_block_memory_id, dummy_block_memory_id);
+  flexible_cached_copy_tasks_1[1].Update(3, 4, dummy_block_memory_id, dummy_block_memory_id);
+  flexible_cached_copy_tasks_1[2].Update(4, 5, dummy_block_memory_id, dummy_block_memory_id);
+  flexible_cached_copy_tasks_2[0].Update(2, 4, dummy_block_memory_id, dummy_block_memory_id);
+  flexible_cached_copy_tasks_2[1].Update(3, 5, dummy_block_memory_id, dummy_block_memory_id);
   // Construct forward requests as test input.
   std::vector<ForwardRequest> forward_reqs(batch_size);
   forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(forwarding_tokens_1);

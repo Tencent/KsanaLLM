@@ -72,11 +72,9 @@ class CacheManagerInterface {
 
   // Swap out/in specific request async.
   virtual Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
-                                     std::vector<int>& swapped_memory_block_ids,
-                                     std::vector<std::vector<int>>& host_block_ids) = 0;
+                                     std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) = 0;
   virtual Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<std::vector<int>>& req_block_ids,
-                                    std::vector<int>& swapped_memory_block_ids,
-                                    std::vector<std::vector<int>>& host_block_ids) = 0;
+                                    std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) = 0;
 
   // Waiting until at lease on swap out/in task done, return the pending task number.
   virtual Status WaitSwapoutRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) = 0;

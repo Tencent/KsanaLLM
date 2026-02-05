@@ -151,7 +151,7 @@ struct PythonTensor {
 // flexibly between different memory regions.
 struct FlexibleCachedCopyTask {
   FlexibleCachedCopyTask() = default;
-  void Update(int dst_token_idx, int src_token_idx, std::vector<int>& dst_block_id, std::vector<int>& src_block_id) {
+  void Update(int dst_token_idx, int src_token_idx, int dst_block_id, int src_block_id) {
     dst_token_idx_ = dst_token_idx;
     src_token_idx_ = src_token_idx;
     dst_block_id_ = dst_block_id;
@@ -159,8 +159,8 @@ struct FlexibleCachedCopyTask {
   }
   int dst_token_idx_ = 0;
   int src_token_idx_ = 0;
-  std::vector<int> dst_block_id_;
-  std::vector<int> src_block_id_;
+  int dst_block_id_ = -1;
+  int src_block_id_ = -1;
 };
 
 class Request {

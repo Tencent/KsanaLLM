@@ -28,12 +28,10 @@ void DirectCacheManager::InitializeCachedBlocks() {
   for (size_t i = 0; i < total_device_block_num; ++i) {
     DirectCachedBlock* cached_block = CreateCachedBlock(i);
 
-    // allocate memory block on every device.
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      std::vector<int> blocks;
-      block_allocator_group_->GetDeviceBlockAllocator(j)->AllocateBlocks(1, blocks);
-      cached_block->memory_block_ids[j] = blocks[0];
-    }
+    // allocate memory block on device0 and reuse its result for all devices.
+    std::vector<int> blocks;
+    block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
+    cached_block->memory_block_id = blocks[0];
     free_cached_blocks_.push(cached_block);
   }
   KLLM_LOG_DEBUG << "DirectCacheManager initialized, device num:" << block_device_num_
@@ -98,7 +96,6 @@ Status DirectCacheManager::GetRequestPrefixBlockNumber(int64_t req_id, const std
 
 DirectCachedBlock* DirectCacheManager::CreateEmptyCachedBlock() {
   DirectCachedBlock* cached_block = new DirectCachedBlock();
-  cached_block->memory_block_ids.resize(block_device_num_);
 
   return cached_block;
 }
@@ -131,9 +128,9 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     DirectCachedBlock* cached_block = free_cached_blocks_.front();
     free_cached_blocks_.pop();
 
-    // Fill memory block ids,
+    // Fill memory block ids.
     for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
+      req_block_ids[j].push_back(cached_block->memory_block_id);
     }
 
     // record block ids.
@@ -207,7 +204,7 @@ Status DirectCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_i
 
 Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                                                std::vector<int>& swapped_memory_block_ids,
-                                               std::vector<std::vector<int>>& host_block_ids) {
+                                               std::vector<int>& host_block_ids) {
   {
     if (!swapin_task_queue_.empty() || !swapin_cached_block_buffer_.empty() || !finish_swapin_request_.empty()) {
       return Status(RET_RUNTIME_FAILED, FormatStr("Cannot swapout req %d, some swapin jobs is in progress.", req_id));
@@ -228,16 +225,15 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
     dev_swapout_blocks.push_back(cb);
 
     // Assume every device have same memory block id.
-    swapped_memory_block_ids.push_back(cb->memory_block_ids[0]);
+    swapped_memory_block_ids.push_back(cb->memory_block_id);
   }
 
   free_block_num = 0;
   swapped_block_num = dev_swapout_blocks.size();
-  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() < block_device_num_ * swapped_block_num) {
+  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() < swapped_block_num) {
     return Status(RET_OUT_OF_DEVICE_MEMORY,
                   FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
-                            block_device_num_ * swapped_block_num,
-                            block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
+                            swapped_block_num, block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
   host_block_ids.clear();
@@ -245,9 +241,11 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   std::vector<DirectCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     DirectCachedBlock* cached_block = CreateEmptyCachedBlock();
-    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, cached_block->memory_block_ids);
+    std::vector<int> host_blocks;
+    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(1, host_blocks);
+    cached_block->memory_block_id = host_blocks[0];
     host_swapout_blocks.push_back(cached_block);
-    host_block_ids.push_back(cached_block->memory_block_ids);
+    host_block_ids.push_back(host_blocks[0]);
 
     // Append new cached block to buffer list.
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
@@ -262,7 +260,7 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
                                               std::vector<std::vector<int>>& req_block_ids,
                                               std::vector<int>& swapped_memory_block_ids,
-                                              std::vector<std::vector<int>>& host_block_ids) {
+                                              std::vector<int>& host_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Swap in req %d error, some swapout jobs is in progress.", req_id));
   }
@@ -279,7 +277,7 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
   std::vector<DirectCachedBlock*> swapin_host_blocks;
   for (DirectCachedBlock* cb : it->second->cached_blocks) {
     swapin_host_blocks.push_back(cb);
-    host_block_ids.push_back(cb->memory_block_ids);
+    host_block_ids.push_back(cb->memory_block_id);
   }
 
   // Allocate block for next step.
@@ -300,7 +298,7 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     swapin_dev_blocks.push_back(cached_block);
 
     // Assume every device have same memory block id.
-    swapped_memory_block_ids.push_back(cached_block->memory_block_ids[0]);
+    swapped_memory_block_ids.push_back(cached_block->memory_block_id);
 
     // Append to buffer list.
     swapin_cached_block_buffer_[req_id].push_back(swapin_host_blocks[i]);
@@ -311,9 +309,9 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     DirectCachedBlock* cached_block = free_cached_blocks_.front();
     free_cached_blocks_.pop();
 
-    // Fill memory block ids,
+    // Fill memory block ids.
     for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
+      req_block_ids[j].push_back(cached_block->memory_block_id);
     }
 
     // Not trace request info before a block is merge to tree.
@@ -358,7 +356,7 @@ Status DirectCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
 
     // Update internal memory block ids of unfilled block.
     for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j][i] = cb->memory_block_ids[j];
+      req_block_ids[j][i] = cb->memory_block_id;
     }
   }
 
@@ -379,7 +377,7 @@ void DirectCacheManager::DestroySwappedRequest(int64_t req_id) {
 
   DirectCachedRequest* cached_request = it->second.get();
   for (DirectCachedBlock* cb : cached_request->cached_blocks) {
-    block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(cb->memory_block_ids);
+    block_allocator_group_->GetHostBlockAllocator()->FreeBlocks({cb->memory_block_id});
     delete cb;
   }
 

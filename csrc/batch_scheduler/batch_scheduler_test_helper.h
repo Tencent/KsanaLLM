@@ -29,7 +29,7 @@ struct FakedState {
   // kv_cache_contents[device_id][block_idx][token_offset]
   std::vector<std::map<int, std::vector<int>>> device_kv_cache_contents_;
 
-  std::map<int, std::vector<int>> host_kv_cache_contents_;
+  std::vector<std::map<int, std::vector<int>>> host_kv_cache_contents_;
 
   std::recursive_mutex mux_;
 
@@ -229,13 +229,16 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
     }
 
     // Init free block ids and kv cache contents
+    g_faked_state.host_kv_cache_contents_.resize(device_num_);
     for (int i = 0; i < host_block_num_; i++) {
       int d_blk_id = g_faked_state.HOST_DEVICE_ID * g_faked_state.DEVICE_ID_OFFSET + i;
       std::vector<int> temp_kv;
       for (int j = 0; j < block_token_num_; j++) {
         temp_kv.push_back(g_faked_state.DEFAULT_KV_CONTENT);
       }
-      g_faked_state.host_kv_cache_contents_[d_blk_id] = temp_kv;
+      for (int d_i = 0; d_i < device_num_; d_i++) {
+        g_faked_state.host_kv_cache_contents_[d_i][d_blk_id] = temp_kv;
+      }
       g_faked_state.host_free_block_.insert(d_blk_id);
     }
 
@@ -246,7 +249,7 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
       g_faked_state.device_free_block_.push_back(temp_blocks);
       g_faked_state.device_alloc_block_.push_back(temp_blocks);
       for (int b_i = 0; b_i < device_block_num_; b_i++) {
-        int d_blk_id = g_faked_state.DEVICE_ID_OFFSET * (d_i + 1) + b_i;
+        int d_blk_id = b_i;
         std::vector<int> temp_kv;
         for (int j = 0; j < block_token_num_; j++) {
           temp_kv.push_back(g_faked_state.DEFAULT_KV_CONTENT);
@@ -283,18 +286,18 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
     std::vector<int> host_blocks{host_block_id};
 
     // Copy kv-cache contents
-    CopyKvCacheContents(host_blocks, device_blocks, g_faked_state.host_kv_cache_contents_,
+    CopyKvCacheContents(host_blocks, device_blocks, g_faked_state.host_kv_cache_contents_[device_id],
                         g_faked_state.device_kv_cache_contents_[device_id]);
 
-    // Reset contents in block
-    ResetKvCacheContents(host_blocks, g_faked_state.host_kv_cache_contents_);
+    // Reset contents in host block for this device.
+    ResetKvCacheContents(host_blocks, g_faked_state.host_kv_cache_contents_[device_id]);
+
     // TODO(robertyuan): Simulate communication delay
     std::this_thread::sleep_for(std::chrono::microseconds(1));
 
     KLLM_LOG_DEBUG << "SwapIn finished on device " << device_id << ". host_block_id=" << host_block_id
                    << ", device_block_id=" << device_block_id;
     stat_.swapin_succ_num += host_blocks.size();
-    return Status();
 
     return Status();
   }
@@ -308,7 +311,7 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
 
     // Copy kv-cache contents
     CopyKvCacheContents(device_blocks, host_blocks, g_faked_state.device_kv_cache_contents_[device_id],
-                        g_faked_state.host_kv_cache_contents_);
+                        g_faked_state.host_kv_cache_contents_[device_id]);
 
     // Reset contents in block
     ResetKvCacheContents(device_blocks, g_faked_state.device_kv_cache_contents_[device_id]);

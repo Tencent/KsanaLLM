@@ -193,7 +193,7 @@ TEST(ExecutorBlockManagerTest, SwapOutUsesHostBlockIds) {
 
   SwapReqBlockInfo swapout_info;
   swapout_info.dev_block_ids = {1, 2};
-  swapout_info.host_block_ids = {{10}, {20}};
+  swapout_info.host_block_ids = {10, 20};
   std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>> swapout_req_block_ids(1);
   swapout_req_block_ids[0][101] = swapout_info;
   std::vector<std::vector<int64_t>> merged_swapout_req_ids = {{101}};
@@ -222,7 +222,7 @@ TEST(ExecutorBlockManagerTest, WaitSwapoutBlocksUntilSwapOutDone) {
 
   SwapReqBlockInfo swapout_info;
   swapout_info.dev_block_ids = {1};
-  swapout_info.host_block_ids = {{10}};
+  swapout_info.host_block_ids = {10};
   std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>> swapout_req_block_ids(1);
   swapout_req_block_ids[0][101] = swapout_info;
   std::vector<std::vector<int64_t>> merged_swapout_req_ids = {{101}};
@@ -263,7 +263,7 @@ TEST(ExecutorBlockManagerTest, SwapInUsesHostBlockIds) {
 
   SwapReqBlockInfo swapin_info;
   swapin_info.dev_block_ids = {3, 4};
-  swapin_info.host_block_ids = {{30}, {40}};
+  swapin_info.host_block_ids = {30, 40};
   std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>> swapin_req_block_ids(1);
   swapin_req_block_ids[0][201] = swapin_info;
   std::vector<std::vector<int64_t>> merged_swapin_req_ids = {{201}};
@@ -292,7 +292,7 @@ TEST(ExecutorBlockManagerTest, WaitSwapinBlocksUntilSwapInDone) {
 
   SwapReqBlockInfo swapin_info;
   swapin_info.dev_block_ids = {5};
-  swapin_info.host_block_ids = {{50}};
+  swapin_info.host_block_ids = {50};
   std::vector<std::unordered_map<int64_t, SwapReqBlockInfo>> swapin_req_block_ids(1);
   swapin_req_block_ids[0][301] = swapin_info;
   std::vector<std::vector<int64_t>> merged_swapin_req_ids = {{301}};

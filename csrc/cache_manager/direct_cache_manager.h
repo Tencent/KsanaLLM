@@ -22,9 +22,9 @@ struct DirectCachedBlock {
   // Whether the block is on device or host.
   bool is_device_location = true;
 
-  // The block id of every device, the index is device_id。
-  // If this cached block is swaped out, the value is host block id of every device.
-  std::vector<int> memory_block_ids;
+  // The block id shared by all devices.
+  // If this cached block is swaped out, the value is host block id.
+  int memory_block_id = -1;
 };
 
 // Describe the cache information for a infer request.
@@ -98,11 +98,9 @@ class DirectCacheManager : public CacheManagerInterface,
 
   // Swap out/in specific request async.
   Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
-                             std::vector<int>& swapped_memory_block_ids,
-                             std::vector<std::vector<int>>& host_block_ids) override;
+                             std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) override;
   Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<std::vector<int>>& req_block_ids,
-                            std::vector<int>& swapped_memory_block_ids,
-                            std::vector<std::vector<int>>& host_block_ids) override;
+                            std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) override;
 
   // Waiting until at lease on swap out/in task done, return the pending task number.
   Status WaitSwapoutRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) override;

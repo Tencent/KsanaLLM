@@ -38,12 +38,10 @@ void PrefixCacheManager::InitializeCachedBlocks() {
   for (size_t i = 1; i <= total_device_block_num; ++i) {
     PrefixCachedBlock* cached_block = CreateCachedBlock(i);
 
-    // allocate memory block on every device.
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      std::vector<int> blocks;
-      block_allocator_group_->GetDeviceBlockAllocator(j)->AllocateBlocks(1, blocks);
-      cached_block->memory_block_ids[j] = blocks[0];
-    }
+    // allocate memory block on device0 and reuse its result for all devices.
+    std::vector<int> blocks;
+    block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
+    cached_block->memory_block_id = blocks[0];
     free_cached_blocks_.push(cached_block);
   }
   KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << block_device_num_
@@ -171,7 +169,6 @@ PrefixCachedBlock* PrefixCacheManager::FindChildCacheBlock(PrefixCachedBlock* bl
 
 PrefixCachedBlock* PrefixCacheManager::CreateEmptyCachedBlock() {
   PrefixCachedBlock* cached_block = new PrefixCachedBlock();
-  cached_block->memory_block_ids.resize(block_device_num_);
   cached_block->token_ids.resize(cache_manager_config_.block_token_num);
 
   cached_block->is_shareable = false;
@@ -365,8 +362,8 @@ void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<i
   for (; idx < prefix_append_len; idx++) {
     flexible_cached_copy_tasks[idx].Update(
         shared_token_num + idx, src_shared_token_num + idx,
-        cached_request->cached_blocks[shared_token_num / block_token_num]->memory_block_ids,
-        prefix_append_block->memory_block_ids);
+        cached_request->cached_blocks[shared_token_num / block_token_num]->memory_block_id,
+        prefix_append_block->memory_block_id);
   }
   src_shared_token_num = GetPrefixLen(cached_blocks[0]);
   // Copy the remaining cached block tokens to the flexible cache tasks
@@ -375,8 +372,8 @@ void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<i
     auto cached_blocks_idx = cached_token_idx / block_token_num;
     flexible_cached_copy_tasks[idx].Update(
         shared_token_num + idx, src_shared_token_num + cached_token_idx,
-        cached_request->cached_blocks[(shared_token_num + idx) / block_token_num]->memory_block_ids,
-        cached_blocks[cached_blocks_idx]->memory_block_ids);
+        cached_request->cached_blocks[(shared_token_num + idx) / block_token_num]->memory_block_id,
+        cached_blocks[cached_blocks_idx]->memory_block_id);
   }
 }
 
@@ -512,7 +509,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
 
     // Fill prefix memory blocks.
     for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cb->memory_block_ids[j]);
+      req_block_ids[j].push_back(cb->memory_block_id);
     }
 
     // Not reusable if no request associated with it.
@@ -531,7 +528,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
 
     // Fill memory block ids,
     for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
+      req_block_ids[j].push_back(cached_block->memory_block_id);
     }
 
     // Not trace request info before a block is merge to tree.
@@ -590,7 +587,7 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
 
   // Update internal memory block ids of the request.
   for (size_t i = 0; i < block_device_num_; ++i) {
-    req_block_ids[i][block_index] = dst_cached_block->memory_block_ids[i];
+    req_block_ids[i][block_index] = dst_cached_block->memory_block_id;
   }
 
   return Status();
@@ -648,7 +645,7 @@ Status PrefixCacheManager::MergeSwapinCachedBlocks(PrefixCachedRequest* cached_r
   // Update internal memory block ids of current request.
   // Other request's memory blocks will be updated in its self merge progress.
   for (size_t i = 0; i < block_device_num_; ++i) {
-    req_block_ids[i][block_index] = dst_cached_block->memory_block_ids[i];
+    req_block_ids[i][block_index] = dst_cached_block->memory_block_id;
   }
 
   return Status();
@@ -679,7 +676,7 @@ Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_r
 
   // Update internal memory block ids of current request.
   for (size_t i = 0; i < block_device_num_; ++i) {
-    req_block_ids[i][block_index] = cached_block->memory_block_ids[i];
+    req_block_ids[i][block_index] = cached_block->memory_block_id;
   }
 
   // Record timeline.
@@ -828,7 +825,7 @@ Status PrefixCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_i
 
 Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                                                std::vector<int>& swapped_memory_block_ids,
-                                               std::vector<std::vector<int>>& host_block_ids) {
+                                               std::vector<int>& host_block_ids) {
   if (!swapin_task_queue_.empty() || !swapin_cached_block_buffer_.empty() || !finish_swapin_request_.empty()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Cannot swapout req %d, some swapin jobs is in progress.", req_id));
   }
@@ -859,16 +856,15 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
       }
 
       // Assume every device have same memory block id.
-      swapped_memory_block_ids.push_back(cb->memory_block_ids[0]);
+      swapped_memory_block_ids.push_back(cb->memory_block_id);
     }
   }
 
   swapped_block_num = dev_swapout_blocks.size();
-  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() < block_device_num_ * swapped_block_num) {
+  if (block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber() < swapped_block_num) {
     return Status(RET_OUT_OF_DEVICE_MEMORY,
                   FormatStr("Swap out req %d error, no more host blocks, needed: %d, free: %d.", req_id,
-                            block_device_num_ * swapped_block_num,
-                            block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
+                            swapped_block_num, block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber()));
   }
 
   // Update request state from all associated blocks.
@@ -909,9 +905,11 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   std::vector<PrefixCachedBlock*> host_swapout_blocks;
   for (size_t i = 0; i < dev_swapout_blocks.size(); ++i) {
     PrefixCachedBlock* cached_block = CreateEmptyCachedBlock();
-    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(block_device_num_, cached_block->memory_block_ids);
+    std::vector<int> host_blocks;
+    block_allocator_group_->GetHostBlockAllocator()->AllocateBlocks(1, host_blocks);
+    cached_block->memory_block_id = host_blocks[0];
     host_swapout_blocks.push_back(cached_block);
-    host_block_ids.push_back(cached_block->memory_block_ids);
+    host_block_ids.push_back(host_blocks[0]);
 
     // Append new cached block to buffer list.
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
@@ -926,7 +924,7 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
 Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
                                               std::vector<std::vector<int>>& req_block_ids,
                                               std::vector<int>& swapped_memory_block_ids,
-                                              std::vector<std::vector<int>>& host_block_ids) {
+                                              std::vector<int>& host_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
     return Status(RET_RUNTIME_FAILED,
                   FormatStr("Swap in req %d error, some swapout jobs is in progress. swapout_task_queue_=%d, "
@@ -947,7 +945,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     // Swapin block only if location is host.
     if (!cb->is_device_location) {
       swapin_host_blocks.push_back(cb);
-      host_block_ids.push_back(cb->memory_block_ids);
+      host_block_ids.push_back(cb->memory_block_id);
     }
   }
 
@@ -971,7 +969,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     swapin_dev_blocks.push_back(cached_block);
 
     // Assume every device have same memory block id.
-    swapped_memory_block_ids.push_back(cached_block->memory_block_ids[0]);
+    swapped_memory_block_ids.push_back(cached_block->memory_block_id);
 
     // Append to buffer list.
     swapin_cached_block_buffer_[req_id].push_back(swapin_host_blocks[i]);
@@ -984,7 +982,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
 
     // Fill memory block ids,
     for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_ids[j]);
+      req_block_ids[j].push_back(cached_block->memory_block_id);
     }
 
     // Not trace request info before a block is merge to tree.
@@ -1029,7 +1027,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
     if (cb->parent != nullptr) {
       // Update internal memory block ids of merged block.
       for (size_t j = 0; j < block_device_num_; ++j) {
-        req_block_ids[j][i] = cb->memory_block_ids[j];
+        req_block_ids[j][i] = cb->memory_block_id;
       }
       continue;
     }
@@ -1040,7 +1038,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
     } else {
       // Update internal memory block ids of unfilled block.
       for (size_t j = 0; j < block_device_num_; ++j) {
-        req_block_ids[j][i] = cb->memory_block_ids[j];
+        req_block_ids[j][i] = cb->memory_block_id;
       }
     }
   }
@@ -1070,7 +1068,7 @@ void PrefixCacheManager::DestroySwappedRequest(int64_t req_id) {
     if (!cb->is_device_location) {
       // free unique block directly, may be filled or unfilled.
       if (cb->active_requests.empty() && cb->inactive_requests.size() <= 1) {
-        block_allocator_group_->GetHostBlockAllocator()->FreeBlocks(cb->memory_block_ids);
+        block_allocator_group_->GetHostBlockAllocator()->FreeBlocks({cb->memory_block_id});
         delete cb;
         continue;
       }

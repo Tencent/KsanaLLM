@@ -104,7 +104,7 @@ static void SerializeSwapReqBlockIds(
     for (const auto& [req_id, block_ids] : req_block_ids) {
       SerializePod<int64_t>(req_id, ptr, offset);
       SerializeVector<int>(block_ids.dev_block_ids, ptr, offset);
-      SerializeVectorOfVector<int>(block_ids.host_block_ids, ptr, offset);
+      SerializeVector<int>(block_ids.host_block_ids, ptr, offset);
     }
   }
 }
@@ -121,7 +121,7 @@ static void DeserializeSwapReqBlockIds(std::vector<std::unordered_map<int64_t, S
       int64_t req_id = DeserializePod<int64_t>(ptr, offset);
       auto& block_info = req_block_ids[req_id];
       DeserializeVector<int>(block_info.dev_block_ids, ptr, offset);
-      DeserializeVectorOfVector<int>(block_info.host_block_ids, ptr, offset);
+      DeserializeVector<int>(block_info.host_block_ids, ptr, offset);
     }
   }
 }

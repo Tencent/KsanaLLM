@@ -958,7 +958,7 @@ void ContinuousBatchingStrategy::SyncSwapoutRequest(std::shared_ptr<InferRequest
   size_t free_block_num = 0;
   size_t swapped_block_num = 0;
   std::vector<int> swapout_memory_blocks;
-  std::vector<std::vector<int>> swapout_host_block_ids;
+  std::vector<int> swapout_host_block_ids;
   Status status =
       cache_manager_->SwapoutRequestAsync(req->req_id, swapped_block_num, free_block_num, swapout_memory_blocks,
                                           swapout_host_block_ids);
@@ -1070,7 +1070,7 @@ void ContinuousBatchingStrategy::ProcessSwappedQueue() {
 
     if (swapin_needed_block_num + step_needed_block_num + swapin_block_threshold <= total_free_block_num) {
       std::vector<int> swapin_memory_blocks;
-      std::vector<std::vector<int>> swapin_host_block_ids;
+      std::vector<int> swapin_host_block_ids;
       status = cache_manager_->SwapinRequestAsync(req->req_id, swapin_needed_block_num, req->kv_cache_blocks,
                                                   swapin_memory_blocks, swapin_host_block_ids);
       if (status.OK()) {

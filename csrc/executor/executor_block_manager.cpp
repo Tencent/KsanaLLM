@@ -165,16 +165,10 @@ Status ExecutorBlockManager::SwapoutRequestMemoryBlockAsyncInternal(int64_t req_
   if (host_block_ids.size() != dev_block_ids.size()) {
     return Status(RET_RUNTIME_FAILED, "swapout host_block_ids size mismatch");
   }
-  for (const auto& host_blocks : host_block_ids) {
-    if (device_idx_in_dp_group_ < 0 || static_cast<size_t>(device_idx_in_dp_group_) >= host_blocks.size()) {
-      return Status(RET_RUNTIME_FAILED, "swapout host_block_ids index out of range");
-    }
-  }
 
   request_memory_block_swap_result_[req_id] = threadpool_->Submit([=] {
     for (size_t i = 0; i < dev_block_ids.size(); ++i) {
-      block_allocator_group_->SwapOut(device_idx_in_dp_group_, host_block_ids[i][device_idx_in_dp_group_],
-                                      dev_block_ids[i]);
+      block_allocator_group_->SwapOut(device_idx_in_dp_group_, host_block_ids[i], dev_block_ids[i]);
     }
   });
 
@@ -187,16 +181,10 @@ Status ExecutorBlockManager::SwapinRequestMemoryBlockAsyncInternal(int64_t req_i
   if (host_block_ids.size() != dev_block_ids.size()) {
     return Status(RET_RUNTIME_FAILED, "swapin host_block_ids size mismatch");
   }
-  for (const auto& host_blocks : host_block_ids) {
-    if (device_idx_in_dp_group_ < 0 || static_cast<size_t>(device_idx_in_dp_group_) >= host_blocks.size()) {
-      return Status(RET_RUNTIME_FAILED, "swapin host_block_ids index out of range");
-    }
-  }
 
   request_memory_block_swap_result_[req_id] = threadpool_->Submit([=] {
     for (size_t i = 0; i < dev_block_ids.size(); ++i) {
-      block_allocator_group_->SwapIn(device_idx_in_dp_group_, dev_block_ids[i],
-                                     host_block_ids[i][device_idx_in_dp_group_]);
+      block_allocator_group_->SwapIn(device_idx_in_dp_group_, dev_block_ids[i], host_block_ids[i]);
     }
   });
 
