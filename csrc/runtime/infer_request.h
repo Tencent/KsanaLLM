@@ -3,7 +3,6 @@
 ==============================================================================*/
 #pragma once
 
-#include <future>
 #include <string>
 #include <vector>
 
@@ -271,20 +270,11 @@ class InferRequest {
   // The max token number of one block.
   size_t block_token_num;
 
-  // Checksum for every block on every rank.
-  std::vector<std::vector<size_t>> block_checksums;
-
-  // The number of blocks that have been checksummed on each rank.
-  std::vector<size_t> checksummed_block_num;
-
   // The offset for model forward's logits output.
   size_t logits_offset = 0;
 
   // Whether the current req is in pending status of swappiness.
   bool swap_pending = false;
-
-  // The swappiness future.
-  std::future<void> swap_future;
 
   // The prefix cache tokens number
   int prefix_cache_len = 0;

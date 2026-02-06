@@ -102,7 +102,6 @@ class GenerationControllerTest : public testing::Test {
   std::shared_ptr<ExecutorInferRequest> CreateMockExecutorInferRequest(int64_t req_id) {
     auto exec_req = std::make_shared<ExecutorInferRequest>();
     exec_req->req_id = req_id;
-    exec_req->model_name = "test_model";
     exec_req->input_tokens = {1, 2, 3};
     exec_req->output_tokens = {};
     exec_req->finished = false;

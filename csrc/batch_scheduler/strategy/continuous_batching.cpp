@@ -191,7 +191,6 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
 
   // Add request to the beginning of waiting queue.
   req->kv_cache_blocks.clear();
-  req->checksummed_block_num.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, 0);
   req->ResetPrefillingTokens();
 
   // Record recomputed req_id
