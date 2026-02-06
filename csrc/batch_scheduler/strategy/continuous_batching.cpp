@@ -78,7 +78,7 @@ Status ContinuousBatchingStrategy::RecomputeMockRequest(std::shared_ptr<InferReq
   // Add request to the beginning of waiting queue.
   RuntimeConfig runtime_config;
   Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
-  req->kv_cache_blocks.assign(runtime_config.parallel_basic_config.attn_tensor_parallel_size, {});
+  req->kv_cache_blocks.clear();
 
   // To avoid Mock requests being categorized as SingleTokenForward requests, we
   // calculate the Mock request total length as: Mock total length = MTP token
@@ -190,7 +190,7 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
   }
 
   // Add request to the beginning of waiting queue.
-  req->kv_cache_blocks.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, {});
+  req->kv_cache_blocks.clear();
   req->checksummed_block_num.assign(runtime_config_.parallel_basic_config.attn_tensor_parallel_size, 0);
   req->ResetPrefillingTokens();
 
@@ -581,7 +581,7 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     if (!batch_state_->waiting_queue.empty() && batch_scheduler_config_.split_fuse_token_num > 0) {
       std::vector<std::shared_ptr<InferRequest>> recomputing_reqs;
       for (auto &waiting_req : batch_state_->waiting_queue) {
-        if (!waiting_req->kv_cache_blocks[0].empty()) {
+        if (!waiting_req->kv_cache_blocks.empty()) {
           recomputing_reqs.push_back(waiting_req);
         }
       }

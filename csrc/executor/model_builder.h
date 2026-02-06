@@ -82,7 +82,7 @@ class ModelBuilder {
                                            std::shared_ptr<ExecutorInferRequest> &infer_req, uint32_t layer_num);
 
   // Build ATB KV cache block ids
-  void BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<std::vector<int>> &device_block_ids,
+  void BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<int> &device_block_ids, size_t rank_num,
                               std::vector<std::vector<int32_t>> &atb_block_ids,
                               std::shared_ptr<BlockAllocatorInterface> block_allocator);
 

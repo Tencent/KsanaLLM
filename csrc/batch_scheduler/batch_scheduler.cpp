@@ -517,7 +517,7 @@ Status BatchScheduler::CreateMockReq(const RuntimeConfig& runtime_config,
     infer_request_group.push_back(infer_req);
     RuntimeConfig runtime_config;
     Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
-    infer_req->kv_cache_blocks.resize(runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+    infer_req->kv_cache_blocks.clear();
     CacheManagerConfig cache_manager_config;
     Singleton<Environment>::GetInstance()->GetCacheManagerConfig(cache_manager_config);
     infer_req->block_token_num = cache_manager_config.block_token_num;

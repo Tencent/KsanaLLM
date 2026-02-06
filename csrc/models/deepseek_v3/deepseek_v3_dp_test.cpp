@@ -135,11 +135,10 @@ class DeepSeekV3DPTest : public testing::Test {
     int use_block_num = (input_ids.size() + runtime_config.attn_backend_config.block_token_num - 1) /
                         runtime_config.attn_backend_config.block_token_num;
     block_allocator_groups[dp_group_id]->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
-    forward.kv_cache_ptrs.resize(1);  // device num in dp group.
-    block_allocator_groups[dp_group_id]->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
+    block_allocator_groups[dp_group_id]->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
 
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
-      Memset(forward.kv_cache_ptrs[0][block_idx], 0, runtime_config.attn_backend_config.block_size);
+      Memset(forward.kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
     }
 
     return forward;

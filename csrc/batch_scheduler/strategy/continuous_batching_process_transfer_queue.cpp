@@ -28,12 +28,13 @@ void ContinuousBatchingStrategy::AddTransferMeta(std::vector<std::shared_ptr<Inf
     // 如果该请求尚未添加传输元数据，则添加
     if (!transfer_engine_->GetTransferMeta(req->kv_comm_request_id)) {
       // 构建GpuBlockLocation结构
-      std::vector<std::vector<GpuBlockLocation>> block_locations(req->kv_cache_blocks.size());
-      for (size_t device_idx = 0; device_idx < req->kv_cache_blocks.size(); ++device_idx) {
-        block_locations[device_idx].resize(req->kv_cache_blocks[device_idx].size());
-        for (size_t block_idx = 0; block_idx < req->kv_cache_blocks[device_idx].size(); ++block_idx) {
+      size_t device_count = runtime_config_.parallel_basic_config.attn_tensor_parallel_size;
+      std::vector<std::vector<GpuBlockLocation>> block_locations(device_count);
+      for (size_t device_idx = 0; device_idx < device_count; ++device_idx) {
+        block_locations[device_idx].resize(req->kv_cache_blocks.size());
+        for (size_t block_idx = 0; block_idx < req->kv_cache_blocks.size(); ++block_idx) {
           // 使用kv_cache_blocks中的block_id，offset设为0
-          block_locations[device_idx][block_idx].block_id = req->kv_cache_blocks[device_idx][block_idx];
+          block_locations[device_idx][block_idx].block_id = req->kv_cache_blocks[block_idx];
           block_locations[device_idx][block_idx].offset = 0;
         }
       }

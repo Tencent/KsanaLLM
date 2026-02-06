@@ -83,11 +83,11 @@ class DirectCacheManager : public CacheManagerInterface,
                                      size_t& shared_token_num) override;
 
   // Allocate new blocks for request, called only when req is running.
-  Status AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<std::vector<int>>& req_block_ids) override;
+  Status AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids) override;
 
   // Update the token ids of this request.
   Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
-                             size_t shareable_kvcache_token_num, std::vector<std::vector<int>>& req_block_ids,
+                             size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                              bool& block_merged) override;
 
   void UpdateFlexibleCache(int64_t req_id, const std::vector<int>& token_ids, int shared_token_num,
@@ -100,7 +100,7 @@ class DirectCacheManager : public CacheManagerInterface,
   // Swap out/in specific request async.
   Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                              std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) override;
-  Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<std::vector<int>>& req_block_ids,
+  Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<int>& req_block_ids,
                             std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) override;
 
   // Waiting until at lease on swap out/in task done, return the pending task number.
@@ -113,7 +113,7 @@ class DirectCacheManager : public CacheManagerInterface,
 
   // Merge the swapped in block to the tree, update block ids for infer request.
   // The swapin of the request's block must be done before call this.
-  Status MergeSwapinRequest(int64_t req_id, std::vector<std::vector<int>>& req_block_ids) override;
+  Status MergeSwapinRequest(int64_t req_id, std::vector<int>& req_block_ids) override;
 
   // Drop a swaped cached request.
   void DestroySwappedRequest(int64_t req_id) override;

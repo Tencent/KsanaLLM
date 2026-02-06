@@ -352,11 +352,11 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
       if (req.GetType() == ForwardRequestType::kFlash) {
         dp_context_tokens += req.GetInputIdsLength();
         dp_total_prefix_len += req.prefix_cache_len;
-        context_kv_cache_block_num += req.kv_cache_ptrs[attn_dp_rank_id_].size();
+        context_kv_cache_block_num += req.kv_cache_ptrs.size();
 
       } else {  // req.GetType() == ForwardRequestType::kPage
         dp_decode_tokens += req.GetInputIdsLength();
-        decode_kv_cache_block_num += req.kv_cache_ptrs[attn_dp_rank_id_].size();
+        decode_kv_cache_block_num += req.kv_cache_ptrs.size();
       }
     }
     total_sampling_token_num_ += req.sampling_token_num;
@@ -745,8 +745,8 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   kv_cache_ptrs.clear();
   for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
     if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-      kv_cache_ptrs.insert(kv_cache_ptrs.end(), forward_reqs[f_req_idx].kv_cache_ptrs[attn_dp_rank_id_].begin(),
-                           forward_reqs[f_req_idx].kv_cache_ptrs[attn_dp_rank_id_].end());
+    kv_cache_ptrs.insert(kv_cache_ptrs.end(), forward_reqs[f_req_idx].kv_cache_ptrs.begin(),
+                         forward_reqs[f_req_idx].kv_cache_ptrs.end());
     }
   }
   if (!kv_cache_ptrs.empty()) {
@@ -883,7 +883,7 @@ void ModelInput::PrepareKVCacheBlocks(input_info& info) {
   std::vector<int> kv_cache_offset_host(reqs.size() + 1);
   kv_cache_offset_host[0] = 0;  // first is 0
   for (size_t i = 0; i < reqs.size(); ++i) {
-    kv_cache_offset_host[i + 1] = reqs[i]->kv_cache_ptrs[attn_dp_rank_id_].size() + kv_cache_offset_host[i];
+    kv_cache_offset_host[i + 1] = reqs[i]->kv_cache_ptrs.size() + kv_cache_offset_host[i];
   }
 
   KLLM_LOG_DEBUG << "kv_cache_offset_host " << kv_cache_offset_host;
@@ -912,7 +912,7 @@ void ModelInput::PrepareKVCacheBlocks(input_info& info) {
       void** k_ptr = kv_list_host.data() + layer_i * total_block_num * 2;
       void** v_ptr = kv_list_host.data() + layer_i * total_block_num * 2 + total_block_num;
       for (size_t req_i = 0; req_i < reqs.size(); ++req_i) {
-        for (const auto& cache_ptr : reqs[req_i]->kv_cache_ptrs[attn_dp_rank_id_]) {
+        for (const auto& cache_ptr : reqs[req_i]->kv_cache_ptrs) {
           *k_ptr++ = cache_ptr + cache_block_offset + kv_cache_config.k_offset;
           *v_ptr++ = cache_ptr + cache_block_offset + kv_cache_config.v_offset;
         }

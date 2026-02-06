@@ -456,8 +456,7 @@ class MlaTest : public testing::Test {
     forward.input_refit_embedding = &embedding_slice;
     std::vector<int> block_ids;
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
-    forward.kv_cache_ptrs.resize(1);  // rank num = 1
-    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs[0]);
+    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
     forward.atb_kv_cache_base_blk_ids.assign(1, {});
     BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
                              forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));

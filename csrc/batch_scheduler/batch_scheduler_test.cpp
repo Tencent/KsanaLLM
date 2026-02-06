@@ -338,7 +338,7 @@ TEST_F(BatchSchedulerTest, CreateMockRequest) {
   const size_t mock_request_length = runtime_config.mtp_step_num + 1 + 1;
 
   // Verify initial state after MockRequest creation
-  EXPECT_EQ(mock_req->kv_cache_blocks.size(), tp_num);
+  EXPECT_TRUE(mock_req->kv_cache_blocks.empty());
   EXPECT_EQ(mock_req->infer_stage, InferStage::kContext);
   EXPECT_EQ(mock_req->step, 0);
   EXPECT_EQ(mock_req->kv_cached_token_num, 0);

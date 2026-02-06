@@ -41,7 +41,7 @@ class ExecutorInferRequest {
   void NotifyStep();
 
   // Get addr ptr of blocks.
-  std::vector<std::vector<void *>> GetBlockPtrs(int attn_dp_rank_id);
+  std::vector<void *> GetBlockPtrs(int attn_dp_rank_id);
 
   // Get this infer request's KV occupied devices.
   std::vector<int> GetKVOccupiedDevices();
@@ -193,9 +193,9 @@ class ExecutorInferRequest {
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
 
-  // The kv cache blocks this request used, the index is used as device_id.
+  // The kv cache blocks this request used, shared across devices.
   // The key and value are stored in same blocks.
-  std::vector<std::vector<int>> kv_cache_blocks;
+  std::vector<int> kv_cache_blocks;
 
   // The max token number of one block.
   size_t block_token_num;
@@ -250,8 +250,8 @@ class InferRequestPatch {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
-  // The kv cache blocks this request used, the index is used as device_id.
-  std::vector<std::vector<int>> delta_kv_cache_blocks;
+  // The kv cache blocks this request used, shared across devices.
+  std::vector<int> delta_kv_cache_blocks;
   size_t kv_cache_blocks_offset = 0;
 
   // context decode or decode stage.

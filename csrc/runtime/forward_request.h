@@ -62,8 +62,8 @@ struct ForwardRequest {
 
   size_t logits_offset;
 
-  // The kv cache addresses, for every device.
-  std::vector<std::vector<void*>> kv_cache_ptrs;
+  // The kv cache addresses
+  std::vector<void*> kv_cache_ptrs;
 
   // The length of the flexible cache, indicating the number of elements stored in the flexible cache for potential
   // reuse in subsequent computations.

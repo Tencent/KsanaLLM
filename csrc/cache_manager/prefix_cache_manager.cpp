@@ -473,8 +473,7 @@ bool PrefixCacheManager::FreeCachedBlocks(size_t block_num, size_t& free_block_n
   return free_block_num >= block_num;
 }
 
-Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_num,
-                                                 std::vector<std::vector<int>>& req_block_ids) {
+Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Allocate block for req %d error, req not exist.", req_id));
@@ -502,23 +501,19 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
   }
 
   // I donot want to check req block size here, because caller should guard this.
-  const size_t req_block_num = req_block_ids[0].size();
+  const size_t req_block_num = req_block_ids.size();
   if (req_block_num == 0) {
     cached_request->req_state = RequestState::kRunning;
   }
 
   // The prefix cache may be invalid. Refer to cached_request for the authoritative data and clean up the invalid parts.
-  for (auto& req_block_ids_tp : req_block_ids) {
-    req_block_ids_tp.resize(std::min(req_block_ids_tp.size(), cached_request->cached_blocks.size()));
-  }
+  req_block_ids.resize(std::min(req_block_ids.size(), cached_request->cached_blocks.size()));
 
   for (size_t i = req_block_num; i < cached_request->cached_blocks.size(); ++i) {
     PrefixCachedBlock* cb = cached_request->cached_blocks[i];
 
     // Fill prefix memory blocks.
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cb->memory_block_id);
-    }
+    req_block_ids.push_back(cb->memory_block_id);
 
     // Not reusable if no request associated with it.
     if (cb->active_requests.empty() && cb->inactive_requests.empty()) {
@@ -535,9 +530,7 @@ Status PrefixCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     free_cached_blocks_.pop();
 
     // Fill memory block ids,
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_id);
-    }
+    req_block_ids.push_back(cached_block->memory_block_id);
 
     // Not trace request info before a block is merge to tree.
     cached_request->cached_blocks.push_back(cached_block);
@@ -586,7 +579,7 @@ void PrefixCacheManager::DestroyFinishedRequest(int64_t req_id) {
 Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_request, size_t block_index,
                                                    PrefixCachedBlock* dst_cached_block,
                                                    PrefixCachedBlock* src_cached_block,
-                                                   std::vector<std::vector<int>>& req_block_ids) {
+                                                   std::vector<int>& req_block_ids) {
   // No children, no requests, just update request which reference src cached block.
   dst_cached_block->active_requests[cached_request->req_id] = std::make_pair(block_index, cached_request);
 
@@ -594,16 +587,14 @@ Status PrefixCacheManager::MergeFilledCachedBlocks(PrefixCachedRequest* cached_r
   cached_request->cached_blocks[block_index] = dst_cached_block;
 
   // Update internal memory block ids of the request.
-  for (size_t i = 0; i < block_device_num_; ++i) {
-    req_block_ids[i][block_index] = dst_cached_block->memory_block_id;
-  }
+  req_block_ids[block_index] = dst_cached_block->memory_block_id;
 
   return Status();
 }
 
 Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
-                                                   PrefixCachedBlock* cached_block,
-                                                   std::vector<std::vector<int>>& req_block_ids, bool& block_merged) {
+                                                   PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids,
+                                                   bool& block_merged) {
   PrefixCachedBlock* shadow_parent =
       (block_index == 0) ? root_cached_block_ : cached_request->cached_blocks[block_index - 1];
 
@@ -639,7 +630,7 @@ Status PrefixCacheManager::AppendFilledCachedBlock(PrefixCachedRequest* cached_r
 Status PrefixCacheManager::MergeSwapinCachedBlocks(PrefixCachedRequest* cached_request, size_t block_index,
                                                    PrefixCachedBlock* dst_cached_block,
                                                    PrefixCachedBlock* src_cached_block,
-                                                   std::vector<std::vector<int>>& req_block_ids) {
+                                                   std::vector<int>& req_block_ids) {
   // No children, no active request, process inactive requests only.
   // If the block is not filled, no requests will be found.
   for (auto& pair : src_cached_block->inactive_requests) {
@@ -652,16 +643,13 @@ Status PrefixCacheManager::MergeSwapinCachedBlocks(PrefixCachedRequest* cached_r
 
   // Update internal memory block ids of current request.
   // Other request's memory blocks will be updated in its self merge progress.
-  for (size_t i = 0; i < block_device_num_; ++i) {
-    req_block_ids[i][block_index] = dst_cached_block->memory_block_id;
-  }
+  req_block_ids[block_index] = dst_cached_block->memory_block_id;
 
   return Status();
 }
 
 Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
-                                                   PrefixCachedBlock* cached_block,
-                                                   std::vector<std::vector<int>>& req_block_ids) {
+                                                   PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids) {
   PrefixCachedBlock* shadow_parent =
       (block_index == 0) ? root_cached_block_ : cached_request->cached_blocks[block_index - 1];
 
@@ -683,9 +671,7 @@ Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_r
   InsertFlexibleCacheMap(cached_block);
 
   // Update internal memory block ids of current request.
-  for (size_t i = 0; i < block_device_num_; ++i) {
-    req_block_ids[i][block_index] = cached_block->memory_block_id;
-  }
+  req_block_ids[block_index] = cached_block->memory_block_id;
 
   // Record timeline.
   AppendCachedBlockToTimedList(cached_block);
@@ -695,8 +681,8 @@ Status PrefixCacheManager::AppendSwapinCachedBlock(PrefixCachedRequest* cached_r
 }
 
 Status PrefixCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
-                                               size_t shareable_kvcache_token_num,
-                                               std::vector<std::vector<int>>& req_block_ids, bool& block_merged) {
+                                               size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
+                                               bool& block_merged) {
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
     return Status(RET_RUNTIME_FAILED, FormatStr("Update request token error, req %d is not found.", req_id));
@@ -929,8 +915,7 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   return Status();
 }
 
-Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
-                                              std::vector<std::vector<int>>& req_block_ids,
+Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<int>& req_block_ids,
                                               std::vector<int>& swapped_memory_block_ids,
                                               std::vector<int>& host_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
@@ -989,9 +974,7 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     free_cached_blocks_.pop();
 
     // Fill memory block ids,
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_id);
-    }
+    req_block_ids.push_back(cached_block->memory_block_id);
 
     // Not trace request info before a block is merge to tree.
     it->second->cached_blocks.push_back(cached_block);
@@ -1015,7 +998,7 @@ Status PrefixCacheManager::MergeSwapoutRequest(int64_t req_id) {
   return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::MergeSwapoutRequest(req_id);
 }
 
-Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::vector<int>>& req_block_ids) {
+Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<int>& req_block_ids) {
   std::vector<PrefixCachedBlock*> swapin_blocks;
 
   swapin_blocks.swap(swapin_cached_block_buffer_[req_id]);
@@ -1034,9 +1017,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
     // Already on the tree, this node maybe merged by other request.
     if (cb->parent != nullptr) {
       // Update internal memory block ids of merged block.
-      for (size_t j = 0; j < block_device_num_; ++j) {
-        req_block_ids[j][i] = cb->memory_block_id;
-      }
+      req_block_ids[i] = cb->memory_block_id;
       continue;
     }
 
@@ -1045,9 +1026,7 @@ Status PrefixCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
       AppendSwapinCachedBlock(it->second.get(), i, cb, req_block_ids);
     } else {
       // Update internal memory block ids of unfilled block.
-      for (size_t j = 0; j < block_device_num_; ++j) {
-        req_block_ids[j][i] = cb->memory_block_id;
-      }
+      req_block_ids[i] = cb->memory_block_id;
     }
   }
 

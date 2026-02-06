@@ -355,7 +355,7 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
     SerializePod<int>(req->kv_cached_token_num, ptr, offset);
 
     // kv_cache_blocks
-    SerializeVectorOfVector<int>(req->kv_cache_blocks, ptr, offset);
+    SerializeVector<int>(req->kv_cache_blocks, ptr, offset);
 
     // block_token_num
     SerializePod<size_t>(req->block_token_num, ptr, offset);
@@ -492,7 +492,7 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     req->kv_cached_token_num = DeserializePod<int>(ptr, offset);
 
     // kv_cache_blocks
-    DeserializeVectorOfVector<int>(req->kv_cache_blocks, ptr, offset);
+    DeserializeVector<int>(req->kv_cache_blocks, ptr, offset);
 
     // block_token_num
     req->block_token_num = DeserializePod<size_t>(ptr, offset);
@@ -561,7 +561,7 @@ static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<Inf
     SerializePod<int>(req->prefix_cache_len, ptr, offset);
 
     // delta_kv_cache_blocks
-    SerializeVectorOfVector<int>(req->delta_kv_cache_blocks, ptr, offset);
+    SerializeVector<int>(req->delta_kv_cache_blocks, ptr, offset);
 
     // kv_cache_blocks_offset
     SerializePod<size_t>(req->kv_cache_blocks_offset, ptr, offset);
@@ -606,7 +606,7 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
     req_patch->prefix_cache_len = DeserializePod<int>(ptr, offset);
 
     // delta_kv_cache_blocks
-    DeserializeVectorOfVector<int>(req_patch->delta_kv_cache_blocks, ptr, offset);
+    DeserializeVector<int>(req_patch->delta_kv_cache_blocks, ptr, offset);
 
     // kv_cache_blocks_offset
     req_patch->kv_cache_blocks_offset = DeserializePod<size_t>(ptr, offset);

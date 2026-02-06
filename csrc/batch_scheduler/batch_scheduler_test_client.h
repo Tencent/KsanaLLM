@@ -534,10 +534,7 @@ class FixPrefixTestCase {
    public:
     SamePrefixCacheNoMergeBeforeFirstBatchCheckHook(int prefix_block_num, int block_token_num, int tp_num)
         : prefix_block_num_(prefix_block_num), block_token_num_(block_token_num), tp_num_(tp_num) {
-      prefix_blocks_.resize(tp_num_);
-      for (int i = 0; i < tp_num_; i++) {
-        prefix_blocks_[i].resize(prefix_block_num_);
-      }
+      prefix_blocks_.resize(prefix_block_num_);
     }
 
     ~SamePrefixCacheNoMergeBeforeFirstBatchCheckHook() {
@@ -587,13 +584,10 @@ class FixPrefixTestCase {
       return CheckBlocksSame(req->kv_cache_blocks, prefix_blocks_, prefix_block_num_);
     }
 
-    bool CheckBlocksSame(const std::vector<std::vector<int>>& this_blocks,
-                         const std::vector<std::vector<int>>& that_blocks, int block_num) {
-      for (int i = 0; i < tp_num_; i++) {
-        for (int j = 0; j < block_num; j++) {
-          if (this_blocks[i][j] != that_blocks[i][j]) {
-            return false;
-          }
+    bool CheckBlocksSame(const std::vector<int>& this_blocks, const std::vector<int>& that_blocks, int block_num) {
+      for (int j = 0; j < block_num; j++) {
+        if (this_blocks[j] != that_blocks[j]) {
+          return false;
         }
       }
       return true;
@@ -602,10 +596,7 @@ class FixPrefixTestCase {
     void StorePrefixCache(const std::shared_ptr<InferRequest>& req) {
       ASSERT_FALSE(is_cache_set_);
       auto& kv_cache_blocks = req->kv_cache_blocks;
-      for (int i = 0; i < tp_num_; i++) {
-        std::copy(kv_cache_blocks[i].begin(), kv_cache_blocks[i].begin() + prefix_block_num_,
-                  prefix_blocks_[i].begin());
-      }
+      std::copy(kv_cache_blocks.begin(), kv_cache_blocks.begin() + prefix_block_num_, prefix_blocks_.begin());
       is_cache_set_ = true;
     }
 
@@ -613,7 +604,7 @@ class FixPrefixTestCase {
     size_t prefix_block_num_;
     size_t block_token_num_;
     int tp_num_;
-    std::vector<std::vector<int>> prefix_blocks_;
+    std::vector<int> prefix_blocks_;
 
     bool is_cache_set_ = false;
 

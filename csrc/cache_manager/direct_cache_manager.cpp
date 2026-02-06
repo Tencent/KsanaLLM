@@ -107,8 +107,7 @@ DirectCachedBlock* DirectCacheManager::CreateCachedBlock(size_t block_id) {
   return cached_block;
 }
 
-Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_num,
-                                                 std::vector<std::vector<int>>& req_block_ids) {
+Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids) {
   if (block_num > free_cached_blocks_.size()) {
     return Status(RET_OUT_OF_DEVICE_MEMORY,
                   FormatStr("Allocate %d blocks for req %d error, no more free blocks.", block_num, req_id));
@@ -129,9 +128,7 @@ Status DirectCacheManager::AllocateRequestBlocks(int64_t req_id, size_t block_nu
     free_cached_blocks_.pop();
 
     // Fill memory block ids.
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_id);
-    }
+    req_block_ids.push_back(cached_block->memory_block_id);
 
     // record block ids.
     cached_request->cached_blocks.push_back(cached_block);
@@ -159,8 +156,8 @@ void DirectCacheManager::DestroyFinishedRequest(int64_t req_id) {
 }
 
 Status DirectCacheManager::UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
-                                               size_t shareable_kvcache_token_num,
-                                               std::vector<std::vector<int>>& req_block_ids, bool& block_merged) {
+                                               size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
+                                               bool& block_merged) {
   block_merged = false;
   auto it = cached_requests_.find(req_id);
   if (it == cached_requests_.end()) {
@@ -257,8 +254,7 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
   return Status();
 }
 
-Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
-                                              std::vector<std::vector<int>>& req_block_ids,
+Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<int>& req_block_ids,
                                               std::vector<int>& swapped_memory_block_ids,
                                               std::vector<int>& host_block_ids) {
   if (!swapout_task_queue_.empty() || !swapout_cached_block_buffer_.empty() || !finish_swapout_request_.empty()) {
@@ -310,9 +306,7 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     free_cached_blocks_.pop();
 
     // Fill memory block ids.
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j].push_back(cached_block->memory_block_id);
-    }
+    req_block_ids.push_back(cached_block->memory_block_id);
 
     // Not trace request info before a block is merge to tree.
     it->second->cached_blocks.push_back(cached_block);
@@ -336,7 +330,7 @@ Status DirectCacheManager::MergeSwapoutRequest(int64_t req_id) {
   return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::MergeSwapoutRequest(req_id);
 }
 
-Status DirectCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::vector<int>>& req_block_ids) {
+Status DirectCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<int>& req_block_ids) {
   std::vector<DirectCachedBlock*> swapin_blocks;
 
   swapin_blocks.swap(swapin_cached_block_buffer_[req_id]);
@@ -355,9 +349,7 @@ Status DirectCacheManager::MergeSwapinRequest(int64_t req_id, std::vector<std::v
     DirectCachedBlock* cb = it->second->cached_blocks[i];
 
     // Update internal memory block ids of unfilled block.
-    for (size_t j = 0; j < block_device_num_; ++j) {
-      req_block_ids[j][i] = cb->memory_block_id;
-    }
+    req_block_ids[i] = cb->memory_block_id;
   }
 
   // Remove from finished queue.

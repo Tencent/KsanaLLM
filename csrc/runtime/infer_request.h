@@ -264,9 +264,9 @@ class InferRequest {
   // The number of tokens for which kv caches have been generated.
   size_t kv_cached_token_num = 0;
 
-  // The kv cache blocks this request used, the index is used as device_id.
+  // The kv cache blocks this request used, shared across devices.
   // The key and value are stored in same blocks.
-  std::vector<std::vector<int>> kv_cache_blocks;
+  std::vector<int> kv_cache_blocks;
 
   // The max token number of one block.
   size_t block_token_num;
@@ -359,7 +359,7 @@ class InferRequest {
 };
 
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
-void AppendFlatKVCacheBlkIds(const uint32_t layer_num, const std::vector<std::vector<int>> &device_block_ids,
+void AppendFlatKVCacheBlkIds(const uint32_t layer_num, const std::vector<int> &device_block_ids,
                              std::vector<std::vector<int32_t>> &atb_block_ids,
                              std::shared_ptr<CacheManagerInterface> cache_manager);
 #endif

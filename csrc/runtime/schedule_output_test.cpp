@@ -110,7 +110,7 @@ std::shared_ptr<InferRequest> BuildInferRequest(std::shared_ptr<Request>& reques
   infer_req->infer_stage = InferStage::kDecode;
   infer_req->step = 5;
   infer_req->kv_cached_token_num = 2;
-  infer_req->kv_cache_blocks = {{11, 13}, {21}};
+  infer_req->kv_cache_blocks = {11, 13, 21};
   infer_req->block_token_num = 16;
   infer_req->logits_offset = 7;
   infer_req->swap_pending = true;
@@ -195,7 +195,7 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   auto full_req = BuildInferRequest(request, 1001, false);
   auto patch_req = BuildInferRequest(request, 1002, true);
   patch_req->forwarding_tokens = {901, 903};
-  patch_req->kv_cache_blocks = {{31, 33}};
+  patch_req->kv_cache_blocks = {31, 33};
   patch_req->kv_cached_token_num = 3;
   patch_req->forwarding_tokens_draft_num = 2;
   patch_req->sampling_token_num = 4;

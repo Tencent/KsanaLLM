@@ -23,16 +23,12 @@ ExecutorInferRequest::~ExecutorInferRequest() { KLLM_LOG_DEBUG << "req " << req_
 std::string ExecutorInferRequest::PrintKVBlockIds(bool print_details) const {
   std::ostringstream ss;
   ss << ", kv_cache_blocks_size:" << kv_cache_blocks.size() << ", kv_cache_blocks: {";
-  for (size_t i = 0; i < kv_cache_blocks.size(); i++) {
-    const auto &blocks = kv_cache_blocks[i];
-    ss << "," << i << "=size(" << kv_cache_blocks[i].size() << ")";
-    if (print_details) {
-      ss << "{ ";
-      for (auto blk_id : blocks) {
-        ss << blk_id << ", ";
-      }
-      ss << "}, ";
+  if (print_details) {
+    ss << "{ ";
+    for (auto blk_id : kv_cache_blocks) {
+      ss << blk_id << ", ";
     }
+    ss << "}, ";
   }
   ss << "}";
   return ss.str();
@@ -112,15 +108,11 @@ std::vector<int> ExecutorInferRequest::GetVerifiedTokens() {
   return tokens;
 }
 
-std::vector<std::vector<void *>> ExecutorInferRequest::GetBlockPtrs(int attn_dp_rank_id) {
-  std::vector<std::vector<void *>> block_ptrs;
-  block_ptrs.resize(kv_cache_blocks.size());
-
-  std::vector<void *> block_ptr(kv_cache_blocks[attn_dp_rank_id].size());
+std::vector<void *> ExecutorInferRequest::GetBlockPtrs(int attn_dp_rank_id) {
+  std::vector<void *> block_ptrs(kv_cache_blocks.size());
   block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
       ->GetDeviceBlockAllocator(attn_dp_rank_id)
-      ->GetBlockPtrs(kv_cache_blocks[attn_dp_rank_id], block_ptr);
-  block_ptrs[attn_dp_rank_id] = std::move(block_ptr);
+      ->GetBlockPtrs(kv_cache_blocks, block_ptrs);
 
   return block_ptrs;
 }

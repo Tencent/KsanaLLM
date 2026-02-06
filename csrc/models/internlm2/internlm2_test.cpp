@@ -176,17 +176,16 @@ class Internlm2Test : public testing::Test {
     int use_block_num = (input_ids.size() + runtime_config.attn_backend_config.block_token_num - 1) /
                         runtime_config.attn_backend_config.block_token_num;
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
-    forward->kv_cache_ptrs.resize(1);
-    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs[0]);
+    executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
     forward->atb_kv_cache_base_blk_ids.assign(1, {});
     BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
-      Memset(forward->kv_cache_ptrs[0][block_idx], 0, runtime_config.attn_backend_config.block_size);
+      Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
       KLLM_LOG_DEBUG << fmt::format(
-          "kv_cache_ptrs {} end {}", forward->kv_cache_ptrs[0][block_idx],
-          forward->kv_cache_ptrs[0][block_idx] + (runtime_config.attn_backend_config.block_size));
+          "kv_cache_ptrs {} end {}", forward->kv_cache_ptrs[block_idx],
+          forward->kv_cache_ptrs[block_idx] + (runtime_config.attn_backend_config.block_size));
     }
 
     auto decode_forward = std::make_unique<ForwardRequest>(*forward);

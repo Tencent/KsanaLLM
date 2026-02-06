@@ -136,14 +136,12 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(cache_manager->root_cached_block_->children.size(), 0);
 
   // Allocate request block.
-  std::vector<std::vector<int>> req_block_ids;
-  req_block_ids.resize(tensor_para_size);
+  std::vector<int> req_block_ids;
   Status status = cache_manager->AllocateRequestBlocks(req_id, unique_block_num, req_block_ids);
   EXPECT_TRUE(status.OK());
 
   // Check memory number.
-  EXPECT_EQ(req_block_ids[0].size(), unique_block_num);
-  EXPECT_EQ(req_block_ids[1].size(), unique_block_num);
+  EXPECT_EQ(req_block_ids.size(), unique_block_num);
 
   // Recheck usable block num.
   EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - unique_block_num);
@@ -316,8 +314,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(shared_block_num_2, 2);
   EXPECT_EQ(unique_block_num_2, ((54 + block_token_num - 1) / block_token_num) - 2);
 
-  std::vector<std::vector<int>> req_block_ids_2;
-  req_block_ids_2.resize(tensor_para_size);
+  std::vector<int> req_block_ids_2;
   status = cache_manager->AllocateRequestBlocks(req_id_2, unique_block_num_2, req_block_ids_2);
   EXPECT_TRUE(status.OK());
 
@@ -353,8 +350,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(shared_block_num_5, 2);
   EXPECT_EQ(unique_block_num_5, ((54 + block_token_num - 1) / block_token_num) - 2);
 
-  std::vector<std::vector<int>> req_block_ids_3;
-  req_block_ids_3.resize(tensor_para_size);
+  std::vector<int> req_block_ids_3;
   status = cache_manager->AllocateRequestBlocks(req_id_3, unique_block_num_3, req_block_ids_3);
   EXPECT_TRUE(status.OK());
 
@@ -476,8 +472,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   cache_manager->GetRequestPrefixBlockNumber(req_id_4, output_token_ids_4, output_token_ids_4.size(),
                                              shared_block_num_4, unique_block_num_4, shared_token_num_4);
 
-  std::vector<std::vector<int>> req_block_ids_4;
-  req_block_ids_4.resize(tensor_para_size);
+  std::vector<int> req_block_ids_4;
   status = cache_manager->AllocateRequestBlocks(req_id_4, unique_block_num_4, req_block_ids_4);
   EXPECT_TRUE(status.OK());
 
@@ -548,10 +543,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // test: 1 block in req, 5 block in cache_manager, expect fill 4 block and append 2 new block
   constexpr int64_t req_id_6 = 6;
-  std::vector<std::vector<int>> req_block_ids_6(tensor_para_size);
-  for (auto& req_block_tp : req_block_ids_6) {
-    req_block_tp.resize(1);
-  }
+  std::vector<int> req_block_ids_6(1);
 
   cache_manager->cached_requests_[req_id_6] = std::make_unique<PrefixCachedRequest>();
   for (size_t i = 0; i < 5; ++i) {
@@ -561,9 +553,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   }
 
   status = cache_manager->AllocateRequestBlocks(req_id_6, 2, req_block_ids_6);
-  for (auto& req_block_tp : req_block_ids_6) {
-    EXPECT_EQ(req_block_tp.size(), 7);
-  }
+  EXPECT_EQ(req_block_ids_6.size(), 7);
 }
 
 TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
@@ -592,8 +582,7 @@ TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
                                              unique_block_num, shared_token_num);
 
   // Allocate request block.
-  std::vector<std::vector<int>> req_block_ids;
-  req_block_ids.resize(tensor_para_size);
+  std::vector<int> req_block_ids;
   Status status = cache_manager->AllocateRequestBlocks(req_id, unique_block_num, req_block_ids);
   EXPECT_TRUE(status.OK());
 
@@ -679,8 +668,7 @@ TEST_F(PrefixCacheManagerTest, InvalidRequestTest) {
   int64_t invalid_id = 999;
 
   // Allocate request block.
-  std::vector<std::vector<int>> req_block_ids;
-  req_block_ids.resize(tensor_para_size);
+  std::vector<int> req_block_ids;
   size_t unique_block_num;
   Status status = cache_manager->AllocateRequestBlocks(invalid_id, unique_block_num, req_block_ids);
   EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);

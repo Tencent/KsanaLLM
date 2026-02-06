@@ -203,14 +203,18 @@ class ForwardRequestBuilderForTest {
     infer_req->kv_cached_token_num = 0;
 
     // alloc kv cache
-    infer_req->kv_cache_blocks.resize(tensor_para_size_);
     int use_block_num = (input_ids.size() + block_token_num_ - 1) / block_token_num_;
-    for (size_t rank = 0; rank < tensor_para_size_; ++rank) {
-      // Alloc block without sharing
-      // TODO(robertyuan): support prefix caching
+    // Allocate blocks on device0 and reuse ids across devices.
+    KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
+                             ->GetDeviceBlockAllocator(0)
+                             ->AllocateBlocks(use_block_num, infer_req->kv_cache_blocks)
+                             .OK(),
+                         "faild to allocate blocks");
+    for (size_t rank = 1; rank < tensor_para_size_; ++rank) {
+      std::vector<int> temp_blocks;
       KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
                                ->GetDeviceBlockAllocator(rank)
-                               ->AllocateBlocks(use_block_num, infer_req->kv_cache_blocks[rank])
+                               ->AllocateBlocks(use_block_num, temp_blocks)
                                .OK(),
                            "faild to allocate blocks");
     }
@@ -224,11 +228,10 @@ class ForwardRequestBuilderForTest {
       auto& infer_req = pair.second;
       // release blocks
       for (size_t rank = 0; rank < tensor_para_size_; ++rank) {
-        std::vector<int> block_ids;
         SetDevice(rank);
         KLLM_CHECK_WITH_INFO(cache_manager_->GetBlockAllocatorGroup()
                                  ->GetDeviceBlockAllocator(rank)
-                                 ->FreeBlocks(infer_req->kv_cache_blocks[rank])
+                                 ->FreeBlocks(infer_req->kv_cache_blocks)
                                  .OK(),
                              "faild to free blocks");
       }

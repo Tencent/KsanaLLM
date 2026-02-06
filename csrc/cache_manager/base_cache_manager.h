@@ -267,30 +267,6 @@ class BaseCacheManager {
     return Status();
   }
 
-  Status SwapinCachedBlock(CachedBlockType* dev_cached_block, CachedBlockType* host_cached_block) {
-    // Check whether current block has been processed by another thread.
-    if (host_cached_block->is_device_location) {
-      return Status();
-    }
-
-    int host_block_id = host_cached_block->memory_block_id;
-
-    // Swap in cached block to dev.
-    for (size_t i = 0; i < block_device_num_; ++i) {
-      block_allocator_group_->SwapIn(i, dev_cached_block->memory_block_id, host_cached_block->memory_block_id);
-
-      host_cached_block->memory_block_id = dev_cached_block->memory_block_id;
-    }
-    block_allocator_group_->GetHostBlockAllocator()->FreeBlocks({host_block_id});
-    host_cached_block->block_id = dev_cached_block->block_id;
-    host_cached_block->is_device_location = true;
-
-    // Remove usless cached block.
-    delete dev_cached_block;
-
-    return Status();
-  }
-
   // Swap in cached blocks for a specific device.
   // The input dev_cached_blocks and host_cached_blocks are organized as [block_index].
   // This method only processes blocks for the specified device_id, calling BatchSwapIn.

@@ -15,21 +15,18 @@
 
 namespace ksana_llm {
 
-inline void BuildFlatKVCacheBlockIds(uint32_t layer_num, const std::vector<std::vector<int>>& device_block_ids,
+inline void BuildFlatKVCacheBlockIds(uint32_t layer_num, const std::vector<int>& device_block_ids,
                                      std::vector<std::vector<int32_t>>& atb_block_ids,
                                      std::shared_ptr<BlockAllocatorInterface> block_allocator) {
-  size_t rank_num = device_block_ids.size();
-  atb_block_ids.resize(rank_num);
-  for (size_t rank = 0; rank < rank_num; ++rank) {
-    atb_block_ids[rank].clear();
-    size_t base_id = block_allocator->GetBlocksBaseId();
-    atb_block_ids[rank].reserve(device_block_ids[rank].size());
-    std::transform(device_block_ids[rank].begin(), device_block_ids[rank].end(),
-                   std::back_inserter(atb_block_ids[rank]), [base_id, layer_num](int block_id) {
-                     size_t original_block_id = block_id - base_id;
-                     return original_block_id * layer_num * 2;
-                   });
-  }
+  atb_block_ids.resize(1);
+  atb_block_ids[0].clear();
+  size_t base_id = block_allocator->GetBlocksBaseId();
+  atb_block_ids[0].reserve(device_block_ids.size());
+  std::transform(device_block_ids.begin(), device_block_ids.end(), std::back_inserter(atb_block_ids[0]),
+                 [base_id, layer_num](int block_id) {
+                   size_t original_block_id = block_id - base_id;
+                   return original_block_id * layer_num * 2;
+                 });
 }
 
 inline uint32_t GetTotalLayerNum(const ModelConfig& model_config, const PipelineConfig& pipeline_config) {

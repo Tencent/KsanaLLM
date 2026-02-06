@@ -284,12 +284,9 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
     req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
     // 设置KV缓存块
-    req->kv_cache_blocks.resize(2);
-    for (size_t i = 0; i < 2; ++i) {
-      req->kv_cache_blocks[i].resize(3);
-      for (size_t j = 0; j < 3; ++j) {
-        req->kv_cache_blocks[i][j] = j + i * 10;
-      }
+    req->kv_cache_blocks.resize(3);
+    for (size_t j = 0; j < 3; ++j) {
+      req->kv_cache_blocks[j] = j;
     }
     req->kv_comm_request_id = 123 + i;
     // 设置block_token_num，防止添加元数据时报错
@@ -343,12 +340,9 @@ TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueMaxBatchStopTest) {
     req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
     // 设置KV缓存块
-    req->kv_cache_blocks.resize(2);
-    for (size_t i = 0; i < 2; ++i) {
-      req->kv_cache_blocks[i].resize(3);
-      for (size_t j = 0; j < 3; ++j) {
-        req->kv_cache_blocks[i][j] = j + i * 10;
-      }
+    req->kv_cache_blocks.resize(3);
+    for (size_t j = 0; j < 3; ++j) {
+      req->kv_cache_blocks[j] = j;
     }
     req->kv_comm_request_id = 123 + i;
     // 设置block_token_num，防止添加元数据时报错
@@ -395,12 +389,9 @@ TEST_F(ContinuousBatchingTest, ProcessMTPDecodeTransferQueueTest) {
     req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
     // 设置KV缓存块
-    req->kv_cache_blocks.resize(2);
-    for (size_t i = 0; i < 2; ++i) {
-      req->kv_cache_blocks[i].resize(3);
-      for (size_t j = 0; j < 3; ++j) {
-        req->kv_cache_blocks[i][j] = j + i * 10;
-      }
+    req->kv_cache_blocks.resize(3);
+    for (size_t j = 0; j < 3; ++j) {
+      req->kv_cache_blocks[j] = j;
     }
     req->kv_comm_request_id = 123 + i;
     // 设置block_token_num，防止添加元数据时报错
@@ -449,12 +440,9 @@ TEST_F(ContinuousBatchingTest, AddTransferMetaTest) {
   req->cache_manager = continuous_batching_strategy_->GetCacheManager();
 
   // 设置KV缓存块
-  req->kv_cache_blocks.resize(2);
-  for (size_t i = 0; i < 2; ++i) {
-    req->kv_cache_blocks[i].resize(3);
-    for (size_t j = 0; j < 3; ++j) {
-      req->kv_cache_blocks[i][j] = j + i * 10;
-    }
+  req->kv_cache_blocks.resize(3);
+  for (size_t j = 0; j < 3; ++j) {
+    req->kv_cache_blocks[j] = j;
   }
 
   // 设置kv_cached_token_num和block_token_num，防止添加元数据时报错

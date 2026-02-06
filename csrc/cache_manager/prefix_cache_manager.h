@@ -124,12 +124,12 @@ class PrefixCacheManager : public CacheManagerInterface,
                                      size_t& shared_token_num) override;
 
   // Allocate new blocks for request, called only when req is running.
-  Status AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<std::vector<int>>& req_block_ids) override;
+  Status AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids) override;
 
   // Update the token ids of this request.
   // This method will update request memory blocks if the origin block is merged and set block_merged as true
   Status UpdateRequestTokens(int64_t req_id, const std::vector<int>& kvcached_token_ids,
-                             size_t shareable_kvcache_token_num, std::vector<std::vector<int>>& req_block_ids,
+                             size_t shareable_kvcache_token_num, std::vector<int>& req_block_ids,
                              bool& block_merged) override;
 
   // Get the freeable/needed block num if swap out/in a request.
@@ -139,7 +139,7 @@ class PrefixCacheManager : public CacheManagerInterface,
   // Swap out/in specific request async.
   Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                              std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) override;
-  Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<std::vector<int>>& req_block_ids,
+  Status SwapinRequestAsync(int64_t req_id, size_t& block_num, std::vector<int>& req_block_ids,
                             std::vector<int>& swapped_memory_block_ids, std::vector<int>& host_block_ids) override;
 
   // Waiting until at lease on swap out/in task done, return the pending task number.
@@ -152,7 +152,7 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // Merge the swapped in block to the tree, update block ids for infer request.
   // The swapin of the request's block must be done before call this.
-  Status MergeSwapinRequest(int64_t req_id, std::vector<std::vector<int>>& req_block_ids) override;
+  Status MergeSwapinRequest(int64_t req_id, std::vector<int>& req_block_ids) override;
 
   // Drop a swapped cached request.
   void DestroySwappedRequest(int64_t req_id) override;
@@ -192,22 +192,21 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   // Append specific filled block to the tree.
   Status AppendFilledCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
-                                 PrefixCachedBlock* cached_block, std::vector<std::vector<int>>& req_block_ids,
-                                 bool& block_merged);
+                                 PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids, bool& block_merged);
 
   // Merge specific filled block to another.
   Status MergeFilledCachedBlocks(PrefixCachedRequest* cached_request, size_t block_index,
                                  PrefixCachedBlock* dst_cached_block, PrefixCachedBlock* src_cached_block,
-                                 std::vector<std::vector<int>>& req_block_ids);
+                                 std::vector<int>& req_block_ids);
 
   // Merge specific swapped in block to the tree.
   Status AppendSwapinCachedBlock(PrefixCachedRequest* cached_request, size_t block_index,
-                                 PrefixCachedBlock* cached_block, std::vector<std::vector<int>>& req_block_ids);
+                                 PrefixCachedBlock* cached_block, std::vector<int>& req_block_ids);
 
   // Merge two cached blocks.
   Status MergeSwapinCachedBlocks(PrefixCachedRequest* cached_request, size_t block_index,
                                  PrefixCachedBlock* dst_cached_block, PrefixCachedBlock* src_cached_block,
-                                 std::vector<std::vector<int>>& req_block_ids);
+                                 std::vector<int>& req_block_ids);
 
   // Update the internal state and ref count of specific request.
   Status UpdateCachedRequestState(int64_t req_id, RequestState req_state);

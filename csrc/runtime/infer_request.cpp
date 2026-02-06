@@ -49,16 +49,12 @@ InferRequest::~InferRequest() { KLLM_LOG_DEBUG << "req " << req_id << " destroye
 std::string InferRequest::PrintKVBlockIds(bool print_details) const {
   std::ostringstream ss;
   ss << ", kv_cache_blocks_size:" << kv_cache_blocks.size() << ", kv_cache_blocks: {";
-  for (size_t i = 0; i < kv_cache_blocks.size(); i++) {
-    const auto &blocks = kv_cache_blocks[i];
-    ss << "," << i << "=size(" << kv_cache_blocks[i].size() << ")";
-    if (print_details) {
-      ss << "{ ";
-      for (auto blk_id : blocks) {
-        ss << blk_id << ", ";
-      }
-      ss << "}, ";
+  if (print_details) {
+    ss << "{ ";
+    for (auto blk_id : kv_cache_blocks) {
+      ss << blk_id << ", ";
     }
+    ss << "}, ";
   }
   ss << "}";
   return ss.str();

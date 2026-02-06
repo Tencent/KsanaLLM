@@ -367,13 +367,13 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
     std::lock_guard<std::recursive_mutex> guard(g_faked_state.mux_);
     int kv_cache_token_num = req->output_tokens.size();
     // Collect kv cache content from device 0
-    CollectKvCacheContentFromDevice(0, req->kv_cache_blocks[0], kv_cache_token_num, kv_cache_contents);
+    CollectKvCacheContentFromDevice(0, req->kv_cache_blocks, kv_cache_token_num, kv_cache_contents);
 
     // Check all devices have some contents
     if (device_num_ > 1) {
       for (int d_i = 1; d_i < device_num_; d_i++) {
         std::vector<int> temp_contents;
-        CollectKvCacheContentFromDevice(d_i, req->kv_cache_blocks[d_i], kv_cache_token_num, temp_contents);
+        CollectKvCacheContentFromDevice(d_i, req->kv_cache_blocks, kv_cache_token_num, temp_contents);
         // Check results
         for (int i = 0; i < kv_cache_token_num; i++) {
           KLLM_CHECK_WITH_INFO(
@@ -391,7 +391,7 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
     int block_offset = offset / block_token_num_;
     int offset_in_block = offset % block_token_num_;
     for (int d_i = 0; d_i < device_num_; d_i++) {
-      std::vector<int>& kv_cache_blocks = req->kv_cache_blocks[d_i];
+      std::vector<int>& kv_cache_blocks = req->kv_cache_blocks;
       KLLM_CHECK_WITH_INFO(
           kv_cache_blocks.size() > (size_t)block_offset,
           FormatStr("Block not exist. Req id %d, block offset=%d, device_idx=%d, kv_cache_blocks.size()=%d.",
@@ -557,7 +557,7 @@ inline std::vector<std::shared_ptr<InferRequest>> InitFakeRequest(
   for (size_t i = 0; i < req->output_group.size(); i++) {
     std::shared_ptr<InferRequest> infer_req = std::make_shared<InferRequest>(req, i);
     infer_req->sampling_config.stop_token_ids.push_back(GetFakeEndId());
-    infer_req->kv_cache_blocks.resize(tp_num);
+    infer_req->kv_cache_blocks.clear();
     infer_req->block_token_num = block_num;
 
     KLLM_LOG_DEBUG << "req_id=" << infer_req->req_id << ", input_tokens.size()=" << infer_req->input_tokens.size()
@@ -616,7 +616,7 @@ class BatchSchedulerEnvironmentSimulator {
             if (req->forwarding_tokens[i] != kv_contents[i]) {
               int block_offset = i / block_allocator_group_->block_token_num_;
               int offset_in_block = i % block_allocator_group_->block_token_num_;
-              auto& block_list = req->kv_cache_blocks[0];
+              auto& block_list = req->kv_cache_blocks;
               int block_idx = block_list[block_offset];
               ss << "kv_cache_not_equal token idx:" << i << ": tokens(" << req->output_tokens[i] << "), fwd("
                  << req->forwarding_tokens[i] << ") vs cache(" << kv_contents[i] << "), block_offset:" << block_offset
