@@ -336,8 +336,8 @@ TEST_F(KernelWrapperTest, RunTrtFusedAllReduceResidualNorm) {
 
   // Allocate device tensors for rank 0
   CUDA_CHECK(cudaSetDevice(0));
-  half *d_input0 = nullptr, *d_residual_in0 = nullptr, *d_residual_out0 = nullptr,
-    *d_norm_out0 = nullptr, *d_gamma0 = nullptr;
+  half *d_input0 = nullptr, *d_residual_in0 = nullptr, *d_residual_out0 = nullptr, *d_norm_out0 = nullptr,
+       *d_gamma0 = nullptr;
   CUDA_CHECK(cudaMalloc(&d_input0, num_elements * sizeof(half)));
   CUDA_CHECK(cudaMalloc(&d_residual_in0, num_elements * sizeof(half)));
   CUDA_CHECK(cudaMalloc(&d_residual_out0, num_elements * sizeof(half)));
@@ -346,8 +346,8 @@ TEST_F(KernelWrapperTest, RunTrtFusedAllReduceResidualNorm) {
 
   // Allocate device tensors for rank 1
   CUDA_CHECK(cudaSetDevice(1));
-  half *d_input1 = nullptr, *d_residual_in1 = nullptr, *d_residual_out1 = nullptr,
-    *d_norm_out1 = nullptr, *d_gamma1 = nullptr;
+  half *d_input1 = nullptr, *d_residual_in1 = nullptr, *d_residual_out1 = nullptr, *d_norm_out1 = nullptr,
+       *d_gamma1 = nullptr;
   CUDA_CHECK(cudaMalloc(&d_input1, num_elements * sizeof(half)));
   CUDA_CHECK(cudaMalloc(&d_residual_in1, num_elements * sizeof(half)));
   CUDA_CHECK(cudaMalloc(&d_residual_out1, num_elements * sizeof(half)));
@@ -380,15 +380,12 @@ TEST_F(KernelWrapperTest, RunTrtFusedAllReduceResidualNorm) {
 
   // H2D for both ranks
   CUDA_CHECK(cudaSetDevice(0));
-  CUDA_CHECK(cudaMemcpyAsync(d_input0, h_input0.data(), num_elements * sizeof(half),
-                             cudaMemcpyHostToDevice, stream0));
-  CUDA_CHECK(cudaMemcpyAsync(d_residual_in0, h_residual0.data(), num_elements * sizeof(half),
-                             cudaMemcpyHostToDevice, stream0));
-  CUDA_CHECK(cudaMemcpyAsync(d_gamma0, h_gamma.data(), hidden_dim * sizeof(half), cudaMemcpyHostToDevice,
+  CUDA_CHECK(cudaMemcpyAsync(d_input0, h_input0.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice, stream0));
+  CUDA_CHECK(cudaMemcpyAsync(d_residual_in0, h_residual0.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice,
                              stream0));
+  CUDA_CHECK(cudaMemcpyAsync(d_gamma0, h_gamma.data(), hidden_dim * sizeof(half), cudaMemcpyHostToDevice, stream0));
   CUDA_CHECK(cudaSetDevice(1));
-  CUDA_CHECK(cudaMemcpyAsync(d_input1, h_input1.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice,
-                            stream1));
+  CUDA_CHECK(cudaMemcpyAsync(d_input1, h_input1.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice, stream1));
   CUDA_CHECK(cudaMemcpyAsync(d_residual_in1, h_residual1.data(), num_elements * sizeof(half), cudaMemcpyHostToDevice,
                              stream1));
   CUDA_CHECK(cudaMemcpyAsync(d_gamma1, h_gamma.data(), hidden_dim * sizeof(half), cudaMemcpyHostToDevice, stream1));
@@ -397,11 +394,11 @@ TEST_F(KernelWrapperTest, RunTrtFusedAllReduceResidualNorm) {
 
   // Launch on both ranks
   CUDA_CHECK(cudaSetDevice(0));
-  RunTrtFusedAllReduceResidualNorm<half>(d_input0, /*rank=*/0, token_num, hidden_dim, workspace_d_ptrs,
-                                          d_gamma0, rms_eps, d_residual_in0, d_residual_out0, d_norm_out0, stream0);
+  RunTrtFusedAllReduceResidualNorm<half>(d_input0, /*rank=*/0, token_num, hidden_dim, workspace_d_ptrs, d_gamma0,
+                                         rms_eps, d_residual_in0, d_residual_out0, d_norm_out0, stream0);
   CUDA_CHECK(cudaSetDevice(1));
-  RunTrtFusedAllReduceResidualNorm<half>(d_input1, /*rank=*/1, token_num, hidden_dim, workspace_d_ptrs,
-                                          d_gamma1, rms_eps, d_residual_in1, d_residual_out1, d_norm_out1, stream1);
+  RunTrtFusedAllReduceResidualNorm<half>(d_input1, /*rank=*/1, token_num, hidden_dim, workspace_d_ptrs, d_gamma1,
+                                         rms_eps, d_residual_in1, d_residual_out1, d_norm_out1, stream1);
 
   CUDA_CHECK(cudaStreamSynchronize(stream0));
   CUDA_CHECK(cudaStreamSynchronize(stream1));
@@ -411,8 +408,8 @@ TEST_F(KernelWrapperTest, RunTrtFusedAllReduceResidualNorm) {
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaMemcpyAsync(h_residual_out0.data(), d_residual_out0, num_elements * sizeof(half),
                              cudaMemcpyDeviceToHost, stream0));
-  CUDA_CHECK(cudaMemcpyAsync(h_norm_out0.data(), d_norm_out0, num_elements * sizeof(half),
-                             cudaMemcpyDeviceToHost, stream0));
+  CUDA_CHECK(
+      cudaMemcpyAsync(h_norm_out0.data(), d_norm_out0, num_elements * sizeof(half), cudaMemcpyDeviceToHost, stream0));
   CUDA_CHECK(cudaStreamSynchronize(stream0));
   for (size_t i = 0; i < num_elements; ++i) {
     float v0 = __half2float(h_residual_out0[i]);
@@ -628,13 +625,14 @@ TEST_F(KernelWrapperTest, InvokeFusedMoeTest) {
       // 手动组织 MOE 推理流程，插入对应的监控统计
       KLLM_LOG_INFO << fmt::format("Random data expert hit rate: {}",
                                    (static_cast<float>(hit_expert) / (num_tokens * topk)));
+      const float score_threshold = 0.f;
       {
         CudaEventTimer total_timer("InvokeFusedMoe Total", stream);
         {
           CudaEventTimer group_topk_timer("InvokeGroupedTopk", stream);
           InvokeGroupedTopk<half>(gating_output, topk_weights_ptr, topk_ids_ptr, num_tokens, num_experts, topk, true,
-                                  num_expert_group, topk_group, "sigmoid", e_bias, routed_scaling_factor, device,
-                                  stream);
+                                  num_expert_group, topk_group, "sigmoid", e_bias, routed_scaling_factor,
+                                  score_threshold, device, stream);
           std::swap(topk_ids_ptr, fake_topk_ids_ptr);
         }
         torch::Tensor sorted_ids, expert_ids, num_tokens_post_pad;

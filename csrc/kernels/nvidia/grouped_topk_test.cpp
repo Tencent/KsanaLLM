@@ -117,8 +117,10 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     }
 
     // Call the function under test
+    const float score_threshold = 0.f;
     InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk, renormalize,
-                         num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, rank, stream);
+                         num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, score_threshold,
+                         rank, stream);
 
     // Synchronize stream to ensure operation completion
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -194,7 +196,8 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     constexpr size_t test_times = 50;
     auto cuda_run = [&]() {
       InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk, renormalize,
-                           num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, rank, stream);
+                           num_expert_group, topk_group, scoring_func, e_bias, routed_scaling_factor, score_threshold,
+                           rank, stream);
     };
     float time_elapsed_ms = MeasureCudaExecutionTime(cuda_run, stream, warmup_times, test_times);
     KLLM_LOG_INFO << "InvokeGroupedTopk time elapsed: " << time_elapsed_ms << " ms";
@@ -234,11 +237,12 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     void* topk_ids_ptr = AllocateDeviceMemory(tokens_num * topk * sizeof(int32_t));
 
     // Test our basic softmax + topk implementation
+    const float score_threshold = 0.f;
     InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk,
                          false,  // renormalize = false
                          num_expert_group, topk_group, "softmax",
                          nullptr,  // e_bias = nullptr
-                         routed_scaling_factor, rank, stream);
+                         routed_scaling_factor, score_threshold, rank, stream);
 
     // Synchronize stream
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -271,7 +275,8 @@ class InvokeGroupedTopkTestSuit : public testing::Test {
     constexpr size_t test_times = 100;
     auto cuda_run = [&]() {
       InvokeGroupedTopk<T>(d_gating_output, topk_weights_ptr, topk_ids_ptr, tokens_num, num_experts, topk, false,
-                           num_expert_group, topk_group, "softmax", nullptr, routed_scaling_factor, rank, stream);
+                           num_expert_group, topk_group, "softmax", nullptr, routed_scaling_factor, score_threshold,
+                           rank, stream);
     };
     float time_elapsed_ms = MeasureCudaExecutionTime(cuda_run, stream, warmup_times, test_times);
     KLLM_LOG_INFO << "BasicSoftmaxTopk time elapsed: " << time_elapsed_ms << " ms";

@@ -61,10 +61,13 @@ void InvokeMoeCutlassGemm(void const* input_activations, void* gating_output, vo
                           bool is_fp8 = false, void const* scale1 = nullptr, void const* scale2 = nullptr,
                           void const* scale3 = nullptr, bool apply_weight = false);
 
+// @param score_threshold  专家舍弃阈值，用于控制 topk weight 的专家筛选。
+//                         仅对 DeepSeek 类模型的 grouped topk 生效，
+//                         目前只能在 cutlass_moe_layer 中使用。
 template <typename T>
 void InvokeGroupedTopk(void* gating_output, void* topk_weights_ptr, void* topk_ids_ptr, int num_rows, int num_experts,
                        int topk, bool renormalize, int num_expert_group, int topk_group, std::string scoring_func,
-                       void* e_bias, float routed_scaling_factor, int rank, cudaStream_t stream);
+                       void* e_bias, float routed_scaling_factor, float score_threshold, int rank, cudaStream_t stream);
 
 template <typename T, bool UseExpertParallel>
 void InvokeFusedMoe(void* hidden_states, void* w1, void* w2, int topk, DataType weight_dtype, DataType compute_dtype,

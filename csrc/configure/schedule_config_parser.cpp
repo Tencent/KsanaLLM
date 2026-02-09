@@ -408,6 +408,10 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
     KLLM_LOG_INFO << "flash_attn_impl: " << choice_str;
   }
 
+  // Read MOE topk score threshold
+  runtime_config_.moe_topk_score_threshold =
+      yaml_reader.GetScalar<float>(yaml_reader.GetRootNode(), "setting.global.moe_topk_score_threshold", 0.0f);
+
   InitConnectorConfig(yaml_reader);
   // TODO(zhongzhicao): Support PD + prefix cache + split fuse.
   if (connector_config_.group_role != GroupRole::NONE && cache_manager_config_.enable_prefix_caching &&

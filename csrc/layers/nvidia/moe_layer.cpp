@@ -103,11 +103,15 @@ Status MoeLayer::InitT(const std::vector<std::any>& parameters, const RuntimeCon
 
   // Initialize GroupedTopkLayer
   grouped_topk_layer_ = std::make_shared<GroupedTopkLayer>();
-  std::vector<std::any> grouped_topk_params = {
-      static_cast<int>(expert_topk_),        norm_topk_prob_, static_cast<int>(num_expert_group_),
-      static_cast<int>(expert_groups_topk_), scoring_func_,   routed_scaling_factor_,
-      use_e_score_correction_bias_};
-  grouped_topk_layer_->Init(grouped_topk_params, runtime_config, context, rank);
+  GroupedTopkLayerParameters grouped_topk_params{.topk = expert_topk_,
+                                                 .renormalize = norm_topk_prob_,
+                                                 .num_expert_group = num_expert_group_,
+                                                 .topk_group = expert_groups_topk_,
+                                                 .scoring_func = scoring_func_,
+                                                 .routed_scaling_factor = routed_scaling_factor_,
+                                                 .use_e_score_correction_bias = use_e_score_correction_bias_,
+                                                 .score_threshold = 0.f};
+  grouped_topk_layer_->Init({grouped_topk_params}, runtime_config, context, rank);
 
   // EPLB data dump configuration from runtime_config
   enable_dump_eplb_data_ = runtime_config.enable_dump_eplb_data;

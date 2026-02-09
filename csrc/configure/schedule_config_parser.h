@@ -361,6 +361,9 @@ struct RuntimeConfig {
 
   bool enable_o_proj_out_of_dp = false;  // Whether to enable out-of-data-parallelism for o_proj in attention.
 
+  // MOE topk score threshold, tokens with score below this threshold will be filtered
+  float moe_topk_score_threshold = 0.0f;
+
   bool is_profile_mode = false;  // Only used for profiling performance
 };
 

@@ -81,11 +81,17 @@ Status CutlassMoeLayer::InitT(const std::vector<std::any>& parameters, const Run
 
   // 初始化 GroupedTopkLayer
   grouped_topk_layer_ = std::make_shared<GroupedTopkLayer>();
-  std::vector<std::any> grouped_topk_params = {
-      static_cast<int>(expert_topk_),        norm_topk_prob_, static_cast<int>(num_expert_group_),
-      static_cast<int>(expert_groups_topk_), scoring_func_,   routed_scaling_factor_,
-      use_e_score_correction_bias_};
-  grouped_topk_layer_->Init(grouped_topk_params, runtime_config, context, rank);
+  // 根据配置文件 moe_topk_score_threshold 设置 score 阈值
+  float score_threshold = runtime_config.moe_topk_score_threshold;
+  GroupedTopkLayerParameters grouped_topk_params{.topk = expert_topk_,
+                                                 .renormalize = norm_topk_prob_,
+                                                 .num_expert_group = num_expert_group_,
+                                                 .topk_group = expert_groups_topk_,
+                                                 .scoring_func = scoring_func_,
+                                                 .routed_scaling_factor = routed_scaling_factor_,
+                                                 .use_e_score_correction_bias = use_e_score_correction_bias_,
+                                                 .score_threshold = score_threshold};
+  grouped_topk_layer_->Init({grouped_topk_params}, runtime_config, context, rank);
 
   // 创建cutlass moe算子
   cutlass_moe_wrapper_ = std::make_shared<llm_kernels::nvidia::CutlassMoeWrapper>(

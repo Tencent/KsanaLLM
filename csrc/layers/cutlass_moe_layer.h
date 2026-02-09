@@ -1,6 +1,7 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 ==============================================================================*/
 #pragma once
+
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/moe/cutlass_moe/cutlass_moe_wrapper.h"
 #  include "csrc/kernels/nvidia/moe/expert_map/expert_map.h"

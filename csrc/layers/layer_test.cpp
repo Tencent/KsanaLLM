@@ -1351,10 +1351,16 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
   GroupedTopkLayer grouped_topk_layer;
 
   // 测试初始化
-  std::vector<std::any> parameters = {topk,         renormalize,           num_expert_group,           topk_group,
-                                      scoring_func, routed_scaling_factor, use_e_score_correction_bias};
+  GroupedTopkLayerParameters params{.topk = topk,
+                                    .renormalize = renormalize,
+                                    .num_expert_group = num_expert_group,
+                                    .topk_group = topk_group,
+                                    .scoring_func = scoring_func,
+                                    .routed_scaling_factor = routed_scaling_factor,
+                                    .use_e_score_correction_bias = use_e_score_correction_bias,
+                                    .score_threshold = 0.f};
 
-  EXPECT_TRUE(grouped_topk_layer.Init(parameters, runtime_config, context_, kDeviceRank).OK());
+  EXPECT_TRUE(grouped_topk_layer.Init({params}, runtime_config, context_, kDeviceRank).OK());
 
   // 准备输入张量 - gating_output
   Tensor gating_output;
@@ -1442,12 +1448,16 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
 
   // 测试带 e_bias 的情况
   GroupedTopkLayer grouped_topk_layer_with_bias;
-  std::vector<std::any> parameters_with_bias = {
-      topk, renormalize, num_expert_group, topk_group, scoring_func, routed_scaling_factor,
-      true  // use_e_score_correction_bias = true
-  };
+  GroupedTopkLayerParameters params_with_bias{.topk = topk,
+                                              .renormalize = renormalize,
+                                              .num_expert_group = num_expert_group,
+                                              .topk_group = topk_group,
+                                              .scoring_func = scoring_func,
+                                              .routed_scaling_factor = routed_scaling_factor,
+                                              .use_e_score_correction_bias = true,
+                                              .score_threshold = 0.f};
 
-  EXPECT_TRUE(grouped_topk_layer_with_bias.Init(parameters_with_bias, runtime_config, context_, kDeviceRank).OK());
+  EXPECT_TRUE(grouped_topk_layer_with_bias.Init({params_with_bias}, runtime_config, context_, kDeviceRank).OK());
 
   // 准备 e_bias 张量
   Tensor e_bias(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)});
@@ -1469,13 +1479,16 @@ TEST_F(LayerTest, GroupedTopkLayerTest) {
 
   // 测试profile模式下输出固定的专家
   GroupedTopkLayer grouped_topk_layer_profile_mode;
-  std::vector<std::any> parameters_with_fixed_experts = {
-      topk, renormalize, num_expert_group, topk_group, scoring_func, routed_scaling_factor,
-      true  // use_e_score_correction_bias = true
-  };
+  GroupedTopkLayerParameters params_profile{.topk = topk,
+                                            .renormalize = renormalize,
+                                            .num_expert_group = num_expert_group,
+                                            .topk_group = topk_group,
+                                            .scoring_func = scoring_func,
+                                            .routed_scaling_factor = routed_scaling_factor,
+                                            .use_e_score_correction_bias = true,
+                                            .score_threshold = 0.f};
   runtime_config.is_profile_mode = true;
-  EXPECT_TRUE(
-      grouped_topk_layer_profile_mode.Init(parameters_with_fixed_experts, runtime_config, context_, kDeviceRank).OK());
+  EXPECT_TRUE(grouped_topk_layer_profile_mode.Init({params_profile}, runtime_config, context_, kDeviceRank).OK());
   EXPECT_TRUE(grouped_topk_layer_profile_mode.Forward(input_tensors, output_tensors).OK());
   Memcpy(ids_host.data(), topk_ids.GetPtr<void>(), topk_ids.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST);
 
@@ -1884,11 +1897,15 @@ TEST_F(LayerTest, MoeLayerTest) {
   torch::Tensor torch_output = torch::zeros_like(hidden_states);
   {
     GroupedTopkLayer grouped_topk_layer;
-    std::vector<std::any> parameters = {
-        static_cast<int>(expert_topk),        norm_topk_prob, static_cast<int>(num_expert_group),
-        static_cast<int>(expert_groups_topk), scoring_func,   routed_scaling_factor,
-        use_e_score_correction_bias};
-    EXPECT_TRUE(grouped_topk_layer.Init(parameters, runtime_config, context_, kDeviceRank).OK());
+    GroupedTopkLayerParameters params{.topk = expert_topk,
+                                      .renormalize = norm_topk_prob,
+                                      .num_expert_group = num_expert_group,
+                                      .topk_group = expert_groups_topk,
+                                      .scoring_func = scoring_func,
+                                      .routed_scaling_factor = routed_scaling_factor,
+                                      .use_e_score_correction_bias = use_e_score_correction_bias,
+                                      .score_threshold = 0.f};
+    EXPECT_TRUE(grouped_topk_layer.Init({params}, runtime_config, context_, kDeviceRank).OK());
     torch::Tensor topk_ids =
         torch::zeros({static_cast<int64_t>(num_tokens), static_cast<int64_t>(expert_topk)}, int32_option);
     torch::Tensor topk_weights =
