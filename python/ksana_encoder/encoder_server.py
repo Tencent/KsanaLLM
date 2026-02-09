@@ -7,21 +7,14 @@
 调用插件进行编码处理，并返回编码结果。支持零拷贝传输以提高性能。
 """
 
-import os
-import sys
 import time
 import zmq
 from codetiming import Timer
 
-# 将父目录添加到系统路径，以便导入相关模块
-current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.abspath(os.path.join(current_dir, os.pardir))
-sys.path.insert(0, parent_dir)
-
 from ksana_llm.arg_utils import EngineArgs
 from ksana_llm.ksana_plugin import KsanaPlugin
+from ksana_encoder.zmq_zero_copy import recv_zero_copy, send_zero_copy
 from utilize.logger import get_logger
-from zmq_zero_copy import recv_zero_copy, send_zero_copy
 
 logger = get_logger("ksana_encoder")
 

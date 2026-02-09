@@ -9,14 +9,16 @@ import sys
 sys.path.append(os.path.abspath("./lib"))
 
 try:
-    from ksana_llm import openaiapi, utilize, libtorch_serving
+    from ksana_llm import openaiapi, utilize, libtorch_serving, ksana_encoder
     sys.modules['openaiapi'] = openaiapi
     sys.modules['utilize'] = utilize
     sys.modules['libtorch_serving'] = libtorch_serving
+    sys.modules['ksana_encoder'] = ksana_encoder
 except ImportError:
     try:
         import openaiapi
         import utilize
+        import ksana_encoder
     except ImportError:
         print(f"Warning: Failed to import optional modules, please check")
 
