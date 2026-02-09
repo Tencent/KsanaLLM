@@ -15,7 +15,6 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
       tensor_parallel_size_(creation_context.runtime_config.parallel_basic_config.tensor_parallel_size),
       mla_buffers_(mla_buffers) {
   if (creation_context.runtime_config.enable_o_proj_out_of_dp) {
-    // TODO(rockcao): support `o_proj_out_of_dp_` again
     o_proj_out_of_dp_ = true;
     KLLM_LOG_DEBUG << "Enable o_proj_out_of_dp";
   }
@@ -25,6 +24,7 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
   // DSA is not always beneficial. Adaptive fallback to MHA for context tokens
   // when input length < context_dsa_threshold_
   // Without data parallelism, DSA is slower, so a higher threshold (128000 vs 20480) is used
+  // The threshold can be adjusted by setting env CONTEXT_DSA_THRESHOLD (aimed at debugging)
   context_dsa_threshold_ = GetEnvAsPositiveInt(
       "CONTEXT_DSA_THRESHOLD",
       creation_context.runtime_config.parallel_basic_config.attn_data_parallel_size == tensor_parallel_size_ ? 20480

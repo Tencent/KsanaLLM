@@ -18,4 +18,6 @@ Status FlashSparseMlaAttentionLayer::Forward(const std::vector<Tensor>& input_te
   KLLM_THROW("FlashSparseMlaAttentionLayer not implement in Ascend.");
 }
 
+size_t FlashSparseMlaAttentionLayer::GetWorkspaceSize() { return 0; }
+
 }  // namespace ksana_llm

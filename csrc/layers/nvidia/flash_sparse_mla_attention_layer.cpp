@@ -5,17 +5,38 @@
 #include "layers/flash_sparse_mla_attention_layer.h"
 
 #include "csrc/kernels/nvidia/concat/concat.h"
-#include "csrc/kernels/nvidia/flash_mla/flash_sparse_mla.h"
+#include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
 #include "device/nvidia/cuda_utils.h"
 #include "kernels/nvidia/kernel_wrapper.h"
 #include "utils/logger.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
 
 Status FlashSparseMlaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                                           std::shared_ptr<Context> context, int rank) {
+  max_token_num_ = runtime_config.max_step_token_num;
   return AttentionLayer::Init(parameters, runtime_config, context, rank);
+}
+
+size_t FlashSparseMlaAttentionLayer::GetWorkspaceSize() {
+  constexpr int kMinNumHeads = 64;  // flashmla only supports num_heads >= 64
+  const size_t num_sms = llm_kernels::utils::GetSMCount();
+  const size_t workspace_size = (/*lse*/ max_token_num_ * kMinNumHeads + /*lse_accum*/ num_sms * kMinNumHeads +
+                                 /*o_accum*/ num_sms * kMinNumHeads * kv_lora_rank_) *
+                                sizeof(float);
+  // Allocate additional memory when head expansion is required
+  // `seqlen > context_dsa_threshold` goes sparse
+  if (const size_t context_dsa_threshold = GetEnvAsPositiveInt("CONTEXT_DSA_THRESHOLD", max_token_num_);
+      num_heads_ < kMinNumHeads && max_token_num_ > context_dsa_threshold) {
+    // [expanded_q][expanded_out][workspace]
+    const size_t expanded_q_size =
+        max_token_num_ * kMinNumHeads * (kv_lora_rank_ + qk_rope_head_dim_) * GetTypeSize(inter_data_type_);
+    const size_t expanded_out_size = max_token_num_ * kMinNumHeads * kv_lora_rank_ * GetTypeSize(inter_data_type_);
+    return expanded_q_size + expanded_out_size + workspace_size;
+  }
+  return workspace_size;
 }
 
 Status FlashSparseMlaAttentionLayer::Forward(const std::vector<Tensor>& input_tensors,
@@ -28,8 +49,6 @@ Status FlashSparseMlaAttentionLayer::Forward(const std::vector<Tensor>& input_te
       KLLM_THROW(fmt::format("{}: Unsupported KVCacheDtype type: {}.", __PRETTY_FUNCTION__, kv_cache_dtype)); \
   }
   switch (inter_data_type_) {
-    case DataType::TYPE_FP16:
-      DISPATCH_FLASH_SPARSE_MLA_BY_KVTYPE(float16, kv_cache_dtype_, ForwardT, input_tensors, output_tensors);
     case DataType::TYPE_BF16:
       DISPATCH_FLASH_SPARSE_MLA_BY_KVTYPE(bfloat16, kv_cache_dtype_, ForwardT, input_tensors, output_tensors);
     default:
@@ -72,7 +91,6 @@ Status FlashSparseMlaAttentionLayer::ForwardT(const std::vector<Tensor>& input_t
       reinterpret_cast<CACHE_T*>(layer_kv_cache_ptr_tensor.GetPtr<void*>()[1 + this->layer_index_ * 2]);
   const int max_num_blocks_per_seq = block_table_tensor.shape[1];
   const int64_t num_blocks = *(layer_kv_cache_ptr_tensor.GetPtr<int64_t>());
-  const int num_sm_parts = tile_scheduler_metadata_tensor.shape[0];
   const int topk = indices_tensor.shape[1];
 
   auto stream = this->context_->device->GetPrimaryComputeStream().Get();
@@ -101,16 +119,36 @@ Status FlashSparseMlaAttentionLayer::ForwardT(const std::vector<Tensor>& input_t
       indices_ptr, block_table_ptr, seqlens_without_prefix_ptr, token_num, topk, batch_size, max_num_blocks_per_seq,
       this->block_token_num_, stream));
 
+  SCALAR_T* expanded_q_ptr = reinterpret_cast<SCALAR_T*>(q_ptr);
+  SCALAR_T* expanded_out_ptr = out_ptr;
+  void* workspace_ptr = workspace_buffer_->GetPtr<void>();
+  const int head_size_q = this->kv_lora_rank_ + this->qk_rope_head_dim_;
+  constexpr int kMinNumHeads = 64;  // flashmla only supports num_heads >= 64
+  if (this->num_heads_ < kMinNumHeads) {
+    // Expand q_ptr to expanded_q_ptr
+    const size_t dst_pitch = kMinNumHeads * head_size_q * sizeof(SCALAR_T);
+    const size_t src_pitch = this->num_heads_ * head_size_q * sizeof(SCALAR_T);
+    expanded_q_ptr = reinterpret_cast<SCALAR_T*>(workspace_ptr);
+    Memcpy2DAsync(expanded_q_ptr, dst_pitch, q_ptr, src_pitch, src_pitch, token_num, MEMCPY_DEVICE_TO_DEVICE,
+                  this->context_->device->GetPrimaryComputeStream());
+    workspace_ptr += token_num * dst_pitch;
+    expanded_out_ptr = reinterpret_cast<SCALAR_T*>(workspace_ptr);
+    workspace_ptr += token_num * src_pitch;
+  }
   // Invoke sparse mla kernel to compute the output [token_num, num_heads_q, kv_lora_rank]
-  float* const workspace_ptr = workspace_buffer_->GetPtr<float>();
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(
-      reinterpret_cast<SCALAR_T*>(q_ptr), kcache_ptr, /*batch_size*/ 1, /*seqlen_q_ori*/ token_num, this->num_heads_,
-      /*num_heads_k*/ 1, this->kv_lora_rank_ + this->qk_rope_head_dim_, this->kv_lora_rank_,
-      /*k_batch_stride*/ this->block_size_ / this->layer_num_, max_num_blocks_per_seq, num_blocks,
-      this->block_token_num_, num_sm_parts, /*seqlens_k_ptr*/ nullptr, /*unused*/ block_table_ptr, this->attn_scale_,
-      this->is_causal_, tile_scheduler_metadata_ptr, num_splits_ptr,
-      /*is_fp8*/ KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8DsMla, indices_ptr, topk, stream, workspace_ptr,
-      out_ptr));
+      reinterpret_cast<SCALAR_T*>(expanded_q_ptr), kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
+      /*sched_meta_initialized*/ this->layer_index_ != 0,
+      /*batch_size*/ 1, token_num, std::max(this->num_heads_, kMinNumHeads), head_size_q, num_blocks,
+      this->block_token_num_, /*num_heads_k*/ 1, /*kcache_batch_stride*/ this->block_size_ / this->layer_num_, topk,
+      this->kv_lora_rank_, this->attn_scale_, stream, reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr));
+  if (this->num_heads_ < kMinNumHeads) {
+    const size_t dst_pitch = this->num_heads_ * this->kv_lora_rank_ * sizeof(SCALAR_T);
+    const size_t src_pitch = kMinNumHeads * this->kv_lora_rank_ * sizeof(SCALAR_T);
+    // Squeeze expanded_out_ptr to out_ptr
+    Memcpy2DAsync(out_ptr, dst_pitch, expanded_out_ptr, src_pitch, dst_pitch, token_num, MEMCPY_DEVICE_TO_DEVICE,
+                  this->context_->device->GetPrimaryComputeStream());
+  }
 
   return Status();
 }

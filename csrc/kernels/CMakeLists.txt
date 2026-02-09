@@ -26,6 +26,7 @@ if(WITH_CUDA)
     llm_kernels_nvidia_kernel_mixture_of_experts llm_kernels_nvidia_kernel_moe_utils
     llm_kernels_nvidia_kernel_blockwise_gemm llm_kernels_nvidia_utils
     llm_kernels_nvidia_kernel_flash_mla llm_kernels_nvidia_kernel_expand
+    llm_kernels_nvidia_kernel_flash_sparse_mla
     llm_kernels_nvidia_kernel_grouped_topk llm_kernels_nvidia_kernel_machete
     llm_kernels_nvidia_kernel_moe_wna16 llm_kernels_nvidia_kernel_dequant
     llm_kernels_nvidia_kernel_marlin_moe llm_kernels_nvidia_kernel_trt_all_reduce

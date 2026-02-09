@@ -299,7 +299,6 @@ class ModelInput {
   void PrepareFlashRotary(input_info& input);
   void PrepareFlexibleCache(input_info& input);
   void PrepareCuSeqLen(input_info& input, bool is_paged);
-  void PreparePagedScheduleMeta(input_info& input);
 };
 
 }  // namespace ksana_llm

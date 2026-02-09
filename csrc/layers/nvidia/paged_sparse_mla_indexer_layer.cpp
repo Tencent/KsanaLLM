@@ -266,10 +266,6 @@ template <typename SCALAR_T>
 static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, PagedQuantWorkspace& workspace, int rank,
                                int n_heads, int head_dim, int block_size, int block_size_per_layer, int layer_index,
                                int max_seq_len) {
-  auto deepseek_deepgemm_wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
-
-  KLLM_LOG_DEBUG << "Using DeepGEMM Fp8PagedMqaLogits for paged attention";
-
   // Prepare context_lens tensor
   auto context_lens_torch =
       torch::from_blob(const_cast<void*>(input_data.input_length_tensor.template GetPtr<void>()),
@@ -316,6 +312,14 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
       {static_cast<int64_t>(input_data.total_tokens), static_cast<int64_t>(workspace.aligned_max_seq_len)},
       torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, rank));
 
+  auto deepseek_deepgemm_wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
+
+  // Initialize schedule_meta only on the first call
+  if (layer_index == 0) {
+    deepseek_deepgemm_wrapper->PagedMqaLogitsMetadata(context_lens_torch, schedule_meta_torch, input_data.batch_size,
+                                                      block_size);
+  }
+
   // Call DeepGEMM MQA
   deepseek_deepgemm_wrapper->Fp8PagedMqaLogits(q_torch, fused_kv_cache_torch, weights_torch, context_lens_torch,
                                                block_table_torch, schedule_meta_torch, logits_torch, max_seq_len,
@@ -326,7 +330,7 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
 
 template <typename SCALAR_T>
 static Status SelectTopK(const PagedMlaInputData<SCALAR_T>& input_data, const PagedQuantWorkspace& workspace,
-                         Tensor& topk_indices, int index_topk, int max_seq_len) {
+                         Tensor& topk_indices) {
   KLLM_CHECK_WITH_INFO(input_data.cur_seq_len_start_tensor != nullptr && input_data.cur_seq_len_end_tensor != nullptr,
                        "cur_seq_len tensors are required for TopK selection");
 
@@ -340,9 +344,6 @@ static Status SelectTopK(const PagedMlaInputData<SCALAR_T>& input_data, const Pa
       static_cast<int64_t>(1),                                          // topk
       input_data.stream));                                              // stream
 
-  KLLM_LOG_DEBUG << fmt::format("TopK selection completed for total_tokens={}, topk={}, max_seq_len={}",
-                                input_data.total_tokens, index_topk, max_seq_len);
-
   return Status();
 }
 
@@ -352,8 +353,6 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const std::vector<Tensor>& input_ten
   // Step 1: Parse input tensors
   PagedMlaInputData<SCALAR_T> input_data = ParseInputTensors<SCALAR_T>(input_tensors, context_, rank_);
   Tensor& topk_indices = output_tensors[0];
-
-  KLLM_LOG_DEBUG << fmt::format("PagedSparseMlaIndexerLayer Forward: total_tokens={}", input_data.total_tokens);
 
   // Get data pointers
   SCALAR_T* q_ptr = input_data.q_tensor.template GetPtr<SCALAR_T>();
@@ -386,7 +385,7 @@ Status PagedSparseMlaIndexerLayer::ForwardT(const std::vector<Tensor>& input_ten
                              layer_index_, max_seq_len_);
 
   // Step 8: TopK selection
-  SelectTopK<SCALAR_T>(input_data, workspace, topk_indices, index_topk_, max_seq_len_);
+  SelectTopK<SCALAR_T>(input_data, workspace, topk_indices);
 
   return Status();
 }
