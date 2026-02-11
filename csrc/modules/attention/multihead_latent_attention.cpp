@@ -361,6 +361,9 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
 
       skip_tokens += current_tokens;
     }
+    for (auto& page_input : forwarding_context.GetModelInput()->page_inputs) {
+      page_input.tile_scheduler_metadata.shape[2] = 1;  // mark meta as intialized
+    }
   }
 
   if (dp_absorb_tokens > 0) {

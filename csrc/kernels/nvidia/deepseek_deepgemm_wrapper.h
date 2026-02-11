@@ -12,6 +12,9 @@
 namespace ksana_llm {
 namespace nvidia {
 
+// fp8_paged_mqa_logits kernel only supports q_seq_len <= 2
+constexpr int kDeepGemmMaxQSeqLen = 2;
+
 class DeepSeekDeepGEMMWrapper {
  public:
   static DeepSeekDeepGEMMWrapper* GetInstance();

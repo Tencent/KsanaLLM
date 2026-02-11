@@ -112,13 +112,14 @@ Status PagedSparseMlaAttentionLayer::ForwardT(const std::vector<Tensor>& input_t
                   this->context_->device->GetPrimaryComputeStream());
     workspace_ptr += token_num * dst_pitch;
     expanded_out_ptr = reinterpret_cast<SCALAR_T*>(workspace_ptr);
-    workspace_ptr += token_num * src_pitch;
+    workspace_ptr += token_num * dst_pitch;
   }
   // Invoke sparse mla kernel to compute the output [token_num, num_heads_q, kv_lora_rank]
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(
       reinterpret_cast<SCALAR_T*>(expanded_q_ptr), kcache_ptr, indices_ptr, tile_scheduler_metadata_ptr, num_splits_ptr,
-      /*sched_meta_initialized*/ this->layer_index_ != 0, batch_size, q_seq_len,
-      std::max(this->num_heads_, kMinNumHeads), head_size_q, num_blocks, this->block_token_num_, /*num_heads_k*/ 1,
+      /*sched_meta_initialized, shape[2] is the init flag*/ tile_scheduler_metadata_tensor.shape[2] != 0, batch_size,
+      q_seq_len, std::max(this->num_heads_, kMinNumHeads), head_size_q, num_blocks, this->block_token_num_,
+      /*num_heads_k*/ 1,
       /*kcache_batch_stride*/ this->block_size_ / this->layer_num_, topk, this->kv_lora_rank_, this->attn_scale_,
       stream, reinterpret_cast<float*>(workspace_ptr), expanded_out_ptr));
   if (this->num_heads_ < kMinNumHeads) {

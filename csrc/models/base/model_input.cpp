@@ -8,6 +8,7 @@
 #include <torch/torch.h>
 
 #ifdef ENABLE_CUDA
+#  include "csrc/kernels/nvidia/deepseek_deepgemm_wrapper.h"
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
 #  include "csrc/kernels/nvidia/flash_mla/kernels/params.h"
 #  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
@@ -21,6 +22,12 @@
 #include "utils/singleton.h"
 
 namespace ksana_llm {
+
+#ifdef ENABLE_CUDA
+using ksana_llm::nvidia::kDeepGemmMaxQSeqLen;
+#else
+constexpr int kDeepGemmMaxQSeqLen = 2;
+#endif
 
 ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                        std::shared_ptr<Context> context)
@@ -112,6 +119,11 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
                    {static_cast<size_t>(layer_num_on_node_), max_table_block_num, 2});
   layer_kv_cache_ptr =
       Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT64, {1 + static_cast<size_t>(layer_num_on_node_ * 2)});
+  kv_cache_offset =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + GetDecodeTokenNumThreshold()});
+  rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
   if (model_config.use_dsa) {
     cur_seq_len_start = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
     cur_seq_len_end = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
@@ -125,15 +137,23 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
     num_sms = llm_kernels::utils::GetSMCount();
 #endif
     for (size_t q_len = 1; q_len <= GetDecodeTokenNumThreshold(); q_len++) {
+      // Hack shape[2] as init flag (0/1), to avoid duplicate init
       paged_schedule_metas.emplace_back(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
-                                        std::vector<size_t>{static_cast<size_t>(num_sms + 1), 2});
+                                        std::vector<size_t>{static_cast<size_t>(num_sms + 1), 2, 1});
+    }
+    // DeepGEMM fp8_paged_mqa_logits kernel only supports q_seq_len in {1, 2}.
+    // For MTP > 2, we "fold" the query sequence dimension into the batch dimension:
+    // - Original: batch_size=B, q_seq_len=N (where N > 2)
+    // - Expanded: batch_size=B*N, q_seq_len=1 (if N is odd)
+    //          OR batch_size=B*N/2, q_seq_len=2 (if N is even)
+    // This requires expanding input_length and block_table tensors accordingly.
+    if (GetDecodeTokenNumThreshold() > kDeepGemmMaxQSeqLen) {
+      expanded_input_length =
+          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * GetDecodeTokenNumThreshold()});
+      expanded_block_table =
+          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_table_block_num * GetDecodeTokenNumThreshold()});
     }
   }
-  kv_cache_offset =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + GetDecodeTokenNumThreshold()});
-  rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
-  block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
 #ifdef ENABLE_CUDA
   // Only for flashmla
   if (model_config_.use_mla) {
@@ -143,10 +163,11 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
         model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
     for (size_t q_len = 1; q_len <= GetDecodeTokenNumThreshold(); q_len++) {
       if (model_config_.use_dsa) {
+        // Hack shape[2] as init flag (0/1), to avoid duplicate init
         tile_scheduler_metadatas.emplace_back(
             MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
             std::vector<size_t>{static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(head_num_per_tp, q_len)),
-                                static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int))});
+                                static_cast<size_t>(llm_kernels::nvidia::GetDecodingSchedMetaSize() / sizeof(int)), 1});
       } else {
         llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
         llm_kernels::nvidia::GetNumSmParts(flash_mla_workspace_map, q_len * head_num_per_tp, /*num_heads_k*/ 1, rank_);
@@ -271,12 +292,14 @@ void ModelInput::CreateVLTensors() {
 void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_reqs) {
   // Reset the offsets of shared tensors
   input_length.shape = {0};
+  expanded_input_length.shape = {0};
   kv_list.shape = {0};
   indexer_kv_list.shape = {0};
   kv_cache_offset.shape = {0};
   rotary_embedding_pos.shape = {0};
   rotary_embedding_mask.shape = {0};
   block_table.shape = {0};
+  expanded_block_table.shape = {0};
   num_splits.shape = {0};
   cur_seq_len_start.shape = {0};
   cur_seq_len_end.shape = {0};
@@ -305,6 +328,9 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
           // `page_inputs.back().q_seq_len` should be greater than `input_ids_len`,
           // since requests in the same dp group are sorted in descending order by their token numbers
           page_inputs.emplace_back().q_seq_len = input_ids_len;
+          // For odd q_seq_len, fold into q_seq_len batches with q_seq_len=1
+          // For even q_seq_len, fold into q_seqlen/2 batches with q_seq_len=2
+          page_inputs.back().expanded_batch_size = (input_ids_len & 1 ? input_ids_len : input_ids_len >> 1);
         }
         auto& page_input = page_inputs.back();
         page_input.dp_reqs.emplace_back(const_cast<ForwardRequest*>(&req));
@@ -736,8 +762,8 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   kv_cache_ptrs.clear();
   for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
     if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-    kv_cache_ptrs.insert(kv_cache_ptrs.end(), forward_reqs[f_req_idx].kv_cache_ptrs.begin(),
-                         forward_reqs[f_req_idx].kv_cache_ptrs.end());
+      kv_cache_ptrs.insert(kv_cache_ptrs.end(), forward_reqs[f_req_idx].kv_cache_ptrs.begin(),
+                           forward_reqs[f_req_idx].kv_cache_ptrs.end());
     }
   }
   if (!kv_cache_ptrs.empty()) {
@@ -854,17 +880,38 @@ void ModelInput::PrepareInputLength(input_info& input) {
   PROFILE_EVENT_SCOPE(PrepareInputLength, "PrepareInputLength", rank_);
   const auto& reqs = input.dp_reqs;
 
-  std::vector<int> input_length_host(reqs.size());
+  input_length_host_.resize(reqs.size());
   for (size_t i = 0; i < reqs.size(); ++i) {
-    input_length_host[i] = reqs[i]->forwarding_tokens->size();
+    input_length_host_[i] = reqs[i]->forwarding_tokens->size();
   }
 
-  KLLM_LOG_DEBUG << "input_length_host " << input_length_host;
-  input.input_length = input_length.GetView({input_length_host.size()}, input_length.shape[0]);
+  KLLM_LOG_DEBUG << "input_length_host " << input_length_host_;
+  input.input_length = input_length.GetView({input_length_host_.size()}, input_length.shape[0]);
   input_length.shape[0] += input.input_length.GetElementNumber();
-  MemcpyAsync(input.input_length.GetPtr<void>(), input_length_host.data(),
-              input_length_host.size() * sizeof(decltype(input_length_host)::value_type), MEMCPY_HOST_TO_DEVICE,
+  MemcpyAsync(input.input_length.GetPtr<void>(), input_length_host_.data(),
+              input_length_host_.size() * sizeof(decltype(input_length_host_)::value_type), MEMCPY_HOST_TO_DEVICE,
               context_->device->GetH2DStream());
+
+  // Prepare expanded version for dsa with mtp_step_num > 1
+  if (model_config_.use_dsa && input.q_seq_len > kDeepGemmMaxQSeqLen) {
+    expanded_input_length_host_.clear();
+    expanded_input_length_host_.reserve(reqs.size() * input.expanded_batch_size);
+    // Fold odd length to 1 and even length to 2
+    const int expanded_q_seq_len = (input.q_seq_len & 1 ? 1 : 2);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      for (size_t j = 1; j <= input.expanded_batch_size; ++j) {
+        expanded_input_length_host_.push_back(reqs[i]->kv_cached_token_num + j * expanded_q_seq_len);
+      }
+    }
+
+    KLLM_LOG_DEBUG << "expanded_input_length_host " << expanded_input_length_host_;
+    input.expanded_input_length =
+        expanded_input_length.GetView({expanded_input_length_host_.size()}, expanded_input_length.shape[0]);
+    expanded_input_length.shape[0] += input.expanded_input_length.GetElementNumber();
+    MemcpyAsync(input.expanded_input_length.GetPtr<void>(), expanded_input_length_host_.data(),
+                expanded_input_length_host_.size() * sizeof(decltype(expanded_input_length_host_)::value_type),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+  }
 }
 
 void ModelInput::PrepareKVCacheBlocks(input_info& info) {
@@ -1132,6 +1179,29 @@ void ModelInput::PrepareKVCacheBlockTable(input_info& info) {
               block_table_host.size() * sizeof(decltype(block_table_host)::value_type), MEMCPY_HOST_TO_DEVICE,
               context_->device->GetH2DStream());
 
+  // Prepare expanded version for dsa with mtp_step_num > 1
+  if (model_config_.use_dsa && info.q_seq_len > kDeepGemmMaxQSeqLen) {
+    std::vector<int32_t> expanded_block_table_host(reqs.size() * info.expanded_batch_size * max_num_blocks_per_query,
+                                                   -1);
+    // The pointer has already been offset by layer_idx, so all layers can use the same block_table.
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
+      for (size_t j = 0; j < info.expanded_batch_size; ++j) {
+        for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
+          expanded_block_table_host[(i * info.expanded_batch_size + j) * max_num_blocks_per_query + base_block_idx] =
+              block_ids[base_block_idx] / (model_config_.use_mla ? 2 : 1);
+        }
+      }
+    }
+    KLLM_LOG_DEBUG << "expanded_block_table_host " << expanded_block_table_host;
+    info.expanded_block_table = expanded_block_table.GetView(
+        {reqs.size() * info.expanded_batch_size, max_num_blocks_per_query}, expanded_block_table.shape[0]);
+    expanded_block_table.shape[0] += info.expanded_block_table.GetElementNumber();
+    MemcpyAsync(info.expanded_block_table.GetPtr<void>(), expanded_block_table_host.data(),
+                expanded_block_table_host.size() * sizeof(decltype(expanded_block_table_host)::value_type),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+  }
+
 #ifdef ENABLE_ACL
   StreamSynchronize(context_->device->GetD2HStream());
 #endif
@@ -1156,8 +1226,12 @@ void ModelInput::PrepareFlashMla(input_info& input) {
     flash_mla_workspace_map.num_splits_ptr = input.num_splits.GetPtr<int>();
     llm_kernels::nvidia::InvokeGetMlaMetadata(input.input_length.GetPtr<int>(), flash_mla_workspace_map, batch_size,
                                               context_->device->GetH2DStream().Get());
-  } else if (input.q_seq_len > 0) {
-    input.paged_schedule_meta = paged_schedule_metas[input.q_seq_len - 1];
+  } else {
+    input.tile_scheduler_metadata.shape[2] = 0;  // mark meta as uninitialized
+    if (input.q_seq_len > 0) {
+      input.paged_schedule_meta = paged_schedule_metas[input.q_seq_len - 1];
+      input.paged_schedule_meta.shape[2] = 0;  // mark meta as uninitialized
+    }
   }
 #endif
 }

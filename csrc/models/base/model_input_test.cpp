@@ -55,6 +55,9 @@ class ModelInputTest : public testing::Test {
 
     // 修改kv_lora_rank为512
     model_config.mla_config.kv_lora_rank = 512;
+    // Force mla
+    model_config.use_mla = true;
+    env->SetModelConfig(model_config);
 
     // Initialize the block manager.
     env->InitializeBlockManagerConfig();
@@ -67,17 +70,18 @@ class ModelInputTest : public testing::Test {
 
     RuntimeConfig runtime_config;
     env->GetRuntimeConfig(runtime_config);
-
     const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
     std::string test_name = test_info->name();
     if (test_name.find("PrepareFlashRotaryMlaFlexibleCacheTest") != std::string::npos) {
       runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
       runtime_config.enable_flexible_caching = true;
-      runtime_config.mtp_step_num = 0;
+    } else if (test_name.find("PrepareInputLengthTest") != std::string::npos) {
+      model_config.use_dsa = true;
+      runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
     }
+    env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     // Initialize the model input object.
-    model_config.use_mla = true;
     model_input = std::make_unique<ModelInput>(model_config, runtime_config, rank, context);
 
     // Initialize the random seed with 0.
@@ -772,4 +776,59 @@ TEST_F(ModelInputTest, PrepareXDRopePosTest) {
     }
   }
 }
+
+TEST_F(ModelInputTest, PrepareInputLengthTest) {
+  auto forward_req1 = std::make_unique<ForwardRequest>();
+  auto forward_req2 = std::make_unique<ForwardRequest>();
+  std::vector<int> forwarding_tokens1{1, 2, 3, 4, 5};
+  std::vector<int> forwarding_tokens2{6, 7, 8, 9};
+  forward_req1->forwarding_tokens = std::make_shared<std::vector<int>>(forwarding_tokens1);
+  forward_req2->forwarding_tokens = std::make_shared<std::vector<int>>(forwarding_tokens2);
+
+  auto& page_input = model_input->page_inputs.emplace_back();
+  page_input.dp_reqs.push_back(forward_req1.get());
+  page_input.dp_reqs.push_back(forward_req2.get());
+  const size_t batch_size = page_input.dp_reqs.size();
+
+  // Normal case
+  page_input.q_seq_len = 1;
+  forward_req1->kv_cached_token_num = forward_req1->forwarding_tokens->size() - page_input.q_seq_len;
+  forward_req2->kv_cached_token_num = forward_req2->forwarding_tokens->size() - page_input.q_seq_len;
+  model_input->input_length.shape = {0};
+  model_input->PrepareInputLength(page_input);
+  // Check result
+  std::vector<int> input_length(batch_size);
+  EXPECT_EQ(page_input.input_length.GetTotalBytes(), input_length.size() * sizeof(decltype(input_length)::value_type));
+  MemcpyAsync(input_length.data(), page_input.input_length.GetPtr<void>(), page_input.input_length.GetTotalBytes(),
+              MEMCPY_DEVICE_TO_HOST, model_input->context_->device->GetH2DStream());
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  EXPECT_EQ(input_length[0], forwarding_tokens1.size());
+  EXPECT_EQ(input_length[1], forwarding_tokens2.size());
+
+  // MTP case
+  model_input->expanded_input_length = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {batch_size * 3});
+  page_input.q_seq_len = 3;
+  page_input.expanded_batch_size = 3;
+  forward_req1->kv_cached_token_num = forward_req1->forwarding_tokens->size() - page_input.q_seq_len;
+  forward_req2->kv_cached_token_num = forward_req2->forwarding_tokens->size() - page_input.q_seq_len;
+  model_input->input_length.shape = {0};
+  model_input->expanded_input_length.shape = {0};
+  model_input->PrepareInputLength(page_input);
+  // Check result
+  std::vector<int> expanded_input_length(batch_size * page_input.expanded_batch_size);
+  EXPECT_EQ(page_input.expanded_input_length.GetTotalBytes(),
+            expanded_input_length.size() * sizeof(decltype(expanded_input_length)::value_type));
+  MemcpyAsync(expanded_input_length.data(), page_input.expanded_input_length.GetPtr<void>(),
+              page_input.expanded_input_length.GetTotalBytes(), MEMCPY_DEVICE_TO_HOST,
+              model_input->context_->device->GetH2DStream());
+  StreamSynchronize(model_input->context_->device->GetH2DStream());
+  // First expanded batch should see tokens [0:q_seq_len=3), so length is 3 (i.e. 5-2)
+  EXPECT_EQ(expanded_input_length[0], forwarding_tokens1.size() - 2);
+  EXPECT_EQ(expanded_input_length[1], forwarding_tokens1.size() - 1);
+  EXPECT_EQ(expanded_input_length[2], forwarding_tokens1.size());
+  EXPECT_EQ(expanded_input_length[3], forwarding_tokens2.size() - 2);
+  EXPECT_EQ(expanded_input_length[4], forwarding_tokens2.size() - 1);
+  EXPECT_EQ(expanded_input_length[5], forwarding_tokens2.size());
+}
+
 }  // namespace ksana_llm

@@ -192,11 +192,15 @@ Status SparseMlaIndexer::Forward(const Tensor& x, const Tensor& qr, const Tensor
 
       STATUS_CHECK_RETURN(paged_sparse_mla_indexer_layer_->Forward(
           {current_q_indexer, current_k_indexer, current_weights, quant_workspace, page_input.rotary_embedding_pos,
-           page_input.rotary_embedding_mask, page_input.input_length, page_input.indexer_kv_list,
-           page_input.kv_cache_offset, page_input.block_table, page_input.cur_seq_len_start, page_input.cur_seq_len_end,
+           page_input.rotary_embedding_mask, page_input.input_length, page_input.expanded_input_length,
+           page_input.indexer_kv_list, page_input.kv_cache_offset, page_input.block_table,
+           page_input.expanded_block_table, page_input.cur_seq_len_start, page_input.cur_seq_len_end,
            model_input->layer_indexer_kv_cache_ptr, page_input.paged_schedule_meta},
           current_output_tensors));
       skip_tokens += current_tokens;
+    }
+    for (auto& page_input : model_input->page_inputs) {
+      page_input.paged_schedule_meta.shape[2] = 1;  // mark meta as initialized
     }
   }
 

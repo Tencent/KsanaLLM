@@ -228,18 +228,25 @@ class ModelInput {
   bool layer_kv_cache_ptr_initialized_ = false;
 
   // Tensors shared by all input_infos
-  Tensor input_length;     // only for page, forwarding_tokens.size()
-  Tensor kv_list;          // for core attention
-  Tensor indexer_kv_list;  // for optional indexer
+  Tensor input_length;           // only for page, forwarding_tokens.size()
+  Tensor expanded_input_length;  // input_length after expansion of q_seq_len
+  Tensor kv_list;                // for core attention
+  Tensor indexer_kv_list;        // for optional indexer
   Tensor kv_cache_offset;
   Tensor rotary_embedding_pos;
   Tensor rotary_embedding_mask;
   Tensor block_table;
+  Tensor expanded_block_table;                   // block_table after expansion of q_seq_len
   std::vector<Tensor> tile_scheduler_metadatas;  // only for flash mla of page
   Tensor num_splits;                             // only for flash mla of page
   Tensor cur_seq_len_start;                      // 每个token可以看到的开始位置的token索引
   Tensor cur_seq_len_end;                        // 每个token可以看到的结束位置的token索引
   std::vector<Tensor> paged_schedule_metas;      // for paged sparse mla indexer
+
+  // Reused vectors during model_input preparation,
+  // avoid destruction during MemcpyAsync
+  std::vector<int> input_length_host_;
+  std::vector<int> expanded_input_length_host_;
 
  public:
   struct input_info {
@@ -255,12 +262,14 @@ class ModelInput {
     // Tensors in input_info are views of the above shared tensors
     // Their shape is used to locate the offset of each input_info in the shared tensors
     Tensor input_length;
+    Tensor expanded_input_length;
     Tensor kv_list;
     Tensor indexer_kv_list;
     Tensor kv_cache_offset;
     Tensor rotary_embedding_pos;
     Tensor rotary_embedding_mask;
     Tensor block_table;
+    Tensor expanded_block_table;
     Tensor tile_scheduler_metadata;
     Tensor num_splits;
     Tensor cur_seq_len_start;    // 每个token可以看到的开始位置的token索引
@@ -268,11 +277,13 @@ class ModelInput {
     Tensor paged_schedule_meta;  // for paged sparse mla indexer
 
     size_t q_seq_len = 0;
+    size_t expanded_batch_size = 1;
     size_t total_dp_input_ids_len = 0;
 
     void Reset() {
       dp_reqs.clear();
       q_seq_len = 0;
+      expanded_batch_size = 1;
       total_dp_input_ids_len = 0;
     }
   };

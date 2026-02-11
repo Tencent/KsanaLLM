@@ -29,9 +29,11 @@ struct PagedMlaInputData {
   const Tensor& rotary_pos;
   const Tensor& rotary_mask;
   const Tensor& input_length_tensor;
+  const Tensor& expanded_input_length_tensor;
   const Tensor& indexer_kv_list_tensor;
   const Tensor& indexer_kv_cache_offset_tensor;
   const Tensor* block_table_tensor;
+  const Tensor* expanded_block_table_tensor;
   const Tensor* cur_seq_len_start_tensor;
   const Tensor* cur_seq_len_end_tensor;
   const Tensor* layer_indexer_kv_cache_ptr_tensor;
@@ -113,9 +115,9 @@ Status PagedSparseMlaIndexerLayer::Forward(const std::vector<Tensor>& input_tens
 template <typename SCALAR_T>
 static PagedMlaInputData<SCALAR_T> ParseInputTensors(const std::vector<Tensor>& input_tensors,
                                                      std::shared_ptr<Context> context, int rank) {
-  if (input_tensors.size() < 14) {
+  if (input_tensors.size() < 16) {
     KLLM_THROW(
-        fmt::format("PagedSparseMlaIndexerLayer requires at least 14 input tensors, got {}", input_tensors.size()));
+        fmt::format("PagedSparseMlaIndexerLayer requires at least 16 input tensors, got {}", input_tensors.size()));
   }
   auto input_iter = input_tensors.cbegin();
 
@@ -127,13 +129,15 @@ static PagedMlaInputData<SCALAR_T> ParseInputTensors(const std::vector<Tensor>& 
   const Tensor& rotary_pos = *input_iter++;                            // 4: rotary pos
   const Tensor& rotary_mask = *input_iter++;                           // 5: rotary mask
   const Tensor& input_length_tensor = *input_iter++;                   // 6: input_length
-  const Tensor& indexer_kv_list_tensor = *input_iter++;                // 7: indexer_kv_list
-  const Tensor& indexer_kv_cache_offset_tensor = *input_iter++;        // 8: indexer_kv_cache_offset
-  const Tensor* block_table_tensor = &(*input_iter++);                 // 9: block_table
-  const Tensor* cur_seq_len_start_tensor = &(*input_iter++);           // 10: cur_seq_len_start
-  const Tensor* cur_seq_len_end_tensor = &(*input_iter++);             // 11: cur_seq_len_end
-  const Tensor* layer_indexer_kv_cache_ptr_tensor = &(*input_iter++);  // 12: layer_indexer_kv_cache_ptr
-  const Tensor& schedule_meta_tensor = *input_iter++;                  // 13: schedule_meta
+  const Tensor& expanded_input_length_tensor = *input_iter++;          // 7: expanded_input_length
+  const Tensor& indexer_kv_list_tensor = *input_iter++;                // 8: indexer_kv_list
+  const Tensor& indexer_kv_cache_offset_tensor = *input_iter++;        // 9: indexer_kv_cache_offset
+  const Tensor* block_table_tensor = &(*input_iter++);                 // 10: block_table
+  const Tensor* expanded_block_table_tensor = &(*input_iter++);        // 11: expanded_block_table
+  const Tensor* cur_seq_len_start_tensor = &(*input_iter++);           // 12: cur_seq_len_start
+  const Tensor* cur_seq_len_end_tensor = &(*input_iter++);             // 13: cur_seq_len_end
+  const Tensor* layer_indexer_kv_cache_ptr_tensor = &(*input_iter++);  // 14: layer_indexer_kv_cache_ptr
+  const Tensor& schedule_meta_tensor = *input_iter++;                  // 15: schedule_meta
 
   // 使用聚合初始化创建对象
   PagedMlaInputData<SCALAR_T> data{.q_tensor = q_tensor,
@@ -143,9 +147,11 @@ static PagedMlaInputData<SCALAR_T> ParseInputTensors(const std::vector<Tensor>& 
                                    .rotary_pos = rotary_pos,
                                    .rotary_mask = rotary_mask,
                                    .input_length_tensor = input_length_tensor,
+                                   .expanded_input_length_tensor = expanded_input_length_tensor,
                                    .indexer_kv_list_tensor = indexer_kv_list_tensor,
                                    .indexer_kv_cache_offset_tensor = indexer_kv_cache_offset_tensor,
                                    .block_table_tensor = block_table_tensor,
+                                   .expanded_block_table_tensor = expanded_block_table_tensor,
                                    .cur_seq_len_start_tensor = cur_seq_len_start_tensor,
                                    .cur_seq_len_end_tensor = cur_seq_len_end_tensor,
                                    .layer_indexer_kv_cache_ptr_tensor = layer_indexer_kv_cache_ptr_tensor,
@@ -266,10 +272,20 @@ template <typename SCALAR_T>
 static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, PagedQuantWorkspace& workspace, int rank,
                                int n_heads, int head_dim, int block_size, int block_size_per_layer, int layer_index,
                                int max_seq_len) {
+  const int next_n = input_data.total_tokens / input_data.batch_size;
+  const Tensor& input_length_tensor = next_n > ksana_llm::nvidia::kDeepGemmMaxQSeqLen
+                                          ? input_data.expanded_input_length_tensor
+                                          : input_data.input_length_tensor;
+  const Tensor* block_table_tensor = next_n > ksana_llm::nvidia::kDeepGemmMaxQSeqLen
+                                         ? input_data.expanded_block_table_tensor
+                                         : input_data.block_table_tensor;
+  const int64_t expanded_batch_size = input_length_tensor.shape[0];
+  const int64_t expanded_next_n = input_data.total_tokens / expanded_batch_size;
+
   // Prepare context_lens tensor
   auto context_lens_torch =
-      torch::from_blob(const_cast<void*>(input_data.input_length_tensor.template GetPtr<void>()),
-                       {input_data.batch_size}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
+      torch::from_blob(const_cast<void*>(input_length_tensor.template GetPtr<void>()), {expanded_batch_size},
+                       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
 
   // Use schedule_meta tensor from input_data (already computed in ModelInput)
   auto schedule_meta_torch =
@@ -279,8 +295,7 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
                        torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
 
   // Prepare Q tensor: reshape [total_tokens, n_heads, head_dim] to [batch_size, next_n, n_heads, head_dim]
-  const int next_n = static_cast<int>(input_data.total_tokens / input_data.batch_size);
-  auto q_torch = torch::from_blob(workspace.q_fp8_ptr, {input_data.batch_size, next_n, n_heads, head_dim},
+  auto q_torch = torch::from_blob(workspace.q_fp8_ptr, {expanded_batch_size, expanded_next_n, n_heads, head_dim},
                                   torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(torch::kCUDA, rank));
 
   // Prepare fused_kv_cache tensor
@@ -297,14 +312,14 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
                        torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA, rank));
 
   // Prepare weights tensor (from q_scale_ptr after InvokeWeightScale)
-  auto weights_torch = torch::from_blob(workspace.q_scale_ptr, {input_data.batch_size * next_n, n_heads},
+  auto weights_torch = torch::from_blob(workspace.q_scale_ptr, {static_cast<int64_t>(input_data.total_tokens), n_heads},
                                         torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, rank));
 
   // Prepare block_table tensor
-  auto block_table_torch =
-      torch::from_blob(input_data.block_table_tensor->template GetPtr<int>(),
-                       {input_data.batch_size, static_cast<int64_t>(input_data.block_table_tensor->shape[1])},
-                       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
+  auto block_table_torch = torch::from_blob(
+      block_table_tensor->template GetPtr<int>(),
+      {static_cast<int64_t>(block_table_tensor->shape[0]), static_cast<int64_t>(block_table_tensor->shape[1])},
+      torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA, rank));
 
   // Prepare logits tensor
   auto logits_torch = torch::from_blob(
@@ -314,9 +329,9 @@ static Status ComputeMqaLogits(const PagedMlaInputData<SCALAR_T>& input_data, Pa
 
   auto deepseek_deepgemm_wrapper = ksana_llm::nvidia::DeepSeekDeepGEMMWrapper::GetInstance();
 
-  // Initialize schedule_meta only on the first call
-  if (layer_index == 0) {
-    deepseek_deepgemm_wrapper->PagedMqaLogitsMetadata(context_lens_torch, schedule_meta_torch, input_data.batch_size,
+  // Initialize schedule_meta according to init flag (shape[2])
+  if (!input_data.schedule_meta_tensor.shape[2]) {
+    deepseek_deepgemm_wrapper->PagedMqaLogitsMetadata(context_lens_torch, schedule_meta_torch, expanded_batch_size,
                                                       block_size);
   }
 
