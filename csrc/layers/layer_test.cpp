@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include <algorithm>
 #include <atomic>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <set>
@@ -43,6 +44,7 @@
 #include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
+#  include "csrc/device/nvidia/cuda_utils.h"
 #  include "csrc/kernels/nvidia/cast/cast.h"
 #  include "csrc/kernels/nvidia/permute/permute.h"
 #  include "kernels/nvidia/kernel_wrapper.h"
@@ -1972,6 +1974,331 @@ TEST_F(LayerTest, MoeLayerTest) {
       w2 = (w2.to(torch::kFloat) * s2.repeat_interleave(128, 0).to(torch::kFloat)).to(GetTorchDataType<dtype>());
       torch::Tensor fc2 = torch::matmul(act, w2) * p2;
       torch_output.index_add_(0, activated_tokens.nonzero().squeeze(), (fc2 * final_scale).to(torch_output.dtype()));
+    }
+  }
+
+  unsetenv("QUANT_PROFILE");
+#endif
+}
+
+TEST_F(LayerTest, CutlassMoeLayerOnlyTest) {
+#ifdef ENABLE_CUDA
+  if (context_->device->ext->GetComputeCapacity() != 90) {
+    return;
+  }
+  constexpr int kDeviceRank = 0;
+  using dtype = __nv_bfloat16;
+  using alpha_dtype = float;
+  setenv("QUANT_PROFILE", "15", 1);  // CutlassMoeLayer 默认值
+
+  ModelConfig new_model_config = model_config;
+  RuntimeConfig new_runtime_config = runtime_config;
+  new_model_config.weight_data_type = TYPE_BF16;
+  new_runtime_config.inter_data_type = new_model_config.weight_data_type;
+
+  torch::manual_seed(666);
+
+  // params
+  MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;  // 用不到
+  size_t max_token_num = 65536;
+  int layer_idx = 10;
+  size_t expert_num = 32;
+  size_t expert_hidden_size = 7168;
+  size_t expert_inter_size = 2048;
+  size_t expert_topk = 8;
+  size_t tp_size = 1;
+  bool use_vllm_moe = true;
+  uint32_t num_expert_group = 8;
+  uint32_t expert_groups_topk = 4;
+  std::string scoring_func = "sigmoid";
+  std::string topk_method = "";  // 用不到
+  bool norm_topk_prob = true;
+  float routed_scaling_factor = 2.5f;
+  bool use_e_score_correction_bias = false;  // 关闭方便测试
+  bool enable_full_shared_expert = false;
+  DataType fp8_weight_dtype = DataType::TYPE_INVALID;
+  DataType int_weight_dtype = DataType::TYPE_UINT4x2;
+  int group_size = 128;
+  bool apply_weight = false;  // 用不到
+
+  std::vector<std::any> params;
+  params.push_back(moe_scale_norm_mode);
+  params.push_back(max_token_num);
+  params.push_back(layer_idx);
+  params.push_back(expert_num);
+  params.push_back(expert_hidden_size);
+  params.push_back(expert_inter_size);
+  params.push_back(expert_topk);
+  params.push_back(tp_size);
+  params.push_back(use_vllm_moe);
+  params.push_back(num_expert_group);
+  params.push_back(expert_groups_topk);
+  params.push_back(scoring_func);
+  params.push_back(topk_method);
+  params.push_back(norm_topk_prob);
+  params.push_back(routed_scaling_factor);
+  params.push_back(use_e_score_correction_bias);
+  params.push_back(enable_full_shared_expert);
+  params.push_back(fp8_weight_dtype);
+  params.push_back(int_weight_dtype);
+  params.push_back(group_size);
+  params.push_back(apply_weight);
+
+  auto int8_option = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCUDA);
+  auto int32_option = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+  auto float_option = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+  auto dtype_option = torch::TensorOptions().dtype(GetTorchDataType<dtype>()).device(torch::kCUDA);
+  auto alpha_dtype_option = torch::TensorOptions().dtype(GetTorchDataType<alpha_dtype>()).device(torch::kCUDA);
+
+  auto updateInterleave = [](size_t hidden_size, size_t intermediate_size_per_partition) {
+    std::vector<size_t> interleave;
+    std::vector<size_t> k_shapes = {hidden_size, intermediate_size_per_partition};
+    for (const size_t& k_shape : k_shapes) {
+      if (k_shape % 512 == 0) {
+        interleave.push_back(4);
+      } else if (k_shape % 256 == 0) {
+        interleave.push_back(2);
+      } else if (k_shape % 128 == 0) {
+        interleave.push_back(1);
+      } else {
+        throw std::runtime_error(fmt::format("K shape is required to be multiple of 128, received {}.", k_shape));
+      }
+    }
+    return interleave;
+  };
+
+  // NOTE(jinxcwu) 这里-8是uint4转int4。权重都是uint4的，但moe_layer那边需要的是int4，为了对齐需要额外实现
+  auto unpack_int4_packed_tensor_to_int8 = [](torch::Tensor weight) {
+    std::vector<int64_t> int8_tensor_size(weight.dim());
+    for (int i = 0; i < weight.dim(); ++i) {
+      int8_tensor_size[i] = weight.size(i);
+    }
+    int8_tensor_size[weight.dim() - 1] *= 2;
+
+    torch::Tensor unpacked_weight =
+        torch::zeros(int8_tensor_size, torch::dtype(torch::kInt8).device(torch::kCPU).requires_grad(false));
+
+    int8_t* packed_ptr = static_cast<int8_t*>(weight.data_ptr());
+    int8_t* unpacked_ptr = static_cast<int8_t*>(unpacked_weight.data_ptr());
+
+    for (int64_t packed_idx = 0; packed_idx < weight.numel(); ++packed_idx) {
+      int8_t packed_data = packed_ptr[packed_idx];
+
+      int8_t elt_0 = (int8_t(packed_data << 4) >> 4);  // The double shift here is to ensure sign extension
+      int8_t elt_1 = packed_data >> 4;
+
+      unpacked_ptr[2 * packed_idx + 0] = elt_0;
+      unpacked_ptr[2 * packed_idx + 1] = elt_1;
+    }
+
+    return unpacked_weight;
+  };
+
+  auto ConvertPackUint4ToPackInt4 = [](const torch::Tensor& qweight) {
+    auto origin_shape = qweight.sizes();
+    auto weight = qweight.view(torch::kUInt8).view({-1});
+    auto low = torch::bitwise_and(((weight % 16).to(torch::kInt8) - 8), 0x0F);
+    auto high = torch::bitwise_and(((weight / 16).to(torch::kInt8) - 8), 0x0F);
+    weight = torch::bitwise_or(torch::bitwise_left_shift(high, 4), low);
+    weight = weight.view(origin_shape);
+    return weight;
+  };
+
+  // 创建权重（权重只需要创建一次，与 num_tokens 无关）
+  float affine_coeff = 0.005f;
+  std::map<std::string, torch::Tensor> weights;
+  for (size_t expert_id = 0; expert_id < expert_num; expert_id++) {
+    weights[fmt::format("{}.w1.weight", expert_id)] = torch::randint(
+        -128, 127, {static_cast<int64_t>(expert_inter_size), static_cast<int64_t>(expert_hidden_size / 2)},
+        int8_option);
+    weights[fmt::format("{}.w2.weight", expert_id)] = torch::randint(
+        -128, 127, {static_cast<int64_t>(expert_hidden_size), static_cast<int64_t>(expert_inter_size / 2)},
+        int8_option);
+    weights[fmt::format("{}.w3.weight", expert_id)] = torch::randint(
+        -128, 127, {static_cast<int64_t>(expert_inter_size), static_cast<int64_t>(expert_hidden_size / 2)},
+        int8_option);
+
+    weights[fmt::format("{}.w1.weight_scale_inv", expert_id)] =
+        torch::randn({static_cast<int64_t>(expert_inter_size), static_cast<int64_t>(expert_hidden_size / group_size)},
+                     dtype_option) *
+        affine_coeff;
+    weights[fmt::format("{}.w2.weight_scale_inv", expert_id)] =
+        torch::randn({static_cast<int64_t>(expert_hidden_size), static_cast<int64_t>(expert_inter_size / group_size)},
+                     dtype_option) *
+        affine_coeff;
+    weights[fmt::format("{}.w3.weight_scale_inv", expert_id)] =
+        torch::randn({static_cast<int64_t>(expert_inter_size), static_cast<int64_t>(expert_hidden_size / group_size)},
+                     dtype_option) *
+        affine_coeff;
+
+    // NOTE(jinxcwu) input_scale用1结果会更稳定
+    // torch::Tensor input_scale = torch::randn({static_cast<int64_t>(1)}, float_option) * 0.02;
+    torch::Tensor input_scale = torch::ones({static_cast<int64_t>(1)}, float_option);
+    weights[fmt::format("{}.w1.input_scale", expert_id)] = input_scale.clone();
+    weights[fmt::format("{}.w2.input_scale", expert_id)] = input_scale.clone();
+    weights[fmt::format("{}.w3.input_scale", expert_id)] = input_scale.clone();
+  }
+
+  {
+    std::vector<size_t> interleave = updateInterleave(expert_hidden_size, expert_inter_size);
+
+    // 权重加载
+    // 步骤1: 创建一份空权重
+    torch::Tensor w1_w3_weight =
+        torch::empty({static_cast<int64_t>(expert_num), static_cast<int64_t>(expert_inter_size * 2),
+                      static_cast<int64_t>(expert_hidden_size / 2)},
+                     int8_option);
+    torch::Tensor w2_weight = torch::empty({static_cast<int64_t>(expert_num), static_cast<int64_t>(expert_hidden_size),
+                                            static_cast<int64_t>(expert_inter_size / 2)},
+                                           int8_option);
+    torch::Tensor fc13_act_scale = torch::empty({static_cast<int64_t>(1)}, dtype_option);
+    torch::Tensor fc2_act_scale = torch::empty({static_cast<int64_t>(1)}, dtype_option);
+    torch::Tensor fc13_weight_scale = torch::empty(
+        {static_cast<int64_t>(expert_num), static_cast<int64_t>(expert_hidden_size / (128 * interleave[0])),
+         static_cast<int64_t>(expert_inter_size * 2 * interleave[0])},
+        dtype_option);
+    torch::Tensor fc2_weight_scale =
+        torch::empty({static_cast<int64_t>(expert_num), static_cast<int64_t>(expert_inter_size / (128 * interleave[1])),
+                      static_cast<int64_t>(expert_hidden_size * interleave[1])},
+                     dtype_option);
+    torch::Tensor fc13_alpha =
+        torch::empty({static_cast<int64_t>(expert_num), static_cast<int64_t>(1)}, alpha_dtype_option);
+    torch::Tensor fc2_alpha =
+        torch::empty({static_cast<int64_t>(expert_num), static_cast<int64_t>(1)}, alpha_dtype_option);
+    // 步骤2 处理weight
+    for (size_t expert_id = 0; expert_id < expert_num; expert_id++) {
+      w1_w3_weight[expert_id].copy_(ConvertPackUint4ToPackInt4(torch::cat(
+          {weights[fmt::format("{}.w1.weight", expert_id)], weights[fmt::format("{}.w3.weight", expert_id)]}, 0)));
+      w2_weight[expert_id].copy_(ConvertPackUint4ToPackInt4(weights[fmt::format("{}.w2.weight", expert_id)]));
+    }
+    // 步骤3 处理act scale和alpha
+    float all_w2_input_scales_max = std::numeric_limits<float>::min();
+    for (size_t expert_id = 0; expert_id < expert_num; expert_id++) {
+      all_w2_input_scales_max = std::max(
+          all_w2_input_scales_max, torch::max(weights[fmt::format("{}.w2.input_scale", expert_id)]).item<float>());
+    }
+    fc2_act_scale.copy_((torch::ones_like(fc2_act_scale) * (1 / all_w2_input_scales_max)).to(fc2_act_scale.dtype()));
+    fc2_alpha.copy_((torch::ones_like(fc2_alpha) * all_w2_input_scales_max).to(fc2_alpha.dtype()));
+    // 步骤4 处理act scale和alpha
+    float all_w1_w3_input_scales_max = std::numeric_limits<float>::min();
+    for (size_t expert_id = 0; expert_id < expert_num; expert_id++) {
+      all_w1_w3_input_scales_max = std::max(
+          all_w1_w3_input_scales_max, torch::max(weights[fmt::format("{}.w1.input_scale", expert_id)]).item<float>());
+      all_w1_w3_input_scales_max = std::max(
+          all_w1_w3_input_scales_max, torch::max(weights[fmt::format("{}.w3.input_scale", expert_id)]).item<float>());
+    }
+    fc13_act_scale.copy_(
+        (torch::ones_like(fc13_act_scale) * (1 / all_w1_w3_input_scales_max)).to(fc13_act_scale.dtype()));
+    fc13_alpha.copy_((torch::ones_like(fc13_alpha) * all_w1_w3_input_scales_max).to(fc13_alpha.dtype()));
+    // 步骤5
+    std::vector<torch::Tensor> all_w2_scales;
+    for (size_t expert_id = 0; expert_id < expert_num; expert_id++) {
+      all_w2_scales.push_back(weights[fmt::format("{}.w2.weight_scale_inv", expert_id)]);
+    }
+    torch::Tensor w2_scales = torch::stack(all_w2_scales).to(torch::kBFloat16).view(GetTorchDataType<dtype>());
+    auto w2_s_shape = w2_scales.sizes();
+    torch::Tensor w2_scales_interleaved =
+        w2_scales.reshape({w2_s_shape[0], w2_s_shape[1], static_cast<int64_t>(w2_s_shape[2] / interleave[1]),
+                           static_cast<int64_t>(interleave[1])});
+    w2_scales_interleaved = w2_scales_interleaved.permute({0, 2, 1, 3});
+    w2_scales_interleaved =
+        w2_scales_interleaved.reshape({w2_s_shape[0], static_cast<int64_t>(w2_s_shape[2] / interleave[1]),
+                                       static_cast<int64_t>(w2_s_shape[1] * interleave[1])});
+    fc2_weight_scale.copy_(w2_scales_interleaved.contiguous());
+    // 步骤6
+    std::vector<torch::Tensor> all_w1_scales;
+    std::vector<torch::Tensor> all_w3_scales;
+    for (size_t expert_id = 0; expert_id < expert_num; expert_id++) {
+      all_w1_scales.push_back(weights[fmt::format("{}.w1.weight_scale_inv", expert_id)]);
+      all_w3_scales.push_back(weights[fmt::format("{}.w3.weight_scale_inv", expert_id)]);
+    }
+    torch::Tensor all_w1_scales_stack = torch::stack(all_w1_scales);
+    torch::Tensor all_w3_scales_stack = torch::stack(all_w3_scales);
+    torch::Tensor all_w1_w3_scales = torch::cat({all_w1_scales_stack, all_w3_scales_stack}, -2);
+    torch::Tensor w1_w3_scales = all_w1_w3_scales.to(torch::kBFloat16).view(GetTorchDataType<dtype>());
+    auto w1_w3_s_shape = w1_w3_scales.sizes();
+    torch::Tensor w1_w3_scales_interleaved = w1_w3_scales.reshape(
+        {w1_w3_s_shape[0], w1_w3_s_shape[1], static_cast<int64_t>(w1_w3_s_shape[2] / interleave[0]),
+         static_cast<int64_t>(interleave[0])});
+    w1_w3_scales_interleaved = w1_w3_scales_interleaved.permute({0, 2, 1, 3});
+    w1_w3_scales_interleaved =
+        w1_w3_scales_interleaved.reshape({w1_w3_s_shape[0], static_cast<int64_t>(w1_w3_s_shape[2] / interleave[0]),
+                                          static_cast<int64_t>(w1_w3_s_shape[1] * interleave[0])});
+    fc13_weight_scale.copy_(w1_w3_scales_interleaved.contiguous());
+    // 创建 cutlass moe layer（只需要创建一次）
+    std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+    CutlassMoeLayer cutlass_moe_layer = CutlassMoeLayer();
+    cutlass_moe_layer.Init(params, new_runtime_config, context_, kDeviceRank);
+    size_t workspace_size = cutlass_moe_layer.GetWorkspaceSize();
+    KLLM_LOG_INFO << fmt::format("CutlassMoeLayer WorkSpaceSize: {}", workspace_size);
+    cutlass_moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(workspace_size));
+    cutlass_moe_layer.Preprocess(new_model_config, new_runtime_config);
+
+    // 构建权重相关的输入（与 num_tokens 无关，只需要创建一次）
+    std::vector<Tensor> scales(2);
+    scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(fc13_weight_scale.size(0)), static_cast<size_t>(fc13_weight_scale.size(1)),
+                        static_cast<size_t>(fc13_weight_scale.size(2))},
+                       fc13_weight_scale.data_ptr());
+    scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                       {static_cast<size_t>(fc2_weight_scale.size(0)), static_cast<size_t>(fc2_weight_scale.size(1)),
+                        static_cast<size_t>(fc2_weight_scale.size(2))},
+                       fc2_weight_scale.data_ptr());
+    std::vector<Tensor> input_scales(2);
+    input_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, fc13_act_scale.data_ptr());
+    input_scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {1}, fc2_act_scale.data_ptr());
+    std::vector<Tensor> alpha(2);
+    alpha[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+                      {static_cast<size_t>(fc13_alpha.size(0)), static_cast<size_t>(fc13_alpha.size(1))},
+                      fc13_alpha.data_ptr());
+    alpha[1] =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+               {static_cast<size_t>(fc2_alpha.size(0)), static_cast<size_t>(fc2_alpha.size(1))}, fc2_alpha.data_ptr());
+
+    // 循环测试不同的 num_tokens
+    std::vector<size_t> num_tokens_list = {320, 448, 576, 704, 832, 960, 1088};
+    for (size_t num_tokens : num_tokens_list) {
+      // 创建输入
+      torch::Tensor hidden_states =
+          torch::randn({static_cast<int64_t>(num_tokens), static_cast<int64_t>(expert_hidden_size)}, dtype_option);
+      torch::Tensor routing_out =
+          torch::randn({static_cast<int64_t>(num_tokens), static_cast<int64_t>(expert_num)}, dtype_option);
+      // 创建输出
+      torch::Tensor cutlass_output =
+          torch::zeros({static_cast<int64_t>(num_tokens), static_cast<int64_t>(expert_hidden_size)}, dtype_option);
+
+      // 构建输入 input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts
+      std::vector<Tensor> inputs(4);
+      inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                         {static_cast<size_t>(hidden_states.size(0)), static_cast<size_t>(hidden_states.size(1))},
+                         hidden_states.data_ptr());
+      inputs[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                         {static_cast<size_t>(routing_out.size(0)), static_cast<size_t>(routing_out.size(1))},
+                         routing_out.data_ptr());
+      inputs[2] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                         {static_cast<size_t>(w1_w3_weight.size(0)), static_cast<size_t>(w1_w3_weight.size(1)),
+                          static_cast<size_t>(w1_w3_weight.size(2))},
+                         w1_w3_weight.data_ptr());
+      inputs[3] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8,
+                         {static_cast<size_t>(w2_weight.size(0)), static_cast<size_t>(w2_weight.size(1)),
+                          static_cast<size_t>(w2_weight.size(2))},
+                         w2_weight.data_ptr());
+      inputs[2].scales = &scales[0];
+      inputs[3].scales = &scales[1];
+      inputs[2].input_scales = &input_scales[0];
+      inputs[3].input_scales = &input_scales[1];
+      inputs[2].input_alpha = &alpha[0];
+      inputs[3].input_alpha = &alpha[1];
+
+      // 构建输出
+      std::vector<Tensor> outputs(1);
+      outputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
+                          {static_cast<size_t>(cutlass_output.size(0)), static_cast<size_t>(cutlass_output.size(1))},
+                          cutlass_output.data_ptr());
+
+      // 推理并测试性能
+      auto forward_func = [&]() { cutlass_moe_layer.Forward(inputs, outputs); };
+      float avg_time_ms = MeasureCudaExecutionTime(forward_func, context_->device->GetPrimaryComputeStream().Get());
     }
   }
 

@@ -16,13 +16,37 @@ namespace ksana_llm {
 
 #define TRTLLM_CUTLASS_MOE_CHUNK_SIZE ((size_t)(8 * 1024))
 
-inline size_t bit_width_of_bit_floor(size_t n) {
+// 计算n的位宽（最高有效位的位置+1）
+inline size_t bit_width(size_t n) {
   size_t width = 0;
-  while (n > 1) {
+  while (n > 0) {
     n >>= 1;
     ++width;
   }
-  return width + 1;
+  return width;
+}
+
+// 计算bit_floor(n)的位宽，即floor(log2(n)) + 1
+inline size_t bit_width_of_bit_floor(size_t n) { return bit_width(n); }
+
+// 计算bit_ceil(n)的位宽，即ceil(log2(n)) + 1
+inline size_t bit_width_of_bit_ceil(size_t n) {
+  if (n <= 1) return 1;
+  return bit_width(n - 1) + 1;
+}
+
+// dispatch函数：默认使用floor，在特定区间使用ceil
+inline size_t bit_width_dispatch(size_t n) {
+  // 基于deepseek-r1在当前搜索策略下profile出来的区间
+  if (384 < n && n <= 512) {
+    return bit_width_of_bit_ceil(n);
+  } else if (640 < n && n <= 768) {
+    return bit_width_of_bit_ceil(n);
+  } else if (896 < n && n <= 1024) {
+    return bit_width_of_bit_ceil(n);
+  } else {
+    return bit_width_of_bit_floor(n);
+  }
 }
 
 Status CutlassMoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
@@ -203,7 +227,7 @@ inline std::vector<int64_t> CutlassMoeLayer::GetBestTactic(const size_t& num_row
     return {};
   } else {
     if (num_rows <= TRTLLM_CUTLASS_MOE_CHUNK_SIZE) {
-      return config_map_[bit_width_of_bit_floor(num_rows)];
+      return config_map_[bit_width_dispatch(num_rows)];
     } else {
       return config_map_.back();  // 超出profile范围，取最后一个tactic
     }
