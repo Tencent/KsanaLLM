@@ -22,7 +22,8 @@ class StreamingIterator {
  public:
   StreamingIterator() {}
   StreamingIterator(const std::shared_ptr<Request> request, const std::shared_ptr<KsanaPythonInput> &ksana_python_input)
-      : request_(request), all_finished(false), ksana_python_input_(ksana_python_input), total_token_nums_(0) {
+      : request_(request), all_finished(false), ksana_python_input_(ksana_python_input), total_token_nums_(0),
+        prefix_cache_hit_tokens_read_(false), prefix_cache_hit_tokens_(0) {
     return_logprobs_ = ksana_python_input_->sampling_config.logprobs_num > 0;
   }
   ~StreamingIterator();
@@ -41,6 +42,10 @@ class StreamingIterator {
 
   // The total_token_nums, useful when notify event lost.
   size_t total_token_nums_;
+
+  // Cache for prefix_cache_hit_tokens, read only once
+  bool prefix_cache_hit_tokens_read_;
+  int prefix_cache_hit_tokens_;
 };
 
 }  // namespace ksana_llm

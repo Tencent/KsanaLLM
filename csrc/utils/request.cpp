@@ -96,6 +96,10 @@ Request::Request(const std::shared_ptr<KsanaPythonInput>& ksana_python_input,
 KsanaPythonOutput::KsanaPythonOutput(std::shared_ptr<Request> req) {
   finish_status = req->finish_status;
   input_tokens = req->input_tokens;
+  prefix_cache_hit_tokens = 0;
+  if (req->req_ctx && req->req_ctx->count("prefix_cache_hit_tokens")) {
+    prefix_cache_hit_tokens = std::stoi(req->req_ctx->at("prefix_cache_hit_tokens"));
+  }
   for (const auto& [output, req_logprobs, total_score] : req->output_group) {
     std::vector<int> req_output = {output.begin() + input_tokens.size(), output.end()};
     output_tokens.emplace_back(req_output);

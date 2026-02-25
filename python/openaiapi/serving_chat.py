@@ -37,7 +37,7 @@ from openaiapi.openai_protocol import (
     ChatCompletionRequest, 
     ChatCompletionResponseStreamChoice, 
     ChatCompletionResponse, ChatCompletionStreamResponse,
-    ChoiceLogprobs
+    ChoiceLogprobs, PromptTokenUsageInfo
 )
 from openaiapi.request_converter import RequestConverter
 from openaiapi.transformers_utils.chat_utils import ChatTemplateContentFormatOption
@@ -241,6 +241,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         previous_num_tokens = [0] * num_choices
         finish_reason_sent = [False] * num_choices
         num_prompt_tokens = 0
+        prefix_cache_hit_tokens = 0  # Initialize once for the entire stream
         
         previous_token_lengths = [0] * num_choices
         unchanged_count = [0] * num_choices
@@ -320,6 +321,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     else:
                         num_prompt_tokens = 0
                     role = self.get_chat_request_role(request)
+                    # Read prefix_cache_hit_tokens only once at the beginning
+                    if hasattr(ksana_python_output, 'prefix_cache_hit_tokens'):
+                        prefix_cache_hit_tokens = ksana_python_output.prefix_cache_hit_tokens
+                        logger.info(f"Stream: Read prefix_cache_hit_tokens = {prefix_cache_hit_tokens}")
 
                     # NOTE num_choices defaults to 1 so this usually executes
                     # once per request
@@ -693,6 +698,10 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             "completion_tokens": completion_tokens,
                             "total_tokens": num_prompt_tokens + completion_tokens
                         }
+                        if prefix_cache_hit_tokens > 0:
+                            usage_info["prompt_tokens_details"] = {
+                                "cached_tokens": prefix_cache_hit_tokens
+                            }
 
                     chunk = await self._generate_stream_chunk(
                         request_id, model_name, tokenizer,
@@ -902,11 +911,15 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         total_prompt_tokens = 0
         total_completion_tokens = 0
         role = self.get_chat_request_role(request) if request else "assistant"
+        cached_tokens_list = [0] * len(all_outputs)
         
         request_logprobs = getattr(request, 'logprobs', False) if request else False
         top_logprobs = getattr(request, 'top_logprobs', 0) if request_logprobs else 0
         try:
             for i, (status, output) in enumerate(all_outputs):
+                if status.OK() and hasattr(output, 'prefix_cache_hit_tokens'):
+                    cached_tokens_list[i] = output.prefix_cache_hit_tokens
+
                 full_output_text = ""
                 output_tokens = []
                 output_logprobs = None
@@ -1133,12 +1146,19 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     total_prompt_tokens = prompt_tokens * len(all_outputs)
                 else:
                     total_prompt_tokens = 0
-            
+            # Calc cached_tokens
+            total_cached_tokens = sum(cached_tokens_list)
+
             usage = UsageInfo(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
                 total_tokens=total_prompt_tokens + total_completion_tokens
             )
+
+            if total_cached_tokens > 0:
+                usage.prompt_tokens_details = PromptTokenUsageInfo(
+                    cached_tokens=total_cached_tokens
+                )
             
             response = ChatCompletionResponse(
                 id=request_id,

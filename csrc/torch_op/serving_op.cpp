@@ -192,6 +192,7 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def_readwrite("cache_stat", &ksana_llm::KsanaPythonOutput::cache_stat)
       .def_readwrite("response", &ksana_llm::KsanaPythonOutput::response)
       .def_readwrite("embedding", &ksana_llm::KsanaPythonOutput::embedding)
+      .def_readwrite("prefix_cache_hit_tokens", &ksana_llm::KsanaPythonOutput::prefix_cache_hit_tokens)
       .def_readwrite("finish_status", &ksana_llm::KsanaPythonOutput::finish_status);
 
   // Export `StreamingIterator` to python.

@@ -735,7 +735,11 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       is_first_prefill_step = false;
       shared_token_num = planning_workload.prefill_start_offset;
     }
-
+    REPORT_METRIC("prefix_cache_hit_ratio",
+                 static_cast<double>(shared_token_num) / req->GetPrefillingTokens().size());
+    if (req->req_ctx && shared_token_num > 0) {
+      (*req->req_ctx)["prefix_cache_hit_tokens"] = std::to_string(shared_token_num);
+    }
     // If splitfuse is enabled, and token number to be processed is larger than split_fuse_token_num,
     // adjust planning workload
     size_t req_step_token_num = seq_token_num - shared_token_num;
@@ -846,6 +850,8 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         if (req->flexible_cached_copy_tasks.size() > 0) {
           REPORT_COUNTER("flexible_cache_hit_req_num", static_cast<size_t>(1));
           REPORT_COUNTER("flexible_cache_hit_token_num", req->flexible_cached_copy_tasks.size());
+          REPORT_METRIC("flexible_cache_hit_ratio",
+                       static_cast<double>(req->flexible_cache_len) / req->GetPrefillingTokens().size());
         }
 
         req->SetCacheHitStatus(shared_token_num, is_first_prefill_step);

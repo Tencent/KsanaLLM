@@ -239,6 +239,9 @@ class Request {
   // Whether the request hve been aborted by client.
   bool aborted = false;
 
+  // The hits nums of prefix caching.
+  int prefix_cache_hit_tokens;
+
   // The finish status of this request.
   Status finish_status;
 
@@ -291,6 +294,9 @@ struct KsanaPythonOutput {
 
   // The output tokens of this request.
   std::vector<std::vector<int>> output_tokens;
+
+  // The hits nums of prefix caching.
+  int prefix_cache_hit_tokens = 0;
 
   // Store token and their corresponding float probability values.
   std::vector<std::vector<std::vector<std::pair<int, float>>>> logprobs;

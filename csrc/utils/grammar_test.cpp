@@ -82,7 +82,7 @@ TEST_F(GrammarBackendTest, CompileJSONSchemaTest) {
 
     // 测试TokenizerInfo
     const auto& tokenizer_info = compiled_grammar->GetTokenizerInfo();
-    EXPECT_EQ(tokenizer_info.GetVocabSize(), vocab_size_);
+    EXPECT_EQ(tokenizer_info.GetVocabSize(), vocab_info_.vocab_size);
   }
 #else
   GTEST_SKIP() << "CompileJSONSchema is not supported on non-CUDA platforms";

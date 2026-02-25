@@ -67,6 +67,16 @@ bool StreamingIterator::AddOutput(ksana_llm::KsanaPythonOutput& ksana_python_out
 
   total_token_nums_ = total_token_nums;
   ksana_python_output.input_tokens = request_->input_tokens;
+
+  // Transfer prefix_cache_hit_tokens only once
+  if (!prefix_cache_hit_tokens_read_) {
+    prefix_cache_hit_tokens_read_ = true;
+    if (request_->req_ctx && request_->req_ctx->count("prefix_cache_hit_tokens")) {
+      prefix_cache_hit_tokens_ = std::stoi(request_->req_ctx->at("prefix_cache_hit_tokens"));
+    }
+  }
+  ksana_python_output.prefix_cache_hit_tokens = prefix_cache_hit_tokens_;
+
   for (size_t i = 0; i < request_->output_group.size(); i++) {
     OutputTuple& output = request_->output_group[i];
     const auto& output_tokens = std::get<0>(output);
