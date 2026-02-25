@@ -176,7 +176,8 @@ void GenerationController::FilterGeneratorDraftTokens(std::vector<std::shared_pt
     req->accepted_tokens.swap(draft_tokens);
     req->accepted_tokens.resize(draft_hit_num);
     // Delete logprobs of tokens that were not accepted.
-    size_t unaccepted_num = req->sampling_result_tokens.size() - kStepGenerateTokenNum - draft_hit_num;
+    size_t unaccepted_num = draft_tokens.size() > 0 ?
+                            req->sampling_result_tokens.size() - kStepGenerateTokenNum - draft_hit_num : 0;
     for (size_t i = 0; i < unaccepted_num; ++i) {
       if (!req->logprobs.empty()) req->logprobs.pop_back();
     }

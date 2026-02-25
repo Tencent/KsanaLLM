@@ -184,6 +184,7 @@ class LlamaTest : public testing::Test {
     std::vector<std::vector<std::pair<int, float>>> logprobs;
     std::vector<float> prompt_probs;
     std::vector<int> sampling_result_tokens;
+    auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
     sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids);
     sample_req.logits_offset = forward_reqs[0].logits_offset;
     sample_req.sampling_token_num = 1;
@@ -193,6 +194,7 @@ class LlamaTest : public testing::Test {
     sample_req.logits_buf = llama->GetLogitsPtr(schedule_id);
     sample_req.model_config = &model_config;
     sample_req.sampling_config = &sampling_config;
+    sample_req.request_target = request_target;
     BatchSchedulerConfig batch_scheduler_config;
     Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
 

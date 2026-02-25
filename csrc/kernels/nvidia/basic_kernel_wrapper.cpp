@@ -28,8 +28,8 @@
 #include "csrc/kernels/nvidia/moe_utils/moe_utils.h"
 #include "csrc/kernels/nvidia/others/sglang/main/elementwise/concat_mla.h"
 #include "csrc/kernels/nvidia/others/sglang/main/quantization/fp8/per_token_group_quant.h"
-#include "csrc/kernels/nvidia/others/vllm/main/tokenweave/tokenweave_fused_kernels.h"
 #include "csrc/kernels/nvidia/others/tensorrt-llm/main/communication_kernels/trtllm_all_reduce.h"
+#include "csrc/kernels/nvidia/others/vllm/main/tokenweave/tokenweave_fused_kernels.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy.h"
 #include "csrc/kernels/nvidia/paged_attention/cache_copy_flash_attn_layout.h"
 #include "csrc/kernels/nvidia/paged_attention/mla_cache_copy.h"
@@ -686,8 +686,9 @@ RUN_TRT_ALLREDUCE(__nv_bfloat16);
 
 template <typename T>
 void RunTrtFusedAllReduceResidualNorm(void* input, const int rank, const int token_num, const int hidden_dim,
-                     const std::vector<void*>& workspace_d_ptrs, void* d_rms_gamma_ptr, float rms_eps,
-                     void* residual_in_ptr, void* residual_out_ptr, void* norm_out_ptr, cudaStream_t stream) {
+                                      const std::vector<void*>& workspace_d_ptrs, void* d_rms_gamma_ptr, float rms_eps,
+                                      void* residual_in_ptr, void* residual_out_ptr, void* norm_out_ptr,
+                                      cudaStream_t stream) {
   llm_kernels::nvidia::AllReduceFusionParams<T> params;
   params.nranks = static_cast<int>(workspace_d_ptrs.size());
   params.rank = rank;
@@ -705,9 +706,9 @@ void RunTrtFusedAllReduceResidualNorm(void* input, const int rank, const int tok
   params.pattern = llm_kernels::nvidia::AllReduceFusionPattern::kARResidualRMSNorm;
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::allreduce_fusion_op(params));
 }
-#define RUN_TRT_FUSED_ALLREDUCE_RESIDUAL_NORM(T)                                               \
-  template void RunTrtFusedAllReduceResidualNorm<T>(void*, const int, const int, const int,    \
-    const std::vector<void*>&, void*, float, void*, void*, void*, cudaStream_t)
+#define RUN_TRT_FUSED_ALLREDUCE_RESIDUAL_NORM(T)                                                                       \
+  template void RunTrtFusedAllReduceResidualNorm<T>(void*, const int, const int, const int, const std::vector<void*>&, \
+                                                    void*, float, void*, void*, void*, cudaStream_t)
 RUN_TRT_FUSED_ALLREDUCE_RESIDUAL_NORM(float);
 RUN_TRT_FUSED_ALLREDUCE_RESIDUAL_NORM(half);
 RUN_TRT_FUSED_ALLREDUCE_RESIDUAL_NORM(__nv_bfloat16);
@@ -926,6 +927,54 @@ void CalcLogprobs(float* logits, float* temperatures, int vocab_size, int bs, in
   logits_idx = logits_idx.to(torch::kCPU).view({-1});
   memcpy(logprobs, logits_sort.data_ptr<float>(), logprobs_num * bs * sizeof(float));
   memcpy(token_ids, logits_idx.data_ptr<int64_t>(), logprobs_num * bs * sizeof(int64_t));
+}
+
+/*
+ * Calculate input token logprobs for prompt tokens.
+ * This function is used to compute the top-k log probabilities and token IDs for tokens at specified input positions in
+ * the batch.
+ *
+ * Parameters:
+ *   logits: Input logits tensor of shape [bs, vocab_size]
+ *   temperatures: Optional temperature values for each batch element, used for scaling logits before softmax
+ *   vocab_size: Size of the vocabulary
+ *   bs: Batch size (number of input positions)
+ *   input_top_logprobs_res: Output vector to store top-k (token_id, logprobs) pairs for each batch element
+ *   max_top_num: Number of top tokens to return for specified input positions
+ *
+ * Process:
+ *   1. Apply temperature scaling if temperatures are provided
+ *   2. Compute log softmax over the vocabulary dimension
+ *   3. Extract top-k tokens and their log probabilities
+ *   4. Copy results back to CPU and store in input_top_logprobs_res
+ */
+void CalcInputLogprobs(float* logits, float* temperatures, int vocab_size, int bs,
+                       std::vector<std::vector<std::pair<int, float>>>& input_top_logprobs_res, int max_top_num) {
+  auto options = torch::TensorOptions().device(torch::kCUDA, 0).dtype(torch::kFloat32);
+  auto input_logits_tensor = torch::from_blob(logits, {bs, vocab_size}, options);
+
+  if (temperatures != nullptr) {
+    auto temperatures_tensor = torch::from_blob(temperatures, {bs}, options);
+    input_logits_tensor = input_logits_tensor.div_(temperatures_tensor.unsqueeze_(1));
+  }
+  input_logits_tensor = input_logits_tensor.log_softmax(-1);
+  CUDA_CHECK(
+      cudaMemcpy(logits, input_logits_tensor.data_ptr(), bs * vocab_size * sizeof(float), cudaMemcpyDeviceToDevice));
+
+  auto top_ret = input_logits_tensor.topk(max_top_num, 1);
+  auto top_values_tensor = std::get<0>(top_ret).contiguous().to(torch::kCPU).view({-1});
+  auto top_indices_tensor = std::get<1>(top_ret).contiguous().to(torch::kCPU).view({-1});
+  std::vector<float> input_top_logprobs(bs * max_top_num);
+  std::vector<int64_t> input_top_ids(bs * max_top_num);
+  memcpy(input_top_logprobs.data(), top_values_tensor.data_ptr<float>(), bs * max_top_num * sizeof(float));
+  memcpy(input_top_ids.data(), top_indices_tensor.data_ptr<int64_t>(), bs * max_top_num * sizeof(int64_t));
+
+  for (int i = 0; i < bs; ++i) {
+    for (int j = 0; j < max_top_num; ++j) {
+      input_top_logprobs_res[i][j] =
+          std::make_pair(input_top_ids[i * max_top_num + j], input_top_logprobs[i * max_top_num + j]);
+    }
+  }
 }
 
 template <typename T>

@@ -323,6 +323,7 @@ static Status SerializeInferRequests(const std::vector<std::shared_ptr<InferRequ
       SerializeVector<int>(request_describe.token_id, ptr, offset);
       SerializeVector<std::pair<int, int>>(request_describe.slice_pos, ptr, offset);
       SerializeEnum<TokenReduceMode>(request_describe.token_reduce_mode, ptr, offset);
+      SerializePod<int>(request_describe.input_top_logprobs_num, ptr, offset);
     }
 
     // response doesn't need to be transferred
@@ -459,6 +460,7 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
       DeserializeVector<int>(request_describe.token_id, ptr, offset);
       DeserializeVector<std::pair<int, int>>(request_describe.slice_pos, ptr, offset);
       request_describe.token_reduce_mode = DeserializeEnum<TokenReduceMode>(ptr, offset);
+      request_describe.input_top_logprobs_num = DeserializePod<int>(ptr, offset);
       req->request_target.emplace(target, request_describe);
     }
 

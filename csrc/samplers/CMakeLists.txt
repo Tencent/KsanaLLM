@@ -28,4 +28,4 @@ target_link_libraries(samplers PUBLIC cache_manager utils ${samplers_nvidia_LIBS
 # for test
 file(GLOB_RECURSE samplers_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/samplers/*test.cpp)
-# cpp_test(samplers_test SRCS ${samplers_test_SRCS} DEPS samplers)
+cpp_test(samplers_test SRCS ${samplers_test_SRCS} DEPS samplers)

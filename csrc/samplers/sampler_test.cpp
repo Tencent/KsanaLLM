@@ -23,11 +23,9 @@ class SamplerTest : public testing::Test {
 
  protected:
   void SetUp() override {
-    context_ = std::make_shared<Context>();
-
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
-    std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
+    std::filesystem::path config_path_relate = parent_path / "../../examples/llama7b/ksana_llm.yaml";
     std::string config_path = std::filesystem::absolute(config_path_relate).string();
 
     const auto &env = Singleton<Environment>::GetInstance();
@@ -44,6 +42,14 @@ class SamplerTest : public testing::Test {
 
     BatchSchedulerConfig batch_scheduler_config;
     Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
+
+    context_ = std::make_shared<Context>();
+    context_->global.reset(new GlobalContext(1, 1, 1, env));
+    context_->global->InitDistributedConfig();
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device = std::make_shared<DeviceContext>(1);
+    context_->device->ext->InitNcclParam(nccl_uid);
+
     sampler_ = std::make_shared<DerivedSampler>(batch_scheduler_config, device_id_, context_);
 
     // The default sampling mode is greedy.
@@ -67,6 +73,7 @@ class SamplerTest : public testing::Test {
 
   SamplingRequest GetSamlingRequest() {
     SamplingRequest sample_req;
+    auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
     sample_req.input_tokens = std::make_shared<std::vector<int>>(token_ids_);
     sample_req.sampling_token_num = sampling_token_num_;
     sample_req.sampling_result_tokens = &sampling_result_tokens_;
@@ -79,6 +86,7 @@ class SamplerTest : public testing::Test {
     sample_req.logits_buf = reinterpret_cast<float *>(logits_buf_);
     sample_req.sampling_config = &sampling_config_;
     sample_req.last_step_token_num = last_step_token_num_;
+    sample_req.request_target = request_target;
     return sample_req;
   }
 
@@ -191,7 +199,7 @@ TEST_F(SamplerTest, ArgMaxSamplerTest) {
   SetLogitsBuf(logits_buf_cpu);
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
   EXPECT_EQ(6, (*sample_req.sampling_result_tokens).back());
 }
@@ -216,7 +224,7 @@ TEST_F(SamplerTest, ArgMaxEqualSamplerTest) {
   SetLogitsBuf(logits_buf_cpu);
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, (*sample_req.sampling_result_tokens).size());
   EXPECT_EQ(3, (*sample_req.sampling_result_tokens).back());
 }
@@ -270,7 +278,7 @@ TEST_F(SamplerTest, LogitsTargetGatherAllTest) {
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
   // 执行 Sampling
-  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
 
   // 注意：对于 GATHER_ALL 模式，CopyProbsOutputToRequests 方法会跳过将结果复制到 response 中
   // 因此我们不期望在 response 中找到 "logits" 数据
@@ -293,7 +301,7 @@ TEST_F(SamplerTest, LogprobsSamplerTest) {
   sampling_config_.logprobs_num = 2;
   std::vector<SamplingRequest> sample_reqs = {sample_req};
 
-  sampler_->Sampling(0, sample_reqs, context_->device->GetPrimaryComputeStream());
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
   EXPECT_EQ(1, sample_req.logprobs->size());
 
   // logprobs is not supported in ACL.
@@ -307,6 +315,65 @@ TEST_F(SamplerTest, LogprobsSamplerTest) {
 #endif
 
   sampling_config_.logprobs_num = 0;
+}
+
+
+TEST_F(SamplerTest, InputLogprobsSamplerTest) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+  SamplingRequest sample_req = GetSamlingRequest();
+
+  sample_req.sampling_config->temperature = 0.8f;
+  sample_req.sampling_config->logprobs_num = 0;
+  std::unordered_map<std::string, ksana_llm::TargetDescribe> request_target;
+  ksana_llm::TargetDescribe target_describe;
+  target_describe.slice_pos.push_back({0, 2});  // 获取前三个 token 的 logits
+  target_describe.token_reduce_mode = TokenReduceMode::GATHER_TOKEN_ID;
+  target_describe.input_top_logprobs_num = 2;
+  request_target["logits"] = target_describe;
+  sample_req.request_target = std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
+  sample_req.logits_custom_length = 3;
+  sample_req.sampling_token_num = sample_req.logits_custom_length;
+  std::vector<float> logits_buf_cpu = {0.0, 1.0, 2.0, 1.5, 0.7, 1.8};
+  SetLogitsBuf(logits_buf_cpu);
+
+  std::unordered_map<std::string, PythonTensor> response_map;
+  PythonTensor python_tensor;
+  response_map["logits"] = python_tensor;
+  sample_req.response = &response_map;
+
+  std::vector<SamplingRequest> sample_reqs = {sample_req};
+
+  // logprobs is not supported in ACL.
+#ifdef ENABLE_CUDA
+  sampler_->Sampling(sample_reqs, context_->device->GetPrimaryComputeStream());
+  // 验证 CalcInputLogprobs 计算结果
+  EXPECT_EQ(sample_req.logits_custom_length, (*sample_req.logprobs).size());
+  EXPECT_EQ(target_describe.input_top_logprobs_num, (*sample_req.logprobs)[0].size());
+
+  if (!sample_req.logprobs->empty()) {
+    MemcpyAsync(logits_buf_cpu.data(), logits_buf_, sample_req.sampling_token_num * sizeof(float),
+                MEMCPY_DEVICE_TO_HOST, context_->device->GetH2DStream());
+    StreamSynchronize(context_->device->GetH2DStream());
+
+    EXPECT_NEAR(-10.37f, logits_buf_cpu[0], 1e-2);
+    EXPECT_NEAR(-9.12f, logits_buf_cpu[1], 1e-2);
+    EXPECT_NEAR(-7.87f, logits_buf_cpu[2], 1e-2);
+
+    const auto &logprobs_result = (*sample_req.logprobs);
+    EXPECT_EQ(sample_req.logits_custom_length, logprobs_result.size());
+    EXPECT_EQ(target_describe.input_top_logprobs_num, logprobs_result[0].size());
+    EXPECT_EQ(2, logprobs_result[0][0].first);
+    EXPECT_NEAR(-7.87f, logprobs_result[0][0].second, 1e-2);
+    EXPECT_EQ(5, logprobs_result[0][1].first);
+    EXPECT_NEAR(-8.12f, logprobs_result[0][1].second, 1e-2);
+    EXPECT_EQ(1, logprobs_result[1][0].first);
+    EXPECT_NEAR(-10.37f, logprobs_result[1][0].second, 1e-2);
+    EXPECT_EQ(0, logprobs_result[1][1].first);
+    EXPECT_NEAR(-10.37f, logprobs_result[1][1].second, 1e-2);
+  }
+#endif
 }
 
 TEST_F(SamplerTest, MTPSampleTest) {

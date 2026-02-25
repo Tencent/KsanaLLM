@@ -707,9 +707,21 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     size_t seq_token_num = req->GetPlanningSequenceLen();  // Trying to process remaining prefilling tokens
     ScheduleTaskWorkload planning_workload = req->GetPlanningWorkload();
     if (planning_workload.prefill_start_offset == 0) {
+      // NOTE (winminkong): For input logits requests,
+      // perform prefix block matching only for the tokens preceding the returned logits position.
+      size_t prepared_shared_token_num = seq_token_num;
+      if (runtime_config_.enable_prefix_caching) {
+        auto it = req->request_target.find("logits");
+        if (it != req->request_target.end() && !it->second.slice_pos.empty()) {
+            prepared_shared_token_num = it->second.slice_pos.front().first;
+        }
+      }
+      KLLM_LOG_SCHEDULER << "req_id: " << req->req_id
+                         << ", seq token num = " << seq_token_num
+                         << ", prepared for prefix cached token num = " << prepared_shared_token_num;
       // Find shared blocks in first step
       size_t shared_block_num = 0;
-      cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->GetPrefillingTokens(), seq_token_num,
+      cache_manager_->GetRequestPrefixBlockNumber(req->req_id, req->GetPrefillingTokens(), prepared_shared_token_num,
                                                   shared_block_num, req_step_block_num, shared_token_num);
       if (shared_token_num > 0) {
         REPORT_COUNTER("prefix_cache_hit_req_num", static_cast<size_t>(1));
