@@ -31,7 +31,7 @@ enum class ModelArchitecture {
   ARCH_MINICPM,
   // mixtral
   ARCH_MIXTRAL,
-  // DeepSeek V2/V3/R1/V32 or Kimi K2
+  // DeepSeek V2/V3/R1/V32 or Kimi K2 or GLM-5
   ARCH_DEEPSEEK,
   // internlm2
   ARCH_INTERNLM2,

@@ -25,7 +25,7 @@ struct RoPEScalingFactor {
   std::vector<int> xdrope_section{};  // for arc-hunyuan-video
 
   // deepseek-yarn config params
-  bool use_deepseek_yarn{false};
+  bool use_deepseek_rope{false};
   float beta_fast{32.0f};
   float beta_slow{1.0f};
   float mscale{1.0f};
@@ -216,6 +216,7 @@ struct DsaConfig {
   uint32_t index_head_dim = 0;
   uint32_t index_n_heads = 0;
   uint32_t index_topk = 0;
+  bool indexer_rope_interleave = false;
 };
 
 // The model informations.

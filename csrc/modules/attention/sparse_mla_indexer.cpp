@@ -43,10 +43,6 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
                                         model_creation_config.layernorm_config.layernorm_eps, creation_context,
                                         layer_prefix + ".indexer.k_norm.bias");
 
-  // Calculate local layer index for Pipeline Parallelism
-  // In PP mode, KV cache is organized by local layer index (0 to local_num_layers-1)
-  // But weights are accessed by global layer index
-  const int local_layer_idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
   // Initialize flash and paged indexer layers with local layer index
   flash_sparse_mla_indexer_layer_ = std::make_unique<FlashSparseMlaIndexerLayer>();
   paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
@@ -68,14 +64,15 @@ SparseMlaIndexer::SparseMlaIndexer(int layer_idx, LayerCreationContext& creation
   indexer_param.push_back(attn_config.model_config.rope_scaling_factor_config);  // 10: rope scaling
   indexer_param.push_back(static_cast<int>(attn_config.max_batch_size));         // 11: max_batch_size
   indexer_param.push_back(attn_config.max_position_embeddings);                  // 12: max_seq_len
-  indexer_param.push_back(local_layer_idx);                                      // 13: layer_idx
+  indexer_param.push_back(attn_config.idx);                                      // 13: local_layer_idx
+  indexer_param.push_back(model_config.dsa_config.indexer_rope_interleave);      // 14: rope_interleave
   flash_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   flash_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(flash_sparse_mla_indexer_layer_->GetWorkspaceSize()));
 
-  indexer_param.push_back(static_cast<int>(attn_config.layer_num_on_node));          // 14: layer_num_on_node
-  indexer_param.push_back(static_cast<int>(attn_config.max_decode_tokens_per_req));  // 15: max_decode_tokens_per_req
+  indexer_param.push_back(static_cast<int>(attn_config.layer_num_on_node));          // 15: layer_num_on_node
+  indexer_param.push_back(static_cast<int>(attn_config.max_decode_tokens_per_req));  // 16: max_decode_tokens_per_req
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(

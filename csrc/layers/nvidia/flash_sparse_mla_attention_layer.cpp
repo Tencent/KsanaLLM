@@ -133,7 +133,7 @@ Status FlashSparseMlaAttentionLayer::ForwardT(const std::vector<Tensor>& input_t
                   this->context_->device->GetPrimaryComputeStream());
     workspace_ptr += token_num * dst_pitch;
     expanded_out_ptr = reinterpret_cast<SCALAR_T*>(workspace_ptr);
-    workspace_ptr += token_num * src_pitch;
+    workspace_ptr += token_num * dst_pitch;
   }
   // Invoke sparse mla kernel to compute the output [token_num, num_heads_q, kv_lora_rank]
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(

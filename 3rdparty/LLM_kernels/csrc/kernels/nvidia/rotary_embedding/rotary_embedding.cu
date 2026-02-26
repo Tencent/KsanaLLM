@@ -510,7 +510,6 @@ void RotaryEmbeddingCuda::SetConfig(void* cos_sin_cache, const int rotary_dim, c
   params_.beta_slow = beta_slow;
   params_.mscale = mscale;
   params_.mscale_all_dim = mscale_all_dim;
-  params_.use_deepseek_rope = use_deepseek_rope;
   if (use_deepseek_rope) {
     params_.query_stride = num_heads * rotary_dim;
     params_.key_stride = rotary_dim;

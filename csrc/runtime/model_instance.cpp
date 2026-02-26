@@ -102,9 +102,9 @@ void ModelInstance::Load() {
     type = "mixtral";
     CreateModelInstance<MixtralModel>(model_config_, runtime_config_, context_, model_instance_, weight_instance_);
   } else if (unified_model_type.find("deepseek") != std::string::npos ||
-             unified_model_type.find("kimi_k2") != std::string::npos) {
+             unified_model_type.find("kimi_k2") != std::string::npos ||
+             unified_model_type.find("glm_moe_dsa") != std::string::npos) {
     type = "deepseek_v3";
-    // deepseek v2 and v3 share a weight and model build process
     CreateModelInstance<DeepSeekV3Model>(model_config_, runtime_config_, context_, model_instance_, weight_instance_);
   } else if (unified_model_type.find("minicpm") != std::string::npos) {
     type = "minicpm";

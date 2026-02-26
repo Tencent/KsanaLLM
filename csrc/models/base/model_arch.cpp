@@ -33,6 +33,7 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"deepseek_v2", ModelArchitecture::ARCH_DEEPSEEK},
     {"deepseek_v3", ModelArchitecture::ARCH_DEEPSEEK},
     {"deepseek_v32", ModelArchitecture::ARCH_DEEPSEEK},
+    {"glm_moe_dsa", ModelArchitecture::ARCH_DEEPSEEK},
     {"kimi_k2", ModelArchitecture::ARCH_DEEPSEEK},
     {"internlm2", ModelArchitecture::ARCH_INTERNLM2},
     {"internlmxcomposer2", ModelArchitecture::ARCH_INTERNLMXCOMPOSER2},

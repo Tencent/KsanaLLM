@@ -150,8 +150,8 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
     if (GetDecodeTokenNumThreshold() > kDeepGemmMaxQSeqLen) {
       expanded_input_length =
           Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * GetDecodeTokenNumThreshold()});
-      expanded_block_table =
-          Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_table_block_num * GetDecodeTokenNumThreshold()});
+      expanded_block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                                    {max_batch_size * max_table_block_num * GetDecodeTokenNumThreshold()});
     }
   }
 #ifdef ENABLE_CUDA

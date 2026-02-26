@@ -86,7 +86,7 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
     } else if (rope_scaling_factor_config.type == "yarn") {
       scaling_factor = rope_scaling_factor_config.factor;
       float attn_factor = 1.0f;
-      if (rope_scaling_factor_config.use_deepseek_yarn) {
+      if (rope_scaling_factor_config.use_deepseek_rope) {
         rotary_dim = qk_rope_head_dim_;  // mla rope dim
         beta_fast = rope_scaling_factor_config.beta_fast;
         beta_slow = rope_scaling_factor_config.beta_slow;
@@ -122,7 +122,9 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
       } else {
         xdrope_section_ptr = nullptr;
       }
-    } else if (rope_scaling_factor_config.type != "default") {
+    } else if (rope_scaling_factor_config.type == "default") {
+      attn_scale_ = 1.0f / std::sqrt(head_size_);
+    } else {
       KLLM_THROW(fmt::format("Unsupport rope scaling type: {}.", rope_scaling_factor_config.type));
     }
     rotary_embedding_cuda_.emplace();
@@ -130,7 +132,7 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
         cos_sin_cache_ptr, rotary_dim, max_position_embeddings, base, head_size_, head_size_, num_heads_, num_kv_heads_,
         stride_size_, is_neox, context_->device->GetPrimaryComputeStream().Get(), rotary_embedding_type, scaling_factor,
         low_freq_factor, high_freq_factor, original_max_position_embeddings, scaling_alpha, mrope_section_ptr,
-        xdrope_section_ptr, beta_fast, beta_slow, mscale, mscale_all_dim, rope_scaling_factor_config.use_deepseek_yarn);
+        xdrope_section_ptr, beta_fast, beta_slow, mscale, mscale_all_dim, rope_scaling_factor_config.use_deepseek_rope);
   } else if (position_encoding == PositionEncoding::ALIBI) {
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GetAlibiSlopesCuda(reinterpret_cast<float*>(cos_sin_cache_ptr),
                                                                   num_heads_ * tensor_para_size_,
@@ -168,6 +170,7 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
   rotary_embedding_cuda.emplace();
 
   int rotary_dim = rope_head_dim;
+  auto rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::DEFAULT;
 
   // YARN scaling parameters
   float scaling_factor = rope_scaling_factor_config.factor;
@@ -178,15 +181,20 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
   float mscale_all_dim = 1.0f;
   int original_max_position_embeddings = rope_scaling_factor_config.original_max_position_embeddings;
 
-  if (rope_scaling_factor_config.use_deepseek_yarn) {
-    // DeepSeek YARN specific configuration
-    beta_fast = rope_scaling_factor_config.beta_fast;
-    beta_slow = rope_scaling_factor_config.beta_slow;
-    mscale_all_dim = rope_scaling_factor_config.mscale_all_dim;
-    mscale = AttentionLayer::deepseek_yarn_get_mscale(scaling_factor, rope_scaling_factor_config.mscale) /
-             AttentionLayer::deepseek_yarn_get_mscale(scaling_factor, mscale_all_dim) * attn_factor;
-  } else {
-    mscale = AttentionLayer::common_yarn_get_mscale(scaling_factor) * attn_factor;
+  if (rope_scaling_factor_config.type == "yarn") {
+    if (rope_scaling_factor_config.use_deepseek_rope) {
+      // DeepSeek YARN specific configuration
+      beta_fast = rope_scaling_factor_config.beta_fast;
+      beta_slow = rope_scaling_factor_config.beta_slow;
+      mscale_all_dim = rope_scaling_factor_config.mscale_all_dim;
+      mscale = AttentionLayer::deepseek_yarn_get_mscale(scaling_factor, rope_scaling_factor_config.mscale) /
+               AttentionLayer::deepseek_yarn_get_mscale(scaling_factor, mscale_all_dim) * attn_factor;
+    } else {
+      mscale = AttentionLayer::common_yarn_get_mscale(scaling_factor) * attn_factor;
+    }
+    rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING;
+  } else if (rope_scaling_factor_config.type != "default") {
+    KLLM_THROW(fmt::format("Unsupport rope scaling type: {}.", rope_scaling_factor_config.type));
   }
 
   // Initialize rotary embedding with YARN configuration
@@ -195,7 +203,7 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
                                       1,         // num_kv_heads = num_heads for indexer
                                       head_dim,  // stride_size
                                       is_neox,   // MLA uses False, Indexer uses True
-                                      stream, llm_kernels::nvidia::RotaryEmbeddingType::YARN_SCALING, scaling_factor,
+                                      stream, rotary_embedding_type, scaling_factor,
                                       1.0f,  // low_freq_factor (not used in YARN)
                                       4.0f,  // high_freq_factor (not used in YARN)
                                       original_max_position_embeddings,
@@ -203,7 +211,7 @@ Status InitYarnRotaryEmbedding(std::optional<llm_kernels::nvidia::RotaryEmbeddin
                                       nullptr,  // mrope_section_ptr (not used in YARN)
                                       nullptr,  // xdrope_section_ptr (not used in YARN)
                                       beta_fast, beta_slow, mscale, mscale_all_dim,
-                                      rope_scaling_factor_config.use_deepseek_yarn);
+                                      rope_scaling_factor_config.use_deepseek_rope);
 
   return Status();
 }

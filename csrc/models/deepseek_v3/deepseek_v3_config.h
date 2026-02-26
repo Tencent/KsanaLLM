@@ -53,11 +53,18 @@ inline void PrepareDeepSeekV3Attributes(const nlohmann::json& config_json, Model
   model_config.mla_config.v_head_dim = config_json.value("v_head_dim", 128);
   model_config.size_per_head = model_config.mla_config.qk_nope_head_dim + model_config.mla_config.qk_rope_head_dim;
   // For deepseek sparse mla config
-  if (model_config.type == "deepseek_v32") {
+  if (model_config.type == "deepseek_v32" || model_config.type == "glm_moe_dsa") {
     model_config.use_dsa = true;
     model_config.dsa_config.index_head_dim = config_json.value("index_head_dim", 128);
     model_config.dsa_config.index_n_heads = config_json.value("index_n_heads", 64);
     model_config.dsa_config.index_topk = config_json.value("index_topk", 2048);
+  }
+  if (model_config.type == "glm_moe_dsa") {
+    model_config.dsa_config.indexer_rope_interleave = config_json.value("indexer_rope_interleave", true);
+    model_config.rope_theta =
+        config_json.value("rope_parameters", nlohmann::json::object()).value("rope_theta", 1000000);
+    model_config.rope_scaling_factor_config.type =
+        config_json.value("rope_parameters", nlohmann::json::object()).value("rope_type", "default");
   }
 }
 

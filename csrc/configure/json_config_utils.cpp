@@ -12,7 +12,7 @@
 namespace ksana_llm {
 
 DataType GetModelDataType(const nlohmann::json &config_json) {
-  std::string dtype_raw = config_json.value("torch_dtype", "float16");
+  std::string dtype_raw = config_json.value("torch_dtype", config_json.value("dtype", "float16"));
   std::string dtype_str = dtype_raw;
 
   // unify it to lower case

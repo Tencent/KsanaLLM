@@ -32,7 +32,7 @@
 namespace ksana_llm {
 
 DataType GetModelDataType(const nlohmann::json &config_json, ModelConfig &model_config) {
-  std::string data_type_raw_str = config_json.value("torch_dtype", "float16");
+  std::string data_type_raw_str = config_json.value("torch_dtype", config_json.value("dtype", "float16"));
   std::string unified_data_type_raw_str = data_type_raw_str;
   // unify it to lower case
   std::transform(unified_data_type_raw_str.begin(), unified_data_type_raw_str.end(), unified_data_type_raw_str.begin(),
@@ -217,10 +217,6 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
         model_config.rope_scaling_factor_config.original_max_position_embeddings =
             rope_scaling_setting.value("original_max_position_embeddings", 32768);
         // for deepseek_yarn config
-        if (model_config.use_mla) {
-          // deepseek v2 and v3 have the same yarn implementation
-          model_config.rope_scaling_factor_config.use_deepseek_yarn = true;
-        }
         model_config.rope_scaling_factor_config.beta_fast = rope_scaling_setting.value("beta_fast", 32.0f);
         model_config.rope_scaling_factor_config.beta_slow = rope_scaling_setting.value("beta_slow", 1.0f);
         model_config.rope_scaling_factor_config.mscale = rope_scaling_setting.value("mscale", 1.0f);
@@ -282,6 +278,10 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
       KLLM_LOG_DEBUG << "InternLM2 Model use InternLM2RotaryEmbedding";
       model_config.rope_scaling_factor_config.type = "internlm2_dynamic";
     }
+  }
+  if (model_config.use_mla) {
+    // MLA model has special rotary dim
+    model_config.rope_scaling_factor_config.use_deepseek_rope = true;
   }
 
   model_config.max_training_seq_len = static_cast<int>(derived_max_model_len);
@@ -494,7 +494,8 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
         PrepareHunyuanTurboAttributes(config_json, model_config);
       }
     } else if (model_config.type == "deepseek_v3" || model_config.type == "deepseek_v32" ||
-               model_config.type == "deepseek_v2" || model_config.type == "kimi_k2") {
+               model_config.type == "deepseek_v2" || model_config.type == "kimi_k2" ||
+               model_config.type == "glm_moe_dsa") {
       PrepareDeepSeekV3Attributes(config_json, model_config);
     } else if (model_config.type == "minicpm") {
       PrepareBgeRerankerMinicpmAttributes(config_json, model_config);

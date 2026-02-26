@@ -72,7 +72,6 @@ struct RotaryEmbeddingParam {
   float beta_slow = 1.0f;
   float mscale = 1.0f;
   float mscale_all_dim = 1.0f;
-  bool use_deepseek_rope = false;
 };
 
 class RotaryEmbeddingCuda {

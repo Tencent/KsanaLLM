@@ -337,6 +337,10 @@ INVOKE_FLASH_SPARSE_MLA_WITH_KVCATH(__nv_bfloat16, uint8_t, llm_kernels::utils::
 namespace llm_kernels {
 namespace nvidia {
 
+int GetNumSmParts(int num_heads_q, int seqlen_q) { return 0; }
+
+int GetDecodingSchedMetaSize() { return 0; }
+
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* indices_ptr,
                                      int* tile_scheduler_metadata_ptr, int* num_splits_ptr, bool sched_meta_initialized,

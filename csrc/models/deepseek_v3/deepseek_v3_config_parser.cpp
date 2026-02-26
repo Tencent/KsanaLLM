@@ -46,7 +46,12 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   deepseek_v3_config->layernorm_eps = config_json.value("layer_norm_epsilon", deepseek_v3_config->layernorm_eps);
   deepseek_v3_config->start_id = config_json.value("bos_token_id", 1);
 
-  deepseek_v3_config->end_ids = std::vector<uint32_t>{static_cast<unsigned int>(config_json.value("eos_token_id", 2))};
+  if (config_json.contains("eos_token_id") && config_json["eos_token_id"].is_array()) {
+    deepseek_v3_config->end_ids = config_json["eos_token_id"].get<std::vector<uint32_t>>();
+  } else {
+    deepseek_v3_config->end_ids =
+        std::vector<uint32_t>{static_cast<unsigned int>(config_json.value("eos_token_id", 2))};
+  }
   deepseek_v3_config->pad_id = config_json.value("pad_token_id", 0);
   deepseek_v3_config->max_position_embeddings = config_json.value("max_position_embeddings", 163840);
   if (!config_json.contains("tie_word_embeddings")) {
@@ -54,10 +59,6 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   }
   deepseek_v3_config->tie_word_embeddings = config_json.value("tie_word_embeddings", false);
   deepseek_v3_config->is_visual = config_json.contains("visual");
-
-  size_t size_per_head = deepseek_v3_config->hidden_units / deepseek_v3_config->head_num;
-  deepseek_v3_config->size_per_head = size_per_head;
-  deepseek_v3_config->rotary_embedding = size_per_head;
 
   // 2. parse moe config
   deepseek_v3_config->moe_config.num_experts = config_json.value("n_routed_experts", 256);
@@ -104,6 +105,7 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   deepseek_v3_config->mla_config.v_head_dim = config_json.value("v_head_dim", 128);
   deepseek_v3_config->size_per_head =
       deepseek_v3_config->mla_config.qk_nope_head_dim + deepseek_v3_config->mla_config.qk_rope_head_dim;
+  deepseek_v3_config->rotary_embedding = deepseek_v3_config->mla_config.qk_rope_head_dim;
   KLLM_LOG_INFO << fmt::format(
       "Using mla model, q_lora_rank: {}, kv_lora_rank: {}, qk_nope_head_dim: {}, qk_rope_head_dim: {}, v_head_dim: {}",
       deepseek_v3_config->mla_config.q_lora_rank, deepseek_v3_config->mla_config.kv_lora_rank,
@@ -111,7 +113,7 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
       deepseek_v3_config->mla_config.v_head_dim);
 
   // 4. parse optional deepseek sparse mla config
-  if (deepseek_v3_config->type == "deepseek_v32") {
+  if (deepseek_v3_config->type == "deepseek_v32" || deepseek_v3_config->type == "glm_moe_dsa") {
     deepseek_v3_config->use_dsa = true;
     deepseek_v3_config->dsa_config.index_head_dim = config_json.value("index_head_dim", 128);
     deepseek_v3_config->dsa_config.index_n_heads = config_json.value("index_n_heads", 64);

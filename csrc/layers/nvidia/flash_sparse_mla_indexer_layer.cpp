@@ -61,8 +61,8 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
                                         std::shared_ptr<Context> context, int rank) {
   BaseLayer::Init(parameters, runtime_config, context, rank);
   // Parse parameters
-  if (parameters.size() < 14) {
-    KLLM_THROW("FlashSparseMlaIndexerLayer requires at least 14 parameters");
+  if (parameters.size() < 15) {
+    KLLM_THROW("FlashSparseMlaIndexerLayer requires at least 15 parameters");
   }
 
   dim_ = std::any_cast<int>(parameters[0]);
@@ -87,20 +87,14 @@ Status FlashSparseMlaIndexerLayer::Init(const std::vector<std::any>& parameters,
   max_batch_size_ = std::any_cast<int>(parameters[11]);
   max_position_embeddings_ = std::any_cast<int>(parameters[12]);
   layer_index_ = std::any_cast<int>(parameters[13]);
+  const bool is_neox = !(std::any_cast<bool>(parameters[14]));
   max_seq_len_ = runtime_config.max_seq_len;
   max_step_token_num_ = runtime_config.max_step_token_num;  // Save max_step_token_num from runtime_config
-  KLLM_CHECK_WITH_INFO(rope_scaling_factor_config.type == "yarn", "Only YARN scaling is supported for indexer");
 
   // Initialize RoPE based on data type
   DISPATCH_BY_3_DTYPE(inter_data_type_, InitYarnRotaryEmbedding, rotary_embedding_cuda_, rope_scaling_factor_config,
                       cos_sin_cache_ptr, rope_theta, rope_head_dim_, max_position_embeddings_, head_dim_, n_heads_,
-                      /*is_neox*/ true, context_->device->GetPrimaryComputeStream().Get());
-
-  KLLM_LOG_DEBUG << fmt::format(
-      "FlashSparseMlaIndexerLayer initialized: dim={}, n_heads={}, "
-      "head_dim={}, rope_head_dim={}, index_topk={}, block_size={}",
-      dim_, n_heads_, head_dim_, rope_head_dim_, index_topk_, block_size_);
-  return Status();
+                      is_neox, context_->device->GetPrimaryComputeStream().Get());
 }
 
 Status FlashSparseMlaIndexerLayer::Forward(const std::vector<Tensor>& input_tensors,

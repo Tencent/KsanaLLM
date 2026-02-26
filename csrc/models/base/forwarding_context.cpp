@@ -173,7 +173,9 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
     local_residual_buffer_tensors_ = local_residual_buffer->GetTensors();
   }
 
-  int rotary_embedding = model_config.rotary_embedding;
+  int rotary_embedding = model_config.rope_scaling_factor_config.use_deepseek_rope
+                             ? model_config.mla_config.qk_rope_head_dim
+                             : model_config.rotary_embedding;
   int max_position_embeddings = model_config.max_position_embeddings;
   float scale_factor = model_config.rope_scaling_factor_config.factor;
 
@@ -182,9 +184,6 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
       !model_config.rope_scaling_factor_config.has_alpha) {
     if (model_config.rope_scaling_factor_config.type == "yarn") {
       max_position_embeddings = model_config.rope_scaling_factor_config.original_max_position_embeddings;
-      if (model_config.rope_scaling_factor_config.use_deepseek_yarn) {
-        rotary_embedding = model_config.mla_config.qk_rope_head_dim;
-      }
     }
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
         "cos_sin_cache_tensor_",
