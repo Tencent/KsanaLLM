@@ -75,8 +75,7 @@ TargetDescribe BuildTargetDescribe() {
   return target;
 }
 
-std::shared_ptr<Request> BuildRequest() {
-  auto input = std::make_shared<KsanaPythonInput>();
+std::shared_ptr<Request> BuildRequest(std::shared_ptr<KsanaPythonInput>& input) {
   input->model_name = "schedule_output_test";
   input->input_tokens = {101, 103, 105};
   input->sampling_config.topk = 3;
@@ -191,7 +190,8 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   auto scheduler = std::make_shared<DummyBatchScheduler>();
   ScheduleOutputParser::SetBatchScheduler(scheduler);
 
-  auto request = BuildRequest();
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
   auto full_req = BuildInferRequest(request, 1001, false);
   auto patch_req = BuildInferRequest(request, 1002, true);
   patch_req->forwarding_tokens = {901, 903};
