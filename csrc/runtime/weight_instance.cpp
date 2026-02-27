@@ -28,10 +28,10 @@
 #include "utils/pytorch_file_tensor_loader.h"
 #include "utils/safetensors_file_tensor_loader.h"
 
-#include "models/internlm2/internlm2_config.h"
-#include "models/internlmxcomposer2/internlmxcomposer2_config.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_config.h"
+#include "models/internlm2/internlm2_config.h"
+#include "models/internlmxcomposer2/internlmxcomposer2_config.h"
 #include "models/llama/llama_model_config.h"
 #include "models/qwen/qwen_config.h"
 
@@ -350,13 +350,7 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
     }
 
     case ModelArchitecture::ARCH_QWEN: {
-      std::shared_ptr<QwenConfig> qwen_model_config = std::dynamic_pointer_cast<QwenConfig>(model_config);
-      if (!qwen_model_config->is_quant || qwen_model_config->quant_config.method == QUANT_W4A8_AWQ ||
-          qwen_model_config->quant_config.method == QUANT_FP8_E4M3 ||
-          qwen_model_config->quant_config.method == QUANT_AWQ) {
-        return true;
-      }
-      return false;
+      return true;
     }
 
     case ModelArchitecture::ARCH_INTERNLM2:

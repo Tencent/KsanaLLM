@@ -37,10 +37,9 @@ QwenWeightLoader::QwenWeightLoader(std::shared_ptr<BaseModelConfig> model_config
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
 
-  // Initialize WeightMethod with QuantConfig for FP8/AWQ support
+  // Initialize WeightMethod with QuantConfig for FP8/AWQ/GPTQ support
   std::shared_ptr<QwenConfig> qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config);
-  if (qwen_config && qwen_config->is_quant &&
-      (qwen_config->quant_config.method == QUANT_FP8_E4M3 || qwen_config->quant_config.method == QUANT_AWQ)) {
+  if (qwen_config && qwen_config->is_quant) {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, qwen_config->quant_config);
   } else {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
@@ -113,6 +112,9 @@ Status QwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std::st
 #define REGISTER_W4A8AWQ(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetW4A8AWQMethod().get(), \
                                                         &W4A8AWQMethod::key##_##weight_name)
+#define REGISTER_GPTQ(key, weight_name)                                                        \
+  weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetGptqMethod().get(), \
+                                                        &GptqMethod::key##_##weight_name)
 #define REGISTER_FP8E4M3(key, weight_name)                                                        \
   weight_method_->GetRegistry()[#key][#weight_name].Add(weight_method_->GetFp8E4m3Method().get(), \
                                                         &Fp8E4m3Method::key##_##weight_name)
@@ -135,6 +137,15 @@ Status QwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std::st
     REGISTER_W4A8AWQ(process, attn_o_proj);
     REGISTER_W4A8AWQ(process, mlp_gate_up_proj);
     REGISTER_W4A8AWQ(process, mlp_down_proj);
+  } else if (qwen_config->quant_config.method == QUANT_GPTQ) {
+    REGISTER_GPTQ(load, attn_q_k_v_proj);
+    REGISTER_GPTQ(load, attn_o_proj);
+    REGISTER_GPTQ(load, mlp_gate_up_proj);
+    REGISTER_GPTQ(load, mlp_down_proj);
+    REGISTER_GPTQ(process, attn_qkv_proj);
+    REGISTER_GPTQ(process, attn_o_proj);
+    REGISTER_GPTQ(process, mlp_gate_up_proj);
+    REGISTER_GPTQ(process, mlp_down_proj);
   } else if (qwen_config->quant_config.method == QUANT_FP8_E4M3) {
     REGISTER_FP8E4M3(load, attn_q_k_v_proj);
     REGISTER_FP8E4M3(load, attn_o_proj);
@@ -166,6 +177,7 @@ Status QwenWeightLoader::PreProcessModelWeights(const std::unordered_map<std::st
 #undef REGISTER_COMMON
 #undef REGISTER_AWQ
 #undef REGISTER_W4A8AWQ
+#undef REGISTER_GPTQ
 #undef REGISTER_FP8E4M3
 
   return Status();
@@ -181,7 +193,6 @@ Status QwenWeightLoader::ProcessModelWeights(const std::unordered_map<std::strin
   for (auto& [host_weight_name, host_weight_tensor] : host_model_weights) {
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, processing weight: {}, shape: {}", dev_rank, host_weight_name,
                                   Vector2Str(std::vector<size_t>(host_weight_tensor.shape)));
-
     // 1. attn weights
     if (CheckWeightNameMatched(host_weight_name, {".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj"},
                                MatchMode::PartialMatch)) {
@@ -310,7 +321,8 @@ Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
     registry["mlp_gate_up_proj"].Run<Status>(dev_weights_map, gate_proj_name, dev_rank);
 
     // Should process gate_proj and up_proj separately in awq quant mode
-    if (qwen_config->quant_config.method == QUANT_AWQ) {
+    // TODO(winminkong): int4量化合并gate_proj和up_proj同时计算
+    if (qwen_config->quant_config.method == QUANT_AWQ || qwen_config->quant_config.method == QUANT_GPTQ) {
       const std::string up_proj_name = fmt::format("model.layers.{}.mlp.up_proj.", layer_idx);
       registry["mlp_gate_up_proj"].Run<Status>(dev_weights_map, up_proj_name, dev_rank);
     }

@@ -488,7 +488,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
 #endif
   }
 
-  if (sampling_device_parameter.max_input_top_logprobs_num > 0) {
+  if (sampling_device_parameter.max_input_top_logprobs_num > 0 && rank_ == 0) {
     int max_top_num = sampling_device_parameter.max_input_top_logprobs_num;
     std::vector<std::vector<std::pair<int, float>>> input_top_logprobs_res(
         sampling_device_parameter.bs, std::vector<std::pair<int, float>>(max_top_num));

@@ -503,6 +503,7 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       if (config_json.at("model_type") == "internvl_chat") {
         config_json = config_json.at("llm_config");
       }
+      KLLM_LOG_INFO << fmt::format("Model type: {} parser at PrepareCommonModelAttributes", model_config.type);
       PrepareCommonModelAttributes(config_json, model_config);
     }
 

@@ -79,17 +79,11 @@ Status QwenConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
     std::string quant_method = config_json["quantization_config"].at("quant_method");
     if (quant_method == "modelopt") {
       ParseModelOptQuantConfig(config_json["quantization_config"], qwen_config, qwen_config->quant_config);
+    } else if (quant_method == "gptq") {
+      ParseGPTQQuantConfig(config_json["quantization_config"], qwen_config->is_moe, qwen_config->quant_config);
     } else if (quant_method == "awq") {
       // NOTE: Qwen dense model, so is_moe = false.
       ParseAWQQuantConfig(config_json["quantization_config"], /*is_moe=*/false, qwen_config->quant_config);
-
-      if (yaml_gptq_backend == "cutlass") {
-        qwen_config->quant_config.backend = CUTLASS_LINEAR_BACKEND;
-      } else if (yaml_gptq_backend == "marlin") {
-        qwen_config->quant_config.backend = MARLIN_LINEAR_BACKEND;
-      } else {
-        KLLM_THROW(fmt::format("Unsupported quant backend: {} for awq method", qwen_config->quant_config.backend));
-      }
     } else if (quant_method == "fp8") {
       // Handle static FP8 quantization from checkpoint
       qwen_config->quant_config.method = QUANT_FP8_E4M3;
@@ -103,6 +97,21 @@ Status QwenConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
     } else {
       // TODO(jinxcwu) 支持所有量化类型后，需要修改回 KLLM_THROW
       KLLM_LOG_ERROR << fmt::format("Not support quant method: {}", quant_method);
+    }
+    // Choice quant backends
+    if (qwen_config->quant_config.method == QUANT_GPTQ && qwen_config->quant_config.desc_act == true) {
+      qwen_config->quant_config.backend = MARLIN_LINEAR_BACKEND;
+      KLLM_LOG_INFO << "Using MARLIN Quant Backend, only support MARLIN backend in desc_act mode";
+    } else if (qwen_config->quant_config.method == QUANT_GPTQ || qwen_config->quant_config.method == QUANT_AWQ) {
+      if (yaml_gptq_backend == "cutlass") {
+        qwen_config->quant_config.backend = CUTLASS_LINEAR_BACKEND;
+        KLLM_LOG_INFO << "Using CUTLASS Quant Backend";
+      } else if (yaml_gptq_backend == "marlin") {
+        qwen_config->quant_config.backend = MARLIN_LINEAR_BACKEND;
+        KLLM_LOG_INFO << "Using MARLIN Quant Backend";
+      } else {
+        KLLM_THROW(fmt::format("Not support quant backend {}.", yaml_gptq_backend));
+      }
     }
   } else if (yaml_weight_quant_method != "auto" && !yaml_weight_quant_method.empty()) {
     // Handle dynamic FP8 quantization from YAML config
