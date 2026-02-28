@@ -27,15 +27,13 @@ Status BlockwiseMatMulLayer::Init(const std::vector<std::any>& parameters, const
     skip_quant_ = std::any_cast<const bool>(parameters[parameter_index++]);
   }
 
+  KLLM_CHECK_WITH_INFO(max_m_ % kAlignSize_ == 0,
+                       fmt::format("max_m {} is not aligned to {}, please set it to a multiple of {}", max_m_,
+                                   kAlignSize_, kAlignSize_));
+
   // currently, DeepGEMM only support bfloat16
   deepgemm_enabled_ = ((inter_data_type_ == DataType::TYPE_BF16) && std::getenv("DISABLE_DEEPGEMM") == nullptr);
-  if (deepgemm_enabled_) {
-    if (max_m_ % kAlignSize_ != 0) {
-      KLLM_THROW(fmt::format("max_m {} is not aligned to {}, please set it to a multiple of {}", max_m_, kAlignSize_,
-                             kAlignSize_));
-    }
-    deepgemm_wrapper_ = std::make_shared<llm_kernels::nvidia::DeepGEMMWrapper>(rank);
-  }
+  deepgemm_wrapper_ = std::make_shared<llm_kernels::nvidia::DeepGEMMWrapper>(rank);
 
   return Status();
 }
@@ -56,7 +54,7 @@ size_t BlockwiseMatMulLayer::GetCachedCutlassBufferSize() {
   KLLM_LOG_DEBUG << fmt::format("Rank[{}] Computing cutlass buffer size for max_m={}, k={}, n={}", rank_, max_m_, k_,
                                 n_);
   size_t cutlass_buffer_size = 0;
-  for (size_t m = 1; m <= max_m_; m++) {
+  for (size_t m = kAlignSize_; m <= max_m_; m += kAlignSize_) {
     cutlass_buffer_size = std::max(cutlass_buffer_size, InvokeGetBlockGemmWorkspaceSize<T>(m, k_, n_));
   }
 
@@ -253,11 +251,7 @@ Status BlockwiseMatMulLayer::ForwardT(const std::vector<Tensor>& input_tensors, 
   // input_tensors[0].shape[1] is k_ (normal case) or 2*k_ (need to do silu mul first)
   // input_tensors[1].shape[0] is n_
   BlockwiseMatMulLayer::Fp8GemmType gemm_type = PickGemmType(m);
-  size_t cur_m = m;
-  if (gemm_type == BlockwiseMatMulLayer::Fp8GemmType::DeepGemmSwapAB ||
-      gemm_type == BlockwiseMatMulLayer::Fp8GemmType::DeepGemm) {
-    cur_m = RoundUp(m, kAlignSize_);
-  }
+  const size_t cur_m = RoundUp(m, kAlignSize_);
   T* a = static_cast<T*>(input_tensors[0].GetPtr<void>());
   void* a_q = workspace_buffer_->GetPtr<void>();
   void* a_s = a_q + GetTypeSize(TYPE_FP8_E4M3) * cur_m * k_;
