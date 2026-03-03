@@ -50,6 +50,13 @@ StreamingIterator::~StreamingIterator() {
         std::lock_guard<std::mutex> guard(dying_mutex);
         dying_requests.erase(req_id);
       }
+
+      // Import: Make sure the destroying of ksana_python_input is in python GIL.
+      // Otherwise it maybe cause crash when pyobject in ksana_python_input destroyed.
+      {
+        pybind11::gil_scoped_acquire acquire;
+        dr = nullptr;
+      }
     }).detach();
   }
 }
