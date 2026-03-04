@@ -13,6 +13,7 @@ from .kimi_k2_tool_parser import KimiK2ToolParser
 from .llama4_pythonic_tool_parser import Llama4PythonicToolParser
 from .llama_tool_parser import Llama3JsonToolParser
 from .mistral_tool_parser import MistralToolParser
+from .glm47_moe_tool_parser import Glm47MoeToolParser
 from .pythonic_tool_parser import PythonicToolParser
 
 __all__ = [
@@ -21,5 +22,5 @@ __all__ = [
     "Llama3JsonToolParser", "Llama4PythonicToolParser",
     "PythonicToolParser", "DeepSeekV3ToolParser", 
     "KimiK2ToolParser", "DeepSeekV31ToolParser",
-    "DeepSeekV32ToolParser",
+    "DeepSeekV32ToolParser", "Glm47MoeToolParser",
 ]

@@ -109,28 +109,39 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         return "\n".join(formatted_messages)
     
     # Reference: 
-    # https://github.com/sgl-project/sglang/blob/v0.5.5.post1/python/sglang/srt/entrypoints/openai/serving_chat.py#L1015
+    # https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/entrypoints/openai/serving_chat.py#L1210
     def _get_enable_thinking_from_request(self, request: ChatCompletionRequest) -> bool:
-        """Extracts the 'enable_thinking' flag from request chat_template_kwargs.
+        """Extracts the think flag from request chat_template_kwargs.
 
         NOTE: This parameter is only useful for models that support enable_thinking
-        flag, such as Qwen3.
+              (for qwen3, glm45) or thinking (for deepseek_v3) flag.
 
         Args:
             request_obj: The request object (or an item from a list of requests).
         Returns:
-            The boolean value of 'enable_thinking' if found, otherwise False.
+            The boolean value indicates whether the thinking process is enabled.
         """
-        if hasattr(request, "chat_template_kwargs") and request.chat_template_kwargs:
-            # For Qwen3 models, `enable_thinking` is supported.
-            if self.config.reasoning_parser in ["qwen3", "glm45"]:
-                return request.chat_template_kwargs.get("enable_thinking", False)
-            # For DeepSeek-V3.1 models, `thinking` is supported.
-            elif self.config.reasoning_parser in ["deepseek_v3"]:
-                return request.chat_template_kwargs.get("thinking", False)
-            else:
-                return False
-        return False
+        if not self.config.reasoning_parser:
+            return False
+        if self.config.reasoning_parser in ["deepseek_v3"]:
+            # Models that require explicit enable thinking (thinking=True)
+            return (
+                request.chat_template_kwargs is not None
+                and request.chat_template_kwargs.get("thinking") is True
+            )
+        if self.config.reasoning_parser in ["kimi_k2"]:
+            # Models that thinking by default, and can be disabled by setting thinking=False
+            return (
+                not request.chat_template_kwargs
+                or request.chat_template_kwargs.get("thinking") is not False
+            )
+        if self.config.reasoning_parser in ["qwen3", "glm45"]:
+            # Models that thinking by default, and can be disabled by setting enable_thinking=False
+            return (
+                not request.chat_template_kwargs
+                or request.chat_template_kwargs.get("enable_thinking") is not False
+            )
+        return True
 
     def _convert_to_ksana_request(self, request: ChatCompletionRequest) -> Dict[str, Any]:
 
@@ -754,9 +765,6 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             tool_dicts = None if request.tools is None else [
                 tool.model_dump() for tool in request.tools
             ]
-            
-            if self.use_deepseek_v32_encoding and tool_dicts and request.tool_choice == "auto":
-                request.skip_special_tokens = False
 
             # preprocess chat messages, add hf chat template, etc.
             (
