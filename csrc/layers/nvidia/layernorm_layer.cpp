@@ -13,7 +13,6 @@ Status LayernormLayer::Init(const std::vector<std::any>& parameters, const Runti
   int parameter_index = 0;
   rms_norm_eps_ = std::any_cast<const float>(parameters[parameter_index++]);
   KLLM_LOG_DEBUG << fmt::format("rms_norm_eps {}", rms_norm_eps_);
-  enable_pdl_ = GetEnablePDL();
   return Status();
 }
 
@@ -38,7 +37,7 @@ Status LayernormLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::v
   } else {
     InvokeRMSNorm<T>(input_tensors[0].GetPtr<void>(), input_tensors[1].GetPtr<void>(), rms_norm_eps_,
                      input_tensors[0].shape[0], input_tensors[0].shape[1], output_tensors[0].GetPtr<void>(),
-                     enable_pdl_, context_->device->GetPrimaryComputeStream().Get());
+                     context_->device->GetPrimaryComputeStream().Get());
   }
 
   output_tensors[0].shape = input_tensors[0].shape;

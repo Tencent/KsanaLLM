@@ -40,6 +40,11 @@ if(GIT_FOUND)
   if(NOT GIT_SUBMOD_RESULT EQUAL "0")
     message(FATAL_ERROR "git submodule update --init 3rdparty/c4x/cutlass failed with ${GIT_SUBMOD_RESULT}, please checkout cutlass submodule")
   endif()
+
+  message(STATUS "Applying c4x cutlass patch")
+  # Refer to https://github.com/NVIDIA/cutlass/pull/2786
+  execute_process(COMMAND ${GIT_EXECUTABLE} apply ${PROJECT_SOURCE_DIR}/3rdparty/c4x_cutlass.patch
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/3rdparty/c4x/cutlass)
 endif()
 
 if(CUDA_PTX_VERBOSE_INFO)

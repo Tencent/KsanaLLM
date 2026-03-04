@@ -127,6 +127,9 @@ __global__ void concat_mla_k_kernel(T* __restrict__ k, const T* __restrict__ k_n
   constexpr int ROPE_DST_STRIDE_V = (K_STRIDE_1 >> 1);  // int covers 2 bf16
 
   const RopeVec* rope_base = reinterpret_cast<const RopeVec*>(k_rope + token_id * K_ROPE_STRIDE_0);
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
   const RopeVec rope_val = ld_na_global_v1(rope_base + lane_id);
 
   if constexpr (QK_NOPE_HEAD_DIM == 128) {
@@ -191,17 +194,17 @@ void concat_mla_k(const T* k_nope, const T* k_rope, T* k, const int num_tokens, 
   constexpr int num_warps_per_block = 32;
   const int block_size = num_warps_per_block * 32;  // 1024
 
-#define LAUNCH_CONCAT_MLA_K_KERNEL(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS)                 \
-  do {                                                                               \
-    const int grid_size = div_up(num_tokens * NUM_HEAD_CHUNKS, num_warps_per_block); \
-    if (qk_nope_head_dim == 128) {                                                   \
-      concat_mla_k_kernel<T, 128, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>                  \
-          <<<grid_size, block_size, 0, stream>>>(k, k_nope, k_rope, num_tokens);     \
-    } else {                                                                         \
-      assert(qk_nope_head_dim == 192);                                               \
-      concat_mla_k_kernel<T, 192, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>                  \
-          <<<grid_size, block_size, 0, stream>>>(k, k_nope, k_rope, num_tokens);     \
-    }                                                                                \
+#define LAUNCH_CONCAT_MLA_K_KERNEL(HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS)                                   \
+  do {                                                                                                 \
+    const int grid_size = div_up(num_tokens * NUM_HEAD_CHUNKS, num_warps_per_block);                   \
+    if (qk_nope_head_dim == 128) {                                                                     \
+      auto kernel = concat_mla_k_kernel<T, 128, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;                     \
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid_size, block_size, 0, stream, k, k_nope, k_rope, num_tokens); \
+    } else {                                                                                           \
+      assert(qk_nope_head_dim == 192);                                                                 \
+      auto kernel = concat_mla_k_kernel<T, 192, HEAD_CHUNK_SIZE, NUM_HEAD_CHUNKS>;                     \
+      LAUNCH_KERNEL_WITH_PDL(kernel, grid_size, block_size, 0, stream, k, k_nope, k_rope, num_tokens); \
+    }                                                                                                  \
   } while (0)
 
   switch (num_heads) {

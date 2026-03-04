@@ -339,15 +339,14 @@ INVOKE_LAYER_NORM(__nv_bfloat16);
 #undef INVOKE_LAYER_NORM
 
 template <typename T>
-void InvokeRMSNorm(void* input, void* weight, float layernorm_eps, int m, int n, void* output, bool enable_pdl,
-                   cudaStream_t stream) {
+void InvokeRMSNorm(void* input, void* weight, float layernorm_eps, int m, int n, void* output, cudaStream_t stream) {
   CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::InvokeRMSNorm<T>(reinterpret_cast<T*>(output), reinterpret_cast<T*>(input),
                                                               reinterpret_cast<T*>(weight), layernorm_eps, m, n,
-                                                              enable_pdl, stream));
+                                                              stream));
 }
 #define INVOKE_RMS_NORM(T)                                                                                   \
   template void InvokeRMSNorm<T>(void* input, void* weight, float layernorm_eps, int m, int n, void* output, \
-                                 bool enable_pdl, cudaStream_t stream)
+                                 cudaStream_t stream)
 INVOKE_RMS_NORM(float);
 INVOKE_RMS_NORM(half);
 INVOKE_RMS_NORM(__nv_bfloat16);
@@ -1212,13 +1211,12 @@ INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3(__nv_bfloat16);
 #undef INVOKE_PER_TOKEN_GROUP_QUANT_FP8E4M3
 
 template <typename T>
-void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n, bool enable_pdl,
-                           cudaStream_t stream) {
-  llm_kernels::nvidia::InvokeFusedAddRMSNorm<T>(input, residual, weight, eps, enable_pdl, m, n, stream);
+void InvokeFusedAddRmsNorm(void* input, void* residual, void* weight, double eps, int m, int n, cudaStream_t stream) {
+  llm_kernels::nvidia::InvokeFusedAddRMSNorm<T>(input, residual, weight, eps, m, n, stream);
 }
 #define INVOKE_FUSED_ADD_RMS_NORM(T)                                                                          \
   template void InvokeFusedAddRmsNorm<T>(void* input, void* residual, void* weight, double eps, int m, int n, \
-                                         bool enable_pdl, cudaStream_t stream);
+                                         cudaStream_t stream);
 INVOKE_FUSED_ADD_RMS_NORM(float);
 INVOKE_FUSED_ADD_RMS_NORM(half);
 INVOKE_FUSED_ADD_RMS_NORM(__nv_bfloat16);
