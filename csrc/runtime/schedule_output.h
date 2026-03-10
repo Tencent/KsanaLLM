@@ -132,7 +132,7 @@ struct ScheduleOutputGroup {
 };
 
 // Forward declare.
-class BatchSchedulerInterface;
+class ScheduleProcessorInterface;
 
 class ScheduleOutputParser {
  public:
@@ -143,11 +143,11 @@ class ScheduleOutputParser {
   // Get the serialized byte of a ScheduleOutput object.
   static size_t GetSerializedSize(const ScheduleOutput* schedule_output);
 
-  // Set batch scheduler.
-  static void SetBatchScheduler(const std::shared_ptr<BatchSchedulerInterface> batch_scheduler);
+  // Set schedule processor.
+  static void SetScheduleProcessor(const std::shared_ptr<ScheduleProcessorInterface> schedule_processor);
 
  private:
-  static std::shared_ptr<BatchSchedulerInterface> batch_scheduler_;
+  static std::shared_ptr<ScheduleProcessorInterface> schedule_processor_;
 };
 
 // An object pool for schedule output.

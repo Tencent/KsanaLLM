@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "batch_scheduler/batch_scheduler_interface.h"
+#include "batch_scheduler/schedule_processor_interface.h"
 #include "runtime/infer_request.h"
 #include "runtime/infer_stage.h"
 #include "runtime/schedule_output.h"
@@ -33,6 +34,20 @@ class DummyBatchScheduler : public BatchSchedulerInterface {
 
  private:
   std::shared_ptr<CacheManagerInterface> cache_manager_ = nullptr;
+};
+
+class DummyScheduleProcessor : public ScheduleProcessorInterface {
+ public:
+  void Initialize(std::shared_ptr<BatchSchedulerInterface> batch_scheduler) override {
+    batch_scheduler_ = batch_scheduler;
+  }
+  Status AddInferRequest(std::vector<std::shared_ptr<InferRequest>>&) override { return Status(); }
+  std::shared_ptr<ScheduleResult> GetNextScheduleResult() override { return nullptr; }
+  void UpdateWithGenerationResult(const GenerationOutputGroup&) override {}
+  void Lock() override {}
+  void Unlock() override {}
+  void Start() override {}
+  void Stop() override {}
 };
 
 template <typename T>
@@ -161,7 +176,9 @@ ScheduleOutput BuildScheduleOutput() {
 
 TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   auto scheduler = std::make_shared<DummyBatchScheduler>();
-  ScheduleOutputParser::SetBatchScheduler(scheduler);
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
 
   ScheduleOutput src = BuildScheduleOutput();
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
@@ -188,7 +205,9 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
 
 TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   auto scheduler = std::make_shared<DummyBatchScheduler>();
-  ScheduleOutputParser::SetBatchScheduler(scheduler);
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
 
   auto input = std::make_shared<KsanaPythonInput>();
   auto request = BuildRequest(input);
@@ -269,7 +288,9 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
 
 TEST(ScheduleOutputTest, ScheduleOutputPool) {
   auto scheduler = std::make_shared<DummyBatchScheduler>();
-  ScheduleOutputParser::SetBatchScheduler(scheduler);
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
 
   ScheduleOutputPool schedule_output_pool;
   ScheduleOutput* schedule_output = schedule_output_pool.GetFreeScheduleOutput();

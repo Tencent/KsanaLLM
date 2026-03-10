@@ -14,8 +14,8 @@
 
 namespace ksana_llm {
 
-// 定义一个 BatchSchedulerTest 类，继承自 testing::Test
-class BatchSchedulerTest : public testing::Test {
+// 定义一个 BaseSchedulerTest 类，继承自 testing::Test
+class BaseSchedulerTest : public testing::Test {
  protected:
   static void SetUpTestSuite() { InitLoguru(); }
 
@@ -50,16 +50,15 @@ class BatchSchedulerTest : public testing::Test {
 
     KLLM_LOG_INFO << "enable_prefix_cache=" << cache_manager_config.enable_prefix_caching
                   << ", split_fuse_num=" << batch_scheduler_config_.split_fuse_token_num;
-    batch_scheduler_ =
-        std::make_shared<BatchScheduler>(batch_scheduler_config_, runtime_config_, schedule_output_pool_);
 
     cache_manager = CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group);
     cache_manager->InitializeCachedBlocks();
-    batch_scheduler_->SetCacheManager(cache_manager, 0);
-    schedule_processor_ = std::make_shared<TestScheduleProcessor>(batch_scheduler_config_.enable_async,
-                                                                  batch_scheduler_config_.max_pp_batch_num);
-    schedule_processor_->Initialize(batch_scheduler_);
+
+    InitScheduleProcessor();
+    schedule_processor_->Start();
   }
+
+  virtual void InitScheduleProcessor() = 0;
 
   void FixPrefixCacheBlockLimitTriggeredTest() {
     CommonSetUp();
@@ -69,16 +68,12 @@ class BatchSchedulerTest : public testing::Test {
     int device_num = 4;
     FixPrefixTestCase test_case(prefix_block_num, block_token_num, device_num, split_fuse_token_num_, enable_swap_,
                                 false);
-    test_case.SetBatchScheduler(batch_scheduler_);
     test_case.SetScheduleProcessor(schedule_processor_);
     test_case.SetEnvSimulator(env_simulator_);
     test_case.RunTestSwapTriggered();
   }
 
   void TearDown() override {
-    batch_scheduler_->Stop();
-    schedule_processor_->Stop();
-
     delete env_simulator_;
     schedule_output_pool_ = nullptr;
   }
@@ -124,7 +119,6 @@ class BatchSchedulerTest : public testing::Test {
   BatchSchedulerEnvironmentSimulator* env_simulator_ = nullptr;
 
   std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = nullptr;
-  std::shared_ptr<BatchSchedulerInterface> batch_scheduler_ = nullptr;
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_ = nullptr;
 
   std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group = nullptr;

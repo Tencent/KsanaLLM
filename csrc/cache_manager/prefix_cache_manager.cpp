@@ -241,11 +241,12 @@ int PrefixCacheManager::GetPrefixLen(PrefixCachedBlock* block) {
  * This function searches for the longest prefix match and extends it to form a longer matching sequence
  * within the provided token IDs. It then copies the matched data blocks into the flexible cache task list
  * for subsequent processing.
- * 
+ *
  * @param req_id The request id
  * @param token_ids The input tokens of request
  * @param shared_token_num The prefix cache length of request
- * @param flexible_cached_copy_tasks Request member. The information of queried flexible cache tokens will be stored here
+ * @param flexible_cached_copy_tasks Request member. The information of queried flexible cache tokens will be stored
+ * here
  * @param req_flexible_cache_len Request member. The total num of queried flexible cache tokens will be stored here
  */
 void PrefixCacheManager::UpdateFlexibleCache(int64_t req_id, const std::vector<int>& token_ids, int shared_token_num,
@@ -817,6 +818,8 @@ Status PrefixCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_i
   return Status();
 }
 
+void PrefixCacheManager::SetSwapCallbackFunc(AsyncSwapCallbackFunc callback) { swap_callback_func_ = callback; }
+
 Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                                                std::vector<int>& swapped_memory_block_ids,
                                                std::vector<int>& host_block_ids) {
@@ -909,8 +912,8 @@ Status PrefixCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
   }
 
-  swapout_task_queue_[req_id] = threadpool_->Submit(
-      [=, this]() mutable { SwapoutCachedBlocksByDevice(dev_swapout_blocks, host_swapout_blocks); });
+  SubmitSwapoutAsyncTask(req_id, swapped_block_num, std::move(dev_swapout_blocks), std::move(host_swapout_blocks),
+                         swap_callback_func_);
 
   return Status();
 }
@@ -980,8 +983,8 @@ Status PrefixCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     it->second->cached_blocks.push_back(cached_block);
   }
 
-  swapin_task_queue_[req_id] =
-      threadpool_->Submit([=, this]() mutable { SwapinCachedBlocksByDevice(swapin_dev_blocks, swapin_host_blocks); });
+  SubmitSwapinAsyncTask(req_id, block_num, std::move(swapin_dev_blocks), std::move(swapin_host_blocks),
+                        swap_callback_func_);
 
   return Status();
 }
@@ -992,6 +995,17 @@ Status PrefixCacheManager::WaitSwapoutRequests(std::vector<int64_t>& req_ids, si
 
 Status PrefixCacheManager::WaitSwapinRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking) {
   return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::WaitSwapinRequests(req_ids, left_req_num, blocking);
+}
+
+Status PrefixCacheManager::WaitSwapoutRequests(const std::unordered_set<int64_t>& waiting_req_ids,
+                                               std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking) {
+  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::WaitSwapoutRequests(waiting_req_ids, req_ids,
+                                                                                       left_req_num, blocking);
+}
+Status PrefixCacheManager::WaitSwapinRequests(const std::unordered_set<int64_t>& waiting_req_ids,
+                                              std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking) {
+  return BaseCacheManager<PrefixCachedBlock, PrefixCachedRequest>::WaitSwapinRequests(waiting_req_ids, req_ids,
+                                                                                      left_req_num, blocking);
 }
 
 Status PrefixCacheManager::MergeSwapoutRequest(int64_t req_id) {

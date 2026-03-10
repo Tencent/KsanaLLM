@@ -75,6 +75,18 @@ void ScheduleProcessor::UpdateWithGenerationResult(const GenerationOutputGroup& 
   }
 }
 
+void ScheduleProcessor::Lock() {
+  if (batch_scheduler_ != nullptr) {
+    batch_scheduler_->Lock();
+  }
+}
+
+void ScheduleProcessor::Unlock() {
+  if (batch_scheduler_ != nullptr) {
+    batch_scheduler_->Unlock();
+  }
+}
+
 void ScheduleProcessor::SyncScheduleThread(size_t multi_batch_id) {
   while (!terminated_) {
     std::shared_ptr<ScheduleResult> result = GetScheduleResultInSync(multi_batch_id);

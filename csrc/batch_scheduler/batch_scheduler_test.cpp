@@ -15,9 +15,21 @@
 
 using namespace ksana_llm;
 
+class BatchSchedulerTest : public BaseSchedulerTest {
+ protected:
+  void InitScheduleProcessor() override {
+    auto batch_scheduler =
+        std::make_shared<BatchScheduler>(batch_scheduler_config_, runtime_config_, schedule_output_pool_);
+    batch_scheduler->SetCacheManager(cache_manager, 0);
+    schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config_.enable_async,
+                                                              batch_scheduler_config_.max_pp_batch_num);
+    schedule_processor_->Initialize(batch_scheduler);
+  }
+};
+
 TEST_F(BatchSchedulerTest, BasicTokenGenerationTest) {
   CommonSetUp();
-  ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+  ParallelTester tester(schedule_processor_, env_simulator_);
 
   std::vector<ParallelTester::ExeHookInterface*> hooks;
   ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
@@ -42,7 +54,7 @@ TEST_F(BatchSchedulerTest, BasicTokenGenerationTest) {
 
 TEST_F(BatchSchedulerTest, SwapOutInNotTriggeredPressTest) {
   CommonSetUp();
-  ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+  ParallelTester tester(schedule_processor_, env_simulator_);
 
   std::vector<ParallelTester::ExeHookInterface*> hooks;
   ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
@@ -68,7 +80,7 @@ TEST_F(BatchSchedulerTest, SwapOutInNotTriggeredPressTest) {
 
 TEST_F(BatchSchedulerTest, SwapOutInTriggeredPressTest) {
   CommonSetUp();
-  ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+  ParallelTester tester(schedule_processor_, env_simulator_);
 
   std::vector<ParallelTester::ExeHookInterface*> hooks;
   ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
@@ -100,7 +112,7 @@ TEST_F(BatchSchedulerTest, SplitFusePressTest) {
   KLLM_LOG_INFO << "SplitFusePressTest start";
   split_fuse_token_num_ = 16;
   CommonSetUp();
-  ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+  ParallelTester tester(schedule_processor_, env_simulator_);
 
   std::vector<ParallelTester::ExeHookInterface*> hooks;
   ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
@@ -138,7 +150,6 @@ TEST_F(BatchSchedulerTest, FixPrefixCacheNoSwapTriggeredTest) {
   int block_token_num = 6;
   int device_num = 4;
   FixPrefixTestCase test_case(prefix_block_num, block_token_num, device_num, split_fuse_token_num_, true, false);
-  test_case.SetBatchScheduler(batch_scheduler_);
   test_case.SetScheduleProcessor(schedule_processor_);
   test_case.SetEnvSimulator(env_simulator_);
   test_case.RunTestNoSwapTriggered();
@@ -153,7 +164,6 @@ TEST_F(BatchSchedulerTest, AsyncFixPrefixCacheNoSwapTriggeredTest) {
   int block_token_num = 6;
   int device_num = 4;
   FixPrefixTestCase test_case(prefix_block_num, block_token_num, device_num, split_fuse_token_num_, true, false);
-  test_case.SetBatchScheduler(batch_scheduler_);
   test_case.SetScheduleProcessor(schedule_processor_);
   test_case.SetEnvSimulator(env_simulator_);
   test_case.RunTestNoSwapTriggered();
@@ -168,7 +178,6 @@ TEST_F(BatchSchedulerTest, FixPrefixCacheNoSwapTriggeredSplitfuseTest) {
   int block_token_num = 6;
   int device_num = 4;
   FixPrefixTestCase test_case(prefix_block_num, block_token_num, device_num, split_fuse_token_num_, true, false);
-  test_case.SetBatchScheduler(batch_scheduler_);
   test_case.SetScheduleProcessor(schedule_processor_);
   test_case.SetEnvSimulator(env_simulator_);
   test_case.RunTestNoSwapTriggered();
@@ -217,7 +226,7 @@ TEST_F(BatchSchedulerTest, CheckRequestTimeoutTest) {
   waiting_timeout_in_ms_ = 1000;
   CommonSetUp();
   size_t timeout_in_ms = waiting_timeout_in_ms_;
-  ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+  ParallelTester tester(schedule_processor_, env_simulator_);
 
   std::vector<ParallelTester::ExeHookInterface*> hooks;
 
@@ -270,13 +279,14 @@ TEST_F(BatchSchedulerTest, FlexibleCacheTaskTest) {
   int tp_num = 1;
   int ep_world_size = 1;
   CommonSetUp(dp_num, tp_num, ep_world_size);
-  ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+  ParallelTester tester(schedule_processor_, env_simulator_);
 
   std::vector<ParallelTester::ExeHookInterface*> hooks;
   ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
   hooks.push_back(&default_hook);
 
-  int request_num = 1;
+  // Init two requests with similar input tokens, request 1 will reuse caches from request 0 because client_num=1.
+  int request_num = 2;
   int client_num = 1;
   int max_expect_output_num = 2;
   int input_num = 300;
@@ -287,22 +297,19 @@ TEST_F(BatchSchedulerTest, FlexibleCacheTaskTest) {
   std::vector<ParallelTester::RequestInfo> req_list;
   tester.GenerateRequests(request_num, 1, max_expect_output_num, input_num, input_num + 1, req_list);
   tester.InitRequestInfoListByDefault(req_list);
+
   const auto& req_0 = req_list[0].infer_req_group[0];
   req_0->input_tokens.assign(input_tokens.begin(), input_tokens.end());
   req_0->return_cache_stat = true;
-  tester.DoParallelRequestAndCheck(client_num, req_list, hooks);
 
-  std::vector<std::pair<size_t, size_t>> cache_stat_0{{0, 0}};
-  EXPECT_EQ(req_0->cache_stat, cache_stat_0);
-
-  req_list.clear();
-  tester.GenerateRequests(request_num, 1, max_expect_output_num, input_num, input_num + 1, req_list);
-  tester.InitRequestInfoListByDefault(req_list);
-  const auto& req_1 = req_list[0].infer_req_group[0];
+  const auto& req_1 = req_list[1].infer_req_group[0];
   req_1->input_tokens.assign(input_tokens.begin(), input_tokens.end());
   req_1->input_tokens.erase(req_1->input_tokens.begin() + del_token_idx);
   req_1->return_cache_stat = true;
   tester.DoParallelRequestAndCheck(client_num, req_list, hooks);
+
+  std::vector<std::pair<size_t, size_t>> cache_stat_0{{0, 0}};
+  EXPECT_EQ(req_0->cache_stat, cache_stat_0);
 
   size_t prefix_tokens =
       DivRoundDown(del_token_idx, cache_manager_config.block_token_num) * cache_manager_config.block_token_num;

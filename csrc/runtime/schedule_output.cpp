@@ -5,7 +5,7 @@
 
 #include <torch/torch.h>
 
-#include "batch_scheduler/batch_scheduler_interface.h"
+#include "batch_scheduler/schedule_processor_interface.h"
 #include "distributed/packet_util.h"
 #include "ipc/core/ipc_func_serialization.h"
 #include "runtime/executor_infer_request.h"
@@ -14,8 +14,8 @@
 
 namespace ksana_llm {
 
-// The global batch scheduler, used to make mutex of serialization and schedule.
-std::shared_ptr<BatchSchedulerInterface> ScheduleOutputParser::batch_scheduler_ = nullptr;
+// The global schedule processor, used to make mutex of serialization and schedule.
+std::shared_ptr<ScheduleProcessorInterface> ScheduleOutputParser::schedule_processor_ = nullptr;
 
 void SerializeTensor(const Tensor& tensor, void* ptr, size_t& offset) {
   KLLM_CHECK_WITH_INFO(tensor.location == MemoryLocation::LOCATION_HOST, "Only supports serializing host tensor.");
@@ -633,12 +633,15 @@ size_t ScheduleOutputParser::GetSerializedSize(const ScheduleOutput* schedule_ou
   return 64 * 1024 * 1024;
 }
 
-void ScheduleOutputParser::SetBatchScheduler(const std::shared_ptr<BatchSchedulerInterface> batch_scheduler) {
-  batch_scheduler_ = batch_scheduler;
+void ScheduleOutputParser::SetScheduleProcessor(const std::shared_ptr<ScheduleProcessorInterface> schedule_processor) {
+  schedule_processor_ = schedule_processor;
 }
 
 Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
-  batch_scheduler_->Lock();
+  KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
+                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
+                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
+  schedule_processor_->Lock();
   // Process full and patch requests.
   std::vector<std::shared_ptr<InferRequest>> full_running_reqs;
   std::vector<std::shared_ptr<InferRequestPatch>> patch_running_reqs;
@@ -689,7 +692,7 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
   // And this will cause wrong serialized bytes.
   SerializeInferRequests(full_running_reqs, ptr, *bytes);
   SerializeInferRequestPatches(patch_running_reqs, ptr, *bytes);
-  batch_scheduler_->Unlock();
+  schedule_processor_->Unlock();
 
   // NOTE: structured_generator_configs and need_create_generator_req_ids are now
   // embedded in each ExecutorInferRequest, so we don't need to serialize them separately

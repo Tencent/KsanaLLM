@@ -199,6 +199,8 @@ Status DirectCacheManager::GetRequestNeededBlockNumForOneNextToken(int64_t req_i
   return Status();
 }
 
+void DirectCacheManager::SetSwapCallbackFunc(AsyncSwapCallbackFunc callback) { swap_callback_func_ = callback; }
+
 Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
                                                std::vector<int>& swapped_memory_block_ids,
                                                std::vector<int>& host_block_ids) {
@@ -248,8 +250,8 @@ Status DirectCacheManager::SwapoutRequestAsync(int64_t req_id, size_t& swapped_b
     swapout_cached_block_buffer_[req_id].push_back(cached_block);
   }
 
-  swapout_task_queue_[req_id] = threadpool_->Submit(
-      [=, this]() mutable { SwapoutCachedBlocksByDevice(dev_swapout_blocks, host_swapout_blocks); });
+  SubmitSwapoutAsyncTask(req_id, swapped_block_num, std::move(dev_swapout_blocks), std::move(host_swapout_blocks),
+                         swap_callback_func_);
 
   return Status();
 }
@@ -312,8 +314,8 @@ Status DirectCacheManager::SwapinRequestAsync(int64_t req_id, size_t& block_num,
     it->second->cached_blocks.push_back(cached_block);
   }
 
-  swapin_task_queue_[req_id] =
-      threadpool_->Submit([=, this]() mutable { SwapinCachedBlocksByDevice(swapin_dev_blocks, swapin_host_blocks); });
+  SubmitSwapinAsyncTask(req_id, block_num, std::move(swapin_dev_blocks), std::move(swapin_host_blocks),
+                        swap_callback_func_);
 
   return Status();
 }
@@ -324,6 +326,17 @@ Status DirectCacheManager::WaitSwapoutRequests(std::vector<int64_t>& req_ids, si
 
 Status DirectCacheManager::WaitSwapinRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking) {
   return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::WaitSwapinRequests(req_ids, left_req_num, blocking);
+}
+
+Status DirectCacheManager::WaitSwapoutRequests(const std::unordered_set<int64_t>& waiting_req_ids,
+                                               std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking) {
+  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::WaitSwapoutRequests(waiting_req_ids, req_ids,
+                                                                                       left_req_num, blocking);
+}
+Status DirectCacheManager::WaitSwapinRequests(const std::unordered_set<int64_t>& waiting_req_ids,
+                                              std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking) {
+  return BaseCacheManager<DirectCachedBlock, DirectCachedRequest>::WaitSwapinRequests(waiting_req_ids, req_ids,
+                                                                                      left_req_num, blocking);
 }
 
 Status DirectCacheManager::MergeSwapoutRequest(int64_t req_id) {

@@ -225,6 +225,14 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   }
 
   // Read batch scheduler config.
+  int scheduler_type_int = yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(),
+                                                      "setting.batch_scheduler.scheduler_type", 0);
+  if (scheduler_type_int != static_cast<int>(SchedulerType::DEFAULT) &&
+      scheduler_type_int != static_cast<int>(SchedulerType::EVENT_DRIVEN)) {
+    KLLM_LOG_ERROR << "Unknown scheduler_type: " << scheduler_type_int << ", fallback to DEFAULT.";
+    scheduler_type_int = static_cast<int>(SchedulerType::DEFAULT);
+  }
+  batch_scheduler_config_.scheduler_type = static_cast<SchedulerType>(scheduler_type_int);
   batch_scheduler_config_.schedule_strategy = static_cast<ScheduleStrategy>(
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.schedule_strategy", 0));
   batch_scheduler_config_.pp_multibatch_wb_strategy = static_cast<PPMultibatchWBStrategy>(

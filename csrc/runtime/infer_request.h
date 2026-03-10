@@ -5,6 +5,7 @@
 
 #include <string>
 #include <vector>
+#include <sstream>
 
 #include "cache_manager/cache_manager_interface.h"
 #include "runtime/draft_generator/draft_tokens.h"
@@ -347,6 +348,18 @@ class InferRequest {
   ScheduleTaskWorkload remaining_workload_;
   bool is_eos_generated_ = false;
 };
+
+inline std::string RequestVector2Str(const std::vector<std::shared_ptr<InferRequest>> &infer_requests) {
+  std::ostringstream ss;
+  ss << "[";
+  for (const auto &req : infer_requests) {
+    if (req != nullptr) {
+      ss << req->req_id << ",";
+    }
+  }
+  ss << "]";
+  return ss.str();
+}
 
 #if defined(ENABLE_ACL) || defined(ENABLE_CUDA)
 void AppendFlatKVCacheBlkIds(const uint32_t layer_num, const std::vector<int> &device_block_ids,

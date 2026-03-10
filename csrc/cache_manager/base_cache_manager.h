@@ -10,9 +10,11 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "cache_manager/cache_manager_interface.h"
 #include "configure/environment.h"
 #include "runtime/threadpool.h"
 #include "utils/logger.h"
@@ -70,11 +72,24 @@ class BaseCacheManager {
 
   // Waiting until at least one swap out/in task done, return the pending task number.
   Status WaitSwapoutRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) {
-    return WaitTaskDone(swapout_task_queue_, finish_swapout_request_, req_ids, left_req_num, blocking);
+    std::unordered_set<int64_t> empty_req_ids;
+    return WaitTaskDone(swapout_task_queue_, empty_req_ids, finish_swapout_request_, req_ids, left_req_num, blocking);
   }
 
   Status WaitSwapinRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) {
-    return WaitTaskDone(swapin_task_queue_, finish_swapin_request_, req_ids, left_req_num, blocking);
+    std::unordered_set<int64_t> empty_req_ids;
+    return WaitTaskDone(swapin_task_queue_, empty_req_ids, finish_swapin_request_, req_ids, left_req_num, blocking);
+  }
+
+  // Waiting until at least one swap out/in tasks in waiting_req_ids done, return the pending task number.
+  Status WaitSwapoutRequests(const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& req_ids,
+                             size_t& left_req_num, bool blocking = true) {
+    return WaitTaskDone(swapout_task_queue_, waiting_req_ids, finish_swapout_request_, req_ids, left_req_num, blocking);
+  }
+
+  Status WaitSwapinRequests(const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& req_ids,
+                            size_t& left_req_num, bool blocking = true) {
+    return WaitTaskDone(swapin_task_queue_, waiting_req_ids, finish_swapin_request_, req_ids, left_req_num, blocking);
   }
 
   // Merge the swapped out blocks to free list, no need to get host block ids.
@@ -114,19 +129,31 @@ class BaseCacheManager {
     return cached_request_ptr;
   }
 
-  // Wait until at least one request is done.
+  // Wait until at least one request in waiting_req_ids is done. If waiting_req_ids is empty, wait for any task.
   Status WaitTaskDone(std::unordered_map<int64_t, std::future<void>>& task_queue,
-                      std::vector<int64_t>& finish_task_request, std::vector<int64_t>& req_ids, size_t& left_task_num,
-                      bool blocking = true) {
+                      const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& finish_task_request,
+                      std::vector<int64_t>& req_ids, size_t& left_task_num, bool blocking = true) {
     // Return immediately if no pending task.
     req_ids.clear();
     if (task_queue.empty()) {
       left_task_num = 0;
-      req_ids = finish_task_request;
+      if (waiting_req_ids.empty()) {
+        req_ids = finish_task_request;
+      } else {
+        for (auto id : finish_task_request) {
+          if (waiting_req_ids.find(id) != waiting_req_ids.end()) {
+            req_ids.push_back(id);
+          }
+        }
+      }
       return Status();
     }
 
     for (auto& pair : task_queue) {
+      if (!waiting_req_ids.empty() && waiting_req_ids.find(pair.first) == waiting_req_ids.end()) {
+        continue;
+      }
+
       // Fetch all finished task.
       if (pair.second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         pair.second.get();
@@ -161,6 +188,43 @@ class BaseCacheManager {
 
     left_task_num = task_queue.size();
     return Status();
+  }
+
+  void SubmitSwapoutAsyncTask(int64_t req_id, size_t swapped_block_num,
+                              std::vector<CachedBlockType*> dev_swapout_blocks,
+                              std::vector<CachedBlockType*> host_swapout_blocks, AsyncSwapCallbackFunc callback) {
+    swapout_task_queue_[req_id] = threadpool_->Submit([this, req_id, swapped_block_num, callback,
+                                                       dev_swapout_blocks = std::move(dev_swapout_blocks),
+                                                       host_swapout_blocks = std::move(host_swapout_blocks)]() mutable {
+      Status status;
+      try {
+        status = SwapoutCachedBlocksByDevice(dev_swapout_blocks, host_swapout_blocks);
+      } catch (const std::exception& e) {
+        status = Status(RET_RUNTIME_FAILED, FormatStr("Swapout async req %d exception: %s", req_id, e.what()));
+      }
+
+      if (callback != nullptr) {
+        callback(req_id, true, swapped_block_num, status);
+      }
+    });
+  }
+
+  void SubmitSwapinAsyncTask(int64_t req_id, size_t swapped_block_num, std::vector<CachedBlockType*> swapin_dev_blocks,
+                             std::vector<CachedBlockType*> swapin_host_blocks, AsyncSwapCallbackFunc callback) {
+    swapin_task_queue_[req_id] = threadpool_->Submit([this, req_id, swapped_block_num, callback,
+                                                      swapin_dev_blocks = std::move(swapin_dev_blocks),
+                                                      swapin_host_blocks = std::move(swapin_host_blocks)]() mutable {
+      Status status;
+      try {
+        status = SwapinCachedBlocksByDevice(swapin_dev_blocks, swapin_host_blocks);
+      } catch (const std::exception& e) {
+        status = Status(RET_RUNTIME_FAILED, FormatStr("Swapin async req %d exception: %s", req_id, e.what()));
+      }
+
+      if (callback != nullptr) {
+        callback(req_id, false, swapped_block_num, status);
+      }
+    });
   }
 
   // Swap out cached blocks for a specific device.

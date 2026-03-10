@@ -354,7 +354,6 @@ class FakedBlockAllocatorGroup : public BlockAllocatorGroupInterface {
     return Status();
   }
 
-
   virtual const BlockAllocatorGroupConfig& GetBlockAllocatorGroupConfig() const override {
     return block_allocator_group_config_;
   }
@@ -532,8 +531,9 @@ inline std::vector<std::shared_ptr<InferRequest>> InitFakeRequest(
     int req_id, int input_token_num, int expected_output_token_num, std::shared_ptr<Request>& req,
     const std::vector<std::pair<int, int>>& seeds, const size_t tp_num, const size_t block_num,
     std::shared_ptr<KsanaPythonInput>* python_input_out = nullptr) {
-  KLLM_LOG_DEBUG << "Init req " << req_id << ", input_token_num=" << input_token_num
-                 << ", expect_output_token_num=" << expected_output_token_num;
+  KLLM_LOG_SCHEDULER << "Init req_id=" << req_id << ", input_token_num=" << input_token_num
+                     << ", expect_output_token_num=" << expected_output_token_num << ", seeds=" << Vector2Str(seeds)
+                     << ", tp_num=" << tp_num << ", block_num=" << block_num;
   std::shared_ptr<KsanaPythonInput> ksana_python_input = std::make_shared<KsanaPythonInput>();
   ksana_python_input->sampling_config.num_beams = 0;
   ksana_python_input->sampling_config.num_return_sequences = 1;
@@ -560,8 +560,8 @@ inline std::vector<std::shared_ptr<InferRequest>> InitFakeRequest(
     infer_req->kv_cache_blocks.clear();
     infer_req->block_token_num = block_num;
 
-    KLLM_LOG_DEBUG << "req_id=" << infer_req->req_id << ", input_tokens.size()=" << infer_req->input_tokens.size()
-                   << " " << Vector2Str(infer_req->input_tokens) << ", " << infer_req->ScheduleStateToStr();
+    KLLM_LOG_SCHEDULER << "req_id=" << infer_req->req_id << ", input_tokens.size()=" << infer_req->input_tokens.size()
+                       << " " << Vector2Str(infer_req->input_tokens) << ", " << infer_req->ScheduleStateToStr();
 
     infer_req_list.push_back(infer_req);
   }
@@ -571,9 +571,8 @@ inline std::vector<std::shared_ptr<InferRequest>> InitFakeRequest(
 class BatchSchedulerEnvironmentSimulator {
  public:
   BatchSchedulerEnvironmentSimulator(const BlockManagerConfig& block_manager_config, int tp_num,
-                                     std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group,
-                                     size_t step_time_cost_us = 2)
-      : tp_num_(tp_num), step_time_cost_us_(step_time_cost_us) {
+                                     std::shared_ptr<FakedBlockAllocatorGroup> block_allocator_group)
+      : tp_num_(tp_num) {
     block_allocator_group_ = block_allocator_group;
     block_manager_config_ = block_manager_config;
     ProfilerConfig profiler_config;
@@ -628,14 +627,14 @@ class BatchSchedulerEnvironmentSimulator {
           KLLM_LOG_DEBUG << ss.str();
         }
         req->generated_tokens = {output_token};
+        KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", forwarding_token num=" << req->forwarding_tokens.size()
+                           << ", generated " << Vector2Str(req->generated_tokens);
       } else {
         // Chunked prefilling, no generation.
         req->generated_tokens.clear();
       }
       req->sampling_result_tokens.clear();
     }
-    // Assumption: A step is slower than swapout
-    std::this_thread::sleep_for(std::chrono::microseconds(step_time_cost_us_));
   }
 
   bool IsRequestFinished(std::shared_ptr<InferRequest>& req) { return req->output_tokens.back() == GetEndId(); }
@@ -735,7 +734,6 @@ class BatchSchedulerEnvironmentSimulator {
   // <req_1, {<0, seed1>, <8, seed2>}> means req_1 will use seed1 to generate token from 0 to 8-1, seed2 for 8 to end.
   std::unordered_map<int, std::vector<std::pair<int, int>>> req_generation_seeds_;
   int tp_num_;
-  size_t step_time_cost_us_;
 };
 
 }  // namespace ksana_llm

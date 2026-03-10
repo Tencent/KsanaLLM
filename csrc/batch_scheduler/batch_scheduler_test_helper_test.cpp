@@ -427,9 +427,8 @@ TEST_F(BatchSchedulerEnvironmentSimulatorTest, FixPrefixCacheScheduleTest) {
   FixPrefixTestCase test_case(prefix_block_num, block_token_num, device_num, splitfuse_token_num);
   std::shared_ptr<BatchSchedulerInterface> batch_scheduler = std::make_shared<FixPrefixBatchScheduler>(
       test_case.GetEnvSimulator(), prefix_block_num * block_token_num, device_num);
-  std::shared_ptr<ScheduleProcessorInterface> schedule_processor = std::make_shared<TestScheduleProcessor>(false, 1);
+  std::shared_ptr<ScheduleProcessorInterface> schedule_processor = std::make_shared<ScheduleProcessor>(false, 1);
   schedule_processor->Initialize(batch_scheduler);
-  test_case.SetBatchScheduler(batch_scheduler);
   test_case.SetScheduleProcessor(schedule_processor);
   test_case.RunTestNoSwapTriggered();
 }

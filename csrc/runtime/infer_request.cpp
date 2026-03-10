@@ -296,8 +296,8 @@ void InferRequest::UpdateAfterInflightTaskFinished() {
 }
 
 void InferRequest::LaunchPlanningTask() {
-  KLLM_CHECK(!planning_task_.IsEmpty());
-  KLLM_CHECK(inflight_task_.IsEmpty());
+  KLLM_CHECK_WITH_INFO(!planning_task_.IsEmpty(), "No planning_task" + ScheduleStateToStr());
+  KLLM_CHECK_WITH_INFO(inflight_task_.IsEmpty(), "Has inflight_task" + ScheduleStateToStr());
   assert(planning_task_.workload.GetTokenNum() > 0);
 
   inflight_task_ = planning_task_;

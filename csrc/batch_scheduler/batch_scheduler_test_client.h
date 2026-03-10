@@ -7,19 +7,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "batch_scheduler/schedule_processor.h"
-#include "batch_scheduler/batch_scheduler_interface.h"
 #include "batch_scheduler/batch_scheduler_test_helper.h"
+#include "batch_scheduler/schedule_output_process.h"
+#include "batch_scheduler/schedule_processor.h"
 #include "profiler/reporter.h"
 #include "runtime/threadpool.h"
-#include "batch_scheduler/schedule_output_process.h"
 
 namespace ksana_llm {
 
 class ClientSimulator {
  public:
-  ClientSimulator(int thread_num, std::shared_ptr<BatchSchedulerInterface> batch_scheduler)
-      : scheduler_(batch_scheduler), thread_num_(thread_num), threadpool_(thread_num), is_destroying_(false) {
+  ClientSimulator(int thread_num, std::shared_ptr<ScheduleProcessorInterface> schedule_processor)
+      : schedule_processor_(schedule_processor),
+        thread_num_(thread_num),
+        threadpool_(thread_num),
+        is_destroying_(false) {
     threadpool_.Start();
   }
 
@@ -52,7 +54,7 @@ class ClientSimulator {
         return 0;
       }
       ClientRequest& req = iter->second;
-      req.enqueue_status = scheduler_->AddInferRequest(req.req_group);
+      req.enqueue_status = schedule_processor_->AddInferRequest(req.req_group);
       // all requests in req_group come from same request.
       req.req_group[0]->waiter->Wait();
       req.is_finished = true;
@@ -92,7 +94,7 @@ class ClientSimulator {
     Status enqueue_status;
   };
 
-  std::shared_ptr<BatchSchedulerInterface> scheduler_;
+  std::shared_ptr<ScheduleProcessorInterface> schedule_processor_;
   int thread_num_;
   ThreadPool threadpool_;
   bool is_destroying_;
@@ -101,26 +103,11 @@ class ClientSimulator {
   std::mutex mux_;
 };
 
-class TestScheduleProcessor : public ScheduleProcessor {
- public:
-  TestScheduleProcessor(bool enable_async, int max_pp_batch_num) : ScheduleProcessor(enable_async, max_pp_batch_num) {}
-
-  void Stop() override {
-    if (stopped_) return;  // avoid multiple stop in test
-    stopped_ = true;
-    ScheduleProcessor::Stop();
-  }
-
- private:
-  bool stopped_ = false;
-};
-
 class ParallelTester {
  public:
-  ParallelTester(std::shared_ptr<BatchSchedulerInterface> batch_scheduler,
-                 std::shared_ptr<ScheduleProcessorInterface> schedule_processor,
+  ParallelTester(std::shared_ptr<ScheduleProcessorInterface> schedule_processor,
                  BatchSchedulerEnvironmentSimulator* env_simulator)
-      : batch_scheduler_(batch_scheduler), schedule_processor_(schedule_processor), env_simulator_(env_simulator) {}
+      : schedule_processor_(schedule_processor), env_simulator_(env_simulator) {}
 
   struct RequestInfo {
     int req_id;
@@ -300,9 +287,12 @@ class ParallelTester {
                                  int timeout = 10) {
     KLLM_LOG_INFO << "DoParallelRequestAndCheck start.  client_num=" << client_num << ", request_num=" << reqs.size();
     KLLM_CHECK_WITH_INFO(hooks.size() > 0, "There must be some hooks");
+    KLLM_CHECK_WITH_INFO(round < 1,
+                         "DoParallelRequestAndCheck can be invoke once, because schedule_processor is stopped");
+    round++;
 
     time_t start_time = ProfileTimer::GetCurrentTime();
-    ClientSimulator client_simulator(client_num, batch_scheduler_);
+    ClientSimulator client_simulator(client_num, schedule_processor_);
 
     // Create timeout monitoring thread
     std::atomic<bool> is_stopped(false);
@@ -315,14 +305,14 @@ class ParallelTester {
           KLLM_LOG_SCHEDULER << "timeout checking. all requests stopped";
           break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
       }
+
+      schedule_processor_->Stop();
 
       // Only call Stop() if actually timed out (not stopped normally)
       if (!is_stopped.load() && !client_simulator.IsAllRequestStopped()) {
         KLLM_LOG_SCHEDULER << "Not all requests stopped, exit because of timeout " << timeout << "s";
-        batch_scheduler_->Stop();
-        schedule_processor_->Stop();
       } else {
         KLLM_LOG_SCHEDULER << "All requests completed normally";
       }
@@ -349,6 +339,7 @@ class ParallelTester {
           << "Duplicate schedule_id detected: " << current_schedule_id;
       seen_schedule_ids.insert(current_schedule_id);
 
+      schedule_processor_->Lock();
       for (auto hook : hooks) {
         hook->CheckScheduleResult(schedule_result);
       }
@@ -358,9 +349,8 @@ class ParallelTester {
         hook->CheckRequestsBeforeAStep(scheduled_reqs);
       }
 
-      batch_scheduler_->Lock();
       env_simulator_->RunAStep(scheduled_reqs);
-      batch_scheduler_->Unlock();
+      schedule_processor_->Unlock();
 
       schedule_processor_->UpdateWithGenerationResult(schedule_result->generation_output_group);
       if (client_simulator.IsAllRequestStopped()) {
@@ -384,9 +374,9 @@ class ParallelTester {
   }
 
  private:
-  std::shared_ptr<BatchSchedulerInterface> batch_scheduler_;
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_;
   BatchSchedulerEnvironmentSimulator* env_simulator_;
+  int round = 0;
 };
 
 class PrintStepHook : public ParallelTester::ExeHookInterface {
@@ -452,10 +442,6 @@ class FixPrefixTestCase {
   }
 
   const BlockManagerConfig& GetBlockManagerConfig() const { return block_manager_config_; }
-
-  void SetBatchScheduler(std::shared_ptr<BatchSchedulerInterface> batch_scheduler) {
-    batch_scheduler_ = batch_scheduler;
-  }
 
   void SetScheduleProcessor(std::shared_ptr<ScheduleProcessorInterface> schedule_processor) {
     schedule_processor_ = schedule_processor;
@@ -567,14 +553,19 @@ class FixPrefixTestCase {
         // Blocks should be merged in second step.
         StorePrefixCache(reqs[0]);
         for (size_t i = 1; i < reqs.size(); i++) {
-          EXPECT_TRUE(IsRequestPrefixCacheHit(reqs[i]));
+          EXPECT_TRUE(IsRequestPrefixCacheHit(reqs[i]))
+              << "Cache setting batch error: " << reqs[i]->ScheduleStateToStr()
+              << ", kv_caches=" << Vector2Str(reqs[i]->kv_cache_blocks) << ", prefix_block_num_=" << prefix_block_num_
+              << ", prefix_blocks_=" << Vector2Str(prefix_blocks_);
         }
         return;
       }
 
       // All request should use same prefix caching after cache is set
       for (auto& req : reqs) {
-        EXPECT_TRUE(IsRequestPrefixCacheHit(req));
+        EXPECT_TRUE(IsRequestPrefixCacheHit(req))
+            << "Later round error: " << req->ScheduleStateToStr() << ", kv_caches=" << Vector2Str(req->kv_cache_blocks)
+            << ", prefix_block_num_=" << prefix_block_num_ << ", prefix_blocks_=" << Vector2Str(prefix_blocks_);
         cache_hit_num_++;
       }
     }
@@ -615,7 +606,7 @@ class FixPrefixTestCase {
 
   void RunTest(int request_num, int client_num, int min_expect_output_num, int max_expect_output_num, int min_input_num,
                int max_input_num, int prefix_token_num, bool expect_swap) {
-    ParallelTester tester(batch_scheduler_, schedule_processor_, env_simulator_);
+    ParallelTester tester(schedule_processor_, env_simulator_);
 
     std::vector<ParallelTester::ExeHookInterface*> hooks;
     ParallelTester::DefaultResultCheckHook default_hook(env_simulator_);
@@ -656,7 +647,6 @@ class FixPrefixTestCase {
   size_t splitfuse_token_num_;
   bool enable_swap_;
 
-  std::shared_ptr<BatchSchedulerInterface> batch_scheduler_;
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_;
   BatchSchedulerEnvironmentSimulator* env_simulator_ = nullptr;
   BlockManagerConfig block_manager_config_;

@@ -24,6 +24,8 @@ class ScheduleProcessor : public ScheduleProcessorInterface {
   std::shared_ptr<ScheduleResult> GetNextScheduleResult() override;
 
   void UpdateWithGenerationResult(const GenerationOutputGroup& generation_output) override;
+  void Lock() override;
+  void Unlock() override;
 
   void Start() override;
   void Stop() override;

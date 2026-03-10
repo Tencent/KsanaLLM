@@ -6,9 +6,9 @@
 #include "cache_manager/base_cache_manager.h"
 #include "cache_manager/cache_manager_interface.h"
 
+#include "configure/environment.h"
 #include "runtime/request_state.h"
 #include "runtime/threadpool.h"
-#include "configure/environment.h"
 
 namespace ksana_llm {
 
@@ -96,6 +96,7 @@ class DirectCacheManager : public CacheManagerInterface,
   // Get the freeable/needed block num if swap out/in a request.
   Status GetRequestFreeableBlockNum(int64_t req_id, size_t& block_num) override;
   Status GetRequestNeededBlockNumForOneNextToken(int64_t req_id, size_t& block_num) override;
+  void SetSwapCallbackFunc(AsyncSwapCallbackFunc callback) override;
 
   // Swap out/in specific request async.
   Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
@@ -106,6 +107,12 @@ class DirectCacheManager : public CacheManagerInterface,
   // Waiting until at lease on swap out/in task done, return the pending task number.
   Status WaitSwapoutRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) override;
   Status WaitSwapinRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) override;
+
+  // Waiting until at least one swap out/in tasks in waiting_req_ids, return the pending task number.
+  Status WaitSwapoutRequests(const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& req_ids,
+                             size_t& left_req_num, bool blocking = true) override;
+  Status WaitSwapinRequests(const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& req_ids,
+                            size_t& left_req_num, bool blocking = true) override;
 
   // Merge the swapped out blocks to free list, no need to get host block ids.
   // The swapout of the request's block must be done before call this.
@@ -124,6 +131,8 @@ class DirectCacheManager : public CacheManagerInterface,
   bool IsPrefixCachingEnabled() override;
 
  private:
+  AsyncSwapCallbackFunc swap_callback_func_ = nullptr;
+
   // Create a new cached block.
   DirectCachedBlock* CreateCachedBlock(size_t block_id);
 

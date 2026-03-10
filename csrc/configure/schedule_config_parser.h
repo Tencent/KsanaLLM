@@ -25,6 +25,8 @@ enum PreemptMode { SWAP = 0, RECOMPUTE = 1 };
 
 enum ScheduleStrategy { CONTINUOUS_BATCHING = 0 };
 
+enum class SchedulerType { DEFAULT = 0, EVENT_DRIVEN = 1 };
+
 enum PPMultibatchWBStrategy { NO_WB = 0, NO_DYNAMIC_WB = 1, WB_BATCH_REQ = 2, WB_BATCH_TOKEN = 3, WB_REQ_TOKEN = 4 };
 
 // Configuration for Attention Data Parallel Group Balance strategy
@@ -41,6 +43,9 @@ struct AttentionDPGroupBalanceConfig {
 };
 
 struct BatchSchedulerConfig {
+  // Scheduler type.
+  SchedulerType scheduler_type = SchedulerType::DEFAULT;
+
   // The batch schedule strategy.
   ScheduleStrategy schedule_strategy = ScheduleStrategy::CONTINUOUS_BATCHING;
 
@@ -64,8 +69,8 @@ struct BatchSchedulerConfig {
   // The max vocab size.
   size_t max_vocab_size = 32000;  // TODO(robertyuan): Use model_config.vocab_size. To be removed
 
-  // The maximum length the generated tokens can have
-  // orresponds to the length of the input prompt + max_new_tokens.
+  // The maximum total sequence length for a request.
+  // Corresponds to prompt length + generated length (not generated-only length).
   size_t max_token_len = 2048;  // to be removed
 
   // The swapin block threshold.

@@ -135,6 +135,7 @@ class PrefixCacheManager : public CacheManagerInterface,
   // Get the freeable/needed block num if swap out/in a request.
   Status GetRequestFreeableBlockNum(int64_t req_id, size_t& block_num) override;
   Status GetRequestNeededBlockNumForOneNextToken(int64_t req_id, size_t& block_num) override;
+  void SetSwapCallbackFunc(AsyncSwapCallbackFunc callback) override;
 
   // Swap out/in specific request async.
   Status SwapoutRequestAsync(int64_t req_id, size_t& swapped_block_num, size_t& free_block_num,
@@ -145,6 +146,12 @@ class PrefixCacheManager : public CacheManagerInterface,
   // Waiting until at lease on swap out/in task done, return the pending task number.
   Status WaitSwapoutRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) override;
   Status WaitSwapinRequests(std::vector<int64_t>& req_ids, size_t& left_req_num, bool blocking = true) override;
+
+  // Waiting until at least one swap out/in tasks in waiting_req_ids, return the pending task number.
+  Status WaitSwapoutRequests(const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& req_ids,
+                             size_t& left_req_num, bool blocking = true) override;
+  Status WaitSwapinRequests(const std::unordered_set<int64_t>& waiting_req_ids, std::vector<int64_t>& req_ids,
+                            size_t& left_req_num, bool blocking = true) override;
 
   // Merge the swapped out blocks to free list, no need to get host block ids.
   // The swapout of the request's block must be done before call this.
@@ -220,6 +227,8 @@ class PrefixCacheManager : public CacheManagerInterface,
   int GetPrefixLen(PrefixCachedBlock* block);
 
  private:
+  AsyncSwapCallbackFunc swap_callback_func_ = nullptr;
+
   // The root block of block tree, not contain any memory block.
   // The tree struct only contain computed blocks, non-computed block is maintain by cached request itself.
   PrefixCachedBlock* root_cached_block_;

@@ -5,6 +5,9 @@
 #include "engine/inference_engine.h"
 
 #include "batch_scheduler/batch_scheduler.h"
+#include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
+#include "batch_scheduler/event_driven_scheduler/event_driven_schedule_processor.h"
+#include "batch_scheduler/event_driven_scheduler/schedule_hook_manager.h"
 #include "batch_scheduler/schedule_processor.h"
 #include "cache_manager/cache_manager_factory.h"
 #include "configure/environment.h"
@@ -273,28 +276,43 @@ Status InferenceEngine::Initialize() {
   if (!context_->global->IsDistributedWorker()) {
     KLLM_LOG_INFO << "InferenceEngine create batch scheduler.";
 
-    std::shared_ptr<BatchSchedulerInterface> batch_scheduler =
-        std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
+    if (batch_scheduler_config.scheduler_type == SchedulerType::EVENT_DRIVEN) {
+      auto event_driven_schedule_processor = std::make_shared<EventDrivenScheduleProcessor>(
+          context_->global->GetAttentionDataParallelSize(), batch_scheduler_config.max_pp_batch_num);
 
-    for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
-      batch_scheduler->SetCacheManager(cache_managers_[dp_id], dp_id);
+      event_driven_schedule_processor->SetScheduleBackend(
+          std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config));
+      event_driven_schedule_processor->SetCacheManagers(cache_managers_);
+      event_driven_schedule_processor->SetScheduleHookManager(std::make_shared<ScheduleHookManager>());
+
+      schedule_processor_ = event_driven_schedule_processor;
+      schedule_processor_->Initialize(nullptr);
+    } else {
+      auto batch_scheduler =
+          std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
+      for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
+        batch_scheduler->SetCacheManager(cache_managers_[dp_id], dp_id);
+      }
+
+      // Set TransferEngine for batch scheduler if it exists
+      if (transfer_engine_) {
+        batch_scheduler->SetTransferEngine(transfer_engine_);
+        KLLM_LOG_INFO << "TransferEngine set for BatchScheduler.";
+      }
+
+      schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config.enable_async,
+                                                                batch_scheduler_config.max_pp_batch_num);
+      schedule_processor_->Initialize(batch_scheduler);
     }
 
-    // Set TransferEngine for batch scheduler if it exists
     if (transfer_engine_) {
-      std::dynamic_pointer_cast<BatchScheduler>(batch_scheduler)->SetTransferEngine(transfer_engine_);
       model_driver_->SetTransferEngine(transfer_engine_);
-      KLLM_LOG_INFO << "TransferEngine set for BatchScheduler.";
     }
-
-    schedule_processor_ = std::make_shared<ScheduleProcessor>(batch_scheduler_config.enable_async,
-                                                              batch_scheduler_config.max_pp_batch_num);
-    schedule_processor_->Initialize(batch_scheduler);
     model_driver_->SetModelConfigAndRuntimeConfig(model_config, runtime_config);
     model_driver_->SetScheduleProcessor(schedule_processor_);
 
     // For locking with scheduler thread.
-    ScheduleOutputParser::SetBatchScheduler(batch_scheduler);
+    ScheduleOutputParser::SetScheduleProcessor(schedule_processor_);
   }
 
   if (env_->IsReportVersion()) {
