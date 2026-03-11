@@ -41,7 +41,7 @@ size_t GetDecodeTokenNumThreshold() {
       // For DeepSeek, the threshold is set to the number of MTP layers plus one,
       // corresponding to the number of tokens during the validation phase.
       // In the future, prefix caching and speculative decoding may also need to be considered
-      decode_token_num_threshold = runtime_config.mtp_step_num + 1;
+      decode_token_num_threshold = runtime_config.mtp_step_num + model_config.ptp_step_num + 1;
     } else {
       // Set to one by default
       decode_token_num_threshold = 1;

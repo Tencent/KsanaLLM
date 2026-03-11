@@ -101,7 +101,31 @@ void GenerationController::RemoveGenerator(int64_t req_id, std::vector<std::shar
 
 void GenerationController::UpdateGenerationState(std::vector<std::shared_ptr<ExecutorInferRequest>>& reqs) {
   UpdateStructuredGeneratorState(reqs);
-  FilterGeneratorDraftTokens(reqs);
+
+  // Filter draft tokens from both structured generation and PTP
+  if (draft_generator_controller_) {
+    draft_generator_controller_->FilterDraftTokens(reqs);
+  } else {
+    // Fallback to structured generator draft token filtering only
+    FilterGeneratorDraftTokens(reqs);
+  }
+}
+
+void GenerationController::SetDraftGeneratorController(
+    std::shared_ptr<DraftGeneratorController> draft_generator_controller) {
+  draft_generator_controller_ = draft_generator_controller;
+}
+
+void GenerationController::SetStructuredGeneratorFactory(
+    std::shared_ptr<StructuredGeneratorFactory> structured_generator_factory) {
+  structured_generator_factory_ = structured_generator_factory;
+}
+
+Status GenerationController::GenerateDraft(std::shared_ptr<ExecutorInferRequest> req) {
+  if (draft_generator_controller_) {
+    return draft_generator_controller_->GenerateDraft(req);
+  }
+  return Status();
 }
 
 // Update structured generator state after sampling

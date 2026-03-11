@@ -11,6 +11,7 @@ ExecutorRuntime::ExecutorRuntime(std::shared_ptr<Environment> env, std::shared_p
   env_ = env;
   context_ = context;
   executor_request_manager_ = std::make_shared<ExecutorRequestManager>();
+  generation_controller_ = std::make_shared<GenerationController>(nullptr);
 }
 
 void ExecutorRuntime::SetModelInstance(std::shared_ptr<ModelInstance> model_instance) {
@@ -27,6 +28,11 @@ void ExecutorRuntime::SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorMan
 
 void ExecutorRuntime::SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool) {
   hidden_unit_buffer_pool_ = hidden_unit_buffer_pool;
+}
+
+void ExecutorRuntime::SetDraftGeneratorController(
+    std::shared_ptr<DraftGeneratorController> draft_generator_controller) {
+  generation_controller_->SetDraftGeneratorController(draft_generator_controller);
 }
 
 Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
@@ -48,12 +54,12 @@ Status ExecutorRuntime::InitializeStructuredGeneratorFactory() {
       auto creator = std::make_unique<GrammarGeneratorCreator>(vocab_info);
       structured_generator_factory_->RegisterCreator(StructuredConstraintType::JSON, std::move(creator));
       KLLM_LOG_INFO << "Structured generator factory initialized successfully";
+      generation_controller_->SetStructuredGeneratorFactory(structured_generator_factory_);
     } catch (const std::exception& e) {
       KLLM_LOG_ERROR << "Failed to init structured generator factory: " << e.what();
       structured_generator_factory_ = nullptr;
     }
   }
-  generation_controller_ = std::make_shared<GenerationController>(structured_generator_factory_);
   return Status();
 }
 

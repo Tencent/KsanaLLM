@@ -60,6 +60,10 @@ void ModelRunner::SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> samp
   sampling_output_pool_ = sampling_output_pool;
 }
 
+void ModelRunner::SetDraftGeneratorController(std::shared_ptr<DraftGeneratorController> draft_generator_controller) {
+  executor_runtime_->SetDraftGeneratorController(draft_generator_controller);
+}
+
 Status ModelRunner::Start() {
   preprocess_thread_ = std::thread(&ModelRunner::HandlePreprocess, this);
   execute_thread_ = std::thread(&ModelRunner::HandleExecute, this);
@@ -248,6 +252,15 @@ Status ModelRunner::HandlePostprocess() {
     }
 
     HiddenUnitDeviceBuffer* const hidden_unit = model_output->hidden_unit;
+
+    // Generate draft tokens
+    for (auto& req : model_output->schedule_output->executor_running_reqs) {
+      generation_controller->GenerateDraft(req);
+      // Update sampling_token_num to include draft tokens
+      size_t draft_token_num = req->draft_tokens.size();
+      req->sampling_token_num = kStepGenerateTokenNum + draft_token_num;
+    }
+
     // MTP Forward
     if (context_->global->IsSamplingNode() && mtp_step_num_ > 0) {
       GetHiddenShape(model_output->schedule_output, hidden_unit->tensor.shape);

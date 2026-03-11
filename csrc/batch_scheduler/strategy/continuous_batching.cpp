@@ -180,12 +180,13 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
                 << ", intput_tokens.size()=" << req->input_tokens.size()
                 << ", output_tokens.size()=" << req->output_tokens.size()
                 << ", total_recomputed_token_num=" << total_recomputed_token_num;
+  REPORT_COUNTER("recomputed_request_num", 1);
 
   // Rollback structured generator state if exists
   if (req->structured_generator != nullptr) {
     size_t rollback_token_num = req->output_tokens.size();
-    KLLM_LOG_DEBUG << "Rolling back structured generator for req_id=" << req->req_id
-                   << " by " << rollback_token_num << " tokens";
+    KLLM_LOG_DEBUG << "Rolling back structured generator for req_id=" << req->req_id << " by " << rollback_token_num
+                   << " tokens";
     req->structured_generator->Rollback(rollback_token_num);
   }
 
@@ -321,7 +322,7 @@ void ContinuousBatchingStrategy::EstimateRequestPlanningWorkload(const std::shar
     // Estimate task generation result
     // TODO(robertyuan): replace with GenerationResultEstimator
     if (req->GetInflightTask().workload.sampling_token_num > 0) {
-      size_t max_draft_token_num = batch_scheduler_config_.mtp_step_num;
+      size_t max_draft_token_num = batch_scheduler_config_.mtp_step_num + batch_scheduler_config_.ptp_step_num;
       req->SetInflightTaskGenResultEstimation(kStepGenerateTokenNum, max_draft_token_num);
     }
   }
@@ -381,11 +382,13 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     // TODO(robertyuan): Adjust this after kernel problem fixed.
     size_t req_token_num = not_kv_cached_token_num <= GetDecodeTokenNumThreshold() ? not_kv_cached_token_num
                                                                                    : req->GetPlanningSequenceLen();
-    // if (batch_scheduler_config_.ptp_step_num > 0) {
-    //  When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
-    // TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
-    //  req_token_num = not_kv_cached_token_num;
-    // }
+    if (batch_scheduler_config_.ptp_step_num > 0) {
+      // When using Parallel-Token-Predict, we used not_kv_cached_token_num to raise max_batch_size
+      // TODO(zezhao): 除特殊场景外，应尽可能开放该逻辑
+      req_token_num = not_kv_cached_token_num;
+    }
+    KLLM_LOG_DEBUG << fmt::format("Request {} req_token_num: {}, not_kv_cached_token_num: {}", req->req_id,
+                                  req_token_num, not_kv_cached_token_num);
 
     scheduler_ticktok_->Lock();
 

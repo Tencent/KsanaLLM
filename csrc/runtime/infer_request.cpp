@@ -68,7 +68,8 @@ std::string InferRequest::ToString(bool print_details) const {
       << ", forwarding_tokens_size:" << forwarding_tokens.size() << ", draft_tokens_size:" << draft_tokens.size()
       << ", accepted_tokens_size:" << accepted_tokens.size() << ", generated_token_size:" << generated_tokens.size()
       << PrintKVBlockIds(print_details) << ", swap_pending:" << swap_pending << ", finished:" << finished
-      << ", aborted:" << aborted << ", finish_status:" << finish_status.ToString() << " ) ";
+      << ", aborted:" << aborted << ", finish_status:" << finish_status.ToString()
+      << ", infer_stage:" << static_cast<int>(infer_stage) << " ) ";
   return oss.str();
 }
 
@@ -318,7 +319,6 @@ void InferRequest::LaunchPlanningTask() {
     }
   } else {
     auto merged_draft_tokens = draft_tokens.GetDraftTokens();
-
     size_t resource_ready_token_num =
         inflight_task_.workload.generated_token_num + inflight_task_.workload.draft_token_num;
     KLLM_CHECK(generated_tokens.size() <= resource_ready_token_num);

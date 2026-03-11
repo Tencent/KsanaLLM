@@ -34,6 +34,7 @@ class ExecutorRuntime {
   void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
+  void SetDraftGeneratorController(std::shared_ptr<DraftGeneratorController> draft_generator_controller);
 
   // Get structured generator factory for creating generators
   std::shared_ptr<StructuredGeneratorFactory> GetStructuredGeneratorFactory() { return structured_generator_factory_; }

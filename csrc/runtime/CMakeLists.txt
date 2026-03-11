@@ -18,14 +18,17 @@ target_link_libraries(runtime PUBLIC
 # for test
 file(GLOB_RECURSE runtime_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/threadpool_test.cpp
-  ${PROJECT_SOURCE_DIR}/csrc/runtime/llm_runtime_test.cpp
-  ${PROJECT_SOURCE_DIR}/csrc/runtime/draft_generator/trie_generator_test.cpp)
+  ${PROJECT_SOURCE_DIR}/csrc/runtime/llm_runtime_test.cpp)
 if(WITH_CUDA AND DEFINED SM AND "${SM}" STREQUAL "90a")
   list(APPEND runtime_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/weight_instance_test.cpp)
 endif()
 message(STATUS "runtime_test_SRCS: ${runtime_test_SRCS}")
-# cpp_test(runtime_test SRCS ${runtime_test_SRCS} DEPS runtime)
+#cpp_test(runtime_test SRCS ${runtime_test_SRCS} DEPS runtime)
+
+file(GLOB_RECURSE draft_generator_test_SRCS
+  ${PROJECT_SOURCE_DIR}/csrc/runtime/draft_generator/*_test.cpp)
+cpp_test(draft_generator_test SRCS ${draft_generator_test_SRCS})
 
 if (WITH_CUDA)
   cpp_test(xgrammar_generator_test SRCS ${PROJECT_SOURCE_DIR}/csrc/runtime/structured_generation/xgrammar/xgrammar_structured_generator_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})

@@ -15,10 +15,14 @@ target_link_libraries(configure PUBLIC
 
 # for test
 if(WITH_STANDALONE_TEST)
-  file(GLOB_RECURSE configure_test_SRCS
-    ${PROJECT_SOURCE_DIR}/csrc/configure/*test.cpp
-    ${PROJECT_SOURCE_DIR}/tests/test.cpp)
-  list(FILTER configure_test_SRCS EXCLUDE REGEX ".*environment_test.cpp")
+  # Only include schedule_config_parser_test for now
+  # Other configure tests may have additional dependencies
+  set(configure_test_SRCS
+    ${PROJECT_SOURCE_DIR}/csrc/configure/schedule_config_parser_test.cpp)
   message(STATUS "configure_test_SRCS: ${configure_test_SRCS}")
+  
+  cpp_test(schedule_config_parser_test SRCS ${configure_test_SRCS} DEPS configure)
+  
   # cpp_test(environment_test SRCS ${PROJECT_SOURCE_DIR}/csrc/configure/environment_test.cpp DEPS configure)
+  # Other tests can be added here with their specific dependencies
 endif()

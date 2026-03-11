@@ -212,6 +212,24 @@ Status InferenceExecutor::Initialize() {
     KLLM_LOG_INFO << "InferenceExecutor::Initialize standalone mode, skip distributed coordinator.";
   }
 
+  // Create draft generator controller.
+  // TrieGenerator and PtpGenerator are independent draft generators that can be enabled separately:
+  //   - TrieGenerator: controlled by enable_speculative_decoding, predicts draft tokens via a trie built from history.
+  //   - PtpGenerator:  controlled by ptp_step_num (from model config ptp_step_num), does NOT require
+  //                    enable_speculative_decoding.
+  auto draft_generator_controller = std::make_shared<DraftGeneratorController>();
+  if (batch_scheduler_config.enable_speculative_decoding) {
+    draft_generator_controller->AppendDraftGenerator(std::make_shared<TrieGenerator>());
+    KLLM_LOG_INFO << "Added TrieGenerator to DraftGeneratorController";
+  }
+  if (batch_scheduler_config.ptp_step_num > 0) {
+    draft_generator_controller->AppendDraftGenerator(
+        std::make_shared<PtpGenerator>(batch_scheduler_config.ptp_step_num, batch_scheduler_config.ptp_token_id));
+    KLLM_LOG_INFO << "Added PtpGenerator to DraftGeneratorController with ptp_step_num="
+                  << batch_scheduler_config.ptp_step_num << ", ptp_token_id=" << batch_scheduler_config.ptp_token_id;
+  }
+  model_runner_->SetDraftGeneratorController(draft_generator_controller);
+
   // For standalone mode, the first argument is nullptr.
   hidden_unit_buffer_pool_ = std::make_shared<HiddenUnitBufferPool>(distributed_data_coordinator_, env_, context_);
   model_runner_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool_);

@@ -254,6 +254,10 @@ struct ModelConfig {
   size_t num_key_value_heads;  // nobody use it, to be removed
   int max_position_embeddings;
 
+  // Parallel Token Prediction (PTP)
+  size_t ptp_step_num;
+  uint32_t ptp_token_id;
+
   std::vector<float> k_scales;  // to be removed
   std::vector<float> v_scales;  // to be removed
 

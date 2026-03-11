@@ -267,10 +267,16 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_speculative_decoding", false);
   batch_scheduler_config_.mtp_step_num =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.batch_scheduler.mtp_step_num", 0);
+  batch_scheduler_config_.ptp_step_num = model_config.ptp_step_num;
+  batch_scheduler_config_.ptp_token_id = model_config.ptp_token_id;
 
   if (model_config.num_nextn_predict_layers == 0 && batch_scheduler_config_.mtp_step_num != 0) {
     batch_scheduler_config_.mtp_step_num = 0;
     KLLM_LOG_WARNING << "There is no MTP layer in the model, mtp_step_num will be set to 0.";
+  }
+  if (batch_scheduler_config_.mtp_step_num > 0 && batch_scheduler_config_.ptp_step_num > 0) {
+    batch_scheduler_config_.ptp_step_num = 0;
+    KLLM_LOG_WARNING << "MTP and PTP cannot be enabled simultaneously, ptp_step_num will be set to 0.";
   }
   KLLM_LOG_INFO << "mtp_step_num: " << batch_scheduler_config_.mtp_step_num
                 << ", model MTP layer: " << model_config.num_nextn_predict_layers;
@@ -299,7 +305,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   KLLM_CHECK_WITH_INFO(batch_scheduler_config_.max_pp_batch_num > 0, "max_multi_batch_size should be bigger than 0");
 
   // When MTP is enabled, each request requires calculating 2 tokens while decoding.
-  batch_scheduler_config_.max_decode_tokens_per_req = batch_scheduler_config_.mtp_step_num + 1;
+  batch_scheduler_config_.max_decode_tokens_per_req =
+      batch_scheduler_config_.mtp_step_num + batch_scheduler_config_.ptp_step_num + 1;
 
   if (std::getenv("ENABLE_O_PROJ_OUT_OF_DP") != nullptr) {
     KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_tensor_parallel_size == 1,
@@ -337,12 +344,24 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   cache_manager_config_.tensor_para_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
   cache_manager_config_.enable_prefix_caching =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_auto_prefix_cache", false);
+  // Platform/model-specific overrides: disable unsupported features before the generic dependency check below.
 #ifdef ENABLE_ACL
   if (cache_manager_config_.enable_prefix_caching) {
     cache_manager_config_.enable_prefix_caching = false;
     KLLM_LOG_WARNING << "prefix caching not support NPU, will change enable_prefix_caching as false";
   }
 #endif
+  if (model_config.is_visual) {
+    if (cache_manager_config_.enable_prefix_caching) {
+      KLLM_LOG_WARNING << "PrefixCaching not support Visual Model, will change enable_prefix_caching as false";
+      cache_manager_config_.enable_prefix_caching = false;
+    }
+    if (batch_scheduler_config_.split_fuse_token_num > 0) {
+      KLLM_LOG_WARNING << "SplitFuse not support Visual Model, will change split_fuse_token_num as 0";
+      batch_scheduler_config_.split_fuse_token_num = 0;
+    }
+  }
+
   // TODO(zakwang): Implement support for cases where prefix caching is disabled while split_fuse_token_num is non-zero.
   if (batch_scheduler_config_.split_fuse_token_num != 0 && !cache_manager_config_.enable_prefix_caching) {
     KLLM_LOG_WARNING << "While prefix caching is disabled，split_fuse_token_num will always be disabled. So set "

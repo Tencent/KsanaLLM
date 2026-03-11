@@ -31,6 +31,7 @@ class ModelRunner {
   void SetExecutorBlockManager(std::shared_ptr<ExecutorBlockManager> executor_block_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
   void SetSamplingOutputPool(std::shared_ptr<SamplingOutputPool> sampling_output_pool);
+  void SetDraftGeneratorController(std::shared_ptr<DraftGeneratorController> draft_generator_controller);
 
   // Start runner, all worker threads should be ready.
   Status Start();

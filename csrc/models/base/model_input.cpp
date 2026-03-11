@@ -1384,7 +1384,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
       input_prefix_list_uint64.emplace_back(input_prefix_list_uint64.back());
       if (in_dp_group) {
         dp_single_token_request_max_tokens = std::max(dp_single_token_request_max_tokens, input_length);
-        dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + 1);
+        dp_input_offset_list_uint64.emplace_back(dp_input_offset_list_uint64.back() + input_ids_len);
         dp_input_prefix_list_uint64.emplace_back(dp_input_prefix_list_uint64.back());
       }
     }

@@ -13,12 +13,15 @@
 #include "executor/executor_block_manager.h"
 #include "executor/model_runner.h"
 #include "ipc/ipc_func_wrapper.h"
+#include "runtime/draft_generator/draft_generator_controller.h"
+#include "runtime/draft_generator/ptp_generator.h"
+#include "runtime/draft_generator/trie_generator.h"
 #include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_instance.h"
 #include "runtime/weight_instance_inferface.h"
 
 #ifdef ENABLE_CUDA
-#include "executor/nccl_executor_handler.h"
+#  include "executor/nccl_executor_handler.h"
 #endif
 
 namespace ksana_llm {
