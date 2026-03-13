@@ -177,6 +177,40 @@ class KsanaOpenAIServing:
         return self._models
     
     
+    def _extract_model_name(
+        self, 
+        engine_args: Optional[Any], 
+        default_model_name: str
+    ) -> str:
+        """Extract model name from engine_args.
+
+        Priority:
+        1. served_model_name (if explicitly set)
+        2. Extracted from model_dir path
+        3. default_model_name (fallback)
+
+        Args:
+            engine_args: Engine arguments containing model configuration
+            default_model_name: Default model name to use if extraction fails
+        
+        Returns:
+            Extracted model name
+        """
+        # 优先使用 served_model_name
+        served_model_name = getattr(engine_args, 'served_model_name', None) if engine_args else None
+        if served_model_name:
+            return served_model_name
+        
+        # 从 model_dir 提取模型名称
+        model_dir = getattr(engine_args, 'model_dir', None) if engine_args else None
+        if model_dir:
+            model_name = model_dir.rstrip('/').split('/')[-1]
+            if model_name.startswith('./'):
+                model_name = model_name[2:]
+            return model_name
+        
+        return default_model_name
+    
     def _get_max_model_len(self) -> int:
         engine_args = getattr(self.llm_server, 'engine_args', None)
         if engine_args is None:
@@ -202,17 +236,18 @@ class KsanaOpenAIServing:
         return engine_args.max_token_len
     
     def _extract_model_info(self) -> Dict[str, Any]:
-    # extract model information from the llm_server
+        """Extract model information from the llm_server.
+        
+        Attempts to extract model name from engine_args.
+        Falls back to _get_default_model_info() on failure.
+        
+        Returns:
+            Dict containing OpenAI-compatible model metadata info.
+        
+        """
         try:
             engine_args = getattr(self.llm_server, 'engine_args', None)
-            model_dir = getattr(engine_args, 'model_dir', None) if engine_args else None
-            
-            if model_dir:
-                model_name = model_dir.rstrip('/').split('/')[-1]
-                if model_name.startswith('./'):
-                    model_name = model_name[2:]
-            else:
-                model_name = self.config.default_model_name
+            model_name = self._extract_model_name(engine_args, self.config.default_model_name)
             
             return {
                 "id": model_name,
@@ -243,6 +278,7 @@ class KsanaOpenAIServing:
             return self._get_default_model_info()
     
     def _get_default_model_info(self) -> Dict[str, Any]:
+        """Get default model information when extraction fails."""
         return {
             "id": self.config.default_model_name,
             "object": "model",

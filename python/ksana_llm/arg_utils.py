@@ -38,6 +38,9 @@ class EngineArgs:
     reasoning_parser: Optional[str] = None
     enable_auto_tool_choice: bool = False
     tool_parser_plugin: Optional[str] = None
+    served_model_name: Optional[str] = None
+    """Override model name returned by OpenAI API v1/models endpoint."""
+    
     @classmethod
     def from_config_file(cls, config_file: str) -> "EngineArgs":
         if not os.path.exists(config_file):
@@ -221,6 +224,14 @@ class EngineArgs:
             default=None,
             help="Content format for the chat template. "
         )
+        parser.add_argument(
+            "--served-model-name",
+            type=str,
+            default=None,
+            help="Override the model name returned by the v1/models endpoint in OpenAI API server. "
+                 "If not specified, will extract from model_dir path or use default model name. "
+                 "Example: --served-model-name deepseek-v3",
+        )
         # EPD (Encoder-Prefill-Decode) separation parameters
         parser.add_argument(
             "--encoder-url",
@@ -278,7 +289,9 @@ class EngineArgs:
             engine_args.chat_template = args.chat_template
         if args.chat_template_content_format is not None:
             engine_args.chat_template_content_format = args.chat_template_content_format
-        
+        if args.served_model_name is not None:
+            engine_args.served_model_name = args.served_model_name
+
         # EPD separation parameters
         if args.encoder_url is not None:
             engine_args.encoder_url = args.encoder_url

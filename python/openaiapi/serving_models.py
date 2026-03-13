@@ -74,17 +74,10 @@ class KsanaOpenAIServingModels(KsanaOpenAIServing):
         ]
     
     def _extract_detailed_model_info(self) -> ModelObject:
-        """提取详细的模型信息 - 完全符合OpenAI格式"""
+        """Extract detailed model information following OpenAI format."""
         try:
             engine_args = getattr(self.llm_server, 'engine_args', None)
-            model_dir = getattr(engine_args, 'model_dir', None) if engine_args else None
-            
-            if model_dir:
-                model_name = model_dir.rstrip('/').split('/')[-1]
-                if model_name.startswith('./'):
-                    model_name = model_name[2:]
-            else:
-                model_name = self.config.default_model_name
+            model_name = self._extract_model_name(engine_args, self.config.default_model_name)
             
             model_info = {
                 "id": model_name,
