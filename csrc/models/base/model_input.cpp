@@ -276,7 +276,7 @@ ModelInput::~ModelInput() {
 }
 
 void ModelInput::CreateVLTensors() {
-  if (model_config_.type == "qwen2_vl") {
+  if (!model_config_.rope_scaling_factor_config.mrope_section.empty()) {
     dp_mrotary_embedding_pos =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, runtime_config_.max_step_token_num});
   }
@@ -286,6 +286,20 @@ void ModelInput::CreateVLTensors() {
   }
   if (model_config_.type == "internlmxcomposer2") {
     im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {runtime_config_.max_step_token_num});
+  }
+  // Pre-allocate DeepStack GPU buffers to avoid runtime OOM.
+  if (model_config_.is_visual && model_config_.num_deepstack_layers > 0) {
+    deepstack_data.num_layers = model_config_.num_deepstack_layers;
+    deepstack_data.layer_embeds.reserve(model_config_.num_deepstack_layers);
+    DataType embed_dtype = model_config_.weight_data_type;
+    for (int i = 0; i < model_config_.num_deepstack_layers; ++i) {
+      deepstack_data.layer_embeds.emplace_back(
+          MemoryLocation::LOCATION_DEVICE, embed_dtype,
+          std::vector<size_t>{runtime_config_.max_step_token_num, static_cast<size_t>(model_config_.hidden_units)});
+    }
+    KLLM_LOG_INFO << fmt::format("Pre-allocated {} DeepStack GPU buffers, each [{}, {}]",
+                                 model_config_.num_deepstack_layers, runtime_config_.max_step_token_num,
+                                 model_config_.hidden_units);
   }
 }
 
@@ -408,11 +422,14 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
 // TODO(ttsybyweng): VL_Model :Prepare moved into each Model Class
 void ModelInput::PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs) {
-  if (model_config_.type == "qwen2_vl") {
+  if (!model_config_.rope_scaling_factor_config.mrope_section.empty()) {
     PrepareMRopePos(forward_reqs);
   }
   if (model_config_.type == "arc_hunyuan_video") {
     PrepareXDRopePos(forward_reqs);
+  }
+  if (model_config_.type == "qwen3_vl") {
+    PrepareDeepstack(forward_reqs);
   }
 }
 
@@ -566,8 +583,8 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
       *forward_reqs[bs_idx].mrotary_embedding_pos_offset = 0;
     } else {
       KLLM_CHECK_WITH_INFO(
-          additional_tensors.size() == 2,
-          "For visual inputs, additional_tensors must contain 2 tensors: position tensor and offset tensor.");
+          additional_tensors.size() >= 2,
+          "For visual inputs, additional_tensors must contain at least 2 tensors: position tensor and offset tensor.");
       *forward_reqs[bs_idx].mrotary_embedding_pos_offset = additional_tensors[1].GetPtr<int64_t>()[0];
     }
     // only needs to handle the prefill requests in its dp group
@@ -577,9 +594,9 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
     }
     if (forward_reqs[bs_idx].kv_cached_token_num == 0) {  // 首token的prefill情况
       if (additional_tensors.empty()) {                   // This is a plain text input.
-        int64_t list_size = forward_reqs[bs_idx].forwarding_tokens->size() * kMRotaryEmbeddingPosFactor;
-        mrotary_embedding_pos_host.reserve(mrotary_embedding_pos_host.size() + list_size);
-        for (int64_t i = 0; i < list_size; i += kMRotaryEmbeddingPosFactor) {
+        int64_t num_tokens = forward_reqs[bs_idx].forwarding_tokens->size();
+        mrotary_embedding_pos_host.reserve(mrotary_embedding_pos_host.size() + num_tokens * kMRotaryEmbeddingPosFactor);
+        for (int64_t i = 0; i < num_tokens; ++i) {
           for (int t = 0; t < kMRotaryEmbeddingPosFactor; ++t) {
             mrotary_embedding_pos_host.emplace_back(i);
           }
@@ -611,6 +628,75 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
 #ifdef ENABLE_ACL
   StreamSynchronize(context_->device->GetD2HStream());
 #endif
+}
+
+/**
+ * Prepare DeepStack injection data for Qwen3-VL.
+ *
+ * additional_tensors layout from Python plugin:
+ *   [2]: visual_segment_starts  (INT32, [S])
+ *   [3]: visual_segment_lengths (INT32, [S])
+ *   [4]: deepstack_layer_ids    (INT32, [N])
+ *   [5..5+N-1]: per-layer visual embeddings (model dtype, [total_visual_tokens, hidden_size])
+ */
+void ModelInput::PrepareDeepstack(const std::vector<ForwardRequest>& forward_reqs) {
+  deepstack_data.Reset();
+  if (deepstack_data.layer_embeds.empty()) return;
+
+  size_t batch_offset = 0;
+  size_t global_embed_rows = 0;
+  size_t hidden_size = model_config_.hidden_units;
+
+  for (const auto& req : forward_reqs) {
+    const auto& additional_tensors = (*req.input_refit_embedding).additional_tensors;
+
+    if (req.GetType() == ForwardRequestType::kFlash && additional_tensors.size() >= 5) {
+      const int32_t* seg_starts = additional_tensors[2].GetPtr<int32_t>();
+      const int32_t* seg_lengths = additional_tensors[3].GetPtr<int32_t>();
+      size_t num_segments = additional_tensors[2].GetElementNumber();
+      const int32_t* layer_ids = additional_tensors[4].GetPtr<int32_t>();
+      size_t num_deepstack_layers = additional_tensors[4].GetElementNumber();
+      KLLM_CHECK_WITH_INFO(additional_tensors.size() >= 5 + num_deepstack_layers,
+                           "additional_tensors must have at least 5 + num_deepstack_layers elements.");
+
+      // Build layer-to-index mapping on first visual request.
+      if (deepstack_data.layer_to_deepstack_idx.empty()) {
+        for (size_t i = 0; i < num_deepstack_layers; ++i) {
+          deepstack_data.layer_to_deepstack_idx[static_cast<int>(layer_ids[i])] = static_cast<int>(i);
+        }
+      }
+
+      // Collect segments with global offsets.
+      int embed_row_offset = 0;
+      for (size_t seg_idx = 0; seg_idx < num_segments; ++seg_idx) {
+        deepstack_data.segments.push_back({static_cast<int>(batch_offset) + seg_starts[seg_idx],
+                                           static_cast<int>(global_embed_rows) + embed_row_offset,
+                                           seg_lengths[seg_idx]});
+        embed_row_offset += seg_lengths[seg_idx];
+      }
+
+      // Copy per-layer embeds directly to pre-allocated GPU buffers.
+      size_t total_visual_tokens = static_cast<size_t>(embed_row_offset);
+      for (size_t layer_idx = 0; layer_idx < num_deepstack_layers; ++layer_idx) {
+        const Tensor& embed_tensor = additional_tensors[5 + layer_idx];
+        KLLM_CHECK(embed_tensor.shape.size() == 2 && embed_tensor.shape[1] == hidden_size);
+        Tensor& gpu_tensor = deepstack_data.layer_embeds[layer_idx];
+        MemcpyAsync(reinterpret_cast<uint8_t*>(gpu_tensor.GetPtr<void>()) +
+                        global_embed_rows * hidden_size * embed_tensor.GetDTypeSize(),
+                    embed_tensor.GetPtr<void>(), embed_tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
+                    context_->device->GetD2HStream());
+      }
+      global_embed_rows += total_visual_tokens;
+    }
+    batch_offset += req.GetInputIdsLength();
+  }
+
+  if (global_embed_rows == 0) return;
+
+  deepstack_data.active = true;
+  KLLM_LOG_DEBUG << fmt::format("PrepareDeepstack: active={} num_layers={} segments={} total_rows={} hidden_size={}",
+                                deepstack_data.active, deepstack_data.num_layers, deepstack_data.segments.size(),
+                                global_embed_rows, hidden_size);
 }
 
 /**
@@ -1011,7 +1097,8 @@ void ModelInput::PrepareDecodeRotary(input_info& input) {
   size_t rotary_data_offset = 0;
   for (const auto& req : input.dp_reqs) {
     const size_t input_len = req->forwarding_tokens->size() - req->kv_cached_token_num;
-    auto pos_offset = model_config_.type == "qwen2_vl" ? *req->mrotary_embedding_pos_offset : 0;
+    auto pos_offset =
+        !model_config_.rope_scaling_factor_config.mrope_section.empty() ? *req->mrotary_embedding_pos_offset : 0;
     pos_offset = model_config_.type == "arc_hunyuan_video" ? *req->xdrotary_embedding_pos_offset : pos_offset;
     std::iota(rotary_pos_host.begin() + rotary_data_offset, rotary_pos_host.begin() + rotary_data_offset + input_len,
               req->kv_cached_token_num + pos_offset);

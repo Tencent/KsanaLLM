@@ -62,7 +62,7 @@ class KsanaPlugin:
 
     # Method for pre-processing
     def preprocess(self, **kwargs):
-        if not self.check_intput(['ksana_python_input', 'messages'], **kwargs):
+        if not self.check_input(['ksana_python_input', 'messages'], **kwargs):
             raise RuntimeError(f"Plugin preprocess wrong input.")
         messages: Optional[List[Dict]] = kwargs['messages']
         if messages is None:
@@ -116,7 +116,7 @@ class KsanaPlugin:
     def postprocess(self, **kwargs):
         return
 
-    def check_intput(self, input_list: List[str], **kwargs) -> bool:
+    def check_input(self, input_list: List[str], **kwargs) -> bool:
         for input_name in input_list:
             if input_name not in kwargs:
                 print(f"[E] Input {input_name} not found.")

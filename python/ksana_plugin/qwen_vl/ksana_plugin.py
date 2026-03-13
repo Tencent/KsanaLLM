@@ -61,7 +61,7 @@ class KsanaPlugin:
     # Method for pre-processing
     def preprocess(self, **kwargs):
         config = self.model.config
-        if self.check_intput(**kwargs):
+        if self.check_input(**kwargs):
             raise RuntimeError(f"Check input failed.")
         ksana_python_input = kwargs['ksana_python_input']
 
@@ -89,7 +89,7 @@ class KsanaPlugin:
     def postprocess(self, **kwargs):
         return
 
-    def check_intput(self, **kwargs):
+    def check_input(self, **kwargs):
         input_list = [
             'ksana_python_input',
         ]

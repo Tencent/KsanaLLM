@@ -95,7 +95,8 @@ class TokenizerProcessorOpBase:
             self.add_special_tokens = True
             self.skip_special_tokens = True
         
-        if not isinstance(self.tokenizer, PreTrainedTokenizerFast):
+        self.inner_tokenizer = getattr(self.tokenizer, 'tokenizer', self.tokenizer)
+        if not isinstance(self.inner_tokenizer, PreTrainedTokenizerFast):
             print(
                 "Using a slow tokenizer. This might cause a significant "
                 "slowdown. Consider using a fast tokenizer instead."
@@ -103,7 +104,7 @@ class TokenizerProcessorOpBase:
 
         self.tokenizer_eos_token_id = None
         try:
-            self.tokenizer_eos_token_id = self.tokenizer.eos_token_id
+            self.tokenizer_eos_token_id = self.inner_tokenizer.eos_token_id
         except Exception as e:  # pylint: disable=broad-except
             print("Exception occurred get tokenizer.eos_token_id: ", e)
             
@@ -129,10 +130,10 @@ class TokenizerProcessorOpBase:
         return self.tokenizer_eos_token_id
 
     def encode(self, prompt_text: str):
-        return self.tokenizer.encode(prompt_text, add_special_tokens=self.add_special_tokens)
-        
-    def decode(self, output_tokens: list, is_stream_generate: bool): 
-        return self.tokenizer.decode(output_tokens, 
+        return self.inner_tokenizer.encode(prompt_text, add_special_tokens=self.add_special_tokens)
+
+    def decode(self, output_tokens: list, is_stream_generate: bool):
+        return self.inner_tokenizer.decode(output_tokens,
                 skip_special_tokens=self.skip_special_tokens  # skip special tokens
                 ).rstrip('\ufffd')
     

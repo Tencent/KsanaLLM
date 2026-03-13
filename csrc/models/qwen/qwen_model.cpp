@@ -5,7 +5,11 @@
 #include "models/qwen/qwen_model.h"
 
 #include <memory>
+#include <string>
 #include <vector>
+
+#include "utils/logger.h"
+
 namespace ksana_llm {
 
 Status Qwen::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
@@ -22,16 +26,45 @@ Status Qwen::CreateLayers(LayerCreationContext& creation_context, ModelCreationC
     decoder_layers_[layer_idx] =
         std::make_shared<SimpleDecoderLayer>(layer_idx, is_neox, add_qkv_bias, creation_context, model_creation_config);
   }
+  if (creation_context.model_config.num_deepstack_layers > 0) {
+    deepstack_add_ = std::make_shared<Add>(creation_context);
+  }
+  return Status();
+}
+
+Status Qwen::InjectDeepstack(std::vector<Tensor>& residual_buffer, const ModelInput::DeepstackData& deepstack,
+                             int layer_idx) {
+  auto it = deepstack.layer_to_deepstack_idx.find(layer_idx);
+  if (it == deepstack.layer_to_deepstack_idx.end()) return Status();
+
+  const Tensor& layer_embed = deepstack.layer_embeds[it->second];
+  size_t hidden_size = layer_embed.shape[1];
+
+  for (const auto& seg : deepstack.segments) {
+    Tensor residual_view = residual_buffer[0].GetView({static_cast<size_t>(seg.length), hidden_size},
+                                                      static_cast<size_t>(seg.batch_pos) * hidden_size);
+    Tensor embed_view = layer_embed.GetView({static_cast<size_t>(seg.length), hidden_size},
+                                            static_cast<size_t>(seg.embed_offset) * hidden_size);
+    std::vector<Tensor> output = {residual_view};
+    STATUS_CHECK_RETURN(deepstack_add_->Forward(residual_view, embed_view, output));
+  }
   return Status();
 }
 
 Status Qwen::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
+  auto& deepstack = forwarding_context.GetModelInput()->deepstack_data;
+
   for (int layer_idx = forwarding_context.GetPipelineConfig().lower_layer_idx;
        layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
     STATUS_CHECK_RETURN(
         decoder_layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
+
+    if (is_multi_token_forward && deepstack.active) {
+      STATUS_CHECK_RETURN(InjectDeepstack(residual_buffer, deepstack, layer_idx));
+    }
   }
+
   return Status();
 }
 

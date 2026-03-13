@@ -43,6 +43,17 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     model_type = "qwen2";
   }
 
+  if (model_type == "qwen3_vl") {
+    KLLM_LOG_INFO << fmt::format("Reset model_type: {} to qwen3", model_type);
+    // Qwen3-VL LLM backbone is Qwen3.
+    model_type = "qwen3";
+    // Qwen3-VL uses nested text_config structure. Extract text_config for config parser
+    // and weight loader compatibility (all needed keys are inside text_config).
+    if (config_json.contains("text_config")) {
+      config_json = config_json["text_config"];
+    }
+  }
+
   if (model_type != "arc_hunyuan_video" && model_type.find("hunyuan") != std::string::npos) {
     int num_experts = config_json.value("num_experts", 1);
     if (config_json.value("use_mixed_mlp_moe", false)) {

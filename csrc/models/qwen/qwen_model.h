@@ -7,6 +7,7 @@
 
 #include "models/common/model_interface.h"
 #include "models/common/simple_decoder_layer.h"
+#include "modules/basic/add.h"
 
 namespace ksana_llm {
 
@@ -18,6 +19,11 @@ class Qwen : public ModelInterface {
   Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
+  Status InjectDeepstack(std::vector<Tensor>& residual_buffer, const ModelInput::DeepstackData& deepstack,
+                         int layer_idx);
+
+  // Add module for DeepStack injection (Qwen3-VL).
+  std::shared_ptr<Add> deepstack_add_;
 
  private:
   std::unordered_map<int, std::shared_ptr<SimpleDecoderLayer>> decoder_layers_;

@@ -269,6 +269,8 @@ void ParseModelMaxLength(const nlohmann::json &config_json, ModelConfig &model_c
       for (int i = 1; i < 3; i++) {
         mrope_section[i] += mrope_section[i - 1];
       }
+      model_config.rope_scaling_factor_config.mrope_interleaved =
+          rope_scaling_setting.value("mrope_interleaved", false);
     }
 
     // InternLM2 use InternLM2RotaryEmbedding
@@ -499,6 +501,24 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       PrepareDeepSeekV3Attributes(config_json, model_config);
     } else if (model_config.type == "minicpm") {
       PrepareBgeRerankerMinicpmAttributes(config_json, model_config);
+    } else if (model_config.type == "qwen3_vl") {
+      // Qwen3-VL uses nested text_config/vision_config structure.
+      // Extract text_config for LLM parameter parsing, similar to llama4/arc_hunyuan_video pattern.
+      bool has_visual = config_json.contains("visual") || config_json.contains("vision_config");
+      // Extract DeepStack layer count before switching to text_config.
+      if (config_json.contains("vision_config")) {
+        auto &vc = config_json["vision_config"];
+        if (vc.contains("deepstack_visual_indexes")) {
+          model_config.num_deepstack_layers = static_cast<int>(vc["deepstack_visual_indexes"].size());
+          KLLM_LOG_INFO << fmt::format("Qwen3-VL DeepStack layers: {}", model_config.num_deepstack_layers);
+        }
+      }
+      config_json = config_json["text_config"];
+      model_config.weight_data_type = GetModelDataType(config_json, model_config);
+      PrepareCommonModelAttributes(config_json, model_config);
+      model_config.is_visual = has_visual;
+      // Qwen3-VL architecture requires QK normalization (RMSNorm on Q and K per head before RoPE).
+      model_config.enable_qk_pre_norm_before_rotary_pos = true;
     } else {
       if (config_json.at("model_type") == "internvl_chat") {
         config_json = config_json.at("llm_config");

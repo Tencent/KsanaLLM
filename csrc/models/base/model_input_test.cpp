@@ -571,8 +571,8 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
       if (i % 2 == 0) {
         // Plain text input (empty additional_tensors)
         // For plain text, the function creates positions where each triplet is [i, i, i]
-        int64_t list_size = forward_req.forwarding_tokens->size() * 3;
-        for (int64_t j = 0; j < list_size; j += 3) {
+        int64_t num_tokens = forward_req.forwarding_tokens->size();
+        for (int64_t j = 0; j < num_tokens; ++j) {
           expected_mrotary_embedding_pos.push_back(j);
           expected_mrotary_embedding_pos.push_back(j);
           expected_mrotary_embedding_pos.push_back(j);
@@ -632,7 +632,7 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
 
       EXPECT_THROW(
           try { model_input->PrepareMRopePos(forward_reqs); } catch (const std::runtime_error& e) {
-            EXPECT_NE(strstr(e.what(), "additional_tensors must contain 2 tensors"), nullptr);
+            EXPECT_NE(strstr(e.what(), "additional_tensors must contain at least 2 tensors"), nullptr);
             throw;
           },
           std::runtime_error);
@@ -829,6 +829,236 @@ TEST_F(ModelInputTest, PrepareInputLengthTest) {
   EXPECT_EQ(expanded_input_length[3], forwarding_tokens2.size() - 2);
   EXPECT_EQ(expanded_input_length[4], forwarding_tokens2.size() - 1);
   EXPECT_EQ(expanded_input_length[5], forwarding_tokens2.size());
+}
+
+TEST_F(ModelInputTest, PrepareDeepstackTest) {
+  // Configure model as qwen3_vl with DeepStack.
+  constexpr int kNumDeepstackLayers = 2;
+  constexpr int kHiddenSize = 16;
+  model_input->model_config_.type = "qwen3_vl";
+  model_input->model_config_.is_visual = true;
+  model_input->model_config_.num_deepstack_layers = kNumDeepstackLayers;
+  model_input->model_config_.hidden_units = kHiddenSize;
+  model_input->model_config_.weight_data_type = TYPE_FP32;
+  model_input->CreateVLTensors();
+
+  // Verify pre-allocation in CreateVLTensors.
+  EXPECT_EQ(model_input->deepstack_data.num_layers, kNumDeepstackLayers);
+  EXPECT_EQ(model_input->deepstack_data.layer_embeds.size(), static_cast<size_t>(kNumDeepstackLayers));
+  for (int i = 0; i < kNumDeepstackLayers; ++i) {
+    EXPECT_EQ(model_input->deepstack_data.layer_embeds[i].shape.size(), 2u);
+    EXPECT_EQ(model_input->deepstack_data.layer_embeds[i].shape[1], static_cast<size_t>(kHiddenSize));
+  }
+
+  // ---- Test case 1: No visual requests → deepstack_data should be inactive ----
+  {
+    std::vector<ForwardRequest> forward_reqs(1);
+    std::vector<int> tokens(20);
+    EmbeddingSlice embedding_slice;
+    forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    forward_reqs[0].input_refit_embedding = &embedding_slice;
+    // kv_cached_token_num = 0, so GetType() returns kFlash but additional_tensors is empty (size < 5).
+
+    model_input->PrepareDeepstack(forward_reqs);
+    EXPECT_FALSE(model_input->deepstack_data.active);
+    EXPECT_TRUE(model_input->deepstack_data.segments.empty());
+    EXPECT_TRUE(model_input->deepstack_data.layer_to_deepstack_idx.empty());
+  }
+
+  // ---- Test case 2: Decode requests (kPage) → deepstack_data should be inactive ----
+  {
+    std::vector<ForwardRequest> forward_reqs(1);
+    std::vector<int> tokens(5);
+    EmbeddingSlice embedding_slice;
+    forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    forward_reqs[0].input_refit_embedding = &embedding_slice;
+    forward_reqs[0].kv_cached_token_num = 4;  // GetInputIdsLength() = 1, kv_cached > 0 → kPage
+
+    model_input->PrepareDeepstack(forward_reqs);
+    EXPECT_FALSE(model_input->deepstack_data.active);
+  }
+
+  // ---- Test case 3: Single visual request → verify segments and layer mapping ----
+  {
+    constexpr int kTotalVisualTokens = 4;
+    constexpr int kNumSegments = 2;
+    const int32_t layer_ids[kNumDeepstackLayers] = {0, 3};
+    const int32_t seg_starts[kNumSegments] = {2, 8};
+    const int32_t seg_lengths[kNumSegments] = {2, 2};
+
+    std::vector<ForwardRequest> forward_reqs(1);
+    std::vector<int> tokens(20);
+    EmbeddingSlice embedding_slice;
+    forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    forward_reqs[0].input_refit_embedding = &embedding_slice;
+
+    // Build additional_tensors: [0]=mrope_pos, [1]=mrope_delta, [2]=seg_starts, [3]=seg_lengths,
+    //                           [4]=layer_ids, [5]=embed_layer_0, [6]=embed_layer_1
+    // Slots [0] and [1] are MRoPE-related, kept as placeholders.
+    torch::Tensor dummy_pos = torch::zeros({static_cast<int64_t>(tokens.size() * 3)}, torch::kInt64);
+    torch::Tensor dummy_delta = torch::zeros({1}, torch::kInt64);
+    torch::Tensor seg_starts_t =
+        torch::from_blob(const_cast<int32_t*>(seg_starts), {kNumSegments}, torch::kInt32).clone();
+    torch::Tensor seg_lengths_t =
+        torch::from_blob(const_cast<int32_t*>(seg_lengths), {kNumSegments}, torch::kInt32).clone();
+    torch::Tensor layer_ids_t =
+        torch::from_blob(const_cast<int32_t*>(layer_ids), {kNumDeepstackLayers}, torch::kInt32).clone();
+
+    // Create per-layer embed tensors [total_visual_tokens, hidden_size] with known values.
+    torch::Tensor embed_layer0 = torch::ones({kTotalVisualTokens, kHiddenSize}, torch::kFloat32) * 1.0f;
+    torch::Tensor embed_layer1 = torch::ones({kTotalVisualTokens, kHiddenSize}, torch::kFloat32) * 2.0f;
+
+    auto make_tensor = [](torch::Tensor& t, DataType dtype) {
+      std::vector<size_t> shape;
+      for (int64_t i = 0; i < t.dim(); ++i) shape.push_back(static_cast<size_t>(t.size(i)));
+      return Tensor(MemoryLocation::LOCATION_HOST, dtype, shape, t.data_ptr(), "test");
+    };
+
+    embedding_slice.additional_tensors.push_back(make_tensor(dummy_pos, TYPE_INT64));
+    embedding_slice.additional_tensors.push_back(make_tensor(dummy_delta, TYPE_INT64));
+    embedding_slice.additional_tensors.push_back(make_tensor(seg_starts_t, TYPE_INT32));
+    embedding_slice.additional_tensors.push_back(make_tensor(seg_lengths_t, TYPE_INT32));
+    embedding_slice.additional_tensors.push_back(make_tensor(layer_ids_t, TYPE_INT32));
+    embedding_slice.additional_tensors.push_back(make_tensor(embed_layer0, TYPE_FP32));
+    embedding_slice.additional_tensors.push_back(make_tensor(embed_layer1, TYPE_FP32));
+
+    model_input->PrepareDeepstack(forward_reqs);
+
+    // Verify active state.
+    EXPECT_TRUE(model_input->deepstack_data.active);
+
+    // Verify layer mapping.
+    EXPECT_EQ(model_input->deepstack_data.layer_to_deepstack_idx.size(), static_cast<size_t>(kNumDeepstackLayers));
+    EXPECT_EQ(model_input->deepstack_data.layer_to_deepstack_idx[0], 0);
+    EXPECT_EQ(model_input->deepstack_data.layer_to_deepstack_idx[3], 1);
+
+    // Verify segments.
+    EXPECT_EQ(model_input->deepstack_data.segments.size(), static_cast<size_t>(kNumSegments));
+    // Segment 0: batch_pos = 0 + 2, embed_offset = 0 + 0, length = 2
+    EXPECT_EQ(model_input->deepstack_data.segments[0].batch_pos, 2);
+    EXPECT_EQ(model_input->deepstack_data.segments[0].embed_offset, 0);
+    EXPECT_EQ(model_input->deepstack_data.segments[0].length, 2);
+    // Segment 1: batch_pos = 0 + 8, embed_offset = 0 + 2, length = 2
+    EXPECT_EQ(model_input->deepstack_data.segments[1].batch_pos, 8);
+    EXPECT_EQ(model_input->deepstack_data.segments[1].embed_offset, 2);
+    EXPECT_EQ(model_input->deepstack_data.segments[1].length, 2);
+  }
+
+  // ---- Test case 4: Multiple visual requests → verify batch_offset accumulation ----
+  {
+    constexpr int kTokens0 = 10;
+    constexpr int kTokens1 = 15;
+    constexpr int kVisual0 = 3;
+    constexpr int kVisual1 = 2;
+
+    const int32_t layer_ids[kNumDeepstackLayers] = {1, 5};
+    const int32_t seg_starts0[1] = {4};
+    const int32_t seg_lengths0[1] = {kVisual0};
+    const int32_t seg_starts1[1] = {6};
+    const int32_t seg_lengths1[1] = {kVisual1};
+
+    std::vector<ForwardRequest> forward_reqs(2);
+    std::vector<int> tokens0(kTokens0);
+    std::vector<int> tokens1(kTokens1);
+    EmbeddingSlice slice0, slice1;
+    forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(tokens0);
+    forward_reqs[0].input_refit_embedding = &slice0;
+    forward_reqs[1].forwarding_tokens = std::make_shared<std::vector<int>>(tokens1);
+    forward_reqs[1].input_refit_embedding = &slice1;
+
+    auto make_tensor = [](torch::Tensor& t, DataType dtype) {
+      std::vector<size_t> shape;
+      for (int64_t i = 0; i < t.dim(); ++i) shape.push_back(static_cast<size_t>(t.size(i)));
+      return Tensor(MemoryLocation::LOCATION_HOST, dtype, shape, t.data_ptr(), "test");
+    };
+
+    // Keep tensors alive.
+    std::vector<torch::Tensor> storage;
+
+    auto build_additional_tensors = [&](EmbeddingSlice& slice, int token_count, const int32_t* starts,
+                                        const int32_t* lengths, int num_segs, int num_visual) {
+      storage.push_back(torch::zeros({static_cast<int64_t>(token_count * 3)}, torch::kInt64));
+      storage.push_back(torch::zeros({1}, torch::kInt64));
+      storage.push_back(torch::from_blob(const_cast<int32_t*>(starts), {num_segs}, torch::kInt32).clone());
+      storage.push_back(torch::from_blob(const_cast<int32_t*>(lengths), {num_segs}, torch::kInt32).clone());
+      storage.push_back(
+          torch::from_blob(const_cast<int32_t*>(layer_ids), {kNumDeepstackLayers}, torch::kInt32).clone());
+      for (int l = 0; l < kNumDeepstackLayers; ++l) {
+        storage.push_back(torch::ones({num_visual, kHiddenSize}, torch::kFloat32) * static_cast<float>(l + 1));
+      }
+      size_t base = storage.size() - (5 + kNumDeepstackLayers);
+      for (size_t i = base; i < storage.size(); ++i) {
+        slice.additional_tensors.push_back(make_tensor(storage[i], i - base < 2 ? TYPE_INT64 : TYPE_INT32));
+      }
+      // Fix dtypes for embed tensors (last kNumDeepstackLayers).
+      for (int l = 0; l < kNumDeepstackLayers; ++l) {
+        slice.additional_tensors[5 + l].dtype = TYPE_FP32;
+      }
+    };
+
+    build_additional_tensors(slice0, kTokens0, seg_starts0, seg_lengths0, 1, kVisual0);
+    build_additional_tensors(slice1, kTokens1, seg_starts1, seg_lengths1, 1, kVisual1);
+
+    model_input->PrepareDeepstack(forward_reqs);
+
+    EXPECT_TRUE(model_input->deepstack_data.active);
+    EXPECT_EQ(model_input->deepstack_data.segments.size(), 2u);
+
+    // Request 0: batch_offset=0, seg batch_pos = 0 + 4 = 4
+    EXPECT_EQ(model_input->deepstack_data.segments[0].batch_pos, 4);
+    EXPECT_EQ(model_input->deepstack_data.segments[0].embed_offset, 0);
+    EXPECT_EQ(model_input->deepstack_data.segments[0].length, kVisual0);
+
+    // Request 1: batch_offset=10, seg batch_pos = 10 + 6 = 16
+    EXPECT_EQ(model_input->deepstack_data.segments[1].batch_pos, kTokens0 + 6);
+    EXPECT_EQ(model_input->deepstack_data.segments[1].embed_offset, kVisual0);
+    EXPECT_EQ(model_input->deepstack_data.segments[1].length, kVisual1);
+
+    // Verify layer mapping.
+    EXPECT_EQ(model_input->deepstack_data.layer_to_deepstack_idx.at(1), 0);
+    EXPECT_EQ(model_input->deepstack_data.layer_to_deepstack_idx.at(5), 1);
+  }
+
+  // ---- Test case 5: Bad input — insufficient additional_tensors → should throw ----
+  {
+    const int32_t layer_ids[kNumDeepstackLayers] = {0, 1};
+    const int32_t seg_starts[1] = {0};
+    const int32_t seg_lengths[1] = {2};
+
+    std::vector<ForwardRequest> forward_reqs(1);
+    std::vector<int> tokens(10);
+    EmbeddingSlice embedding_slice;
+    forward_reqs[0].forwarding_tokens = std::make_shared<std::vector<int>>(tokens);
+    forward_reqs[0].input_refit_embedding = &embedding_slice;
+
+    auto make_tensor = [](torch::Tensor& t, DataType dtype) {
+      std::vector<size_t> shape;
+      for (int64_t i = 0; i < t.dim(); ++i) shape.push_back(static_cast<size_t>(t.size(i)));
+      return Tensor(MemoryLocation::LOCATION_HOST, dtype, shape, t.data_ptr(), "test");
+    };
+
+    torch::Tensor dummy_pos = torch::zeros({30}, torch::kInt64);
+    torch::Tensor dummy_delta = torch::zeros({1}, torch::kInt64);
+    torch::Tensor seg_starts_t = torch::from_blob(const_cast<int32_t*>(seg_starts), {1}, torch::kInt32).clone();
+    torch::Tensor seg_lengths_t = torch::from_blob(const_cast<int32_t*>(seg_lengths), {1}, torch::kInt32).clone();
+    torch::Tensor layer_ids_t =
+        torch::from_blob(const_cast<int32_t*>(layer_ids), {kNumDeepstackLayers}, torch::kInt32).clone();
+    // Only provide 5 tensors (missing per-layer embeds for 2 deepstack layers).
+    embedding_slice.additional_tensors.push_back(make_tensor(dummy_pos, TYPE_INT64));
+    embedding_slice.additional_tensors.push_back(make_tensor(dummy_delta, TYPE_INT64));
+    embedding_slice.additional_tensors.push_back(make_tensor(seg_starts_t, TYPE_INT32));
+    embedding_slice.additional_tensors.push_back(make_tensor(seg_lengths_t, TYPE_INT32));
+    embedding_slice.additional_tensors.push_back(make_tensor(layer_ids_t, TYPE_INT32));
+    // Missing embed tensors for 2 layers → should throw.
+
+    EXPECT_THROW(
+        try { model_input->PrepareDeepstack(forward_reqs); } catch (const std::runtime_error& e) {
+          EXPECT_NE(strstr(e.what(), "additional_tensors must have at least 5 + num_deepstack_layers elements"),
+                    nullptr);
+          throw;
+        },
+        std::runtime_error);
+  }
 }
 
 }  // namespace ksana_llm

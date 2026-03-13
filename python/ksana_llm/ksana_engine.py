@@ -131,7 +131,7 @@ class KsanaLLMEngine:
         self._serving.endpoint_config.access_log = endpoint_config.access_log
 
         self.pre_post_processor = pre_post_processor
-        self.tokenizer = self.pre_post_processor.tokenizer
+        self.tokenizer = self.pre_post_processor.inner_tokenizer
 
         if not isinstance(self.tokenizer, PreTrainedTokenizerFast):
             print(

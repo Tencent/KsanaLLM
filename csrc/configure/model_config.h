@@ -22,6 +22,7 @@ struct RoPEScalingFactor {
   bool has_alpha{false};
   float scaling_alpha{1.0f};          // for dynamic alpha rope
   std::vector<int> mrope_section{};   // for multimodal rope
+  bool mrope_interleaved{false};      // for qwen3-vl: interleaved rotary embedding
   std::vector<int> xdrope_section{};  // for arc-hunyuan-video
 
   // deepseek-yarn config params
@@ -309,6 +310,10 @@ struct ModelConfig {
   uint32_t im_start_id = 0;
   uint32_t image_token_id = 0;
   bool position_embedding_xdrope = false;
+
+  // Number of DeepStack injection layers (from vision_config.deepstack_visual_indexes).
+  // 0 means no DeepStack injection (non-VL or Qwen2-VL).
+  int num_deepstack_layers = 0;
 
   // Whether to normalize q and k before rotary position embedding in attention.
   bool enable_qk_pre_norm_before_rotary_pos = false;  // to be removed

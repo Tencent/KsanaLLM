@@ -1,3 +1,4 @@
+# pylint: disable=broad-except
 # Copyright 2024 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
@@ -22,7 +23,7 @@ sys.path.append(parent2_dir)
 
 from plugin_utils import free_cache
 from plugin_utils import load_safetensors, get_weight_map
-from plugin_utils import check_intput
+from plugin_utils import check_input
 from ksana_encoder.encoder_client import EncoderClient
 
 
@@ -83,15 +84,29 @@ class KsanaPlugin:
 
     def _init_local_encoder(self):
         if self.config.model_type == "qwen2_5_vl":
-            visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(
-                self.config.vision_config,
-                attn_implementation="flash_attention_2",
-                dtype=self.precision)
+            try:
+                visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(
+                    self.config.vision_config,
+                    attn_implementation="flash_attention_2",
+                    dtype=self.precision)
+            except Exception as e:
+                print(f"[W] flash_attention_2 unavailable ({e}), falling back to sdpa.")
+                visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(
+                    self.config.vision_config,
+                    attn_implementation="sdpa",
+                    dtype=self.precision)
         else:
-            visual = Qwen2VisionTransformerPretrainedModel._from_config(
-                self.config.vision_config,
-                attn_implementation="flash_attention_2",
-                dtype=self.precision)
+            try:
+                visual = Qwen2VisionTransformerPretrainedModel._from_config(
+                    self.config.vision_config,
+                    attn_implementation="flash_attention_2",
+                    dtype=self.precision)
+            except Exception as e:
+                print(f"[W] flash_attention_2 unavailable ({e}), falling back to sdpa.")
+                visual = Qwen2VisionTransformerPretrainedModel._from_config(
+                    self.config.vision_config,
+                    attn_implementation="sdpa",
+                    dtype=self.precision)
         visual = visual.to(dtype=self.precision)
         visual.load_state_dict(load_state_dict_from_safetensors(self.model_path))
         visual = visual.to(device=self.device)
@@ -113,6 +128,8 @@ class KsanaPlugin:
         pixel_values = inputs["pixel_values"].to(self.device)
         grid_thw = inputs["grid_thw"].to(self.device)
         embeds = self.mm_encoder(pixel_values, grid_thw)
+        if not isinstance(embeds, torch.Tensor):
+            embeds = embeds.pooler_output
         return {"embeds": embeds.cpu()}
 
     def _remote_encode(self, inputs: Dict) -> Dict:
@@ -138,7 +155,7 @@ class KsanaPlugin:
 
     # Method for pre-processing
     def preprocess(self, **kwargs):
-        if not check_intput(['ksana_python_input', 'messages'], **kwargs):
+        if not check_input(['ksana_python_input', 'messages'], **kwargs):
             raise RuntimeError("Plugin preprocess wrong input.")
 
         messages: Optional[List[Dict]] = kwargs['messages']

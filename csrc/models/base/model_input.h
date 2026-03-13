@@ -35,6 +35,8 @@ class ModelInput {
   void PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs);
   // Prepare XDRope position for arc_hunyuan_video
   void PrepareXDRopePos(const std::vector<ForwardRequest>& forward_reqs);
+  // Prepare DeepStack injection data for qwen3_vl
+  void PrepareDeepstack(const std::vector<ForwardRequest>& forward_reqs);
 
 #ifdef ENABLE_CUDA
   template <typename T>
@@ -146,6 +148,32 @@ class ModelInput {
     Tensor pos_tensor;
     std::vector<Tensor> emb_tensors;
   } cpu_input_refit_tensor;
+
+  // DeepStack injection data for Qwen3-VL prefill.
+  // GPU buffers are pre-allocated at construction to avoid runtime OOM.
+  struct DeepstackData {
+    bool active = false;
+    int num_layers = 0;
+    // Per-segment descriptor for scatter-add.
+    struct Segment {
+      int batch_pos;     // absolute token position in the batched residual buffer
+      int embed_offset;  // row offset in the per-layer embed tensor
+      int length;        // number of visual tokens in this segment
+    };
+    std::vector<Segment> segments;
+    // Pre-allocated GPU embed tensors, one per deepstack layer.
+    // Shape: [max_step_token_num, hidden_size]. Actual valid rows per batch <= max_step_token_num.
+    std::vector<Tensor> layer_embeds;
+    // Maps text decoder layer index to deepstack embed index for O(1) lookup during Forward.
+    std::unordered_map<int, int> layer_to_deepstack_idx;
+
+    // Reset per-batch metadata. Preserves pre-allocated layer_embeds and num_layers.
+    void Reset() {
+      active = false;
+      segments.clear();
+      layer_to_deepstack_idx.clear();
+    }
+  } deepstack_data;
 
   // IXC model use PLoRA
   bool is_mask = false;

@@ -107,7 +107,9 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
       scaling_factor = rope_scaling_factor_config.factor;
     } else if (rope_scaling_factor_config.type == "mrope") {
       if (/* is_multi_token_forward */ std::any_cast<const bool>(parameters[parameter_index + 5])) {
-        rotary_embedding_type = llm_kernels::nvidia::RotaryEmbeddingType::MROPE;
+        rotary_embedding_type = rope_scaling_factor_config.mrope_interleaved
+                                    ? llm_kernels::nvidia::RotaryEmbeddingType::MROPE_INTERLEAVED
+                                    : llm_kernels::nvidia::RotaryEmbeddingType::MROPE;
         mrope_section_ptr = std::any_cast<const int*>(parameters[parameter_index + 6]);
       } else {
         // At the decoding stage, the effect of mrope and rope (default) are the same,

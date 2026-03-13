@@ -71,7 +71,7 @@ def adjust_device_memory_ratio(config_file: str, reserved_device_memory_ratio: f
         yaml_file.write(yaml_data)
 
 
-def check_intput(input_list: List[str], **kwargs) -> bool:
+def check_input(input_list: List[str], **kwargs) -> bool:
     for input_name in input_list:
         if input_name not in kwargs:
             print(f"[E] Input {input_name} not found.")

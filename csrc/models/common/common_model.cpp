@@ -124,7 +124,8 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   // Flash Attention requires the input shape to match the actual token length.
   // When dealing with prefix_cache or speculative decoding, it is necessary to
   // first fill in the missing parts
-  if (model_config_.type == "qwen2_vl") {
+  // NOTE(jinxcwu) 只有qwen2/2.5/3-vl模型使用mrope，有mrope_section字段的内容
+  if (!model_config_.rope_scaling_factor_config.mrope_section.empty()) {
     mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3});
     MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config_.rope_scaling_factor_config.mrope_section.data(),
                 3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
@@ -330,6 +331,7 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
     LookupEmbedding(*forwarding_context_, base_weight, forward_reqs);
     RecordRequestSchedEventWithFContext(*forwarding_context_, "EmbLookup", RequestEventPhase::End);
   }
+
   forwarding_context_->SetIsForwardingLayers(true);
   if (!runtime_config_.is_profile_mode) {
     LayerForward(*forwarding_context_, run_mode);
