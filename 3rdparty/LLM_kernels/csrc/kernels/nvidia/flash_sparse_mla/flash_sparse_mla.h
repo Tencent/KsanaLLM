@@ -43,7 +43,7 @@ int GetDecodingSchedMetaSize();
 // flash_fwd_mla_combine_kernel
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
 void InvokeFlashSparseMlaWithKVCache(
-    SCALAR_T* q_ptr,                   // batch_size x seqlen_q x num_heads_q x head_size_k
+    void* q_ptr,                       // batch_size x seqlen_q x num_heads_q x head_size_k
     CACHE_T* kcache_ptr,               // num_blocks x block_size x num_heads_k x bytes_per_token
     int* indices_ptr,                  // batch_size x seqlen_q x topk
     int* tile_scheduler_metadata_ptr,  // num_sm_parts x sizeof(DecodingSchedMeta)/sizeof(int)

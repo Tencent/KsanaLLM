@@ -453,8 +453,12 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
   // Update dtype of kv cache
   auto &kv_cache_dtype_str = runtime_config_.attn_backend_config.kv_cache_dtype_str;
   if (model_config.use_dsa) {
-    // DeepSeek Sparse MLA prefers the custom fp8 format
-    kv_cache_dtype_str = "fp8_ds_mla";
+    if (kv_cache_dtype_str != "fp8_e4m3") {
+      // If fp8_e4m3 is not specified,
+      // DeepSeek Sparse MLA prefers the custom fp8 format (Better precision,
+      // but larger block size, and computation uses BF16)
+      kv_cache_dtype_str = "fp8_ds_mla";
+    }
   } else {
     if (!model_config.use_mla && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
         IsPrefixCachingEnabled()) {

@@ -9,6 +9,7 @@ if(ENABLE_FLASH_MLA STREQUAL "TRUE")
   add_definitions(-DENABLE_FLASH_MLA)
 else()
   set(CUDA_FLASH_MLA_FLAGS "-gencode arch=compute_86,code=sm_86")
+  list(FILTER FLASH_SPARSE_MLA_SRCS EXCLUDE REGEX ".*/flash_sparse_mla/kernels/.*")
 endif()
 
 # Create flash_sparse_mla library

@@ -215,7 +215,11 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
         // The numerical difference here is due to sparse mla applies weight absorption for prefill tokens,
         // while in this test, weights w_uk_t/w_uv and kv_b_nope_proj/v_head_proj are not equivalent
         if (forwarding_context_->model_input_->dp_total_prefix_len == 0) {
-          output = {1416, 65.5, -1248, -2672, 856, -692};
+          if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA) {
+            output = {1416, 65.5, -1248, -2672, 856, -692};
+          } else {
+            output = {1408, 61.75, -1256, -2672, 856, -688};
+          }
         } else {
           output = {604, 880, 374, -474, 134, -708};
         }
@@ -240,7 +244,11 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
       }
     } else {
       if (model_config_.use_dsa) {
-        output = {744, 748, 118, -684, 201, -716};
+        if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA) {
+          output = {744, 748, 118, -684, 201, -716};
+        } else {
+          output = {752, 716, -57, -920, 276, -728};
+        }
       } else if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_E4M3) {
         output = {548, 940, 362, -45.75, -75.5, -564};
       } else {
@@ -367,7 +375,11 @@ class MlaTest : public testing::Test {
       model_config.mla_config.q_lora_rank = 1536;
       // Update the environment's model config
       env->SetModelConfig(model_config);
-      env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
+      if (test_name.find("FP8") != std::string::npos) {
+        env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
+      } else {
+        env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
+      }
     }
     env->InitializeBlockManagerConfig();
     BlockManagerConfig block_manager_config;
@@ -568,6 +580,32 @@ TEST_F(MlaTest, ForwardWithFlashDsaTest) {
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   // Adaptive fall back
   TestMlaForward<bfloat16>();
+  // Force DSA
+  setenv("CONTEXT_DSA_THRESHOLD", "0", 1);
+  TestMlaForward<bfloat16>();
+  // Unset the env
+  unsetenv("CONTEXT_DSA_THRESHOLD");
+  return;
+}
+
+TEST_F(MlaTest, ForwardWithFlashDsaFP8Test) {
+#ifdef ENABLE_TOPS
+  GTEST_SKIP_("ZiXiao not support this test temporary.");
+#endif
+
+  // 运行时检测 GPU 架构，只有在 Hopper 架构时才运行测试
+  if (!IsHopperSupported()) {
+    GTEST_SKIP_("Test requires Hopper architecture (SM >= 9.0)");
+    return;
+  }
+  // BF16 forward, DeepSeek Sparse MLA only supports BF16
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_BF16;
+  model_config.quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config.weight_data_type;
+  const auto& env = Singleton<Environment>::GetInstance();
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+  std::cout << "Test TYPE_BF16 weight_data_type forward with kv fp8." << std::endl;
   // Force DSA
   setenv("CONTEXT_DSA_THRESHOLD", "0", 1);
   TestMlaForward<bfloat16>();

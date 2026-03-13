@@ -48,9 +48,12 @@ class LlamaNvidiaFlashSparseMlaTestSuit : public NvidiaTestSuitBase {
     // Prepare qkv
     d_q = CreateBuffer<T>(MemoryType::MEMORY_GPU, {batch_size, seqlen_q, num_heads_q, head_size_k},
                           /*is_random_init*/ true);
-    // Control the numerical values during computation
-    d_kcache = CreateBuffer<char>(MemoryType::MEMORY_GPU, {num_blocks, kcache_batch_stride_large},
-                                  /*is_random_init*/ true, /*min_val*/ 0, /*max_val*/ 1 << 5);
+    d_q_fp8 = CreateBuffer<__nv_fp8_e4m3>(MemoryType::MEMORY_GPU, {batch_size, seqlen_q, num_heads_q, head_size_k},
+                                          /*is_random_init*/ true);
+    d_kcache = CreateBuffer<__nv_fp8_e4m3>(MemoryType::MEMORY_GPU, {num_blocks, kcache_batch_stride_large},
+                                           /*is_random_init*/ true);
+    d_kcache_fp8 = CreateBuffer<__nv_fp8_e4m3>(MemoryType::MEMORY_GPU, {num_blocks, kcache_batch_stride_large_fp8},
+                                               /*is_random_init*/ true);
     // Prepare large enough workspace
     d_workspace = CreateBuffer<float>(MemoryType::MEMORY_GPU, {1 << 28});
     // Prepare output
@@ -63,7 +66,9 @@ class LlamaNvidiaFlashSparseMlaTestSuit : public NvidiaTestSuitBase {
     DeleteBuffer(h_indices);
     DeleteBuffer(d_indices);
     DeleteBuffer(d_q);
+    DeleteBuffer(d_q_fp8);
     DeleteBuffer(d_kcache);
+    DeleteBuffer(d_kcache_fp8);
     DeleteBuffer(d_workspace);
     DeleteBuffer(d_out);
   }
@@ -78,6 +83,8 @@ class LlamaNvidiaFlashSparseMlaTestSuit : public NvidiaTestSuitBase {
   const size_t block_size = 64;
   const size_t kcache_batch_stride_large =
       block_size * (656 + 132);  // dim of fp8_ds_mla is 656, extended by 132 to simulate mixed cache block with indexer
+  const size_t kcache_batch_stride_large_fp8 =
+      block_size * (576 + 132);  // dim of fp8_e4m3 is 576, extended by 132 to simulate mixed cache block with indexer
   const float softmax_scale = 0.1147213867929261;
   const size_t topk = 2048;
 
@@ -89,7 +96,9 @@ class LlamaNvidiaFlashSparseMlaTestSuit : public NvidiaTestSuitBase {
   BufferMeta h_indices;
   BufferMeta d_indices;
   BufferMeta d_q;
+  BufferMeta d_q_fp8;
   BufferMeta d_kcache;
+  BufferMeta d_kcache_fp8;
   BufferMeta d_workspace;
   BufferMeta d_out;
 };
@@ -101,16 +110,6 @@ TEST_F(LlamaNvidiaFlashSparseMlaTestSuit, FlashSparseMlaKernelAccTest) {
   const size_t num_heads_q = 128;
 
   PrepareData(batch_size, seqlen_q, seqlen_k, num_heads_q);
-
-  // Invoke kernel
-  InvokeFlashSparseMlaWithKVCache<T, uint8_t, KVCacheType::kFp8DsMla>(
-      reinterpret_cast<T*>(d_q.data_ptr), reinterpret_cast<uint8_t*>(d_kcache.data_ptr),
-      reinterpret_cast<int*>(d_indices.data_ptr), reinterpret_cast<int*>(d_tile_scheduler_metadata.data_ptr),
-      reinterpret_cast<int*>(d_num_splits.data_ptr),
-      /*sched_meta_initialized*/ false, batch_size, seqlen_q, num_heads_q, head_size_k, num_blocks, block_size,
-      num_heads_k, kcache_batch_stride_large, topk, head_size_v, softmax_scale, stream,
-      reinterpret_cast<float*>(d_workspace.data_ptr), reinterpret_cast<T*>(d_out.data_ptr));
-  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
 
   auto IsBf16NaN = [](const T x) -> bool {
     uint16_t u16 = 0;
@@ -124,26 +123,52 @@ TEST_F(LlamaNvidiaFlashSparseMlaTestSuit, FlashSparseMlaKernelAccTest) {
     return (exp == kExpMask) && (mant != 0);
   };
 
+  // Invoke bf16 kernel
+  InvokeFlashSparseMlaWithKVCache<T, uint8_t, KVCacheType::kFp8DsMla>(
+      d_q.data_ptr, reinterpret_cast<uint8_t*>(d_kcache.data_ptr), reinterpret_cast<int*>(d_indices.data_ptr),
+      reinterpret_cast<int*>(d_tile_scheduler_metadata.data_ptr), reinterpret_cast<int*>(d_num_splits.data_ptr),
+      /*sched_meta_initialized*/ false, batch_size, seqlen_q, num_heads_q, head_size_k, num_blocks, block_size,
+      num_heads_k, kcache_batch_stride_large, topk, head_size_v, softmax_scale, stream,
+      reinterpret_cast<float*>(d_workspace.data_ptr), reinterpret_cast<T*>(d_out.data_ptr));
+  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+
   // Check no NaNs in the output
   BufferMeta h_out = CopyToHost<T>(d_out);
   for (size_t i = 0; i < batch_size * seqlen_q * num_heads_q * head_size_v; i++) {
     EXPECT_FALSE(IsBf16NaN(reinterpret_cast<T*>(h_out.data_ptr)[i]));
   }
+  DeleteBuffer(h_out);
+
+  // Invoke fp8 kernel
+  InvokeFlashSparseMlaWithKVCache<T, uint8_t, KVCacheType::kFp8E4M3>(
+      d_q_fp8.data_ptr, reinterpret_cast<uint8_t*>(d_kcache_fp8.data_ptr), reinterpret_cast<int*>(d_indices.data_ptr),
+      reinterpret_cast<int*>(d_tile_scheduler_metadata.data_ptr), reinterpret_cast<int*>(d_num_splits.data_ptr),
+      /*sched_meta_initialized*/ false, batch_size, seqlen_q, num_heads_q, head_size_k, num_blocks, block_size,
+      num_heads_k, kcache_batch_stride_large_fp8, topk, head_size_v, softmax_scale, stream,
+      reinterpret_cast<float*>(d_workspace.data_ptr), reinterpret_cast<T*>(d_out.data_ptr));
+  CHECK_NVIDIA_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+  // Check no NaNs in the output
+  h_out = CopyToHost<T>(d_out);
+  for (size_t i = 0; i < batch_size * seqlen_q * num_heads_q * head_size_v; i++) {
+    EXPECT_FALSE(IsBf16NaN(reinterpret_cast<T*>(h_out.data_ptr)[i]));
+  }
+  DeleteBuffer(h_out);
 
   FreeData();
-  DeleteBuffer(h_out);
 }
 
 // Performance test is disabled by default
 TEST_F(LlamaNvidiaFlashSparseMlaTestSuit, DISABLED_FlashSparseMlaKernelPerfTest) {
   const size_t batch_size = 64;
 
-  for (const size_t num_heads_q : {16, 128}) {  // tp8/dp8
+  for (const size_t num_heads_q : {16, 128}) {  // TP8/DP8
     for (const size_t seqlen_k : {512, 1024, 2048, 4096, 8192, 16384, 32768, 65535}) {
       const size_t seqlen_q = 1;
       PrepareData(batch_size, seqlen_q, seqlen_k, num_heads_q);
 
       BufferMeta d_expanded_q;
+      BufferMeta d_expanded_q_fp8 = d_q_fp8;
       BufferMeta d_expanded_out;
       if (num_heads_q < 64) {
         d_expanded_q = CreateBuffer<T>(MemoryType::MEMORY_GPU, {batch_size, seqlen_q, 64, head_size_k});
@@ -153,14 +178,14 @@ TEST_F(LlamaNvidiaFlashSparseMlaTestSuit, DISABLED_FlashSparseMlaKernelPerfTest)
         d_expanded_out = d_out;
       }
 
-      auto invoke_kernel = [&](const bool sched_meta_initialized) {
+      auto invoke_kernel_bf16 = [&](const bool sched_meta_initialized) {
         if (num_heads_q < 64) {
           cudaMemcpy2DAsync(d_expanded_q.data_ptr, 64 * head_size_k * sizeof(T), d_q.data_ptr,
                             num_heads_q * head_size_k * sizeof(T), num_heads_q * head_size_k * sizeof(T),
                             batch_size * seqlen_q, cudaMemcpyDeviceToDevice, stream);
         }
         InvokeFlashSparseMlaWithKVCache<T, uint8_t, KVCacheType::kFp8DsMla>(
-            reinterpret_cast<T*>(d_expanded_q.data_ptr), reinterpret_cast<uint8_t*>(d_kcache.data_ptr),
+            d_expanded_q.data_ptr, reinterpret_cast<uint8_t*>(d_kcache.data_ptr),
             reinterpret_cast<int*>(d_indices.data_ptr), reinterpret_cast<int*>(d_tile_scheduler_metadata.data_ptr),
             reinterpret_cast<int*>(d_num_splits.data_ptr), sched_meta_initialized, batch_size, seqlen_q,
             std::max(num_heads_q, 64ul), head_size_k, num_blocks, block_size, num_heads_k, kcache_batch_stride_large,
@@ -173,16 +198,33 @@ TEST_F(LlamaNvidiaFlashSparseMlaTestSuit, DISABLED_FlashSparseMlaKernelPerfTest)
         }
       };
 
-      // Initialize the sched_meta
-      invoke_kernel(false);
+      auto invoke_kernel_fp8 = [&](const bool sched_meta_initialized) {
+        InvokeFlashSparseMlaWithKVCache<T, uint8_t, KVCacheType::kFp8E4M3>(
+            d_expanded_q_fp8.data_ptr, reinterpret_cast<uint8_t*>(d_kcache_fp8.data_ptr),
+            reinterpret_cast<int*>(d_indices.data_ptr), reinterpret_cast<int*>(d_tile_scheduler_metadata.data_ptr),
+            reinterpret_cast<int*>(d_num_splits.data_ptr), sched_meta_initialized, batch_size, seqlen_q, num_heads_q,
+            head_size_k, num_blocks, block_size, num_heads_k, kcache_batch_stride_large_fp8, topk, head_size_v,
+            softmax_scale, stream, reinterpret_cast<float*>(d_workspace.data_ptr),
+            reinterpret_cast<T*>(d_expanded_out.data_ptr));
+      };
 
-      // Performance run
       const int warmups = 5;
       const int iterations = 10;
-      auto cuda_run = [&]() { invoke_kernel(true); };
-      const float elapsed_ms = MeasureCudaExecutionTime(cuda_run, stream, warmups, iterations);
+
+      // Initialize the sched_meta
+      invoke_kernel_bf16(false);
+      // Performance run
+      auto cuda_run_bf16 = [&]() { invoke_kernel_bf16(true); };
+      const float elapsed_ms_bf16 = MeasureCudaExecutionTime(cuda_run_bf16, stream, warmups, iterations);
       std::cout << "Num heads q: " << num_heads_q << ", Seq len k: " << seqlen_k
-                << ", Execution time of flash sparse mla bf16: " << elapsed_ms << " ms" << std::endl;
+                << ", Execution time of flash sparse mla bf16: " << elapsed_ms_bf16 << " ms" << std::endl;
+
+      // FP8 and BF16 share the same sched_meta
+      // Performance run
+      auto cuda_run_fp8 = [&]() { invoke_kernel_fp8(true); };
+      const float elapsed_ms_fp8 = MeasureCudaExecutionTime(cuda_run_fp8, stream, warmups, iterations);
+      std::cout << "Num heads q: " << num_heads_q << ", Seq len k: " << seqlen_k
+                << ", Execution time of flash sparse mla fp8: " << elapsed_ms_fp8 << " ms" << std::endl;
 
       FreeData();
 

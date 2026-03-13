@@ -33,6 +33,7 @@
 #ifdef ENABLE_FLASH_MLA
 #  include "api/sparse_decode.h"
 #  include "common.h"
+#  include "csrc/kernels/nvidia/flash_sparse_mla/kernels/fp8_splitkv_mla.h"
 #  include "params.h"
 #  include "sm90/decode/sparse_fp8/splitkv_mla.h"
 #  include "smxx/decode/combine/combine.h"
@@ -71,7 +72,7 @@ inline size_t AlignSize(const size_t size) {
 };
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* indices_ptr,
+void InvokeFlashSparseMlaWithKVCache(void* q_ptr, CACHE_T* kcache_ptr, int* indices_ptr,
                                      int* tile_scheduler_metadata_ptr, int* num_splits_ptr, bool sched_meta_initialized,
                                      int batch_size, int seqlen_q, int num_heads_q, int head_size_k, int num_blocks,
                                      int block_size, int num_heads_k, int kcache_batch_stride, int topk,
@@ -117,9 +118,16 @@ void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* 
   int bytes_per_token;
   if (head_size_k == 576 && head_size_v == 512) {
     // V3.2 style
-    bytes_per_token = 512 + 64 * 2 + (512 / 128) * 4;
+    if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8DsMla) {
+      bytes_per_token = 512 + 64 * 2 + (512 / 128) * 4;
+    } else {
+      bytes_per_token = head_size_k;
+    }
   } else if (head_size_k == 512 && head_size_v == 512) {
     // MODEL1 style
+    if constexpr (KV_DTYPE != llm_kernels::utils::KVCacheType::kFp8DsMla) {
+      KLLM_KERNEL_THROW("Only fp8_ds_mla is supported for model1 sparse decoding");
+    }
     bytes_per_token = 448 + 64 * 2 + (448 / 64) * 1 + 1;
   } else {
     KLLM_KERNEL_THROW("Unsupported head sizes for is_fp8_kvcache == True");
@@ -135,45 +143,47 @@ void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* 
   }
 
   std::vector<DecodeFeatures> features;
-  if (num_heads_q == 64) {
-    features.push_back(DecodeFeatures::HEAD_64);
-  } else if (num_heads_q == 128) {
-    features.push_back(DecodeFeatures::HEAD_128);
-  } else {
-    KLLM_KERNEL_THROW("Unsupported num_heads_q: %d", num_heads_q);
-  }
-  if (head_size_k == 576) {
-    features.push_back(DecodeFeatures::HEAD_DIM_576);
-  } else if (head_size_k == 512) {
-    features.push_back(DecodeFeatures::HEAD_DIM_512);
-  } else {
-    KLLM_KERNEL_THROW("Unsupported head_size_k: %d", head_size_k);
-  }
-  if (model_type == ModelType::V32) {
-    features.push_back(DecodeFeatures::V32_KVCACHE_FORMAT);
-  } else if (model_type == ModelType::MODEL1) {
-    features.push_back(DecodeFeatures::MODEL1_KVCACHE_FORMAT);
-  } else {
-    KLLM_KERNEL_THROW("Unsupported model type: %d", static_cast<int>(model_type));
-  }
-  if (have_attn_sink) {
-    features.push_back(DecodeFeatures::ATTN_SINK);
-  }
-  if (have_topk_length) {
-    features.push_back(DecodeFeatures::TOPK_LENGTH);
-  }
-  if (have_extra_kcache) {
-    features.push_back(DecodeFeatures::EXTRA_KVCACHE);
-  }
-  if (have_extra_topk_length) {
-    features.push_back(DecodeFeatures::EXTRA_TOPK_LENGTH);
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8DsMla) {
+    if (num_heads_q == 64) {
+      features.push_back(DecodeFeatures::HEAD_64);
+    } else if (num_heads_q == 128) {
+      features.push_back(DecodeFeatures::HEAD_128);
+    } else {
+      KLLM_KERNEL_THROW("Unsupported num_heads_q: %d", num_heads_q);
+    }
+    if (head_size_k == 576) {
+      features.push_back(DecodeFeatures::HEAD_DIM_576);
+    } else if (head_size_k == 512) {
+      features.push_back(DecodeFeatures::HEAD_DIM_512);
+    } else {
+      KLLM_KERNEL_THROW("Unsupported head_size_k: %d", head_size_k);
+    }
+    if (model_type == ModelType::V32) {
+      features.push_back(DecodeFeatures::V32_KVCACHE_FORMAT);
+    } else if (model_type == ModelType::MODEL1) {
+      features.push_back(DecodeFeatures::MODEL1_KVCACHE_FORMAT);
+    } else {
+      KLLM_KERNEL_THROW("Unsupported model type: %d", static_cast<int>(model_type));
+    }
+    if (have_attn_sink) {
+      features.push_back(DecodeFeatures::ATTN_SINK);
+    }
+    if (have_topk_length) {
+      features.push_back(DecodeFeatures::TOPK_LENGTH);
+    }
+    if (have_extra_kcache) {
+      features.push_back(DecodeFeatures::EXTRA_KVCACHE);
+    }
+    if (have_extra_topk_length) {
+      features.push_back(DecodeFeatures::EXTRA_TOPK_LENGTH);
+    }
   }
 
   DecodeImplBase* impl;
   KLLM_KERNEL_CHECK_WITH_INFO(arch.is_sm90a(), "Only sm90 is supported");
   impl = new Decode_Sm90_Impl();
 
-  DecodeImplMeta impl_meta = impl->get_meta(num_heads_q, seqlen_q);
+  DecodeImplMeta impl_meta = impl->get_meta(std::max(64, num_heads_q), seqlen_q);
 
   const std::vector<int> q_shape{batch_size, seqlen_q, num_heads_q, head_size_k};
   const std::vector<int> kcache_shape{num_blocks, block_size, num_heads_k, bytes_per_token};
@@ -291,7 +301,30 @@ void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* 
   params.stride_o_accum_s_q = o_accum_stride[1];
   params.stride_o_accum_h_q = o_accum_stride[2];
 
-  impl->run(params, features);
+  if constexpr (KV_DTYPE == llm_kernels::utils::KVCacheType::kFp8DsMla) {
+    impl->run(params, features);
+  } else {
+#  define LAUNCH_KERNEL_BY_NUM_HEADS(NUM_HEADS) \
+    llm_kernels::nvidia::run_flash_splitkv_mla_fp8_sparse_kernel<ModelType::V32, NUM_HEADS>(params)
+    // Supported num_heads must be instantiated under kernels/instantiations
+    switch (params.h_q) {
+      case 16:  // TP8
+        LAUNCH_KERNEL_BY_NUM_HEADS(16);
+        break;
+      case 128:  // DP8
+        LAUNCH_KERNEL_BY_NUM_HEADS(128);
+        break;
+      case 64:
+        LAUNCH_KERNEL_BY_NUM_HEADS(64);
+        break;
+      case 32:
+        LAUNCH_KERNEL_BY_NUM_HEADS(32);
+        break;
+      default:
+        KLLM_KERNEL_THROW("Unsupported num_heads_q: %d", num_heads_q);
+    }
+#  undef LAUNCH_KERNEL_BY_NUM_HEADS
+  }
 
   CombineParams combine_params = {batch_size,
                                   seqlen_q,
@@ -324,12 +357,13 @@ void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* 
 
   delete impl;
 }
-#  define INVOKE_FLASH_SPARSE_MLA_WITH_KVCATH(SCALAR_T, CACHE_T, KV_DTYPE)                                    \
-    template void InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(                               \
-        SCALAR_T*, CACHE_T*, int*, int*, int*, bool, int, int, int, int, int, int, int, int, int, int, float, \
+#  define INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(SCALAR_T, CACHE_T, KV_DTYPE)                               \
+    template void InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(                           \
+        void*, CACHE_T*, int*, int*, int*, bool, int, int, int, int, int, int, int, int, int, int, float, \
         cudaStream_t stream, float*, SCALAR_T*, int*, float*, CACHE_T*, int*, int*, int, int, int)
-INVOKE_FLASH_SPARSE_MLA_WITH_KVCATH(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8DsMla);
-#  undef INVOKE_SPARSE_FLASH_MLA_WITH_KVCATH
+INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8DsMla);
+INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
+#  undef INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE
 
 }  // namespace nvidia
 }  // namespace llm_kernels
@@ -342,7 +376,7 @@ int GetNumSmParts(int num_heads_q, int seqlen_q) { return 0; }
 int GetDecodingSchedMetaSize() { return 0; }
 
 template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType KV_DTYPE>
-void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* indices_ptr,
+void InvokeFlashSparseMlaWithKVCache(void* q_ptr, CACHE_T* kcache_ptr, int* indices_ptr,
                                      int* tile_scheduler_metadata_ptr, int* num_splits_ptr, bool sched_meta_initialized,
                                      int batch_size, int seqlen_q, int num_heads_q, int head_size_k, int num_blocks,
                                      int block_size, int num_heads_k, int kcache_batch_stride, int topk,
@@ -350,12 +384,13 @@ void InvokeFlashSparseMlaWithKVCache(SCALAR_T* q_ptr, CACHE_T* kcache_ptr, int* 
                                      SCALAR_T* out_ptr, int* topk_length_ptr, float* attn_sink_ptr,
                                      CACHE_T* extra_kcache_ptr, int* extra_indices_ptr, int* extra_topk_length_ptr,
                                      int extra_num_blocks, int extra_block_size, int extra_topk) {}
-#  define INVOKE_FLASH_SPARSE_MLA_WITH_KVCATH(SCALAR_T, CACHE_T, KV_DTYPE)                                    \
-    template void InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(                               \
-        SCALAR_T*, CACHE_T*, int*, int*, int*, bool, int, int, int, int, int, int, int, int, int, int, float, \
+#  define INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(SCALAR_T, CACHE_T, KV_DTYPE)                               \
+    template void InvokeFlashSparseMlaWithKVCache<SCALAR_T, CACHE_T, KV_DTYPE>(                           \
+        void*, CACHE_T*, int*, int*, int*, bool, int, int, int, int, int, int, int, int, int, int, float, \
         cudaStream_t stream, float*, SCALAR_T*, int*, float*, CACHE_T*, int*, int*, int, int, int)
-INVOKE_FLASH_SPARSE_MLA_WITH_KVCATH(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8DsMla);
-#  undef INVOKE_SPARSE_FLASH_MLA_WITH_KVCATH
+INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8DsMla);
+INVOKE_FLASH_SPARSE_MLA_WITH_KVCACHE(__nv_bfloat16, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3);
+#  undef INVOKE_SPARSE_FLASH_MLA_WITH_KVCACHE
 
 }  // namespace nvidia
 }  // namespace llm_kernels

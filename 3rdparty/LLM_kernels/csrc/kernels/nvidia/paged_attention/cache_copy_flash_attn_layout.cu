@@ -2,10 +2,12 @@
  * Copyright 2025 Tencent Inc.  All rights reserved.
  */
 
+#include "cache_copy_flash_attn_layout.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cassert>
 
-#include "cache_copy_flash_attn_layout.h"
 #include "csrc/utils/nvidia/cuda_utils.h"
 #include "quant_utils.cuh"
 
@@ -213,18 +215,17 @@ template <typename SCALAR_T, typename CACHE_T, llm_kernels::utils::KVCacheType K
           typename VEC_OUT_TYPE>
 __global__ void ConvertToCacheTypeKernel(const SCALAR_T* __restrict__ src_ptr, CACHE_T* __restrict__ dst_ptr,
                                          int total_len, int elems_num, int stride_size, float scale, int vec_size) {
-  int batch_idx = blockIdx.z;
-  int token_idx = batch_idx * gridDim.y + blockIdx.y;
+  int token_idx = blockIdx.x;
   if (token_idx >= total_len) {
     return;
   }
 
   // 该 token 的起始位置
-  const SCALAR_T* __restrict__ src = src_ptr + token_idx * stride_size;
-  CACHE_T* __restrict__ dst = dst_ptr + token_idx * stride_size;
+  const SCALAR_T* __restrict__ src = src_ptr + 1ul * token_idx * stride_size;
+  CACHE_T* __restrict__ dst = dst_ptr + 1ul * token_idx * stride_size;
 
-  const int vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int elem_idx = vec_idx * vec_size;
+  int vec_idx = blockIdx.y * blockDim.x + threadIdx.x;
+  int elem_idx = vec_idx * vec_size;
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
@@ -287,12 +288,12 @@ void ConvertToCacheType(SCALAR_T* src, CACHE_T* dst, int total_len, int num_head
     vec_size = 1;
   }
 
-  int vecs_num = ceil(static_cast<float>(elems_num) / vec_size);
+  assert(elems_num % vec_size == 0);
+  int vecs_num = elems_num / vec_size;
 
-  int grid_x = ceil(static_cast<float>(vecs_num) / kBlockThreads);
-  int grid_y = std::min(total_len, MAX_BLOCKS_PER_GRID_Y);
-  int grid_z = (total_len + MAX_BLOCKS_PER_GRID_Y - 1) / MAX_BLOCKS_PER_GRID_Y;
-  dim3 grid(grid_x, grid_y, grid_z);
+  int grid_x = total_len;
+  int grid_y = (vecs_num + kBlockThreads - 1) / kBlockThreads;
+  dim3 grid(grid_x, grid_y);
   dim3 block(kBlockThreads);
   if (vec_size > 1) {
     if constexpr (is_bfloat16) {  // Only supports vectorization on bfloat16
@@ -325,7 +326,8 @@ void ReverseCacheCopyFlashAttnLayout(SCALAR_T* k_dst, SCALAR_T* v_dst, void** k_
       head_size, stride_size, k_scale, v_scale);
 }
 
-// Copy full KV(with FlashAttn Layout) from src(cache blocks) to dst(continuous space) for input preparation of FA3 FP8 inference.
+// Copy full KV(with FlashAttn Layout) from src(cache blocks) to dst(continuous space) for input preparation of FA3 FP8
+// inference.
 template <typename CACHE_T>
 void FP8WithPrefixReverseCacheCopyFlashAttnLayout(CACHE_T* k_src, CACHE_T* v_src, void** k_list, void** v_list,
                                                   size_t* input_offsets, int* block_offsets, int block_size, int bs,

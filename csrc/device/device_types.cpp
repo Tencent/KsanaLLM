@@ -32,6 +32,7 @@ size_t GetTypeSize(DataType dtype) {
       {TYPE_FP8_E4M3, sizeof(uint8_t)},
       {TYPE_FP8_E5M2, sizeof(uint8_t)},
 #endif
+      {TYPE_FP8_DS_MLA, sizeof(uint8_t)},
   };
   return type_map.at(dtype);
 }
