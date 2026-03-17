@@ -23,7 +23,7 @@ struct TargetRequestSerial {
   std::vector<int> token_id;
   std::vector<std::pair<int, int>> slice_pos;
   std::string token_reduce_mode;
-  int input_top_logprobs_num;
+  int input_top_logprobs_num = 0;
 
   MSGPACK_DEFINE_MAP(target_name, cutoff_layer, token_id, slice_pos, token_reduce_mode, input_top_logprobs_num);
   NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(TargetRequestSerial, target_name, cutoff_layer, token_id, slice_pos,
@@ -33,9 +33,11 @@ struct TargetRequestSerial {
 struct EmbeddingSliceSerial {
   std::vector<int> pos;
   std::vector<std::vector<float>> embeddings;
+  std::vector<std::vector<uint8_t>> embedding_bytes;
+  std::string embedding_dtype = "fp32";
 
-  MSGPACK_DEFINE_MAP(pos, embeddings);
-  NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(EmbeddingSliceSerial, pos, embeddings);
+  MSGPACK_DEFINE_MAP(pos, embeddings, embedding_bytes, embedding_dtype);
+  NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(EmbeddingSliceSerial, pos, embeddings, embedding_bytes, embedding_dtype);
 };
 
 struct RequestSerial {

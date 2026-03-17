@@ -79,6 +79,11 @@ struct __attribute__((visibility("default"))) EmbeddingSlice {
   // embeddings is the embedding value to be used for the replacement, from the request.
   std::vector<std::vector<float>> embeddings;
 
+  // embeddings reinterpreted as uint8 bytes
+  std::vector<std::vector<uint8_t>> embedding_bytes;
+  // original data type of emebddings (fp32/fp16/bf16)
+  std::string embedding_dtype = "fp32";
+
   // The same as embeddings but is python object
   std::vector<py::object> embedding_pyobjects;
   std::vector<Tensor> embedding_tensors;

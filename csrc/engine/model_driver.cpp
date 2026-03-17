@@ -202,6 +202,7 @@ Status ModelDriver::Stop() {
 
 void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
   const std::vector<std::vector<float>>& embeddings = req->input_refit_embedding.embeddings;
+  const std::vector<std::vector<uint8_t>>& embedding_bytes = req->input_refit_embedding.embedding_bytes;
   const std::vector<py::object>& embedding_pyobjects = req->input_refit_embedding.embedding_pyobjects;
   const std::vector<py::object>& additional_pyobjects = req->input_refit_embedding.additional_pyobjects;
   if (!embeddings.empty()) {
@@ -212,6 +213,27 @@ void ModelDriver::ConvertMultimodalEmbedding(std::shared_ptr<Request>& req) {
       const std::vector<float>& embedding = embeddings[i];
       embedding_tensors[i] =
           Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP32, std::vector<size_t>{embedding.size()});
+      memcpy(embedding_tensors[i].GetPtr<void>(), embedding.data(), embedding_tensors[i].GetTotalBytes());
+    }
+  } else if (!embedding_bytes.empty()) {
+    KLLM_LOG_DEBUG << "Converting multimodal embedding data from vector<uint8_t> to Tensor";
+    DataType embedding_dtype;
+    if (const std::string& dtype_str = req->input_refit_embedding.embedding_dtype; dtype_str == "fp32") {
+      embedding_dtype = DataType::TYPE_FP32;
+    } else if (dtype_str == "fp16") {
+      embedding_dtype = DataType::TYPE_FP16;
+    } else if (dtype_str == "bf16") {
+      embedding_dtype = DataType::TYPE_BF16;
+    } else {
+      embedding_dtype = DataType::TYPE_FP32;
+      KLLM_LOG_WARNING << fmt::format("Invalid input refit embedding dtype: {}, use fp32 instead.", dtype_str);
+    }
+    std::vector<Tensor>& embedding_tensors = req->input_refit_embedding.embedding_tensors;
+    embedding_tensors.resize(embedding_bytes.size());
+    for (size_t i = 0; i < embedding_bytes.size(); i++) {
+      const std::vector<uint8_t>& embedding = embedding_bytes[i];
+      embedding_tensors[i] = Tensor(MemoryLocation::LOCATION_HOST, embedding_dtype,
+                                    std::vector<size_t>{embedding.size() / GetTypeSize(embedding_dtype)});
       memcpy(embedding_tensors[i].GetPtr<void>(), embedding.data(), embedding_tensors[i].GetTotalBytes());
     }
   } else if (!embedding_pyobjects.empty() || !additional_pyobjects.empty()) {

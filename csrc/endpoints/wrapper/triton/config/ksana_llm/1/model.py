@@ -37,6 +37,8 @@ TRITON_TO_KSANA = {
     "input_refit_embedding": "input_refit_embedding",
     "pos": "pos",
     "embeddings": "embeddings",
+    "embedding_bytes": "embedding_bytes",
+    "embedding_dtype": "embedding_dtype",
     "request_type": "request_type",
     "request_bytes": "request_bytes"
 }
@@ -95,7 +97,14 @@ def parse_input(log, request, input_dtypes):
             request_dict[ksana_key] = value
             continue
 
-        if input_name == "text_input":
+        if input_name == "embedding_bytes":
+            # Handle embedding_bytes as uint8 array
+            value = input_tensor.as_numpy()[0].astype(np.uint8).tolist()
+            request_dict[ksana_key] = value
+            continue
+
+        if input_name == "text_input" or input_name == "embedding_dtype":
+            # Parse string type
             request_dict[ksana_key] = input_tensor.as_numpy()[0][0].decode("utf-8")
             continue
 

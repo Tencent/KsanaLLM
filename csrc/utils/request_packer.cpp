@@ -55,6 +55,8 @@ KsanaPythonInput RequestPacker::GetKsanaPythonInput(const RequestSerial& req) {
   }
   ksana_python_input.input_refit_embedding.pos = req.input_refit_embedding.pos;
   ksana_python_input.input_refit_embedding.embeddings = req.input_refit_embedding.embeddings;
+  ksana_python_input.input_refit_embedding.embedding_bytes = req.input_refit_embedding.embedding_bytes;
+  ksana_python_input.input_refit_embedding.embedding_dtype = req.input_refit_embedding.embedding_dtype;
   for (const auto& [target_name, cutoff_layer, token_id, slice_pos, token_reduce_mode, input_top_logprobs_num] :
        req.request_target) {
     ksana_python_input.request_target.emplace(
@@ -144,9 +146,7 @@ Status RequestPacker::UnpackJson(const std::string& request_bytes,
   try {
     auto handle = nlohmann::json::parse(request_bytes);
     BatchRequestSerial batch_req = handle.get<BatchRequestSerial>();  // Use get<T>() method
-    KLLM_LOG_INFO << "Start GetKsanaPythonInputs from  json request body.";
     GetKsanaPythonInputs(batch_req, ksana_python_inputs);
-    KLLM_LOG_INFO << "End GetKsanaPythonInputs from  json request body.";
     return Status();
   } catch (const nlohmann::json::parse_error& e) {
     return Status(RET_INVALID_ARGUMENT, "Failed to unpack the request bytes.");

@@ -18,7 +18,7 @@ Status InputRefitLayer::ForwardT(const std::vector<Tensor>& input_tensors, std::
   }
   cast_cache_.clear();
 
-  const Tensor& pos_tensor = input_tensors[input_tensors.size() - 1];
+  const Tensor& pos_tensor = input_tensors.back();
   const size_t pos_num = pos_tensor.shape[0];
   const int64_t* pos_ptr = pos_tensor.GetPtr<int64_t>();
   KLLM_CHECK(input_tensors.size() == pos_num + 1);

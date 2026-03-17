@@ -202,6 +202,18 @@ input [
     optional: true
   },
   {
+    name: "embedding_bytes"
+    data_type: TYPE_UINT8
+    dims: [ -1, -1 ]
+    optional: true
+  },
+  {
+    name: "embedding_dtype"
+    data_type: TYPE_STRING
+    dims: [ 1 ]
+    optional: true
+  },
+  {
     name: "return_log_probs"
     data_type: TYPE_BOOL
     dims: [ 1 ]

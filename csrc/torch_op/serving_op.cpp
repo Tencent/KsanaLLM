@@ -144,6 +144,8 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def(pybind11::init<>())
       .def_readwrite("pos", &ksana_llm::EmbeddingSlice::pos)
       .def_readwrite("embeddings", &ksana_llm::EmbeddingSlice::embeddings)
+      .def_readwrite("embedding_bytes", &ksana_llm::EmbeddingSlice::embedding_bytes)
+      .def_readwrite("embedding_dtype", &ksana_llm::EmbeddingSlice::embedding_dtype)
       .def_readwrite("embedding_tensors", &ksana_llm::EmbeddingSlice::embedding_pyobjects)
       .def_readwrite("additional_tensors", &ksana_llm::EmbeddingSlice::additional_pyobjects);
 

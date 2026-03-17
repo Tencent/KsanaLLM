@@ -17,7 +17,8 @@ size_t DraftGeneratorInterface::FilterDraftTokens(std::shared_ptr<ExecutorInferR
 // Default draft token filtering logic (extracted from model_runner.cpp)
 size_t DefaultFilterDraftTokens(std::shared_ptr<ExecutorInferRequest> req) {
   req->accepted_tokens.clear();
-  if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size()) {
+  if (req->sampling_result_tokens.size() - kStepGenerateTokenNum != req->draft_tokens.size() &&
+      req->logits_custom_length == 0) {
     KLLM_LOG_ERROR << fmt::format(
         "req {} sampling_result_tokens.size = {}, mtp_draft_tokens.size = {}, trie_draft_tokens.size = {}, "
         "ptp_draft_tokens.size = {}",

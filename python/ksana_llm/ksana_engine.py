@@ -392,6 +392,14 @@ class KsanaLLMEngine:
                 ksana_python_input.input_refit_embedding.embeddings = (
                     input_refit_embedding["embeddings"]
                 )
+            if "embedding_bytes" in input_refit_embedding:
+                ksana_python_input.input_refit_embedding.embedding_bytes = (
+                    input_refit_embedding["embedding_bytes"]
+                )
+            if "embedding_dtype" in input_refit_embedding:
+                ksana_python_input.input_refit_embedding.embedding_dtype = (
+                    input_refit_embedding["embedding_dtype"]
+                )
         else:
             # Support independent pos and embeddings parameters for faster
             # transmission
@@ -399,6 +407,10 @@ class KsanaLLMEngine:
                 ksana_python_input.input_refit_embedding.pos = request_dict["pos"]
             if "embeddings" in request_dict:
                 ksana_python_input.input_refit_embedding.embeddings = request_dict["embeddings"]
+            if "embedding_bytes" in request_dict:
+                ksana_python_input.input_refit_embedding.embedding_bytes = request_dict["embedding_bytes"]
+            if "embedding_dtype" in request_dict:
+                ksana_python_input.input_refit_embedding.embedding_dtype = request_dict["embedding_dtype"]
 
         if "structured_output_regex" in request_dict:
             ksana_python_input.structured_output_regex = request_dict[

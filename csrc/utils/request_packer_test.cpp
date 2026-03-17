@@ -118,6 +118,28 @@ TEST_F(RequestPackerTest, ComplexUnpack) {
             TokenReduceMode::GATHER_TOKEN_ID);
 }
 
+// Test for unpacking with input refit embedding.
+TEST_F(RequestPackerTest, InputRefitEmbeddingUnpack) {
+  request.prompt = "Hello";
+  request.input_refit_embedding.embedding_bytes.resize(3);
+  request.input_refit_embedding.embedding_dtype = "fp16";
+  batch_request.requests.push_back(request);
+
+  msgpack::pack(sbuf, batch_request);
+
+  // Parse request
+  std::string request_bytes(sbuf.data(), sbuf.size());
+  ASSERT_TRUE(request_packer_.Unpack(request_bytes, ksana_python_inputs, "application/x-msgpack").OK());
+  ASSERT_EQ(ksana_python_inputs.size(), 1ul);
+  for (const auto& ksana_python_input : ksana_python_inputs) {
+    ASSERT_EQ(ksana_python_input->sampling_config.max_new_tokens, 1);
+    ASSERT_TRUE(ksana_python_input->request_target.empty());
+  }
+  // Check input refit embedding
+  ASSERT_EQ(ksana_python_inputs[0]->input_refit_embedding.embedding_bytes.size(), 3);
+  ASSERT_EQ(ksana_python_inputs[0]->input_refit_embedding.embedding_dtype, "fp16");
+}
+
 struct BatchRequestNewSerial {
   std::string id;
   std::vector<RequestSerial> requests;

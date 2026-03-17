@@ -194,4 +194,55 @@ TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithPyObjects) {
   }
 }
 
+// Test case 4: embedding_bytes is not empty
+TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithBytes) {
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  auto context = std::make_shared<Context>();
+
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+
+  // Create embeddings data
+  std::vector<std::vector<float>> embeddings = {
+      {1.0f, 2.0f, 3.0f, 4.0f}, {5.0f, 6.0f, 7.0f, 8.0f}, {9.0f, 10.0f, 11.0f, 12.0f}};
+  std::vector<std::vector<uint8_t>> embedding_bytes(embeddings.size());
+  for (size_t i = 0; i < embeddings.size(); i++) {
+    embedding_bytes[i].resize(embeddings[i].size() * sizeof(float) / sizeof(uint8_t));
+    std::memcpy(embedding_bytes[i].data(), embeddings[i].data(), embedding_bytes[i].size());
+  }
+
+  // Create request with embedding_bytes
+  auto ksana_input = std::make_shared<KsanaPythonInput>();
+  ksana_input->input_tokens = {1, 2, 3, 4, 5};
+  ksana_input->input_refit_embedding.embedding_bytes = embedding_bytes;
+  ksana_input->input_refit_embedding.embedding_dtype = "fp32";
+  auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto req = std::make_shared<Request>(ksana_input, req_ctx);
+
+  // Call ConvertMultimodalEmbedding
+  ModelDriverTestHelper::ConvertMultimodalEmbedding(driver, req);
+
+  // Verify that embedding_tensors has the correct size
+  EXPECT_EQ(req->input_refit_embedding.embedding_tensors.size(), embedding_bytes.size());
+  EXPECT_TRUE(req->input_refit_embedding.additional_tensors.empty());
+
+  // Verify each tensor
+  for (size_t i = 0; i < embedding_bytes.size(); i++) {
+    const Tensor& tensor = req->input_refit_embedding.embedding_tensors[i];
+
+    // Check tensor properties
+    EXPECT_EQ(tensor.location, MemoryLocation::LOCATION_HOST);
+    EXPECT_EQ(tensor.dtype, DataType::TYPE_FP32);
+    EXPECT_EQ(tensor.shape.size(), 1);
+    EXPECT_EQ(tensor.shape[0], embeddings[i].size());
+
+    // Check tensor data
+    const float* tensor_data = tensor.GetPtr<float>();
+    for (size_t j = 0; j < embeddings[i].size(); j++) {
+      EXPECT_FLOAT_EQ(tensor_data[j], embeddings[i][j]);
+    }
+  }
+}
+
 }  // namespace ksana_llm
