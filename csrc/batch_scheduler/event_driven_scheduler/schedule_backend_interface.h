@@ -7,15 +7,18 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "batch_scheduler/event_driven_scheduler/event_driven_state.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_context.h"
+#include "batch_scheduler/event_driven_scheduler/workload_balance/workload_balancer_interface.h"
 #include "configure/schedule_config_parser.h"
 #include "runtime/infer_request.h"
 #include "runtime/schedule_output.h"
 
 namespace ksana_llm {
+
 
 enum class ScheduleBackendEventType {
   kNone,
@@ -74,10 +77,15 @@ class ScheduleBackendInterface {
                                           const ScheduleContext& context,
                                           std::vector<ScheduleBackendEvent>& events) = 0;
 
+  virtual void SetWorkloadBalancer(std::shared_ptr<WorkloadBalancerInterface> workload_balancer) {
+    workload_balancer_ = std::move(workload_balancer);
+  }
+
   virtual void Stop() = 0;
 
  protected:
   BatchSchedulerConfig batch_scheduler_config_;
+  std::shared_ptr<WorkloadBalancerInterface> workload_balancer_ = nullptr;
 };
 
 }  // namespace ksana_llm

@@ -238,7 +238,7 @@ bool EventDrivenScheduleProcessor::ApplyBackendEventsToState(const std::vector<S
         continue;
       }
       if (dp_idx < pb->dp_batches.size()) {
-        pb->dp_batches[dp_idx].running_reqs.erase(req_id);
+        pb->RemoveRunningReq(dp_idx, req_id);
       }
     }
   };
@@ -471,7 +471,8 @@ void EventDrivenScheduleProcessor::Start() {
 
   terminated_ = false;
   sched_thread_ = std::thread(&EventDrivenScheduleProcessor::AsyncSchedulerLoop, this);
-  KLLM_LOG_INFO << "EventDrivenScheduleProcessor started";
+  KLLM_LOG_INFO << "EventDrivenScheduleProcessor started, dp_num=" << dp_num_
+                << ", max_pp_batch_num=" << max_pp_batch_num_;
 }
 
 void EventDrivenScheduleProcessor::Stop() {
@@ -594,6 +595,9 @@ void EventDrivenScheduleProcessor::OnEventAddRequest(const std::shared_ptr<Event
   }
 
   std::vector<std::shared_ptr<InferRequest>> requests = info->reqs;
+  if (workload_balancer_ != nullptr) {
+    workload_balancer_->AddInferRequests(requests, schedule_context_);
+  }
   ReqIdToNextStep next_steps = schedule_hook_manager_->Process(requests, schedule_context_);
   for (auto& req : info->reqs) {
     const size_t dp_idx = static_cast<size_t>(req->attn_dp_group_id);
@@ -605,8 +609,8 @@ void EventDrivenScheduleProcessor::OnEventAddRequest(const std::shared_ptr<Event
       continue;
     }
     if (ns->second.action == NextStepAction::kContinue) {
-      KLLM_LOG_SCHEDULER << "req_id: " << req->req_id << " continue, added to prefilling_reqs, "
-                         << req->ScheduleStateToStr()
+      KLLM_LOG_SCHEDULER << "req_id: " << req->req_id << " continue, added to prefilling_reqs. dp_idx=" << dp_idx
+                         << ", " << req->ScheduleStateToStr()
                          << ", stop_tokens=" << Vector2Str(req->sampling_config.stop_token_ids);
       dp_state.prefilling_reqs.push_back(req);
     } else if (ns->second.action == NextStepAction::kWaitAsyncResult) {
@@ -794,11 +798,12 @@ bool EventDrivenScheduleProcessor::TryBuildAndLaunchScheduleResult(ScheduleConte
   pending_get_schedule_result_ = false;
 
   result_queue_.Put(result);
+  if (workload_balancer_ != nullptr) {
+    workload_balancer_->RecordInflightBatch(*planning_batch, ctx);
+  }
 
   // Clear for next batch
-  for (auto& dp_batch : planning_batch->dp_batches) {
-    dp_batch.Reset();
-  }
+  planning_batch->Reset();
   return true;
 }
 
@@ -816,6 +821,9 @@ Status EventDrivenScheduleProcessor::ProcessScheduleDataInternal(size_t multi_ba
 void EventDrivenScheduleProcessor::SetScheduleBackend(std::shared_ptr<ScheduleBackendInterface> backend) {
   KLLM_LOG_SCHEDULER << "Setting ScheduleBackend " << backend.get();
   backend_ = std::move(backend);
+  if (backend_ != nullptr && workload_balancer_ != nullptr) {
+    backend_->SetWorkloadBalancer(workload_balancer_);
+  }
 }
 
 void EventDrivenScheduleProcessor::SetScheduleHookManager(std::shared_ptr<ScheduleHookManagerInterface> hook_manager) {
@@ -824,6 +832,14 @@ void EventDrivenScheduleProcessor::SetScheduleHookManager(std::shared_ptr<Schedu
   KLLM_CHECK(schedule_hook_manager_ != nullptr);
   schedule_hook_manager_->SetAsyncTaskFinishedCallback(
       [this](const EventAsyncTaskFinishedInfo& info) { EnqueueAsyncTaskFinished(info); });
+}
+
+void EventDrivenScheduleProcessor::SetWorkloadBalancer(std::shared_ptr<WorkloadBalancerInterface> workload_balancer) {
+  KLLM_LOG_SCHEDULER << "WorkloadBalancer: " << workload_balancer.get();
+  workload_balancer_ = std::move(workload_balancer);
+  if (backend_ != nullptr) {
+    backend_->SetWorkloadBalancer(workload_balancer_);
+  }
 }
 
 void EventDrivenScheduleProcessor::UpdateAfterSwapTaskFinished(int64_t req_id, bool is_swapout, size_t block_num,

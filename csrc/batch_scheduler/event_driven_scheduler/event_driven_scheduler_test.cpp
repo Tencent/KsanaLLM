@@ -11,6 +11,7 @@
 #include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
 #include "batch_scheduler/event_driven_scheduler/event_driven_schedule_processor.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_hook_manager.h"
+#include "batch_scheduler/event_driven_scheduler/workload_balance/basic_workload_balancer.h"
 
 #include "profiler/timer.h"
 #include "utils/grammar_backend.h"
@@ -22,14 +23,20 @@ using namespace ksana_llm;
 class EventDrivenSchedulerTest : public BaseSchedulerTest {
  protected:
   void InitScheduleProcessor() override {
+    const size_t attn_dp_size = 1;
     auto event_driven_schedule_processor =
-        std::make_shared<EventDrivenScheduleProcessor>(1, batch_scheduler_config_.max_pp_batch_num);
+        std::make_shared<EventDrivenScheduleProcessor>(attn_dp_size, batch_scheduler_config_.max_pp_batch_num);
 
     event_driven_schedule_processor->SetScheduleBackend(
         std::make_shared<ContinuousBatchingBackend>(batch_scheduler_config_));
 
     event_driven_schedule_processor->SetCacheManagers({cache_manager});
     event_driven_schedule_processor->SetScheduleHookManager(std::make_shared<ScheduleHookManager>());
+
+    event_driven_schedule_processor->SetWorkloadBalancer(std::make_shared<BasicWorkloadBalancer>(
+        attn_dp_size, static_cast<size_t>(batch_scheduler_config_.max_batch_size),
+        static_cast<size_t>(batch_scheduler_config_.max_decode_tokens_per_req),
+        static_cast<size_t>(batch_scheduler_config_.max_step_token_num)));
 
     schedule_processor_ = event_driven_schedule_processor;
     schedule_processor_->Initialize(nullptr);

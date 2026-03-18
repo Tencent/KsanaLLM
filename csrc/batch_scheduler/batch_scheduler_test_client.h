@@ -323,7 +323,7 @@ class ParallelTester {
     }
 
     // Wait for request enqueue
-    std::this_thread::sleep_for(std::chrono::microseconds(1));
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
     // schedule and generate tokens
     std::unordered_set<size_t> seen_schedule_ids;
     while (true) {
@@ -551,12 +551,17 @@ class FixPrefixTestCase {
         }
 
         // Blocks should be merged in second step.
-        StorePrefixCache(reqs[0]);
-        for (size_t i = 1; i < reqs.size(); i++) {
-          EXPECT_TRUE(IsRequestPrefixCacheHit(reqs[i]))
-              << "Cache setting batch error: " << reqs[i]->ScheduleStateToStr()
-              << ", kv_caches=" << Vector2Str(reqs[i]->kv_cache_blocks) << ", prefix_block_num_=" << prefix_block_num_
-              << ", prefix_blocks_=" << Vector2Str(prefix_blocks_);
+        for (auto& req : reqs) {
+          if (reqs_in_first_step_.find(req->req_id) != reqs_in_first_step_.end()) {
+            if (!is_cache_set_) {
+              StorePrefixCache(req);
+            } else {
+              EXPECT_TRUE(IsRequestPrefixCacheHit(req))
+                  << "Cache setting batch error: " << req->ScheduleStateToStr()
+                  << ", kv_caches=" << Vector2Str(req->kv_cache_blocks) << ", prefix_block_num_=" << prefix_block_num_
+                  << ", prefix_blocks_=" << Vector2Str(prefix_blocks_);
+            }
+          }
         }
         return;
       }

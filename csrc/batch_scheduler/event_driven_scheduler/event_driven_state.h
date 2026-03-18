@@ -95,21 +95,20 @@ struct DpBatch {
   std::unordered_map<int64_t, std::shared_ptr<InferRequest>> running_reqs;
   size_t running_step_token_num = 0;
   size_t running_step_logits_num = 0;
-  int workload_quota = 0;
 
   // Reset planning state for reuse.
   void Reset() {
     running_reqs.clear();
     running_step_token_num = 0;
     running_step_logits_num = 0;
-    workload_quota = 0;
   }
 
   // Check whether a request is already in this batch.
   bool IsInBatch(int64_t req_id) const { return running_reqs.find(req_id) != running_reqs.end(); }
 
+ private:
   // Add a request into running_reqs and mark it as planning task.
-  // This is a small helper to keep the two operations consistent.
+  // This helper is only called by PlanningBatch to keep two-level counters consistent.
   void AddRunningReq(const std::shared_ptr<InferRequest>& req) {
     KLLM_CHECK(req != nullptr);
     KLLM_CHECK(!IsInBatch(req->req_id));
@@ -118,6 +117,8 @@ struct DpBatch {
     req->SetPlanningTask();
     running_reqs.emplace(req->req_id, req);
   }
+
+  friend struct PlanningBatch;
 };
 
 // 当前已规划的一个 Batch，可能跨多 DP（设计文档 3.4）
@@ -125,13 +126,59 @@ struct PlanningBatch {
   int batch_idx = 0;
   // One entry per dp_idx. The vector is indexed directly by dp_idx.
   std::vector<DpBatch> dp_batches;
+  size_t running_req_num = 0;
+  size_t running_step_token_num = 0;
+  size_t running_step_logits_num = 0;
+
+  // Reset planning state for reuse.
+  void Reset() {
+    running_req_num = 0;
+    running_step_token_num = 0;
+    running_step_logits_num = 0;
+    for (auto& dp_batch : dp_batches) {
+      dp_batch.Reset();
+    }
+  }
+
+  // Add one running request into target dp batch and aggregate workload counters.
+  void AddRunningReq(size_t dp_idx, const std::shared_ptr<InferRequest>& req) {
+    KLLM_CHECK(dp_idx < dp_batches.size());
+    KLLM_CHECK(req != nullptr);
+    KLLM_CHECK(!dp_batches[dp_idx].IsInBatch(req->req_id));
+    ++running_req_num;
+    running_step_token_num += req->GetPlanningQueryLen();
+    running_step_logits_num += req->GetPlanningSamplingTokenNum();
+    dp_batches[dp_idx].AddRunningReq(req);
+  }
+
+  // Remove request from target dp batch if exists and update aggregated counters.
+  bool RemoveRunningReq(size_t dp_idx, int64_t req_id) {
+    KLLM_CHECK(dp_idx < dp_batches.size());
+    auto& dp_batch = dp_batches[dp_idx];
+    auto it = dp_batch.running_reqs.find(req_id);
+    if (it == dp_batch.running_reqs.end()) {
+      return false;
+    }
+    const auto& req = it->second;
+    KLLM_CHECK(req != nullptr);
+    KLLM_CHECK(running_req_num > 0);
+    --running_req_num;
+    // Do not recover running_step_token_num and running_step_logits_num because planning workload is cleared in
+    // InferRequest. Will casuse some resource waste. Only happens when request stopped after planned.
+    dp_batch.running_reqs.erase(it);
+    return true;
+  }
+
+  // Get total running request count across all dp batches.
+  size_t GetRunningReqNum() const { return running_req_num; }
 
   // Fast launchability check without copying running_reqs into ScheduleOutput.
   // Equivalent to ScheduleOutput::IsLaunchable().
   bool IsLaunchable() const {
-    size_t req_num = 0;
+    if (running_req_num == 0) {
+      return false;
+    }
     for (const auto& dp_batch : dp_batches) {
-      req_num += dp_batch.running_reqs.size();
       for (const auto& r : dp_batch.running_reqs) {
         const std::shared_ptr<InferRequest>& req = r.second;
         KLLM_CHECK(req != nullptr);
@@ -142,9 +189,6 @@ struct PlanningBatch {
           return false;
         }
       }
-    }
-    if (req_num == 0) {
-      return false;
     }
     return true;
   }

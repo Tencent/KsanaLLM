@@ -17,6 +17,7 @@
 #include "batch_scheduler/event_driven_scheduler/schedule_context.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_hook_manager.h"
 #include "batch_scheduler/event_driven_scheduler/schedule_hook_manager_interface.h"
+#include "batch_scheduler/event_driven_scheduler/workload_balance/workload_balancer_interface.h"
 #include "batch_scheduler/schedule_processor_interface.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "utils/blocking_queue.h"
@@ -56,6 +57,7 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface {
   // 设置外部 Hook 管理器；若为 nullptr 则使用内置的 default_schedule_hook_manager_。
   // 设置时会自动将 UpdateAfterAsyncTaskFinished 注册为该管理器的异步完成回调。
   void SetScheduleHookManager(std::shared_ptr<ScheduleHookManagerInterface> hook_manager);
+  void SetWorkloadBalancer(std::shared_ptr<WorkloadBalancerInterface> workload_balancer);
 
   ScheduleState* GetScheduleState() { return &schedule_state_; }
 
@@ -102,6 +104,7 @@ class EventDrivenScheduleProcessor : public ScheduleProcessorInterface {
   ScheduleContext schedule_context_;
 
   std::shared_ptr<ScheduleHookManagerInterface> schedule_hook_manager_ = nullptr;
+  std::shared_ptr<WorkloadBalancerInterface> workload_balancer_ = nullptr;
 
   // EventGetScheduleResult 时若无 launchable batch 则置 true；事件队列排空并执行 Schedule 后尝试放入 result_queue_
   bool pending_get_schedule_result_ = false;

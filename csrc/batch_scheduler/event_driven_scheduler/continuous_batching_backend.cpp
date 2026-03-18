@@ -58,16 +58,6 @@ bool IsDpBatchFull(const DpBatch& dp_batch, const BatchSchedulerConfig& config) 
   return dp_batch.running_reqs.size() >= static_cast<size_t>(config.max_batch_size);
 }
 
-bool IsRequestAcceptable(const std::shared_ptr<InferRequest>& req, const DpBatch& dp_batch, size_t seq_token_num,
-                         const BatchSchedulerConfig& batch_scheduler_config) {
-  KLLM_CHECK(req != nullptr);
-  KLLM_CHECK(batch_scheduler_config.max_batch_size > 0);
-  const size_t dp_max_logits_num =
-      batch_scheduler_config.max_batch_size * batch_scheduler_config.max_decode_tokens_per_req;
-  return (dp_batch.running_step_logits_num + req->sampling_token_num <= dp_max_logits_num &&
-          dp_batch.running_step_token_num + seq_token_num <= batch_scheduler_config.max_step_token_num);
-}
-
 bool CheckRequestFinish(const std::shared_ptr<InferRequest>& req, const BatchSchedulerConfig& config) {
   return req->IsEosGenerated() ||
          (req->sampling_config.max_new_tokens > 0 &&
@@ -170,7 +160,11 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
   // - For decoding stage, allocation failure is handled in a dp-level manner.
   // - If *all* allocatable requests in a dp fail to allocate blocks and no running requests in the dp, it indicates OOM
   //   pressure. The scheduler should trigger a recompute event to release memory.
-  for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
+  const std::vector<WorkloadQuota> dp_scheduling_order =
+      workload_balancer_->GetDpSchedulingOrderAndQuota(planning_batch, context, InferStage::kDecode);
+  for (const WorkloadQuota& quota : dp_scheduling_order) {
+    const size_t dp_idx = quota.dp_idx;
+    KLLM_CHECK(dp_idx < planning_batch.dp_batches.size());
     const DpScheduleState& dp_state = context.GetDpScheduleState(dp_idx);
     DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(dp_idx);
     auto& dp_batch = planning_batch.dp_batches[dp_idx];
@@ -211,7 +205,9 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
 
       const size_t max_required_token_num =
           GetMaxRequiredTokenNum(req->GetPlanningSequenceLen(), batch_scheduler_config_.mtp_step_num);
-      if (!IsRequestAcceptable(req, dp_batch, max_required_token_num, batch_scheduler_config_)) {
+      const bool request_acceptable =
+          workload_balancer_->IsRequestAcceptable(req, planning_batch, quota, max_required_token_num);
+      if (!request_acceptable) {
         continue;
       }
 
@@ -219,7 +215,7 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
       Status status = cache_manager->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks);
       if (status.OK()) {
         has_success = true;
-        dp_batch.AddRunningReq(req);
+        planning_batch.AddRunningReq(dp_idx, req);
         KLLM_LOG_SCHEDULER << "Allocated " << req_step_block_num << " blocks for req_id=" << req->req_id
                            << ", add to batch, " << req->ScheduleStateToStr();
       } else {
@@ -274,7 +270,11 @@ void ContinuousBatchingBackend::ProcessDecodingQueue(const ScheduleContext& cont
 void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& context, PlanningBatch& planning_batch,
                                                        std::vector<ScheduleBackendEvent>& events,
                                                        std::unordered_set<uint64_t>& emitted_event_keys) {
-  for (size_t dp_idx = 0; dp_idx < planning_batch.dp_batches.size(); ++dp_idx) {
+  const std::vector<WorkloadQuota> dp_scheduling_order =
+      workload_balancer_->GetDpSchedulingOrderAndQuota(planning_batch, context, InferStage::kContext);
+  for (const WorkloadQuota& quota : dp_scheduling_order) {
+    const size_t dp_idx = quota.dp_idx;
+    KLLM_CHECK(dp_idx < planning_batch.dp_batches.size());
     const DpScheduleState& dp_state = context.GetDpScheduleState(dp_idx);
     DpScheduleOpsInPlan& in_plan_ops = context.GetMutableInPlanScheduleOps(dp_idx);
 
@@ -343,7 +343,9 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
         seq_token_num = req->GetPlanningSequenceLen();
       }
 
-      if (!IsRequestAcceptable(req, dp_batch, req_step_token_num, batch_scheduler_config_)) {
+      const bool request_acceptable =
+          workload_balancer_->IsRequestAcceptable(req, planning_batch, quota, req_step_token_num);
+      if (!request_acceptable) {
         continue;
       }
 
@@ -389,7 +391,7 @@ void ContinuousBatchingBackend::ProcessPrefillingQueue(const ScheduleContext& co
       }
 
       req->SetCacheHitStatus(shared_token_num, planning_workload.prefill_start_offset == 0);
-      dp_batch.AddRunningReq(req);
+      planning_batch.AddRunningReq(dp_idx, req);
       KLLM_LOG_SCHEDULER << "req_id=" << req->req_id << ", shared_token_num=" << shared_token_num << ", "
                          << req->ScheduleStateToStr() << ", is_last_prefill_step=" << is_last_prefill_step;
       if (is_last_prefill_step) {

@@ -91,7 +91,7 @@ AddRequest 的请求经 `Process` 后**一定**进入 `prefilling_reqs`（kConti
 | 字段 | 说明 |
 |------|------|
 | `running_reqs` | 即将执行的请求列表；为便于查找，可用 map 管理 |
-| `workload_quota` | Batch 的负载空间（int） |
+| `running_step_token_num / running_step_logits_num` | 当前已规划请求在该 DP 上的 step 级工作量统计；负载均衡策略以此作为主要观测量之一 |
 
 ### 3.4 PlanningBatch
 
@@ -365,11 +365,82 @@ void UpdateAfterAsyncTaskFinished(
 
 ---
 
-### 5.4 错误恢复与关闭流程
+### 5.4 负载均衡接口设计
+
+为支持多 DP 场景下的动态负载协调，调度器引入独立的负载均衡接口。接口统一读取 `ScheduleContext` 中的负载均衡配置/观测信息，并结合当前 `ScheduleState` 与 `PlanningBatch` 进行决策。
+
+#### 5.4.1 主要接口
+
+| 接口 | 说明 |
+|------|------|
+| `AddInferRequests(std::vector<InferRequestPtr>& requests, const ScheduleContext& context)` | 根据 `ScheduleContext` 为新增请求指定 `attn_dp_group_id`，并将请求路由到目标 DP。该函数在 `OnEventAddRequest` 中被调用，先于 Hook 责任链处理。 |
+| `GetDpSchedulingOrderAndQuota(const PlanningBatch& batch, const ScheduleContext& context, InferStage stage)` | 在 backend 调度阶段返回本轮 DP 调度序与每轮配额 `vector<WorkloadQuota>`（`WorkloadQuota={dp_idx, step_token_limit}`）。backend 逐项消费该序列，以控制“先调度谁、该 DP 本轮最多可吃多少 step token”。 |
+| `RecordInflightBatch(const PlanningBatch& batch, const ScheduleContext& context)` | 在 batch 成功 launch 后记录每个 DP 的在飞负载（inflight workload），用于跨轮反馈。当前 `BasicWorkloadBalancer` 预留该接口，尚未启用 inflight 反馈。 |
+
+```cpp
+class EventDrivenScheduleProcessor : public ScheduleProcessorInterface {
+ public:
+  void AddInferRequests(std::vector<InferRequestPtr>& requests,
+                        const ScheduleContext& context);
+
+  std::vector<WorkloadQuota> GetDpSchedulingOrderAndQuota(
+      const PlanningBatch& batch,
+      const ScheduleContext& context,
+      InferStage stage);
+
+  void RecordInflightBatch(const PlanningBatch& batch,
+                           const ScheduleContext& context);
+};
+```
+
+#### 5.4.2 行为约定与调用时序
+
+1. **请求接入阶段（OnEventAddRequest）**
+   - 调用 `AddInferRequests(...)`，完成请求到 `attn_dp_group_id` 的映射；
+   - `attn_dp_group_id` 写回请求对象，后续 Hook/Backend/状态迁移均沿该 DP 处理；
+   - 当 `ScheduleContext` 未提供有效负载均衡信息时，使用默认策略（如 round-robin 或固定组）保证可用性。
+
+2. **调度前阶段（Schedule 之前）**
+   - backend 在 `ProcessPrefillingQueue/ProcessDecodingQueue` 开始时，调用 `GetDpSchedulingOrderAndQuota(...)`；
+   - 返回值是 `vector<WorkloadQuota>`，每个元素给出一个 `dp_idx` 及该轮 `step_token_limit`；
+   - backend 按返回顺序遍历各 DP 并尝试放入请求，`IsRequestAcceptable(...)` 同时受 `quota.step_token_limit` 与全局 `max_step_token_num_` 双重约束。
+
+3. **调度发布后阶段（TryBuildAndLaunchScheduleResult）**
+   - 当 `result_queue_.Put(result);` 成功后，调用 `RecordInflightBatch(...)`；
+   - 将本次已 launch 的各 DP 负载写入调度器内部 inflight 统计（策略可扩展项）；
+   - 当前 `BasicWorkloadBalancer` 中该接口为 no-op，后续可用于引入跨轮历史反馈。
+
+#### 5.4.3 BasicWorkloadBalancer 当前策略（与代码对齐）
+
+- **请求入口分配（`AddInferRequests`）**
+  - 单 DP：所有请求固定写入 `attn_dp_group_id = 0`；
+  - 多 DP：优先选择“无 swapped 请求”的 DP；再按队列负载
+    `preprocessing_reqs + prefilling_reqs + decoding_reqs` 最小优先；
+  - 若负载相同，按 round-robin 距离 `next_dp_idx_` 做 tie-break，避免长期偏置。
+
+- **调度序与配额（`GetDpSchedulingOrderAndQuota`）**
+  - 单 DP：直接返回 `{dp_idx=0, step_token_limit=max_step_token_num_}`；
+  - 多 DP：
+    1. 先按 `batch.dp_batches[dp_idx].running_step_token_num` 升序排序（轻载优先）；
+    2. 生成两轮序列（同一 DP 顺序重复两次）；
+    3. 第一轮使用小配额 `small_quota = max(1, max_step_token_num_ / (2 * dp_num))`，避免前序 DP 吃掉全局预算；
+    4. 第二轮使用大配额 `large_quota = max(1, max_step_token_num_ / dp_num)`，提升整体资源利用率。
+
+#### 5.4.4 与现有状态的关系
+
+- `AddInferRequests` 负责“请求入场归属”，与 `DpScheduleState` 的队列落点一致。
+- `GetDpSchedulingOrderAndQuota` 负责“本轮顺序 + 额度计算”，输出由 backend 直接消费。
+- `RecordInflightBatch` 负责“历史负载反馈”扩展点，当前基础实现尚未启用。
+
+三者组成完整负载均衡框架：**请求分配（入口） -> 顺序与额度控制（调度前） -> 在飞反馈（调度后，可扩展）**。
+
+---
+
+### 5.5 错误恢复与关闭流程
 
 本节补充正常调度路径之外的关键状态机行为，便于排障与维护。
 
-#### 5.4.1 Swap 失败恢复策略
+#### 5.5.1 Swap 失败恢复策略
 
 - **Swapout 启动失败**：`HandleSwapoutRequest` 调用 cache manager 失败后，立即执行降级：
   - 清除 in-plan 的 swapout 标记；
@@ -378,7 +449,7 @@ void UpdateAfterAsyncTaskFinished(
 - **Swapin 启动失败**：请求不会丢失；会保留/回插到 `swapped_reqs`，等待后续轮次在资源允许时再次尝试 swapin。
 - **Swap 完成但 merge/wait 失败**：记录错误并保留当前状态，不做破坏性迁移；依赖后续事件轮次继续收敛。
 
-#### 5.4.2 DelayedBackendEvents 设计意图与触发时机
+#### 5.5.2 DelayedBackendEvents 设计意图与触发时机
 
 - **设计意图**：将“状态摘除”和“请求级副作用执行（stop/recompute/swapout）”解耦，避免对仍有 in-flight task 的请求提前执行破坏性动作。
 - **触发时机**：
@@ -387,13 +458,13 @@ void UpdateAfterAsyncTaskFinished(
   - 后续在 `OnEventUpdateAfterGeneration` 后调用 `ProcessDelayedBackendEvents()`，当请求变为无 in-flight task 时再真正执行请求级操作。
 - **收益**：保证“后续调度不可再选中该请求”，同时避免“请求级操作与正在执行的任务并发冲突”。
 
-#### 5.4.3 `pending_get_schedule_result_` 的二阶段语义
+#### 5.5.3 `pending_get_schedule_result_` 的二阶段语义
 
 - 它不是“是否需要调度”的标记，而是“是否有消费者在等待下一个可发布结果”的意图标记。
 - 第一阶段由 `EventGetScheduleResult` 设置等待意图；第二阶段由 `TryBuildAndLaunchScheduleResult()` 成功构建后清标志并投递结果。
 - 主线程在成功发布一个结果后会立即再跑一轮 `RunScheduleForBatches()`，用于预热下一次结果，降低下一次 `GetNextScheduleResult()` 的等待时延。
 
-#### 5.4.4 Stop() 有序关闭顺序
+#### 5.5.4 Stop() 有序关闭顺序
 
 当前实现中，`EventDrivenScheduleProcessor::Stop()` 的关闭顺序为：
 
