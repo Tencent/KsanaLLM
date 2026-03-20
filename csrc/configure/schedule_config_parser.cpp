@@ -471,6 +471,18 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
       }
     }
   }
+
+  if (runtime_config_.attn_backend_config.use_flashinfer_for_decode) {
+    for (size_t layer_idx = 0; layer_idx < model_config.k_scales.size(); ++layer_idx) {
+      if (model_config.k_scales[layer_idx] != 1.0f || model_config.v_scales[layer_idx] != 1.0f) {
+        KLLM_THROW(fmt::format(
+            "FlashInfer only supports k_scale == 1.0f and v_scale == 1.0f, but got k_scale={}, v_scale={} at "
+            "layer {}. Please set setting.attn_backend.use_flashinfer_for_decode to false in the yaml config.",
+            model_config.k_scales[layer_idx], model_config.v_scales[layer_idx], layer_idx));
+      }
+    }
+  }
+
   KLLM_LOG_INFO << "Automatically adjust kv_cache.dtype to " << kv_cache_dtype_str;
   // Update kv_cache_dtype based on kv_cache_dtype_str
   auto &kv_cache_dtype = runtime_config_.attn_backend_config.kv_cache_dtype;

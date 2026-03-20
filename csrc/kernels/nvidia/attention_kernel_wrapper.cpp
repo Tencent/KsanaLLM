@@ -579,6 +579,7 @@ void InvokePagedAttention(void* output_ptr, void* query_ptr, void** key_cache_pt
     if (alibi_slopes_ptr != nullptr) {
       KLLM_THROW("FlashInfer does not support alibi slopes!");
     }
+    // TODO(ryanyhuang): 支持 FlashInfer decode 路径的非 1.0 k_scale / v_scale，并在支持后移除上层配置防呆。
     FlashinferBatchPrefillPagedAttentionOp<SCALAR_T, KV_DTYPE, int32_t>(
         num_heads, head_size, num_kv_heads, block_size, output_ptr, q_tensor_ptr, k_cache_ptr, v_cache_ptr,
         block_table_ptr, context_lens_ptr, max_blocks_per_seq, seqs_num, nullptr, false, 1.0 / sqrt(head_size),

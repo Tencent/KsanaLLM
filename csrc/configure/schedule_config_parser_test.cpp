@@ -25,7 +25,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
   }
 
   // Helper function to create a temporary YAML configuration file
-  std::string CreateTempYamlConfig(bool enable_prefix_caching = false, size_t split_fuse_token_num = 0) {
+  std::string CreateTempYamlConfig(bool enable_prefix_caching = false, size_t split_fuse_token_num = 0,
+                                   bool use_flashinfer_for_decode = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -60,6 +61,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "  attn_backend:\n";
+    file << "    use_flashinfer_for_decode: " << (use_flashinfer_for_decode ? "true" : "false") << "\n";
     file << "model_spec:\n";
     file << "  base_model:\n";
     file << "    model_dir: \"" << model_dir.string() << "\"\n";
@@ -140,6 +143,82 @@ TEST_F(ScheduleConfigParserTest, VisualModelDisablesPrefixCachingAndSplitFuse) {
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
   EXPECT_EQ(batch_config.split_fuse_token_num, 0) << "SplitFuse should be disabled (0) for Visual Model";
+}
+
+// Test: UpdateMembers allows k/v scales equal to 1.0 when FlashInfer is enabled.
+TEST_F(ScheduleConfigParserTest, UpdateMembersAllowsKvScalesEqualToOneWhenFlashInferEnabled) {
+  std::string yaml_path = CreateTempYamlConfig(false, 0, true);
+  ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  ModelConfig model_config = LoadModelConfig(model_dir, false);
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.k_scales = {1.0f, 1.0f};
+  model_config.v_scales = {1.0f, 1.0f};
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+
+  EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, model_config));
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.attn_backend_config.use_flashinfer_for_decode);
+  EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, model_config.weight_data_type);
+}
+
+// Test: UpdateMembers rejects k/v scales not equal to 1.0 when FlashInfer is enabled.
+TEST_F(ScheduleConfigParserTest, UpdateMembersRejectsKvScalesNotEqualToOneWhenFlashInferEnabled) {
+  std::string yaml_path = CreateTempYamlConfig(false, 0, true);
+  ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  ModelConfig model_config = LoadModelConfig(model_dir, false);
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.k_scales = {1.0f, 0.5f};
+  model_config.v_scales = {1.0f, 1.0f};
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+
+  EXPECT_ANY_THROW(parser_->UpdateMembers(model_dir, model_config));
+}
+
+// Test: UpdateMembers allows k/v scales not equal to 1.0 when FlashInfer is disabled.
+TEST_F(ScheduleConfigParserTest, UpdateMembersAllowsKvScalesNotEqualToOneWhenFlashInferDisabled) {
+  std::string yaml_path = CreateTempYamlConfig(false, 0, false);
+  ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  std::string model_dir =
+      yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
+  ASSERT_FALSE(model_dir.empty());
+
+  ModelConfig model_config = LoadModelConfig(model_dir, false);
+  model_config.weight_data_type = TYPE_FP16;
+  model_config.k_scales = {1.0f, 0.5f};
+  model_config.v_scales = {1.0f, 1.0f};
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+
+  EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, model_config));
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.attn_backend_config.use_flashinfer_for_decode);
+  EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, model_config.weight_data_type);
 }
 
 }  // namespace ksana_llm
