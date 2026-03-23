@@ -146,7 +146,8 @@ class EngineArgs:
             plugin_model_enable_trt=plugin_model_enable_trt,
             plugin_num_threads_per_encoder=plugin_num_threads_per_encoder,
             multimodal_vit_model_type=multimodal_vit_model_type,
-            multimodal_cache_size=multimodal_cache_size
+            multimodal_cache_size=multimodal_cache_size,
+            tokenization=tokenization
         )
 
     @classmethod

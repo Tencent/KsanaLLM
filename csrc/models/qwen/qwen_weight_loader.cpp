@@ -297,8 +297,9 @@ Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
       }
     }
 
-    // Only cast FP16/BF16 weights to the target weight_data_type.
-    if (!(dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
+    // Only cast FP32/FP16/BF16 weights to the target weight_data_type.
+    if (!(dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16 ||
+          dev_tensor.dtype == DataType::TYPE_FP32)) {
       continue;
     }
 

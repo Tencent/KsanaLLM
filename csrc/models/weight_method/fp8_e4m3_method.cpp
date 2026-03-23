@@ -40,7 +40,7 @@ Status Fp8E4m3Method::load_attn_q_k_v_proj(std::unordered_map<std::string, Tenso
                                            const std::string& weight_name, const Tensor& weight_tensor, int dev_rank) {
   if (CheckWeightNameEndMatched(weight_name, {".weight_scale", ".input_scale"})) {
     return LoadScaleTensor(device_model_weights, weight_name, weight_tensor, dev_rank);
-  } else if (CheckWeightNameEndMatched(weight_name, {".weight"})) {
+  } else if (CheckWeightNameEndMatched(weight_name, {".weight", ".bias"})) {
     return LoadWeightWithTPSplit(device_model_weights, weight_name, weight_tensor, dev_rank, true);
   }
   return Status();

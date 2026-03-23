@@ -52,7 +52,7 @@ class Glm47MoeToolParser(ToolParser):
         self.current_tool_id: int = -1
         self.streamed_args_for_tool: list[str] = []
          
-        self.end_token: str =  "<|observation|>"
+        self.eos_tokens: list[str] = ["<|user|>", "<|endoftext|>", "<|observation|>"]
         self.tool_call_start_token: str = "<tool_call>"
         self.tool_call_end_token: str = "</tool_call>"
         self.arg_key_start: str = "<arg_key>"
@@ -166,9 +166,11 @@ class Glm47MoeToolParser(ToolParser):
         model_output: str,
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
-        matched_tool_calls = self.func_call_regex.findall(model_output)
         logger.debug("model_output: %s", model_output)
-        model_output = model_output.replace(self.end_token, "")
+        for eos_token in self.eos_tokens:
+            if eos_token in model_output:
+                model_output = model_output.replace(eos_token, "")
+        matched_tool_calls = self.func_call_regex.findall(model_output)
         try:
             tool_calls: list[ToolCall] = []
             for match in matched_tool_calls:
@@ -227,7 +229,9 @@ class Glm47MoeToolParser(ToolParser):
         logger.debug("previous_text: %s", previous_text)
         logger.debug("delta_text: %s", delta_text)
         logger.debug("delta_token_ids: %s", delta_token_ids)
-        delta_text = delta_text.replace(self.end_token, "")
+        for eos_token in self.eos_tokens:
+            if eos_token in delta_text:
+                delta_text = delta_text.replace(eos_token, "")
         if not self._tools_enabled(request):
             return DeltaMessage(content=delta_text) if delta_text else None
         
@@ -518,3 +522,4 @@ class Glm47MoeToolParser(ToolParser):
             fragment = "}"
             self.streamed_args_for_tool[self.current_tool_id] += fragment
         return fragment
+        
