@@ -16,7 +16,6 @@
 #include "utils/status.h"
 
 #include "models/baichuan/baichuan_weight.h"
-#include "models/chatglm/chatglm_weight.h"
 #include "models/gpt/gpt_weight.h"
 #include "models/hunyuan_large/hunyuan_large_weight.h"
 #include "models/llama/llama_weight.h"
@@ -83,8 +82,6 @@ void WeightInstance::CreateWeightInstances() {
     CreateWeightInstance<Qwen2MoeWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("baichuan") != std::string::npos) {
     CreateWeightInstance<BaichuanWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
-  } else if (unified_model_type.find("chatglm") != std::string::npos) {
-    CreateWeightInstance<ChatglmWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
   } else if (unified_model_type.find("gpt") != std::string::npos ||
              unified_model_type.find("fairseq-transformer") != std::string::npos) {
     CreateWeightInstance<GPTWeight>(unified_model_type, model_config_, runtime_config_, context_, weight_);
@@ -338,8 +335,14 @@ bool WeightInstance::IsCompatibleWithNewLoader(std::shared_ptr<BaseModelConfig> 
     return false;
   }
 
-  // Temporarily support partly llama , qwen-dense and deepseek v3 on nvidia-GPU
+  // Temporarily support partly llama, qwen-dense, deepseek v3 and chatglm on nvidia-GPU
   switch (model_config->model_arch) {
+    case ModelArchitecture::ARCH_CHATGLM: {
+      // Support ChatGLM with normal precision (no quantization)
+      // Currently only support non-quantized ChatGLM models
+      return true;
+    }
+
     case ModelArchitecture::ARCH_LLAMA: {
       std::shared_ptr<LlamaModelConfig> llama_model_config = std::dynamic_pointer_cast<LlamaModelConfig>(model_config);
       if (!llama_model_config->is_quant) {
