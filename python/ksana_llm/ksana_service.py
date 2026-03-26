@@ -2,6 +2,7 @@
 #
 # ==============================================================================
 
+import logging
 import os
 import signal
 import sys
@@ -10,13 +11,16 @@ from typing import Dict
 import orjson
 import uvicorn
 import uvloop
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi import status as http_status
-from transformers import logging
+from transformers import logging as hf_logging
 
 import ksana_llm
 from ksana_llm.arg_utils import EngineArgs
+from ksana_llm.exceptions import KsanaEngineError
+
+logger = logging.getLogger(__name__)
 
 try:
     from openaiapi.openai_adapter import add_openai_routes, OpenAIConfig
@@ -121,33 +125,70 @@ class LLMService:
         """Perform streaming generation."""
 
         async def stream_results():
-            async for ksana_python_output in ksana_python_output_iterator:
-                if ksana_python_output is None:
-                    return
-                input_token_ids = ksana_python_output.input_tokens
-                output_texts = []
-                output_token_ids = []
-                for request_output in ksana_python_output.output_tokens:
-                    # Decode the output tokens using the tokenizer
-                    output_token_ids.append(request_output)
-                    try:
-                        output_text = self.pre_post_processor.decode(
-                            request_output, True)
-                    except Exception as e:
-                        print(
-                            "Exception occurred during decoding, invalid token ids:",
-                            input_token_ids,
-                        )
-                        raise ValueError("Invalid token ids!") from e
-                    output_texts.append(output_text)
-                ret = {
-                    "texts": output_texts,
-                    "output_token_ids": output_token_ids,  # the output token IDs
-                    "logprobs": ksana_python_output.logprobs,
-                    "input_token_ids": input_token_ids,  # the input token IDs
-                    "cache_stat": ksana_python_output.cache_stat,
+            try:
+                async for ksana_python_output in ksana_python_output_iterator:
+                    if ksana_python_output is None:
+                        return
+
+                    # Check finish_status for errors from C++ engine
+                    if hasattr(ksana_python_output, 'finish_status') and ksana_python_output.finish_status:
+                        if hasattr(ksana_python_output.finish_status, 'OK') and \
+                                not ksana_python_output.finish_status.OK():
+                            error_msg = ""
+                            error_code = 500
+                            if hasattr(ksana_python_output.finish_status, 'GetMessage'):
+                                error_msg = ksana_python_output.finish_status.GetMessage()
+                            if hasattr(ksana_python_output.finish_status, 'GetCode'):
+                                error_code = ksana_python_output.finish_status.GetCode().value
+                            error_ret = {
+                                "error": {
+                                    "message": error_msg or "Generation failed",
+                                    "type": "internal_server_error",
+                                    "code": error_code,
+                                    "param": None,
+                                }
+                            }
+                            yield orjson.dumps(error_ret) + b"\0"
+                            return
+
+                    input_token_ids = ksana_python_output.input_tokens
+                    output_texts = []
+                    output_token_ids = []
+                    for request_output in ksana_python_output.output_tokens:
+                        # Decode the output tokens using the tokenizer
+                        output_token_ids.append(request_output)
+                        try:
+                            output_text = self.pre_post_processor.decode(
+                                request_output, True)
+                        except Exception as e:
+                            logger.exception(e)
+                            raise ValueError("Invalid token ids!") from e
+                        output_texts.append(output_text)
+                    ret = {
+                        "texts": output_texts,
+                        "output_token_ids": output_token_ids,  # the output token IDs
+                        "logprobs": ksana_python_output.logprobs,
+                        "input_token_ids": input_token_ids,  # the input token IDs
+                        "cache_stat": ksana_python_output.cache_stat,
+                    }
+                    yield orjson.dumps(ret) + b"\0"
+            except Exception as e:  # pylint: disable=broad-except
+                if isinstance(e, KsanaEngineError):
+                    error_code = e.error_code
+                    error_message = str(e)
+                else:
+                    logger.exception(e)
+                    error_code = 500
+                    error_message = "Internal server error"
+                error_ret = {
+                    "error": {
+                        "message": error_message,
+                        "type": "internal_server_error",
+                        "code": error_code,
+                        "param": None,
+                    }
                 }
-                yield orjson.dumps(ret) + b"\0"
+                yield orjson.dumps(error_ret) + b"\0"
 
         # Return the asynchronous generator
         return stream_results()
@@ -162,9 +203,7 @@ class LLMService:
                     self.pre_post_processor.decode(
                         tokens, False))
             except Exception as e:
-                print(
-                    "Exception occurred during decoding, invalid token ids:",
-                    tokens)
+                logger.exception(e)
                 raise ValueError("Invalid token ids!") from e
 
         # Create a response with the generated text and token IDs
@@ -188,11 +227,15 @@ class LLMService:
                 req_ctx=req_ctx,
             )
             if not status.OK():
-                raise HTTPException(
+                return JSONResponse(
                     status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail={
-                        "message": status.GetMessage(),
-                        "code": status.GetCode().value,
+                    content={
+                        "error": {
+                            "message": status.GetMessage(),
+                            "type": "internal_server_error",
+                            "code": status.GetCode().value,
+                            "param": None,
+                        }
                     },
                 )
 
@@ -203,10 +246,25 @@ class LLMService:
                 response_data = self.format_output(output)
                 return JSONResponse(response_data)
 
-        except Exception as e:
-            raise HTTPException(
+        except Exception as e:  # pylint: disable=broad-except
+            if isinstance(e, KsanaEngineError):
+                error_code = e.error_code
+                error_message = str(e)
+            else:
+                logger.exception(e)
+                error_code = 500
+                error_message = "Internal server error"
+            return JSONResponse(
                 status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(e))
+                content={
+                    "error": {
+                        "message": error_message,
+                        "type": "internal_server_error",
+                        "code": error_code,
+                        "param": None,
+                    }
+                },
+            )
 
     async def forward(self, request: Request) -> Response:
         """Generate next token for the request.
@@ -218,11 +276,15 @@ class LLMService:
             request_bytes = await request.body()
             status, response_bytes = await self.model.forward(request_bytes, req_ctx)
             if not status.OK() or response_bytes is None:
-                raise HTTPException(
+                return JSONResponse(
                     status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail={
-                        "message": status.GetMessage(),
-                        "code": status.GetCode().value,
+                    content={
+                        "error": {
+                            "message": status.GetMessage(),
+                            "type": "internal_server_error",
+                            "code": status.GetCode().value,
+                            "param": None,
+                        }
                     },
                 )
 
@@ -230,10 +292,25 @@ class LLMService:
                 content=response_bytes,
                 media_type="application/x-msgpack")
 
-        except Exception as e:
-            raise HTTPException(
+        except Exception as e:  # pylint: disable=broad-except
+            if isinstance(e, KsanaEngineError):
+                error_code = e.error_code
+                error_message = str(e)
+            else:
+                logger.exception(e)
+                error_code = 500
+                error_message = "Internal server error"
+            return JSONResponse(
                 status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(e))
+                content={
+                    "error": {
+                        "message": error_message,
+                        "type": "internal_server_error",
+                        "code": error_code,
+                        "param": None,
+                    }
+                },
+            )
 
     async def health_check(self) -> Dict[str, str]:
         """健康检查接口"""
@@ -264,7 +341,7 @@ class KsanaService:
         """Start the service process.
         """
         uvloop.install()
-        logging.set_verbosity_error()
+        hf_logging.set_verbosity_error()
 
         self._service.initialize()
 

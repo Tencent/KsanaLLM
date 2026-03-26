@@ -18,9 +18,11 @@ from typing import Callable, Dict, Optional, Union, Any, TypedDict, Annotated
 from enum import Enum
 from dataclasses import dataclass
 from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import Field
 from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from openaiapi.request_converter import RequestConverter
 from openaiapi.encoding_dsv32 import encode_messages
@@ -311,13 +313,7 @@ class KsanaOpenAIServing:
         err_type: str = ErrorType.BAD_REQUEST_ERROR,
         status_code: HTTPStatus = HTTPStatus.BAD_REQUEST
     ) -> JSONResponse:
-        converter = RequestConverter()
-        error_response = converter.format_error_response(
-            error_message=message,
-            error_type=err_type,
-            error_code=status_code.value
-        )
-        return JSONResponse(content=error_response, status_code=status_code.value)
+        return _make_openai_error_json(message, err_type, status_code.value)
     
     def create_streaming_error_response(
         self,
@@ -877,32 +873,78 @@ class OpenAIAdapter:
     
 
 
+_http_error_type_map = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+}
+
+
+def _make_openai_error_json(message: str, error_type: str = "internal_server_error",
+                            status_code: int = 500) -> JSONResponse:
+    content = {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "code": status_code,
+            "param": None,
+        }
+    }
+    return JSONResponse(content=content, status_code=status_code)
+
+
 def register_all_routes(app, adapter: OpenAIAdapter):
-    
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(_req: Request, exc: RequestValidationError):
+        detail_parts = []
+        for err in exc.errors():
+            loc = " -> ".join(str(x) for x in err.get("loc", []))
+            detail_parts.append(f"{loc}: {err.get('msg', '')}")
+        message = "; ".join(detail_parts) if detail_parts else str(exc)
+        return _make_openai_error_json(message, "invalid_request_error", 400)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error_handler(_req: Request, exc: StarletteHTTPException):
+        detail = exc.detail
+        if isinstance(detail, dict):
+            message = detail.get("message", str(detail))
+        elif isinstance(detail, list):
+            message = "; ".join(str(d) for d in detail)
+        else:
+            message = str(detail)
+        error_type = _http_error_type_map.get(
+            exc.status_code,
+            "invalid_request_error" if exc.status_code < 500 else "internal_server_error",
+        )
+        return _make_openai_error_json(message, error_type, exc.status_code)
+
+    @app.exception_handler(Exception)  # pylint: disable=broad-except
+    async def _generic_error_handler(_req: Request, exc: Exception):
+        logger.exception("Unhandled exception in request")
+        return _make_openai_error_json("Internal server error", "internal_server_error", 500)
+
     @app.post("/v1/chat/completions")
     async def _chat_completions(request: ChatCompletionRequest, http_request: Request):
         return await adapter.chat_completions(request, http_request)
-    
+
     @app.post("/v1/completions")
     async def _completions(request: Request):
-        """处理Legacy Completions API请求"""
         return await adapter.completions(request)
-    
+
     @app.get("/models")
     async def _list_models():
         return adapter.list_models()
-    
+
     @app.get("/models/{model_id}")
     async def _get_model(model_id: str):
         return adapter.get_model(model_id)
-    
-    # ===== Extended APIs =====
-    
-    # Embeddings API
-    # Temporarily using the same endpoint as completions
+
     @app.post("/v1/embeddings")
     async def _create_embeddings(request: Request):
-        """处理Embeddings API请求"""
         return await adapter.embeddings(request)
 
 

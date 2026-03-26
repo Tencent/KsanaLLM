@@ -310,6 +310,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         if stream_options:
             include_usage = getattr(stream_options, 'include_usage', False)
 
+        completed = False
         try:
             async for output_data in ksana_output_iterator:
 
@@ -387,10 +388,25 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                 yield f"data: {data}\n\n"
                     
                 is_finished = False
+                is_error = False
                 if hasattr(ksana_python_output, 'finish_status') and ksana_python_output.finish_status:
                     if hasattr(ksana_python_output.finish_status, 'OK') and not ksana_python_output.finish_status.OK():
                         is_finished = True
-                
+                        is_error = True
+
+                # If finish_status indicates an error, yield error response and stop
+                if is_error:
+                    error_msg = ""
+                    if hasattr(ksana_python_output.finish_status, 'GetMessage'):
+                        error_msg = ksana_python_output.finish_status.GetMessage()
+                    converter = RequestConverter(self.config)
+                    error_data = converter.format_streaming_error(
+                        error_msg or "Generation failed",
+                        "internal_server_error", 500
+                    )
+                    yield error_data
+                    return
+
                 # Notice : The Ksana Output is Accumulated mode.
                 for i, choice_tokens in enumerate(ksana_python_output.output_tokens):
                     try:
@@ -723,22 +739,29 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     if chunk:
                         yield chunk
                     finish_reason_sent[i] = True
-                        
+
+            completed = True
         except asyncio.CancelledError:
             logger.info("Streaming cancelled by client")
             raise
         except (RuntimeError, OSError, MemoryError) as e:
-            logger.error(f"Streaming resource error: {e}")
+            logger.exception(e)
             converter = RequestConverter(self.config)
-            error_data = converter.format_streaming_error(str(e), "internal_server_error", 500)
+            error_data = converter.format_streaming_error("Streaming failed", "internal_server_error", 500)
             yield error_data
         except (TypeError, AttributeError) as e:
-            logger.error(f"Streaming data processing error: {e}")
+            logger.exception(e)
             converter = RequestConverter(self.config)
             error_data = converter.format_streaming_error("Data processing failed", "internal_server_error", 500)
             yield error_data
+        except Exception as e:   # pylint: disable=broad-except
+            logger.exception(e)
+            converter = RequestConverter(self.config)
+            error_data = converter.format_streaming_error("Streaming failed", "internal_server_error", 500)
+            yield error_data
         finally:
-            yield "data: [DONE]\n\n"
+            if completed:
+                yield "data: [DONE]\n\n"
     
     async def create_chat_completion(
         self,

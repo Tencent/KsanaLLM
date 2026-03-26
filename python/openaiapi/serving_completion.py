@@ -191,6 +191,7 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
         prompt_input: Dict[str, Any]
     ):
         """生成流式 completion 响应"""
+        completed = False
         try:
             converter = RequestConverter(self.config, tokenizer=self.tokenizer)
             sent_length = 0
@@ -223,17 +224,25 @@ class KsanaOpenAIServingCompletion(KsanaOpenAIServing):
                                         if request.logprobs else None
                                 )
                     except (UnicodeDecodeError, ValueError, AttributeError) as e:
-                        logger.error(f"Decoding error in completion stream: {e}")
+                        logger.exception(e)
                         continue
-                        
+
+            completed = True
         except asyncio.CancelledError:
             logger.info("Completion streaming cancelled by client")
             raise
         except (RuntimeError, ConnectionError, asyncio.TimeoutError) as e:
-            logger.error(f"Completion streaming error: {e}")
+            logger.exception(e)
             error_data = self.create_streaming_error_response(
                 "Streaming failed", "internal_server_error", 500
             )
-            yield f"data: {error_data}\n\n"
+            yield error_data
+        except Exception as e:   # pylint: disable=broad-except
+            logger.exception(e)
+            error_data = self.create_streaming_error_response(
+                "Streaming failed", "internal_server_error", 500
+            )
+            yield error_data
         finally:
-            yield "data: [DONE]\n\n"
+            if completed:
+                yield "data: [DONE]\n\n"

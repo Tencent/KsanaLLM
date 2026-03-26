@@ -12,6 +12,7 @@ from transformers import GenerationConfig, PreTrainedTokenizerFast
 
 from utilize.logger import init_logger
 from .arg_utils import EngineArgs
+from .exceptions import KsanaEngineError
 from .ksana_plugin import KsanaPlugin, PluginConfig
 from .processor_op_base import TokenizerProcessorOpBase
 
@@ -87,9 +88,7 @@ class PyAsyncStreamingIterator:
             logger.info(f"ACCESS| streaming=true input_tokens={self._input_tokens} "
                        f"output_tokens={self._output_tokens} status=FAILED "
                        f"elapsed={elapsed_ms:.2f}ms {self._headers_info}")
-            raise RuntimeError(
-                f"Iterator error, ret code {status.GetCode()}, message {status.GetMessage()}."
-            )
+            raise KsanaEngineError(status.GetMessage(), status.GetCode().value)
 
 
 class KsanaLLMEngine:

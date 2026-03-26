@@ -110,10 +110,20 @@ PYBIND11_MODULE(libtorch_serving, m) {
       .def("GetCode", &ksana_llm::Status::GetCode)
       .def("ToString", &ksana_llm::Status::ToString);
 
-  // Export `RetCode` to python, only export the values used in python.
+  // Export `RetCode` to python.
   pybind11::enum_<ksana_llm::RetCode>(m, "RetCode", pybind11::arithmetic())
       .value("RET_SUCCESS", ksana_llm::RetCode::RET_SUCCESS)
       .value("RET_INVALID_ARGUMENT", ksana_llm::RetCode::RET_INVALID_ARGUMENT)
+      .value("RET_NO_PREDICT_TARGET", ksana_llm::RetCode::RET_NO_PREDICT_TARGET)
+      .value("RET_INPUT_LENGTH_EXCEEDED", ksana_llm::RetCode::RET_INPUT_LENGTH_EXCEEDED)
+      .value("RET_EXCEED_CAPACITY", ksana_llm::RetCode::RET_EXCEED_CAPACITY)
+      .value("RET_REQUEST_TERMINATED", ksana_llm::RetCode::RET_REQUEST_TERMINATED)
+      .value("RET_TOKENIZER_FAILED", ksana_llm::RetCode::RET_TOKENIZER_FAILED)
+      .value("RET_INFER_FAILED", ksana_llm::RetCode::RET_INFER_FAILED)
+      .value("RET_REQUEST_TIMEOUT", ksana_llm::RetCode::RET_REQUEST_TIMEOUT)
+      .value("RET_PREDICTOR_DISCARD", ksana_llm::RetCode::RET_PREDICTOR_DISCARD)
+      .value("RET_OUT_OF_DEVICE_MEMORY", ksana_llm::RetCode::RET_OUT_OF_DEVICE_MEMORY)
+      .value("RET_RUNTIME_FAILED", ksana_llm::RetCode::RET_RUNTIME_FAILED)
       .value("RET_STOP_ITERATION", ksana_llm::RetCode::RET_STOP_ITERATION)
       .export_values();
 

@@ -23,6 +23,7 @@ except ImportError:
         print(f"Warning: Failed to import optional modules, please check")
 
 
+from .exceptions import KsanaEngineError
 from .ksana_executor import KsanaExecutor
 from .ksana_service import KsanaService
 from .ksana_engine import KsanaLLMEngine
