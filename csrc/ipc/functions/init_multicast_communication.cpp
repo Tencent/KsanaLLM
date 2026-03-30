@@ -44,13 +44,17 @@ Status InitMulticastCommunicationCallable::Call(const IpcRequest* request, IpcRe
   auto& nccl_ipc_socket = nvls_mcast_memory->GetNcclIpcSocket();
   const int rank = context_->device->GetDeviceId();
   if (real_req->unique_op_id >= 0) {
-    uint32_t volatile abort_flag = 0;
-    // Initialize IPC socket
-    nccl_ipc_socket = NcclIpcSocketInit(rank, real_req->unique_op_id, &abort_flag);
+    // Initialize IPC socket — use the persistent abort_flag from NvlsMcastMemory
+    // (the old code used a stack-local abort_flag that became a dangling pointer)
+    nvls_mcast_memory->GetAbortFlag() = 0;
+    nccl_ipc_socket = NcclIpcSocketInit(rank, real_req->unique_op_id, &nvls_mcast_memory->GetAbortFlag());
   } else {
     auto& ipc_handles = nvls_mcast_memory->GetIpcHandles();
     const int node_device_num = context_->global->GetTensorParallelSize();
     KLLM_CHECK(ipc_handles.size() == static_cast<size_t>(node_device_num + 1));
+    KLLM_CHECK_WITH_INFO(nccl_ipc_socket != nullptr,
+                         "IPC socket is null — socket initialization may have been skipped "
+                         "(check unique_op_id sign overflow).");
     if (real_req->broadcast_id == rank || (real_req->broadcast_id == node_device_num && rank == 0)) {
       const int send_id = real_req->broadcast_id == node_device_num ? 0 : rank;
       // Broadcast IPC handle file descriptor

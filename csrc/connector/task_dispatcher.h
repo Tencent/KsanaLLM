@@ -29,7 +29,8 @@
 
 namespace ksana_llm {
 
-#define DEFAULT_TRANSFER_CONFIG_SIZE 35
+inline constexpr const char kDeviceSignal[] = "DEVICE_SIGNAL";
+constexpr size_t kDeviceSignalPrefixLen = sizeof(kDeviceSignal) - 1;
 
 class TaskManager;       // forward declare
 class ZmqCommunicator;   // forward declare

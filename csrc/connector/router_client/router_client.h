@@ -8,18 +8,15 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <nlohmann/json.hpp>
 #include "connector/node_info.h"
 #include "utils/logger.h"
 #include "utils/status.h"
-#include <nlohmann/json.hpp>
 
 namespace ksana_llm {
 struct KVHeartbeatResponse {
   /** @brief Unique identifier for this node */
   std::string node_id;
-
-  /** @brief Name of this node */
-  std::string node_name;
 
   /** @brief Flag indicating if the node is online */
   bool is_online;
@@ -27,8 +24,8 @@ struct KVHeartbeatResponse {
   /** @brief Flag indicating if the group is ready for communication */
   bool group_ready;
 
-  /** @brief Port for coordinator service */
-  int coordinator_port = 13579;
+  /** @brief Address for coordinator service */
+  std::string coordinator_addr = "localhost:13579";
 
   /** @brief Role of this node (prefill or decode) */
   std::string node_role;
@@ -99,6 +96,6 @@ class RouterClient {
    * Default implementation throws or returns empty string; override in HTTPRouterClient/mocks.
    */
   virtual std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                      const nlohmann::json& json_data) = 0;
+                                      const nlohmann::json& json_data, int64_t* http_code_out = nullptr) = 0;
 };
 }  // namespace ksana_llm

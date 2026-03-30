@@ -51,7 +51,6 @@ class NcclCommunicatorTest : public ::testing::Test {
     config_.world_size = 2;
     config_.device_count = 2;
     config_.group_role = GroupRole::PREFILL;
-    config_.group_name = "test_group";
 
     // Create communicator
     communicator_ = std::make_unique<NcclCommunicator>(config_);

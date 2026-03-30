@@ -202,6 +202,7 @@ class NvlsMcastMemory {
   std::shared_ptr<NcclIpcSocket>& GetNcclIpcSocket();
   NvlsHandle* GetNvlsHandle();
   std::vector<IpcMemHandle>& GetIpcHandles();
+  uint32_t volatile& GetAbortFlag();
   // Get the raw array of signal pad pointers to all ranks (including self)
   // Used for synchronization across devices
   void** GetSignalPadsDev();
@@ -224,6 +225,8 @@ class NvlsMcastMemory {
 
   // Used to share fd of ipc_handle across processes
   std::shared_ptr<NcclIpcSocket> nccl_ipc_socket_;
+  // Abort flag for IPC socket — must outlive nccl_ipc_socket_
+  uint32_t volatile abort_flag_{0};
 
   // Used to store unicast/multicast info for multimem based communication
   NvlsHandle* nvls_handle_{nullptr};

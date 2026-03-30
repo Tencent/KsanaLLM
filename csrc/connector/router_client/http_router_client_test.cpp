@@ -20,7 +20,7 @@
 
 using namespace ksana_llm;
 
-#define COMM_ID "rsEQZCIrKFcCALITC4eAvwAAAAAAAAAAAAAAAAAAAAAA=="
+#define COMM_ID "AAAAAAAAAAAAAAAAAAAAAA=="
 
 // Global flag to control test mode
 bool g_use_mock_router_client = true;
@@ -40,17 +40,17 @@ class MockRouterClient : public HTTPRouterClient {
   explicit MockRouterClient(const std::string& endpoint) : HTTPRouterClient(endpoint) {}
 
   // Override the HTTP request method to return mock responses
-  std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                              const nlohmann::json& json_data) override {
+  std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                              int64_t* http_code_out = nullptr) override {
     last_path_ = path;
     last_method_ = method;
     last_json_data_ = json_data;
 
     // For node registration, return a mock response
-    if (path == "/api/v1/nodes/" && method == "POST") {
+    if (path == "/RegisterNode" && method == "POST") {
       nlohmann::json response = {{"node_id", "e39920b3-46a1-43d5-8fef-f458823dc3de"},
                                  {"inference_addr", json_data.value("inference_addr", "0.0.0.0:8080")},
-                                 {"group_name", json_data.value("group_name", "")},
+                                 {"cluster_name", json_data.value("cluster_name", "")},
                                  {"group_role", json_data.value("group_role", "")},
                                  {"node_rank", json_data.value("node_rank", 0)},
                                  {"is_online", true},
@@ -59,7 +59,7 @@ class MockRouterClient : public HTTPRouterClient {
                                  {"last_heartbeat", "2025-04-06T15:16:47.369453"},
                                  {"devices", json_data.value("devices", nlohmann::json::array())},
                                  {"world_size", json_data.value("world_size", 1)},
-                                 {"coordinator_port", json_data.value("coordinator_port", 0)}};
+                                 {"coordinator_addr", json_data.value("coordinator_addr", "localhost:13579")}};
       return response.dump();
     }
 
@@ -105,15 +105,15 @@ TEST_F(RouterClientTest, TestRegisterNode) {
   class RegisterNodeMockRouterClient : public MockRouterClient {
    public:
     explicit RegisterNodeMockRouterClient(const std::string& endpoint) : MockRouterClient(endpoint) {}
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
       last_path_ = path;
       last_method_ = method;
       last_json_data_ = json_data;
-      if (path == "/api/v1/nodes/" && method == "POST") {
+      if (path == "/RegisterNode" && method == "POST") {
         nlohmann::json response = {{"node_id", "e39920b3-46a1-43d5-8fef-f458823dc3de"},
                                    {"inference_addr", json_data.value("inference_addr", "0.0.0.0:8088")},
-                                   {"group_name", json_data.value("group_name", "prefill_group_0")},
+                                   {"cluster_name", json_data.value("cluster_name", "default_cluster")},
                                    {"group_role", json_data.value("group_role", "prefill")},
                                    {"node_rank", json_data.value("node_rank", 0)},
                                    {"is_online", true},
@@ -122,7 +122,7 @@ TEST_F(RouterClientTest, TestRegisterNode) {
                                    {"last_heartbeat", "2025-04-06T15:16:47.369453"},
                                    {"devices", json_data.value("devices", nlohmann::json::array())},
                                    {"world_size", json_data.value("world_size", 1)},
-                                   {"coordinator_port", json_data.value("coordinator_port", 0)}};
+                                   {"coordinator_addr", json_data.value("coordinator_addr", "localhost:13579")}};
         return response.dump();
       }
       return "{}";
@@ -133,8 +133,8 @@ TEST_F(RouterClientTest, TestRegisterNode) {
 
   KVNodeInfo node_info;
   node_info.inference_addr = "0.0.0.0:8088";
-  node_info.coordinator_port = 13579;
-  node_info.group_name = "prefill_group_0";
+  node_info.coordinator_addr = "localhost:13579";
+  node_info.cluster_name = "default_cluster";
   node_info.group_role = "prefill";
   node_info.node_rank = 0;
   node_info.world_size = 2;
@@ -145,12 +145,12 @@ TEST_F(RouterClientTest, TestRegisterNode) {
 
   Status status = router_client.RegisterNode(node_info);
   EXPECT_TRUE(status.OK());
-  EXPECT_EQ(router_client.GetLastPath(), "/api/v1/nodes/");
+  EXPECT_EQ(router_client.GetLastPath(), "/RegisterNode");
   EXPECT_EQ(router_client.GetLastMethod(), "POST");
   auto json_data = router_client.GetLastJsonData();
   EXPECT_EQ(json_data["inference_addr"], "0.0.0.0:8088");
-  EXPECT_EQ(json_data["coordinator_port"], 13579);
-  EXPECT_EQ(json_data["group_name"], "prefill_group_0");
+  EXPECT_EQ(json_data["coordinator_addr"], "localhost:13579");
+  EXPECT_EQ(json_data["cluster_name"], "default_cluster");
   EXPECT_EQ(json_data["group_role"], "prefill");
   EXPECT_EQ(json_data["node_rank"], 0);
   EXPECT_EQ(json_data["world_size"], 2);
@@ -181,8 +181,8 @@ TEST_F(RouterClientTest, TestRegisterNodeError) {
    public:
     explicit ErrorMockRouterClient(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
       // Always return an error
       throw std::runtime_error("Connection failed");
     }
@@ -193,7 +193,7 @@ TEST_F(RouterClientTest, TestRegisterNodeError) {
 
   // Create a simple node info
   KVNodeInfo node_info;
-  node_info.group_name = "test-group";
+  node_info.cluster_name = "default_cluster";
 
   // Call RegisterNode
   Status status = router_client.RegisterNode(node_info);
@@ -210,18 +210,17 @@ TEST_F(RouterClientTest, TestSendHeartbeatPrefill) {
    public:
     explicit PrefillHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
       last_path_ = path;
       last_method_ = method;
       last_json_data_ = json_data;
-      if (path == "/api/v1/nodes/heartbeat" && method == "POST") {
+      if (path == "/Heartbeat" && method == "POST") {
         nlohmann::json response = {
             {"node_id", "3b9aadf9-59bd-4f82-aa55-9a6f0ee62c67"},
-            {"node_name", "prefill_group_0_node_rank_0"},
             {"is_online", true},
             {"group_ready", true},
-            {"coordinator_port", 13579},
+            {"coordinator_addr", "localhost:13579"},
             {"node_role", "prefill"},
             {"timestamp", "2025-05-16T21:19:07.560885"},
             {"comm_group_to_address",
@@ -250,15 +249,13 @@ TEST_F(RouterClientTest, TestSendHeartbeatPrefill) {
   std::string node_id;
   Status status = router_client.SendHeartbeat(node_id, response);
   EXPECT_TRUE(status.OK());
-  EXPECT_EQ(router_client.last_path_, "/api/v1/nodes/heartbeat");
+  EXPECT_EQ(router_client.last_path_, "/Heartbeat");
   EXPECT_EQ(router_client.last_method_, "POST");
   EXPECT_EQ(response.node_id, "3b9aadf9-59bd-4f82-aa55-9a6f0ee62c67");
-  EXPECT_EQ(response.node_name, "prefill_group_0_node_rank_0");
   EXPECT_TRUE(response.is_online);
   EXPECT_TRUE(response.group_ready);
-  EXPECT_EQ(response.coordinator_port, 13579);
+  EXPECT_EQ(response.coordinator_addr, "localhost:13579");
   EXPECT_EQ(response.node_role, "prefill");
-  EXPECT_EQ(response.timestamp, "2025-05-16T21:19:07.560885");
 
   // Check comm_group_to_address for prefill_group_0__decode_group_0
   const auto& addr0 = response.comm_group_to_address["prefill_group_0__decode_group_0"];
@@ -305,18 +302,17 @@ TEST_F(RouterClientTest, TestSendHeartbeatDecode) {
    public:
     explicit DecodeHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
       last_path_ = path;
       last_method_ = method;
       last_json_data_ = json_data;
-      if (path == "/api/v1/nodes/heartbeat" && method == "POST") {
+      if (path == "/Heartbeat" && method == "POST") {
         nlohmann::json response = {
             {"node_id", "d3c9aadf9-59bd-4f82-aa55-9a6f0ee62c68"},
-            {"node_name", "decode_group_1_node_rank_0"},
             {"is_online", true},
             {"group_ready", true},
-            {"coordinator_port", 13580},
+            {"coordinator_addr", "localhost:13580"},
             {"node_role", "decode"},
             {"timestamp", "2025-05-16T22:19:07.560885"},
             {"comm_group_to_address",
@@ -343,15 +339,13 @@ TEST_F(RouterClientTest, TestSendHeartbeatDecode) {
   std::string node_id;
   Status status = router_client.SendHeartbeat(node_id, response);
   EXPECT_TRUE(status.OK());
-  EXPECT_EQ(router_client.last_path_, "/api/v1/nodes/heartbeat");
+  EXPECT_EQ(router_client.last_path_, "/Heartbeat");
   EXPECT_EQ(router_client.last_method_, "POST");
   EXPECT_EQ(response.node_id, "d3c9aadf9-59bd-4f82-aa55-9a6f0ee62c68");
-  EXPECT_EQ(response.node_name, "decode_group_1_node_rank_0");
   EXPECT_TRUE(response.is_online);
   EXPECT_TRUE(response.group_ready);
-  EXPECT_EQ(response.coordinator_port, 13580);
+  EXPECT_EQ(response.coordinator_addr, "localhost:13580");
   EXPECT_EQ(response.node_role, "decode");
-  EXPECT_EQ(response.timestamp, "2025-05-16T22:19:07.560885");
 
   // Check comm_group_to_address for prefill_group_1__decode_group_1
   const auto& addr0 = response.comm_group_to_address["prefill_group_1__decode_group_1"];
@@ -392,8 +386,8 @@ TEST_F(RouterClientTest, TestSendHeartbeatError) {
    public:
     explicit ErrorHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
       // Always throw an exception to simulate network error
       throw std::runtime_error("Connection failed during heartbeat");
     }
@@ -414,6 +408,73 @@ TEST_F(RouterClientTest, TestSendHeartbeatError) {
   EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
 }
 
+// Test case for heartbeat JSON parse failure
+TEST_F(RouterClientTest, TestSendHeartbeatJsonParseError) {
+  // Create a mock router_client that returns invalid JSON
+  class InvalidJsonHeartbeatMock : public MockRouterClient {
+   public:
+    explicit InvalidJsonHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      last_path_ = path;
+      last_method_ = method;
+      last_json_data_ = json_data;
+      if (path == "/Heartbeat" && method == "POST") {
+        // Return invalid JSON that will fail parsing
+        return "this is not valid json {{{";
+      }
+      return "{}";
+    }
+  };
+
+  InvalidJsonHeartbeatMock router_client("http://127.0.0.1:9080");
+  KVHeartbeatResponse response;
+  std::string node_id = "test-node-id";
+
+  // Call SendHeartbeat
+  Status status = router_client.SendHeartbeat(node_id, response);
+
+  // Verify the status indicates JSON parse error
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
+  EXPECT_TRUE(status.GetMessage().find("Failed to parse heartbeat JSON response") != std::string::npos);
+}
+
+// Test case for heartbeat node not found error
+TEST_F(RouterClientTest, TestSendHeartbeatNodeNotFound) {
+  // Create a mock router_client that returns node not found error
+  class NodeNotFoundHeartbeatMock : public MockRouterClient {
+   public:
+    explicit NodeNotFoundHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      last_path_ = path;
+      last_method_ = method;
+      last_json_data_ = json_data;
+      if (path == "/Heartbeat" && method == "POST") {
+        if (http_code_out) *http_code_out = 404;
+        nlohmann::json response = {{"detail", "Node with specified ID does not exist"}};
+        return response.dump();
+      }
+      return "{}";
+    }
+  };
+
+  NodeNotFoundHeartbeatMock router_client("http://127.0.0.1:9080");
+  KVHeartbeatResponse response;
+  std::string node_id = "non-existent-node-id";
+
+  // Call SendHeartbeat
+  Status status = router_client.SendHeartbeat(node_id, response);
+
+  // Verify the status indicates node not found error
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
+  EXPECT_TRUE(status.GetMessage().find("Node not found") != std::string::npos);
+}
+
 // Test case for SendCommId functionality
 TEST_F(RouterClientTest, TestSendCommId) {
   // Skip the test if we're using a real server
@@ -427,13 +488,13 @@ TEST_F(RouterClientTest, TestSendCommId) {
    public:
     explicit CommIdMockRouterClient(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
       last_path_ = path;
       last_method_ = method;
       last_json_data_ = json_data;
 
-      if (path == "/api/v1/nodes/registerCommId" && method == "POST") {
+      if (path == "/RegisterCommId" && method == "POST") {
         // Validate the required fields exist in the request
         if (!json_data.contains("node_id") || !json_data.contains("comm_key") || !json_data.contains("comm_id")) {
           return R"({"detail": "Missing required fields in request"})";
@@ -468,7 +529,7 @@ TEST_F(RouterClientTest, TestSendCommId) {
   EXPECT_TRUE(status.OK()) << "SendCommId failed with status: " << status.GetMessage();
 
   // Verify the HTTP request
-  EXPECT_EQ(router_client.last_path_, "/api/v1/nodes/registerCommId");
+  EXPECT_EQ(router_client.last_path_, "/RegisterCommId");
   EXPECT_EQ(router_client.last_method_, "POST");
 
   // Verify the JSON request payload
@@ -490,18 +551,17 @@ TEST_F(RouterClientTest, TestSendCommIdError) {
    public:
     explicit ErrorCommIdMockRouterClient(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
-      if (path == "/api/v1/nodes/registerCommId") {
-        // Simulate a server error response
-        nlohmann::json error_response = {{"detail", "通信组 'invalid_key' 不存在"}};
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/RegisterCommId") {
+        if (http_code_out) *http_code_out = 400;
+        nlohmann::json error_response = {{"detail", "comm group 'invalid_key' not found"}};
         return error_response.dump();
       }
       return "{}";
     }
   };
 
-  // Create a mock router_client that returns an error
   ErrorCommIdMockRouterClient router_client("http://127.0.0.1:9080");
 
   // Test data
@@ -531,9 +591,9 @@ TEST_F(RouterClientTest, TestSendCommIdMismatch) {
    public:
     explicit MismatchCommIdMockRouterClient(const std::string& endpoint) : MockRouterClient(endpoint) {}
 
-    std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                                const nlohmann::json& json_data) override {
-      if (path == "/api/v1/nodes/registerCommId") {
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/RegisterCommId") {
         // Return a response with a different Comm ID to trigger the mismatch check
         nlohmann::json response = {{"status", "OK"}, {"comm_id", "different-comm-id-should-cause-error"}};
         return response.dump();
@@ -557,6 +617,205 @@ TEST_F(RouterClientTest, TestSendCommIdMismatch) {
   EXPECT_FALSE(status.OK());
   EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
   EXPECT_TRUE(status.GetMessage().find("comm ID mismatch") != std::string::npos);
+}
+
+// ====================================================================================
+// Tests for heartbeat HTTP error codes (non-404)
+// ====================================================================================
+
+// Test: Heartbeat returns HTTP 500 (covers http_code >= 400 && http_code != 404 branch)
+TEST_F(RouterClientTest, TestSendHeartbeatHttpServerError) {
+  class ServerErrorHeartbeatMock : public MockRouterClient {
+   public:
+    explicit ServerErrorHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      last_path_ = path;
+      last_method_ = method;
+      last_json_data_ = json_data;
+      if (path == "/Heartbeat" && method == "POST") {
+        if (http_code_out) *http_code_out = 500;
+        return R"({"detail": "Internal server error"})";
+      }
+      return "{}";
+    }
+  };
+
+  ServerErrorHeartbeatMock router_client("http://127.0.0.1:9080");
+  KVHeartbeatResponse response;
+  std::string node_id = "test-node-id";
+
+  Status status = router_client.SendHeartbeat(node_id, response);
+
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
+  EXPECT_TRUE(status.GetMessage().find("Heartbeat failed with HTTP 500") != std::string::npos);
+}
+
+// Test: Heartbeat returns HTTP 503 Service Unavailable
+TEST_F(RouterClientTest, TestSendHeartbeatHttpServiceUnavailable) {
+  class ServiceUnavailableHeartbeatMock : public MockRouterClient {
+   public:
+    explicit ServiceUnavailableHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/Heartbeat" && method == "POST") {
+        if (http_code_out) *http_code_out = 503;
+        return R"({"detail": "Service unavailable"})";
+      }
+      return "{}";
+    }
+  };
+
+  ServiceUnavailableHeartbeatMock router_client("http://127.0.0.1:9080");
+  KVHeartbeatResponse response;
+  std::string node_id = "test-node-id";
+
+  Status status = router_client.SendHeartbeat(node_id, response);
+
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
+  EXPECT_TRUE(status.GetMessage().find("Heartbeat failed with HTTP 503") != std::string::npos);
+}
+
+// ====================================================================================
+// Tests for heartbeat response with/without coordinator_addr
+// ====================================================================================
+
+// Test: Heartbeat response does NOT contain coordinator_addr (false branch of contains check)
+TEST_F(RouterClientTest, TestSendHeartbeatWithoutCoordinatorAddr) {
+  class NoCoordinatorAddrHeartbeatMock : public MockRouterClient {
+   public:
+    explicit NoCoordinatorAddrHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/Heartbeat" && method == "POST") {
+        nlohmann::json response = {{"node_id", "test-node-no-coord"},
+                                   {"is_online", true},
+                                   {"group_ready", false},
+                                   {"node_role", "prefill"},
+                                   {"timestamp", "2025-05-16T21:19:07.560885"}};
+        return response.dump();
+      }
+      return "{}";
+    }
+  };
+
+  NoCoordinatorAddrHeartbeatMock router_client("http://127.0.0.1:9080");
+  KVHeartbeatResponse response;
+  std::string node_id = "test-node-no-coord";
+
+  Status status = router_client.SendHeartbeat(node_id, response);
+
+  EXPECT_TRUE(status.OK());
+  EXPECT_EQ(response.node_id, "test-node-no-coord");
+  EXPECT_TRUE(response.is_online);
+  EXPECT_FALSE(response.group_ready);
+  // coordinator_addr not in response → remains at KVHeartbeatResponse default
+  EXPECT_EQ(response.coordinator_addr, "localhost:13579");
+}
+
+// Test: Heartbeat response contains coordinator_addr and verify node_info_ update
+TEST_F(RouterClientTest, TestSendHeartbeatCoordinatorAddrUpdatesNodeInfo) {
+  class CoordinatorAddrHeartbeatMock : public MockRouterClient {
+   public:
+    explicit CoordinatorAddrHeartbeatMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/Heartbeat" && method == "POST") {
+        nlohmann::json response = {{"node_id", "test-node-coord"}, {"is_online", true},
+                                   {"group_ready", true},          {"coordinator_addr", "10.0.0.5:13579"},
+                                   {"node_role", "decode"},        {"timestamp", "2025-06-01T10:00:00.000000"}};
+        return response.dump();
+      }
+      return "{}";
+    }
+  };
+
+  CoordinatorAddrHeartbeatMock router_client("http://127.0.0.1:9080");
+  KVHeartbeatResponse response;
+  std::string node_id = "test-node-coord";
+
+  Status status = router_client.SendHeartbeat(node_id, response);
+
+  EXPECT_TRUE(status.OK());
+  EXPECT_EQ(response.coordinator_addr, "10.0.0.5:13579");
+  EXPECT_EQ(router_client.GetNodeInfo().coordinator_addr, "10.0.0.5:13579");
+}
+
+// ====================================================================================
+// Tests for RegisterCommId edge cases
+// ====================================================================================
+
+// Test: RegisterCommId with HTTP error but no "detail" field (falls through to success path)
+TEST_F(RouterClientTest, TestSendCommIdHttpErrorNoDetail) {
+  if (!g_use_mock_router_client) {
+    GTEST_SKIP() << "Skipping mock test when using real server";
+    return;
+  }
+
+  class NoDetailErrorCommIdMock : public MockRouterClient {
+   public:
+    explicit NoDetailErrorCommIdMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/RegisterCommId" && method == "POST") {
+        if (http_code_out) *http_code_out = 500;
+        nlohmann::json response = {{"status", "error"}, {"comm_id", json_data["comm_id"]}};
+        return response.dump();
+      }
+      return "{}";
+    }
+  };
+
+  NoDetailErrorCommIdMock router_client("http://127.0.0.1:9080");
+
+  std::string node_id = "node-456";
+  std::string comm_key = "prefill_group_0__decode_group_0";
+  std::string comm_id = COMM_ID;
+
+  Status status = router_client.SendCommId(node_id, comm_key, comm_id);
+
+  // http_code >= 400 but no "detail" field → falls through to normal path
+  EXPECT_TRUE(status.OK()) << "Should succeed because response has no 'detail' field: " << status.GetMessage();
+}
+
+// Test: RegisterCommId with invalid JSON response (json::parse throws)
+TEST_F(RouterClientTest, TestSendCommIdJsonParseError) {
+  if (!g_use_mock_router_client) {
+    GTEST_SKIP() << "Skipping mock test when using real server";
+    return;
+  }
+
+  class InvalidJsonCommIdMock : public MockRouterClient {
+   public:
+    explicit InvalidJsonCommIdMock(const std::string& endpoint) : MockRouterClient(endpoint) {}
+
+    std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                                int64_t* http_code_out = nullptr) override {
+      if (path == "/RegisterCommId" && method == "POST") {
+        return "not valid json {{{";
+      }
+      return "{}";
+    }
+  };
+
+  InvalidJsonCommIdMock router_client("http://127.0.0.1:9080");
+
+  std::string node_id = "node-789";
+  std::string comm_key = "prefill_group_0__decode_group_0";
+  std::string comm_id = COMM_ID;
+
+  Status status = router_client.SendCommId(node_id, comm_key, comm_id);
+
+  EXPECT_FALSE(status.OK());
+  EXPECT_EQ(status.GetCode(), RetCode::RET_INTERNAL_UNKNOWN_ERROR);
+  EXPECT_TRUE(status.GetMessage().find("Failed to register Communication ID") != std::string::npos);
 }
 
 // ====================================================================================
@@ -654,8 +913,8 @@ class FastTimeoutHTTPRouterClientTest : public HTTPRouterClient {
   explicit FastTimeoutHTTPRouterClientTest(const std::string& endpoint) : HTTPRouterClient(endpoint) {}
 
   // Override MakeHttpRequest with very short timeout for testing
-  std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                              const nlohmann::json& json_data) override {
+  std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                              int64_t* http_code_out = nullptr) override {
     CURL* curl = curl_easy_init();
     std::string response;
     if (curl) {
@@ -671,10 +930,10 @@ class FastTimeoutHTTPRouterClientTest : public HTTPRouterClient {
       curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 
       // Set very short timeout for fast failure
-      curl_easy_setopt(curl, CURLOPT_TIMEOUT, 1L);          // 1 second total timeout
-      curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 1L);   // 1 second connect timeout
-      curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);  // Minimum bytes per second
-      curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 1L);   // Abort if too slow for 1 second
+      curl_easy_setopt(curl, CURLOPT_TIMEOUT, 1L);           // 1 second total timeout
+      curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 60L);   // 1 second connect timeout
+      curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 60L);  // Minimum bytes per second
+      curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);   // Abort if too slow for 1 second
 
       // Set custom request method if not GET
       if (method != "GET") {

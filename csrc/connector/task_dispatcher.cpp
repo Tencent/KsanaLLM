@@ -120,11 +120,11 @@ Status TaskDispatcher::Initialize(std::shared_ptr<DeviceInfoManager> device_info
 }
 
 void TaskDispatcher::SendConfigToPrefill(const std::string& group_key, size_t adp_num, size_t device_num) {
-  std::string signal = MakeConnectionId(group_key, adp_num, device_num);
   if (group_key.empty()) {
     KLLM_LOG_ERROR << "Send device config info failed, group_key is empty";
     return;
   }
+  std::string signal = std::string(kDeviceSignal) + MakeConnectionId(group_key, adp_num, device_num);
   Status status = zmq_communicator_->Send(group_key, 0, 0, 0, signal.data(), signal.size(), DataType::TYPE_BYTES);
   if (!status.OK()) {
     KLLM_LOG_ERROR << "Failed to send device config info to Prefill: " << status.ToString();
@@ -245,11 +245,15 @@ void TaskDispatcher::RegisterPrefillRecv() {
   }
   zmq_communicator_->SetReceiveCallback([this](const char* data, size_t size, uint64_t job_id, void* /*user_data*/) {
     std::string signal(data, size);
-    if (signal.find('_') != std::string::npos && signal.find('-') != std::string::npos &&
-        size == DEFAULT_TRANSFER_CONFIG_SIZE) {
+    if (signal.size() >= kDeviceSignalPrefixLen && signal.substr(0, kDeviceSignalPrefixLen) == kDeviceSignal) {
       KLLM_LOG_DEBUG << "Step_Prepare_1: Prefill received device config signal from Decode: " << signal
                      << ", size: " << size;
-      auto [group_key, device_config_pair] = ParseConnectionId(signal);
+      if (signal.size() <= kDeviceSignalPrefixLen) {
+        KLLM_LOG_ERROR << "Device config signal missing payload (connection id).";
+        return;
+      }
+      std::string connection_id = signal.substr(kDeviceSignalPrefixLen);
+      auto [group_key, device_config_pair] = ParseConnectionId(connection_id);
       auto [decode_dev_num, decode_adp_num] = device_config_pair;
       device_info_manager_->FindAndInsert(group_key, decode_adp_num, decode_dev_num);
       KLLM_LOG_DEBUG << "Step_Prepare_2: Prefill insert device config signal to device_info_manager with group_key:"

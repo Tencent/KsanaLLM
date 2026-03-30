@@ -8,15 +8,11 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
-
 #include <nlohmann/json.hpp>
-
-#include "connector/config.h"
 #include "connector/node_info.h"
+#include "connector/router_client/router_client.h"
 #include "utils/logger.h"
 #include "utils/status.h"
-#include "connector/router_client/router_client.h"
-#include "connector/router_client/resolved_endpoint.h"
 
 namespace ksana_llm {
 
@@ -30,8 +26,7 @@ class HTTPRouterClient : public RouterClient {
    * @brief Construct a new RouterClient object
    * @param endpoint The URL endpoint of the router service
    */
-  explicit HTTPRouterClient(const std::string& endpoint) : RouterClient(endpoint), endpoint_(endpoint) {
-  }
+  explicit HTTPRouterClient(const std::string& endpoint) : RouterClient(endpoint), endpoint_(endpoint) {}
 
   /**
    * @brief Check if the router service is reachable and responding
@@ -76,8 +71,8 @@ class HTTPRouterClient : public RouterClient {
    *
    * Makes an HTTP request to the router service with the specified path, method, and data.
    */
-  std::string MakeHttpRequest(const std::string& path, const std::string& method,
-                              const nlohmann::json& json_data) override;
+  std::string MakeHttpRequest(const std::string& path, const std::string& method, const nlohmann::json& json_data,
+                              int64_t* http_code_out = nullptr) override;
 
   /**
    * @brief Get the registered node info
@@ -87,7 +82,6 @@ class HTTPRouterClient : public RouterClient {
 
   // 生成唯一任务ID（内部工具函数）
   std::string GenerateTaskID();
-
 
  private:
   /** @brief Endpoint URL for the router service */

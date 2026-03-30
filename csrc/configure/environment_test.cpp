@@ -388,9 +388,9 @@ TEST_F(EnvironmentTest, ConnectorConfigInitialization) {
       file << "  connector:\n";
       file << "    group_role: " << role << "\n";
       if (role != "none" && role != "invalid_role") {
-        file << "    router_endpoint: \"localhost:9090\"\n";
-        file << "    group_name: \"test_group\"\n";
-        file << "    node_name: \"test_node\"\n";
+        file << "    router_addr: \"localhost:9090\"\n";
+        file << "    inference_addr: \"localhost:9091\"\n";
+        file << "    cluster_name: \"default_cluster\"\n";
         file << "    heartbeat_interval_ms: 2000\n";
         if (!comm_type.empty()) {
           file << "    communication_type: " << comm_type << "\n";
@@ -508,9 +508,9 @@ TEST_F(EnvironmentTest, ConnectorConfigInitialization) {
     auto status = test_env.GetConnectorConfigs(connector_config);
     EXPECT_TRUE(status.OK());
     EXPECT_EQ(connector_config.group_role, ksana_llm::GroupRole::PREFILL);
-    EXPECT_EQ(connector_config.router_endpoint, "localhost:9090");
-    EXPECT_EQ(connector_config.group_name, "test_group");
-    EXPECT_EQ(connector_config.node_name, "test_node");
+    EXPECT_EQ(connector_config.router_addr, "http://localhost:9090");
+    EXPECT_EQ(connector_config.inference_addr, "localhost:9091");
+    EXPECT_EQ(connector_config.cluster_name, "default_cluster");
     EXPECT_EQ(connector_config.heartbeat_interval_ms, 2000);
     EXPECT_EQ(connector_config.communication_type, ksana_llm::CommunicationType::TCP);  // 默认值
 
@@ -1448,6 +1448,242 @@ TEST_F(EnvironmentTest, ChunkTransferConfigValidation) {
 
   // 验证chunk大小不应该超过max_batch_size的某个倍数（合理性检查）
   EXPECT_LE(config.transfer_layer_chunk_size, config.max_batch_size * 10);
+}
+
+// 测试 router_addr 各种格式的验证和处理
+TEST_F(EnvironmentTest, RouterAddrValidation) {
+  auto create_router_addr_yaml = [](const std::string& router_addr) -> std::string {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string safe_name;
+    for (char c : router_addr) {
+      safe_name += (std::isalnum(c) || c == '-' || c == '_') ? c : '_';
+    }
+    std::string filename = "ksana_router_test_" + safe_name + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    std::filesystem::path model_dir = temp_dir / ("ksana_test_router_model_" + safe_name);
+
+    try {
+      if (std::filesystem::exists(model_dir)) {
+        std::filesystem::remove_all(model_dir);
+      }
+      std::filesystem::create_directory(model_dir);
+
+      std::ofstream file(temp_file_path);
+      if (!file.is_open()) return "";
+
+      file << "setting:\n";
+      file << "  connector:\n";
+      file << "    group_role: prefill\n";
+      file << "    router_addr: \"" << router_addr << "\"\n";
+      file << "    inference_addr: \"localhost:9091\"\n";
+      file << "    cluster_name: \"test_cluster\"\n";
+      file << "    heartbeat_interval_ms: 2000\n";
+      file << "  global:\n";
+      file << "    tensor_para_size: 1\n";
+      file << "    pipeline_para_size: 1\n";
+      file << "  batch_scheduler:\n";
+      file << "    max_waiting_queue_len: 100\n";
+      file << "    max_token_len: 4096\n";
+      file << "    max_step_tokens: 4096\n";
+      file << "    max_batch_size: 32\n";
+      file << "  block_manager:\n";
+      file << "    block_token_num: 16\n";
+      file << "    reserved_device_memory_ratio: 0.01\n";
+      file << "model_spec:\n";
+      file << "  base_model:\n";
+      file << "    model_dir: \"" << model_dir.string() << "\"\n";
+      file.close();
+
+      std::ofstream config_json(model_dir / "config.json");
+      if (config_json.is_open()) {
+        config_json << R"({
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "torch_dtype": "float16",
+  "vocab_size": 32000,
+  "hidden_size": 4096,
+  "intermediate_size": 11008,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 32,
+  "num_hidden_layers": 32,
+  "max_position_embeddings": 4096,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "pad_token_id": 0
+})";
+        config_json.close();
+      }
+      return temp_file_path.string();
+    } catch (const std::exception&) {
+      return "";
+    }
+  };
+
+  auto cleanup = [](const std::string& yaml_path, const std::string& safe_name) {
+    try {
+      std::filesystem::path temp_dir = std::filesystem::path(yaml_path).parent_path();
+      std::filesystem::path model_dir = temp_dir / ("ksana_test_router_model_" + safe_name);
+      if (std::filesystem::exists(yaml_path)) std::filesystem::remove(yaml_path);
+      if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+    } catch (const std::exception&) {
+    }
+  };
+
+  // Case 1: router_addr 为空 — 不添加 "http://" 前缀，保持空字符串
+  {
+    std::string yaml_path = create_router_addr_yaml("");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "");
+    cleanup(yaml_path, "");
+  }
+
+  // Case 2: router_addr 已包含协议前缀 "http://" — 保持不变
+  {
+    std::string yaml_path = create_router_addr_yaml("http://myhost:8080");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:8080");
+    cleanup(yaml_path, "http___myhost_8080");
+  }
+
+  // Case 3: router_addr 已包含协议前缀 "https://" — 保持不变
+  {
+    std::string yaml_path = create_router_addr_yaml("https://myhost:8443");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "https://myhost:8443");
+    cleanup(yaml_path, "https___myhost_8443");
+  }
+
+  // Case 4: router_addr 无协议且无冒号 — 触发 "not in host:port format" 警告，仍然添加 http://
+  {
+    std::string yaml_path = create_router_addr_yaml("just-a-hostname");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://just-a-hostname");
+    cleanup(yaml_path, "just-a-hostname");
+  }
+
+  // Case 5: router_addr 冒号在开头 ":9090" — 触发 "not in host:port format" 警告
+  {
+    std::string yaml_path = create_router_addr_yaml(":9090");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://:9090");
+    cleanup(yaml_path, "_9090");
+  }
+
+  // Case 6: router_addr 冒号在末尾 "host:" — 触发 "not in host:port format" 警告
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:");
+    cleanup(yaml_path, "myhost_");
+  }
+
+  // Case 7: router_addr 端口号超出范围 (port=0) — 触发 "port outside valid range" 警告
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:0");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:0");
+    cleanup(yaml_path, "myhost_0");
+  }
+
+  // Case 8: router_addr 端口号超出范围 (port=70000) — 触发 "port outside valid range" 警告
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:70000");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:70000");
+    cleanup(yaml_path, "myhost_70000");
+  }
+
+  // Case 9: router_addr 端口号为非数字 — 触发 "non-numeric port" 警告
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:abc");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:abc");
+    cleanup(yaml_path, "myhost_abc");
+  }
+
+  // Case 10: router_addr 端口号为负数 — 触发 "port outside valid range" 警告
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:-1");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:-1");
+    cleanup(yaml_path, "myhost_-1");
+  }
+
+  // Case 11: router_addr 正常的 host:port — 添加 http:// 前缀，无警告
+  {
+    std::string yaml_path = create_router_addr_yaml("10.0.0.1:8080");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://10.0.0.1:8080");
+    cleanup(yaml_path, "10_0_0_1_8080");
+  }
+
+  // Case 12: router_addr 端口号为边界值 1 — 有效端口，添加 http://
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:1");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:1");
+    cleanup(yaml_path, "myhost_1");
+  }
+
+  // Case 13: router_addr 端口号为边界值 65535 — 有效端口，添加 http://
+  {
+    std::string yaml_path = create_router_addr_yaml("myhost:65535");
+    ASSERT_FALSE(yaml_path.empty());
+    Environment test_env;
+    ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
+    ConnectorConfig connector_config;
+    EXPECT_TRUE(test_env.GetConnectorConfigs(connector_config).OK());
+    EXPECT_EQ(connector_config.router_addr, "http://myhost:65535");
+    cleanup(yaml_path, "myhost_65535");
+  }
 }
 
 }  // namespace ksana_llm

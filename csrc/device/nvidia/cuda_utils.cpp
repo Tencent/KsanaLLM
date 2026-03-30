@@ -21,6 +21,8 @@ NvlsHandle* NvlsMcastMemory::GetNvlsHandle() { return nvls_handle_; }
 
 std::vector<IpcMemHandle>& NvlsMcastMemory::GetIpcHandles() { return ipc_handles_; }
 
+uint32_t volatile& NvlsMcastMemory::GetAbortFlag() { return abort_flag_; }
+
 void** NvlsMcastMemory::GetSignalPadsDev() { return signal_pads_dev_; }
 
 #define ROUND_UP(n, multiple) (((n + multiple - 1) / multiple) * multiple)

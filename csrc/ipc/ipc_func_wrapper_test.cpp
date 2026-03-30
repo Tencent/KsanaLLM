@@ -17,9 +17,11 @@
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
 #include "ipc/functions/batch_swap.h"
+#include "ipc/functions/init_multicast_communication.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "utils/logger.h"
 #include "utils/memory_allocator.h"
+#include "utils/random_generator.h"
 #include "utils/ret_code.h"
 #include "utils/status.h"
 
@@ -439,5 +441,91 @@ TEST_F(IpcFuncWrapperCommunicationTest, MulticastCommunicationTest) {
     EXPECT_EQ(WEXITSTATUS(status), 0);
   }
 }
+
+// Verify the INT64_MAX masking pattern used in InitMulticastCommunication (line 270).
+// gen() returns uint64_t values that can have the sign bit set; the mask ensures the
+// cast to int64_t always yields a non-negative unique_op_id.
+TEST(InitMulticastCommunicationRequestTest, UniqueOpIdMaskingAlwaysPositive) {
+  RandomGenerator<uint64_t> gen(/*seed=*/12345);
+
+  for (int i = 0; i < 1000; ++i) {
+    int64_t unique_op_id = static_cast<int64_t>(gen() & INT64_MAX);
+    EXPECT_GE(unique_op_id, 0) << "unique_op_id must be non-negative after masking, iteration " << i;
+  }
+}
+
+// Verify serialization round-trip preserves unique_op_id.
+TEST(InitMulticastCommunicationRequestTest, SerializationRoundTrip) {
+  InitMulticastCommunicationRequest req;
+  req.unique_op_id = static_cast<int64_t>(UINT64_MAX & INT64_MAX);
+  req.broadcast_id = 42;
+
+  std::vector<uint8_t> buf(256);
+  size_t bytes = 0;
+  Status s = req.Serialize(buf.data(), &bytes);
+  EXPECT_TRUE(s.OK());
+
+  InitMulticastCommunicationRequest req2;
+  s = req2.Deserialize(buf.data());
+  EXPECT_TRUE(s.OK());
+  EXPECT_EQ(req2.unique_op_id, req.unique_op_id);
+  EXPECT_EQ(req2.broadcast_id, req.broadcast_id);
+}
+
+#ifdef ENABLE_CUDA
+// Direct unit test for InitMulticastCommunicationCallable::Call covering
+// the unique_op_id >= 0 branch (IPC socket init) and unique_op_id < 0 branch
+// (KLLM_CHECK_WITH_INFO on socket not null).
+TEST(InitMulticastCommunicationCallableTest, UniqueOpIdBranches) {
+  int device_count = 0;
+  GetDeviceCount(&device_count);
+  if (device_count < 1) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+
+  SetDevice(0);
+
+  const size_t tp_size = 1;
+  auto nvls_mcast_memory = NvlsMcastMemory::GetInstance();
+  nvls_mcast_memory->Initialize(tp_size);
+
+  auto context = std::make_shared<Context>();
+  context->global = std::make_shared<GlobalContext>(tp_size, 1, 1, nullptr);
+  context->device = std::make_shared<DeviceContext>(tp_size);
+  context->device->ext->is_multicast_supported_ = true;
+
+  InitMulticastCommunicationCallable callable;
+  callable.SetContext(context);
+
+  // Branch 1: unique_op_id >= 0 — initializes IPC socket (covers lines 49-50)
+  {
+    InitMulticastCommunicationRequest req;
+    req.unique_op_id = 42;
+    InitMulticastCommunicationResponse resp;
+    Status s = callable.Call(&req, &resp, nullptr);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+    EXPECT_NE(nvls_mcast_memory->GetNcclIpcSocket(), nullptr);
+  }
+
+  // Branch 2: unique_op_id < 0 — checks nccl_ipc_socket != nullptr (covers lines 55-57)
+  // broadcast_id = 99 doesn't match any send/recv/init sub-branch, so it falls through safely.
+  {
+    InitMulticastCommunicationRequest req;
+    req.unique_op_id = -1;
+    req.broadcast_id = 99;
+    InitMulticastCommunicationResponse resp;
+    Status s = callable.Call(&req, &resp, nullptr);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+  }
+
+  NcclIpcSocketClose(nvls_mcast_memory->GetNcclIpcSocket());
+  nvls_mcast_memory->GetNcclIpcSocket().reset();
+
+  // Mark NCCL as initialized so DeviceContext destructor doesn't spin forever
+  // in GetNCCLParam(). With tp_size=1, InitNcclParam skips ncclCommInitRank.
+  ncclUniqueId dummy_uid{};
+  context->device->ext->InitNcclParam(dummy_uid);
+}
+#endif
 
 }  // namespace ksana_llm
