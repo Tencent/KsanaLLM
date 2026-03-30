@@ -3,7 +3,7 @@
 # Ref:
 # https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/entrypoints/openai/tool_parsers/deepseekv3_tool_parser.py
 from collections.abc import Sequence
-from typing import Union
+from typing import Optional, Union
 import regex as re
 
 from openaiapi.openai_protocol import (ChatCompletionRequest,
@@ -14,8 +14,7 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
 from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 
-from openaiapi.transformers_utils.chat_utils import (AnyTokenizer,
-                                                     make_tool_call_id)
+from openaiapi.transformers_utils.chat_utils import make_tool_call_id
 
 from utilize.logger import get_logger
 
@@ -25,20 +24,25 @@ logger = get_logger(__name__)
 @ToolParserManager.register_module("deepseek_v3")
 class DeepSeekV3ToolParser(ToolParser):
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    tool_calls_start_token: str = "<｜tool▁calls▁begin｜>"
+    tool_calls_end_token: str = "<｜tool▁calls▁end｜>"
+
+    tool_call_start_token: str = "<｜tool▁call▁begin｜>"
+    tool_call_end_token: str = "<｜tool▁call▁end｜>"
+
+    tool_calls_start_token_id: Optional[int] = None
+    tool_calls_end_token_id: Optional[int] = None
+    tool_call_start_token_id: Optional[int] = None
+    tool_call_end_token_id: Optional[int] = None
+
+    def __init__(self):
+        super().__init__()
 
         self.current_tool_name_sent: bool = False
         self.prev_tool_call_arr: list[dict] = []
         self.current_tool_id: int = -1
         self.streamed_args_for_tool: list[str] = (
             [])  # map what has been streamed for each tool so far to a list
-
-        self.tool_calls_start_token: str = "<｜tool▁calls▁begin｜>"
-        self.tool_calls_end_token: str = "<｜tool▁calls▁end｜>"
-
-        self.tool_call_start_token: str = "<｜tool▁call▁begin｜>"
-        self.tool_call_end_token: str = "<｜tool▁call▁end｜>"
 
         self.tool_call_end_start_tokens: str = "<｜tool▁call▁end｜>\n<｜tool▁call▁begin｜>"
 
@@ -59,19 +63,7 @@ class DeepSeekV3ToolParser(ToolParser):
             re.DOTALL
         )
 
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ToolParser "
-                "constructor during construction.")
-        self.tool_calls_start_token_id = self.vocab.get(
-            self.tool_calls_start_token)
-        self.tool_calls_end_token_id = self.vocab.get(
-            self.tool_calls_end_token)
-
-        self.tool_call_start_token_id = self.vocab.get(
-            self.tool_call_start_token)
-        self.tool_call_end_token_id = self.vocab.get(self.tool_call_end_token)
-
+        # These token IDs are assigned during serving_chat initialization.
         if (self.tool_calls_start_token_id is None
                 or self.tool_calls_end_token_id is None):
             raise RuntimeError(

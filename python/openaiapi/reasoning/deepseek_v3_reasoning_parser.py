@@ -1,7 +1,7 @@
 # Copyright 2024 Tencent Inc.  All rights reserved.
 #
 # ==============================================================================
-from transformers import PreTrainedTokenizerBase
+from typing import Optional
 
 from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
 
@@ -20,8 +20,8 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
     """
 
     # Token ID映射：将字符串token转换为对应的token ID用于高效处理
-    think_start_token_id: int  # "<think>"对应的token ID
-    think_end_token_id: int    # "</think>"对应的token ID
+    think_start_token_id: Optional[int] = None  # "<think>"对应的token ID
+    think_end_token_id: Optional[int] = None    # "</think>"对应的token ID
 
     # 推理标记的字符串表示
     think_start_token: str = "<think>"   # 推理开始标记
@@ -42,19 +42,12 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
     # 一旦确认推理结束，缓存此状态避免重复计算
     _reasoning_ended: bool = False      # 标记推理是否已经确认结束，用于性能优化
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
-        super().__init__(tokenizer)
+    def __init__(self):
+        super().__init__()
 
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ReasoningParser "
-                "constructor during construction.")
-
-        self.think_start_token_id = self.vocab.get(self.think_start_token)
-        self.think_end_token_id = self.vocab.get(self.think_end_token)
         if self.think_start_token_id is None or self.think_end_token_id is None:
             raise RuntimeError(
-                "DeepSeek V3.1 reasoning parser could not locate think start/end "
+                "DeepSeek V3 reasoning parser could not locate think start/end "
                 "tokens in the tokenizer!")
         
         # Initialize state management
@@ -65,8 +58,6 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
     def is_reasoning_end(self, input_ids: list[int]) -> bool:
         """
         判断推理是否真正结束
-        
-        核心逻辑：只有当</think>后紧跟end_confirmation_token_id(201)时，才确认推理结束
         
         Args:
             input_ids: 当前的token ID序列
@@ -82,15 +73,10 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
         if self._reasoning_ended:
             return True
             
-        if self.think_end_token_id not in input_ids:
-            return False
-        
-        # Find all occurrences of think_end_token_id
-        for token_id in input_ids:
-            if token_id == self.think_end_token_id:
-                # NOTE(winminkong): There should not be a "\n" following "deepseek v3.1 </think>"
-                self._reasoning_ended = True
-                return True
+        if self.think_end_token_id in input_ids:
+            # NOTE(winminkong): There should not be a "\n" following "deepseek v3.1 </think>"
+            self._reasoning_ended = True
+            return True
         
         return False
 

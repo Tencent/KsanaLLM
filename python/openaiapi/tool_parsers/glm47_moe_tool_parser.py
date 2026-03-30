@@ -16,7 +16,7 @@ streaming experience for long content.
 import ast
 import json
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Optional
 
 import regex as re
 from openaiapi.openai_protocol import (ChatCompletionRequest,
@@ -28,8 +28,7 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
 from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 
-from openaiapi.transformers_utils.chat_utils import (AnyTokenizer,
-                                                     make_tool_call_id)
+from openaiapi.transformers_utils.chat_utils import make_tool_call_id
 
 from utilize.logger import get_logger
 logger = get_logger(__name__)
@@ -44,8 +43,14 @@ class Glm47MoeToolParser(ToolParser):
     rather than waiting for the complete </arg_value> tag.
     """
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    tool_call_start_token: str = "<tool_call>"
+    tool_call_end_token: str = "</tool_call>"
+
+    tool_call_start_token_id: Optional[int] = None
+    tool_call_end_token_id: Optional[int] = None
+
+    def __init__(self):
+        super().__init__()
         # Stateful streaming fields
         self.current_tool_name_sent: bool = False
         self.prev_tool_call_arr: list[dict[str, Any]] = []
@@ -53,8 +58,6 @@ class Glm47MoeToolParser(ToolParser):
         self.streamed_args_for_tool: list[str] = []
          
         self.eos_tokens: list[str] = ["<|user|>", "<|endoftext|>", "<|observation|>"]
-        self.tool_call_start_token: str = "<tool_call>"
-        self.tool_call_end_token: str = "</tool_call>"
         self.arg_key_start: str = "<arg_key>"
         self.arg_key_end: str = "</arg_key>"
         self.arg_val_start: str = "<arg_value>"
@@ -64,14 +67,6 @@ class Glm47MoeToolParser(ToolParser):
 
         self.func_call_regex = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
 
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ToolParser "
-                "constructor during construction."
-            )
-
-        self.tool_call_start_token_id = self.vocab.get(self.tool_call_start_token)
-        self.tool_call_end_token_id = self.vocab.get(self.tool_call_end_token)
         self._buffer: str = ""
 
         # Streaming state for incremental tool-call streaming

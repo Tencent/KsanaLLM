@@ -69,10 +69,13 @@ class LLMService:
             try:
                 from openaiapi.reasoning import ReasoningParserManager
                 reasoning_parser_class = ReasoningParserManager.get_reasoning_parser(self.reasoning_parser)
-                reasoning_parser_instance = reasoning_parser_class(self.model.tokenizer)
-                if reasoning_parser_instance is None:
+                if reasoning_parser_class is None:
                     raise ValueError(f"Failed to create reasoning parser instance for: {self.reasoning_parser}")
-                think_end_token_id = reasoning_parser_instance.think_end_token_id
+                think_end_token = getattr(reasoning_parser_class, 'think_end_token', None)
+                if think_end_token is None:
+                    raise ValueError(f"Reasoning parser class '{self.reasoning_parser}' does not have think_end_token")
+                vocab_dict = self.tokenizer.get_vocab()
+                think_end_token_id = vocab_dict.get(think_end_token)
             except (ValueError, AttributeError, TypeError) as e:
                 raise RuntimeError(f"Failed to get think_end_token_id: {e}") from e
         self.model.initialize(think_end_token_id=think_end_token_id)

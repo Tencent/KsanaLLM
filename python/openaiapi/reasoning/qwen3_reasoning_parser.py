@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Ref:
 # https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/reasoning/qwen3_reasoning_parser.py
-from transformers import PreTrainedTokenizerBase
+
+from typing import Optional
 
 from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
 from utilize.logger import get_logger
@@ -23,18 +24,17 @@ class Qwen3ReasoningParser(ReasoningParser):
     output.
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
-        super().__init__(tokenizer)
-        self.think_start_token = "<think>"
-        self.think_end_token = "</think>"
+    # Token ID映射：将字符串token转换为对应的token ID用于高效处理
+    think_start_token_id: Optional[int] = None  # "<think>"对应的token ID
+    think_end_token_id: Optional[int] = None    # "</think>"对应的token ID
 
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ReasoningParser "
-                "constructor during construction.")
+    # 推理标记的字符串表示
+    think_start_token: str = "<think>"   # 推理开始标记
+    think_end_token: str = "</think>"    # 推理结束标记
 
-        self.think_start_token_id = self.vocab.get(self.think_start_token)
-        self.think_end_token_id = self.vocab.get(self.think_end_token)
+    def __init__(self):
+        super().__init__()
+
         if (self.think_start_token_id is None
                 or self.think_end_token_id is None):
             raise RuntimeError(

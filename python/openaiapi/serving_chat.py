@@ -16,7 +16,7 @@ import time
 import json
 import re
 from http import HTTPStatus
-from typing import Callable, Dict, List, Optional, Union, Any, AsyncGenerator, Tuple, Final
+from typing import Dict, List, Optional, Union, Any, AsyncGenerator, Tuple, Final
 from functools import lru_cache
 
 import partial_json_parser
@@ -69,26 +69,36 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         self.chat_template = chat_template
         self.chat_template_content_format = chat_template_content_format
         self.tool_call_id_type = 'random'
-        
+
         self._init_parsers()
 
     def _init_parsers(self) -> None:
-        self.reasoning_parser: Optional[Callable[[AnyTokenizer],
-                                            ReasoningParser]] = None
+        self.reasoning_parser: Optional[type[ReasoningParser]] = None
+        vocab_dict = self.tokenizer.get_vocab()
         if self.config.reasoning_parser is not None:
             try:
                 self.reasoning_parser = (ReasoningParserManager.get_reasoning_parser(self.config.reasoning_parser))
                 assert self.reasoning_parser is not None
+                self.reasoning_parser.think_start_token_id = vocab_dict.get(self.reasoning_parser.think_start_token)
+                self.reasoning_parser.think_end_token_id = vocab_dict.get(self.reasoning_parser.think_end_token)
                 logger.info(f"Reasoning parser '{self.config.reasoning_parser}' initialized successfully")
             except TypeError as e:
                 logger.error(f"Failed to initialize reasoning parser: {e}")
 
-        self.tool_parser: Optional[Callable[[AnyTokenizer], ToolParser]] = None
+        self.tool_parser: Optional[type[ToolParser]] = None
         if self.config.enable_auto_tool_choice:
             try:
                 if(self.config.tool_call_parser == 'kimi_k2'):
                     self.tool_call_id_type = 'kimi_k2'
                 self.tool_parser = ToolParserManager.get_tool_parser(self.config.tool_call_parser)
+                if hasattr(self.tool_parser, 'tool_calls_start_token'):
+                    self.tool_parser.tool_calls_start_token_id = vocab_dict.get(self.tool_parser.tool_calls_start_token)
+                if hasattr(self.tool_parser, 'tool_calls_end_token'):
+                    self.tool_parser.tool_calls_end_token_id = vocab_dict.get(self.tool_parser.tool_calls_end_token)
+                if hasattr(self.tool_parser, 'tool_call_start_token'):
+                    self.tool_parser.tool_call_start_token_id = vocab_dict.get(self.tool_parser.tool_call_start_token)
+                if hasattr(self.tool_parser, 'tool_call_end_token'):
+                    self.tool_parser.tool_call_end_token_id = vocab_dict.get(self.tool_parser.tool_call_end_token)
                 logger.info(f"Tool parser '{self.config.tool_call_parser}' initialized successfully")
             except TypeError as e:
                 logger.error(f"❌ [DEBUG] Failed to initialize tool parser: {e}")
@@ -108,7 +118,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         formatted_messages.append("Assistant:")
         return "\n".join(formatted_messages)
     
-    # Reference: 
+    # Reference:
     # https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/entrypoints/openai/serving_chat.py#L1210
     def _get_enable_thinking_from_request(self, request: ChatCompletionRequest) -> bool:
         """Extracts the think flag from request chat_template_kwargs.
@@ -242,7 +252,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         conversation: Optional[List[Any]] = None,
         prompt_tokens_count: Optional[List[int]] = None,
     ) -> AsyncGenerator[str, None]:
-        
+
         created_time = int(time.time())
         chunk_object_type: Final = "chat.completion.chunk"
         first_iteration = True
@@ -253,7 +263,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         finish_reason_sent = [False] * num_choices
         num_prompt_tokens = 0
         prefix_cache_hit_tokens = 0  # Initialize once for the entire stream
-        
+
         previous_token_lengths = [0] * num_choices
         unchanged_count = [0] * num_choices
 
@@ -294,14 +304,14 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             all_previous_token_ids = None
 
         if self.reasoning_parser:
-            reasoning_parser = self.reasoning_parser(tokenizer)
+            reasoning_parser = self.reasoning_parser()
             reasoning_parser._in_reasoning = (reasoning_parser._in_reasoning or 
                                               self._get_enable_thinking_from_request(request))
 
         if tool_choice_auto and self.tool_parser:
             tool_parsers: list[Optional[ToolParser]] = [
-                self.tool_parser(tokenizer)
-            ] * num_choices
+                self.tool_parser() for _ in range(num_choices)
+            ]
         else:
             tool_parsers = [None] * num_choices
 
@@ -690,7 +700,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                                     "completion_tokens": completion_tokens,
                                     "total_tokens": num_prompt_tokens + completion_tokens
                                 }
-                            
+
                             # send finish_reason
                             chunk = await self._generate_stream_chunk(
                                 request_id, model_name, tokenizer,
@@ -835,7 +845,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 max_new_tokens = max_new_tokens
                 ksana_request["sampling_config"]["max_new_tokens"] = max_new_tokens if max_new_tokens > 0 else 0
                 if self.reasoning_parser:
-                    enable_thinking = (self.reasoning_parser(tokenizer)._in_reasoning or
+                    enable_thinking = (self.reasoning_parser()._in_reasoning or
                                        self._get_enable_thinking_from_request(request))
                     ksana_request["sampling_config"]["enable_thinking"] = enable_thinking
                     logger.debug("ksana_request enable_thinking: %s",
@@ -893,12 +903,12 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     ]
                     if failed_indices:
                         logger.warning(f"Outputs failed at indices: {failed_indices}")
-                    
+
                     # 处理有效输出
                     for idx, output in valid_outputs:
                         async for item in output:
                             yield (idx, item)
-                    
+
                     yield None
 
                 async for chunk in self._chat_completion_stream_generator(
@@ -906,7 +916,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                     request_logprobs, request, conversation, prompt_tokens_per_request
                 ):
                     yield chunk
-            
+
             return stream_generator()
         else:
             return await self._chat_completion_full_generator(
@@ -943,7 +953,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
         total_completion_tokens = 0
         role = self.get_chat_request_role(request) if request else "assistant"
         cached_tokens_list = [0] * len(all_outputs)
-        
+
         request_logprobs = getattr(request, 'logprobs', False) if request else False
         top_logprobs = getattr(request, 'top_logprobs', 0) if request_logprobs else 0
         try:
@@ -1008,7 +1018,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
 
                 if self.reasoning_parser is not None:
                     try:
-                        reasoning_parser = self.reasoning_parser(tokenizer)
+                        reasoning_parser = self.reasoning_parser()
                         reasoning_parser._in_reasoning = (reasoning_parser._in_reasoning or 
                                                           self._get_enable_thinking_from_request(request))
                     except RuntimeError as e:
@@ -1096,7 +1106,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                      and self.config.enable_auto_tool_choice and self.tool_parser:
                     # auto tool choice enabled
                     try:
-                        tool_parser = self.tool_parser(tokenizer)
+                        tool_parser = self.tool_parser()
                     except RuntimeError as e:
                         logger.error(f"Tool parser failed: {e}")
                         message = ChatMessage(
@@ -1190,7 +1200,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                 usage.prompt_tokens_details = PromptTokenUsageInfo(
                     cached_tokens=total_cached_tokens
                 )
-            
+
             response = ChatCompletionResponse(
                 id=request_id,
                 object="chat.completion",

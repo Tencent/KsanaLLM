@@ -6,7 +6,7 @@ import json
 from collections.abc import Sequence
 from random import choices
 from string import ascii_letters, digits
-from typing import Union
+from typing import Optional, Union
 
 import partial_json_parser
 import regex as re
@@ -22,7 +22,6 @@ from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 from openaiapi.tool_parsers.utils import (
     extract_intermediate_diff)
-from openaiapi.transformers_utils.chat_utils import AnyTokenizer, MistralTokenizer
 
 from utilize.logger import get_logger
 
@@ -55,12 +54,12 @@ class MistralToolParser(ToolParser):
     Used when --enable-auto-tool-choice --tool-call-parser mistral are all set
     """
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    tool_call_start_token: str = "[TOOL_CALLS]"
 
-        if not isinstance(self.model_tokenizer, MistralTokenizer):
-            logger.info("Non-Mistral tokenizer detected when using a Mistral "
-                        "model...")
+    tool_call_start_token_id: Optional[int] = None
+
+    def __init__(self):
+        super().__init__()
 
         # initialize properties used for state when parsing tool calls in
         # streaming mode
@@ -69,19 +68,16 @@ class MistralToolParser(ToolParser):
         self.current_tool_name_sent: bool = False
         self.streamed_args_for_tool: list[str] = [
         ]  # map what has been streamed for each tool so far to a list
-        self.bot_token = "[TOOL_CALLS]"
-        self.bot_token_id = self.vocab.get(self.bot_token)
+
         self.tool_call_regex = re.compile(r"\[{.*}\]", re.DOTALL)
-        if self.bot_token_id is None:
+        if self.tool_call_start_token_id is None:
             raise RuntimeError(
                 "Mistral Tool Parser could not locate the tool call token in "
                 "the tokenizer!")
 
     def adjust_request(
             self, request: ChatCompletionRequest) -> ChatCompletionRequest:
-        if not isinstance(
-                self.model_tokenizer, MistralTokenizer
-        ) and request.tools and request.tool_choice != 'none':
+        if request.tools and request.tool_choice != 'none':
             # Do not skip special tokens when using chat template
             # with Mistral parser as TOOL_CALL token is needed
             # for tool detection.
@@ -102,13 +98,13 @@ class MistralToolParser(ToolParser):
         """
 
         # case -- if a tool call token is not present, return a text response
-        if self.bot_token not in model_output:
+        if self.tool_call_start_token not in model_output:
             return ExtractedToolCallInformation(tools_called=False,
                                                 tool_calls=[],
                                                 content=model_output)
 
         # first remove the BOT token
-        tool_content = model_output.replace(self.bot_token, "").strip()
+        tool_content = model_output.replace(self.tool_call_start_token, "").strip()
 
         try:
 
@@ -137,7 +133,7 @@ class MistralToolParser(ToolParser):
             ]
 
             # get any content before  the tool call
-            content = model_output.split(self.bot_token)[0]
+            content = model_output.split(self.tool_call_start_token)[0]
             return ExtractedToolCallInformation(
                 tools_called=True,
                 tool_calls=tool_calls,
@@ -163,7 +159,7 @@ class MistralToolParser(ToolParser):
 
         # if the tool call token is not in the tokens generated so far, append
         # output to contents since it's not a tool
-        if self.bot_token not in current_text:
+        if self.tool_call_start_token not in current_text:
             return DeltaMessage(content=delta_text)
 
         # if the tool call token ID IS in the tokens generated so far, that
@@ -171,7 +167,7 @@ class MistralToolParser(ToolParser):
 
         # handle if we detected the BOT token which means the start of tool
         # calling
-        if (self.bot_token_id in delta_token_ids
+        if (self.tool_call_start_token_id in delta_token_ids
                 and len(delta_token_ids) == 1):
             # if it's the only token, return None, so we don't send a chat
             # completion any don't send a control token
@@ -188,7 +184,7 @@ class MistralToolParser(ToolParser):
             # replace BOT token with empty string, and convert single quotes
             # to double to allow parsing as JSON since mistral uses single
             # quotes instead of double for tool calls
-            parsable_arr = current_text.split(self.bot_token)[-1]
+            parsable_arr = current_text.split(self.tool_call_start_token)[-1]
 
             # tool calls are generated in an array, so do partial JSON
             # parsing on the entire array

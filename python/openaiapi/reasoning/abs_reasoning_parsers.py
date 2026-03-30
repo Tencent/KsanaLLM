@@ -7,13 +7,11 @@ from __future__ import annotations
 import os
 from abc import abstractmethod
 from collections.abc import Sequence
-from functools import cached_property
 from typing import Callable, Optional, Union
 
 from openaiapi.openai_protocol import DeltaMessage
-from openaiapi.transformers_utils.chat_utils import AnyTokenizer
-from utilize.utils import import_from_path, is_list_of
 
+from utilize.utils import import_from_path, is_list_of
 from utilize.logger import get_logger
 
 logger = get_logger(__name__)
@@ -27,20 +25,13 @@ class ReasoningParser:
     It is used to extract reasoning content from the model output.
     """
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        self.model_tokenizer = tokenizer
+    def __init__(self):
         self.think_start_token = "<think>"
         self.think_end_token = "</think>"
         self._buffer = ""
         self.stripped_think_start = False
         self._in_reasoning = False
         self.stream_reasoning = True
-
-    @cached_property
-    def vocab(self) -> dict[str, int]:
-        # NOTE: Only PreTrainedTokenizerFast is guaranteed to have .vocab
-        # whereas all tokenizers have .get_vocab()
-        return self.model_tokenizer.get_vocab()
 
     @abstractmethod
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:

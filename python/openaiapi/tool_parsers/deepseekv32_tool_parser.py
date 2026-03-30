@@ -14,8 +14,7 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
 from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 
-from openaiapi.transformers_utils.chat_utils import (AnyTokenizer,
-                                                     make_tool_call_id)
+from openaiapi.transformers_utils.chat_utils import make_tool_call_id
 
 from utilize.logger import get_logger
 
@@ -75,8 +74,8 @@ class DeepSeekV32ToolParser(ToolParser):
     Reference: DeepSeek V3.2 format specification
     """
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    def __init__(self):
+        super().__init__()
         self.eos_token = "<｜end▁of▁sentence｜>"
         self.bot_token = "<｜DSML｜function_calls>"
         self.eot_token = "</｜DSML｜function_calls>"

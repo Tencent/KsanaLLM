@@ -4,7 +4,7 @@
 # https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/entrypoints/openai/tool_parsers/hermes_tool_parser.py
 import json
 from collections.abc import Sequence
-from typing import Union
+from typing import Optional, Union
 
 import partial_json_parser
 import regex as re
@@ -18,8 +18,7 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
 from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 from utilize.logger import get_logger
-from openaiapi.transformers_utils.chat_utils  import (AnyTokenizer, MistralTokenizer,
-                                                      make_tool_call_id)
+from openaiapi.transformers_utils.chat_utils  import make_tool_call_id
 
 logger = get_logger(__name__)
 
@@ -27,13 +26,14 @@ logger = get_logger(__name__)
 @ToolParserManager.register_module("hermes")
 class Hermes2ProToolParser(ToolParser):
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    tool_call_start_token: str = "<tool_call>"
+    tool_call_end_token: str = "</tool_call>"
 
-        if isinstance(self.model_tokenizer, MistralTokenizer): 
-            logger.error(
-                "Detected Mistral tokenizer when using a Hermes model")
-            self.model_tokenizer = self.model_tokenizer.tokenizer
+    tool_call_start_token_id: Optional[int] = None
+    tool_call_end_token_id: Optional[int] = None
+
+    def __init__(self):
+        super().__init__()
 
         self.current_tool_name_sent: bool = False
         self.prev_tool_call_arr: list[dict] = []
@@ -41,21 +41,11 @@ class Hermes2ProToolParser(ToolParser):
         self.streamed_args_for_tool: list[str] = [
         ]  # map what has been streamed for each tool so far to a list
 
-        self.tool_call_start_token: str = "<tool_call>"
-        self.tool_call_end_token: str = "</tool_call>"
-
         self.tool_call_regex = re.compile(
             r"<tool_call>(.*?)</tool_call>|<tool_call>(.*)", re.DOTALL)
         self.scratch_pad_regex = re.compile(
             r"<scratch_pad>(.*?)</scratch_pad>", re.DOTALL)
 
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ToolParser "
-                "constructor during construction.")
-        self.tool_call_start_token_id = self.vocab.get(
-            self.tool_call_start_token)
-        self.tool_call_end_token_id = self.vocab.get(self.tool_call_end_token)
         if (self.tool_call_start_token_id is None
                 or self.tool_call_end_token_id is None):
             raise RuntimeError(

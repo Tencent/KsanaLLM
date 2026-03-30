@@ -5,13 +5,11 @@
 import json
 from collections.abc import Sequence
 from json import JSONDecoder
-from typing import Union
+from typing import Optional, Union
 
 import partial_json_parser
 import regex as re
 from partial_json_parser.core.options import Allow
-from transformers import PreTrainedTokenizerBase
-
 from openaiapi.openai_protocol import (ChatCompletionRequest,
                                               DeltaFunctionCall, DeltaMessage,
                                               DeltaToolCall,
@@ -40,8 +38,12 @@ class Llama3JsonToolParser(ToolParser):
     are all set
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
-        super().__init__(tokenizer)
+    tool_call_start_token: str = "<|python_tag|>"
+
+    tool_call_start_token_id: Optional[int] = None
+
+    def __init__(self):
+        super().__init__()
 
         # initialize properties used for state when parsing tool calls in
         # streaming mode
@@ -50,9 +52,13 @@ class Llama3JsonToolParser(ToolParser):
         self.current_tool_name_sent: bool = False
         self.streamed_args_for_tool: list[str] = [
         ]  # map what has been streamed for each tool so far to a list
-        self.bot_token = "<|python_tag|>"
-        self.bot_token_id = tokenizer.encode(self.bot_token,
-                                             add_special_tokens=False)[0]
+        # TODO(winminkong): check llama model tool_call_start_token_id is correct
+        # self.tool_call_start_token_id = tokenizer.encode(self.tool_call_start_token,
+        #                                      add_special_tokens=False)[0]
+        if self.tool_call_start_token_id is None:
+            raise RuntimeError(
+                "Llama Tool Parser could not locate the tool call start token"
+                " in the tokenizer vocabulary.")
         self.tool_call_regex = re.compile(r"\[{.*?}\]", re.DOTALL)
 
     def extract_tool_calls(
@@ -62,7 +68,7 @@ class Llama3JsonToolParser(ToolParser):
         Extract the tool calls from a complete model response.
         """
         # case -- if a tool call token is not present, return a text response
-        if not (model_output.startswith(self.bot_token)
+        if not (model_output.startswith(self.tool_call_start_token)
                 or model_output.startswith('{')):
             return ExtractedToolCallInformation(tools_called=False,
                                                 tool_calls=[],
@@ -76,8 +82,8 @@ class Llama3JsonToolParser(ToolParser):
 
             # depending on the prompt format the Llama model may or may not
             # prefix the output with the <|python_tag|> token
-            start_idx = len(self.bot_token) if model_output.startswith(
-                self.bot_token) else 0
+            start_idx = len(self.tool_call_start_token) if model_output.startswith(
+                self.tool_call_start_token) else 0
             while start_idx < len(model_output):
                 (obj, end_idx) = dec.raw_decode(model_output[start_idx:])
                 start_idx += end_idx + len('; ')
@@ -120,7 +126,7 @@ class Llama3JsonToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> Union[DeltaMessage, None]:
 
-        if not (current_text.startswith(self.bot_token)
+        if not (current_text.startswith(self.tool_call_start_token)
                 or current_text.startswith('{')):
             return DeltaMessage(content=delta_text)
 
@@ -136,8 +142,8 @@ class Llama3JsonToolParser(ToolParser):
             try:
                 # depending on the prompt format the Llama model may or may not
                 # prefix the output with the <|python_tag|> token
-                start_idx = len(self.bot_token) if current_text.startswith(
-                    self.bot_token) else 0
+                start_idx = len(self.tool_call_start_token) if current_text.startswith(
+                    self.tool_call_start_token) else 0
                 while start_idx < len(current_text):
                     (obj,
                      end_idx) = partial_json_loads(current_text[start_idx:],

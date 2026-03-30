@@ -18,7 +18,7 @@ from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
 from openaiapi.tool_parsers.utils import (
     extract_intermediate_diff)
-from openaiapi.transformers_utils.chat_utils import AnyTokenizer, make_tool_call_id
+from openaiapi.transformers_utils.chat_utils import make_tool_call_id
 
 from utilize.logger import get_logger
 
@@ -28,8 +28,8 @@ logger = get_logger(__name__)
 @ToolParserManager.register_module(["internlm"])
 class Internlm2ToolParser(ToolParser):
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    def __init__(self):
+        super().__init__()
         self.position = 0
 
     def adjust_request(

@@ -6,7 +6,6 @@
 import os
 from json import JSONDecodeError
 from collections.abc import Sequence
-from functools import cached_property
 from typing import Callable, Optional, Union, Dict, List
 
 import orjson
@@ -15,9 +14,8 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
                                        DeltaMessage,
                                        ChatCompletionToolsParam,
                                        ExtractedToolCallInformation)
-from openaiapi.transformers_utils.chat_utils import AnyTokenizer
-from utilize.utils import import_from_path, is_list_of
 
+from utilize.utils import import_from_path, is_list_of
 from utilize.logger import get_logger
 
 logger = get_logger(__name__)
@@ -30,7 +28,7 @@ class ToolParser:
     derived classes.
     """
 
-    def __init__(self, tokenizer: AnyTokenizer):
+    def __init__(self):
         self.prev_tool_call_arr: list[dict] = []
         # the index of the tool call that is currently being parsed
         self.current_tool_id: int = -1
@@ -39,14 +37,6 @@ class ToolParser:
 
         self.temp_text: str = ""
         self.temp_tokens: Sequence[int] = []
-
-        self.model_tokenizer = tokenizer
-
-    @cached_property
-    def vocab(self) -> dict[str, int]:
-        # NOTE: Only PreTrainedTokenizerFast is guaranteed to have .vocab
-        # whereas all tokenizers have .get_vocab()
-        return self.model_tokenizer.get_vocab()
 
     def adjust_request(
             self, request: ChatCompletionRequest) -> ChatCompletionRequest:

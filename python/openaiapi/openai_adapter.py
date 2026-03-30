@@ -14,7 +14,7 @@ import asyncio
 from collections.abc import Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
 from http import HTTPStatus
-from typing import Callable, Dict, Optional, Union, Any, TypedDict, Annotated
+from typing import Dict, Optional, Union, Any, TypedDict, Annotated
 from enum import Enum
 from dataclasses import dataclass
 from fastapi import Request
@@ -26,6 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from openaiapi.request_converter import RequestConverter
 from openaiapi.encoding_dsv32 import encode_messages
+from openaiapi.tool_parsers import ToolParser
 
 from openaiapi.openai_protocol import (
     ErrorResponse, UsageInfo, 
@@ -655,7 +656,7 @@ class KsanaOpenAIServing:
         tool_dicts: Optional[list[dict[str, Any]]] = None,
         documents: Optional[list[dict[str, str]]] = None,
         chat_template_kwargs: Optional[dict[str, Any]] = None,
-        tool_parser: Optional[Callable[[AnyTokenizer], Any]] = None,
+        tool_parser: Optional[type[ToolParser]] = None,
         truncate_prompt_tokens: Optional[Annotated[int, Field(ge=1)]] = None,
         add_special_tokens: bool = False,
     ) -> tuple[list[ConversationMessage], Sequence[RequestPrompt], list[Any]]:
@@ -750,7 +751,7 @@ class KsanaOpenAIServing:
                 raise NotImplementedError(msg)
             
             if callable(tool_parser):
-                tool_parser_instance = tool_parser(tokenizer)
+                tool_parser_instance = tool_parser()
             else:
                 tool_parser_instance = tool_parser
             

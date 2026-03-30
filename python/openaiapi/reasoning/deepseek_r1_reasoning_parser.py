@@ -6,8 +6,6 @@
 
 from typing import Optional
 
-from transformers import PreTrainedTokenizerBase
-
 from openaiapi.reasoning import ReasoningParser, ReasoningParserManager
 
 from utilize.logger import get_logger
@@ -25,12 +23,12 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
     """
 
     # Token ID映射：将字符串token转换为对应的token ID用于高效处理
-    think_start_token_id: int  # "<think>"对应的token ID
-    think_end_token_id: int    # "</think>"对应的token ID
+    think_start_token_id: Optional[int] = None  # "<think>"对应的token ID
+    think_end_token_id: Optional[int] = None    # "</think>"对应的token ID
 
     # 推理标记的字符串表示
-    start_token: str = "<think>"   # 推理开始标记
-    end_token: str = "</think>"    # 推理结束标记
+    think_start_token: str = "<think>"   # 推理开始标记
+    think_end_token: str = "</think>"    # 推理结束标记
     
     # 特殊结束确认机制：
     # 因为模型在推理过程中可能会生成"</think>"作为推理内容的一部分，
@@ -47,21 +45,14 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
     # 一旦确认推理结束，缓存此状态避免重复计算
     _reasoning_ended: bool = False      # 标记推理是否已经确认结束，用于性能优化
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
-        super().__init__(tokenizer)
+    def __init__(self):
+        super().__init__()
 
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ReasoningParser "
-                "constructor during construction.")
-
-        self.think_start_token_id = self.vocab.get(self.start_token)
-        self.think_end_token_id = self.vocab.get(self.end_token)
         if self.think_start_token_id is None or self.think_end_token_id is None:
             raise RuntimeError(
                 "DeepSeek R1 reasoning parser could not locate think start/end "
                 "tokens in the tokenizer!")
-        
+
         # Initialize state management
         self._awaiting_end_confirmation = False
         self._pending_reasoning_content = ""
@@ -88,15 +79,10 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
         if self._reasoning_ended:
             return True
             
-        if self.think_end_token_id not in input_ids:
-            return False
-        
-        # Find all occurrences of think_end_token_id
-        for token_id in input_ids:
-            if token_id == self.think_end_token_id:
-                # Cache the result to avoid future expensive computations
-                self._reasoning_ended = True
-                return True
+        if self.think_end_token_id in input_ids:
+            # Cache the result to avoid future expensive computations
+            self._reasoning_ended = True
+            return True
         
         return False
 
@@ -134,11 +120,11 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
         """
         # Check if both start and end tokens are absent and response_format is not None
         # In this case, treat the entire output as content
-        start_token_with_newline = self.start_token + "\n"
-        end_token_with_newline = self.end_token + "\n"
+        start_token_with_newline = self.think_start_token + "\n"
+        end_token_with_newline = self.think_end_token + "\n"
         # TODO(winminkong): Remove this check.
-        if (self.start_token not in model_output and \
-                self.end_token not in model_output):
+        if (self.think_start_token not in model_output and \
+                self.think_end_token not in model_output):
             return None, model_output
 
         # Check if the start token with newline is present, prioritize it
@@ -147,7 +133,7 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
             model_output_parts = model_output.partition(start_token_with_newline)
             model_output = model_output_parts[2] if model_output_parts[1] else model_output_parts[0]
         else:
-            model_output_parts = model_output.partition(self.start_token)
+            model_output_parts = model_output.partition(self.think_start_token)
             model_output = model_output_parts[2] if model_output_parts[1] else model_output_parts[0]
 
         # DeepSeek R1 doesn't generate <think> now.
@@ -159,8 +145,8 @@ class DeepSeekR1ReasoningParser(ReasoningParser):
             reasoning_content, _, content = model_output.partition(end_token_with_newline)
             final_content = content or None
             return reasoning_content, final_content
-        elif self.end_token in model_output:
-            reasoning_content, _, content = model_output.partition(self.end_token)
+        elif self.think_end_token in model_output:
+            reasoning_content, _, content = model_output.partition(self.think_end_token)
             final_content = content or None
             return reasoning_content, final_content
         else:

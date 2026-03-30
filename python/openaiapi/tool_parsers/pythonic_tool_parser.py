@@ -8,8 +8,6 @@ from collections.abc import Sequence
 from typing import Any, Union
 
 import regex as re
-from transformers import PreTrainedTokenizerBase
-
 from openaiapi.openai_protocol import (ChatCompletionRequest,
                                               DeltaFunctionCall, DeltaMessage,
                                               DeltaToolCall,
@@ -45,8 +43,8 @@ class PythonicToolParser(ToolParser):
         r"([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s*)?\)\s*)+\]",
         re.DOTALL)
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
-        super().__init__(tokenizer)
+    def __init__(self):
+        super().__init__()
 
     # Rename for readability. This is NOT a tool id.
     @property

@@ -4,7 +4,7 @@
 # Ref: https://github.com/vllm-project/vllm/blob/v0.11.1rc0/vllm/entrypoints/openai/tool_parsers/kimi_k2_tool_parser.py
 
 from collections.abc import Sequence
-from typing import Union
+from typing import Optional, Union
 
 import regex as re
 
@@ -15,8 +15,8 @@ from openaiapi.openai_protocol import (ChatCompletionRequest,
                                         FunctionCall, ToolCall)
 from openaiapi.tool_parsers.abstract_tool_parser import (
     ToolParser, ToolParserManager)
+
 from utilize.logger import get_logger
-from openaiapi.transformers_utils.chat_utils import AnyTokenizer
 
 logger = get_logger(__name__)
 
@@ -24,19 +24,24 @@ logger = get_logger(__name__)
 @ToolParserManager.register_module(["kimi_k2"])
 class KimiK2ToolParser(ToolParser):
 
-    def __init__(self, tokenizer: AnyTokenizer):
-        super().__init__(tokenizer)
+    tool_calls_start_token: str = "<|tool_calls_section_begin|>"
+    tool_calls_end_token: str = "<|tool_calls_section_end|>"
+
+    tool_call_start_token: str = "<|tool_call_begin|>"
+    tool_call_end_token: str = "<|tool_call_end|>"
+
+    tool_calls_start_token_id: Optional[int] = None
+    tool_calls_end_token_id: Optional[int] = None
+    tool_call_start_token_id: Optional[int] = None
+    tool_call_end_token_id: Optional[int] = None
+
+    def __init__(self):
+        super().__init__()
         self.current_tool_name_sent: bool = False
         self.prev_tool_call_arr: list[dict] = []
         self.current_tool_id: int = -1
         self.streamed_args_for_tool: list[str] = (
             [])  # map what has been streamed for each tool so far to a list
-
-        self.tool_calls_start_token: str = "<|tool_calls_section_begin|>"
-        self.tool_calls_end_token: str = "<|tool_calls_section_end|>"
-
-        self.tool_call_start_token: str = "<|tool_call_begin|>"
-        self.tool_call_end_token: str = "<|tool_call_end|>"
 
         self.tool_call_end_start_tokens: str = "<|tool_call_end|><|tool_call_begin|>"
 
@@ -51,19 +56,6 @@ class KimiK2ToolParser(ToolParser):
 
         self.stream_tool_call_name_regex = re.compile(
             r"(?P<tool_call_id>.+:\d+)\s*")
-
-        if not self.model_tokenizer:
-            raise ValueError(
-                "The model tokenizer must be passed to the ToolParser "
-                "constructor during construction.")
-        self.tool_calls_start_token_id = self.vocab.get(
-            self.tool_calls_start_token)
-        self.tool_calls_end_token_id = self.vocab.get(
-            self.tool_calls_end_token)
-
-        self.tool_call_start_token_id = self.vocab.get(
-            self.tool_call_start_token)
-        self.tool_call_end_token_id = self.vocab.get(self.tool_call_end_token)
 
         if (self.tool_calls_start_token_id is None
                 or self.tool_calls_end_token_id is None):

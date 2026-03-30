@@ -391,14 +391,14 @@ def resolve_hf_chat_template(
                 processor.chat_template is not None:
                 return processor.chat_template
         except (ImportError, AttributeError, ValueError):
-            logger.debug("Failed to load AutoProcessor chat template for %s",
+            logger.warning("Failed to load AutoProcessor chat template for %s",
                         tokenizer.name_or_path, exc_info=True)
 
     # 3rd priority: AutoTokenizer chat template
     try:
         return tokenizer.get_chat_template(chat_template, tools=tools)
     except (AttributeError, ValueError, TypeError):
-        logger.debug("Failed to load AutoTokenizer chat template for %s",
+        logger.warning("Failed to load AutoTokenizer chat template for %s",
                      tokenizer.name_or_path, exc_info=True)
 
     return None
@@ -412,6 +412,8 @@ def _resolve_chat_template_content_format(
     *,
     trust_remote_code: bool,
 ) -> _ChatTemplateContentFormat:
+    if given_format is None:
+        return None
     if isinstance(tokenizer, (PreTrainedTokenizer, PreTrainedTokenizerFast)):
         hf_chat_template = resolve_hf_chat_template(
             tokenizer,
