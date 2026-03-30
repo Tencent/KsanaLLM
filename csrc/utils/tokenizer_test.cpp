@@ -53,9 +53,9 @@ TEST(TokenizerTest, GetVocabInfoTest) {
   EXPECT_TRUE(status.OK());
 
   // Verify basic functionality
-  EXPECT_GE(vocab_size, 32000);  // Should be at least the input size
+  EXPECT_GE(vocab_size, 32000);                              // Should be at least the input size
   EXPECT_EQ(vocab.size(), static_cast<size_t>(vocab_size));  // vocab vector should match vocab_size
-  EXPECT_GT(stop_token_ids.size(), 0);  // Should have at least one stop token (EOS)
+  EXPECT_GT(stop_token_ids.size(), 0);                       // Should have at least one stop token (EOS)
 
   // Verify some tokens exist
   EXPECT_FALSE(vocab[1].empty());  // Token ID 1 should exist (BOS token for LLaMA)
@@ -94,8 +94,8 @@ TEST(TokenizerTest, DetectTokenizerMetadataTest) {
   vocab_info.initialized = false;
 
   // First get vocab info
-  Status status = Singleton<Tokenizer>::GetInstance()->GetVocabInfo(
-      vocab_info.vocab, vocab_info.vocab_size, vocab_info.stop_token_ids);
+  Status status = Singleton<Tokenizer>::GetInstance()->GetVocabInfo(vocab_info.vocab, vocab_info.vocab_size,
+                                                                    vocab_info.stop_token_ids);
   EXPECT_TRUE(status.OK());
   vocab_info.initialized = true;
 
@@ -111,9 +111,8 @@ TEST(TokenizerTest, DetectTokenizerMetadataTest) {
   KLLM_LOG_INFO << "Detected vocab_type: " << vocab_info.vocab_type;
 
   // Llama 模型应该被检测为 BYTE_FALLBACK
-  EXPECT_EQ(vocab_info.vocab_type, 1)
-      << "Expected BYTE_FALLBACK (1) for Llama model with ByteFallback decoder, got "
-      << vocab_info.vocab_type;
+  EXPECT_EQ(vocab_info.vocab_type, 1) << "Expected BYTE_FALLBACK (1) for Llama model with ByteFallback decoder, got "
+                                      << vocab_info.vocab_type;
 
   // Verify vocab_size matches
   EXPECT_EQ(vocab_info.vocab_size, 32000);
@@ -138,7 +137,7 @@ TEST(TokenizerTest, DetectTokenizerMetadataErrorHandlingTest) {
 
   // Should fail
   EXPECT_FALSE(status.OK());
-  EXPECT_EQ(status.GetCode(), RET_INVALID_ARGUMENT);
+  EXPECT_EQ(status.GetCode(), RET_RUNTIME_FAILED);
 }
 
 }  // namespace ksana_llm

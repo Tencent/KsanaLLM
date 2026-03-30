@@ -4,6 +4,7 @@
 #include "utils/tokenizer.h"
 
 #include <xgrammar/xgrammar.h>
+#include <algorithm>
 
 #include "configure/environment.h"
 #include "nlohmann/json.hpp"
@@ -132,7 +133,51 @@ Status Tokenizer::DetectTokenizerMetadata(VocabInfo& vocab_info) {
       KLLM_LOG_INFO << "Detected tokenizer type: " << vocab_info.vocab_type
                     << ", add_prefix_space: " << vocab_info.add_prefix_space;
     } else {
-      KLLM_LOG_INFO << "Not a PreTrainedTokenizerFast, using default tokenizer type: RAW";
+      // Non-fast tokenizer: detect vocab type from Python object attributes.
+      //
+      // BYTE_LEVEL(2): has byte_encoder attr (GPT-2 style bytes_to_unicode mapping)
+      //   e.g. TikTokenTokenizer (Kimi K2), GPT2Tokenizer
+      //
+      // BYTE_FALLBACK(1): has sp_model attr + vocab contains "<0x0A>" (byte fallback tokens)
+      //   e.g. LlamaTokenizer, QwenTokenizer (old)
+      //   Note: some sp_model tokenizers (e.g. ChatGLM3) don't use byte fallback → RAW
+      //
+      // RAW(0): everything else
+      if (py::hasattr(tokenizer_, "byte_encoder")) {
+        vocab_info.vocab_type = static_cast<int>(xgrammar::VocabType::BYTE_LEVEL);
+        KLLM_LOG_INFO << "Detected byte_encoder attribute, vocab_type=BYTE_LEVEL";
+      } else {
+        // Check SentencePiece: tokenizer.sp_model / tokenizer.tokenizer.sp_model
+        bool has_sp_model = py::hasattr(tokenizer_, "sp_model");
+        if (!has_sp_model && py::hasattr(tokenizer_, "tokenizer")) {
+          has_sp_model = py::hasattr(tokenizer_.attr("tokenizer"), "sp_model");
+        }
+
+        if (has_sp_model) {
+          // Confirm byte fallback by checking if "<0x0A>" exists in the already-extracted vocab.
+          // This avoids a redundant get_vocab() Python call (vocab_info.vocab was filled by GetVocabInfo).
+          bool has_byte_fallback =
+              std::find(vocab_info.vocab.begin(), vocab_info.vocab.end(), "<0x0A>") != vocab_info.vocab.end();
+          if (has_byte_fallback) {
+            vocab_info.vocab_type = static_cast<int>(xgrammar::VocabType::BYTE_FALLBACK);
+            // Detect add_prefix_space from tokenizer attribute; default to true for
+            // compatibility with LLaMA/Mistral (matching XGrammar Python behavior).
+            vocab_info.add_prefix_space = true;
+            if (py::hasattr(tokenizer_, "add_prefix_space")) {
+              py::object aps = tokenizer_.attr("add_prefix_space");
+              if (!aps.is_none()) {
+                vocab_info.add_prefix_space = aps.cast<bool>();
+              }
+            }
+            KLLM_LOG_INFO << "Detected sp_model + <0x0A> in vocab, vocab_type=BYTE_FALLBACK"
+                          << ", add_prefix_space=" << vocab_info.add_prefix_space;
+          } else {
+            KLLM_LOG_INFO << "Detected sp_model but no byte fallback tokens, vocab_type=RAW(0)";
+          }
+        } else {
+          KLLM_LOG_INFO << "No byte_encoder or sp_model found, vocab_type=RAW(0)";
+        }
+      }
     }
 
     return Status();
