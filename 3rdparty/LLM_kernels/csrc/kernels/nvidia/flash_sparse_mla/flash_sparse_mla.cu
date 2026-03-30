@@ -308,14 +308,17 @@ void InvokeFlashSparseMlaWithKVCache(void* q_ptr, CACHE_T* kcache_ptr, int* indi
     llm_kernels::nvidia::run_flash_splitkv_mla_fp8_sparse_kernel<ModelType::V32, NUM_HEADS>(params)
     // Supported num_heads must be instantiated under kernels/instantiations
     switch (params.h_q) {
-      case 16:  // TP8
+      case 8:  // GLM-5 TP8
+        LAUNCH_KERNEL_BY_NUM_HEADS(8);
+        break;
+      case 16:  // DSV-32 TP8
         LAUNCH_KERNEL_BY_NUM_HEADS(16);
         break;
-      case 128:  // DP8
-        LAUNCH_KERNEL_BY_NUM_HEADS(128);
-        break;
-      case 64:
+      case 64:  // GLM-5 DP8
         LAUNCH_KERNEL_BY_NUM_HEADS(64);
+        break;
+      case 128:  // DSV-32 DP8
+        LAUNCH_KERNEL_BY_NUM_HEADS(128);
         break;
       case 32:
         LAUNCH_KERNEL_BY_NUM_HEADS(32);
