@@ -8,8 +8,8 @@ set(LOGURU_INSTALL_DIR ${THIRD_PARTY_PATH}/install/loguru)
 
 FetchContent_Declare(
     loguru
-    GIT_REPOSITORY https://github.com/whitelok/loguru.git
-    GIT_TAG f63653183f69c5b8987a4415773ca64d9f3fc2f4
+    GIT_REPOSITORY https://github.com/emilk/loguru.git
+    GIT_TAG v2.1.0
     SOURCE_DIR ${LOGURU_INSTALL_DIR}
 )
 
