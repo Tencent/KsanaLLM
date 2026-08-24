@@ -10,6 +10,7 @@ FetchContent_Declare(
     loguru
     GIT_REPOSITORY https://github.com/emilk/loguru.git
     GIT_TAG v2.1.0
+    GIT_SHALLOW TRUE
     SOURCE_DIR ${LOGURU_INSTALL_DIR}
 )
 
