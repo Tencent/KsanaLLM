@@ -41,7 +41,7 @@ KdaShape BuildShape(const KdaAttentionInputs& inputs, size_t num_sequences, uint
   shape.token_head_dim = static_cast<int>(num_heads * head_dim);
   shape.qkv_dim = 3 * shape.token_head_dim;
   shape.max_seq_len = max_seq_len;
-  shape.num_conv_state_slots = static_cast<int>(inputs.conv_state->shape[0]);
+  shape.num_conv_state_slots = inputs.num_cache_lines;
   shape.conv_state_slot_stride = inputs.conv_state_slot_stride;
   shape.ssm_state_slot_stride = inputs.ssm_state_slot_stride;
   return shape;
@@ -59,7 +59,7 @@ KdaQkvViews RunPrefillConv(const KdaPrefillInputs& inputs, const KdaShape& shape
   const KdaAttentionInputs& common = inputs.common;
   const __nv_bfloat16* qkv = common.qkv->GetPtr<__nv_bfloat16>();
   const float* weight = common.conv_weight->GetPtr<float>();
-  __nv_bfloat16* conv_state = common.conv_state->GetPtr<__nv_bfloat16>();
+  __nv_bfloat16* conv_state = static_cast<__nv_bfloat16*>(common.conv_state);
   for (int component = 0; component < 3; ++component) {
     KdaCausalConv1dParams conv;
     conv.x = qkv + component * shape.token_head_dim;
@@ -90,7 +90,7 @@ void RunDecodeConv(const KdaAttentionInputs& inputs, const KdaShape& shape, __nv
   conv.mode = KdaForwardMode::kDecode;
   conv.x = inputs.qkv->GetPtr<__nv_bfloat16>();
   conv.weight = inputs.conv_weight->GetPtr<float>();
-  conv.conv_state = inputs.conv_state->GetPtr<__nv_bfloat16>();
+  conv.conv_state = static_cast<__nv_bfloat16*>(inputs.conv_state);
   conv.state_indices = inputs.state_indices->GetPtr<int32_t>();
   conv.output = conv_qkv;
   conv.batch_size = shape.num_sequences;
@@ -119,8 +119,8 @@ void RunPrefillCore(const KdaPrefillInputs& inputs, const KdaShape& shape, const
   chunk.cu_seqlens = inputs.cu_seqlens->GetPtr<uint64_t>();
   chunk.chunk_indices = inputs.chunk_indices->GetPtr<int32_t>();
   chunk.chunk_offsets = inputs.chunk_offsets->GetPtr<int32_t>();
-  chunk.state = common.ssm_state->GetPtr<void>();
-  chunk.ssm_dtype = common.ssm_state->dtype;
+  chunk.state = common.ssm_state;
+  chunk.ssm_dtype = common.ssm_dtype;
   chunk.state_indices = common.state_indices->GetPtr<int32_t>();
   chunk.output = output;
   chunk.scratch = scratch;
@@ -143,8 +143,8 @@ void RunDecodeCore(const KdaAttentionInputs& inputs, const KdaShape& shape,
   decode.dt_bias = inputs.dt_bias->GetPtr<float>();
   decode.gate_lower_bound = gate_lower_bound;
   decode.output = output;
-  decode.state = inputs.ssm_state->GetPtr<void>();
-  decode.ssm_dtype = inputs.ssm_state->dtype;
+  decode.state = inputs.ssm_state;
+  decode.ssm_dtype = inputs.ssm_dtype;
   decode.state_indices = inputs.state_indices->GetPtr<int32_t>();
   decode.batch_size = shape.num_sequences;
   decode.num_heads = shape.num_heads;

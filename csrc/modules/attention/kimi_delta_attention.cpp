@@ -1,0 +1,189 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "modules/attention/kimi_delta_attention.h"
+
+#include <fmt/core.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "models/base/buffer_manager.h"
+#include "models/base/forwarding_context.h"
+#include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
+#include "profiler/profile_event.h"
+#include "utils/memory_utils.h"
+
+namespace ksana_llm {
+
+KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& creation_context,
+                                       ModelCreationConfig& model_creation_config)
+    : layer_idx_(layer_idx) {
+  const auto& model_config = model_creation_config.attn_config.model_config;
+  const auto& kimi_linear_config = model_config.kimi_linear_config;
+  const auto linear_backend = model_config.quant_config.backend;
+  const size_t attn_tp_size = creation_context.context->global->GetAttentionTensorParallelSize();
+
+  use_full_rank_gate_ = kimi_linear_config.use_full_rank_gate;
+  head_dim_ = kimi_linear_config.head_dim;
+  n_local_heads_ = model_config.head_num / attn_tp_size;
+  local_proj_size_ = n_local_heads_ * head_dim_;
+
+  const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
+  if (use_full_rank_gate_) {
+    fused_qkvg_proj_ =
+        std::make_unique<Linear>(attn_prefix + ".fused_qkvg_proj.weight", creation_context, linear_backend);
+  } else {
+    fused_qkv_proj_ =
+        std::make_unique<Linear>(attn_prefix + ".fused_qkv_proj.weight", creation_context, linear_backend);
+    g_a_proj_ = std::make_unique<Linear>(attn_prefix + ".g_a_proj.weight", creation_context, linear_backend);
+    g_b_proj_ = std::make_unique<Linear>(attn_prefix + ".g_b_proj.weight", creation_context, linear_backend);
+  }
+  f_a_proj_ = std::make_unique<Linear>(attn_prefix + ".f_a_proj.weight", creation_context, linear_backend);
+  f_b_proj_ = std::make_unique<Linear>(attn_prefix + ".f_b_proj.weight", creation_context, linear_backend);
+  b_proj_ = std::make_unique<Linear>(attn_prefix + ".b_proj.weight", creation_context, linear_backend);
+  o_proj_ = std::make_unique<Linear>(attn_prefix + ".o_proj.weight", creation_context, linear_backend);
+
+  conv_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".qkv_conv1d.weight");
+  a_log_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".A_log");
+  dt_bias_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".dt_bias");
+  output_norm_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".o_norm.weight");
+  common_inputs_.conv_weight = &conv_weight_;
+  common_inputs_.a_log = &a_log_;
+  common_inputs_.dt_bias = &dt_bias_;
+  common_inputs_.norm_weight = &output_norm_weight_;
+
+  kda_attention_layer_ = std::make_unique<KdaAttentionLayer>();
+  STATUS_CHECK_FAILURE(kda_attention_layer_->Init(
+      {KdaAttentionLayerParameters{.num_heads = static_cast<uint32_t>(n_local_heads_),
+                                   .head_dim = static_cast<uint32_t>(head_dim_),
+                                   .gate_lower_bound = kimi_linear_config.gate_lower_bound,
+                                   .norm_eps = model_config.layernorm_eps}},
+      creation_context.runtime_config, creation_context.context, creation_context.rank));
+  STATUS_CHECK_FAILURE(kda_attention_layer_->SetWorkspaceBuffer(
+      creation_context.workspace_mgr->GetWorkspace(kda_attention_layer_->GetWorkspaceSize())));
+}
+
+Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
+                                   std::vector<Tensor>& reduce_buffer_tensors,
+                                   ForwardingContext& forwarding_context) {
+  const auto model_input = forwarding_context.GetModelInput();
+  const Tensor& hidden = hidden_buffer_tensors_0[0];  // [T, hidden_size]
+  const size_t num_tokens = hidden.shape[0];
+
+  PROFILE_EVENT_SCOPE(kda_forward, fmt::format("kda_layer_{}_tokens_{}", layer_idx_, num_tokens),
+                      forwarding_context.GetCurrentRank());
+
+  auto& shared_meta = static_cast<KimiK3SharedAttentionMeta&>(*model_input->shared_attention_meta);
+  const int64_t* mamba_meta = shared_meta.layer_mamba_kv_cache_ptr_tensor.GetPtr<int64_t>();
+  void* const* layer_ptrs = shared_meta.layer_mamba_kv_cache_ptr_tensor.GetPtr<void*>() + 1;
+  const size_t state_block_size = shared_meta.mamba_state_buffer.shape[2];
+
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+  Tensor& hidden1 = hidden_buffer_tensors_1[0];
+  const size_t qkv_offset = num_tokens * n_local_heads_;
+  const size_t gate_offset = qkv_offset + num_tokens * 3 * local_proj_size_;
+  const size_t scratch_offset = qkv_offset + num_tokens * 4 * local_proj_size_;
+  const size_t core_offset = num_tokens * local_proj_size_;
+  Tensor qkv = hidden1.GetView({num_tokens, 3 * local_proj_size_}, qkv_offset);
+  Tensor beta = hidden1.GetView({num_tokens, n_local_heads_}, 0);
+  Tensor output_gate = hidden1.GetView({num_tokens, n_local_heads_, head_dim_}, gate_offset);
+
+  // b_proj: [T, hidden_size] → [T, num_heads] (hidden_buffer_1)
+  STATUS_CHECK_RETURN(b_proj_->Forward(hidden, beta));
+  if (use_full_rank_gate_) {
+    // fused_qkvg: [T, hidden_size] → [T, 4*P] (hidden_buffer_1)
+    Tensor qkvg = hidden1.GetView({num_tokens, 4 * local_proj_size_}, qkv_offset);
+    STATUS_CHECK_RETURN(fused_qkvg_proj_->Forward(hidden, qkvg));
+  } else {
+    // fused_qkv: [T, hidden_size] → [T, 3*P] (hidden_buffer_1)
+    STATUS_CHECK_RETURN(fused_qkv_proj_->Forward(hidden, qkv));
+    // g_a_proj: [T, hidden_size] → [T, head_dim] (hidden_buffer_1 scratch)
+    Tensor g_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+    STATUS_CHECK_RETURN(g_a_proj_->Forward(hidden, g_a));
+    // g_b_proj: [T, head_dim] → [T, P] (hidden_buffer_1, after qkv)
+    STATUS_CHECK_RETURN(g_b_proj_->Forward(g_a, output_gate));
+  }
+
+  // f_a_proj: [T, hidden_size] → [T, head_dim] (hidden_buffer_1 scratch)
+  Tensor f_a = hidden1.GetView({num_tokens, head_dim_}, scratch_offset);
+  STATUS_CHECK_RETURN(f_a_proj_->Forward(hidden, f_a));
+  // f_b_proj: [T, head_dim] → [T, P] (hidden_buffer_0)
+  Tensor forget_gate = hidden_buffer_tensors_0[0].GetView({num_tokens, n_local_heads_, head_dim_}, 0);
+  STATUS_CHECK_RETURN(f_b_proj_->Forward(f_a, forget_gate));
+  // core: [T, P] (hidden_buffer_0)
+  Tensor core_output = hidden_buffer_tensors_0[0].GetView({num_tokens, n_local_heads_, head_dim_}, core_offset);
+  KdaAttentionInputs common = common_inputs_;
+  common.conv_state = layer_ptrs[2 * layer_idx_];
+  common.ssm_state = layer_ptrs[2 * layer_idx_ + 1];
+  common.num_cache_lines = static_cast<int>(mamba_meta[0]);
+  common.conv_state_slot_stride = static_cast<int>(state_block_size / GetTypeSize(TYPE_BF16));
+  common.ssm_state_slot_stride = static_cast<int>(state_block_size / GetTypeSize(TYPE_FP32));
+
+  size_t token_offset = 0;
+  if (model_input->dp_context_tokens > 0) {
+    auto& flash_meta = static_cast<KimiK3FlashAttentionMeta&>(*model_input->flash_meta);
+    const size_t prefill_tokens = model_input->dp_context_tokens;
+    const size_t num_sequences = flash_meta.state_indices_host.size();
+
+    Tensor segment_qkv = qkv.GetView({prefill_tokens, 3 * local_proj_size_}, token_offset * 3 * local_proj_size_);
+    Tensor segment_forget =
+        forget_gate.GetView({prefill_tokens, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    Tensor segment_beta = beta.GetView({prefill_tokens, n_local_heads_}, token_offset * n_local_heads_);
+    Tensor segment_output_gate =
+        output_gate.GetView({prefill_tokens, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    Tensor segment_output =
+        core_output.GetView({prefill_tokens, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    common.qkv = &segment_qkv;
+    common.forget_gate = &segment_forget;
+    common.beta = &segment_beta;
+    common.output_gate = &segment_output_gate;
+    common.state_indices = &flash_meta.state_indices_tensor;
+    KdaPrefillInputs inputs;
+    inputs.common = common;
+    inputs.max_seq_len = flash_meta.max_extend_len_host;
+    // ModelInput 的 cu_seqlens 按 max_batch_size 分配，这里收到本 step 的序列数。
+    Tensor prefill_cu_seqlens = model_input->dp_prefill_q_offset_uint64_tensor.GetView({num_sequences + 1}, 0);
+    inputs.cu_seqlens = &prefill_cu_seqlens;
+    inputs.chunk_indices = &flash_meta.chunk_indices_tensor;
+    inputs.chunk_offsets = &flash_meta.chunk_offsets_tensor;
+    inputs.has_initial_state = &flash_meta.has_initial_state_tensor;
+    STATUS_CHECK_RETURN(kda_attention_layer_->ForwardPrefill(inputs, &segment_output));
+    token_offset += prefill_tokens;
+  }
+
+  // paged decode：每条请求 1 token。投机 / MTP verify（q_seq_len>1）当前不支持。
+  for (const auto& page_meta_base : model_input->page_metas) {
+    auto& page_meta = static_cast<KimiK3PagedAttentionMeta&>(*page_meta_base);
+    const size_t num_sequences = page_meta.state_indices_host.size();
+    Tensor segment_qkv =
+        qkv.GetView({num_sequences, 3 * local_proj_size_}, token_offset * 3 * local_proj_size_);
+    Tensor segment_forget =
+        forget_gate.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    Tensor segment_beta = beta.GetView({num_sequences, n_local_heads_}, token_offset * n_local_heads_);
+    Tensor segment_output_gate =
+        output_gate.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    Tensor segment_output =
+        core_output.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
+    common.qkv = &segment_qkv;
+    common.forget_gate = &segment_forget;
+    common.beta = &segment_beta;
+    common.output_gate = &segment_output_gate;
+    common.state_indices = &page_meta.state_indices_tensor;
+    KdaDecodeInputs inputs;
+    inputs.common = common;
+    STATUS_CHECK_RETURN(kda_attention_layer_->ForwardDecode(inputs, &segment_output));
+    token_offset += num_sequences;
+  }
+  Tensor output_input = core_output;
+  output_input.shape = {num_tokens, local_proj_size_};
+  // o_proj: [T, P] → [T, hidden_size] (reduce_buffer or hidden_buffer_0)
+  Tensor& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0]
+                                                             : hidden_buffer_tensors_0[0];
+  STATUS_CHECK_RETURN(o_proj_->Forward(output_input, output));
+  return Status();
+}
+
+}  // namespace ksana_llm

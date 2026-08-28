@@ -530,6 +530,19 @@ Status DeepSeekV3WeightLoader::PostProcessModelWeights(std::unordered_map<std::s
       continue;
     }
 
+    // KDA kernel ABI: conv / A_log / dt_bias are consumed as raw float*. DeepSeek
+    // checkpoints do not contain these names; Linear reuses this post-process.
+    if (weight_name.find(".self_attn.qkv_conv1d.weight") != std::string::npos ||
+        weight_name.find(".self_attn.A_log") != std::string::npos ||
+        weight_name.find(".self_attn.dt_bias") != std::string::npos) {
+      if (weight_tensor.dtype != TYPE_FP32) {
+        KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
+                                      weight_tensor.dtype, TYPE_FP32);
+        CastDeviceTensorType(weight_tensor, TYPE_FP32, dev_rank);
+      }
+      continue;
+    }
+
     // NOTE: `e_score_correction_bias` need to cast into fp32 for better performance
     if (weight_name.find("gate.e_score_correction_bias") != std::string::npos) {
       KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [PostProcess] cast {} from {} to {}", dev_rank, weight_name,
@@ -910,6 +923,10 @@ Status DeepSeekV3WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, processing weight: {}, shape: {}, dtype: {}", dev_rank,
                                   file_weight_name, Vector2Str(std::vector<size_t>(host_weight_tensor.shape)),
                                   host_weight_tensor.dtype);
+
+    if (TryProcessCustomWeight(file_weight_name, host_weight_tensor, dev_rank, device_model_weights)) {
+      continue;
+    }
 
     // W4A8 KLX: non-expert weight_scale tensors are loaded directly to device here.
     // Skip further processing to avoid mismatching with weight logic (since "weight_scale"

@@ -59,8 +59,10 @@ KdaAttentionInputs MakeCommonInputs(Tensor& qkv, Tensor& forget_gate, Tensor& be
   inputs.a_log = &a_log;
   inputs.dt_bias = &dt_bias;
   inputs.norm_weight = &norm_weight;
-  inputs.conv_state = &conv_state;
-  inputs.ssm_state = &ssm_state;
+  inputs.conv_state = conv_state.GetPtr<void>();
+  inputs.ssm_state = ssm_state.GetPtr<void>();
+  inputs.num_cache_lines = static_cast<int>(conv_state.shape[0]);
+  inputs.ssm_dtype = ssm_state.dtype;
   inputs.state_indices = &state_indices;
   return inputs;
 }

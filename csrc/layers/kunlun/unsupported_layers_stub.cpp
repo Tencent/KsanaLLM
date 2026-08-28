@@ -13,6 +13,7 @@
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_indexer_layer.h"
+#include "layers/kda_attention_layer.h"
 #include "layers/mem_adjuster_layer.h"
 #include "layers/mhc_layer.h"
 #include "layers/mla_output_gate_layer.h"
@@ -129,6 +130,19 @@ Status PagedDsv4AttentionLayer::Init(const std::vector<std::any>& parameters, co
 }
 Status PagedDsv4AttentionLayer::Forward(const Dsv4AttentionInputs&, Tensor*) {
   KLLM_THROW("PagedDsv4AttentionLayer not supported on Kunlun.");
+}
+
+// KdaAttentionLayer
+Status KdaAttentionLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+                               std::shared_ptr<Context> context, int rank) {
+  return BaseLayer::Init(parameters, runtime_config, context, rank);
+}
+size_t KdaAttentionLayer::GetWorkspaceSize() { return 0; }
+Status KdaAttentionLayer::ForwardPrefill(const KdaPrefillInputs&, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
+}
+Status KdaAttentionLayer::ForwardDecode(const KdaDecodeInputs&, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("KdaAttentionLayer not supported on Kunlun.");
 }
 
 // CompressorLayer

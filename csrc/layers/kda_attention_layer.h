@@ -25,15 +25,16 @@ struct KdaAttentionInputs {
   const Tensor* dt_bias{nullptr};
   const Tensor* norm_weight{nullptr};
 
-  Tensor* conv_state{nullptr};
-  Tensor* ssm_state{nullptr};
-  const Tensor* state_indices{nullptr};
-
-  // Direct Cache stores every local KDA layer in one request block. These
-  // element pitches let the backend address a layer view without changing the
-  // legacy dense kernel ABI; zero retains the dense fallback.
+  // Direct Cache: one request block holds every local KDA layer. The module
+  // indexes that table and passes this layer's window; the layer does not parse
+  // the host pointer table. Zero stride keeps the dense kernel fallback.
+  void* conv_state{nullptr};
+  void* ssm_state{nullptr};
+  int num_cache_lines{0};
+  DataType ssm_dtype{TYPE_FP32};
   int conv_state_slot_stride{0};
   int ssm_state_slot_stride{0};
+  const Tensor* state_indices{nullptr};
 };
 
 struct KdaPrefillInputs {

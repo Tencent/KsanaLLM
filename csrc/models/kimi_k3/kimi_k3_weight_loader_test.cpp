@@ -69,11 +69,15 @@ TEST(KimiK3ConfigTest, IsKdaLayer_AllKdaLayers) {
 
 // --- PrepareKimiK3Attributes ---
 
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_FullConfig) {
-  nlohmann::json config_json = R"({
+namespace {
+
+nlohmann::json MakeKimiK3SchedulerJson() {
+  return R"({
     "hidden_size": 7168,
     "num_hidden_layers": 93,
     "num_attention_heads": 96,
+    "num_key_value_heads": 96,
+    "intermediate_size": 33792,
     "vocab_size": 200000,
     "rms_norm_eps": 1e-6,
     "max_position_embeddings": 262144,
@@ -110,9 +114,17 @@ TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_FullConfig) {
     },
     "attn_res_block_size": 128
   })"_json;
+}
+
+}  // namespace
+
+TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_FullConfig) {
+  nlohmann::json config_json = MakeKimiK3SchedulerJson();
 
   ModelConfig model_config;
   PrepareKimiK3Attributes(config_json, model_config);
+
+  EXPECT_EQ(model_config.type, "kimi_k3");
 
   // Common attributes.
   EXPECT_EQ(model_config.hidden_units, 7168u);
@@ -162,78 +174,65 @@ TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_FullConfig) {
   EXPECT_EQ(model_config.kimi_linear_config.kda_layers.size(), 10u);
   EXPECT_EQ(model_config.kimi_linear_config.short_conv_kernel_size, 4u);
   EXPECT_EQ(model_config.kimi_linear_config.head_dim, 128u);
-  EXPECT_FLOAT_EQ(model_config.kimi_linear_config.gate_lower_bound, -5.0f);
+  ASSERT_TRUE(model_config.kimi_linear_config.gate_lower_bound.has_value());
+  EXPECT_FLOAT_EQ(*model_config.kimi_linear_config.gate_lower_bound, -5.0f);
   EXPECT_TRUE(model_config.kimi_linear_config.use_full_rank_gate);
 
   // Attn res config.
   EXPECT_EQ(model_config.attn_res_config.attn_res_block_size, 128u);
 }
 
-TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_Defaults) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000
-  })"_json;
+TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_OptionalKeysUseLinearDefaults) {
+  nlohmann::json config_json = MakeKimiK3SchedulerJson();
+  config_json.erase("hidden_act");
+  config_json.erase("activation_situ_beta");
+  config_json.erase("activation_situ_linear_beta");
+  config_json.erase("q_lora_rank");
+  config_json.erase("attn_res_block_size");
+  config_json["linear_attn_config"].erase("use_full_rank_gate");
+  config_json["linear_attn_config"]["kda_layers"] = nlohmann::json::array();
 
   ModelConfig model_config;
   PrepareKimiK3Attributes(config_json, model_config);
 
-  // Defaults should be applied.
-  EXPECT_EQ(model_config.activation_function, "situ");
+  EXPECT_EQ(model_config.activation_function, "silu");
   EXPECT_FLOAT_EQ(model_config.situ_beta, 4.0f);
   EXPECT_FLOAT_EQ(model_config.situ_linear_beta, 25.0f);
-  EXPECT_EQ(model_config.mla_config.q_lora_rank, 0u);  // q_lora_rank not present
-  EXPECT_EQ(model_config.mla_config.kv_lora_rank, 512u);
-  EXPECT_EQ(model_config.moe_config.num_experts, 896u);
-  EXPECT_FALSE(model_config.use_linear_attn);  // No linear_attn_config
+  EXPECT_EQ(model_config.mla_config.q_lora_rank, 0u);
+  EXPECT_FALSE(model_config.kimi_linear_config.use_full_rank_gate);
+  EXPECT_FALSE(model_config.use_linear_attn);
+  EXPECT_TRUE(model_config.use_mla);
   EXPECT_EQ(model_config.attn_res_config.attn_res_block_size, 0u);
 }
 
 TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_NoQLoraRank) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000,
-    "kv_lora_rank": 512
-  })"_json;
+  nlohmann::json config_json = MakeKimiK3SchedulerJson();
+  config_json.erase("q_lora_rank");
 
   ModelConfig model_config;
   PrepareKimiK3Attributes(config_json, model_config);
-  // q_lora_rank not present → should be 0.
   EXPECT_EQ(model_config.mla_config.q_lora_rank, 0u);
 }
 
 TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_NoMoe) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000,
-    "num_experts": 1,
-    "num_shared_experts": 0
-  })"_json;
+  nlohmann::json config_json = MakeKimiK3SchedulerJson();
+  config_json["num_experts"] = 1;
+  config_json["num_shared_experts"] = 0;
 
   ModelConfig model_config;
   PrepareKimiK3Attributes(config_json, model_config);
-  // num_experts <= 1 → not MoE.
   EXPECT_FALSE(model_config.is_moe);
-  EXPECT_FALSE(model_config.moe_config.use_vllm_moe);
   EXPECT_FALSE(model_config.has_shared_experts);
   EXPECT_EQ(model_config.moe_config.shared_expert_inter_size, 0u);
 }
 
 TEST(KimiK3ConfigTest, PrepareKimiK3Attributes_MoeNotNoauxTc) {
-  nlohmann::json config_json = R"({
-    "hidden_size": 7168,
-    "num_hidden_layers": 93,
-    "vocab_size": 200000,
-    "num_experts": 8,
-    "topk_method": "greedy"
-  })"_json;
+  nlohmann::json config_json = MakeKimiK3SchedulerJson();
+  config_json["num_experts"] = 8;
+  config_json["topk_method"] = "greedy";
 
   ModelConfig model_config;
   PrepareKimiK3Attributes(config_json, model_config);
-  // topk_method != "noaux_tc" → use_e_score_correction_bias = false.
   EXPECT_FALSE(model_config.moe_config.use_e_score_correction_bias);
 }
 

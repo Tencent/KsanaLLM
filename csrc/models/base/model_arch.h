@@ -47,6 +47,8 @@ enum class ModelArchitecture {
   ARCH_DEEPSEEK_V4,
   // Kimi K3
   ARCH_KIMI_K3,
+  // Kimi Linear
+  ARCH_KIMI_LINEAR,
   // unknown
   ARCH_UNKNOWN,
 };

@@ -90,6 +90,8 @@ TEST_F(KimiK3ConfigParserTest, ParseModelConfigBasic) {
   auto cfg = ParseConfig(CreateBaseConfig());
   ASSERT_NE(cfg, nullptr);
 
+  EXPECT_EQ(cfg->type, "kimi_k3");
+
   // Common attributes.
   EXPECT_EQ(cfg->head_num, 96u);
   EXPECT_EQ(cfg->num_key_value_heads, 96u);
@@ -114,6 +116,8 @@ TEST_F(KimiK3ConfigParserTest, ParseModelConfigBasic) {
 
   // MLA config.
   EXPECT_TRUE(cfg->use_mla);
+  EXPECT_FALSE(cfg->kimi_linear_config.IsKdaLayer(0));
+  EXPECT_TRUE(cfg->kimi_linear_config.IsKdaLayer(1));
   EXPECT_EQ(cfg->mla_config.q_lora_rank, 1536u);
   EXPECT_EQ(cfg->mla_config.kv_lora_rank, 512u);
   EXPECT_EQ(cfg->mla_config.qk_nope_head_dim, 128u);
@@ -145,7 +149,8 @@ TEST_F(KimiK3ConfigParserTest, ParseModelConfigBasic) {
   EXPECT_EQ(cfg->kimi_linear_config.kda_layers.size(), 4u);
   EXPECT_EQ(cfg->kimi_linear_config.short_conv_kernel_size, 4u);
   EXPECT_EQ(cfg->kimi_linear_config.head_dim, 128u);
-  EXPECT_FLOAT_EQ(cfg->kimi_linear_config.gate_lower_bound, -5.0f);
+  ASSERT_TRUE(cfg->kimi_linear_config.gate_lower_bound.has_value());
+  EXPECT_FLOAT_EQ(*cfg->kimi_linear_config.gate_lower_bound, -5.0f);
   EXPECT_TRUE(cfg->kimi_linear_config.use_full_rank_gate);
 
   // AttnRes config.
@@ -158,49 +163,38 @@ TEST_F(KimiK3ConfigParserTest, ParseModelConfigBasic) {
 }
 
 // Test default values with minimal config.
-TEST_F(KimiK3ConfigParserTest, ParseModelConfigDefaults) {
-  nlohmann::json minimal_config = {{"torch_dtype", "bfloat16"}};
+TEST_F(KimiK3ConfigParserTest, ParseModelConfigOptionalKeysUseLinearDefaults) {
+  nlohmann::json config = CreateBaseConfig();
+  config.erase("hidden_act");
+  config.erase("activation_situ_beta");
+  config.erase("activation_situ_linear_beta");
+  config.erase("q_lora_rank");
+  config.erase("attn_res_block_size");
+  config["linear_attn_config"].erase("use_full_rank_gate");
 
-  auto cfg = ParseConfig(minimal_config);
+  auto cfg = ParseConfig(config);
   ASSERT_NE(cfg, nullptr);
-
-  // Kimi-K3 specific defaults.
-  EXPECT_EQ(cfg->head_num, 96u);
-  EXPECT_EQ(cfg->inter_size, 33792u);
-  EXPECT_EQ(cfg->vocab_size, 163840u);
-  EXPECT_EQ(cfg->num_layer, 93u);
-  EXPECT_EQ(cfg->hidden_units, 7168u);
-  EXPECT_FLOAT_EQ(cfg->rope_theta, 10000.0f);
-  EXPECT_FLOAT_EQ(cfg->layernorm_eps, 1e-5f);
-  EXPECT_EQ(cfg->start_id, 163584u);
-  EXPECT_EQ(cfg->end_ids, std::vector<uint32_t>{163586u});
-  EXPECT_EQ(cfg->pad_id, 163839u);
-  EXPECT_EQ(cfg->max_position_embeddings, 1048576);
-  EXPECT_FALSE(cfg->exist_tie_embeddings_param);
-  EXPECT_FALSE(cfg->tie_word_embeddings);
-
-  // Activation defaults.
-  EXPECT_EQ(cfg->activation_function, "situ");
+  EXPECT_EQ(cfg->activation_function, "silu");
   EXPECT_FLOAT_EQ(cfg->activation_situ_beta, 4.0f);
   EXPECT_FLOAT_EQ(cfg->activation_situ_linear_beta, 25.0f);
-
-  // MLA defaults (q_lora_rank not present → 0).
-  EXPECT_TRUE(cfg->use_mla);
   EXPECT_EQ(cfg->mla_config.q_lora_rank, 0u);
-  EXPECT_EQ(cfg->mla_config.kv_lora_rank, 512u);
-  EXPECT_EQ(cfg->size_per_head, 192u);  // 128 + 64
-
-  // MoE defaults.
-  EXPECT_TRUE(cfg->is_moe);
-  EXPECT_EQ(cfg->moe_config.num_experts, 896u);
-  EXPECT_EQ(cfg->moe_config.moe_inter_size, 3072u);
-  EXPECT_EQ(cfg->moe_config.experts_topk, 16u);
-  EXPECT_EQ(cfg->moe_config.num_shared_experts, 2u);
-  EXPECT_TRUE(cfg->has_shared_experts);
-
-  // No linear_attn_config → empty kda_layers.
-  EXPECT_TRUE(cfg->kimi_linear_config.kda_layers.empty());
+  EXPECT_FALSE(cfg->kimi_linear_config.use_full_rank_gate);
   EXPECT_EQ(cfg->attn_res_config.attn_res_block_size, 0u);
+  EXPECT_EQ(cfg->start_id, 163584u);
+  EXPECT_EQ(cfg->pad_id, 163839u);
+}
+
+TEST_F(KimiK3ConfigParserTest, ParseNestedTextConfig) {
+  nlohmann::json nested = {{"model_type", "kimi_k3"},
+                           {"dtype", "bfloat16"},
+                           {"text_config", CreateBaseConfig()}};
+  auto cfg = ParseConfig(nested);
+  ASSERT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->type, "kimi_k3");
+  EXPECT_EQ(cfg->num_layer, 93u);
+  EXPECT_TRUE(cfg->kimi_linear_config.use_full_rank_gate);
+  EXPECT_EQ(cfg->kimi_linear_config.kda_layers.size(), 4u);
+  EXPECT_TRUE(cfg->use_mla);
 }
 
 // Test eos_token_id as array.

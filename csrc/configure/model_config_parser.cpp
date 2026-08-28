@@ -26,6 +26,7 @@
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/gpt_moe/gpt_moe_config.h"
 #include "models/kimi_k3/kimi_k3_config.h"
+#include "models/kimi_linear/kimi_linear_config.h"
 #include "utils/gguf_file_utils.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -591,6 +592,8 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       config_json = config_json["text_config"];
       model_config.weight_data_type = GetModelDataType(config_json, model_config);
       PrepareKimiK3Attributes(config_json, model_config);
+    } else if (model_config.type == "kimi_linear") {
+      PrepareKimiLinearAttributes(config_json, model_config);
     } else if (model_config.type == "glm4_moe") {
       PrepareGlm4MoeAttributes(config_json, model_config);
     } else if (model_config.type == "hy_v3") {

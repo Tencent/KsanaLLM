@@ -206,7 +206,6 @@ KimiK3Model::KimiK3Model(const ModelConfig& model_config, const RuntimeConfig& r
   ModelRunConfig model_run_config;
   model_run_config.position_encoding =
       model_config.mla_config.mla_use_nope ? PositionEncoding::NO_ROPE : PositionEncoding::ROPE;
-
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

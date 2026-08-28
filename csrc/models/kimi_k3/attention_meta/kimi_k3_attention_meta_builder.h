@@ -19,6 +19,7 @@ class KimiK3FlashAttentionMetaBuilder : public DeepSeekV3FlashAttentionMetaBuild
  private:
   void PrepareStateIndices(KimiK3FlashAttentionMeta& meta, KimiK3SharedAttentionMeta& kimi_shared);
   void PrepareConv1D(KimiK3FlashAttentionMeta& meta);
+  void ResetFreshStateSlots(const KimiK3FlashAttentionMeta& meta, KimiK3SharedAttentionMeta& kimi_shared);
   void PrepareChunkKDA(KimiK3FlashAttentionMeta& meta);
 };
 

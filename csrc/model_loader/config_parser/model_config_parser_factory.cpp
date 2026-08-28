@@ -16,6 +16,7 @@
 #include "models/internlm2/new_internlm2_config_parser.h"
 #include "models/internlmxcomposer2/new_internlmxcomposer2_config_parser.h"
 #include "models/kimi_k3/kimi_k3_config_parser.h"
+#include "models/kimi_linear/kimi_linear_config_parser.h"
 #include "models/llama/llama_model_config_parser.h"
 #include "models/mixtral/mixtral_config_parser.h"
 #include "models/qwen/qwen_config_parser.h"
@@ -42,6 +43,10 @@ Status ModelConfigParserFactory::CreateModelConfigParser(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_KIMI_K3: {
       model_config_parser = std::make_shared<KimiK3ConfigParser>();
+      break;
+    }
+    case ModelArchitecture::ARCH_KIMI_LINEAR: {
+      model_config_parser = std::make_shared<KimiLinearConfigParser>();
       break;
     }
     case ModelArchitecture::ARCH_QWEN: {

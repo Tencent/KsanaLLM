@@ -41,7 +41,8 @@ static const std::unordered_map<std::string, ModelArchitecture> model_type_to_ar
     {"glm4_moe", ModelArchitecture::ARCH_GLM4_MOE},
     {"hy_v3", ModelArchitecture::ARCH_HY_V3},
     {"deepseek_v4", ModelArchitecture::ARCH_DEEPSEEK_V4},
-    {"kimi_k3", ModelArchitecture::ARCH_KIMI_K3}};
+    {"kimi_k3", ModelArchitecture::ARCH_KIMI_K3},
+    {"kimi_linear", ModelArchitecture::ARCH_KIMI_LINEAR}};
 
 static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_type = {
     {ModelArchitecture::ARCH_LLAMA, "llama"},
@@ -61,7 +62,8 @@ static const std::unordered_map<ModelArchitecture, std::string> arch_to_model_ty
     {ModelArchitecture::ARCH_GLM4_MOE, "glm4_moe"},
     {ModelArchitecture::ARCH_HY_V3, "hy_v3"},
     {ModelArchitecture::ARCH_DEEPSEEK_V4, "deepseek_v4"},
-    {ModelArchitecture::ARCH_KIMI_K3, "kimi_k3"}};
+    {ModelArchitecture::ARCH_KIMI_K3, "kimi_k3"},
+    {ModelArchitecture::ARCH_KIMI_LINEAR, "kimi_linear"}};
 
 Status GetModelArchitectureFromString(const std::string& model_type, ModelArchitecture& model_arch,
                                       const std::vector<std::string>& architectures) {

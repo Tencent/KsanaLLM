@@ -17,8 +17,8 @@ namespace ksana_llm {
 KimiK3WeightLoader::KimiK3WeightLoader(std::shared_ptr<BaseModelConfig> model_config, std::shared_ptr<Environment> env,
                                        std::shared_ptr<Context> context)
     : DeepSeekV3WeightLoader(model_config, env, context) {
-  // KimiK3Config inherits DeepSeekV3Config, so the parent ctor already initialized
-  // weight_impl_ / pipeline_config_ / runtime_config_ / weights_to_permute_ correctly.
+  // KimiK3Config inherits KimiLinearConfig : DeepSeekV3Config, so the parent ctor
+  // already initialized weight_impl_ / pipeline_config_ / runtime_config_.
   kimi_k3_config_ = std::dynamic_pointer_cast<KimiK3Config>(model_config_);
 }
 

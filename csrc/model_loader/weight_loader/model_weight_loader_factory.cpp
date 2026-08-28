@@ -21,6 +21,7 @@
 #include "models/internlm2/new_internlm2_weight_loader.h"
 #include "models/internlmxcomposer2/new_internlmxcomposer2_weight_loader.h"
 #include "models/kimi_k3/kimi_k3_weight_loader.h"
+#include "models/kimi_linear/kimi_linear_weight_loader.h"
 #include "models/llama/llama_model_weight_loader.h"
 #include "models/mixtral/mixtral_weight_loader.h"
 #include "models/qwen/qwen_weight_loader.h"
@@ -97,6 +98,10 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_KIMI_K3: {
       model_weight_loader = std::make_shared<KimiK3WeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_KIMI_LINEAR: {
+      model_weight_loader = std::make_shared<KimiLinearWeightLoader>(model_config, env, context);
       break;
     }
     case ModelArchitecture::ARCH_GPT_MOE: {

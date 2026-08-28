@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -322,7 +323,10 @@ struct DsparkConfig {
 struct KimiLinearAttnConfig {
   uint32_t head_dim = 0;
   uint32_t short_conv_kernel_size = 0;
-  float gate_lower_bound = 0.0f;
+  // Kimi-K3 supplies a safe-gate lower bound, while Kimi-Linear omits the
+  // field and uses the standard softplus gate. Preserve that distinction:
+  // an absent bound is not equivalent to a bound of zero.
+  std::optional<float> gate_lower_bound = std::nullopt;
   bool use_full_rank_gate = true;
 
   // config.json kda_layers/full_attn_layers are 1-based.

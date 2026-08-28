@@ -6,12 +6,12 @@
 
 #include <fmt/core.h>
 
+#include "device/device_utils.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kda_kernel_wrapper.h"
 #else
 constexpr int kKdaChunkSize = 64;
 #endif
-
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "utils/logger.h"
 
@@ -66,7 +66,13 @@ void KimiK3FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAtte
   auto& kda_meta = static_cast<KimiK3FlashAttentionMeta&>(meta);
   PrepareStateIndices(kda_meta, kimi_shared);
   PrepareConv1D(kda_meta);
+  ResetFreshStateSlots(kda_meta, kimi_shared);
   PrepareChunkKDA(kda_meta);
+
+  // The standard builder records this event before the KDA-specific H2D
+  // uploads above. Re-record it so CommonModel's existing compute-stream wait
+  // also covers state indices, initial-state flags, and chunk metadata.
+  EventRecord(config_.rotary_embedding_event, config_.context->device->GetH2DStream());
 }
 
 void KimiK3FlashAttentionMetaBuilder::PrepareStateIndices(KimiK3FlashAttentionMeta& meta,
@@ -118,6 +124,28 @@ void KimiK3FlashAttentionMetaBuilder::PrepareConv1D(KimiK3FlashAttentionMeta& me
               config_.context->device->GetH2DStream());
 }
 
+// ForwardPrefill 两条路径不一样：
+// - conv 有 has_initial_state。false 时 prior window 自填 0，不读上一请求留下的 conv，所以 conv 不用 memset。
+// - chunk SSM 没有这个 flag。USE_INITIAL_STATE 编译期为 True，按 state_indices 把 slot 当 h0 读入；
+//   不清零的话，上一请求的 recurrent 会混进这次计算。
+// 不能把 USE_INITIAL_STATE 改成 False：那表示所有序列从全 0 的 h0 起步、完全不读 slot，prefix 和 decode 都会坏。
+void KimiK3FlashAttentionMetaBuilder::ResetFreshStateSlots(const KimiK3FlashAttentionMeta& meta,
+                                                           KimiK3SharedAttentionMeta& kimi_shared) {
+  const size_t batch_size = meta.dp_reqs.size();
+  const size_t decode_token_num = kimi_shared.mamba_state_buffer.shape[1];
+  const size_t state_block_size = kimi_shared.mamba_state_buffer.shape[2];
+  auto* state_base = kimi_shared.mamba_state_buffer.GetPtr<uint8_t>();
+  Stream& stream = config_.context->device->GetPrimaryComputeStream();
+  for (size_t i = 0; i < batch_size; ++i) {
+    if (meta.has_initial_state_host[i] != 0) {
+      continue;
+    }
+    const int32_t state_index = meta.state_indices_host[i];
+    MemsetAsync(state_base + static_cast<size_t>(state_index) * state_block_size, 0,
+                decode_token_num * state_block_size, stream);
+  }
+}
+
 void KimiK3FlashAttentionMetaBuilder::PrepareChunkKDA(KimiK3FlashAttentionMeta& meta) {
   constexpr int kChunkSize = kKdaChunkSize;
   const size_t batch_size = meta.dp_reqs.size();
@@ -159,6 +187,9 @@ void KimiK3PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAtte
 
   auto& kimi_meta = static_cast<KimiK3PagedAttentionMeta&>(meta);
   PrepareStateIndices(kimi_meta, kimi_shared);
+
+  // Extend the standard paged-attention event to include KDA state indices.
+  EventRecord(config_.rotary_embedding_event, config_.context->device->GetH2DStream());
 }
 
 void KimiK3PagedAttentionMetaBuilder::PrepareStateIndices(KimiK3PagedAttentionMeta& meta,
