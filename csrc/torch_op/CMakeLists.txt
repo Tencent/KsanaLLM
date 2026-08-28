@@ -153,6 +153,14 @@ if(WITH_KUNLUN)
   )
 endif()
 
+# LLM_kernels cc_test binaries (created during add_subdirectory(3rdparty/LLM_kernels)
+# before this target exists) resolve kernel symbols from torch_serving.so.
+if(TARGET llm_kernels_cc_test_runtime AND TARGET torch_serving)
+  target_link_libraries(llm_kernels_cc_test_runtime INTERFACE
+    -Wl,--copy-dt-needed-entries -Wl,--allow-shlib-undefined
+    torch_serving)
+endif()
+
 # for test
 if(WITH_STANDALONE_TEST)
   file(GLOB_RECURSE serving_op_test_SRCS

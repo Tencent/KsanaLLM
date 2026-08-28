@@ -21,7 +21,7 @@ if(WITH_ACL)
 endif()
 
 add_library(model_base STATIC ${model_base_SRCS})
-target_link_libraries(model_base PUBLIC layers  ${kernels_nvidia_LIBS})
+target_link_libraries(model_base PUBLIC ${kernels_nvidia_LIBS} ${kernels_ascend_LIBS})
 
 
 # for test

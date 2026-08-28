@@ -110,17 +110,18 @@ add_subdirectory(periphery)
 
 add_library(ksana_llm_libs INTERFACE)
 target_link_libraries(ksana_llm_libs INTERFACE
-  model_loader
-  models
-  modules
-  model_base
-  layers
   service
   supervisor
   engine
   -Wl,--start-group
+  model_loader
+  models
+  modules
+  model_base
+  runtime
   executor
   -Wl,--whole-archive
+  layers
   ipc
   -Wl,--no-whole-archive
   -Wl,--end-group
@@ -131,7 +132,6 @@ target_link_libraries(ksana_llm_libs INTERFACE
   batch_scheduler
   cache_manager
   distributed
-  runtime
   configure 
   endpoints
   samplers

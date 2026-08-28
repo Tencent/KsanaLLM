@@ -4,6 +4,7 @@
 #include "models/deepseek_v3/deepseek_v3_mtp_draft_model.h"
 
 #include "models/deepseek_v3/deepseek_v3_model.h"
+#include "modules/basic/layernorm.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {

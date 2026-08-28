@@ -61,7 +61,7 @@ add_library(layers STATIC ${layers_SRCS} ${layers_nvidia_SRCS} ${layers_ascend_S
 
 target_link_libraries(layers PUBLIC
   kernels ${layers_nvidia_LIBS} ${layers_ascend_LIBS} ${layers_kunlun_LIBS}
-  layer_progress_tracker pd_v2_layer_event_tracker runtime
+  layer_progress_tracker pd_v2_layer_event_tracker
 )
 
 # for test
@@ -117,15 +117,20 @@ if(WITH_CUDA)
     DEPS ${layers_test_common_DEPS})
 endif()
 
-# Kunlun XPU layer test — full framework link
+# Kunlun XPU layer tests: after runtime/models/layers cycle break, static subset
+# linking (layers+configure without runtime) misses SpeculativeRegistry etc.
+# Match GPU cpp_test: dynamically link torch_serving (holds whole-archived libs).
 if(WITH_KUNLUN AND WITH_TESTING)
-  # Get torch lib path (used by both test targets).
+  # Get torch lib path (used for XPU rpath on standalone bkcl_comm_test).
   # Use find_spec instead of import torch to avoid stdout pollution from
   # torch_xmlir import hooks ("WARNING: Libraries loaded from different
   # directories!").  Corrupted _TORCH_LIB_DIR breaks -L flags and rpaths.
   execute_process(
     COMMAND ${_PYBIN} -c "import importlib.util;spec=importlib.util.find_spec('torch');print(spec.submodule_search_locations[0]+'/lib',end='')"
     OUTPUT_VARIABLE _TORCH_LIB_DIR ERROR_QUIET)
+
+  set(_KUNLUN_TEST_RPATH
+    "${CMAKE_BINARY_DIR}/lib;${_TORCH_LIB_DIR};${XMLIR_DIR};${XMLIR_DIR}/xre/so;${XMLIR_DIR}/xhpc/xblas/dependency_so")
 
   # Separate bkcl_comm_test (standalone, no gtest dependency)
   if(EXISTS ${PROJECT_SOURCE_DIR}/csrc/layers/kunlun/kunlun_bkcl_comm_test.cpp)
@@ -135,54 +140,35 @@ if(WITH_KUNLUN AND WITH_TESTING)
       ${PROJECT_SOURCE_DIR}/csrc
       ${PROJECT_SOURCE_DIR}/tests)
     target_link_libraries(bkcl_comm_test
-      -Wl,--start-group
-      layers kernels device utils configure cache_manager
-      loguru fmt
-      -Wl,--end-group
+      -Wl,--copy-dt-needed-entries -Wl,--allow-shlib-undefined
+      torch_serving
       -pthread
-      -L${_TORCH_LIB_DIR} -ltorch -ltorch_cpu -lc10
-      -L${XMLIR_DIR} -L${XMLIR_DIR}/xre/so
-      -lxpu_dnn -lxpuapi -lbkcl -lxpurt -lcudart)
+      -Wl,--no-as-needed -lxpuml -lxpucuda -Wl,--as-needed)
     target_link_directories(bkcl_comm_test PRIVATE ${XPU_LIB_DIRS} ${_TORCH_LIB_DIR})
+    add_dependencies(bkcl_comm_test torch_serving ksana_llm_libs)
     set_target_properties(bkcl_comm_test PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
-      BUILD_RPATH "${_TORCH_LIB_DIR};${XMLIR_DIR};${XMLIR_DIR}/xre/so")
+      BUILD_RPATH "${_KUNLUN_TEST_RPATH}")
   endif()
 
   # Other kunlun layer tests (exclude bkcl_comm_test)
   file(GLOB kunlun_layers_test_SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/kunlun/*test.cpp)
   list(FILTER kunlun_layers_test_SRCS EXCLUDE REGEX ".*bkcl_comm_test.cpp")
   if(kunlun_layers_test_SRCS)
-    add_executable(kunlun_layer_test ${kunlun_layers_test_SRCS})
-    set(_KUNLUN_RUNTIME_RPATH
-      "${_TORCH_LIB_DIR};${XMLIR_DIR};${XMLIR_DIR}/xre/so;${XMLIR_DIR}/xhpc/xblas/dependency_so")
+    # LIBS (not a second target_link_libraries): cpp_test uses the plain
+    # signature; mixing PRIVATE would fail CMake keyword/plain checks.
+    cpp_test(kunlun_layer_test
+      SRCS ${kunlun_layers_test_SRCS}
+      DEPS ${layers_test_common_DEPS}
+      LIBS -Wl,--no-as-needed -lxpuml -lxpucuda -Wl,--as-needed)
     # libbkcl.so lives in ${XMLIR_DIR}, but libxpuml/libxpucuda are in xre/so
-    # and sometimes xhpc/xblas/dependency_so; make both direct search entries.
+    # and sometimes xhpc/xblas/dependency_so; keep them searchable at runtime.
     target_link_options(kunlun_layer_test PRIVATE
       -Wl,--disable-new-dtags
       -Wl,-rpath,${XMLIR_DIR}/xre/so
       -Wl,-rpath,${XMLIR_DIR}/xhpc/xblas/dependency_so)
-    target_include_directories(kunlun_layer_test PRIVATE
-      ${PROJECT_SOURCE_DIR}/tests
-      ${gtest_SOURCE_DIR}/include
-      ${gmock_SOURCE_DIR}/include)
-    # Link order matters: static archives first, then shared libs at the end
-    # so the linker can resolve symbols from .a in the .so's that follow.
-    # Link without --whole-archive: linker only pulls in .o files that are actually referenced
-    target_link_libraries(kunlun_layer_test
-      -Wl,--start-group
-      layers kernels device utils cache_manager configure
-      loguru fmt
-      gtest_main gtest gmock
-      -Wl,--end-group
-      -pthread
-      -L${_TORCH_LIB_DIR} -ltorch -ltorch_cpu -lc10
-      -L${XMLIR_DIR} -L${XMLIR_DIR}/xre/so
-      -lxpu_dnn -lxpuapi -lbkcl -lxpurt -lcudart
-      -Wl,--no-as-needed -lxpuml -lxpucuda -Wl,--as-needed)
     target_link_directories(kunlun_layer_test PRIVATE ${XPU_LIB_DIRS} ${_TORCH_LIB_DIR})
     set_target_properties(kunlun_layer_test PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
-      BUILD_RPATH "${_KUNLUN_RUNTIME_RPATH}")
+      BUILD_RPATH "${_KUNLUN_TEST_RPATH}")
   endif()
 endif()

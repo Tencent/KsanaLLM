@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "layers/paged_attention_layer.h"
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
 
 namespace ksana_llm {

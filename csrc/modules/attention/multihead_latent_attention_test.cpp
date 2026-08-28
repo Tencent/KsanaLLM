@@ -12,11 +12,11 @@
 #include "helpers/model_test_helper.h"
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"
-#  include "layers/cast_layer.h"
 #endif
 #ifdef ENABLE_KUNLUN
 #  include "layers/kunlun/host_fp_helpers.h"
 #endif
+#include "layers/cast_layer.h"
 #include "models/base/model_weight.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
 #include "modules/attention/multihead_latent_attention.h"

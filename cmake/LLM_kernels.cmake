@@ -166,6 +166,12 @@ endif()
 # as a plain linker name and no include directory is propagated.
 include(external/gflags)
 
+# Created before add_subdirectory so cc_test() can see it. torch_serving is
+# attached later in csrc/torch_op (that target does not exist yet).
+if(WITH_TESTING)
+  add_library(llm_kernels_cc_test_runtime INTERFACE)
+endif()
+
 # Suppress all warnings from LLM_kernels compilation
 set(CMAKE_CXX_FLAGS_SAVED "${CMAKE_CXX_FLAGS}")
 set(CMAKE_C_FLAGS_SAVED "${CMAKE_C_FLAGS}")

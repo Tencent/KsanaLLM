@@ -43,10 +43,7 @@ endif()
 
 add_library(models STATIC ${models_SRCS})
 target_link_libraries(models PUBLIC modules model_base cache_manager
-  -Wl,--whole-archive
-  layers
-  -Wl,--no-whole-archive
-  samplers runtime ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
+  samplers ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)

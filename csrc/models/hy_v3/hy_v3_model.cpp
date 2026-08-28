@@ -7,6 +7,7 @@
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/concat_layer.h"
 #include "models/hy_v3/hy_v3_mtp_draft_model.h"
+#include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
 #include "profiler/sched_event_tracer.h"
 

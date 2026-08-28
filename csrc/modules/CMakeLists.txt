@@ -22,9 +22,7 @@ endif()
 
 add_library(modules STATIC ${modules_SRCS})
 target_link_libraries(modules PUBLIC
-  -Wl,--whole-archive
-  layers ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS}
-  -Wl,--no-whole-archive)
+  ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} ${kernels_nvidia_LIBS})
 
 # for test
 if(WITH_STANDALONE_TEST)

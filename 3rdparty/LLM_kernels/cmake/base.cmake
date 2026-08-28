@@ -11,8 +11,37 @@ function(cc_test TARGET_NAME)
     set(multiValueArgs SRCS DEPS LINKS ARGS)
     cmake_parse_arguments(cc_test "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
     add_executable(${TARGET_NAME} ${cc_test_SRCS})
-    target_link_libraries(${TARGET_NAME} PRIVATE ${cc_test_DEPS} ${cc_test_LINKS} gtest_main gtest gmock_main gmock -pthread)
-    add_dependencies(${TARGET_NAME} ${cc_test_DEPS} gtest_main gtest gmock_main gmock)
+    # When built inside KsanaLLM, parent provides llm_kernels_cc_test_runtime
+    # (libtorch_serving.so) so tests do not statically embed kernel archives
+    # (~100MB–1.2GB of DWARF + CUDA fatbin per exe). Standalone LLM_kernels
+    # keeps the original static DEPS/LINKS link line.
+    if(TARGET llm_kernels_cc_test_runtime)
+      target_link_libraries(${TARGET_NAME} PRIVATE
+        -Wl,--copy-dt-needed-entries -Wl,--allow-shlib-undefined
+        llm_kernels_cc_test_runtime
+        gtest_main gtest gmock_main gmock -pthread)
+      add_dependencies(${TARGET_NAME} ${cc_test_DEPS} llm_kernels_cc_test_runtime
+        gtest_main gtest gmock_main gmock)
+      foreach(_dep ${cc_test_DEPS} ${cc_test_LINKS})
+        if(TARGET ${_dep})
+          get_target_property(_dep_type ${_dep} TYPE)
+          # Kernel unit tests list the subject archive in DEPS; not every
+          # llm_kernels_nvidia_kernel_* is linked into torch_serving yet.
+          # Link STATIC/OBJECT deps; use COMPILE_ONLY for INTERFACE/header-only.
+          if(_dep_type STREQUAL "STATIC_LIBRARY" OR _dep_type STREQUAL "OBJECT_LIBRARY")
+            target_link_libraries(${TARGET_NAME} PRIVATE ${_dep})
+          else()
+            target_link_libraries(${TARGET_NAME} PRIVATE "$<COMPILE_ONLY:${_dep}>")
+          endif()
+        endif()
+      endforeach()
+      set_target_properties(${TARGET_NAME} PROPERTIES
+        BUILD_RPATH "${CMAKE_BINARY_DIR}/lib"
+        INSTALL_RPATH "$ORIGIN/../lib")
+    else()
+      target_link_libraries(${TARGET_NAME} PRIVATE ${cc_test_DEPS} ${cc_test_LINKS} gtest_main gtest gmock_main gmock -pthread)
+      add_dependencies(${TARGET_NAME} ${cc_test_DEPS} gtest_main gtest gmock_main gmock)
+    endif()
     add_test(NAME ${TARGET_NAME}
       COMMAND ${TARGET_NAME} ${cc_test_ARGS}
       WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})

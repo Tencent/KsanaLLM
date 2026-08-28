@@ -7,6 +7,7 @@
 
 #include "layers/flash_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
 #include "modules/basic/linear.h"
 

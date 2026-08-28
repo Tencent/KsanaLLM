@@ -14,11 +14,9 @@
 
 #include "csrc/utils/quant_type.h"
 #include "layers/base_layer.h"
+#include "layers/position_encoding.h"
 
 namespace ksana_llm {
-
-// The positional encoding.
-enum PositionEncoding { LEARNED_ABSOLUTE = 0, ROPE = 1, ALIBI = 2, NO_ROPE = 3 };
 
 #ifdef ENABLE_KUNLUN
 // Frees the process-wide neox-format cos/sin caches shared by all attention layers.
@@ -26,20 +24,6 @@ enum PositionEncoding { LEARNED_ABSOLUTE = 0, ROPE = 1, ALIBI = 2, NO_ROPE = 3 }
 // provided for a future dynamic model unload path.
 void ReleaseNeoxCosSinCache();
 #endif
-
-template <typename T, template <typename, typename, llm_kernels::utils::KVCacheType> class ATTENTION_LAYER>
-std::shared_ptr<BaseLayer> CreateAttentionLayer(DataType kv_cache_dtype) {
-  switch (kv_cache_dtype) {
-#ifdef ENABLE_CUDA
-    case TYPE_FP8_E5M2:
-      return std::make_shared<ATTENTION_LAYER<T, uint8_t, llm_kernels::utils::KVCacheType::kFp8E5M2>>();
-    case TYPE_FP8_E4M3:
-      return std::make_shared<ATTENTION_LAYER<T, uint8_t, llm_kernels::utils::KVCacheType::kFp8E4M3>>();
-#endif
-    default:
-      return std::make_shared<ATTENTION_LAYER<T, T, llm_kernels::utils::KVCacheType::kAuto>>();
-  }
-}
 
 class AttentionLayer : public BaseLayer {
  public:
@@ -112,7 +96,7 @@ class AttentionLayer : public BaseLayer {
   //                                                        infer_ops::split_norm_rope_neox.
   // Both are derived from the same base_/rotary_dim, so they stay numerically consistent.
   // The neox one is only built when a fused QK-norm path is active; it is shared across
-  // all layers via g_neox_cache_map (see attention_layer.cpp).
+  // all layers via g_neox_cache_map (see layers/kunlun/attention_layer.cpp).
   void* cos_sin_cache_ptr_ = nullptr;
   void* cos_sin_cache_neox_ptr_ = nullptr;
 

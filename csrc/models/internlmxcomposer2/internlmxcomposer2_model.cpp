@@ -4,6 +4,9 @@
 
 #include "models/internlmxcomposer2/internlmxcomposer2_model.h"
 
+#include "modules/basic/layernorm.h"
+#include "modules/basic/linear.h"
+
 namespace ksana_llm {
 
 InternlmxComposer2DecoderLayer::InternlmxComposer2DecoderLayer(int layer_idx, LayerCreationContext& creation_context,

@@ -9,6 +9,7 @@
 #include "layers/concat_layer.h"
 #include "layers/emb_lookup_layer.h"
 #include "models/glm4_moe/glm4_moe_mtp_draft_model.h"
+#include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
 #include "profiler/sched_event_tracer.h"
 

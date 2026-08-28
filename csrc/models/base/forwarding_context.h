@@ -8,11 +8,11 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "models/base/layer_creation_context.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
 #include "utils/tensor.h"
 
+#include "models/base/attention_forward_context.h"
 #include "models/base/model_communicator.h"
 #include "models/base/model_input.h"
 #include "models/base/model_output.h"

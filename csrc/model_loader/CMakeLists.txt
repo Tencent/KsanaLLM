@@ -14,7 +14,11 @@ list(FILTER model_loader_SRCS EXCLUDE REGEX ".*test.cpp")
 message(STATUS "model_loader_SRCS: ${model_loader_SRCS}")
 
 add_library(model_loader STATIC ${model_loader_SRCS})
-target_link_libraries(model_loader PUBLIC utils models)
+# Headers live under csrc/ (directory include). Do not PUBLIC-link `models`:
+# runtime → model_loader → models would make Unix Makefiles compile runtime
+# only after models.a. Undefined refs to models are resolved in ksana_llm_libs
+# --start-group (with models/runtime).
+target_link_libraries(model_loader PUBLIC utils)
 
 if(NOT WITH_LIGHTLY_CI_TEST)
   if(WITH_CUDA)

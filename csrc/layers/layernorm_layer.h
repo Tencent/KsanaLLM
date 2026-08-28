@@ -4,15 +4,13 @@
 #pragma once
 
 #include "layers/base_layer.h"
+#include "layers/norm_type.h"
 #ifdef ENABLE_ACL
 #  include "3rdparty/LLM_kernels/csrc/utils/ascend/atb_executor.h"
 #  include "3rdparty/LLM_kernels/csrc/utils/ascend/common.h"
 #endif
 
 namespace ksana_llm {
-
-// The layernorm type.
-enum class NormType { LAYERNORM = 0, RMSNORM = 1 };
 
 class LayernormLayer : public BaseLayer {
  public:

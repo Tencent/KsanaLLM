@@ -3,10 +3,12 @@
 ==============================================================================*/
 #pragma once
 
-#include "layers/attention_layer.h"  // Only for PositionEncoding, try to remove later
+#include <any>
+
 #include "layers/layer_workspace_manager.h"
 #include "layers/matmul_layer_factory.h"
 #include "layers/moe_layer_factory.h"
+#include "layers/position_encoding.h"
 #include "models/base/model_input.h"
 
 namespace ksana_llm {
@@ -82,12 +84,6 @@ struct ModelCreationConfig {
   void Init(const ModelConfig& model_config_, const RuntimeConfig& runtime_config, const Tensor& cos_sin_cache_tensor_,
             const Tensor& compress_cos_sin_cache_tensor_, PositionEncoding position_encoding, bool reuse_prefix_caching,
             int layer_num_on_node, const int* mrope_section_ptr, const int* xdrope_section_ptr);
-};
-
-// Temp, remove later
-struct AttentionForwardContext {
-  Tensor forward_shape;
-  Tensor flag_tensor;
 };
 
 }  // namespace ksana_llm

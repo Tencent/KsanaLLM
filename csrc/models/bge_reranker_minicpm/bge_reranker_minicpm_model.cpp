@@ -4,6 +4,7 @@
 
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_model.h"
 #include "layers/add_layer.h"
+#include "layers/input_refit_layer.h"
 #include "modules/basic/linear.h"
 
 namespace ksana_llm {

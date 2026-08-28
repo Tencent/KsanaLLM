@@ -4,6 +4,7 @@
 
 #include "modules/attention/multihead_latent_attention.h"
 
+#include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
 #include "utils/indexer_skip_config.h"
 #include "utils/tensor.h"

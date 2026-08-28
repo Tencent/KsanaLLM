@@ -5,7 +5,10 @@ list(FILTER TRITON_SRCS EXCLUDE REGEX ".*test.cpp")
 find_package(CUDAToolkit REQUIRED)
 
 add_library(llm_kernels_nvidia_kernel_triton STATIC ${TRITON_SRCS})
-target_link_libraries(llm_kernels_nvidia_kernel_triton PUBLIC utils ${TORCH_LIBRARIES} -lcuda -lcudart ksana_llm_libs
+# Do not PUBLIC-link ksana_llm_libs here: cc_test/static dependents would embed the
+# whole serving stack (~4.2GB debug + CUDA fatbin per exe). Tests use cpp_test()
+# and resolve symbols via libtorch_serving.so; production links these sources via kernels.a.
+target_link_libraries(llm_kernels_nvidia_kernel_triton PUBLIC utils ${TORCH_LIBRARIES} -lcuda -lcudart
     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_moe_utils
     ${CUDA_LIBRARIES})
 # Bake cmake's absolute TRITON_KERNEL_PATH so InitKernelsDir does not depend on cwd
@@ -25,7 +28,7 @@ target_compile_definitions(llm_kernels_nvidia_kernel_triton PUBLIC
 #     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
 
 file(GLOB_RECURSE FUSED_MOE_TEST_SRCS fused_moe_test.cpp)
-cc_test(fused_moe_test SRCS ${FUSED_MOE_TEST_SRCS} DEPS
+cpp_test(fused_moe_test SRCS ${FUSED_MOE_TEST_SRCS} DEPS
     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton)
 
 # file(GLOB_RECURSE FUSED_MOE_GPTQ_AWQ_TEST_SRCS fused_moe_gptq_awq_test.cpp)
@@ -53,12 +56,12 @@ cpp_test(humming_moe_fused_mul_sum_test SRCS tests/humming_moe_fused_mul_sum_tes
 #     llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
 
 set(FUSED_MOE_TUNED_CONFIG_TEST_SRCS fused_moe_tuned_config_test.cpp)
-cc_test(fused_moe_tuned_config_test SRCS ${FUSED_MOE_TUNED_CONFIG_TEST_SRCS} DEPS
-    llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
+cpp_test(fused_moe_tuned_config_test SRCS ${FUSED_MOE_TUNED_CONFIG_TEST_SRCS} DEPS
+    llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 
 set(TRITON_WRAPPER_TEST_SRCS triton_wrapper_test.cpp)
-cc_test(triton_wrapper_test SRCS ${TRITON_WRAPPER_TEST_SRCS} DEPS
-    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
+cpp_test(triton_wrapper_test SRCS ${TRITON_WRAPPER_TEST_SRCS} DEPS
+    llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 if(TARGET triton_wrapper_test)
   target_compile_definitions(triton_wrapper_test PRIVATE
     "TRITON_KERNEL_PATH=\"${TRITON_KERNEL_PATH}\"")
@@ -66,28 +69,28 @@ endif()
 
 if(HAS_SM90 OR HAS_SM90A)
     set(KDA_KERNEL_WRAPPER_TEST_SRCS kda_kernel_wrapper_test.cpp)
-    cc_test(kda_kernel_wrapper_test SRCS ${KDA_KERNEL_WRAPPER_TEST_SRCS} DEPS
-        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
+    cpp_test(kda_kernel_wrapper_test SRCS ${KDA_KERNEL_WRAPPER_TEST_SRCS} DEPS
+        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 endif()
 # GDN cubins are generated per-SM at runtime; L40/H20 (SM89/90) run the test,
 # A10 CI (sm86) is not a target platform — the canary skips without artifacts.
 if(HAS_SM89 OR HAS_SM90 OR HAS_SM90A)
     set(GDN_KERNEL_LAUNCH_TEST_SRCS gdn_kernel_launch_test.cpp)
-    cc_test(gdn_kernel_launch_test SRCS ${GDN_KERNEL_LAUNCH_TEST_SRCS} DEPS
-        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
+    cpp_test(gdn_kernel_launch_test SRCS ${GDN_KERNEL_LAUNCH_TEST_SRCS} DEPS
+        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 endif()
 
 if(ENABLE_DEEPSEEK_DEEPGEMM_FLAG)
     file(GLOB_RECURSE DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS deepseek_deepgemm_wrapper_test.cpp)
-    cc_test(deepseek_deepgemm_wrapper_test SRCS ${DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS} DEPS
-        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LINKS ${TORCH_LIBRARIES})
+    cpp_test(deepseek_deepgemm_wrapper_test SRCS ${DEEPSEEK_DEEPGEMM_WRAPPER_TEST_SRCS} DEPS
+        llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 
     set(FUSED_BATCHED_MOE_TEST_SRCS fused_batched_moe_test.cpp)
     cpp_test(fused_batched_moe_test SRCS ${FUSED_BATCHED_MOE_TEST_SRCS} DEPS
         llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton LIBS ${TORCH_LIBRARIES})
 
     set(LOW_LATENCY_ADAPTER_TEST_SRCS low_latency_adapter_test.cpp)
-    cc_test(low_latency_adapter_test SRCS ${LOW_LATENCY_ADAPTER_TEST_SRCS} DEPS
+    cpp_test(low_latency_adapter_test SRCS ${LOW_LATENCY_ADAPTER_TEST_SRCS} DEPS
         llm_kernels_nvidia_utils llm_kernels_nvidia_kernel_triton llm_kernels_nvidia_kernel_moe_cutlass_moe
-        LINKS ${TORCH_LIBRARIES})
+        LIBS ${TORCH_LIBRARIES})
 endif()

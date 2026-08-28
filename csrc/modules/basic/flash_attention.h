@@ -5,6 +5,7 @@
 
 #include <memory>
 
+#include "models/base/attention_forward_context.h"
 #include "models/base/layer_creation_context.h"
 
 namespace ksana_llm {

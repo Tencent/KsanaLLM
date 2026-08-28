@@ -4,6 +4,8 @@
 
 #include "models/mixtral/mixtral_model.h"
 
+#include "modules/basic/layernorm.h"
+
 namespace ksana_llm {
 
 MixtralDecoderLayer::MixtralDecoderLayer(int layer_idx, LayerCreationContext& creation_context,

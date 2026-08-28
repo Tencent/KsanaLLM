@@ -10,6 +10,8 @@
 
 #include "device/device_types.h"
 #include "device/device_utils.h"
+#include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/input_refit_layer.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/request.h"

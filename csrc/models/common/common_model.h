@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -16,37 +17,31 @@
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/context.h"
 #include "configure/environment.h"
-#include "layers/add_layer.h"
-#include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/base_layer.h"
-#include "layers/cast_layer.h"
-#include "layers/emb_lookup_layer.h"
-#include "layers/flash_attention_layer.h"
-#include "layers/input_refit_layer.h"
-#include "layers/layernorm_layer.h"
-#include "layers/matmul_layer_factory.h"
-#include "layers/paged_attention_layer.h"
-#include "layers/silu_mul_layer.h"
+#include "layers/norm_type.h"
+#include "layers/position_encoding.h"
 #include "models/base/base_model.h"
 #include "models/base/draft_model_interface.h"
 #include "models/base/forwarding_context.h"
+#include "models/base/layer_creation_context.h"
 #include "models/base/model_communicator.h"
 #include "models/base/model_delegate.h"
 #include "models/base/model_input.h"
 #include "models/base/model_output.h"
 #include "models/common_moe/moe_config.h"
 #include "models/communicator/tp_communicator.h"
+#include "modules/basic/mhc.h"
 #include "runtime/hidden_unit_buffer.h"
 #include "runtime/infer_stage.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 #include "utils/utils.h"
 
-#include "modules/basic/layernorm.h"
-#include "modules/basic/linear.h"
-#include "modules/basic/mhc.h"
-
 namespace ksana_llm {
+
+class InputRefitLayer;
+class Linear;
+class Layernorm;
 
 // The layernorm position type.
 enum class LayerNormPosition { PRE_NORM = 0, POST_NORM = 1 };

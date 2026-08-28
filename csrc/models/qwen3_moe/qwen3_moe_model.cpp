@@ -4,6 +4,8 @@
 
 #include "models/qwen3_moe/qwen3_moe_model.h"
 
+#include "modules/basic/layernorm.h"
+
 namespace ksana_llm {
 
 Qwen3MoeDecoderLayer::Qwen3MoeDecoderLayer(int layer_idx, TensorBuffer* moe_buffer,

@@ -1,0 +1,10 @@
+{
+  "spec_dir": "spec/models/TAPD-1070131059137615257-compile-headers-cmake-cycle/",
+  "produced_by_commit": "bbb9083f834c7e48bcf995016c616639bb18d708",
+  "produced_at": "2026-08-27T14:07:00+08:00",
+  "unit_test_targets": ["matmul_layers_test", "attention_layers_test"],
+  "integration_test_requested": false,
+  "retry_count": 0,
+  "max_retries": 3,
+  "prior_failure_summary": "compile_error: forwarding_context.h 缺 AttentionForwardContext 完整定义；common_model.h 缺 NormType 定义。已拆为两个小头并在使用点显式 include。"
+}

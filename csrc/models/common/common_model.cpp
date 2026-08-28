@@ -30,6 +30,14 @@
 #  include "layers/nvidia/replace_last_token.h"
 #endif
 
+#include "layers/assemble_tokens_hidden_layer.h"
+#include "layers/cast_layer.h"
+#include "layers/emb_lookup_layer.h"
+#include "layers/input_refit_layer.h"
+#include "modules/basic/layernorm.h"
+#include "modules/basic/linear.h"
+#include "modules/basic/mhc.h"
+
 namespace ksana_llm {
 
 void RecordRequestSchedEventWithFContext(ForwardingContext& forwarding_context, const char* type,
