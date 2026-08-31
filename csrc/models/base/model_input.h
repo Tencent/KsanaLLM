@@ -163,14 +163,14 @@ class ModelInput {
   // Kunlun-specific int32 tensors for xfa VectorParam (qlod/kvlod/prefix_kvlod).
   // device tensors are packed into input_pack_device_ (see BindInputPackDeviceViews).
   // host tensors are standalone LOCATION_HOST (directly consumed by layer ForwardT).
-  Tensor dp_prefill_q_offset_int32_tensor;   // device: qlod
+  Tensor dp_prefill_q_offset_int32_tensor;       // device: qlod
   Tensor dp_prefill_q_offset_int32_host_tensor;  // host: qlod
 
-  Tensor dp_input_offset_int32_tensor;        // device: kvlod
-  Tensor dp_input_offset_int32_host_tensor;       // host: kvlod
+  Tensor dp_input_offset_int32_tensor;       // device: kvlod
+  Tensor dp_input_offset_int32_host_tensor;  // host: kvlod
 
-  Tensor dp_input_prefix_int32_tensor;           // device: prefix_kvlod (packed into input_pack_device_)
-  Tensor dp_input_prefix_int32_host_tensor;      // host: prefix_kvlod [0, prefix_len_0, ...]
+  Tensor dp_input_prefix_int32_tensor;       // device: prefix_kvlod (packed into input_pack_device_)
+  Tensor dp_input_prefix_int32_host_tensor;  // host: prefix_kvlod [0, prefix_len_0, ...]
 #endif
 
   // The 3-dimentional index position for multimodal rotarty embedding.
@@ -182,6 +182,29 @@ class ModelInput {
   // Due to the presence of logits_custom_length and speculative_decoding, a single request may require extracting more
   // than one logit. In the standard case, only the last logit of each request needs to be retrieved
   Tensor logits_idx_uint64_tensor;
+
+  // Index mapping for batch shared
+  // When multiple requests within a batch share the same prefix, their computation can be reused
+  // Example: req 1 is [a,b,c], req 2 is [a,b,d], prefix [a,b] can be shared
+  // shared_idx_from_full: shared-position → full-position index map.
+  //   For each position in the shared (de-duplicated) token sequence, stores the
+  //   corresponding index in the full (padded) input sequence.
+  //   Size = number of non-shared tokens. Values ∈ [0, full_seq_len).
+  //   Example: [0,1,2,5]
+  std::vector<int> shared_idx_from_full;
+  // full_idx_from_shared: full-position → shared-position index map.
+  //   For each position in the full input sequence, stores the corresponding
+  //   index in the shared (de-duplicated) token sequence.
+  //   Size = total token count (shared + non-shared). Values ∈ [0, shared_seq_len).
+  //   Example: [0,1,2,0,1,3]
+  std::vector<int> full_idx_from_shared;
+  Tensor shared_idx_from_full_tensor;
+  Tensor full_idx_from_shared_tensor;
+
+  // Whether batch shared (intra-batch prefix de-duplication) is active for the current step.
+  // Batch shared is active iff the shared (de-duplicated) sequence is shorter than the full
+  // (padded) sequence, i.e. shared_idx_from_full.size() != full_idx_from_shared.size().
+  bool IsBatchSharedActive() const { return shared_idx_from_full.size() != full_idx_from_shared.size(); }
 
   // Tensors to hold pairs(pos, data_length) and embeddings ptr of positions for input_refit on the CPU.
   struct {
@@ -409,6 +432,8 @@ class ModelInput {
   void PrepareInputInfo(const std::vector<ForwardRequest>& forward_reqs);
   // Prepare information related to tokens of the current batch of requests
   void PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
+  // Prepare index mappings required for batch sharing
+  void PrepareBatchShared(const std::vector<ForwardRequest>& forward_reqs);
 
   void PreparePrefill();
   void PrepareDecode();

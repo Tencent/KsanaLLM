@@ -140,8 +140,7 @@ class CacheManagerInterface {
   // mamba_kv_cache_block_id（出参，同 SWA out 参数契约）：mamba working block 物理 ID，
   // 未配置 mamba 或分配失败为 -1；随 FA/SWA 分配原子写回，调用方无需二次查询。
   virtual Status AllocateRequestBlocks(int64_t req_id, size_t block_num, std::vector<int>& req_block_ids,
-                                       std::vector<int>& swa_req_block_ids,
-                                       std::vector<size_t>& swa_block_idx_offsets,
+                                       std::vector<int>& swa_req_block_ids, std::vector<size_t>& swa_block_idx_offsets,
                                        int& mamba_kv_cache_block_id) = 0;
 
   virtual void UpdateFlexibleCache(int64_t req_id, const std::vector<int>& token_ids, int shared_token_num,
@@ -201,6 +200,13 @@ class CacheManagerInterface {
   virtual void DestroyFinishedRequest(int64_t req_id) = 0;
 
   virtual bool IsPrefixCachingEnabled() = 0;
+
+  // Retrieve batch shared prefix among the current batch of scheduled requests based on input token IDs.
+  virtual void AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids, const size_t shared_token_num,
+                              const size_t seq_token_num, std::vector<int64_t>& shared_req_ids) = 0;
+
+  // Clear information about the batch shared prefix from the last batch of scheduled requests.
+  virtual void ClearBatchShared() = 0;
 };
 
 }  // namespace ksana_llm

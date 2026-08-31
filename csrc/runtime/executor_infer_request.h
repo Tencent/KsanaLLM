@@ -227,6 +227,9 @@ class ExecutorInferRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
+  // A list of other request ids in the same batch that share a prefix with the request.
+  std::vector<int64_t> shared_req_ids;
+
   // A vector containing pointers to FlexibleCachedCopyTask objects, which represent tasks that involve copying data
   // flexibly between different memory regions.
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;
@@ -268,6 +271,9 @@ class InferRequestPatch {
 
   // The prefix cache tokens number
   int prefix_cache_len = 0;
+
+  // A list of other request ids in the same batch that share a prefix with the request.
+  std::vector<int64_t> shared_req_ids;
 
   // The kv cache blocks this request used, shared across devices.
   std::vector<int> delta_kv_cache_blocks;

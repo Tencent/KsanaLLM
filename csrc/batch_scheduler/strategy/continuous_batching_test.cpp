@@ -71,6 +71,8 @@ class FinishPathCacheManager : public CacheManagerInterface {
   void EndSwaPutHold(int64_t) override {}
   void DestroyFinishedRequest(int64_t req_id) override { destroyed.push_back(req_id); }
   bool IsPrefixCachingEnabled() override { return false; }
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void ClearBatchShared() override {}
 
   std::vector<int64_t> destroyed;
 };
@@ -148,6 +150,9 @@ class ContinuousBatchingTest : public testing::Test {
     CacheManagerConfig cache_manager_config;
     cache_manager_config.tensor_para_size = kTpNum;
     cache_manager_config.enable_prefix_caching = false;
+    if (test_name.find("BatchSharedTest") != std::string::npos) {
+      cache_manager_config.enable_batch_shared = true;
+    }
     auto cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
     cache_manager->InitializeCachedBlocks();
     continuous_batching_strategy_->SetCacheManager(cache_manager);
@@ -308,8 +313,56 @@ TEST_F(ContinuousBatchingTest, ProcessSplitFuseTokenTest) {
     EXPECT_FALSE(stop_schedule);
     EXPECT_EQ(req->forwarding_tokens.size(), expect_len);
   }
+}*/
+
+// 测试BatchShared功能
+TEST_F(ContinuousBatchingTest, BatchSharedTest) {
+  const auto cache_manager = continuous_batching_strategy_->GetCacheManager();
+
+  // 创建第一个测试请求
+  auto ksana_python_input1 = std::make_shared<KsanaPythonInput>();
+  auto req_ctx1 = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request1 = std::make_shared<Request>(ksana_python_input1, req_ctx1);
+  auto req1 = std::make_shared<InferRequest>(request1, 0);
+  req1->req_id = 1;
+  req1->cache_manager = cache_manager;
+
+  // 设置req1调度状态
+  req1->input_tokens = {1, 2, 3};
+  req1->output_tokens = req1->input_tokens;
+  req1->ResetPrefillingTokens();
+  req1->kv_cache_blocks = {0, 1, 2, 10, 11, 12};
+  req1->block_token_num = 16;
+
+  // 创建第二个测试请求
+  auto ksana_python_input2 = std::make_shared<KsanaPythonInput>();
+  auto req_ctx2 = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request2 = std::make_shared<Request>(ksana_python_input2, req_ctx2);
+  auto req2 = std::make_shared<InferRequest>(request2, 0);
+  req2->req_id = 2;
+  req2->cache_manager = cache_manager;
+
+  // 设置req2调度状态
+  req2->input_tokens = {1, 2, 3};
+  req2->output_tokens = req2->input_tokens;
+  req2->ResetPrefillingTokens();
+  req2->kv_cache_blocks = {0, 1, 2, 10, 11, 12};
+  req2->block_token_num = 16;
+
+  // 将请求添加到等待队列
+  std::vector<std::shared_ptr<InferRequest>> waiting_reqs{req1, req2};
+
+  continuous_batching_strategy_->Schedule(waiting_reqs);
+
+  // 验证第一个请求在AddBatchShared后没有变化（因为它是第一个插入的）
+  EXPECT_TRUE(req1->shared_req_ids.empty());
+
+  // 验证第二个请求在经过AddBatchShared后shared_req_id为[1, 1]
+  // 根据BatchSharedTrie的实现，第二个请求会在位置0和1找到与第一个请求的匹配
+  EXPECT_EQ(req2->shared_req_ids.size(), 2);
+  EXPECT_EQ(req2->shared_req_ids[0], 1);
+  EXPECT_EQ(req2->shared_req_ids[1], 1);
 }
-*/
 // 测试ProcessDecodeTransferQueue函数 - 使用 PREFILL role 避免 connector 依赖
 // 仅测试 IsRecvDone 路径（无 transfer meta 时返回 -1，请求保留在 transfer_queue）
 TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {
@@ -800,6 +853,8 @@ class ControllableCacheManager : public CacheManagerInterface {
   void EndSwaPutHold(int64_t) override {}
   void DestroyFinishedRequest(int64_t) override {}
   bool IsPrefixCachingEnabled() override { return false; }
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void ClearBatchShared() override {}
 
   size_t usable_blocks = 0;
   size_t step_blocks = 1;

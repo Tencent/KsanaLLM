@@ -413,6 +413,9 @@ static Status SerializeInferRequests(
     // prefix_cache_len
     SerializePod<int>(snap ? snap->prefix_cache_len : req->prefix_cache_len, ptr, offset);
 
+    // shared_req_ids (intra-batch prefix sharing)
+    SerializeVector<int64_t>(req->shared_req_ids, ptr, offset);
+
     // flexible_cached_copy_tasks, not supported
 
     // ngram_dict, not supported.
@@ -574,6 +577,9 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
     // prefix_cache_len
     req->prefix_cache_len = DeserializePod<int>(ptr, offset);
 
+    // shared_req_ids (intra-batch prefix sharing)
+    DeserializeVector<int64_t>(req->shared_req_ids, ptr, offset);
+
     // flexible_cached_copy_tasks, not supported
 
     // ngram_dict, not supported.
@@ -647,6 +653,9 @@ static Status SerializeInferRequestPatches(const std::vector<std::shared_ptr<Inf
     // prefix_cache_len
     SerializePod<int>(req->prefix_cache_len, ptr, offset);
 
+    // shared_req_ids (intra-batch prefix sharing)
+    SerializeVector<int64_t>(req->shared_req_ids, ptr, offset);
+
     // delta_kv_cache_blocks
     SerializeVector<int>(req->delta_kv_cache_blocks, ptr, offset);
 
@@ -705,6 +714,9 @@ static Status DeserializeInferRequestPatches(std::vector<std::shared_ptr<InferRe
 
     // prefix_cache_len
     req_patch->prefix_cache_len = DeserializePod<int>(ptr, offset);
+
+    // shared_req_ids (intra-batch prefix sharing)
+    DeserializeVector<int64_t>(req_patch->shared_req_ids, ptr, offset);
 
     // delta_kv_cache_blocks
     DeserializeVector<int>(req_patch->delta_kv_cache_blocks, ptr, offset);
@@ -777,6 +789,8 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
       patch_req->req_id = req->req_id;
       patch_req->infer_stage = req->infer_stage;
       patch_req->prefix_cache_len = req->prefix_cache_len;
+      // shared_req_ids (intra-batch prefix sharing, recomputed each Schedule)
+      patch_req->shared_req_ids = req->shared_req_ids;
       // pd_v2: kv_from_remote is per-request (not snapshot-tracked), so it is set
       // directly here; the remaining fields are populated from the snapshot below.
       patch_req->kv_from_remote = req->pd_v2.kv_from_remote;

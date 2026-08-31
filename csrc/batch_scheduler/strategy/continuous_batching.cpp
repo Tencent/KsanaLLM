@@ -592,10 +592,9 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
     const size_t max_required_token_num = GetMaxRequiredTokenNum(req->GetPlanningSequenceLen());
     const size_t req_step_block_num = cache_manager_->GetRequestStepBlockNumber(req->req_id, max_required_token_num);
 
-    Status status =
-        cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
-                                              req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
-                                              req->mamba_kv_cache_block_id);
+    Status status = cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
+                                                          req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
+                                                          req->mamba_kv_cache_block_id);
     if (status.OK()) {
       DetermineDraftNum(req);
       batch_state_->schedule_output->running_reqs.push_back(req);
@@ -863,10 +862,9 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       per_dp_batch_size++;
       scheduler_ticktok_->Unlock();
 
-      Status status =
-          cache_manager_->AllocateRequestBlocks(req->req_id, req_step_block_num, req->kv_cache_blocks,
-                                                req->swa_kv_cache_blocks, req->swa_kv_cache_block_idx_offsets,
-                                                req->mamba_kv_cache_block_id);
+      Status status = cache_manager_->AllocateRequestBlocks(
+          req->req_id, req_step_block_num, req->kv_cache_blocks, req->swa_kv_cache_blocks,
+          req->swa_kv_cache_block_idx_offsets, req->mamba_kv_cache_block_id);
       if (status.OK()) {
         step_not_kv_cached_token_num += seq_token_num - shared_token_num;
 
@@ -896,6 +894,10 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         // pd_v2 split-fuse: whether this forward is the final prefill chunk.
         req->is_last_prefill_step = is_last_prefill_step;
         batch_state_->schedule_output->running_reqs.push_back(req);
+        // Update batch shared prefix information after split fuse
+        // Must be called AFTER the request is confirmed admitted into running_reqs.
+        cache_manager_->AddBatchShared(req->req_id, req->GetPrefillingTokens(), shared_token_num, seq_token_num,
+                                       req->shared_req_ids);
         StampOnce(req->scheduled_time_us);
         if (is_last_prefill_step) {
           if (connector_config_.group_role == GroupRole::PREFILL && !req->is_mock_req) {
@@ -959,6 +961,8 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   if (global_cache_put_tracker_ != nullptr) {
     global_cache_put_tracker_->DrainPutCompletions();
   }
+  // Clear batch shared prefix information
+  cache_manager_->ClearBatchShared();
   scheduler_ticktok_->SetThreadIndex(dp_group_id_);
   if (dp_group_id_ == 0) {
     scheduler_shared_counter_->step_batch_size.Reset(0);

@@ -80,7 +80,7 @@ TEST_F(IpcFuncWrapperCommunicationTest, MulticastCommunicationTest) {
     context->global->InitDistributedConfig();
 
     context->device = std::make_shared<DeviceContext>(executor_num);
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
     context->device->ext->InitNcclParam(nccl_uid);
     // Force multicast for testing
     context->device->ext->is_multicast_supported_ = true;
@@ -97,7 +97,7 @@ TEST_F(IpcFuncWrapperCommunicationTest, MulticastCommunicationTest) {
     [[maybe_unused]] Tensor input(MemoryLocation::LOCATION_MULTICAST, TYPE_FP16, {1024});
     auto nvls_handle = nvls_mcast_memory->GetNvlsHandle();
     EXPECT_NE(nvls_handle, nullptr);
-#endif
+#  endif
 
     // Sync executor
     executor_wrapper->AddExecutor();
@@ -105,7 +105,7 @@ TEST_F(IpcFuncWrapperCommunicationTest, MulticastCommunicationTest) {
     // Await completion of multicast initialization
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-#ifdef ENABLE_CUDA
+#  ifdef ENABLE_CUDA
     // Check IPC handle
     EXPECT_EQ(nvls_handle->peer_uc_vas.size(), executor_num);
     EXPECT_EQ(nvls_handle->peer_uc_handles.size(), executor_num);
@@ -115,7 +115,7 @@ TEST_F(IpcFuncWrapperCommunicationTest, MulticastCommunicationTest) {
     for (const auto& ipc_handle : ipc_handles) {
       EXPECT_GE(ipc_handle.fd, 0);
     }
-#endif
+#  endif
 
     std::exit(0);
   };
@@ -383,6 +383,8 @@ class RecordingCacheManagerForPutDone : public CacheManagerInterface {
     return Status();
   }
   bool IsPrefixCachingEnabled() override { return false; }
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void ClearBatchShared() override {}
 
   std::vector<int64_t> destroy_ids;
   std::vector<int64_t> end_swa_put_hold_ids;

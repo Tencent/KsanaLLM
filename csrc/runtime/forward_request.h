@@ -115,6 +115,9 @@ struct ForwardRequest {
   // The prefix cache tokens number
   int prefix_cache_len = 0;
 
+  // A list of other request ids in the same batch that share a prefix with the request (non-owning).
+  const std::vector<int64_t>* shared_req_ids = nullptr;
+
   // The sampling config.
   SamplingConfig* sampling_config = nullptr;
 

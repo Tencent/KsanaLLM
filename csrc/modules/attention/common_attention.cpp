@@ -28,6 +28,9 @@ CommonAttention::CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, 
   }
   flash_attentions_ = std::make_shared<FlashAttention>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention>(is_neox, creation_context, model_creation_config.attn_config);
+
+  gather_first_dim_layer_ = std::make_unique<GatherFirstDimLayer>();
+  gather_first_dim_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 }
 
 Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
@@ -36,6 +39,14 @@ Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   auto& shared_buffer_tensors = reduce_buffer_tensors;
   auto& paged_buffer_tensors = reduce_buffer_tensors;
+
+  // Restore the batch shared prefix before attention
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    STATUS_CHECK_RETURN(gather_first_dim_layer_->Forward(
+        &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->full_idx_from_shared_tensor,
+        &hidden_buffer_tensors_1[0]));
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
+  }
 
   // MMHA Flash/Paged Attention
   if (layer_idx_ == 0 && !forwarding_context.IsGraphCapturing()) {
@@ -65,6 +76,14 @@ Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                paged_buffer_tensors, kv_cache_buffer_tensors[0],
                                forwarding_context.GetAttentionForwardContext(), query_layernorm_weight_,
                                key_layernorm_weight_);
+  }
+
+  // Remove the batch shared prefix after attention
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    STATUS_CHECK_RETURN(gather_first_dim_layer_->Forward(
+        &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->shared_idx_from_full_tensor,
+        &hidden_buffer_tensors_1[0]));
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
   }
 
   // Attn o_proj MatMul

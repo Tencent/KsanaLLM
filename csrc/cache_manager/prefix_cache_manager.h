@@ -222,6 +222,13 @@ class PrefixCacheManager : public CacheManagerInterface,
 
   bool IsPrefixCachingEnabled() override;
 
+  // Retrieve batch shared prefix among the current batch of scheduled requests based on input token IDs.
+  void AddBatchShared(int64_t req_id, const std::vector<int>& input_token_ids, const size_t shared_token_num,
+                      const size_t seq_token_num, std::vector<int64_t>& shared_req_ids) override;
+
+  // Clear information about the batch shared prefix from the last batch of scheduled requests.
+  void ClearBatchShared() override;
+
  private:
   // Ensures free_cached_blocks_ has >= fa_block_num entries (calling FreeCachedBlocks if
   // needed), then allocates fa_block_num new FA blocks and appends them to

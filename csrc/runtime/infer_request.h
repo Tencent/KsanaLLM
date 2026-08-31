@@ -431,6 +431,9 @@ class InferRequest {
   // The flexible cache tokens number
   size_t flexible_cache_len = 0;
 
+  // A list of other request ids in the same batch that share a prefix with the request.
+  std::vector<int64_t> shared_req_ids;
+
   // A vector containing pointers to FlexibleCachedCopyTask objects, which represent tasks that involve copying data
   // flexibly between different memory regions.
   std::vector<FlexibleCachedCopyTask> flexible_cached_copy_tasks;

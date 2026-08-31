@@ -23,7 +23,7 @@
 #include "cache_manager/cache_layout/mamba_cache_layout.h"
 #include "device/device_utils.h"
 #ifdef ENABLE_CUDA
-#include "device/nvidia/cuda_utils.h"
+#  include "device/nvidia/cuda_utils.h"
 #endif
 #include "models/common/common_config.h"
 #include "models/common_moe/moe_config.h"
@@ -119,9 +119,9 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const ModelConfig 
   }
 
   const QuantConfig &quant = model_config.quant_config;
-  const bool fp8_blockwise_128 =
-      quant.is_fp8_blockwise && quant.weight_block_size.size() == 2 &&
-      quant.weight_block_size[0] == kHpcMoeBlockSize && quant.weight_block_size[1] == kHpcMoeBlockSize;
+  const bool fp8_blockwise_128 = quant.is_fp8_blockwise && quant.weight_block_size.size() == 2 &&
+                                 quant.weight_block_size[0] == kHpcMoeBlockSize &&
+                                 quant.weight_block_size[1] == kHpcMoeBlockSize;
   const bool fp8_per_tensor = !quant.is_fp8_blockwise && quant.method == QUANT_FP8_E4M3 &&
                               quant.is_checkpoint_fp8_serialized && quant.is_activation_scheme_static;
   if (!fp8_blockwise_128 && !fp8_per_tensor) {
@@ -157,7 +157,7 @@ void ScheduleConfigParser::Reset() {
   runtime_config_ = {};
 }
 
-Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
+void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
   // Read global setting.
   runtime_config_.parallel_basic_config.tensor_parallel_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.tensor_para_size", 0);
@@ -352,6 +352,20 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
     pipeline_config_.pipeline_para_comm_type = DistributedCommunicationType::SCATTER;
   }
 
+  // Environment-driven runtime toggles.
+  if (std::getenv("ENABLE_O_PROJ_OUT_OF_DP") != nullptr) {
+    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_tensor_parallel_size == 1,
+                         "ENABLE_O_PROJ_OUT_OF_DP only support attn_tensor_parallel_size=1");
+    runtime_config_.enable_o_proj_out_of_dp = true;
+  }
+
+  if (std::getenv("FORCE_NON_CONTIGUOUS_SWA") != nullptr && strcmp(std::getenv("FORCE_NON_CONTIGUOUS_SWA"), "1") == 0) {
+    runtime_config_.force_non_contiguous_swa_mode = true;
+    KLLM_LOG_WARNING << "FORCE_NON_CONTIGUOUS_SWA=1: all flash batches will use the SWA cache buffer path.";
+  }
+}
+
+void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
   // Read batch scheduler config.
   int scheduler_type_int =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.scheduler_type", 0);
@@ -490,17 +504,11 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   // aggregates them without knowing the specific speculative method.
   auto spec_profile = SpeculativeRegistry::Get().Aggregate(batch_scheduler_config_);
   batch_scheduler_config_.max_decode_tokens_per_req = 1 + spec_profile.extra_decode_tokens_per_req;
+}
 
-  if (std::getenv("ENABLE_O_PROJ_OUT_OF_DP") != nullptr) {
-    KLLM_CHECK_WITH_INFO(runtime_config_.parallel_basic_config.attn_tensor_parallel_size == 1,
-                         "ENABLE_O_PROJ_OUT_OF_DP only support attn_tensor_parallel_size=1");
-    runtime_config_.enable_o_proj_out_of_dp = true;
-  }
-
-  if (std::getenv("FORCE_NON_CONTIGUOUS_SWA") != nullptr && strcmp(std::getenv("FORCE_NON_CONTIGUOUS_SWA"), "1") == 0) {
-    runtime_config_.force_non_contiguous_swa_mode = true;
-    KLLM_LOG_WARNING << "FORCE_NON_CONTIGUOUS_SWA=1: all flash batches will use the SWA cache buffer path.";
-  }
+Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
+  ParseRuntimeConfig(yaml_reader, model_config);
+  ParseBatchSchedulerConfig(yaml_reader, model_config);
 
   // Read block manager config.
   block_manager_config_.device_allocator_config.block_token_num =
@@ -549,6 +557,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_auto_prefix_cache", false);
   cache_manager_config_.enable_non_contiguous_swa_mode = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.cache_manager.enable_non_contiguous_swa_mode", false);
+  cache_manager_config_.enable_batch_shared = yaml_reader.GetScalar<bool>(
+      yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_intra_batch_prefix_cache", false);
   // Platform/model-specific overrides: disable unsupported features before the generic dependency check below.
 #ifdef ENABLE_ACL
   if (cache_manager_config_.enable_prefix_caching) {
@@ -564,6 +574,16 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
     if (batch_scheduler_config_.split_fuse_token_num > 0) {
       KLLM_LOG_WARNING << "SplitFuse not support Visual Model, will change split_fuse_token_num as 0";
       batch_scheduler_config_.split_fuse_token_num = 0;
+    }
+    if (cache_manager_config_.enable_batch_shared) {
+      KLLM_LOG_WARNING << "IntraBatchPrefixCaching not support Visual Model, will change enable_batch_shared as false";
+      cache_manager_config_.enable_batch_shared = false;
+    }
+  }
+  if (model_config.use_mla) {
+    if (cache_manager_config_.enable_batch_shared) {
+      KLLM_LOG_WARNING << "IntraBatchPrefixCaching not support MLA Model, will change enable_batch_shared as false";
+      cache_manager_config_.enable_batch_shared = false;
     }
   }
 
@@ -706,7 +726,9 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
     }
     runtime_config_.moe_backend_config.moe_impl_choice = choice;
     KLLM_LOG_INFO << "moe_impl: "
-                  << (choice == MoeChoice::AUTO ? "auto" : choice == MoeChoice::HPC ? "hpc" : "default");
+                  << (choice == MoeChoice::AUTO  ? "auto"
+                      : choice == MoeChoice::HPC ? "hpc"
+                                                 : "default");
   }
 
   // Read MOE topk score threshold
@@ -1220,10 +1242,10 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
 #else
   const int device_sm_version = 0;
 #endif
-  runtime_config_.moe_backend_config.use_hpc_moe = ResolveUseHpcMoe(
-      runtime_config_.moe_backend_config.moe_impl_choice, model_config,
-      runtime_config_.parallel_basic_config.moe_tensor_para_size, runtime_config_.moe_all_to_all_mode,
-      device_sm_version);
+  runtime_config_.moe_backend_config.use_hpc_moe =
+      ResolveUseHpcMoe(runtime_config_.moe_backend_config.moe_impl_choice, model_config,
+                       runtime_config_.parallel_basic_config.moe_tensor_para_size, runtime_config_.moe_all_to_all_mode,
+                       device_sm_version);
 
   runtime_config_.inter_data_type = model_config.weight_data_type;
   // TODO(robertyuan): These members should be removed from other configs
@@ -1250,6 +1272,7 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
                                runtime_config_.enable_non_contiguous_swa_mode,
                                runtime_config_.force_non_contiguous_swa_mode);
 
+  runtime_config_.enable_batch_shared = cache_manager_config_.enable_batch_shared;
   runtime_config_.separate_prefill_decode = (connector_config_.group_role != GroupRole::NONE);
   runtime_config_.is_decode_only = (connector_config_.group_role == GroupRole::DECODE);
   // pd_v2 Decode is NOT decode-only: the local-bypass fast path

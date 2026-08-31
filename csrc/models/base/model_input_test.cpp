@@ -23,9 +23,9 @@
 #include "models/base/attention_meta/mla_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
 #include "models/base/model_input.h"
-#include "runtime/speculative/mtp/mtp_gather_index_builder.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
+#include "runtime/speculative/mtp/mtp_gather_index_builder.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
 
@@ -91,6 +91,9 @@ class ModelInputTest : public testing::Test {
     } else if (test_name.find("PrepareInputLengthTest") != std::string::npos) {
       model_config.use_dsa = true;
       runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
+    }
+    if (test_name.find("PrepareBatchSharedTest") != std::string::npos) {
+      runtime_config.enable_batch_shared = true;
     }
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
@@ -1523,5 +1526,131 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
 }
 
 #endif  // defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+
+TEST_F(ModelInputTest, PrepareBatchSharedTest) {
+  auto PrepareBasicForwardRequests = [](size_t req_count, const std::vector<std::vector<int>>& token_lists,
+                                        const std::vector<std::vector<int64_t>>& shared_req_ids_lists = {}) {
+    static std::vector<ForwardRequest> forward_reqs_storage;
+    forward_reqs_storage.clear();
+    forward_reqs_storage.reserve(req_count);
+
+    static std::vector<std::vector<int64_t>> shared_req_ids_lists_storage;
+    shared_req_ids_lists_storage = shared_req_ids_lists;
+
+    for (size_t i = 0; i < req_count; ++i) {
+      auto& req = forward_reqs_storage.emplace_back();
+      req.forwarding_tokens = std::make_shared<std::vector<int>>(token_lists[i]);
+      req.req_id = i;
+      req.prefix_cache_len = 0;
+
+      if (i < shared_req_ids_lists.size()) {
+        req.shared_req_ids = &shared_req_ids_lists_storage[i];
+      }
+    }
+    return forward_reqs_storage;
+  };
+
+  auto SetupModelInputState = [&](size_t multi_token_num, size_t single_token_num,
+                                  const std::vector<size_t>& offset_list, const std::vector<size_t>& prefix_list,
+                                  const std::vector<ForwardRequest>& forward_reqs) {
+    model_input->multi_token_request_num = multi_token_num;
+    model_input->single_token_request_num = single_token_num;
+    model_input->input_offset_list_uint64 = offset_list;
+    model_input->input_prefix_list_uint64 = prefix_list;
+    std::vector<int> input_ids_cpu;
+    for (const auto& req : forward_reqs) {
+      input_ids_cpu.insert(input_ids_cpu.end(), req.forwarding_tokens->begin(), req.forwarding_tokens->end());
+    }
+    model_input->input_ids_cpu = std::move(input_ids_cpu);
+  };
+
+  auto ResetModelInputState = [&]() {
+    model_input->cpu_input_refit_tensor.emb_tensors.clear();
+    model_input->runtime_config_.enable_flexible_caching = false;
+  };
+
+  // 当cpu_input_refit_tensor.emb_tensors非空时，方法应该提前返回
+  {
+    model_input->cpu_input_refit_tensor.emb_tensors.resize(1);
+
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10}, {20}});
+    model_input->shared_idx_from_full = {1, 2};
+    model_input->full_idx_from_shared = {3};
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_TRUE(model_input->shared_idx_from_full.empty());
+    EXPECT_TRUE(model_input->full_idx_from_shared.empty());
+
+    ResetModelInputState();
+  }
+
+  // 当开启flexible caching时，方法应该提前返回
+  {
+    model_input->cpu_input_refit_tensor.emb_tensors.clear();
+    model_input->runtime_config_.enable_flexible_caching = true;
+
+    auto forward_reqs = PrepareBasicForwardRequests(1, {{10, 20, 30}});
+    model_input->shared_idx_from_full = {1, 2};
+    model_input->full_idx_from_shared = {3};
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_TRUE(model_input->shared_idx_from_full.empty());
+    EXPECT_TRUE(model_input->full_idx_from_shared.empty());
+
+    ResetModelInputState();
+  }
+
+  // 当有shared_req_ids时，正常处理batch shared逻辑
+  {
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30}}, {{}, {0, 0}});
+    SetupModelInputState(2, 0, {0, 3, 6}, {0, 0, 0}, forward_reqs);
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_EQ(model_input->shared_idx_from_full.size(), 4);
+    EXPECT_EQ(model_input->shared_idx_from_full[0], 0);
+    EXPECT_EQ(model_input->shared_idx_from_full[1], 1);
+    EXPECT_EQ(model_input->shared_idx_from_full[2], 2);
+    EXPECT_EQ(model_input->shared_idx_from_full[3], 5);
+    EXPECT_EQ(model_input->full_idx_from_shared.size(), 6);
+    EXPECT_EQ(model_input->full_idx_from_shared[0], 0);
+    EXPECT_EQ(model_input->full_idx_from_shared[1], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[2], 2);
+    EXPECT_EQ(model_input->full_idx_from_shared[3], 0);
+    EXPECT_EQ(model_input->full_idx_from_shared[4], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[5], 3);
+    EXPECT_EQ(model_input->shared_idx_from_full_tensor.shape[0], model_input->shared_idx_from_full.size());
+    EXPECT_EQ(model_input->full_idx_from_shared_tensor.shape[0], model_input->full_idx_from_shared.size());
+
+    ResetModelInputState();
+  }
+
+  // 当有shared_req_ids，但乱序时，仍正常处理batch shared逻辑
+  {
+    auto forward_reqs = PrepareBasicForwardRequests(2, {{10, 20, 30}, {10, 20, 30}}, {{1, 1}, {}});
+    SetupModelInputState(2, 0, {0, 3, 6}, {0, 0, 0}, forward_reqs);
+
+    model_input->PrepareBatchShared(forward_reqs);
+
+    EXPECT_EQ(model_input->shared_idx_from_full.size(), 4);
+    EXPECT_EQ(model_input->shared_idx_from_full[0], 2);
+    EXPECT_EQ(model_input->shared_idx_from_full[1], 3);
+    EXPECT_EQ(model_input->shared_idx_from_full[2], 4);
+    EXPECT_EQ(model_input->shared_idx_from_full[3], 5);
+    EXPECT_EQ(model_input->full_idx_from_shared.size(), 6);
+    EXPECT_EQ(model_input->full_idx_from_shared[0], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[1], 2);
+    EXPECT_EQ(model_input->full_idx_from_shared[2], 0);
+    EXPECT_EQ(model_input->full_idx_from_shared[3], 1);
+    EXPECT_EQ(model_input->full_idx_from_shared[4], 2);
+    EXPECT_EQ(model_input->full_idx_from_shared[5], 3);
+    EXPECT_EQ(model_input->shared_idx_from_full_tensor.shape[0], model_input->shared_idx_from_full.size());
+    EXPECT_EQ(model_input->full_idx_from_shared_tensor.shape[0], model_input->full_idx_from_shared.size());
+
+    ResetModelInputState();
+  }
+}
 
 }  // namespace ksana_llm

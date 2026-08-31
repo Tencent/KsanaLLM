@@ -91,6 +91,7 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   forward_req.xdrotary_embedding_pos_offset = &(req_ptr->xdrotary_embedding_pos_offset);
   forward_req.flexible_cache_len = req_ptr->flexible_cached_copy_tasks.size();
   forward_req.prefix_cache_len = req_ptr->prefix_cache_len + forward_req.flexible_cache_len;
+  forward_req.shared_req_ids = &(req_ptr->shared_req_ids);
   forward_req.sampling_config = &(req_ptr->sampling_config);
   forward_req.attn_dp_group_id = req_ptr->attn_dp_group_id;
   forward_req.block_allocator_manager = block_allocator_manager_;

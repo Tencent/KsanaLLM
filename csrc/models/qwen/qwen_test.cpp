@@ -65,6 +65,10 @@ class QwenTest : public testing::Test {
     block_manager_config.host_allocator_config.blocks_num = block_manager_config.device_allocator_config.blocks_num;
 
     env->GetRuntimeConfig(runtime_config);
+    const std::string test_name = testing::UnitTest::GetInstance()->current_test_info()->name();
+    if (test_name.find("ForwardBF16WithBatchSharedTest") != std::string::npos) {
+      runtime_config.enable_batch_shared = true;
+    }
 
     env->GetPipelineConfig(pipeline_config);
 
@@ -116,11 +120,6 @@ class QwenTest : public testing::Test {
   void TestQwenForward() {
     int device_id = 0;
     SetDevice(device_id);
-    std::filesystem::path model_path(model_config.path);
-    if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
-      EXPECT_TRUE(std::filesystem::exists(model_path));
-    }
     Event start;
     Event stop;
     float milliseconds = 0;
@@ -302,10 +301,137 @@ class QwenTest : public testing::Test {
     EventDestroy(start);
     DeviceSynchronize();
   }
+
+  void TestQwenForwardWithBatchShared() {
+    int device_id = 0;
+    SetDevice(device_id);
+
+    std::unique_ptr<WeightInstance> weight_instance =
+        std::make_unique<WeightInstance>(model_config, runtime_config, context);
+    weight_instance->Load();
+    std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight();
+    std::shared_ptr<QwenModel> qwen =
+        std::make_shared<QwenModel>(model_config, runtime_config, device_id, context, qwen_weight, block_cache_layout_);
+
+    const std::vector<int> input_ids_0 = {233, 1203, 5};
+    const std::vector<int> input_ids_1 = {233, 1203, 9};
+    const std::vector<int64_t> empty_shared;
+    const std::vector<int64_t> shared_with_req0 = {0, 0};
+
+    SamplingConfig sample_config;
+    sample_config.num_beams = 1;
+    sample_config.topk = 1;
+    sample_config.topp = 0;
+    sample_config.temperature = 0;
+    sample_config.repetition_penalty = 1;
+    sample_config.no_repeat_ngram_size = 0;
+    sample_config.encoder_no_repeat_ngram_size = 0;
+
+    BatchSchedulerConfig batch_scheduler_config;
+    Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
+    std::shared_ptr<Sampler> sampler = std::make_shared<Sampler>(batch_scheduler_config, device_id, context);
+
+    auto RunOnce = [&](bool with_shared) -> int {
+      auto forward_0 = std::make_unique<ForwardRequest>();
+      auto forward_1 = std::make_unique<ForwardRequest>();
+      forward_0->req_id = 0;
+      forward_1->req_id = 1;
+      forward_0->infer_stage = InferStage::kContext;
+      forward_1->infer_stage = InferStage::kContext;
+      forward_0->block_allocator_manager = executor_block_manager;
+      forward_1->block_allocator_manager = executor_block_manager;
+      forward_0->forwarding_tokens = std::make_shared<std::vector<int>>(input_ids_0);
+      forward_1->forwarding_tokens = std::make_shared<std::vector<int>>(input_ids_1);
+
+      std::vector<FlexibleCachedCopyTask> flex_0, flex_1;
+      forward_0->flexible_cached_copy_tasks = &flex_0;
+      forward_1->flexible_cached_copy_tasks = &flex_1;
+
+      std::vector<int> refit_pos_0, refit_pos_1;
+      std::vector<std::vector<float>> refit_emb_0, refit_emb_1;
+      EmbeddingSlice slice_0, slice_1;
+      slice_0.pos = refit_pos_0;
+      slice_0.embeddings = refit_emb_0;
+      slice_1.pos = refit_pos_1;
+      slice_1.embeddings = refit_emb_1;
+      forward_0->input_refit_embedding = &slice_0;
+      forward_1->input_refit_embedding = &slice_1;
+
+      if (with_shared) {
+        forward_0->shared_req_ids = &empty_shared;
+        forward_1->shared_req_ids = &shared_with_req0;
+      }
+
+      auto Allocate = [&](ForwardRequest *req, const std::vector<int> &tokens) {
+        std::vector<int> block_ids;
+        int use_block_num = static_cast<int>((tokens.size() + runtime_config.attn_backend_config.block_token_num - 1) /
+                                             runtime_config.attn_backend_config.block_token_num);
+        if (use_block_num == 0) use_block_num = 1;
+        engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
+        executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, req->kv_cache_ptrs);
+        req->atb_kv_cache_base_blk_ids.assign(1, {});
+        BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+                                 req->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
+        for (int block_idx = 0; block_idx < use_block_num; ++block_idx) {
+          Memset(req->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
+        }
+      };
+      Allocate(forward_0.get(), input_ids_0);
+      Allocate(forward_1.get(), input_ids_1);
+
+      std::vector<ForwardRequest> forward_reqs = {*forward_0, *forward_1};
+      EXPECT_TRUE(qwen->Forward(qwen_weight, forward_reqs, hidden_unit, RunMode::kMain).OK());
+      StreamSynchronize(context->device->GetPrimaryComputeStream());
+
+      auto logprobs = std::make_shared<std::vector<std::vector<std::pair<int, float>>>>();
+      auto request_target = std::make_shared<std::unordered_map<std::string, TargetDescribe>>();
+      NgramDict ngram_dict;
+      std::vector<int> generated_tokens;
+
+      SamplingRequest sample_req;
+      sample_req.input_tokens = std::make_shared<std::vector<int>>(input_ids_0);
+      sample_req.sampling_token_num = 1;
+      sample_req.logits_offset = forward_reqs[0].logits_offset;
+      sample_req.sampling_result_tokens = &generated_tokens;
+      sample_req.logprobs = logprobs;
+      sample_req.ngram_dict = &ngram_dict;
+      sample_req.logits_buf = qwen->GetLogitsPtr();
+      sample_req.sampling_config = &sample_config;
+      sample_req.request_target = request_target;
+
+      std::vector<SamplingRequest> sample_reqs = {sample_req};
+      sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
+      StreamSynchronize(context->device->GetPrimaryComputeStream());
+      EXPECT_FALSE(generated_tokens.empty());
+      return generated_tokens[0];
+    };
+
+    // gather/restore is an exact K/V copy, so req0's greedy token must match whether the
+    // batch declares a shared prefix (on) or not (off). shared_req_ids is injected here
+    // because model->Forward bypasses the scheduler that normally populates it.
+    const int token_on = RunOnce(true);
+    const int token_off = RunOnce(false);
+    EXPECT_EQ(token_on, token_off);
+
+    qwen.reset();
+    qwen_weight.reset();
+    StreamSynchronize(context->device->GetMemoryManageStream());
+    DeviceSynchronize();
+  }
 };
 
 TEST_F(QwenTest, QwenForwardTest) {
 #ifdef ENABLE_CUDA
   TestQwenForward();
+#endif
+}
+
+TEST_F(QwenTest, ForwardBF16WithBatchSharedTest) {
+#ifdef ENABLE_CUDA
+  model_config.is_quant = false;
+  model_config.weight_data_type = TYPE_BF16;
+  runtime_config.inter_data_type = model_config.weight_data_type;
+  std::cout << "Test BF16 weight_data_type forward with batch shared." << std::endl;
+  TestQwenForwardWithBatchShared();
 #endif
 }

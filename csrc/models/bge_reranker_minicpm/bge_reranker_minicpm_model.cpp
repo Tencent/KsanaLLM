@@ -4,6 +4,7 @@
 
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_model.h"
 #include "layers/add_layer.h"
+#include "layers/gather_first_dim_layer.h"
 #include "layers/input_refit_layer.h"
 #include "modules/basic/linear.h"
 
@@ -137,6 +138,8 @@ void BgeRerankerMinicpmModel::InitRunConfig(const ModelRunConfig& model_run_conf
 
     lm_head_proj_layer_ = this->layer_creation_context_.matmul_layer_factory->AutoCreateLayer(
         base_weight, "lm_head.0.linear_head.weight", weight_type, input_type, output_type, DEFAULT_LINEAR_BACKEND, {});
+    gather_first_dim_layer_ = std::make_unique<GatherFirstDimLayer>();
+    gather_first_dim_layer_->Init({}, runtime_config_, context_, rank_);
   }
 #endif
 }
@@ -206,6 +209,15 @@ Status BgeRerankerMinicpmModel::LmHead(ForwardingContext& forwarding_context,
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
   STATUS_CHECK_RETURN(
       lm_head_proj_layer_->Forward(&cutoff_hidden_states[0], &lm_head_weight, &hidden_buffer_tensors_0[0]));
+
+  // Restore the batch shared prefix before updating response
+  CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    STATUS_CHECK_RETURN(gather_first_dim_layer_->Forward(
+        &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->full_idx_from_shared_tensor,
+        &hidden_buffer_tensors_1[0]));
+    std::swap(hidden_buffer_tensors_1, hidden_buffer_tensors_0);
+  }
 
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   if (is_multi_token_forward) {

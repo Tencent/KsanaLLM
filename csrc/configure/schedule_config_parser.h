@@ -223,6 +223,9 @@ struct CacheManagerConfig {
   // minimum_swa_block_num FA blocks in each allocation batch are bound to SWA cache
   // blocks.  When false (default), every new FA block gets an SWA cache block.
   bool enable_non_contiguous_swa_mode = false;
+
+  // Whether enable intra batch prefix caching.
+  bool enable_batch_shared = false;
 };
 
 // For multiple node pipeline.
@@ -446,8 +449,10 @@ struct RuntimeConfig {
   // 把多余的 buffer 让给 KV cache 块以提高并发。
   bool is_decode_only = false;
 
-  bool enable_prefix_caching = false;  // Whether enable prefix caching.
+  // Related to prefix caching
+  bool enable_prefix_caching = false;
   bool enable_flexible_caching = false;
+  bool enable_batch_shared = false;
 
   // EPLB related configurations
   bool enable_dump_eplb_data = false;  // Whether to dump EPLB topk_ids data
@@ -695,6 +700,14 @@ class ScheduleConfigParser {
 
   void InitIpcConfig(YamlReader &yaml_reader);
   void AlignLongTaskAndFetchThreadNum();
+
+  // Parse runtime config (parallelism, cuda graph, EPLB, MoE backend prefs, env overrides)
+  // from the global section of the YAML.
+  void ParseRuntimeConfig(YamlReader &yaml_reader, const ModelConfig &model_config);
+
+  // Parse batch scheduler config (scheduler type, strategy, speculative/MTP/PTP, ADP balance)
+  // from the batch_scheduler section of the YAML.
+  void ParseBatchSchedulerConfig(YamlReader &yaml_reader, const ModelConfig &model_config);
 };
 
 }  // namespace ksana_llm

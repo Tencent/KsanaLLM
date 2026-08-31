@@ -12,6 +12,7 @@
 #include "utils/utils.h"
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "layers/gather_first_dim_layer.h"
 #include "layers/matmul_base_layer.h"
 #include "models/common/simple_decoder_layer.h"
 #include "models/communicator/tp_communicator.h"
@@ -88,8 +89,8 @@ class BgeRerankerMinicpmModel : public CommonModel {
   using CommonModel::model_run_config_;
 
  private:
-  std::shared_ptr<BaseLayer> add_layer_;
   std::shared_ptr<MatMulBaseLayer> lm_head_proj_layer_;
+  std::unique_ptr<GatherFirstDimLayer> gather_first_dim_layer_;
   BgeRerankerMinicpm bge_reranker_minicpm_;
 };
 

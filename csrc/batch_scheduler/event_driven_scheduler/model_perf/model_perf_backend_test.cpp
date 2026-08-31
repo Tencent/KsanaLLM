@@ -63,6 +63,9 @@ class MockCacheManager : public CacheManagerInterface {
   MOCK_METHOD(void, EndSwaPutHold, (int64_t), (override));
   MOCK_METHOD(void, DestroyFinishedRequest, (int64_t), (override));
   MOCK_METHOD(bool, IsPrefixCachingEnabled, (), (override));
+  MOCK_METHOD(void, AddBatchShared, (int64_t, const std::vector<int>&, size_t, size_t, std::vector<int64_t>&),
+              (override));
+  MOCK_METHOD(void, ClearBatchShared, (), (override));
 };
 
 struct TempConfigDir {

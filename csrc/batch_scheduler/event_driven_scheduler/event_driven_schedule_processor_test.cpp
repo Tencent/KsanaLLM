@@ -82,6 +82,8 @@ class NoopCacheManager : public CacheManagerInterface {
   void EndSwaPutHold(int64_t) override {}
   void DestroyFinishedRequest(int64_t req_id) override { destroyed.push_back(req_id); }
   bool IsPrefixCachingEnabled() override { return false; }
+  void AddBatchShared(int64_t, const std::vector<int>&, const size_t, const size_t, std::vector<int64_t>&) override {}
+  void ClearBatchShared() override {}
 
   std::vector<int64_t> destroyed;
 };

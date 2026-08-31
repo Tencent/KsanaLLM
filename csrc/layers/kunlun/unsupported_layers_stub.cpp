@@ -13,6 +13,7 @@
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/flash_sparse_mla_attention_layer.h"
 #include "layers/flash_sparse_mla_indexer_layer.h"
+#include "layers/gather_first_dim_layer.h"
 #include "layers/kda_attention_layer.h"
 #include "layers/mem_adjuster_layer.h"
 #include "layers/mhc_layer.h"
@@ -111,6 +112,11 @@ Status MemAdjusterLayer::Init(const std::vector<std::any>& parameters, const Run
 Status MemAdjusterLayer::ExtractSubMatrix(const Tensor& input_tensor, Tensor& output_tensor, size_t input_offset,
                                           size_t output_n) {
   KLLM_THROW("MemAdjusterLayer::ExtractSubMatrix not supported on Kunlun.");
+}
+
+// GatherFirstDimLayer
+Status GatherFirstDimLayer::Forward(const Tensor*, const Tensor*, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("GatherFirstDimLayer not supported on Kunlun.");
 }
 
 // FlashDsv4AttentionLayer

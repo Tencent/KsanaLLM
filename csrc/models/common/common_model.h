@@ -191,6 +191,9 @@ class CommonModel : public BaseModel, public ModelDelegate {
   std::shared_ptr<Linear> lm_head_;
   std::shared_ptr<Layernorm> lm_head_prenorm_;
 
+  // Used to switch between shared/full modes for batch shared
+  std::unique_ptr<BaseLayer> gather_first_dim_layer_;
+
   // TODO(robertyuan): layer_creation_context_ should be deleted after layer creation.
   // However, matmul_layer_factory will delete the buffer during destroying.
   // Fix this after CommonModel is deleted.

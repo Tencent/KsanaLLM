@@ -33,6 +33,7 @@
 #include "layers/assemble_tokens_hidden_layer.h"
 #include "layers/cast_layer.h"
 #include "layers/emb_lookup_layer.h"
+#include "layers/gather_first_dim_layer.h"
 #include "layers/input_refit_layer.h"
 #include "modules/basic/layernorm.h"
 #include "modules/basic/linear.h"
@@ -193,6 +194,9 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
           std::make_shared<Layernorm>("model.norm.weight", model_config_.layernorm_eps, layer_creation_context_,
                                       model_run_config_.norm_type == NormType::RMSNORM ? "rmsnorm" : "layernorm");
     }
+
+    gather_first_dim_layer_ = std::make_unique<GatherFirstDimLayer>();
+    gather_first_dim_layer_->Init({}, runtime_config_, context_, rank_);
   }
 
   MemGetInfo(&free_device_mem_after_init, &total_device_mem);
@@ -713,6 +717,21 @@ Status CommonModel::LookupEmbedding(ForwardingContext& forwarding_context,
     EmbedTokensUseGpu(embedding_weight, forwarding_context);
   }
 
+  // Remove the batch shared prefix after embedding lookup
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context.GetForwardingBuffers()->hidden_buffer_0);
+    std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
+    MemcpyAsync(hidden_buffer_tensors_0[0].template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
+                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetPrimaryComputeStream());
+    hidden_buffer_tensors_0[0].shape = residual_buffer[0].shape;
+    hidden_buffer_tensors_0[0].dtype = residual_buffer[0].dtype;
+    auto* typed_gather_first_dim_layer = static_cast<GatherFirstDimLayer*>(gather_first_dim_layer_.get());
+    STATUS_CHECK_RETURN(typed_gather_first_dim_layer->Forward(
+        &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->shared_idx_from_full_tensor,
+        &residual_buffer[0]));
+  }
+
   // refit input needs to be processed only in the multi-token forwarding.
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   if (is_multi_token_forward && run_mode == RunMode::kMain) {
@@ -794,6 +813,19 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
     nextn_final_mhc_->FinalForward(input_tensors, input_tensors, &hidden_buffer_tensors_1[0]);
   } else if (final_mhc_) {
     final_mhc_->FinalForward(input_tensors, input_tensors, &hidden_buffer_tensors_1[0]);
+  }
+
+  // Restore the batch shared prefix before updating response.
+  if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
+    MemcpyAsync(hidden_buffer_tensors_1[0].template GetPtr<void>(), residual_buffer[0].template GetPtr<void>(),
+                residual_buffer[0].GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+                context_->device->GetPrimaryComputeStream());
+    hidden_buffer_tensors_1[0].shape = residual_buffer[0].shape;
+    hidden_buffer_tensors_1[0].dtype = residual_buffer[0].dtype;
+    auto* typed_gather_first_dim_layer = static_cast<GatherFirstDimLayer*>(gather_first_dim_layer_.get());
+    STATUS_CHECK_RETURN(typed_gather_first_dim_layer->Forward(
+        &hidden_buffer_tensors_1[0], &forwarding_context.GetModelInput()->full_idx_from_shared_tensor,
+        &residual_buffer[0]));
   }
 
   if (is_multi_token_forward && run_mode == RunMode::kMain) {

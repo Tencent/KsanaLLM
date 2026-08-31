@@ -9,6 +9,8 @@
 #include "modules/basic/paged_attention.h"
 #include "modules/basic/silu_mul.h"
 
+#include "layers/gather_first_dim_layer.h"
+
 #include "models/base/forwarding_context.h"
 #include "models/common/common_model.h"
 
@@ -26,6 +28,9 @@ class CommonAttention {
   int layer_idx_;
   std::shared_ptr<FlashAttention> flash_attentions_;
   std::shared_ptr<PagedAttention> paged_attentions_;
+
+  // Used to switch between shared/full modes for batch shared
+  std::unique_ptr<GatherFirstDimLayer> gather_first_dim_layer_;
 
   Tensor query_layernorm_weight_;
   Tensor key_layernorm_weight_;

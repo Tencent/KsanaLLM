@@ -87,7 +87,6 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   // max_waiting_queue_len and why that was the wrong bound.
   BatchSchedulerConfig batch_config;
   env->GetBatchSchedulerConfig(batch_config);
-  const size_t max_slot_mapping_dim = std::max(max_token_num, max_batch_size * batch_config.max_decode_tokens_per_req);
   layer_num_on_node_ = pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1;
   KLLM_LOG_INFO << "ModelInput upper_layer_idx:" << pipeline_config.upper_layer_idx
                 << ", lower_layer_idx:" << pipeline_config.lower_layer_idx;
@@ -186,6 +185,10 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
     input_pack_device_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {layout.total_pack_bytes});
     BindInputPackDeviceViews();
   }
+  if (runtime_config_.enable_batch_shared) {
+    shared_idx_from_full_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+    full_idx_from_shared_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_token_num});
+  }
 
   dp_input_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
   dp_prefill_q_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
@@ -211,13 +214,13 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   EventCreateWithFlags(&h2d_atb_event, EVENT_DISABLE_TIMING);
 #endif
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
-      model_config_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
+    model_config_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-      ,
-      xpu_graph_mode_, &graph_rotary_pos_buf
+        ,
+        xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
@@ -254,6 +257,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   //    the vcache pointer is cache_base_ptr + (layer_num * block_token_num * head_num * head_dim * sizeof(DTYPE)).
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
+  const size_t max_slot_mapping_dim = std::max(max_token_num, max_batch_size * batch_config.max_decode_tokens_per_req);
   seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   context_len_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   layers_slot_mapping =
@@ -299,13 +303,13 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
-  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig{
-      model_config_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
-      layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
-      context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
+  builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
+    model_config_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+        layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
+        context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
-      ,
-      xpu_graph_mode_, &graph_rotary_pos_buf
+        ,
+        xpu_graph_mode_, &graph_rotary_pos_buf
 #endif  // ENABLE_KUNLUN
   });
   flash_builder_ = attention_meta_creator_->CreateFlashBuilder(*builder_config_);
@@ -435,6 +439,9 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
   PrepareInputIds(forward_reqs, run_mode);
   PrepareVLInputRefit(forward_reqs);
   PrepareInputRefit(forward_reqs);
+
+  // Performed after input_ids and input_refit
+  PrepareBatchShared(forward_reqs);
 
   PrepareVLRequest(forward_reqs);
   PrepareCutoffLayer(forward_reqs);
@@ -1056,6 +1063,86 @@ inline bool ShouldTransposeDsparkLogitsIdx(RunMode run_mode, size_t batch_size,
                                            const std::vector<ForwardRequest>& forward_reqs) {
   return run_mode == RunMode::kDSpark && batch_size > 1 && !forward_reqs.empty() &&
          forward_reqs.front().sampling_token_num > 1;
+}
+
+void ModelInput::PrepareBatchShared(const std::vector<ForwardRequest>& forward_reqs) {
+  shared_idx_from_full.clear();
+  full_idx_from_shared.clear();
+
+  // If requests have input refit or flexible cache, do not use batch shared, because token indices may change.
+  if (!runtime_config_.enable_batch_shared || runtime_config_.enable_flexible_caching ||
+      !cpu_input_refit_tensor.emb_tensors.empty()) {
+    return;
+  }
+
+  auto GetSharedTokenLen = [](const std::vector<int64_t>* shared_req_ids) -> size_t {
+    return shared_req_ids == nullptr ? 0 : shared_req_ids->size();
+  };
+
+  std::vector<int> input_shared_list = {0};          // Prefix sum of batch shared length
+  std::unordered_map<int64_t, int> req_id_to_index;  // Record mapping from request ID to index
+  req_id_to_index.reserve(multi_token_request_num);
+  for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
+    const auto& req = forward_reqs[idx];
+    req_id_to_index.emplace(req.req_id, idx);
+    input_shared_list.push_back(input_shared_list.back() + GetSharedTokenLen(req.shared_req_ids));
+  }
+  if (input_shared_list.back() == 0) {
+    return;
+  }
+
+  int full_index = 0;
+  int shared_index = 0;
+  // Iterate through all multi-token requests to build prefix sharing mapping
+  for (size_t idx = 0; idx < multi_token_request_num; ++idx) {
+    const auto& req = forward_reqs[idx];
+    // Process each shared token in current request (from other requests' prefixes)
+    const size_t shared_token_len = GetSharedTokenLen(req.shared_req_ids);
+    for (size_t shared_token_index = 0; shared_token_index < shared_token_len; ++shared_token_index) {
+      const int shared_req_index = req_id_to_index.at((*req.shared_req_ids)[shared_token_index]);
+      // Calculate shared request's start position in input sequence (excluding prefix and shared parts)
+      const int shared_start_index =
+          static_cast<int>(input_offset_list_uint64[shared_req_index] - input_prefix_list_uint64[shared_req_index] -
+                           input_shared_list[shared_req_index]);
+      // Calculate actual index position in full sequence, considering prefix cache length differences
+      const int shared_actual_index =
+          shared_start_index + req.prefix_cache_len + static_cast<int>(shared_token_index) -
+          forward_reqs[shared_req_index].prefix_cache_len -
+          static_cast<int>(GetSharedTokenLen(forward_reqs[shared_req_index].shared_req_ids));
+      KLLM_CHECK_WITH_INFO(shared_actual_index >= shared_start_index,
+                           fmt::format("Expected shared_actual_index >= shared_start_index, but got {} < {}",
+                                       shared_actual_index, shared_start_index));
+      // Record mapping from full sequence to shared sequence:
+      // full_index position maps to index position in shared sequence
+      full_idx_from_shared.push_back(shared_actual_index);
+      ++full_index;
+    }
+    // Process non-shared tokens in current request (skip shared parts and prefix cache)
+    for (size_t i = req.prefix_cache_len + shared_token_len; i < req.forwarding_tokens->size(); i++) {
+      shared_idx_from_full.push_back(full_index++);
+      full_idx_from_shared.push_back(shared_index++);
+    }
+  }
+  KLLM_CHECK(shared_idx_from_full.size() + input_shared_list.back() == full_idx_from_shared.size());
+
+  // Process single-token requests by simply appending to the end of mapping relationships
+  for (size_t idx = 0; idx < single_token_request_num; ++idx) {
+    shared_idx_from_full.push_back(shared_idx_from_full.back() + 1);
+    full_idx_from_shared.push_back(full_idx_from_shared.back() + 1);
+  }
+  KLLM_LOG_DEBUG << "PrepareBatchShared multi_token_request_num: " << multi_token_request_num
+                 << ", batch_shared_len: " << input_shared_list.back()
+                 << ", full_idx_from_shared_size: " << full_idx_from_shared.size()
+                 << ", shared_idx_from_full_size: " << shared_idx_from_full.size();
+
+  shared_idx_from_full_tensor.shape = {shared_idx_from_full.size()};
+  full_idx_from_shared_tensor.shape = {full_idx_from_shared.size()};
+  MemcpyAsync(shared_idx_from_full_tensor.GetPtr<void>(), shared_idx_from_full.data(),
+              shared_idx_from_full.size() * sizeof(decltype(shared_idx_from_full)::value_type), MEMCPY_HOST_TO_DEVICE,
+              GetParseH2DStream());
+  MemcpyAsync(full_idx_from_shared_tensor.GetPtr<void>(), full_idx_from_shared.data(),
+              full_idx_from_shared.size() * sizeof(decltype(full_idx_from_shared)::value_type), MEMCPY_HOST_TO_DEVICE,
+              GetParseH2DStream());
 }
 
 void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode) {
