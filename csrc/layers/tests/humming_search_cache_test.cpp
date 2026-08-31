@@ -43,7 +43,8 @@ class HummingSearchCacheTest : public ::testing::Test {
     std::filesystem::remove_all(dir_, ec);
   }
 
-  static KernelMeta MakeMeta(const std::string& name, int64_t n, int64_t k, int dt = 1, int gt = 1, int block_m = 64) {
+  static KernelMeta MakeMeta(const std::string& name, int64_t n, int64_t k, int dt = 1, int gt = 1, int block_m = 64,
+                             int num_stages = 3, int num_ctas_per_sm = 1) {
     KernelMeta m{};
     m.kernel_name = name;
     m.size_n = n;
@@ -51,6 +52,8 @@ class HummingSearchCacheTest : public ::testing::Test {
     m.compute_dtype = static_cast<llm_kernels::nvidia::humming::ComputeDtype>(dt);
     m.gemm_type = static_cast<llm_kernels::nvidia::humming::GemmType>(gt);
     m.block_m = block_m;
+    m.num_stages = num_stages;
+    m.num_ctas_per_sm = num_ctas_per_sm;
     return m;
   }
 
@@ -234,6 +237,15 @@ TEST_F(HummingSearchCacheTest, KeyDeterministicAndSensitive) {
     std::reverse(shuffled.begin(), shuffled.end());
     EXPECT_EQ(key, cache_->ComputeCacheKey(MakeParams(), FilterCandidates(shuffled)));
   }
+  // Same symbol set but different variant composition (tuning parameters are
+  // not part of the mangled symbol) must change the key: a schedule saved
+  // against one variant subset must never be consumed by another.
+  {
+    auto retuned = MakeTable();
+    retuned[0].num_stages = 5;
+    retuned[0].num_ctas_per_sm = 4;
+    EXPECT_NE(key, cache_->ComputeCacheKey(MakeParams(), FilterCandidates(retuned)));
+  }
 }
 
 TEST_F(HummingSearchCacheTest, Sha256HexKnownVector) {
@@ -263,6 +275,79 @@ TEST_F(HummingSearchCacheTest, SaveLoadRoundTrip) {
   ASSERT_EQ(loaded.metas.size(), 2u);
   EXPECT_EQ(loaded.metas[0]->kernel_name, table[0].kernel_name);
   EXPECT_EQ(loaded.metas[1]->kernel_name, table[1].kernel_name);
+}
+
+// Regression test for the variant-ambiguity perf bug: the mangled ELF symbol
+// does not encode num_stages / num_ctas_per_sm (they live in cubin
+// __constant__ symbols), so multiple tuning variants of one kernel share the
+// same kernel_name. A saved schedule must reload the EXACT profiled variant,
+// not an arbitrary same-symbol sibling — the old kernel_name→meta map was
+// last-writer-wins and silently swapped profiled-best kernels for much slower
+// siblings with identical block shapes.
+TEST_F(HummingSearchCacheTest, SameSymbolVariantsResolveExactVariant) {
+  const std::vector<KernelMeta> table = {
+      MakeMeta("_ZN7humming8x256x128_dup", 3072, 7168, 1, 1, 64, /*num_stages=*/3, /*num_ctas_per_sm=*/2),
+      MakeMeta("_ZN7humming8x256x128_dup", 3072, 7168, 1, 1, 64, /*num_stages=*/3, /*num_ctas_per_sm=*/4),
+      MakeMeta("_ZN7humming8x256x128_dup", 3072, 7168, 1, 1, 64, /*num_stages=*/4, /*num_ctas_per_sm=*/1),
+  };
+  ASSERT_EQ(table[0].kernel_name, table[1].kernel_name);
+  ASSERT_EQ(table[1].kernel_name, table[2].kernel_name);  // same symbol, 3 variants
+  const auto cands = FilterCandidates(table);
+
+  HummingMoeSearchStatus::ProfiledSchedule sched;
+  sched.size_ms = {1, 2};
+  sched.metas = {&table[2], &table[1]};  // profiled bests are NOT the last table entries
+  sched.block_ms = {table[2].block_m, table[1].block_m};
+  ASSERT_TRUE(cache_->Save(MakeParams(), cands, sched));
+
+  HummingMoeSearchStatus::ProfiledSchedule loaded;
+  ASSERT_TRUE(cache_->TryLoad(MakeParams(), cands, loaded));
+  ASSERT_EQ(loaded.size_ms, sched.size_ms);
+  EXPECT_EQ(loaded.metas[0], &table[2]);  // stages=4, ctas=1 — exact variant
+  EXPECT_EQ(loaded.metas[1], &table[1]);  // stages=3, ctas=4 — exact variant
+}
+
+// A self-consistent file whose schedule references a variant absent from the
+// current candidate set must fail closed (miss), even though same-symbol
+// siblings exist: silently substituting a sibling variant is the bug.
+TEST_F(HummingSearchCacheTest, MissingVariantFailsClosed) {
+  const std::vector<KernelMeta> table = {
+      MakeMeta("_ZN7humming8x256x128_dup2", 3072, 7168, 1, 1, 64, /*num_stages=*/3, /*num_ctas_per_sm=*/2),
+      MakeMeta("_ZN7humming8x256x128_dup2", 3072, 7168, 1, 1, 64, /*num_stages=*/3, /*num_ctas_per_sm=*/4),
+  };
+  const auto cands = FilterCandidates(table);
+
+  HummingMoeSearchStatus::ProfiledSchedule sched;
+  sched.size_ms = {1};
+  sched.metas = {&table[1]};  // stages=3, ctas=4
+  sched.block_ms = {table[1].block_m};
+  ASSERT_TRUE(cache_->Save(MakeParams(), cands, sched));
+  const std::string path = cache_->CacheFilePath(MakeParams(), cands);
+  HummingMoeSearchStatus::ProfiledSchedule loaded;
+
+  // a) self-consistent tampering: retune the entry to a variant (stages=9) no
+  //    candidate compiled, recompute the payload hash → must miss.
+  {
+    nlohmann::json doc;
+    std::ifstream(path) >> doc;
+    doc["schedule"][0]["variant"]["num_stages"] = 9;
+    doc["payload_sha256"] = HummingMoeSearchCache::Sha256Hex(
+        nlohmann::json({{"params", doc["params"]}, {"schedule", doc["schedule"]}}).dump());
+    std::ofstream(path) << doc.dump();
+  }
+  EXPECT_FALSE(cache_->TryLoad(MakeParams(), cands, loaded));
+
+  // b) entry missing the variant object entirely (e.g. foreign writer) → miss.
+  ASSERT_TRUE(cache_->Save(MakeParams(), cands, sched));
+  {
+    nlohmann::json doc;
+    std::ifstream(path) >> doc;
+    doc["schedule"][0].erase("variant");
+    doc["payload_sha256"] = HummingMoeSearchCache::Sha256Hex(
+        nlohmann::json({{"params", doc["params"]}, {"schedule", doc["schedule"]}}).dump());
+    std::ofstream(path) << doc.dump();
+  }
+  EXPECT_FALSE(cache_->TryLoad(MakeParams(), cands, loaded));
 }
 
 TEST_F(HummingSearchCacheTest, TryLoadMissWhenNoFile) {

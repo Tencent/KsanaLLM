@@ -49,25 +49,35 @@ class HummingMoeSearchCache {
  public:
   using KernelCandidates = std::vector<const llm_kernels::nvidia::humming::KernelMeta*>;
 
-  // Bump when search logic, measurement method, or bucket list changes.
-  static constexpr int kSearchCacheFormatVersion = 1;
+  // Bump when search logic, measurement method, bucket list, or schedule
+  // serialization changes. v2: schedule entries carry the full kernel variant
+  // identity (block shape + num_stages + num_ctas_per_sm + tma/stream-K/
+  // warp-spec flags). v1 stored only the mangled symbol, which is SHARED by
+  // all tuning variants of a kernel (those parameters are not part of the
+  // symbol), so a loaded schedule silently swapped the profiled-best variant
+  // for an arbitrary sibling — a pure-perf corruption that passed every
+  // consistency check. v1 files must never load.
+  static constexpr int kSearchCacheFormatVersion = 2;
 
   // cache_dir empty → $KSANA_HUMMING_KERNEL_PATH (or ~/.cache/KsanaLLM/humming_kernel_files)
   // + "/humming_search_cache". Explicit dir is used by unit tests.
   explicit HummingMoeSearchCache(const std::string& cache_dir = "");
 
   // Deterministic cache key: sha256 hex over canonical key material built from
-  // key-identity params plus the sorted kernel_name list of candidates.
-  // Candidates must be the filtered set for THIS problem (see
-  // GetHummingKernelCandidates) — this class does not filter by shape itself.
+  // key-identity params plus the sorted full-variant-identity list of
+  // candidates (symbol + tuning parameters — the symbol alone is ambiguous
+  // across variants). Candidates must be the filtered set for THIS problem
+  // (see GetHummingKernelCandidates) — this class does not filter by shape
+  // itself.
   std::string ComputeCacheKey(const HummingSearchCacheKeyParams& params, const KernelCandidates& candidates) const;
 
   // File path: {cache_dir}/humming_search_{key16}_n{n}_k{k}_rank{rank}.json
   std::string CacheFilePath(const HummingSearchCacheKeyParams& params, const KernelCandidates& candidates) const;
 
   // Load + full validation chain. On success fills out_schedule (metas resolved
-  // to pointers from candidates — valid as long as the underlying kernel table lives).
-  // Returns false on any failure; never throws.
+  // by EXACT variant identity among candidates — symbol + tuning parameters —
+  // never an arbitrary same-symbol sibling; valid as long as the underlying
+  // kernel table lives). Returns false on any failure; never throws.
   bool TryLoad(const HummingSearchCacheKeyParams& params, const KernelCandidates& candidates,
                HummingMoeSearchStatus::ProfiledSchedule& out_schedule) const;
 

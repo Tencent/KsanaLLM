@@ -1,0 +1,72 @@
+skill_version: "0.4.1"
+status: draft
+complexity: M
+work_type: bugfix
+subdomain: models
+cross_subdomains: []
+
+source:
+  type: conversation
+  id: ""
+  url: ""
+  workspace_id: ""
+  fetch_status: n/a
+  upload_status: n/a
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: null
+  entry_id: ""
+  workspace_id: ""
+  fields: []
+  artifact: null
+  skipped: true
+
+execution_env:
+  coding:
+    agent: "opencode"
+    last_active: 2026-08-31T02:39:28Z
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: null
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:     {produced_at: 2026-08-31T02:39:28Z, stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:  {produced_at: 2026-08-31T02:39:28Z, stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan:       {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  coding-snapshot:   {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: 2026-08-31T02:46:00Z, stale: false, revision: 1, filename: 4-reviews/20260831-0246-go_only.md, mode: go_only, model: glm-5.3-flash-external}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: 2026-08-31T02:39:28Z, by: /ai-clarify, env: coding, reason: "回溯补文档：代码已实现并提交（4ad7186b3），基于实际提交 diff 与代码审计澄清，现场依据经用户确认为线上实测回退"}
+  - {status: draft, at: 2026-08-31T02:46:00Z, by: /ai-review --mode=go_only, env: coding, reason: "go_only 回溯评审完成（P0=0/P1=0/P2=4，SR 0/0，§D 约束 5/5 遵守）；模型环境偏差：models.review 配置 opus，实际以 glm-5.3-flash-external 执行（环境无模型切换能力，用户确认）；status 不迁移"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null
