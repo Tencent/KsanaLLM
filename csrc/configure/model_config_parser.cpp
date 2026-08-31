@@ -22,6 +22,7 @@
 #include "models/chatglm/chatglm_config.h"
 #include "models/common/common_config.h"
 #include "models/common_moe/moe_config.h"
+#include "models/qwen3_5/qwen3_5_config.h"
 #include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/gpt_moe/gpt_moe_config.h"
@@ -497,6 +498,27 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       }
     }
 
+    // Qwen3.5/3.6 VL wrapper：主干字段嵌套在 text_config 下，先展平。
+    if (model_config.type == "qwen3_5" || model_config.type == "qwen3_5_moe") {
+      // is_visual 门控 prefix cache / split fuse 禁用，须在展平前从外层 vision_config 判定。
+      model_config.is_visual = config_json.contains("vision_config");
+      KLLM_LOG_INFO << fmt::format("{} detected, is_visual={}, flattening text_config",
+                                     model_config.type, model_config.is_visual);
+      if (config_json.contains("text_config")) {
+        // 补外层独有 key：architectures 与 quantization_config（FP8 的量化配置在顶层）。
+        nlohmann::json text_cfg = config_json["text_config"];
+        if (!text_cfg.contains("architectures") && config_json.contains("architectures")) {
+          text_cfg["architectures"] = config_json["architectures"];
+        }
+        if (!text_cfg.contains("quantization_config") && config_json.contains("quantization_config")) {
+          text_cfg["quantization_config"] = config_json["quantization_config"];
+        }
+        config_json = std::move(text_cfg);
+      }
+      // model_type 保持不变，后续 dispatch 不受影响。
+      model_config.weight_data_type = GetModelDataType(config_json, model_config);
+    }
+
     auto architectures = config_json.at("architectures");
 
     if (model_config.type == "qwen2_5_vl") {
@@ -600,6 +622,11 @@ Status EnvModelConfigParser::ParseModelConfig(const std::string &model_dir, cons
       PrepareHyV3Attributes(config_json, model_config);
     } else if (model_config.type == "minicpm") {
       PrepareBgeRerankerMinicpmAttributes(config_json, model_config);
+    } else if (model_config.type == "qwen3_5") {
+      PrepareQwen3_5Attributes(config_json, model_config);
+    } else if (model_config.type == "qwen3_5_moe") {
+      // 同一主干 + MoE FFN；MoE 覆盖项由 PrepareQwen3_5MoeAttributes 应用。
+      PrepareQwen3_5MoeAttributes(config_json, model_config);
     } else if (model_config.type == "qwen3_vl") {
       // Qwen3-VL uses nested text_config/vision_config structure.
       // Extract text_config for LLM parameter parsing, similar to llama4/arc_hunyuan_video pattern.

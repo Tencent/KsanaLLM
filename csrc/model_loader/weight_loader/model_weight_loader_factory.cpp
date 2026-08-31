@@ -27,6 +27,8 @@
 #include "models/qwen/qwen_weight_loader.h"
 #include "models/qwen2_moe/new_qwen2_moe_weight_loader.h"
 #include "models/qwen3_moe/qwen3_moe_weight_loader.h"
+#include "models/qwen3_5/qwen3_5_weight_loader.h"
+#include "models/qwen3_5_moe/qwen3_5_moe_weight_loader.h"
 
 namespace ksana_llm {
 
@@ -106,6 +108,14 @@ Status ModelWeightLoaderFactory::CreateModelWeightLoader(ModelArchitecture model
     }
     case ModelArchitecture::ARCH_GPT_MOE: {
       model_weight_loader = std::make_shared<GptMoeWeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN3_5: {
+      model_weight_loader = std::make_shared<Qwen3_5WeightLoader>(model_config, env, context);
+      break;
+    }
+    case ModelArchitecture::ARCH_QWEN3_5_MOE: {
+      model_weight_loader = std::make_shared<Qwen3_5MoeWeightLoader>(model_config, env, context);
       break;
     }
     default: {

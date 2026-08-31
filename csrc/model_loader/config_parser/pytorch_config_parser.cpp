@@ -57,6 +57,23 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     }
   }
 
+  // Qwen3.5/3.6 VL wrapper：展平 text_config 供下游 parser 使用。
+  if (model_type == "qwen3_5" || model_type == "qwen3_5_moe") {
+    if (config_json.contains("text_config")) {
+      KLLM_LOG_INFO << "Flatten " << model_type << " text_config into top-level config_json";
+      // FP8 量化配置与 vision_config 在顶层，须随展平回填（对齐 EnvModelConfigParser），
+      // 否则 is_quant / is_visual 恒 false。
+      nlohmann::json text_cfg = config_json["text_config"];
+      if (!text_cfg.contains("quantization_config") && config_json.contains("quantization_config")) {
+        text_cfg["quantization_config"] = config_json["quantization_config"];
+      }
+      if (!text_cfg.contains("vision_config") && config_json.contains("vision_config")) {
+        text_cfg["vision_config"] = config_json["vision_config"];
+      }
+      config_json = std::move(text_cfg);
+    }
+  }
+
   // Kimi-K2.5 is a multimodal model whose LLM backbone is kimi_k2 (DeepSeek V3 variant).
   // Extract text_config which contains the actual LLM parameters.
   if (model_type == "kimi_k25") {

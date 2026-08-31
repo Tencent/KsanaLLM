@@ -18,6 +18,8 @@ file(GLOB_RECURSE models_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/models/mixtral/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/qwen2_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_moe/*.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/*.cpp
+  ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/internlm2/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/internlmxcomposer2/*.cpp
   ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v3/*.cpp
@@ -59,6 +61,11 @@ if(WITH_STANDALONE_TEST)
   # 调用 cpp_test
   if(WITH_CUDA)
     cpp_test(fake_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/base/fake_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  endif()
+  cpp_test(qwen3_5_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  cpp_test(qwen3_5_moe_config_parser_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5_moe/qwen3_5_moe_config_parser_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+  if(WITH_CUDA)
+    cpp_test(qwen3_5_weight_loader_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/qwen3_5/qwen3_5_weight_loader_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
   endif()
   # cpp_test(expert_para_weight_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/common_moe/common_moe_weight_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS}  LIBS ${MODELS_TEST_LIBS})
   # cpp_test(llama_test SRCS ${PROJECT_SOURCE_DIR}/csrc/models/llama/llama_test.cpp ${MODEL_TEST_MAIN} DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS} ${TORCH_LIBRARIES})

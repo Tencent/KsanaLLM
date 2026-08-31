@@ -1,0 +1,71 @@
+skill_version: "0.4.1"
+status: draft
+complexity: M
+work_type: feature
+subdomain: models
+cross_subdomains: []
+
+source:
+  type: conversation
+  id: ""
+  url: ""
+  workspace_id: ""
+  fetch_status: n/a
+  upload_status: n/a
+
+tapd_sync:
+  last_synced: null
+  action: null
+  entry_type: null
+  entry_id: ""
+  workspace_id: ""
+  fields: []
+  artifact: null
+  skipped: null
+
+execution_env:
+  coding:
+    agent: "claude-code"
+    last_active: 2026-08-27T22:58:53+08:00
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: ""
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: 2026-08-27T22:58:53+08:00, stale: false, revision: 2, produced_by_env: coding}
+  context-snapshot:    {produced_at: 2026-08-27T22:58:53+08:00, stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan:         {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  coding-snapshot:      {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: 2026-08-27T23:05:00+08:00, stale: false, revision: 1, filename: 4-reviews/20260827-2305-go_only.md, mode: go_only, model: "session-model (opus configured, unavailable)"}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: 2026-08-27T22:58:53+08:00, by: /ai-clarify, env: coding, reason: "ai-clarify 重跑（--redo 语义）：旧版 0-clarification 归档 revisions/，按 dev-workflow feature 模板重写"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

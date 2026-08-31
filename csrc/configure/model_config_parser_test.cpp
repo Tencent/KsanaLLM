@@ -110,6 +110,34 @@ TEST_F(ModelConfigParserTest, ParseRopeScalingLinearFactor) {
 }
 
 // ---------------------------------------------------------------------------
+// qwen3_5 branch: hybrid layer table normalized into ModelConfig::gdn
+// ---------------------------------------------------------------------------
+TEST_F(ModelConfigParserTest, ParseQwen3_5HybridAttributes) {
+  nlohmann::json cfg = {{"model_type", "qwen3_5"},
+                        {"architectures", {"Qwen3_5ForCausalLM"}},
+                        {"hidden_size", 5120},
+                        {"intermediate_size", 17408},
+                        {"num_attention_heads", 24},
+                        {"num_key_value_heads", 4},
+                        {"num_hidden_layers", 8},
+                        {"vocab_size", 248320},
+                        {"head_dim", 256},
+                        {"rms_norm_eps", 1e-6},
+                        {"tie_word_embeddings", false},
+                        {"max_position_embeddings", 262144},
+                        {"layer_types",
+                         {"linear_attention", "full_attention", "linear_attention", "linear_attention",
+                          "linear_attention", "linear_attention", "linear_attention", "linear_attention"}}};
+  ModelConfig model_config;
+  Status status = RunParse(cfg, model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  EXPECT_EQ(model_config.type, "qwen3_5");
+  EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(1));
+  EXPECT_FALSE(model_config.gdn.IsFullAttentionLayer(0));
+  EXPECT_TRUE(model_config.use_linear_attn);
+}
+
+// ---------------------------------------------------------------------------
 // rope_scaling with yarn type uses original_max_position_embeddings * factor
 // ---------------------------------------------------------------------------
 TEST_F(ModelConfigParserTest, ParseRopeScalingYarn) {

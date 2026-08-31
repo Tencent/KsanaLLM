@@ -5,6 +5,7 @@
 
 #include "configure/environment.h"
 #include "models/common/common_config.h"
+#include "models/qwen3_5/qwen3_5_config.h"
 #include "nlohmann/json.hpp"
 #include "utils/logger.h"
 
@@ -31,6 +32,36 @@ inline void PrepareQwenMoeAttributes(const nlohmann::json &config_json, ModelCon
                                  model_config.moe_config.experts_topk);
   }
   model_config.moe_config.apply_weight = false;
+}
+
+inline void PrepareQwen3_5MoeAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {
+  // 主干字段委托 Dense 路径，再叠加 MoE 覆盖项。
+  PrepareQwen3_5Attributes(config_json, model_config);
+
+  model_config.is_moe = true;
+  model_config.moe_config.num_experts = config_json.value("num_experts", 256);
+  if (model_config.moe_config.num_experts > 1) {
+    model_config.moe_config.moe_inter_size =
+        config_json.value("moe_intermediate_size", model_config.moe_config.moe_inter_size);
+    model_config.moe_config.experts_topk = config_json.value("num_experts_per_tok", 8);
+    model_config.moe_config.norm_topk_prob = config_json.value("norm_topk_prob", true);
+    model_config.moe_config.num_shared_experts = config_json.value("num_shared_experts", 1);
+    if (model_config.moe_config.num_shared_experts > 0) {
+      model_config.has_shared_experts = true;
+      if (config_json.contains("shared_expert_intermediate_size")) {
+        model_config.moe_config.shared_expert_inter_size =
+            config_json.value("shared_expert_intermediate_size", model_config.moe_config.moe_inter_size);
+      } else {
+        model_config.moe_config.shared_expert_inter_size = model_config.moe_config.moe_inter_size;
+      }
+    }
+    KLLM_LOG_INFO << fmt::format(
+        "Qwen3_5Moe: num_experts={}, experts_topk={}, moe_inter={}, shared_inter={}",
+        model_config.moe_config.num_experts, model_config.moe_config.experts_topk,
+        model_config.moe_config.moe_inter_size, model_config.moe_config.shared_expert_inter_size);
+  }
+  model_config.moe_config.apply_weight = false;
+  model_config.moe_config.use_vllm_moe = true;  // Qwen3.5-MoE 固定用 vLLM MoE 后端
 }
 
 inline void PrepareMixtralAttributes(const nlohmann::json &config_json, ModelConfig &model_config) {

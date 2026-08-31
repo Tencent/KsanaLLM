@@ -276,6 +276,25 @@ struct MlaConfig {
   bool mla_use_output_gate = false;
 };
 
+// GDN (GatedDeltaNet / linear-attention) geometry, shared by every
+// linear-attention family (Qwen3.5/3.6 hybrid, future K3). Parsed once by
+// PrepareQwen3_5Attributes from HF config.json; consumers read ModelConfig::gdn
+// directly instead of the string model_attributes map.
+struct GdnConfig {
+  int num_key_heads = 16;        // linear_num_key_heads
+  int num_value_heads = 48;      // linear_num_value_heads
+  int head_k_dim = 128;          // linear_key_head_dim
+  int head_v_dim = 128;          // linear_value_head_dim
+  int conv_kernel_dim = 4;       // linear_conv_kernel_dim
+  std::string ssm_dtype = "float32";  // mamba_ssm_dtype
+  int full_attention_interval = 4;
+  float partial_rotary_factor = 0.25f;
+  bool attn_output_gate = true;
+  // Full-attention 层索引（0-based；未列出的层为 GDN linear attention）。
+  std::unordered_set<uint32_t> full_attention_layers;
+  bool IsFullAttentionLayer(uint32_t layer_idx) const { return full_attention_layers.count(layer_idx) > 0; }
+};
+
 // The DeepSeek Sparse MLA informations.
 struct DsaConfig {
   uint32_t index_head_dim = 0;
@@ -400,21 +419,6 @@ struct ModelConfig {
   // Determines if the model is a visual llm model.
   bool is_visual = false;
 
-  // 统计 [lower_layer_idx, upper_layer_idx] 区间内 layer_types 为 'L' 的层数
-  // （长度一致性由各模型 attributes 归一化保证，num_layer 被 override 截尾时
-  // 旧表更长，截尾计数即真实值）。layer_types 存在性由调用方校验，缺失时
-  // .at() 抛 out_of_range，不静默猜测。
-  size_t CountLinearAttnLayers(int lower_layer_idx, int upper_layer_idx) const {
-    const std::string& layer_types = model_attributes.at("layer_types");
-    size_t count = 0;
-    for (int layer_idx = lower_layer_idx; layer_idx <= upper_layer_idx; ++layer_idx) {
-      if (layer_idx >= 0 && layer_idx < static_cast<int>(layer_types.size()) && layer_types[layer_idx] == 'L') {
-        ++count;
-      }
-    }
-    return count;
-  }
-
   // Determines if the model is an embedding model.
   bool is_embedding_model = false;
 
@@ -433,6 +437,9 @@ struct ModelConfig {
   bool is_moe = false;
   bool has_shared_experts = false;
   MoeConfig moe_config;
+
+  // GDN / linear-attention geometry (hybrid models only; default for others).
+  GdnConfig gdn;
 
   // others attributes
   std::unordered_map<std::string, std::string> model_attributes;
