@@ -11,7 +11,6 @@
 #include "models/deepseek_v4/deepseek_v4_dspark.h"
 #include "models/deepseek_v4/deepseek_v4_mtp_draft_model.h"
 #include "profiler/profile_event.h"
-#include "profiler/sched_event_tracer.h"
 #include "runtime/profile_metrics.h"
 
 namespace ksana_llm {
@@ -302,8 +301,6 @@ DeepSeekV4MtpLayer::DeepSeekV4MtpLayer(const int layer_idx, LayerCreationContext
 Status DeepSeekV4MtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
   PROFILE_EVENT_SCOPE(DeepSeekV4MtpLayer, fmt::format("DeepSeekV4MtpLayer_Forward_seq{}", residual_buffer[0].shape[0]),
                       forwarding_context.GetCurrentRank());
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::Begin);
 
   auto& mtp_hidden_buffer = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer();
   const auto& model_input = forwarding_context.GetModelInput();
@@ -339,8 +336,6 @@ Status DeepSeekV4MtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forward
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
 
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::End);
   return Status();
 }
 

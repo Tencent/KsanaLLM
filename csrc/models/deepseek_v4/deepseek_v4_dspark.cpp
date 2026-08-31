@@ -9,7 +9,6 @@
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "models/deepseek_v4/deepseek_v4_model.h"
 #include "profiler/profile_event.h"
-#include "profiler/sched_event_tracer.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -60,14 +59,10 @@ Status DeepSeekV4DSparkLayer::Forward(std::vector<Tensor>& residual_buffer, Forw
   PROFILE_EVENT_SCOPE(DeepSeekV4DSparkLayer,
                       fmt::format("DeepSeekV4DSparkLayer_Forward_seq{}", residual_buffer[0].shape[0]),
                       forwarding_context.GetCurrentRank());
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "DSpark", RequestEventPhase::Begin);
 
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
 
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "DSpark", RequestEventPhase::End);
   return Status();
 }
 

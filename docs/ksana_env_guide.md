@@ -49,7 +49,6 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `KLLM_LOG_LEVEL` | Log level (DEBUG/INFO/…) | `INFO` |
 | `KLLM_LOG_FILE` | Log file basename/path | `ksana_llm` |
 | `KLLM_STAT_FILE` | Path for scheduler statistics writer | None |
-| `KLLM_SCHED_TRACE_LEVEL` | Scheduler event tracer level | None |
 | `KLLM_USE_FP32_COMPRESSOR` | Force compressor state dtype to FP32 (else BF16) | Unset (BF16) |
 | `KLLM_MAX_DEVICE_BLOCKS` | Cap on max device blocks in block manager | Computed from memory |
 | `KLLM_INDEX_TOPK_PATTERN` | Comma-list of layer indices to skip DSA indexer topk | None |

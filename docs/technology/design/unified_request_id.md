@@ -155,7 +155,7 @@ if (output_group.size() > kMaxOutputGroup) {
 - `TaskKey::req_id` / `TransferTask::req_id`（原 `int`）
 - `TransferEngine` 全部接口形参与 `meta_map_` key（原 `int`）
 - `TaskManager::GetShardIndex` / `GetShard` 形参（原 `int`）
-- `BatchRequestSchedInfo::RequestSchedInfo::req_id`、`streaming_iterator::dying_requests` map key 等
+- `streaming_iterator::dying_requests` map key 等
 
 **为什么不用 `size_t`**：`InferenceEngine::DoWarmupRun` 在 PREFILL 角色下会把 warmup 请求的 ID 置为 `-1` 作为 sentinel，让 `TransferEngine` 识别并跳过 KV 传输：
 

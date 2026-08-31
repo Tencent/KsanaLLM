@@ -11,7 +11,6 @@
 #include "models/glm4_moe/glm4_moe_mtp_draft_model.h"
 #include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
-#include "profiler/sched_event_tracer.h"
 
 namespace ksana_llm {
 
@@ -174,8 +173,6 @@ Glm4MoeMtpLayer::Glm4MoeMtpLayer(int layer_idx, TensorBuffer* moe_buffer, LayerC
 }
 
 Status Glm4MoeMtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::Begin);
   auto& mtp_hidden_buffer = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer();
   const auto& model_input = forwarding_context.GetModelInput();
   {
@@ -203,8 +200,6 @@ Status Glm4MoeMtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forwarding
   const bool is_multi_token_forward = model_input->multi_token_request_num > 0;
   STATUS_CHECK_RETURN(decoder_layer_->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
 
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::End);
   return Status();
 }
 

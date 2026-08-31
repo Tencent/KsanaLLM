@@ -16,7 +16,6 @@
 #include "models/base/model_communicator.h"
 #include "models/base/model_input.h"
 #include "models/base/model_output.h"
-#include "profiler/sched_event_tracer.h"
 
 namespace ksana_llm {
 
@@ -158,8 +157,6 @@ class ForwardingContext {
 
   std::shared_ptr<BaseModelCacheLayout>& GetBlockCacheLayout() { return block_cache_layout_; }
 
-  inline BatchRequestSchedInfo& GetBatchRequestSchedInfo() { return batch_event_info_; }
-
   inline const bool IsForwardingLayers() { return is_forwarding_layers_; }
 
   inline void SetIsForwardingLayers(const bool is_forwarding_layers) { is_forwarding_layers_ = is_forwarding_layers; }
@@ -201,9 +198,6 @@ class ForwardingContext {
 
   // The model output.
   std::shared_ptr<ModelOutput> model_output_;
-
-  // Used for tracing sched events.
-  BatchRequestSchedInfo batch_event_info_;
 
   // The model communicator.
   std::shared_ptr<ModelCommunicator> model_communicator_;

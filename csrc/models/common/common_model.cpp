@@ -18,7 +18,7 @@
 #include "device/device_types.h"
 #include "fmt/core.h"
 #include "profiler/profile_event.h"
-#include "profiler/sched_event_tracer.h"
+#include "profiler/timer.h"
 #include "runtime/infer_stage.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
@@ -40,12 +40,6 @@
 #include "modules/basic/mhc.h"
 
 namespace ksana_llm {
-
-void RecordRequestSchedEventWithFContext(ForwardingContext& forwarding_context, const char* type,
-                                         RequestEventPhase phase) {
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, type, phase);
-}
 
 CommonModel::CommonModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
                          std::shared_ptr<Context> context) {
@@ -309,7 +303,6 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
 #ifndef ENABLE_CUDA
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 #endif
-  RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::End);
   return Status();
 }
 
@@ -624,12 +617,7 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                       fmt::format("CommonModel_Forward_rank{}", forwarding_context_->GetCurrentRank()),
                       forwarding_context_->GetCurrentRank());
 
-  forwarding_context_->GetBatchRequestSchedInfo() = BuildBatchRequestSchedInfoFromForwardingReqs(forward_reqs);
   forwarding_context_->UpdateBeforeForward(forward_reqs, run_mode, model_input_slot, gpu_input_already_prepared);
-
-  if (!context_->global->IsDistributedWorker()) {
-    RecordRequestSchedEventWithFContext(*forwarding_context_, "PrepareForwarding", RequestEventPhase::End);
-  }
 
 #ifdef ENABLE_CUDA
   // build-ahead: prev_ring_dev 非空时在 Embed 前 launch ReplaceLastTokenKernel 回填 placeholder。
@@ -672,9 +660,7 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
 #endif
 
   if (!context_->global->IsDistributedWorker() || (run_mode != RunMode::kMain && context_->global->IsSamplingNode())) {
-    RecordRequestSchedEventWithFContext(*forwarding_context_, "EmbLookup", RequestEventPhase::Begin);
     LookupEmbedding(*forwarding_context_, base_weight, forward_reqs, run_mode);
-    RecordRequestSchedEventWithFContext(*forwarding_context_, "EmbLookup", RequestEventPhase::End);
   }
 
   forwarding_context_->SetIsForwardingLayers(true);
@@ -762,7 +748,6 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
                            std::vector<ForwardRequest>& forward_reqs, RunMode run_mode) {
   const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
-  RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::Begin);
 
   const bool save_next_step_hidden = forwarding_context.GetForwardingBuffers()->HasExternalNextStepHiddenBuffer();
 
@@ -929,7 +914,6 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
 #ifndef ENABLE_CUDA
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
 #endif
-  RecordRequestSchedEventWithFContext(forwarding_context, "LmHead", RequestEventPhase::End);
   input_refit_layer_->Clear();
   return Status();
 }

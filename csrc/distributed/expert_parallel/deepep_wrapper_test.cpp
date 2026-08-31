@@ -8,7 +8,7 @@
 //   2. Low Latency 模式 - 2 GPU 低延迟 RDMA/nvshmem 通信
 //
 // 测试架构：fork() + pipe 进程间通信 + setenv GPU 隔离
-// 参考 nccl_data_channel_test.cpp 和 communication_performance_runner_test.cpp 的模式
+// 参考 nccl_data_channel_test.cpp 的模式
 // 父进程 fork 两个子进程 (rank 0 / rank 1)，通过 pipe 交换 IPC handles，
 // 父进程只负责等待子进程完成并检查退出状态。
 //

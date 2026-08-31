@@ -12,7 +12,6 @@
 #include "modules/basic/add.h"
 #include "modules/basic/layernorm.h"
 #include "profiler/profile_event.h"
-#include "profiler/sched_event_tracer.h"
 #include "runtime/profile_metrics.h"
 
 namespace ksana_llm {
@@ -250,8 +249,6 @@ DeepSeekV3MtpLayer::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext
 }
 
 Status DeepSeekV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) {
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::Begin);
   auto& mtp_hidden_buffer = forwarding_context.GetForwardingBuffers()->GetNextStepHiddenBuffer();
   const auto& model_input = forwarding_context.GetModelInput();
   {
@@ -281,8 +278,6 @@ Status DeepSeekV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forward
                                               /* need_add_residual_before_attn */ false,
                                               /* need_add_residual_after_mlp */ true));
 
-  RecordRequestSchedEvents(forwarding_context.GetBatchRequestSchedInfo(), forwarding_context.GetCurrentRank(),
-                           forwarding_context.GetModelInput()->attn_dp_group_id_, "MTP", RequestEventPhase::End);
   return Status();
 }
 

@@ -21,7 +21,6 @@
 #include "batch_scheduler/request_admission.h"
 #include "batch_scheduler/strategy/continuous_batching.h"
 #include "profiler/reporter.h"
-#include "profiler/sched_event_tracer.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/infer_request.h"
 #include "utils/channel.h"
