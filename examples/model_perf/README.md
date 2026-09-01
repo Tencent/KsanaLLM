@@ -50,6 +50,8 @@ export MODEL_PERF_CONFIG=${GIT_PROJECT_REPO_ROOT}/examples/model_perf/model_perf
 | `output_file` | string | 否 | 结果 JSON 输出路径，默认 `model_perf_result.json` |
 | `output_level` | string | 否 | 输出粒度：`summary`（仅多轮汇总）或 `detail`（汇总 + 每轮数据），默认 `detail` |
 | `token_seed` | uint | 否 | input token 生成的全局种子，默认 `42`；各请求在此基础上叠加偏移，保证 MoE 路由等结果可复现 |
+| `sync_ops` | bool | 否 | `MODEL_PERF_OP_END` 是否 `DeviceSynchronize`，**缺省 `true`（与现网一致）**。L2 nsys 趟必须为 `false`，否则 overlap 结论不可信。结果 JSON 顶层 `timing_mode` 为 `sync` / `unsync` |
+| `capture_stat_range` | bool | 否 | 默认 `false`。Run N 设为 `true` 后，ModelPerf 将首个 stat forward 前的 `cudaProfilerStart` 和最后一个 stat forward 同步后的 `cudaProfilerStop` 下发到每个 executor，自动排除加载和 warmup |
 | `metrics_granularity` | string | 否 | 预留字段，当前仅支持 `"batch"` |
 
 本目录示例：
@@ -60,6 +62,7 @@ export MODEL_PERF_CONFIG=${GIT_PROJECT_REPO_ROOT}/examples/model_perf/model_perf
   "output_level": "detail",
   "metrics_granularity": "batch",
   "token_seed": 42,
+  "sync_ops": true,
   "batch_config": "../examples/model_perf/batch_config.json"
 }
 ```
@@ -164,7 +167,57 @@ InferenceEngine::Start()
 }
 ```
 
-`output_level=summary` 时仅输出 `stat_summary`，不包含 `stat_rounds`。汇总中的 `stddev` 为总体标准差（`round_count <= 1` 时为 0）。
+`output_level=summary` 时仅输出 `stat_summary`，不包含 `stat_rounds`。汇总中的 `stddev` 为总体标准差（`round_count <= 1` 时为 0）。顶层 `timing_mode` 为 `sync`（`sync_ops=true`）或 `unsync`。
+
+## nsys / NVTX：两种典型用法
+
+不要用 `nsys profile` 包整个 `serving_server.py`：`mp.spawn` 创建的 executor 不会被 `--trace-fork-before-exec` 覆盖。两种用法都只设 `KSANA_NSYS_EXECUTOR_DIR`，由 `start_executor` 对每个 executor 单独 `nsys profile --trace=cuda,nvtx`。`ENABLE_PROFILE_EVENT=1` 必须在 spawn **之前** export，子进程才能打 NVTX。
+
+开关：
+
+| 变量 | ModelPerf Run N | 普通 serving nsys |
+|------|-----------------|-------------------|
+| `KSANA_NSYS_EXECUTOR_DIR` | 输出目录（编排器写入） | 输出目录 |
+| `ENABLE_PROFILE_EVENT` | `1` | `1` |
+| `ENABLE_MODEL_PERF` | `1` | **不要设** |
+| `KSANA_MODEL_PERF_CAPTURE_STAT` | 编排器设为 `1` | **不要设** |
+| nsys `--capture-range` | `cudaProfilerApi` + `--capture-range-end=repeat`，每个 batch 一段 stat | 不加，全程采集 |
+
+### 用法 A：ModelPerf Run M / Run N
+
+不要在同一趟带着默认 `sync_ops=true` 的 ModelPerf 上看 nsys overlap。
+
+```bash
+cd ${GIT_PROJECT_REPO_ROOT}/build
+export CUDA_VISIBLE_DEVICES=6,7
+# Run M：宏观耗时，不开 NVTX / nsys
+../tools/perf_agent/demo/dsv2_lite_tp2/run.sh run-m
+# Run N：nsys repeat 采集每个 batch 的 stat，跳过 warmup
+../tools/perf_agent/demo/dsv2_lite_tp2/run.sh run-n
+```
+
+编排器行为：
+
+1. **Run M**：`ENABLE_MODEL_PERF=1`，去掉 `ENABLE_PROFILE_EVENT` / `KSANA_MODEL_PERF_CAPTURE_STAT`，写出 `identity.yaml`。
+2. **Run N**：`ENABLE_PROFILE_EVENT=1`、`KSANA_NSYS_EXECUTOR_DIR`、`KSANA_MODEL_PERF_CAPTURE_STAT=1`；`model_perf_config` 里 `sync_ops=false`、`capture_stat_range=true`。每个 batch 的首个 stat forward 调 `cudaProfilerStart`，最后一轮同步后调 `cudaProfilerStop`。nsys `--capture-range-end=repeat` 会收录每一段，中间的 warmup 不进 CUDA/NVTX 报告。
+3. 身份文件写到 `runs/<id>/identity.yaml`；旁路说明见 `suite/identity/`。`token_seed` 默认仍为 42。
+
+产物：`runs/<id>/run-n/nsys/rank{N}.sqlite`（或多段 `rank{N}.{k}.sqlite`）、`model_perf_result.json`。编排器发跑前按 `ComputeBatchQueryTokenSum` 校验 `max_step_tokens`；每份 sqlite 的 kernel 进程数 < 1、份数 < executor 数、或 repeat 段数与 batch 数不一致则失败。
+
+### 用法 B：普通 serving（非 ModelPerf）
+
+用于真实请求路径上的 NVTX / kernel 分析。不要设 `ENABLE_MODEL_PERF` 和 `KSANA_MODEL_PERF_CAPTURE_STAT`，否则 nsys 会空等 `cudaProfilerStart`。
+
+```bash
+cd ${GIT_PROJECT_REPO_ROOT}/build
+export ENABLE_PROFILE_EVENT=1
+export KSANA_NSYS_EXECUTOR_DIR=${GIT_PROJECT_REPO_ROOT}/runs/serving_nsys
+# 不要 export ENABLE_MODEL_PERF / KSANA_MODEL_PERF_CAPTURE_STAT
+python ../python/serving_server.py --config_file /path/to/runtime.yaml
+# 另开终端发请求；服务退出后 nsys 写出 sqlite
+```
+
+产物：`${KSANA_NSYS_EXECUTOR_DIR}/rank{N}.nsys-rep` 与 `rank{N}.sqlite`（全程 CUDA + NVTX，含加载）。跑完后 `unset ENABLE_PROFILE_EVENT KSANA_NSYS_EXECUTOR_DIR`。
 
 | 指标 | 含义 |
 |------|------|

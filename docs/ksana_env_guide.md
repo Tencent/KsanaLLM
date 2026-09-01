@@ -88,6 +88,8 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `USE_OLD_ARGMAX` | Force old argmax kernel implementation | Unset |
 | `ENABLE_LAYER_TRACKER` | Enable per-layer progress tracker | `0` |
 | `ENABLE_PROFILE_EVENT` | Enable internal profile event tracing | Unset |
+| `KSANA_EXECUTOR_MAP` | Path to write executor_map.json after mp.spawn (rank/pid). Unset: no file (serving unchanged). If unset but `KSANA_PERF_RUN_DIR` is set, writes `$KSANA_PERF_RUN_DIR/executor_map.json` | Unset |
+| `KSANA_PERF_RUN_DIR` | Perf-agent run directory; used as default parent for executor_map.json | Unset |
 | `ENABLE_GLOBAL_CACHE_HOOK` | Enable global-cache query/put hook (non pd_v2). When `1`, serving also auto-starts local `mooncake_master` if RPC port is free | `0` |
 | `DISABLE_WARMUP` | Skip warmup phase during engine init | Unset |
 | `MAX_WARMUP_INPUT_LENGTH` | Override warmup input length upper bound | None |

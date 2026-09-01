@@ -4,6 +4,7 @@
 
 #include "runtime/profile_metrics.h"
 
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -13,6 +14,14 @@
 #include "utils/logger.h"
 
 namespace ksana_llm {
+
+namespace {
+std::atomic<bool> g_model_perf_sync_ops{true};
+}  // namespace
+
+void SetModelPerfSyncOps(bool sync_ops) { g_model_perf_sync_ops.store(sync_ops, std::memory_order_relaxed); }
+
+bool ModelPerfSyncOpsEnabled() { return g_model_perf_sync_ops.load(std::memory_order_relaxed); }
 
 namespace {
 

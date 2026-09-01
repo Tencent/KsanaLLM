@@ -1,0 +1,14 @@
+# Name-bridge and known NVTX parents. match: exact | prefix | substring
+events:
+  - name: attn
+    match: exact
+  - name: ffn
+    match: exact
+  - name: CommonModel_Forward
+    match: prefix
+  - name: MOE
+    match: exact
+  - name: Engine.HandleSchedule.Dispatch
+    match: exact
+  - name: DS_LayerForward
+    match: prefix

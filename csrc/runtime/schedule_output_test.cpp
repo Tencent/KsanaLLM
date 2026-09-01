@@ -145,6 +145,10 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
 
   ScheduleOutput src = BuildScheduleOutput();
+  src.enable_profile_metrics = true;
+  src.schedule_dispatch_time_ns = 123456;
+  src.model_perf_capture_start = true;
+  src.model_perf_capture_stop = true;
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
   std::vector<uint8_t> buffer(bytes);
 
@@ -158,6 +162,10 @@ TEST(ScheduleOutputTest, SerializeAndDeserializeScheduleOutput) {
   EXPECT_TRUE(status.OK());
 
   EXPECT_EQ(src.schedule_id, dst.schedule_id);
+  EXPECT_EQ(src.enable_profile_metrics, dst.enable_profile_metrics);
+  EXPECT_EQ(src.schedule_dispatch_time_ns, dst.schedule_dispatch_time_ns);
+  EXPECT_EQ(src.model_perf_capture_start, dst.model_perf_capture_start);
+  EXPECT_EQ(src.model_perf_capture_stop, dst.model_perf_capture_stop);
   EXPECT_TRUE(CheckVectorsVector(src.finish_req_ids, dst.finish_req_ids));
   EXPECT_TRUE(dst.executor_running_reqs.empty());
   EXPECT_TRUE(dst.running_req_patches.empty());

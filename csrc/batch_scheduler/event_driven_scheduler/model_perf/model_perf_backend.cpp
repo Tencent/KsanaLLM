@@ -183,6 +183,9 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
   config_.metrics_granularity = cfg_json.value("metrics_granularity", "batch");
   config_.output_level = ParseOutputLevel(cfg_json.value("output_level", "detail"));
   config_.token_seed = cfg_json.value("token_seed", static_cast<uint32_t>(42));
+  config_.sync_ops = cfg_json.value("sync_ops", true);
+  config_.capture_stat_range =
+      cfg_json.value("capture_stat_range", false) || std::getenv("KSANA_MODEL_PERF_CAPTURE_STAT") != nullptr;
 
   if (!cfg_json.contains("batch_config")) {
     KLLM_THROW("ModelPerfBackend: model_perf_config.json missing 'batch_config' field");
@@ -337,6 +340,8 @@ void ModelPerfBackend::SetScheduleProcessor(std::shared_ptr<EventDrivenScheduleP
 // StartPerf：每批 batch 提交一次请求，等待 Schedule 完成多轮后 kStopRequest 触发
 // ─────────────────────────────────────────────────────────────────────────────
 void ModelPerfBackend::StartPerf() {
+  SetModelPerfSyncOps(config_.sync_ops);
+
   auto proc = processor_.lock();
   if (proc == nullptr) {
     KLLM_THROW("ModelPerfBackend::StartPerf: schedule processor has been destroyed");
@@ -635,6 +640,10 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
   // 有 running reqs 时启用 profile_metrics
   if (planning_batch.running_req_num > 0) {
     planning_batch.enable_profile_metrics = true;
+    if (config_.capture_stat_range) {
+      planning_batch.model_perf_capture_start = (round_idx_ == stat_start_round_);
+      planning_batch.model_perf_capture_stop = (round_idx_ + 1 == total_rounds_);
+    }
   }
 }
 
@@ -745,6 +754,7 @@ void ModelPerfBackend::Stop() {
 // ─────────────────────────────────────────────────────────────────────────────
 void ModelPerfBackend::Finalize() {
   nlohmann::json output_json;
+  output_json["timing_mode"] = config_.sync_ops ? "sync" : "unsync";
   output_json["batches"] = nlohmann::json::array();
 
   for (const auto& br : results_) {

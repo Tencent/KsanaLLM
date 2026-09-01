@@ -64,12 +64,16 @@ NVTX Event Analyzer: 统计指定父事件下子事件的 GPU 执行时间。
 
 import argparse
 import bisect
+import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
 from collections import defaultdict
+
+# Name-bridge parents must not substring-match (e.g. attn vs attn_dp).
+NAME_BRIDGE_EXACT = frozenset({"attn", "ffn"})
 
 
 def ensure_sqlite(input_path):
@@ -144,19 +148,21 @@ def build_text_map(cur):
     return text_map
 
 
-def get_text_id(cur, text_map, pattern):
-    """Find textId(s) matching a pattern (substring match)."""
+def get_text_id(cur, text_map, pattern, exact=False):
+    """Find textId(s) matching a pattern (substring match, or exact name)."""
     matches = []
 
     for tid, text in text_map.items():
-        if pattern in text:
-            #print(f"tid: {tid} text: {text}" )
+        if exact:
+            if text == pattern:
+                matches.append((tid, text))
+        elif pattern in text:
             matches.append((tid, text))
     return matches
 
 
 def find_parent_events(cur, text_map, parent_pattern, min_dur_ms, max_dur_ms, limit,
-                       start_time_s=0, tid_filter=None, **kwargs):
+                       start_time_s=0, tid_filter=None, exact=False, pid_filter=None, **kwargs):
     """Find parent NVTX events matching pattern and duration filter.
 
     min_dur/max_dur always filter by CPU time (NVTX scope duration).
@@ -164,8 +170,10 @@ def find_parent_events(cur, text_map, parent_pattern, min_dur_ms, max_dur_ms, li
     GPU time is used only for child event analysis within correctly selected parents.
     start_time_s: only consider events with start >= this time (in seconds).
     tid_filter: if specified, only consider events from this OS TID (low 24 bits of globalTid).
+    exact: match NVTX text == parent_pattern (name-bridge events attn/ffn).
+    pid_filter: OS pid; keep events whose globalTid high bits equal this pid.
     """
-    parent_ids = get_text_id(cur, text_map, parent_pattern)
+    parent_ids = get_text_id(cur, text_map, parent_pattern, exact=exact)
     if not parent_ids:
         print(f"Error: No NVTX event matching '{parent_pattern}'")
         print("Available events (sample):")
@@ -193,6 +201,8 @@ def find_parent_events(cur, text_map, parent_pattern, min_dur_ms, max_dur_ms, li
         conditions.append(f"(end-start) <= {int(max_dur_ms * 1000000)}")
     if tid_filter is not None:
         conditions.append(f"(globalTid & 16777215) = {tid_filter}")
+    if pid_filter is not None:
+        conditions.append(f"(globalTid >> 24) = {int(pid_filter)}")
     if conditions:
         query += " AND " + " AND ".join(conditions)
     query += f" ORDER BY start LIMIT {limit}"
@@ -584,6 +594,89 @@ def print_summary(children_stats, parent_dur_ms, time_label="GPU"):
               f"avg={avg_us:>8.1f}us  min={min_us:.1f}us  max={max_us:.1f}us")
 
 
+def load_executor_map(path):
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, list):
+        entries = data
+    else:
+        entries = data.get("executors", data.get("ranks", []))
+    mapping = {}
+    for item in entries:
+        mapping[int(item["rank"])] = int(item["pid"])
+    return mapping
+
+
+def os_pid_from_global_tid(gtid):
+    return int(gtid) >> 24
+
+
+def resolve_pid_filter(args):
+    if args.pid is not None:
+        return args.pid
+    if args.rank is None:
+        return None
+    map_path = args.executor_map or os.environ.get("KSANA_EXECUTOR_MAP")
+    if not map_path:
+        print("Error: --rank requires --executor-map or KSANA_EXECUTOR_MAP")
+        sys.exit(1)
+    mapping = load_executor_map(map_path)
+    if args.rank not in mapping:
+        print(f"Error: rank {args.rank} not in executor map {map_path}")
+        sys.exit(1)
+    return mapping[args.rank]
+
+
+def parent_use_exact(args):
+    if args.parent_exact:
+        return True
+    return args.parent in NAME_BRIDGE_EXACT
+
+
+def summarize_children(children_stats):
+    out = {}
+    for text, durs in children_stats.items():
+        out[text] = {
+            "count": len(durs),
+            "total_us": sum(durs),
+        }
+    return out
+
+
+def build_by_rank_json(cur, text_map, parent_events, parent_names, analyze_fn, child_patterns,
+                       global_pids, include_kernels, cpu_time):
+    by_rank = defaultdict(lambda: {"parent": None, "children": {}, "kernels": {}})
+    parent_name_str = ", ".join(f"'{v}'" for v in parent_names.values())
+    for evt in parent_events:
+        rank_key = str(os_pid_from_global_tid(evt[3]))
+        gpid = tid_to_pid(global_pids, evt[3]) if global_pids else None
+        bucket = by_rank[rank_key]
+        bucket["parent"] = parent_name_str
+        if include_kernels and not cpu_time:
+            children, kd = analyze_children_gpu_with_kernels(
+                cur, text_map, evt[0], evt[1], evt[3], child_patterns, global_pid=gpid)
+            for text, kinfo in kd.items():
+                dest = bucket["kernels"].setdefault(text, {})
+                for kname, (ktotal, kcnt) in kinfo.items():
+                    if kname not in dest:
+                        dest[kname] = {"total_ns": 0, "count": 0}
+                    dest[kname]["total_ns"] += ktotal
+                    dest[kname]["count"] += kcnt
+        else:
+            children = analyze_fn(cur, text_map, evt[0], evt[1], evt[3], child_patterns, global_pid=gpid)
+        merged = bucket["children"]
+        for text, durs in children.items():
+            merged.setdefault(text, []).extend(durs)
+    payload = {"by_rank": {}}
+    for rank_key, bucket in by_rank.items():
+        payload["by_rank"][rank_key] = {
+            "parent": bucket["parent"],
+            "children": summarize_children(bucket["children"]),
+            "kernels": bucket["kernels"] if include_kernels else {},
+        }
+    return payload
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="NVTX Event Analyzer: 统计指定父事件下子事件的 GPU 执行时间",
@@ -623,8 +716,20 @@ def main():
                         help='列出 parent event 下所有直接子事件名 (去重, 去尾部数字)')
     parser.add_argument('--csv', type=str, default=None, metavar='FILE',
                         help='将结果输出到 CSV 文件 (同时在终端保留原格式输出)')
+    parser.add_argument('--json-out', type=str, default=None, metavar='PATH',
+                        help='将 by_rank JSON 写到该路径（默认关闭，不影响原 CLI）')
+    parser.add_argument('--rank', type=int, default=None,
+                        help='只分析该 executor rank（需 --executor-map 或 KSANA_EXECUTOR_MAP）')
+    parser.add_argument('--pid', type=int, default=None,
+                        help='只分析该 OS pid 的 NVTX/kernel（globalTid 高位）')
+    parser.add_argument('--executor-map', type=str, default=None,
+                        help='executor_map.json，供 --rank 解析 pid')
+    parser.add_argument('--parent-exact', action='store_true',
+                        help='父事件名精确匹配；attn/ffn 默认精确匹配')
 
     args = parser.parse_args()
+    pid_filter = None
+    exact_parent = False
 
     # Prepare sqlite
     sqlite_path = ensure_sqlite(args.input)
@@ -658,6 +763,11 @@ def main():
         db.close()
         return
 
+    if args.rank is not None or args.pid is not None:
+        pid_filter = resolve_pid_filter(args)
+    if args.parent:
+        exact_parent = parent_use_exact(args)
+
     # --parent is required for --list-children and analysis
     if not args.parent:
         print("Error: --parent is required (use --list-events to see available event names)")
@@ -668,7 +778,8 @@ def main():
     if args.list_children:
         parent_events, parent_names = find_parent_events(
             cur, text_map, args.parent, args.min_dur, args.max_dur, args.limit,
-            start_time_s=args.start_time, tid_filter=args.tid)
+            start_time_s=args.start_time, tid_filter=args.tid, exact=exact_parent,
+            pid_filter=pid_filter)
         if not parent_events:
             print(f"No events matching '{args.parent}'")
             db.close()
@@ -714,7 +825,8 @@ def main():
     # Find parent events (always filtered by CPU time for reliability)
     parent_events, parent_names = find_parent_events(
         cur, text_map, args.parent, args.min_dur, args.max_dur, args.limit,
-        start_time_s=args.start_time, tid_filter=args.tid)
+        start_time_s=args.start_time, tid_filter=args.tid, exact=exact_parent,
+        pid_filter=pid_filter)
 
     if not parent_events:
         print(f"No events matching '{args.parent}' with {time_label} dur in [{args.min_dur}, {args.max_dur}]ms")
@@ -829,6 +941,17 @@ def main():
         print(f"  avg={sum(durs)/len(durs):.2f}ms, "
               f"min={min(durs):.2f}ms, max={max(durs):.2f}ms, "
               f"med={sorted(durs)[len(durs)//2]:.2f}ms")
+
+    if args.json_out:
+        payload = build_by_rank_json(
+            cur, text_map, parent_events, parent_names, analyze_fn, child_patterns,
+            global_pids, include_kernels=args.kernels, cpu_time=args.cpu_time)
+        out_dir = os.path.dirname(os.path.abspath(args.json_out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        print(f"  JSON written to: {args.json_out}")
 
     db.close()
 

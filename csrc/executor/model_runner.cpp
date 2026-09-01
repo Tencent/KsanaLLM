@@ -16,6 +16,7 @@
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
 #include "profiler/profile_event.h"
 #include "runtime/fast_path_controller.h"
+#include "runtime/profile_metrics.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
 #include "samplers/sampler.h"
 #include "utils/memory_utils.h"
@@ -315,9 +316,23 @@ Status ModelRunner::HandleExecute() {
       epoch_req_capture_(model_output->pd_v2_epoch_id, model_input->schedule_output->executor_running_reqs);
     }
 
+    if (model_input->schedule_output->model_perf_capture_start) {
+      ProfileEvent::StartModelPerfCapture(context_->device->GetDeviceId());
+      // CUPTI activation can take seconds on first use. It is instrumentation
+      // setup, not scheduler latency, so start this round's interval afterward.
+      model_input->schedule_output->schedule_dispatch_time_ns = ModelPerfNowNs();
+    }
+
     {
       PROFILE_EVENT_SCOPE(execute_forward_launch, "Exec.HandleExecute.ForwardLaunch");
       executor_runtime_->Forward(model_input, hidden_unit, model_output);
+    }
+
+    if (model_input->schedule_output->model_perf_capture_stop) {
+      // Run N remains asynchronous for all measured ops. Synchronize only once,
+      // after the final stat forward, so every launched kernel is inside the range.
+      DeviceSynchronize();
+      ProfileEvent::StopModelPerfCapture();
     }
 
     if (global_cache_put_worker_) {

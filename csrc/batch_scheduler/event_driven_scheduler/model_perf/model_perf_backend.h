@@ -71,6 +71,10 @@ struct ModelPerfConfig {
   ModelPerfOutputLevel output_level = ModelPerfOutputLevel::kDetail;
   // input_tokens 生成的全局种子；各请求在此基础叠加偏移，保证可复现且互不重复。
   uint32_t token_seed = 42;
+  // MODEL_PERF_OP_END 是否 DeviceSynchronize。缺省 true；L2 设 false。
+  bool sync_ops = true;
+  // Run N: let the stat rounds drive executor-side cudaProfilerStart/Stop.
+  bool capture_stat_range = false;
 };
 
 struct PerfRequestSpec {

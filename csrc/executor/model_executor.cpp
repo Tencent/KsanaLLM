@@ -67,8 +67,10 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
     current_sub = &profile_root->GetOrCreate(MetricsKindFromRunMode(model_input->run_mode));
     forward_begin_ns = ModelPerfNowNs();
     if (is_first_forward) {
-      profile_root->schedule_forward_interval_ns =
-          forward_begin_ns - model_input->schedule_output->schedule_dispatch_time_ns;
+      const int64_t dispatch_ns = model_input->schedule_output->schedule_dispatch_time_ns;
+      if (dispatch_ns > 0 && forward_begin_ns >= dispatch_ns) {
+        profile_root->schedule_forward_interval_ns = forward_begin_ns - dispatch_ns;
+      }
     }
     model_instance_->SetForwardProfileMetrics(profile_root, current_sub);
   }

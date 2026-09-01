@@ -383,6 +383,20 @@ TEST(ModelPerfMacroTest, EndNoSyncAccumulatesRegisteredOp) {
   EXPECT_GE(op_metrics->cumulative_time_ns, 0);
 }
 
+TEST(ModelPerfMacroTest, EndWithSyncOpsFalseAccumulatesWithoutDeviceSync) {
+  const ForwardProfileOpId custom_op = RegisterTestOp("profile_metrics_test_sync_ops_false");
+  ForwardPerfMetrics metrics;
+  SetModelPerfSyncOps(false);
+  MODEL_PERF_OP_BEGIN(&metrics, timer);
+  MODEL_PERF_OP_END(&metrics, custom_op, timer);
+  SetModelPerfSyncOps(true);
+
+  const LayerPerfMetrics* op_metrics = metrics.GetOp(custom_op);
+  ASSERT_NE(op_metrics, nullptr);
+  EXPECT_EQ(op_metrics->count, 1);
+  EXPECT_GE(op_metrics->cumulative_time_ns, 0);
+}
+
 TEST(ModelPerfMacroTest, EndNoSyncSkipsWhenMetricsNull) {
   MODEL_PERF_OP_BEGIN(nullptr, timer);
   MODEL_PERF_OP_END_NOSYNC(nullptr, ForwardProfileOp::kAttn, timer);

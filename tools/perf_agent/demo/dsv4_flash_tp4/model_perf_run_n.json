@@ -1,0 +1,9 @@
+{
+  "output_file": "model_perf_result.json",
+  "output_level": "detail",
+  "metrics_granularity": "batch",
+  "token_seed": 42,
+  "sync_ops": false,
+  "capture_stat_range": true,
+  "batch_config": "batch_config.json"
+}

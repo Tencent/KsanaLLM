@@ -71,23 +71,29 @@ Status KimiLinearDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, boo
         /*need_add_residual=*/true));
   }
 
-  MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
-  if (is_kda_) {
-    STATUS_CHECK_RETURN(kda_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context));
-  } else {
-    STATUS_CHECK_RETURN(mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_,
-                                      is_multi_token_forward, forwarding_context));
+  {
+    PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
+    if (is_kda_) {
+      STATUS_CHECK_RETURN(kda_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context));
+    } else {
+      STATUS_CHECK_RETURN(mla_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, tp_comm_,
+                                        is_multi_token_forward, forwarding_context));
+    }
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
   }
-  MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
 
   STATUS_CHECK_RETURN(fused_all_reduce_norm_add_post_attn_->Forward(
       reduce_buffer_tensors, residual_buffer, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context,
       /*need_add_residual=*/true));
 
-  MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
-  STATUS_CHECK_RETURN(
-      CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
-  MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  {
+    PROFILE_EVENT_SCOPE(ffn, "ffn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
+    STATUS_CHECK_RETURN(
+        CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  }
 
   if (need_add_residual_after_mlp) {
     STATUS_CHECK_RETURN(fused_all_reduce_norm_add_pre_attn_->Forward(

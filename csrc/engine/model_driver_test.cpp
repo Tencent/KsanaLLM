@@ -15,6 +15,7 @@
 #include "batch_scheduler/schedule_processor_interface.h"
 #include "pd_v2/public/pd_v2_types.h"
 #include "runtime/infer_request.h"
+#include "runtime/profile_metrics.h"
 #include "test.h"
 #include "utils/request.h"
 #include "utils/tensor.h"
@@ -46,13 +47,16 @@ class StubScheduleProcessor : public ScheduleProcessorInterface {
     return Status();
   }
   std::shared_ptr<ScheduleResult> GetNextScheduleResult() override { return nullptr; }
-  void UpdateWithGenerationResult(const GenerationOutputGroup& /*generation_output*/) override {}
+  void UpdateWithGenerationResult(const GenerationOutputGroup& generation_output) override {
+    last_gen_ = generation_output;
+  }
   void Lock() override {}
   void Unlock() override {}
   void Start() override {}
   void Stop() override {}
 
   std::vector<std::shared_ptr<InferRequest>> last_group_;
+  GenerationOutputGroup last_gen_;
 };
 
 class ModelDriverTest : public ::testing::Test {
@@ -346,6 +350,42 @@ TEST_F(ModelDriverTest, EnqueueNonPdV2LeavesFieldsDefault) {
   stub->last_group_.clear();
   ir->ClearReqGroup();
   ir.reset();
+}
+
+TEST_F(ModelDriverTest, UpdateSamplingOutputForwardsProfileMetricsToScheduler) {
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  auto context = std::make_shared<Context>();
+
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  driver.SetScheduleProcessor(stub);
+
+  auto schedule_result = std::make_shared<ScheduleResult>();
+  schedule_result->generation_output_group.multi_batch_id = 0;
+  driver.schedule_result_map_[42] = schedule_result;
+
+  auto sampling_output = std::make_shared<SamplingOutput>();
+  sampling_output->schedule_id = 42;
+  sampling_output->has_profile_metrics = true;
+  ForwardPerfMetrics& main = sampling_output->profile_metrics.GetOrCreate(ForwardMetricsKind::kMain);
+  main.forward_time_ns = 1356000000;
+  main.GetOrCreateOp(ForwardProfileOp::kAttn).count = 32;
+  main.GetOrCreateOp(ForwardProfileOp::kAttn).cumulative_time_ns = 800;
+  main.GetOrCreateOp(ForwardProfileOp::kFfn).count = 32;
+  main.GetOrCreateOp(ForwardProfileOp::kFfn).cumulative_time_ns = 200;
+
+  driver.UpdateSamplingOutput(sampling_output);
+
+  EXPECT_TRUE(stub->last_gen_.has_profile_metrics);
+  const ForwardPerfMetrics* got = stub->last_gen_.profile_metrics.Get(ForwardMetricsKind::kMain);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->forward_time_ns, 1356000000);
+  const LayerPerfMetrics* attn = got->GetOp(ForwardProfileOp::kAttn);
+  ASSERT_NE(attn, nullptr);
+  EXPECT_EQ(attn->count, 32);
+  EXPECT_EQ(driver.schedule_result_map_.count(42), 0u);
 }
 
 }  // namespace ksana_llm

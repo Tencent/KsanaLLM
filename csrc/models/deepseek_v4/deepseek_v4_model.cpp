@@ -84,10 +84,13 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   pre_attention_mhc_->PreForwardWithNorm(residual_buffer, hidden_buffer_tensors_0);
 
   // ATTN core
-  MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
-  mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
-  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-  MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  {
+    PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
+    mqa_->Forward(hidden_buffer_tensors_0, reduce_buffer_tensors, forwarding_context);
+    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  }
 
   // ATTN mhc post
   pre_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer);
@@ -132,9 +135,11 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
   EventRecord(sync_event, primary_stream);
 
   // FFN core — routed-expert gating + MoE + shared MLP + fusion add.
-  MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
-  STATUS_CHECK_RETURN(
-      CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+  {
+    PROFILE_EVENT_SCOPE(ffn, "ffn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
+    STATUS_CHECK_RETURN(
+        CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
   // When using Expert-Parallel (EP) parallelism, Data-Parallel (DP) parallelism is enabled by default.
   // Since under EP, the MOE portion only computes the current DP data, so the data needs to be restored to the complete
@@ -153,6 +158,7 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
 
   tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
   MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  }
 
   // FFN mhc post
   post_attention_mhc_->PostForward(hidden_buffer_tensors_0, residual_buffer);

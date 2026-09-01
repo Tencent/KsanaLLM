@@ -379,7 +379,7 @@ Inference test with forward(Single round inference without generate sampling)
 python serving_forward_client.py --port 8080
 ```
 
-NSYS / NVTX (optional, CUDA): set `ENABLE_PROFILE_EVENT=1` and profile the normal serving process, e.g. `nsys profile python serving_server.py --config_file ...`. Unset the variable afterwards.
+NSYS / NVTX (optional, CUDA): do not wrap `serving_server.py` with `nsys profile`. Set `ENABLE_PROFILE_EVENT=1` and `KSANA_NSYS_EXECUTOR_DIR=<dir>` before spawn so each executor is wrapped. ModelPerf Run N also sets `KSANA_MODEL_PERF_CAPTURE_STAT` to capture only the stat window. Typical flows: `examples/model_perf/README.md`. Unset the variables afterwards.
 
 #### 4.2 Distributed
 

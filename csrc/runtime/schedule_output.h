@@ -120,6 +120,11 @@ struct ScheduleOutput {
   // 计算 profile_metrics.schedule_forward_interval_ns。
   int64_t schedule_dispatch_time_ns = 0;
 
+  // ModelPerf stat 采集窗口边界。Executor 在 Forward 前 start、最后一轮
+  // Forward 完成并同步后 stop；仅由 ModelPerf Run N 使用。
+  bool model_perf_capture_start = false;
+  bool model_perf_capture_stop = false;
+
   // step 级 ProfileMetrics 聚合区指针（Executor 本地设置，不参与 IPC 序列化）。
   // 主 forward 为 nullptr，MTP postprocess 指向 sampling_output->profile_metrics，供多次 forward 累加 speculative
   // 子项。

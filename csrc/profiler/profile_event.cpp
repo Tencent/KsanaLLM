@@ -6,6 +6,8 @@
 #include "utils/logger.h"
 
 #ifdef ENABLE_CUDA
+#  include <cuda_profiler_api.h>
+#  include <cuda_runtime_api.h>
 #  include "nvtx3/nvToolsExt.h"
 #endif
 
@@ -42,6 +44,26 @@ void ProfileEvent::PopEvent() {
 #ifdef ENABLE_CUDA
   if (g_enable_profile_event) {
     nvtxRangePop();
+  }
+#endif
+}
+
+void ProfileEvent::StartModelPerfCapture(int rank) {
+#ifdef ENABLE_CUDA
+  const cudaError_t status = cudaProfilerStart();
+  if (status != cudaSuccess) {
+    KLLM_LOG_WARNING << "cudaProfilerStart failed: " << cudaGetErrorString(status);
+  }
+  PushEvent("ModelPerf.Stat", rank);
+#endif
+}
+
+void ProfileEvent::StopModelPerfCapture() {
+#ifdef ENABLE_CUDA
+  PopEvent();
+  const cudaError_t status = cudaProfilerStop();
+  if (status != cudaSuccess) {
+    KLLM_LOG_WARNING << "cudaProfilerStop failed: " << cudaGetErrorString(status);
   }
 #endif
 }

@@ -96,12 +96,15 @@ Status KimiK3DecoderLayer::Forward(std::vector<Tensor>& prefix_buffer, std::vect
     ++residual_buffer[0].shape[1];
   }
 
-  MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
-  STATUS_CHECK_RETURN(
-      CommonAttn(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
-  STATUS_CHECK_RETURN(
-      tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context));
-  MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  {
+    PROFILE_EVENT_SCOPE(attn, "attn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, attn_t);
+    STATUS_CHECK_RETURN(
+        CommonAttn(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+    STATUS_CHECK_RETURN(tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward,
+                                            forwarding_context));
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kAttn, attn_t);
+  }
   // ==================== ATTN block end ======================
 
   // ==================== FFN block start =====================
@@ -115,10 +118,13 @@ Status KimiK3DecoderLayer::Forward(std::vector<Tensor>& prefix_buffer, std::vect
   }
   STATUS_CHECK_RETURN(mlp_res_->Forward(mlp_res_tensors, hidden_buffer_tensors_0, /*write_block=*/false));
 
-  MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
-  STATUS_CHECK_RETURN(
-      CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
-  MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  {
+    PROFILE_EVENT_SCOPE(ffn, "ffn", forwarding_context.GetCurrentRank());
+    MODEL_PERF_OP_BEGIN(forwarding_context.current_forward_metrics, ffn_t);
+    STATUS_CHECK_RETURN(
+        CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+  }
   // ==================== FFN block end ======================
   return Status();
 }

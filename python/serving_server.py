@@ -3,8 +3,10 @@
 # ==============================================================================
 
 import atexit
+import json
 import os
 import signal
+import sys
 
 from utilize.utils import sync_visible_devices
 sync_visible_devices()
@@ -18,6 +20,11 @@ import torch.multiprocessing as mp
 from ksana_llm.arg_utils import EngineArgs
 from ksana_llm import KsanaService
 from ksana_llm import KsanaExecutor
+from ksana_llm.nsys_executor_wrap import (
+    consume_executor_entry_argv,
+    load_executor_entry_payload,
+    maybe_reexec_executor_under_nsys,
+)
 from ksana_encoder.utils import (
     start_encoder_processes,
     wait_encoders_ready,
@@ -31,6 +38,9 @@ _encoder_processes = []
 def start_executor(i, engine_args: EngineArgs, rank_id: int):
     """ Start executor processes.
     """
+    maybe_reexec_executor_under_nsys(
+        i, engine_args, rank_id, os.path.abspath(__file__)
+    )
     torch.cuda.set_device(rank_id)
     executor = KsanaExecutor(engine_args, rank_id)
     executor.init_ipc()
@@ -45,6 +55,13 @@ def _signal_handler(signum, frame):
 
 
 if __name__ == '__main__':
+    payload_path = consume_executor_entry_argv(sys.argv)
+    if payload_path:
+        os.environ['KSANA_NSYS_WRAPPED'] = '1'
+        i, engine_args, rank_id = load_executor_entry_payload(payload_path)
+        start_executor(i, engine_args, rank_id)
+        sys.exit(0)
+
     # Mooncake master 须在 Ksana Engine / Executor 之前拉起
     from ksana_llm.global_cache_bootstrap import ensure_mooncake_master
     ensure_mooncake_master()
@@ -77,6 +94,9 @@ if __name__ == '__main__':
         engine_args.encoder_url = build_encoder_urls(engine_args)
         print(f"[Embedded Encoder] Encoder URLs: {engine_args.encoder_url}",
               flush=True)
+
+    # Stable shm name so nsys-wrapped executors (ppid=nsys) still attach to engine.
+    os.environ.setdefault("KSANA_IPC_NAME", "ksana_llm_shm_%d" % os.getpid())
 
     # Note: create ipc resource before executors started.
     service = KsanaService(engine_args)
@@ -121,6 +141,34 @@ if __name__ == '__main__':
                     rank_id
                 ),
                 join=False))
+
+    def _write_executor_map(spawn_ctxs):
+        """Record child pids. Do not use the parent process KSANA_EXECUTOR_ID."""
+        map_path = os.environ.get('KSANA_EXECUTOR_MAP')
+        if not map_path:
+            run_dir = os.environ.get('KSANA_PERF_RUN_DIR')
+            if not run_dir:
+                return
+            map_path = os.path.join(run_dir, 'executor_map.json')
+        executors = []
+        for rank_id, ctx in enumerate(spawn_ctxs):
+            pid = None
+            processes = getattr(ctx, 'processes', None)
+            if processes:
+                pid = getattr(processes[0], 'pid', None)
+            executors.append({
+                'rank': rank_id,
+                'pid': pid,
+                'KSANA_EXECUTOR_ID': str(rank_id),
+            })
+        parent = os.path.dirname(os.path.abspath(map_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(map_path, 'w', encoding='utf-8') as f:
+            json.dump({'executors': executors}, f, indent=2)
+        print(f"[engine] wrote executor_map {map_path}", flush=True)
+
+    _write_executor_map(processes_list)
 
     # Start service process.
     print("[engine] all executors spawned, starting service...", flush=True)

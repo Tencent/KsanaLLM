@@ -1,0 +1,10 @@
+# WorkloadIdentity 模板（orchestrate 跑时会再写一份到 runs/<id>/identity.yaml）
+batch_id: prefill_2req_dp0
+token_seed: 42
+max_step_tokens: 98304
+executor_count: 4
+tensor_para_size: 4
+pipeline_para_size: 1
+runtime_yaml: runtime.yaml
+model_dir: /data1/models/DeepSeek-V4-Flash
+source_serving_config: /data1/robertyuan/configs/ds_v4_flash_tp4.yaml
