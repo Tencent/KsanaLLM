@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "runtime/infer_request.h"
-#include "utils/grammar_matcher.h"
 #include "utils/request.h"
 
 namespace ksana_llm {
@@ -51,15 +50,8 @@ struct SamplingRequest {
   // The no_reapete_ngram sampling map
   NgramDict* ngram_dict = nullptr;
 
-  // Grammar matcher for constrained generation, defaults to nullptr (no grammar constraints)
-  std::shared_ptr<GrammarMatcherWrapper> grammar_matcher;
-
-  // Flag to control whether to apply grammar constraints during sampling
-  // Used in MTP mode to disable grammar for draft token generation
-  bool apply_grammar_constraint = true;
-
   // Flag to control whether to skip ngram_no_repeat sampling and output logprobs calculation during sampling used in
-  // MTP mode to disable constraints for draft token generation
+  // MTP mode
   bool enable_mtp_sampler = false;
 
   // Number of top logprobs to return for input tokens

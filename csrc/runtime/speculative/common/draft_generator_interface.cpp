@@ -43,16 +43,6 @@ size_t DefaultFilterDraftTokens(std::shared_ptr<ExecutorInferRequest> req) {
       break;
     }
 
-    // Check grammar matcher constraint for the next sampling result token
-    if (req->grammar_matcher) {
-      // Check if the next sampling result token (newly generated) is acceptable
-      if (!req->grammar_matcher->AcceptToken(req->sampling_result_tokens[i + 1])) {
-        // Next token is rejected by grammar matcher, stop here
-        break;
-      }
-      // Rollback the tentative acceptance since we're just checking
-      req->grammar_matcher->Rollback(1);
-    }
     if (req->structured_generator) {
       // Check structured_generator for new-style structured generation (xgrammar)
       if (req->structured_generator->IsTerminated()) {

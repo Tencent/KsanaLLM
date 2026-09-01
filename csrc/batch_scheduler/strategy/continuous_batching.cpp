@@ -206,14 +206,6 @@ void ContinuousBatchingStrategy::SyncRecomputeRequest(std::shared_ptr<InferReque
                 << ", total_recomputed_token_num=" << total_recomputed_token_num;
   REPORT_COUNTER("recomputed_request_num", 1);
 
-  // Rollback structured generator state if exists
-  if (req->structured_generator != nullptr) {
-    size_t rollback_token_num = req->output_tokens.size();
-    KLLM_LOG_DEBUG << "Rolling back structured generator for req_id=" << req->req_id << " by " << rollback_token_num
-                   << " tokens";
-    req->structured_generator->Rollback(rollback_token_num);
-  }
-
   // Add request to the beginning of waiting queue.
   req->kv_cache_blocks.clear();
   req->accepted_tokens.clear();

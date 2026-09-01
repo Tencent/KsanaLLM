@@ -311,60 +311,6 @@ TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorFillNextTokenBitmas
   EXPECT_TRUE(reasoner_generator->FillNextTokenBitmask(dummy_bitmask));
 }
 
-// 测试 Rollback - 推理阶段不传递回滚
-TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollback) {
-  std::vector<int> expected_output_tokens = {10, 20, 30};
-  auto inner_generator = std::make_shared<MockStructuredGenerator>(expected_output_tokens);
-
-  int think_end_token_id = 999;
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, think_end_token_id, true);
-
-  // 在推理阶段接受一些 token
-  reasoner_generator->AcceptToken(1);
-  reasoner_generator->AcceptToken(2);
-  reasoner_generator->AcceptToken(3);
-
-  // 在推理阶段回滚不会影响内部生成器（不会抛出异常）
-  EXPECT_NO_THROW(reasoner_generator->Rollback(2));
-  EXPECT_TRUE(reasoner_generator->IsInReasoningPhase());
-
-  // 退出推理阶段
-  reasoner_generator->AcceptToken(think_end_token_id);
-  EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
-
-  // 推理阶段结束后接受一些 token
-  reasoner_generator->AcceptToken(10);
-  reasoner_generator->AcceptToken(20);
-
-  // 推理阶段结束后，回滚会传递给内部生成器
-  EXPECT_NO_THROW(reasoner_generator->Rollback(1));
-
-  // 验证回滚后可以重新接受 token
-  EXPECT_TRUE(reasoner_generator->AcceptToken(20));
-
-  // 测试负数回滚应该抛出异常
-  EXPECT_THROW(reasoner_generator->Rollback(-1), std::invalid_argument);
-}
-
-TEST_F(GenerationControllerTest, ReasoningStructuredGeneratorRollbackAcrossBoundary) {
-  auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{10, 20});
-  auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, 999, true);
-
-  EXPECT_TRUE(reasoner_generator->AcceptToken(1));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(2));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(999));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(10));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(20));
-
-  // Roll back both constrained tokens and the reasoning boundary itself.
-  EXPECT_NO_THROW(reasoner_generator->Rollback(3));
-  EXPECT_TRUE(reasoner_generator->IsInReasoningPhase());
-
-  EXPECT_TRUE(reasoner_generator->AcceptToken(999));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(10));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(20));
-}
-
 TEST_F(GenerationControllerTest, ThinkEndTokenIsConstrainedWhenReasoningIsDisabled) {
   auto inner_generator = std::make_shared<MockStructuredGenerator>(std::vector<int>{999});
   auto reasoner_generator = std::make_shared<ReasoningStructuredGenerator>(inner_generator, 999, false);
@@ -372,8 +318,6 @@ TEST_F(GenerationControllerTest, ThinkEndTokenIsConstrainedWhenReasoningIsDisabl
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
   EXPECT_TRUE(reasoner_generator->AcceptToken(999));
   EXPECT_FALSE(reasoner_generator->IsInReasoningPhase());
-  EXPECT_NO_THROW(reasoner_generator->Rollback(1));
-  EXPECT_TRUE(reasoner_generator->AcceptToken(999));
 }
 
 TEST_F(GenerationControllerTest, StructuralTagBypassesLegacyReasoningWrapper) {

@@ -7,7 +7,6 @@
 #include "runtime/sampling_request.h"
 #include "samplers/base/base_sampling.h"
 #include "samplers/topk/topk_sampling.h"
-#include "utils/grammar_matcher.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
 
@@ -106,13 +105,6 @@ class Sampler {
   void DecoderNoRepeatNgramProcessor(float* logits, const int ngram_size, const int input_tokens_size,
                                      const std::vector<int>* output_tokens, NgramDict* ngram_dict, const int vocab_size,
                                      size_t last_step_token_num, Stream& stream);
-
-  // Apply grammar constraints to logits for requests with grammar matchers
-  void ApplyGrammarMask(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                        const SamplingDeviceParameter& sampling_device_parameter, Stream& stream);
-
-  // Update grammar state after token selection for grammar-enabled requests
-  void UpdateGrammarState(std::vector<SamplingRequest>& sampling_reqs);
 
   // Apply token bitmask selectively to grammar-enabled requests only
   void ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,
@@ -220,10 +212,6 @@ class Sampler {
   std::shared_ptr<Context> context_;
   std::vector<float> repetition_penalties_;
   std::vector<float> norepeat_ngrams_;
-
-  // Grammar-related buffers
-  int32_t* device_vocab_mask_{nullptr};
-  std::vector<int32_t> host_vocab_mask_;
 };
 
 }  // namespace ksana_llm

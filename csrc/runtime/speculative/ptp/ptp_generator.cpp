@@ -103,8 +103,6 @@ size_t PtpGenerator::FilterDraftTokens(std::shared_ptr<ExecutorInferRequest> req
   // Verification rules (checked sequentially for each verify token i in [0, verify_count)):
   //   1. Token match:   sampling_result_tokens[i] must equal draft_tokens[i], otherwise reject.
   //   2. Stop token:    if draft_tokens[i] is a stop token, stop verification (token itself is not accepted).
-  //   3. Grammar check: if grammar_matcher is enabled, sampling_result_tokens[i+1] must satisfy
-  //                     the grammar constraint, otherwise reject.
   //
   // After verification:
   //   - If all verify tokens accepted and placeholders exist: output result_k as generated token,
@@ -120,14 +118,6 @@ size_t PtpGenerator::FilterDraftTokens(std::shared_ptr<ExecutorInferRequest> req
     if (std::find(req->sampling_config.stop_token_ids.begin(), req->sampling_config.stop_token_ids.end(),
                   draft_tokens[i]) != req->sampling_config.stop_token_ids.end()) {
       break;
-    }
-
-    // Check grammar matcher constraint
-    if (req->grammar_matcher) {
-      if (!req->grammar_matcher->AcceptToken(req->sampling_result_tokens[i + 1])) {
-        break;
-      }
-      req->grammar_matcher->Rollback(1);
     }
   }
 

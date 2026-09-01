@@ -3,7 +3,6 @@
 ==============================================================================*/
 #pragma once
 
-#include "runtime/grammar_output.h"
 #include "runtime/infer_request.h"
 #include "runtime/model_output.h"
 #include "runtime/sampling_output.h"

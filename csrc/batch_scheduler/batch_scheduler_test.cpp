@@ -9,7 +9,6 @@
 #include <thread>
 
 #include "profiler/timer.h"
-#include "utils/grammar_backend.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
 

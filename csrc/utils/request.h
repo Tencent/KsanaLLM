@@ -14,7 +14,6 @@
 #include "pd_v2/public/pd_v2_types.h"
 #include "pybind11/pybind11.h"
 #include "runtime/structured_generation/structured_generator_interface.h"
-#include "utils/grammar_matcher.h"
 #include "utils/id_generator.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -337,9 +336,6 @@ class Request {
 
   // Whether the request contains stop strings
   bool has_stop_strings = false;
-
-  // grammar matcher
-  std::shared_ptr<GrammarMatcherWrapper> grammar_matcher = nullptr;
 
   // Structured generator configuration for structured output
   StructuredGeneratorConfig structured_generator_config;

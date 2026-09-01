@@ -16,7 +16,6 @@
 #include "runtime/speculative/common/speculative_state.h"
 #include "runtime/sampling_request.h"
 #include "utils/calc_intvec_hash.h"
-#include "utils/grammar_matcher.h"
 #include "utils/request.h"
 #include "utils/status.h"
 #include "utils/tensor.h"
@@ -134,9 +133,6 @@ class ExecutorInferRequest {
 
   // Protect parallel access for output token.
   std::mutex output_mutex;
-
-  // grammar matcher (持久化，在 Executor 侧维护)
-  std::shared_ptr<GrammarMatcherWrapper> grammar_matcher;
 
   // Structured generator config for creating generator
   StructuredGeneratorConfig structured_generator_config;

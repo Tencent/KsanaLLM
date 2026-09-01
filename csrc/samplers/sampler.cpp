@@ -82,18 +82,6 @@ Sampler::Sampler(const BatchSchedulerConfig& batch_scheduler_config, const int r
   }
 #endif
 
-  // vocab mask buffer
-  // TODO(ethanyczeng): if(!grammar_backend_)
-  if (batch_schedule_config_.enable_xgrammar) {
-    const int bitmask_elements = static_cast<int>(std::ceil(batch_schedule_config_.max_vocab_size / kBitsPerInt));
-    const size_t vocab_mask_elements = batch_schedule_config_.max_batch_size * bitmask_elements;
-    aligned_memory_queue.Add(device_vocab_mask_, vocab_mask_elements);
-    host_vocab_mask_.resize(vocab_mask_elements);
-    KLLM_LOG_INFO << "Grammar vocab mask buffers initialized successfully with " << vocab_mask_elements
-                  << " elements (batch_size=" << batch_schedule_config_.max_batch_size
-                  << ", bitmask_elements=" << bitmask_elements << ")";
-  }
-
   aligned_memory_queue.AllocateAndAlign();
 
 #ifdef ENABLE_KUNLUN
@@ -768,9 +756,6 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
 
   SamplingAndCalcLogprobs(sampling_reqs, device_logits, sampling_device_parameter, stream, slot);
 
-  // Apply grammar mask after logits processing
-  ApplyGrammarMask(sampling_reqs, device_logits, sampling_device_parameter, stream);
-
   // Apply softmax on logits.
   if (sampling_device_parameter.logits_softmax) {
 #ifdef ENABLE_CUDA
@@ -827,99 +812,7 @@ Status Sampler::Sampling(std::vector<SamplingRequest>& sampling_reqs, Stream& st
   std::vector<std::vector<float>> probs_output(sampling_reqs.size());
   CopyProbsOutputToRequests(sampling_reqs, probs_output, stream, slot);
 
-  // Update grammar state after sampling
-  UpdateGrammarState(sampling_reqs);
-
   return Status();
-}
-
-void Sampler::ApplyGrammarMask(std::vector<SamplingRequest>& sampling_reqs, float* device_logits,
-                               const SamplingDeviceParameter& sampling_device_parameter, Stream& stream) {
-  if (!batch_schedule_config_.enable_xgrammar) {
-    return;
-  }
-
-  // allocate vocab mask
-  const int bitmask_elements = static_cast<int>(std::ceil(batch_schedule_config_.max_vocab_size / kBitsPerInt));
-  const int32_t full_mask = -1;  // All bits set to 1
-
-  // Track which requests have grammar constraints
-  std::vector<size_t> grammar_req_indices;
-  std::vector<size_t> grammar_req_offsets;
-
-  // Process each sampling request to identify grammar-enabled requests
-  for (size_t req_idx = 0; req_idx < sampling_reqs.size(); ++req_idx) {
-    auto& req = sampling_reqs[req_idx];
-
-    if (!req.grammar_matcher || !req.apply_grammar_constraint) {
-      continue;
-    }
-
-    // Record the request index and its logits offset (only first token position for MTP)
-    grammar_req_indices.push_back(req_idx);
-    grammar_req_offsets.push_back(req.logits_offset);
-  }
-
-  if (grammar_req_indices.empty()) {
-    return;  // No requests with grammar constraints
-  }
-
-  // Allocate bitmask only for grammar-enabled requests
-  const size_t grammar_req_num = grammar_req_indices.size();
-  std::fill(host_vocab_mask_.begin(), host_vocab_mask_.begin() + grammar_req_num * bitmask_elements, full_mask);
-
-  // Fill bitmasks for grammar-enabled requests
-  bool has_active_grammar = false;
-  for (size_t i = 0; i < grammar_req_num; ++i) {
-    size_t req_idx = grammar_req_indices[i];
-    auto& req = sampling_reqs[req_idx];
-
-    // Fill the bitmask at position i (not req_idx)
-    int32_t* batch_bitmask = host_vocab_mask_.data() + i * bitmask_elements;
-    bool needs_mask = req.grammar_matcher->FillNextTokenBitmask(batch_bitmask, 0);
-
-    if (needs_mask) {
-      has_active_grammar = true;
-      KLLM_LOG_DEBUG << fmt::format("Grammar applied: req={} idx={}/{}, sampling_token_num={}", req.req_id, req_idx, i,
-                                    req.sampling_token_num);
-    }
-  }
-
-  if (has_active_grammar) {
-    KLLM_LOG_DEBUG << "Applying grammar mask: " << grammar_req_num << "/" << sampling_reqs.size() << " requests";
-
-    // Copy bitmask to device (only for grammar requests)
-    const size_t vocab_mask_size = grammar_req_num * bitmask_elements * sizeof(int32_t);
-    MemcpyAsync(device_vocab_mask_, host_vocab_mask_.data(), vocab_mask_size, MEMCPY_HOST_TO_DEVICE, stream);
-
-    // Apply bitmask only to grammar-enabled requests
-    ApplyTokenBitmaskSelective(device_logits, device_vocab_mask_, sampling_device_parameter.vocab_size_padded,
-                               grammar_req_offsets, stream);
-  }
-}
-
-void Sampler::UpdateGrammarState(std::vector<SamplingRequest>& sampling_reqs) {
-  for (auto& req : sampling_reqs) {
-    if (!req.grammar_matcher || !req.apply_grammar_constraint || !req.sampling_result_tokens ||
-        req.sampling_result_tokens->empty()) {
-      continue;
-    }
-
-    if (req.grammar_matcher->IsTerminated()) {
-      // Note: The request termination should be handled by the caller
-      KLLM_LOG_DEBUG << "Grammar completed for request " << req.req_id;
-    }
-
-    // In MTP mode, only update grammar state for the first token (verify_token)
-    // The second token (new_token) will be handled in DraftTokenFilter if needed
-    int token_id = req.sampling_result_tokens->front();
-    bool accepted = req.grammar_matcher->AcceptToken(token_id);
-
-    if (!accepted) {
-      // In production, this should rarely happen if the mask was applied correctly
-      KLLM_LOG_WARNING << "Grammar rejected token " << token_id << " for request " << req.req_id;
-    }
-  }
 }
 
 void Sampler::ApplyTokenBitmaskSelective(float* logits, void* bitmask_data, int vocab_size,

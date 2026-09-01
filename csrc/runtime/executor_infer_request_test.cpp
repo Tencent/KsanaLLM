@@ -83,21 +83,19 @@ TEST_F(ExecutorInferRequestTest, DynamicFieldsRefreshEveryCall) {
   EXPECT_TRUE(sr2->sampling_result_tokens->empty());
 }
 
-// enable_main_layers_sampler=true -> apply grammar, disable mtp sampler.
-TEST_F(ExecutorInferRequestTest, MainLayersSamplerEnablesGrammarDisablesMtp) {
+// enable_main_layers_sampler=true -> disable mtp sampler.
+TEST_F(ExecutorInferRequestTest, MainLayersSamplerDisablesMtp) {
   auto req = CreateReq();
   SamplingRequest* sr = req->GetSamplingRequest(/*enable_main_layers_sampler=*/true);
-  EXPECT_TRUE(sr->apply_grammar_constraint);
   EXPECT_FALSE(sr->enable_mtp_sampler);
 }
 
-// enable_main_layers_sampler=false -> mtp path; flags flipped on the SAME cached obj.
-TEST_F(ExecutorInferRequestTest, MtpDraftSamplerFlipsFlags) {
+// enable_main_layers_sampler=false -> mtp path; flag flipped on the SAME cached obj.
+TEST_F(ExecutorInferRequestTest, MtpDraftSamplerFlipsFlag) {
   auto req = CreateReq();
   SamplingRequest* first = req->GetSamplingRequest(/*enable_main_layers_sampler=*/true);
   SamplingRequest* second = req->GetSamplingRequest(/*enable_main_layers_sampler=*/false);
   EXPECT_EQ(first, second);
-  EXPECT_FALSE(second->apply_grammar_constraint);
   EXPECT_TRUE(second->enable_mtp_sampler);
 }
 

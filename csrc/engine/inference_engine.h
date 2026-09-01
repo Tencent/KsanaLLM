@@ -16,7 +16,6 @@
 #include "runtime/weight_instance_inferface.h"
 #include "transfer/transfer_engine.h"
 #include "utils/channel.h"
-#include "utils/grammar_backend.h"
 #include "utils/status.h"
 
 namespace ksana_llm {

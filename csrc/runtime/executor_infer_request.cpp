@@ -150,8 +150,6 @@ SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layer
   sampling_request_->logits_offset = logits_offset;
   sampling_request_->sampling_token_num = sampling_token_num;
   sampling_request_->last_step_token_num = last_step_token_num;
-  sampling_request_->grammar_matcher = grammar_matcher;
-  sampling_request_->apply_grammar_constraint = enable_main_layers_sampler;
   sampling_request_->enable_mtp_sampler = !enable_main_layers_sampler;
   if (sampling_request_->sampling_config->num_beams > 1) {
     sampling_request_->sampling_config->logprobs_num =
