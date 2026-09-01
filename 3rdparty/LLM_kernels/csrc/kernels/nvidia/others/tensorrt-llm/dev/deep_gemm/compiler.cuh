@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "csrc/kernels/nvidia/others/tensorrt-llm/dev/common/cudaUtils.h"
+#include "csrc/utils/nvidia/jit_cache_dir.h"
 #include "jit_utils.cuh"
 #include "nvrtc.h"
 #include "runtime.cuh"
@@ -97,26 +98,13 @@ inline std::string generateUniqueId() {
 inline std::filesystem::path getDefaultUserDir() {
   static std::filesystem::path userDir;
   if (userDir.empty()) {
+    // Engine-specific full-path override first, then the shared JIT base dir.
     char const* cacheDir = getenv("KLLM_DG_CACHE_DIR");
-    if (cacheDir) {
+    if (cacheDir && *cacheDir != '\0') {
       userDir = cacheDir;
       std::filesystem::create_directories(userDir);
     } else {
-#ifdef _WIN32
-      char const* appData = getenv("APPDATA");
-      if (appData) {
-        userDir = std::filesystem::path(appData) / "ksanallm";
-      } else {
-        userDir = std::filesystem::temp_directory_path() / "ksanallm";
-      }
-#else
-      char const* homeDir = getenv("HOME");
-      if (homeDir) {
-        userDir = std::filesystem::path(homeDir) / ".ksanallm";
-      } else {
-        userDir = std::filesystem::temp_directory_path() / "ksanallm";
-      }
-#endif
+      userDir = std::filesystem::path(llm_kernels::nvidia::GetJitKernelCacheBaseDir()) / "trtllm_deepgemm_kernel_files";
     }
   }
   return userDir;

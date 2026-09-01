@@ -10,6 +10,7 @@
 
 #include "csrc/kernels/nvidia/others/humming/jit/humming_jit_compiler.h"
 #include "csrc/kernels/nvidia/others/humming/jit/process_utils.h"
+#include "csrc/utils/nvidia/jit_cache_dir.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -302,12 +303,12 @@ std::string ResolveLocalIncludeDir() {
 // ════════════════════════════════════════════════════════════════════════════════
 
 std::string GetKernelCacheRootDir() {
+  // Engine-specific full-path override first, then the shared JIT base dir.
   const char* cache_env = std::getenv("KSANA_HUMMING_KERNEL_PATH");
   if (cache_env && cache_env[0] != '\0') {
     return std::string(cache_env);
   }
-  const char* home = std::getenv("HOME");
-  return std::string(home ? home : "/tmp") + "/.cache/KsanaLLM/humming_kernel_files";
+  return llm_kernels::nvidia::GetJitKernelCacheBaseDir() + "/humming_kernel_files";
 }
 
 // ════════════════════════════════════════════════════════════════════════════════

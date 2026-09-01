@@ -13,13 +13,34 @@
 #  include "jit/include_parser.hpp"
 #  include "jit/kernel_runtime.hpp"
 
+#  include "csrc/utils/nvidia/jit_cache_dir.h"
+
 #  include "jit_kernels/impls/sm90_fp8_gemm_1d2d.hpp"
-#  include "jit_kernels/impls/sm90_tf32_hc_prenorm_gemm.hpp"
 #  include "jit_kernels/impls/sm90_fp8_mqa_logits.hpp"
+#  include "jit_kernels/impls/sm90_tf32_hc_prenorm_gemm.hpp"
 
 namespace {
 
+// Inject the default JIT cache dir for official DeepGEMM via its own DG_JIT_CACHE_DIR
+// env var (no third-party source change). Only applies when unset by the user; must run
+// before the first lazy Compiler construction (guaranteed by std::call_once below).
+void InjectDefaultJitCacheDir() {
+  const char* existing = std::getenv("DG_JIT_CACHE_DIR");
+  if (existing != nullptr && *existing != '\0') {
+    return;
+  }
+
+  auto cache_dir =
+      std::filesystem::path(llm_kernels::nvidia::GetJitKernelCacheBaseDir()) / "official_deepgemm_kernel_files";
+
+  std::error_code ec;
+  std::filesystem::create_directories(cache_dir, ec);
+  setenv("DG_JIT_CACHE_DIR", cache_dir.c_str(), /*overwrite=*/0);
+}
+
 void InitializeRuntime() {
+  InjectDefaultJitCacheDir();
+
   const char* env_path_str = std::getenv("DEEPGEMM_INCLUDE_DIR");
   if (env_path_str == nullptr || *env_path_str == '\0') {
     deep_gemm::Compiler::prepare_init(DEEPGEMM_LIBRARY_ROOT_PATH, DEEPGEMM_CUDA_HOME);

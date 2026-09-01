@@ -58,9 +58,10 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `KLLM_DISABLE_SGL_ATTN` | Disable SGL attention in Qwen VL plugins | `0` |
 | `KLLM_DISABLE_PDL` | Disable PDL feature (SM90+) | Unset (enabled on SM>=90) |
 | `KLLM_KERNEL_PERF` | Enable perf timing for kernel tests | Unset |
+| `KLLM_JIT_KERNEL_PATH` | Shared base directory for all JIT kernel caches (humming / trt-llm deepgemm / official deepgemm append their own `<engine>_kernel_files` subdirectory; engine-specific full-path env vars take precedence) | `$HOME/.cache/KsanaLLM` |
 | `KLLM_DG_JIT_DEBUG` | DeepGEMM JIT runtime debug | None |
 | `KLLM_DG_JIT_DUMP_CUBIN` | Dump generated cubin from DeepGEMM JIT | None |
-| `KLLM_DG_CACHE_DIR` | DeepGEMM JIT cache directory | `$HOME` / `$APPDATA` fallback |
+| `KLLM_DG_CACHE_DIR` | DeepGEMM JIT cache directory | `$HOME/.cache/KsanaLLM/trtllm_deepgemm_kernel_files` |
 | `KLLM_DG_NVCC_COMPILER` | DeepGEMM nvcc compiler override | Derived from `CUDA_HOME` |
 
 ## Humming JIT
@@ -109,6 +110,7 @@ This document lists all environment variables consumed by the KsanaLLM project (
 | `CONTEXT_DSA_THRESHOLD` | DSA vs MHA context-length threshold | `20*1024` or `256*1024` |
 | `DISABLE_DEEPGEMM` | Disable DeepGEMM in blockwise matmul (BF16 path) | Unset (DeepGEMM enabled) |
 | `DEEPGEMM_INCLUDE_DIR` | DeepGEMM header include directory | None |
+| `DG_JIT_CACHE_DIR` | Official DeepGEMM JIT cache directory (auto-injected by KsanaLLM if unset) | `$HOME/.cache/KsanaLLM/official_deepgemm_kernel_files` |
 | `MATMUL_LAYER_USE_WORKSPACE` | Force matmul layer to use workspace path | Unset |
 | `QUANT_PROFILE` | Quantization profiling iteration count | 5/10/15/20 (varies by layer) |
 | `W4AFP8_MOE_BACKEND` | Backend selector for W4AFP8 MoE | None |
