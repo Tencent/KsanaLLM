@@ -74,6 +74,14 @@ class AttentionLayer : public BaseLayer {
   // TODO(winminkong): the matmul op will be removed from mla attn in the subsequent steps.
   QuantMode mm_quant_mode_;
 
+#ifdef ENABLE_KUNLUN
+  // Fast bf16 (xbfloat16 / "InITTE") MLA attention path switch. Wired from
+  // RuntimeConfig::enable_fast_xbfp16_attn (YAML setting.global.enable_fast_xbfp16_attn) in the
+  // Kunlun AttentionLayer::Init. Kunlun-only: xbfloat16 is a Kunlun SDK type, so no other backend
+  // references this member. Fixed at model init (governs KV cache storage dtype).
+  bool enable_fast_xbfp16_attn_ = false;
+#endif
+
 #ifdef ENABLE_CUDA
   std::optional<llm_kernels::nvidia::RotaryEmbeddingCuda> rotary_embedding_cuda_;
   std::optional<void*> alibi_slopes_;

@@ -13,6 +13,7 @@
 #include <infer_ops.h>       // infer_ops::reshape_and_cache
 #include <infer_ops_rope.h>  // infer_ops::rotary_embedding_neox
 
+#include <type_traits>
 #include <vector>
 
 #include "utils/logger.h"
@@ -355,33 +356,113 @@ template int XpuDpskDecodeRotaryEmbedding<bfloat16, float, int64_t>(xdnn::Contex
                                                                     const int64_t*, int64_t, int64_t, int64_t, int64_t,
                                                                     int64_t, int64_t, int64_t, int64_t, int64_t);
 
+// ── MLA: dpsk_decode_rotary_embedding_v2 (mixed dtype) ───────────────────────
+
+template <typename T_IN, typename T_OUT, typename TR, typename TID>
+int XpuDpskDecodeRotaryEmbeddingV2(xdnn::Context* ctx, const T_IN* query_in, T_OUT* query_out, T_IN* key_inplace,
+                                   const TR* rotary_pos_emb, const TID* positions, int64_t max_seq_len,
+                                   int64_t rope_dim, int64_t nope_dim, int64_t kv_lora_rank, int64_t num_heads,
+                                   int64_t num_kv_heads, int64_t num_of_tokens) {
+  using xin_t = xdnn_t<T_IN>;
+  using xout_t = xdnn_t<T_OUT>;
+  using xr_t = xdnn_t<TR>;
+  xdnn::ctx_guard guard(ctx);
+  // query out-of-place (xin_t → xout_t), key in-place (xin_t → xin_t).
+  return infer_ops::dpsk_decode_rotary_embedding_v2<xin_t, xout_t, xr_t, TID>(
+      ctx, reinterpret_cast<const xin_t*>(query_in), reinterpret_cast<xout_t*>(query_out),
+      reinterpret_cast<xin_t*>(key_inplace), reinterpret_cast<const xr_t*>(rotary_pos_emb), positions, max_seq_len,
+      rope_dim, nope_dim, kv_lora_rank, num_heads, num_kv_heads, num_of_tokens);
+}
+
+template int XpuDpskDecodeRotaryEmbeddingV2<bfloat16, xbfloat16_t, float, int64_t>(xdnn::Context*, const bfloat16*,
+                                                                                   xbfloat16_t*, bfloat16*,
+                                                                                   const float*, const int64_t*,
+                                                                                   int64_t, int64_t, int64_t, int64_t,
+                                                                                   int64_t, int64_t, int64_t);
+
+// ── xbfloat16 ("fast bf16") cast helpers ─────────────────────────────────────
+// Both wrap xdnn::init_te (baidu::xpu::api::init_te<TX, TY>), out-of-place.
+
+template <typename T_IN, typename T_OUT>
+int XpuBf16ToXbf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len) {
+  return xdnn::init_te<xdnn_t<T_IN>, xdnn_t<T_OUT>>(ctx, xcast(in), xcast_m(out), len);
+}
+
+template <typename T_IN, typename T_OUT>
+int XpuXbf16ToBf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len) {
+  return xdnn::init_te<xdnn_t<T_IN>, xdnn_t<T_OUT>>(ctx, xcast(in), xcast_m(out), len);
+}
+
+template int XpuBf16ToXbf16<bfloat16, xbfloat16_t>(xdnn::Context*, const bfloat16*, xbfloat16_t*, int64_t);
+template int XpuXbf16ToBf16<xbfloat16_t, bfloat16>(xdnn::Context*, const xbfloat16_t*, bfloat16*, int64_t);
+
 // ── MLA: KV Cache Write ──────────────────────────────────────────────────────
 
-template <typename T>
-int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, T* kv_cache, int32_t* slot_mapping, int64_t num_tokens,
-                          int64_t num_blocks, int64_t kv_cache_dim, int64_t block_size) {
+template <typename T, typename TCACHE>
+int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, TCACHE* kv_cache, int32_t* slot_mapping,
+                          int64_t num_tokens, int64_t num_blocks, int64_t kv_cache_dim, int64_t block_size) {
   // MLA stores compressed [latent|k_pe] as a single head: num_heads=1, k_head_size=kv_cache_dim, v=nullptr.
   // Align with xsglang: v_head_size = kv_cache_dim, block_size = 1.
   (void)block_size;
-  const xdnn_t<T>* v_null = nullptr;
-  xdnn_t<T>* v_cache_null = nullptr;
-  return infer_ops::reshape_and_cache<xdnn_t<T>, int32_t>(ctx, reinterpret_cast<const xdnn_t<T>*>(kv_data),
-                                                          /*v=*/v_null, reinterpret_cast<xdnn_t<T>*>(kv_cache),
-                                                          /*v_cache=*/v_cache_null, slot_mapping, num_tokens,
-                                                          num_blocks, /*num_heads=*/1,
-                                                          /*k_head_size=*/kv_cache_dim, /*v_head_size=*/kv_cache_dim,
-                                                          /*block_size=*/1);
+  using xin_t = xdnn_t<T>;
+  using xcache_t = xdnn_t<TCACHE>;
+  if constexpr (std::is_same<xin_t, xcache_t>::value) {
+    // Same dtype (bf16→bf16 / xbf16→xbf16 / fp16→fp16): direct copy.
+    const xcache_t* v_null = nullptr;
+    xcache_t* v_cache_null = nullptr;
+    return infer_ops::reshape_and_cache<xcache_t, int32_t>(
+        ctx, reinterpret_cast<const xcache_t*>(kv_data), /*v=*/v_null, reinterpret_cast<xcache_t*>(kv_cache),
+        /*v_cache=*/v_cache_null, slot_mapping, num_tokens, num_blocks, /*num_heads=*/1,
+        /*k_head_size=*/kv_cache_dim, /*v_head_size=*/kv_cache_dim, /*block_size=*/1);
+  } else if constexpr (std::is_same<xin_t, xdnn_fp16>::value && std::is_same<xcache_t, xbfloat16_t>::value) {
+    // fp16 input → xbf16 cache: the SDK has no reshape_and_cache_cast<fp16, xbf16>, and this
+    // combination never actually runs at inference time (only bf16 models enable the xbf16 fast
+    // path — see enable_fast_xbfp16_attn_). It only needs to link for the fp16 layer instantiation.
+    // fp16 and xbf16 share a 2-byte width and reshape_and_cache is a value-agnostic copy-only
+    // scatter, so reinterpret the xbf16 cache as fp16 and do a direct copy — bit-identical and safe.
+    //
+    // SDK dependency: this instantiation relies on infer_ops::reshape_and_cache<fp16, int32_t>
+    // being linked in the SDK binary. If a future SDK upgrade drops that instance, this will fail
+    // at link time with an undefined symbol referencing XpuMlaReshapeCachedKV<float16, xbfloat16_t>.
+    const xin_t* v_null = nullptr;
+    xin_t* v_cache_null = nullptr;
+    return infer_ops::reshape_and_cache<xin_t, int32_t>(
+        ctx, reinterpret_cast<const xin_t*>(kv_data), /*v=*/v_null, reinterpret_cast<xin_t*>(kv_cache),
+        /*v_cache=*/v_cache_null, slot_mapping, num_tokens, num_blocks, /*num_heads=*/1,
+        /*k_head_size=*/kv_cache_dim, /*v_head_size=*/kv_cache_dim, /*block_size=*/1);
+  } else {
+    // Mixed dtype (bf16 input → xbf16 cache): fused cast + write. `if constexpr` keeps the
+    // invalid reshape_and_cache_cast<T,T> specialization out of the same-dtype instantiations.
+    const xin_t* v_null = nullptr;
+    xcache_t* v_cache_null = nullptr;
+    return infer_ops::reshape_and_cache_cast<xin_t, xcache_t, int32_t>(
+        ctx, reinterpret_cast<const xin_t*>(kv_data), /*v=*/v_null, reinterpret_cast<xcache_t*>(kv_cache),
+        /*v_cache=*/v_cache_null, slot_mapping, num_tokens, num_blocks, /*num_heads=*/1,
+        /*k_head_size=*/kv_cache_dim, /*v_head_size=*/kv_cache_dim, /*block_size=*/1);
+  }
 }
 
 template int XpuMlaReshapeCachedKV<float16>(xdnn::Context*, const float16*, float16*, int32_t*, int64_t, int64_t,
                                             int64_t, int64_t);
 template int XpuMlaReshapeCachedKV<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, int32_t*, int64_t, int64_t,
                                              int64_t, int64_t);
+// xbf16 cache: xbf16 input → direct copy; bf16 input → fused cast+write.
+template int XpuMlaReshapeCachedKV<xbfloat16_t>(xdnn::Context*, const xbfloat16_t*, xbfloat16_t*, int32_t*, int64_t,
+                                                int64_t, int64_t, int64_t);
+// fp16 input → xbf16 cache: copy-only reinterpret (no fp16→xbf16 cast in SDK; only links for the
+// fp16 layer instantiation, never runs — xbf16 fast path is bf16-only).
+template int XpuMlaReshapeCachedKV<float16, xbfloat16_t>(xdnn::Context*, const float16*, xbfloat16_t*, int32_t*,
+                                                         int64_t, int64_t, int64_t, int64_t);
+template int XpuMlaReshapeCachedKV<bfloat16, xbfloat16_t>(xdnn::Context*, const bfloat16*, xbfloat16_t*, int32_t*,
+                                                          int64_t, int64_t, int64_t, int64_t);
 
 // ── MLA Flash Attention Trait ─────────────────────────────────────────────────
 // Encodes per-dtype accumulator configuration for xfa::flash_attention_context_vllm.
-// fp16: all-fp16 (TBIAS/TGEMM0/TGEMM1/TEW = xdnn_fp16).
+// fp16: all-fp16 (TBIAS/TGEMM0/TGEMM1 = xdnn_fp16, TEW = float) via the primary template.
 // bf16: fp32 accumulator (TBIAS/TGEMM0/TGEMM1/TEW = float), matching xsglang convention.
+// xbf16: all-xbf16 (TBIAS/TGEMM0/TGEMM1 = ::xbfloat16, TEW = float) via the primary
+//        template — this is exactly the linked flash_attention_context_vllm<xbf16 x7, float>
+//        instance, so no <xbfloat16_t> specialization is needed.
 template <typename T>
 struct FlashMlaAttnTrait {
   using TQ = xdnn_t<T>;
@@ -421,30 +502,36 @@ int XpuFlashMlaAttention(xdnn::Context* ctx, const T* q, const T* k, const T* v,
   std::vector<int64_t> mask_bias_shape = {};
   std::vector<int64_t> alibi_slopes_shape = {};
 
-  // Compute q_maxptr and k_maxptr
+  // Compute q_maxptr and k_maxptr.
+  // findmax is only required for float16 and xbfloat16 inputs (matches xsglang
+  // klx_attention_extend.cc, which gates on T_EW ∈ {float16, xbfloat16}). xbfloat16 shares
+  // float16's 2-byte layout and has no xdnn::findmax instance, so both dispatch through
+  // xdnn::findmax<xdnn_fp16>. bfloat16 uses a full fp32 accumulator path and needs no maxptr.
   float* q_maxptr_dev = nullptr;
   void* q_max_buffer = nullptr;
   float* k_maxptr_dev = nullptr;
   void* k_max_buffer = nullptr;
-  int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
-  int64_t q_total_elems = total_tokens_q * head_num * qk_head_dim;
-  int64_t total_tokens_kv = (kvlod != nullptr && kvlod_len >= 2) ? kvlod[kvlod_len - 1] : (batch_num * max_seq_kv);
-  int64_t k_total_elems = total_tokens_kv * kv_head_num * qk_head_dim;
-  size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
-  if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
-    q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
-    if (xdnn::findmax<xfa_t>(ctx, reinterpret_cast<const xfa_t*>(q), q_maxptr_dev, q_total_elems) != 0) {
-      xpu_free(q_max_buffer);
-      q_max_buffer = nullptr;
-      q_maxptr_dev = nullptr;
+  if constexpr (std::is_same<T, float16>::value || std::is_same<T, xbfloat16_t>::value) {
+    int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
+    int64_t q_total_elems = total_tokens_q * head_num * qk_head_dim;
+    int64_t total_tokens_kv = (kvlod != nullptr && kvlod_len >= 2) ? kvlod[kvlod_len - 1] : (batch_num * max_seq_kv);
+    int64_t k_total_elems = total_tokens_kv * kv_head_num * qk_head_dim;
+    size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
+    if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
+      q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
+      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(q), q_maxptr_dev, q_total_elems) != 0) {
+        xpu_free(q_max_buffer);
+        q_max_buffer = nullptr;
+        q_maxptr_dev = nullptr;
+      }
     }
-  }
-  if (xpu_malloc(&k_max_buffer, maxptr_bytes) == 0 && k_max_buffer != nullptr) {
-    k_maxptr_dev = reinterpret_cast<float*>(k_max_buffer);
-    if (xdnn::findmax<xfa_t>(ctx, reinterpret_cast<const xfa_t*>(k), k_maxptr_dev, k_total_elems) != 0) {
-      xpu_free(k_max_buffer);
-      k_max_buffer = nullptr;
-      k_maxptr_dev = nullptr;
+    if (xpu_malloc(&k_max_buffer, maxptr_bytes) == 0 && k_max_buffer != nullptr) {
+      k_maxptr_dev = reinterpret_cast<float*>(k_max_buffer);
+      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(k), k_maxptr_dev, k_total_elems) != 0) {
+        xpu_free(k_max_buffer);
+        k_max_buffer = nullptr;
+        k_maxptr_dev = nullptr;
+      }
     }
   }
 
@@ -478,11 +565,18 @@ template int XpuFlashMlaAttention<bfloat16, int32_t>(xdnn::Context*, const bfloa
                                                      bfloat16*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                                      int64_t, bool, float, const int32_t*, int, const int32_t*, int,
                                                      int64_t, const int32_t*, const int32_t*);
+template int XpuFlashMlaAttention<xbfloat16_t, int32_t>(xdnn::Context*, const xbfloat16_t*, const xbfloat16_t*,
+                                                        const xbfloat16_t*, xbfloat16_t*, int64_t, int64_t, int64_t,
+                                                        int64_t, int64_t, int64_t, int64_t, bool, float, const int32_t*,
+                                                        int, const int32_t*, int, int64_t, const int32_t*,
+                                                        const int32_t*);
 
 // ── MLA: Paged Attention (decode on compressed cache) ────────────────────────
 
 // ── MLA Paged Attention Trait ────────────────────────────────────────────────
 // Differs from PagedAttnTrait: TEW=float for fp16 (matches xsglang speculative_multi_latent_attention).
+// xbf16 uses the primary template (all-xbf16 accumulators, TEW=float) — exactly the linked
+// speculative_multi_latent_attention<xbf16 x5, float> instance, so no specialization is needed.
 template <typename T>
 struct MlaPagedAttnTrait {
   using TQ = xdnn_t<T>;
@@ -504,9 +598,10 @@ struct MlaPagedAttnTrait<bfloat16> {
 
 template <typename T, typename TID>
 int XpuPagedMlaAttention(xdnn::Context* ctx, T* output, const T* query, const T* kv_cache, const TID* block_table,
-                         const TID* context_len_device, const TID* context_len_host, int64_t batch_num,
-                         int64_t q_seq_len, int64_t num_heads, int64_t kv_lora_rank, int64_t qk_rope_head_dim,
-                         float scale, int64_t block_size, int64_t max_context_len, int64_t max_num_blocks_per_seq) {
+                         const TID* context_len_device, const TID* context_len_host, const TID* valid_batch_host,
+                         const TID* valid_batch_device, int64_t batch_num, int64_t q_seq_len, int64_t num_heads,
+                         int64_t kv_lora_rank, int64_t qk_rope_head_dim, float scale, int64_t block_size,
+                         int64_t max_context_len, int64_t max_num_blocks_per_seq) {
   using Tr = MlaPagedAttnTrait<T>;
   using xfa_t = xdnn_t<T>;
 
@@ -514,29 +609,12 @@ int XpuPagedMlaAttention(xdnn::Context* ctx, T* output, const T* query, const T*
   xdnn::VectorParam<TID> seq_lengths = {const_cast<TID*>(context_len_host), batch_num,
                                         const_cast<TID*>(context_len_device)};
 
-  // valid_batch: must provide [0, 1, ..., batch_num-1] on host.
-  // The xfa kernel uses this to index which batch elements to process.
-  // Passing {nullptr, 0, nullptr} is NOT acceptable — the kernel returns error.
-  // VectorParam::to_xpu() will auto-copy host → device internally if xpu==nullptr.
-  //
-  // Held in a thread_local buffer rather than a stack vector for two reasons:
-  //   1. decode calls this once per layer per step, so a fresh vector means an O(num_layers)
-  //      malloc/free burst on the critical path for a payload of a few dozen bytes;
-  //   2. the host pointer below is handed to the kernel, which copies it out during to_xpu().
-  //      A stack vector dies the moment this function returns, so its lifetime is strictly
-  //      shorter than the buffer's; a thread_local one outlives the call.
-  // Each rank runs on its own thread, so there is no cross-thread sharing. The contents are a
-  // pure prefix sequence, so growing only ever appends and never rewrites live entries.
-  thread_local std::vector<TID> valid_batch_host;
-  if (static_cast<int64_t>(valid_batch_host.size()) < batch_num) {
-    const int64_t old_size = static_cast<int64_t>(valid_batch_host.size());
-    valid_batch_host.resize(batch_num);
-    for (int64_t i = old_size; i < batch_num; ++i) {
-      valid_batch_host[i] = static_cast<TID>(i);
-    }
-  }
-  xdnn::VectorParam<TID> valid_batch = {valid_batch_host.data(), batch_num,
-                                        nullptr};  // kernel's to_xpu() will auto-alloc+copy
+  // valid_batch: [0, 1, ..., batch_num-1] prefix sequence, pre-built once per batch in
+  // ModelInput::PrepareATBKVCache (host + device mirrors). Passing the device pointer lets
+  // VectorParam::to_xpu() skip its per-forward H2D copy — the previous thread_local buffer +
+  // nullptr device pointer forced an auto-alloc+copy on every layer forward.
+  xdnn::VectorParam<TID> valid_batch = {const_cast<TID*>(valid_batch_host), batch_num,
+                                        const_cast<TID*>(valid_batch_device)};
 
   int ret = xfa::speculative_multi_latent_attention<typename Tr::TQ, typename Tr::TKV, typename Tr::TO,
                                                     typename Tr::TGEMM0, typename Tr::TGEMM1, typename Tr::TEW, TID, 0>(
@@ -551,11 +629,18 @@ int XpuPagedMlaAttention(xdnn::Context* ctx, T* output, const T* query, const T*
 }
 
 template int XpuPagedMlaAttention<float16, int32_t>(xdnn::Context*, float16*, const float16*, const float16*,
-                                                    const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
-                                                    int64_t, int64_t, int64_t, float, int64_t, int64_t, int64_t);
+                                                    const int32_t*, const int32_t*, const int32_t*, const int32_t*,
+                                                    const int32_t*, int64_t, int64_t, int64_t, int64_t, int64_t, float,
+                                                    int64_t, int64_t, int64_t);
 template int XpuPagedMlaAttention<bfloat16, int32_t>(xdnn::Context*, bfloat16*, const bfloat16*, const bfloat16*,
-                                                     const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
-                                                     int64_t, int64_t, int64_t, float, int64_t, int64_t, int64_t);
+                                                     const int32_t*, const int32_t*, const int32_t*, const int32_t*,
+                                                     const int32_t*, int64_t, int64_t, int64_t, int64_t, int64_t, float,
+                                                     int64_t, int64_t, int64_t);
+template int XpuPagedMlaAttention<xbfloat16_t, int32_t>(xdnn::Context*, xbfloat16_t*, const xbfloat16_t*,
+                                                        const xbfloat16_t*, const int32_t*, const int32_t*,
+                                                        const int32_t*, const int32_t*, const int32_t*, int64_t,
+                                                        int64_t, int64_t, int64_t, int64_t, float, int64_t, int64_t,
+                                                        int64_t);
 
 // ── RMSNorm Split Col ────────────────────────────────────────────────────────
 
@@ -623,30 +708,36 @@ int XpuFlashMlaAttentionWithLse(xdnn::Context* ctx, const T* q, const T* k, cons
   std::vector<int64_t> mask_bias_shape = {};
   std::vector<int64_t> alibi_slopes_shape = {};
 
-  // Compute q_maxptr and k_maxptr
+  // Compute q_maxptr and k_maxptr.
+  // findmax is only required for float16 and xbfloat16 inputs (matches xsglang
+  // klx_attention_extend.cc, which gates on T_EW ∈ {float16, xbfloat16}). xbfloat16 shares
+  // float16's 2-byte layout and has no xdnn::findmax instance, so both dispatch through
+  // xdnn::findmax<xdnn_fp16>. bfloat16 uses a full fp32 accumulator path and needs no maxptr.
   float* q_maxptr_dev = nullptr;
   void* q_max_buffer = nullptr;
   float* k_maxptr_dev = nullptr;
   void* k_max_buffer = nullptr;
-  int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
-  int64_t q_total_elems = total_tokens_q * head_num * qk_head_dim;
-  int64_t total_tokens_kv = (kvlod != nullptr && kvlod_len >= 2) ? kvlod[kvlod_len - 1] : (batch_num * max_seq_kv);
-  int64_t k_total_elems = total_tokens_kv * kv_head_num * qk_head_dim;
-  size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
-  if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
-    q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
-    if (xdnn::findmax<xfa_t>(ctx, reinterpret_cast<const xfa_t*>(q), q_maxptr_dev, q_total_elems) != 0) {
-      xpu_free(q_max_buffer);
-      q_max_buffer = nullptr;
-      q_maxptr_dev = nullptr;
+  if constexpr (std::is_same<T, float16>::value || std::is_same<T, xbfloat16_t>::value) {
+    int64_t total_tokens_q = (qlod != nullptr && qlod_len >= 2) ? qlod[qlod_len - 1] : (batch_num * max_seq_q);
+    int64_t q_total_elems = total_tokens_q * head_num * qk_head_dim;
+    int64_t total_tokens_kv = (kvlod != nullptr && kvlod_len >= 2) ? kvlod[kvlod_len - 1] : (batch_num * max_seq_kv);
+    int64_t k_total_elems = total_tokens_kv * kv_head_num * qk_head_dim;
+    size_t maxptr_bytes = static_cast<size_t>(ctx->max_ptr_size()) * sizeof(float);
+    if (xpu_malloc(&q_max_buffer, maxptr_bytes) == 0 && q_max_buffer != nullptr) {
+      q_maxptr_dev = reinterpret_cast<float*>(q_max_buffer);
+      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(q), q_maxptr_dev, q_total_elems) != 0) {
+        xpu_free(q_max_buffer);
+        q_max_buffer = nullptr;
+        q_maxptr_dev = nullptr;
+      }
     }
-  }
-  if (xpu_malloc(&k_max_buffer, maxptr_bytes) == 0 && k_max_buffer != nullptr) {
-    k_maxptr_dev = reinterpret_cast<float*>(k_max_buffer);
-    if (xdnn::findmax<xfa_t>(ctx, reinterpret_cast<const xfa_t*>(k), k_maxptr_dev, k_total_elems) != 0) {
-      xpu_free(k_max_buffer);
-      k_max_buffer = nullptr;
-      k_maxptr_dev = nullptr;
+    if (xpu_malloc(&k_max_buffer, maxptr_bytes) == 0 && k_max_buffer != nullptr) {
+      k_maxptr_dev = reinterpret_cast<float*>(k_max_buffer);
+      if (xdnn::findmax<xdnn_fp16>(ctx, reinterpret_cast<const xdnn_fp16*>(k), k_maxptr_dev, k_total_elems) != 0) {
+        xpu_free(k_max_buffer);
+        k_max_buffer = nullptr;
+        k_maxptr_dev = nullptr;
+      }
     }
   }
 
@@ -682,6 +773,11 @@ template int XpuFlashMlaAttentionWithLse<bfloat16, int32_t>(xdnn::Context*, cons
                                                             int64_t, int64_t, int64_t, int64_t, int64_t, bool, float,
                                                             const int32_t*, int, const int32_t*, int, int64_t,
                                                             const int32_t*, const int32_t*);
+template int XpuFlashMlaAttentionWithLse<xbfloat16_t, int32_t>(xdnn::Context*, const xbfloat16_t*, const xbfloat16_t*,
+                                                               const xbfloat16_t*, xbfloat16_t*, float*, bool, int64_t,
+                                                               int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                                               bool, float, const int32_t*, int, const int32_t*, int,
+                                                               int64_t, const int32_t*, const int32_t*);
 
 // ── MLA Prefix Cache: Attention Merge State ─────────────────────────────────
 
@@ -698,6 +794,8 @@ template int XpuAttentionMergeState<float16>(xdnn::Context*, const float16*, con
                                              float16*, float*, int64_t, int64_t, int64_t);
 template int XpuAttentionMergeState<bfloat16>(xdnn::Context*, const bfloat16*, const float*, const bfloat16*,
                                               const float*, bfloat16*, float*, int64_t, int64_t, int64_t);
+template int XpuAttentionMergeState<xbfloat16_t>(xdnn::Context*, const xbfloat16_t*, const float*, const xbfloat16_t*,
+                                                 const float*, xbfloat16_t*, float*, int64_t, int64_t, int64_t);
 
 // ── MLA Prefix Cache: K_PE Expand ──────────────────────────────────────────
 
@@ -713,6 +811,8 @@ template int XpuKpeExpand<float16>(xdnn::Context*, const float16*, float16*, int
                                    int64_t);
 template int XpuKpeExpand<bfloat16>(xdnn::Context*, const bfloat16*, bfloat16*, int64_t, int64_t, int64_t, int64_t,
                                     int64_t);
+template int XpuKpeExpand<xbfloat16_t>(xdnn::Context*, const xbfloat16_t*, xbfloat16_t*, int64_t, int64_t, int64_t,
+                                       int64_t, int64_t);
 
 // ── MLA: fp32 stubs (never called at runtime, required by DISPATCH_BY_DTYPE_AND_KVTYPE) ──
 
@@ -733,8 +833,19 @@ int XpuDpskDecodeRotaryEmbedding<float, float, int64_t>(xdnn::Context*, float*, 
 }
 
 template <>
-int XpuMlaReshapeCachedKV<float>(xdnn::Context*, const float*, float*, int32_t*, int64_t, int64_t, int64_t, int64_t) {
+int XpuMlaReshapeCachedKV<float, float>(xdnn::Context*, const float*, float*, int32_t*, int64_t, int64_t, int64_t,
+                                        int64_t) {
   KLLM_LOG_ERROR << "XpuMlaReshapeCachedKV<float>: fp32 not supported on Kunlun";
+  return -1;
+}
+
+// fp32 → xbf16 cache: unreachable stub. The FP32 branch of DISPATCH_BY_DTYPE_AND_KVTYPE implicitly
+// instantiates ForwardT<float, ...>, whose xbf16 fast-path lambda references this combination; fp32 is
+// not supported on Kunlun, so it only needs to link, never run. Mirrors XpuMlaReshapeCachedKV<float, float>.
+template <>
+int XpuMlaReshapeCachedKV<float, xbfloat16_t>(xdnn::Context*, const float*, xbfloat16_t*, int32_t*, int64_t, int64_t,
+                                              int64_t, int64_t) {
+  KLLM_LOG_ERROR << "XpuMlaReshapeCachedKV<float, xbf16>: fp32 not supported on Kunlun";
   return -1;
 }
 
@@ -749,8 +860,8 @@ int XpuFlashMlaAttention<float, int32_t>(xdnn::Context*, const float*, const flo
 
 template <>
 int XpuPagedMlaAttention<float, int32_t>(xdnn::Context*, float*, const float*, const float*, const int32_t*,
-                                         const int32_t*, const int32_t*, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                         float, int64_t, int64_t, int64_t) {
+                                         const int32_t*, const int32_t*, const int32_t*, const int32_t*, int64_t,
+                                         int64_t, int64_t, int64_t, int64_t, float, int64_t, int64_t, int64_t) {
   KLLM_LOG_ERROR << "XpuPagedMlaAttention<float>: fp32 not supported on Kunlun";
   return -1;
 }

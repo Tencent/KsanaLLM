@@ -169,6 +169,8 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Mod
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
   runtime_config_.enable_full_shared_expert =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_full_shared_expert", false);
+  runtime_config_.enable_fast_xbfp16_attn =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_fast_xbfp16_attn", false);
   runtime_config_.enable_cuda_graph =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_cuda_graph", false);
   YAML::Node cuda_graph_bs_node = yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.global.cuda_graph_bs");
@@ -1248,6 +1250,31 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
                        device_sm_version);
 
   runtime_config_.inter_data_type = model_config.weight_data_type;
+  // The xbf16 ("fast bf16") MLA attention path only applies to the bf16 compute path. Force the
+  // switch off for any other inter_data_type so downstream (Kunlun) layers never take the
+  // (unimplementable) xbf16 branch. Gated here — the earliest point where both the yaml switch and
+  // inter_data_type are known — so every layer sees a consistent, already-resolved value.
+  if (runtime_config_.enable_fast_xbfp16_attn && runtime_config_.inter_data_type != DataType::TYPE_BF16) {
+    KLLM_LOG_WARNING << "enable_fast_xbfp16_attn requested but inter_data_type is not BF16; disabling it.";
+    runtime_config_.enable_fast_xbfp16_attn = false;
+  }
+  // The xbf16 fast path's deferred full-batch merge writes 2*total_q*H*v_head elements
+  // contiguously into hidden_buffer_1 (cast o_new‖o_prefix back to bf16 in ONE kernel;
+  // see flash_mla_attention_layer.cpp:459-460). hidden_buffer_1 is sized at
+  // max_token_num * H * (qk_nope + v_head) (forwarding_context.cpp:126, Kunlun's
+  // kv_b_proj_combined dim), so in the worst case total_q == max_token_num the write fits
+  // only if 2*v_head <= qk_nope + v_head, i.e. qk_nope_head_dim >= v_head_dim. A violation
+  // would silently overflow hidden_buffer_1 at runtime — surface it here (fail fast) rather
+  // than letting it manifest as a far-downstream buffer corruption. This is the only point
+  // that has both the yaml switch and the MLA dims in scope.
+  if (runtime_config_.enable_fast_xbfp16_attn && model_config.use_mla) {
+    KLLM_CHECK_WITH_INFO(
+        model_config.mla_config.qk_nope_head_dim >= model_config.mla_config.v_head_dim,
+        fmt::format(
+            "enable_fast_xbfp16_attn requires qk_nope_head_dim ({}) >= v_head_dim ({}) — "
+            "the deferred merge writes 2*H*v_head into hidden_buffer_1 (sized at H*(qk_nope+v_head)).",
+            model_config.mla_config.qk_nope_head_dim, model_config.mla_config.v_head_dim));
+  }
   // TODO(robertyuan): These members should be removed from other configs
   runtime_config_.max_batch_size = batch_scheduler_config_.max_batch_size;
   if (runtime_config_.enable_cuda_graph && runtime_config_.cuda_graph_bs.empty()) {

@@ -79,6 +79,23 @@ int XpuSplitRopeNeox(xdnn::Context* ctx, const T* qkv, const T* cos_sin_cache, c
                      T* k_out, T* v_out, int64_t num_tokens, int64_t max_seqlen, int64_t head_num, int64_t kv_head_num,
                      int64_t head_dim, int64_t rotary_dim);
 
+// ── xbfloat16 ("fast bf16") cast helpers ─────────────────────────────────────
+
+// bf16 → xbf16 cast (out-of-place; in and out must NOT alias).
+// Wraps xdnn::init_te (baidu::xpu::api::init_te<TX, TY>). Used at the attention
+// entry to cast q/k/v from bf16 to xbf16 in the fast-bf16 path.
+// Explicit instantiation: <bfloat16, xbfloat16_t>.
+template <typename T_IN, typename T_OUT>
+int XpuBf16ToXbf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len);
+
+// xbf16 → bf16 cast (out-of-place; in and out must NOT alias).
+// Wraps xdnn::init_te (baidu::xpu::api::init_te<TX, TY>), symmetric with
+// XpuBf16ToXbf16. NOTE: the SDK has no cus_cast<xbfloat16, bfloat16> instance —
+// init_te is the linked path. Used before prefill merge, which runs in bf16.
+// Explicit instantiation: <xbfloat16_t, bfloat16>.
+template <typename T_IN, typename T_OUT>
+int XpuXbf16ToBf16(xdnn::Context* ctx, const T_IN* in, T_OUT* out, int64_t len);
+
 // ── MLA Kernels ──────────────────────────────────────────────────────────────
 
 // dpsk_prefill_rotary_embedding: fused q_rope + kv_split(k_nope/v) + latent_cache rope + k_pe broadcast
@@ -102,10 +119,39 @@ int XpuDpskDecodeRotaryEmbedding(xdnn::Context* ctx, T* query, T* key, const TR*
                                  int64_t query_offset, int64_t key_offset, int64_t num_heads, int64_t num_kv_heads,
                                  int64_t num_tokens);
 
-// MLA KV cache write: store [latent|k_pe] into paged blocks (num_heads=1, v=nullptr)
-template <typename T>
-int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, T* kv_cache, int32_t* slot_mapping, int64_t num_tokens,
-                          int64_t num_blocks, int64_t kv_cache_dim, int64_t block_size);
+// dpsk_decode_rotary_embedding_v2: mixed-dtype decode RoPE. query is out-of-place
+// (query_in T_IN → query_out T_OUT, e.g. bf16 → xbf16); key is in-place (T_IN,
+// e.g. bf16 → bf16). Wraps infer_ops::dpsk_decode_rotary_embedding_v2.
+//
+// LAYOUT CONTRACT (verified against paged_mla_attention_layer.cpp:148-159 fast path):
+//   query_in:   [num_of_tokens, num_heads,  nope_dim        + rope_dim]  (T_IN, raw q)
+//                — nope_dim is the raw q's nope (qk_nope_head_dim), NOT kv_lora_rank.
+//                RoPE v2 reads ONLY query_in[..., nope_dim:] (the rope tail) for rotation;
+//                query_in's nope region is NOT copied or cast to query_out.
+//   query_out:  [num_of_tokens, num_heads,  kv_lora_rank   + rope_dim]  (T_OUT)
+//                — the first kv_lora_rank columns are written UPSTREAM by the w_uk_t
+//                  stride bmm (xbf16); RoPE v2 MUST NOT touch them. RoPE v2 writes only
+//                  query_out[..., kv_lora_rank:] (the rotated rope tail, cast T_IN→T_OUT).
+//   key_inplace:[num_of_tokens, num_kv_heads, kv_lora_rank  + rope_dim]  (T_IN, in place)
+//                — rope is rotated in place at [..., kv_lora_rank:]; nope untouched.
+//
+// IMPLICATION: nope_dim (query_in's nope width) and kv_lora_rank (query_out/key's nope
+// width) are SEPARATE params; RoPE v2 does NOT copy-cast the nope region from query_in to
+// query_out. The fast path relies on this — w_uk_t bmm pre-writes query_out's nope.
+// rotary_pos_emb (TR): cos/sin cache; positions (TID): [num_of_tokens].
+// Explicit instantiation: <bfloat16, xbfloat16_t, float, int64_t>.
+template <typename T_IN, typename T_OUT, typename TR, typename TID = int64_t>
+int XpuDpskDecodeRotaryEmbeddingV2(xdnn::Context* ctx, const T_IN* query_in, T_OUT* query_out, T_IN* key_inplace,
+                                   const TR* rotary_pos_emb, const TID* positions, int64_t max_seq_len,
+                                   int64_t rope_dim, int64_t nope_dim, int64_t kv_lora_rank, int64_t num_heads,
+                                   int64_t num_kv_heads, int64_t num_of_tokens);
+
+// MLA KV cache write: store [latent|k_pe] into paged blocks (num_heads=1, v=nullptr).
+// TCACHE = T (default) → direct copy via reshape_and_cache. TCACHE ≠ T (e.g. T=bf16,
+// TCACHE=xbf16) → fused cast+write via reshape_and_cache_cast.
+template <typename T, typename TCACHE = T>
+int XpuMlaReshapeCachedKV(xdnn::Context* ctx, const T* kv_data, TCACHE* kv_cache, int32_t* slot_mapping,
+                          int64_t num_tokens, int64_t num_blocks, int64_t kv_cache_dim, int64_t block_size);
 
 // MLA Prefill Flash Attention: supports vo_head_dim (V output dim ≠ K dim)
 template <typename T, typename TID = int32_t>
@@ -118,11 +164,15 @@ int XpuFlashMlaAttention(xdnn::Context* ctx, const T* q, const T* k, const T* v,
 // MLA Decode Paged Attention: decode on compressed [latent|k_pe] cache
 // query: [batch_num * q_seq_len, num_heads, kv_lora_rank + qk_rope_head_dim]
 // kv_cache: paged blocks of [block_size, 1, kv_lora_rank + qk_rope_head_dim]
+// valid_batch_host / valid_batch_device: pre-built [0,1,...,batch_num-1] prefix sequence
+//   (host + device mirrors), prepared once per batch in ModelInput::PrepareATBKVCache.
+//   Passing the device pointer lets VectorParam::to_xpu() skip its per-forward H2D copy.
 template <typename T, typename TID = int32_t>
 int XpuPagedMlaAttention(xdnn::Context* ctx, T* output, const T* query, const T* kv_cache, const TID* block_table,
-                         const TID* context_len_device, const TID* context_len_host, int64_t batch_num,
-                         int64_t q_seq_len, int64_t num_heads, int64_t kv_lora_rank, int64_t qk_rope_head_dim,
-                         float scale, int64_t block_size, int64_t max_context_len, int64_t max_num_blocks_per_seq);
+                         const TID* context_len_device, const TID* context_len_host, const TID* valid_batch_host,
+                         const TID* valid_batch_device, int64_t batch_num, int64_t q_seq_len, int64_t num_heads,
+                         int64_t kv_lora_rank, int64_t qk_rope_head_dim, float scale, int64_t block_size,
+                         int64_t max_context_len, int64_t max_num_blocks_per_seq);
 
 // rmsnorm_split_col: fused RMSNorm + column split (wraps infer_ops::rmsnorm_split_col)
 // input: [rows, q_dim + kv_dim + rot_dim]

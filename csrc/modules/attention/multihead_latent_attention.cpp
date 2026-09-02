@@ -81,6 +81,8 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
       fmt::format("{} requires fused_lora_a_proj.weight; ensure W4A8_KLX weights are loaded", layer_prefix));
   use_fused_lora_a_ = true;
 
+  enable_fast_xbfp16_attn_ = creation_context.runtime_config.enable_fast_xbfp16_attn;
+
   q_a_layernorm_weight_ =
       creation_context.base_weight->GetModelWeights(layer_prefix + ".self_attn.q_a_layernorm.weight");
   kv_a_layernorm_weight_ =
@@ -161,8 +163,17 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   mla_buffers.kv_lora_or_q_nope_rope_buffer = buffer_mgr->CreateBufferTensor(
       "mla_buffers.kv_lora_or_q_nope_rope_buffer", {kv_lora_or_q_nope_rope_buffer_size}, weight_type);
 
+  // The q_nope_buffer holds the w_uk_t bmm output in decode. Non-DSA decode is its only consumer,
+  // so it is safe to enlarge for the Kunlun stride-bmm path (both fast and non-fast): there the
+  // w_uk_t bmm stride-writes q into [tokens, heads, kv_lora_rank + qk_rope_head_dim] (nope from the
+  // bmm; rope tail from the bmm's copy2d in the non-fast same-type path, or reserved for RoPE v2 in
+  // the fast mixed path), so no separate q split/concat is needed. Other backends keep the compact size.
+  size_t q_nope_head_dim = kv_lora_rank_;
+#ifdef ENABLE_KUNLUN
+  q_nope_head_dim = kv_lora_rank_ + qk_rope_head_dim_;
+#endif
   const size_t q_nope_buffer_size =
-      attn_config.model_config.use_dsa ? 0 : max_decode_tokens * head_num_per_atp_ * kv_lora_rank_;
+      attn_config.model_config.use_dsa ? 0 : max_decode_tokens * head_num_per_atp_ * q_nope_head_dim;
   mla_buffers.q_nope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.q_nope_buffer", {q_nope_buffer_size}, weight_type);
 
@@ -184,9 +195,9 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   //   factor 3: lse_new + lse_prefix (self-attn + cross-attn)
   // The first factor compensates dtype size; the last two give 4x float-element headroom.
   // softmax_lse brings no extra cost for MLA model in TP8, max_token_num * 64 < max_token_num * 576
-  const size_t k_rope_buffer_size = std::max(
-      max_token_num * (kv_lora_rank_ + qk_rope_head_dim_),
-      max_token_num * head_num_per_atp_ * (sizeof(float) / GetTypeSize(weight_type)) * 2 * 2);
+  const size_t k_rope_buffer_size =
+      std::max(max_token_num * (kv_lora_rank_ + qk_rope_head_dim_),
+               max_token_num * head_num_per_atp_ * (sizeof(float) / GetTypeSize(weight_type)) * 2 * 2);
 #else
   const size_t k_rope_buffer_size = max_token_num * qk_rope_head_dim_;
 #endif
@@ -348,21 +359,50 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
           {dp_absorb_tokens * head_num_per_atp_, (qk_nope_head_dim_ + qk_rope_head_dim_)},
           (dp_total_tokens - dp_absorb_tokens) * head_num_per_atp_ * (qk_nope_head_dim_ + qk_rope_head_dim_));
 
-      // Split q_nope_rope to q_nope and q_rope
-      q_buffer_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_nope_head_dim_};
-      q_rope_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_rope_head_dim_};
-      std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], q_rope_tensors[0]};
-      split_->Forward(q_nope_rope, split_output_tensors);
+#ifdef ENABLE_KUNLUN
+      {
+        PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
+        // Kunlun (both fast and non-fast): SKIP the q split. Feed the RAW q (nope+rope interleaved
+        // per head) straight into the w_uk_t bmm as a strided input -- the bmm contracts only the
+        // nope [.., :qk_nope_head_dim_] against the INT8 weight (K = qk_nope_head_dim_) and skips the
+        // reserved rope tail (in_stride = qk_nope+qk_rope, derived from shape[2] > K). The result is
+        // stride-written into q_nope's nope region [.., :kv_lora_rank_] (out_stride =
+        // kv_lora_rank_+qk_rope_head_dim_ > N), leaving the rope tail to be filled: same-type
+        // (non-fast) via the bmm's copy2d from raw q; mixed (fast, bf16->xbf16) by RoPE v2 in
+        // PagedMlaAttentionLayer. The raw q is carried to the paged layer via q_pe.
+        q_nope_rope.shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_ + qk_rope_head_dim_};
+        q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, kv_lora_rank_ + qk_rope_head_dim_};
+        if (enable_fast_xbfp16_attn_) {
+          // Mark xbf16 via TYPE_FP16 for the w_uk_t bmm (bf16→xbf16 mixed path). PRODUCER site of the
+          // xbf16 marker — see the centralized convention block in batched_matmul_layer.cpp::ForwardT.
+          // The corresponding CONSUMER reset for reduce_buffer is done after the w_uv bmm below.
+          q_nope_rope.dtype = TYPE_BF16;        // raw q is bf16 (T == bfloat16 guaranteed by upper layer)
+          q_nope_tensors[0].dtype = TYPE_FP16;  // mark xbf16: mixed bmm (bf16->xbf16) + downstream xbf16 attn
+        }
+        // Non-fast leaves both dtypes as weight_type T -> same-type stride bmm with copy2d.
+        STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_nope_rope, q_nope_tensors[0]));
+        // 2-D view the decode loop indexes: whole [nope|rope] rows (rope tail filled by copy2d / RoPE v2).
+        q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * (kv_lora_rank_ + qk_rope_head_dim_)};
+      }
+#else
+      {
+        // Split q_nope_rope to q_nope and q_rope
+        q_buffer_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_nope_head_dim_};
+        q_rope_tensors[0].shape = {dp_absorb_tokens * head_num_per_atp_, qk_rope_head_dim_};
+        std::vector<Tensor> split_output_tensors = {q_buffer_tensors[0], q_rope_tensors[0]};
+        split_->Forward(q_nope_rope, split_output_tensors);
 
-      PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
-      // Reshape for the following bmm
-      q_buffer_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_};
-      // 融合Wuk到Qnope, 最后一维从qk_nope_dim变为kv_lora_rank
-      STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_buffer_tensors[0], q_nope_tensors[0]));
+        PROFILE_EVENT_SCOPE(attn_w_uk_t_bmm, "attn_w_uk_t_bmm", rank);
+        // Reshape for the following bmm
+        q_buffer_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, qk_nope_head_dim_};
+        // 融合Wuk到Qnope, 最后一维从qk_nope_dim变为kv_lora_rank
+        STATUS_CHECK_RETURN(attn_w_uk_t_bmm_->Forward(q_buffer_tensors[0], q_nope_tensors[0]));
 
-      // Correctly set the shape
-      q_rope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * qk_rope_head_dim_};
-      q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * kv_lora_rank_};
+        // Correctly set the shape
+        q_rope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * qk_rope_head_dim_};
+        q_nope_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_ * kv_lora_rank_};
+      }
+#endif
     }
   }
 
@@ -426,9 +466,21 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       Tensor current_q_nope_tensor = q_nope_tensors[0].GetView(
           {current_tokens, q_nope_tensors[0].shape[1]},
           (context_use_dsa ? skip_tokens : skip_tokens - dp_context_tokens) * q_nope_tensors[0].shape[1]);
+#ifdef ENABLE_KUNLUN
+      // Kunlun: q was NOT split (both fast and non-fast go through the stride w_uk_t bmm). Carry the
+      // RAW q (bf16, un-split, un-roped) that the bmm left in q_nope_rope_buffer. paged_mla_attention
+      // maps this argument to inputs.q_pe, which PagedMlaAttentionLayer reads as RoPE v2's query_in.
+      // Row = head_num_per_atp_ * (qk_nope+qk_rope); decode-only, so the absorb region starts at
+      // dp_context_tokens*row and offset skip_tokens*row is exact. current_q_nope_tensor already views
+      // the full [nope|rope] q row (nope written by the bmm; rope tail filled by copy2d or RoPE v2).
+      const size_t raw_q_row = head_num_per_atp_ * (qk_nope_head_dim_ + qk_rope_head_dim_);
+      Tensor current_q_rope_tensor =
+          q_nope_rope_buffer_tensors[0].GetView({current_tokens, raw_q_row}, skip_tokens * raw_q_row);
+#else
       Tensor current_q_rope_tensor = q_rope_tensors[0].GetView(
           {current_tokens, q_rope_tensors[0].shape[1]},
           (context_use_dsa ? skip_tokens : skip_tokens - dp_context_tokens) * q_rope_tensors[0].shape[1]);
+#endif
       Tensor current_kv_buffer_tensor = kv_buffer_tensors[0].GetView({current_tokens, kv_buffer_tensors[0].shape[1]},
                                                                      skip_tokens * kv_buffer_tensors[0].shape[1]);
       Tensor current_k_rope_buffer_tensor = k_rope_buffer_tensors[0].GetView(
@@ -453,7 +505,31 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
     reduce_buffer_tensors[0].shape = {dp_absorb_tokens, head_num_per_atp_, kv_lora_rank_};
     std::vector<Tensor> absorb_attn_output_tensors = {hidden_buffer_tensors_0[0].GetView(
         {dp_absorb_tokens, o_proj_k_dim_}, (dp_total_tokens - dp_absorb_tokens) * o_proj_k_dim_ + attn_output_offset)};
+#ifdef ENABLE_KUNLUN
+    DataType reduce_buffer_pre_w_uv_dtype = TYPE_INVALID;  // saved dtype for marker reset after w_uv
+    if (enable_fast_xbfp16_attn_) {
+      // Fast-bf16 path: the paged decode attention wrote its output into reduce_buffer as xbf16
+      // (marked TYPE_FP16). The w_uv bmm reads it as xbf16 and emits bf16 → mixed (xbf16→bf16) path.
+      // Record the original dtype so we can reset the marker right after w_uv — reduce_buffer_tensors[0]
+      // is a shared scratch that downstream (o_proj via ExtractSubMatrix) will rewrite as bf16; a leaked
+      // TYPE_FP16 marker would make an INT8 o_proj hit BatchedMatMulLayer's (TYPE_FP16, TYPE_BF16)
+      // whitelist and dispatch XpuBatchedMatMulInt8Mixed<xbfloat16_t, T>, silently misreading bf16 as xbf16.
+      // Convention: Kunlun fast-bf16 path uses TYPE_FP16 to tag xbf16 data (same 2-byte width as fp16);
+      // see batched_matmul_layer.cpp ForwardT for the centralized description. Callers MUST reset dtype
+      // after consuming the marker.
+      reduce_buffer_pre_w_uv_dtype = reduce_buffer_tensors[0].dtype;  // save original (bf16)
+      reduce_buffer_tensors[0].dtype = TYPE_FP16;  // mark xbf16
+      absorb_attn_output_tensors[0].dtype = TYPE_BF16;
+    }
+#endif
     STATUS_CHECK_RETURN(attn_w_uv_bmm_->Forward(reduce_buffer_tensors[0], absorb_attn_output_tensors[0]));
+#ifdef ENABLE_KUNLUN
+    // Reset the xbf16 marker right after w_uv consumes it. reduce_buffer_tensors[0] is reused as the
+    // o_proj input (rewritten as bf16 by ExtractSubMatrix below); leaving TYPE_FP16 would leak the marker.
+    if (enable_fast_xbfp16_attn_) {
+      reduce_buffer_tensors[0].dtype = reduce_buffer_pre_w_uv_dtype;
+    }
+#endif
   }
 
   if (use_output_gate_ && dp_total_tokens > 0) {

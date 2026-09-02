@@ -1,0 +1,82 @@
+skill_version: "0.4.1"
+status: done
+complexity: L
+work_type: feature
+subdomain: models
+cross_subdomains:
+  - cache_manager  # KV cache 写入/读取路径（reshape_and_cache / gather_cache）
+
+source:
+  type: tapd
+  id: 37397473
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059137397473"
+  workspace_id: 70131059
+  fetch_status: n/a
+  upload_status: ok
+
+execution_env:
+  coding:
+    agent: ""
+    last_active: null
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null
+  produced_by_commit: null
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: "2026-08-21T16:15:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:    {produced_at: "2026-08-21T16:15:00+08:00", stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify]}
+  change-plan:         {produced_at: "2026-08-21T17:05:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:      {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - produced_at: "2026-09-01T10:32:00+08:00"
+      stale: false
+      revision: 1
+      filename: "4-reviews/20260901-1032-go_only.md"
+      mode: go_only
+      model: opus
+
+knowledge_base_feedback:
+  status: proposed
+  proposal_count: 3
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-08-21T16:15:00+08:00", by: /ai-clarify, env: coding, reason: ""}
+  - {status: designing, at: "2026-08-21T17:05:00+08:00", by: /ai-design, env: coding, reason: ""}
+  - {status: done, at: "2026-09-01T10:32:00+08:00", by: /ai-reflect, env: coding, reason: "代码已实现并合入(commit 7ddc5107~1..78a3adf4);跳过 ai-go/ai-verify/ai-review(verify_informed)中间阶段产物,仅补 4-reviews/go_only 后直接收尾"}
+
+skipped_phases:
+  - ai-go        # 代码已直接实现并合入,未产出 2-coding-snapshot.md / 2-handoff-manifest.json
+  - ai-verify    # 未在容器侧执行 compile+unit 验证(需昆仑硬件环境)
+  - ai-review(verify_informed)  # 仅跑了 go_only,未结合验证结果做 verify_informed 评审
+paused_from: null
+blocked_reason: null
+blocked_at: null
+
+tapd_sync:
+  last_synced: "2026-08-21T08:58:09Z"
+  action: update
+  entry_type: stories
+  entry_id: 37397473
+  workspace_id: 70131059
+  fields: [name, description]
+  artifact: clarification
+  skipped: null

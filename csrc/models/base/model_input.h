@@ -118,6 +118,11 @@ class ModelInput {
   // The max prefix length among all dp requests (for prefix cross-attention max_kv_tokens).
   size_t dp_max_prefix_per_req = 0;
 
+  // The max context length across the whole batch (max of seq_len_host), pre-computed in
+  // ParseFromRequests and stashed in forward_shape[14] by UpdateBeforeForward, so
+  // PagedMlaAttentionLayer avoids a per-forward O(batch) host loop over seq_len_host.
+  int64_t max_context_len = 0;
+
   // current request batchsize matches cudagraph catpure range
   bool is_cudagraph_batchsize_matched = false;
 
@@ -257,6 +262,12 @@ class ModelInput {
   Tensor seq_len_host;
   // device mirror of seq_len_host, prepared once per batch in PrepareATBKVCache
   Tensor context_len_device;
+  // valid_batch for xfa MLA paged attention kernel: host-side [0,1,...,batch_size-1] prefix sequence.
+  // Prepared once per batch in PrepareATBKVCache together with its device mirror, so the kernel's
+  // VectorParam::to_xpu() can skip the per-forward H2D copy (device pointer is pre-populated).
+  // shape: [batch_size], dtype int32
+  Tensor valid_batch_host;
+  Tensor valid_batch_device;
   // Tensor to save kv cache base. detail doc please refer:
   // docs/Technology/kvcache-relationship-between-ascend-atb-and-ksana.md shape: [total_k/v_blocks, block_token_num,
   // kv_head_num, head_dim]

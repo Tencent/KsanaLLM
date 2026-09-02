@@ -24,12 +24,17 @@ struct PagedMlaAttentionInputs {
   const Tensor* num_splits;
 #ifdef ENABLE_KUNLUN
   // Kunlun-specific fields (not used by CUDA/Ascend)
-  const Tensor* seq_len_host;        // context lengths, HOST
+  const Tensor* seq_len_host;         // context lengths, HOST
   const Tensor* k_cache_blocks_base;  // kv_cache base (NO layer offset), DEVICE
   const Tensor* layers_slot_mapping;  // per-token slot mapping, DEVICE
   const Tensor* layers_block_table;   // per-layer block table, DEVICE
   const Tensor* atb_attention_attr;   // [slot_mapping_dim_1, max_blocks_per_query]
-  const Tensor* context_len_device;  // DEVICE: context lengths [batch_size], int32
+  const Tensor* context_len_device;   // DEVICE: context lengths [batch_size], int32
+  const Tensor* valid_batch_host;     // HOST: [0,1,...,batch_size-1] prefix for xfa MLA kernel
+  const Tensor* valid_batch_device;   // DEVICE mirror of valid_batch_host
+  // forward_shape: HOST scalar vector. Kunlun slots consumed by this layer:
+  //   shape[14] = max_context_len (max seq_len across batch, pre-computed in ParseFromRequests)
+  const Tensor* forward_shape;
 #endif
 };
 

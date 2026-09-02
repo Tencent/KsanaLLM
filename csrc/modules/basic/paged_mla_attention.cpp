@@ -124,6 +124,9 @@ Status PagedMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
     inputs.layers_block_table = &model_input->layers_block_table;
     inputs.atb_attention_attr = &model_input->atb_attention_attr;
     inputs.context_len_device = &model_input->context_len_device;
+    inputs.valid_batch_host = &model_input->valid_batch_host;
+    inputs.valid_batch_device = &model_input->valid_batch_device;
+    inputs.forward_shape = &attn_ctx.forward_shape;
 #endif
     STATUS_CHECK_RETURN(paged_mla_layer_->Forward(inputs, &output_tensors[0]));
   }

@@ -329,6 +329,39 @@ class ScheduleConfigParserTest : public ::testing::Test {
     return model_config;
   }
 
+  // 生成含 setting.global.enable_fast_xbfp16_attn 的临时 YAML。
+  std::string CreateTempYamlConfigWithFastBf16(bool enable_fast_xbfp16_attn) {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    temp_files_.push_back(temp_file_path.string());
+
+    std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) std::filesystem::remove_all(model_dir);
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) return "";
+
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: 1\n";
+    file << "    enable_fast_xbfp16_attn: " << (enable_fast_xbfp16_attn ? "true" : "false") << "\n";
+    file << "  batch_scheduler:\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 32\n";
+    file << "  block_manager:\n";
+    file << "    block_token_num: 16\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+    file.close();
+    return temp_file_path.string();
+  }
+
   void CleanupTempFiles() {
     for (const auto &file : temp_files_) {
       try {
@@ -623,8 +656,7 @@ TEST_F(ScheduleConfigParserTest, ParsesFlashAttnImplHpcForQwen3Moe) {
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
-  EXPECT_EQ(runtime_config.attn_backend_config.flash_attn_impl_choice,
-            AttnBackendConfig::FlashAttnImplChoice::HPC);
+  EXPECT_EQ(runtime_config.attn_backend_config.flash_attn_impl_choice, AttnBackendConfig::FlashAttnImplChoice::HPC);
 }
 
 // Test: flash_attn_impl='hpc' is honored regardless of model type — the switch alone decides,
@@ -647,8 +679,7 @@ TEST_F(ScheduleConfigParserTest, FlashAttnImplHpcHonoredRegardlessOfModelType) {
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
-  EXPECT_EQ(runtime_config.attn_backend_config.flash_attn_impl_choice,
-            AttnBackendConfig::FlashAttnImplChoice::HPC);
+  EXPECT_EQ(runtime_config.attn_backend_config.flash_attn_impl_choice, AttnBackendConfig::FlashAttnImplChoice::HPC);
 }
 
 // Test: moe_impl='hpc' resolves to HPC when model type is qwen3_moe.
@@ -2101,6 +2132,121 @@ TEST_F(ScheduleConfigParserTest, PdV2RuntimeConfigReturnsNotFoundWhenNoConnector
 
   PdV2RuntimeConfig pd_v2;
   EXPECT_FALSE(parser_->GetPdV2RuntimeConfig(pd_v2).OK());
+}
+
+// ==================== enable_fast_xbfp16_attn 门控测试 ====================
+//
+// 上一道门 (schedule_config_parser.cpp:1230-1233): inter_data_type 必须 == TYPE_BF16，
+// 否则开关被强制关闭并打 WARNING。
+// 下一道门 (schedule_config_parser.cpp:1243-1250): use_mla=true 时必须满足
+// qk_nope_head_dim >= v_head_dim（否则 deferred merge 会越界 hidden_buffer_1）。
+//
+// 下面 4 个测试覆盖：
+//   1. BF16 + MLA 合法维度 (qk_nope > v_head) → 开关保持 true，无异常。
+//   2. 非 BF16 (FP16) → 解析成功但开关被强制关闭（带 WARNING）。
+//   3. BF16 + MLA 非法维度 (qk_nope < v_head) → 抛 runtime_error (KLLM_CHECK_WITH_INFO fail-fast)。
+//   4. BF16 + 非 MLA 模型 → 跳过维度校验（即使 qk_nope=0 也通过），开关保持 true。
+
+// 1. 合法路径: BF16 + MLA + qk_nope(1536) >= v_head(512) → 开关保持 true。
+TEST_F(ScheduleConfigParserTest, FastBf16AttnEnabledWithValidMlaDimsStaysOn) {
+  std::string yaml_path = CreateTempYamlConfigWithFastBf16(/*enable_fast_xbfp16_attn=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.use_mla = true;
+  model_config.weight_data_type = TYPE_BF16;  // inter_data_type 从 weight_data_type 派生
+  model_config.num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  // DeepSeek-V3 MLA 标配: qk_nope=1536, v_head=512 → 满足 qk_nope >= v_head
+  model_config.mla_config.qk_nope_head_dim = 1536;
+  model_config.mla_config.v_head_dim = 512;
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  // 门控在 UpdateModelConfig 中生效（见 schedule_config_parser.cpp:1225-1250），需完整走该步。
+  EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.enable_fast_xbfp16_attn) << "BF16 + valid MLA dims: switch must stay ON (no auto-disable)";
+}
+
+// 2. 非 BF16 路径: FP16 + MLA → 解析成功但开关被强制关闭。
+//    校验：第一道门 (inter_data_type != TYPE_BF16) 触发降级；第二道门 (MLA 维度) 因为开关已关
+//    被跳过，即便故意给一个 qk_nope < v_head 的非法 MLA 配置也不会抛异常。
+TEST_F(ScheduleConfigParserTest, FastBf16AttnDisabledWhenInterDataTypeNotBf16) {
+  std::string yaml_path = CreateTempYamlConfigWithFastBf16(/*enable_fast_xbfp16_attn=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.use_mla = true;
+  model_config.weight_data_type = TYPE_FP16;  // inter_data_type = FP16, 非 BF16
+  model_config.num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  // 故意配成 qk_nope < v_head，但因开关已被 BF16 门控关闭，此处的非法维度不应再触发 CHECK。
+  model_config.mla_config.qk_nope_head_dim = 64;
+  model_config.mla_config.v_head_dim = 128;
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  EXPECT_TRUE(status.OK()) << "Parse should succeed — switch is silently downgraded, not fatal";
+  // 第一道门在 UpdateModelConfig 中把开关关掉；关掉后第二道门 (MLA 维度) 被跳过，不应抛异常。
+  EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK())
+      << "Non-BF16 downgrade is silent; MLA dim CHECK is skipped once the switch is off";
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.enable_fast_xbfp16_attn)
+      << "Non-BF16 inter_data_type must force the switch off regardless of MLA dims";
+}
+
+// 3. 非法路径: BF16 + MLA + qk_nope(64) < v_head(128) → KLLM_CHECK_WITH_INFO 抛异常。
+//    这是 fail-fast 行为：运行时 deferred merge 写 2*H*v_head 会越界 hidden_buffer_1。
+TEST_F(ScheduleConfigParserTest, FastBf16AttnRejectsMlaDimsViolation) {
+  std::string yaml_path = CreateTempYamlConfigWithFastBf16(/*enable_fast_xbfp16_attn=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.use_mla = true;
+  model_config.weight_data_type = TYPE_BF16;  // 通过第一道门
+  model_config.num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  // 故意配成 qk_nope < v_head — 触发第二道门的 CHECK
+  model_config.mla_config.qk_nope_head_dim = 64;
+  model_config.mla_config.v_head_dim = 128;
+
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  // KLLM_CHECK_WITH_INFO 失败时通过 CheckAssert → ThrowRuntimeError 抛 std::runtime_error。
+  // 门控在 UpdateModelConfig 中，故异常应从 UpdateModelConfig 抛出。
+  EXPECT_ANY_THROW(parser_->UpdateModelConfig(model_config))
+      << "BF16 + MLA with qk_nope < v_head must fail-fast (deferred merge would overflow hidden_buffer_1)";
+}
+
+// 4. 非 MLA 模型: BF16 + use_mla=false → 跳过第二道门 (MLA 维度 CHECK)，开关保持 true。
+//    即便 mla_config 字段为默认 0 (qk_nope=0, v_head=0, 0>=0 也不该进入该分支)，开关也不受影响。
+TEST_F(ScheduleConfigParserTest, FastBf16AttnSkipsMlaDimCheckForNonMlaModel) {
+  std::string yaml_path = CreateTempYamlConfigWithFastBf16(/*enable_fast_xbfp16_attn=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.use_mla = false;  // 非 MLA — 第二道门 (MLA 维度 CHECK) 被跳过
+  model_config.weight_data_type = TYPE_BF16;
+  model_config.num_key_value_heads = 1;  // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  // mla_config 字段保持默认 (qk_nope=0, v_head=0)，不参与校验
+
+  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+  // use_mla=false 时第二道门被 use_mla guard 跳过，UpdateModelConfig 不应抛异常。
+  EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.enable_fast_xbfp16_attn)
+      << "Non-MLA model: switch must stay ON (MLA dim CHECK is skipped via use_mla guard)";
 }
 
 }  // namespace ksana_llm

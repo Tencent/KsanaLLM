@@ -237,6 +237,142 @@ TEST_F(KunlunGemmKernelTest, BatchedMatMulInt8Bf16) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// XpuBatchedMatMulInt8<bfloat16> with in_stride/out_stride (D-dim reservation).
+//
+// Models MLA decode layout: A is [M, B, K+D], C is [M, B, N+D], where D is the
+// reserved qk_rope tail. Same-type path (bf16→bf16) must:
+//   (1) compute the valid [0,N) region as a normal int8 batched matmul, AND
+//   (2) copy A's reserved tail A[..., K:K+D] → C[..., N:N+D] (copy2d, requires
+//       D_in == D_out).
+// This test asserts BOTH the valid region (vs fp32 ref) and the copy relationship.
+// ═══════════════════════════════════════════════════════════════════════════════
+TEST_F(KunlunGemmKernelTest, BatchedMatMulInt8Bf16Strided) {
+  // MLA-flavored dims: K=qk_nope, N=kv_lora_rank, D=qk_rope (D_in == D_out).
+  constexpr int64_t m = 4, n = 128, k = 128, batch = 2, d = 64;
+  constexpr int64_t a_ldn = k + d;  // in_stride
+  constexpr int64_t c_ldn = n + d;  // out_stride
+  std::mt19937 rng(2024);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // Activation A physically [M, B, K+D]: valid [0,K), reserved tail [K,K+D).
+  std::vector<float> host_a(m * batch * a_ldn);
+  for (auto& v : host_a) v = dist(rng);
+
+  // Weights [B, N, K] (compact), quantized to int8 + max_abs scale.
+  std::vector<float> host_b_float(batch * n * k);
+  for (auto& v : host_b_float) v = dist(rng);
+  std::vector<int8_t> host_b(batch * n * k);
+  std::vector<float> host_b_scales(batch * n);
+  for (int b = 0; b < batch; ++b) {
+    for (int j = 0; j < n; ++j) {
+      float max_abs = 0.0f;
+      for (int kk = 0; kk < k; ++kk) {
+        max_abs = std::max(max_abs, std::fabs(host_b_float[b * n * k + j * k + kk]));
+      }
+      if (max_abs < 1e-8f) max_abs = 1e-8f;
+      host_b_scales[b * n + j] = max_abs;
+      for (int kk = 0; kk < k; ++kk) {
+        float val = host_b_float[b * n * k + j * k + kk];
+        int q = static_cast<int>(std::round(val / max_abs * 127.0f));
+        q = std::max(-127, std::min(127, q));
+        host_b[b * n * k + j * k + kk] = static_cast<int8_t>(q);
+      }
+    }
+  }
+
+  // CPU reference (valid region only): C[i,b,j] = sum_kk A[i,b,kk] * B_float[b,j,kk],
+  // reading A's valid [0,K) columns (stride a_ldn).
+  std::vector<float> ref(m * batch * n, 0.0f);
+  for (int i = 0; i < m; ++i) {
+    for (int b = 0; b < batch; ++b) {
+      for (int j = 0; j < n; ++j) {
+        float acc = 0.0f;
+        for (int kk = 0; kk < k; ++kk) {
+          acc += host_a[(i * batch + b) * a_ldn + kk] * host_b_float[b * n * k + j * k + kk];
+        }
+        ref[i * batch * n + b * n + j] = acc;
+      }
+    }
+  }
+
+  float* dev_fa;
+  bfloat16* dev_a;
+  int8_t* dev_b;
+  float* dev_b_scales;
+  bfloat16* dev_c;
+  float* dev_fc;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fa), m * batch * a_ldn * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_a), m * batch * a_ldn * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b), batch * n * k * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b_scales), batch * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_c), m * batch * c_ldn * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fc), m * batch * c_ldn * sizeof(float), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fa, host_a.data(), m * batch * a_ldn * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fa, dev_a, m * batch * a_ldn)));
+  XPU_CHECK(xpu_memcpy(dev_b, host_b.data(), batch * n * k * sizeof(int8_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_b_scales, host_b_scales.data(), batch * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuBatchedMatMulInt8<bf16> strided", stream);
+    ASSERT_EQ(0, (XpuBatchedMatMulInt8<bfloat16>(ctx, dev_a, dev_b, dev_b_scales, dev_c, m, n, k, batch,
+                                                 /*in_stride=*/a_ldn, /*out_stride=*/c_ldn)));
+  }
+
+  ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_c, dev_fc, m * batch * c_ldn)));
+  std::vector<float> host_c(m * batch * c_ldn);
+  XPU_CHECK(xpu_memcpy(host_c.data(), dev_fc, m * batch * c_ldn * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  // (1) Valid region [0,N) ≈ fp32 reference. Track the worst relative error so a
+  // regression that merely nudges accuracy (without breaking the loose bound) is
+  // still visible in the log for comparison across runs.
+  float max_rel_err = 0.0f;
+  int max_i = -1, max_b = -1, max_j = -1;
+  for (int i = 0; i < m; ++i) {
+    for (int b = 0; b < batch; ++b) {
+      for (int j = 0; j < n; ++j) {
+        float got = host_c[(i * batch + b) * c_ldn + j];
+        float r = ref[i * batch * n + b * n + j];
+        float abs_err = std::fabs(got - r);
+        float scale = std::fabs(r) + 1.0f;
+        float rel_err = abs_err / scale;
+        if (rel_err > max_rel_err) {
+          max_rel_err = rel_err;
+          max_i = i;
+          max_b = b;
+          max_j = j;
+        }
+        EXPECT_LT(rel_err, 0.1f) << "valid mismatch at i=" << i << " b=" << b << " j=" << j << " got=" << got
+                                 << " ref=" << r;
+      }
+    }
+  }
+  KLLM_LOG_INFO << fmt::format("XpuBatchedMatMulInt8<bf16> strided: max rel_err={:.4f} at (i={}, b={}, j={})",
+                               max_rel_err, max_i, max_b, max_j);
+
+  // (2) Reserved tail [N,N+D) == A's tail [K,K+D) (copy2d relationship).
+  // A and C are both cast through bf16, so compare in bf16-rounded float space.
+  // Read back A after its bf16 round-trip for an apples-to-apples tail comparison.
+  std::vector<float> host_a_bf16(m * batch * a_ldn);
+  ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_a, dev_fa, m * batch * a_ldn)));
+  XPU_CHECK(xpu_memcpy(host_a_bf16.data(), dev_fa, m * batch * a_ldn * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int row = 0; row < m * batch; ++row) {
+    for (int dd = 0; dd < d; ++dd) {
+      float a_tail = host_a_bf16[row * a_ldn + k + dd];
+      float c_tail = host_c[row * c_ldn + n + dd];
+      EXPECT_FLOAT_EQ(c_tail, a_tail) << "tail copy mismatch at row=" << row << " dd=" << dd;
+    }
+  }
+
+  XPU_CHECK(xpu_free(dev_fa));
+  XPU_CHECK(xpu_free(dev_a));
+  XPU_CHECK(xpu_free(dev_b));
+  XPU_CHECK(xpu_free(dev_b_scales));
+  XPU_CHECK(xpu_free(dev_c));
+  XPU_CHECK(xpu_free(dev_fc));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // XpuInt8ScaledMM<bfloat16>
 // y[m,n] = dequant(quant(x[m,k]) × w_int8[n,k]^T, scale_x, scale_w)
 // scale_w format: max_abs per channel (pre-multiplied by 127)
@@ -457,9 +593,9 @@ TEST_F(KunlunGemmKernelTest, FcFusionBf16NoTrans) {
   {
     XpuTimer timer("XpuFcFusion<bf16> no-trans", stream);
     ASSERT_EQ(0, (XpuFcFusion<bfloat16, bfloat16, bfloat16>(ctx, dev_x, dev_w, dev_y, m, n, k,
-                                                             /*x_trans=*/false, /*w_trans=*/false,
-                                                             /*x_maxptr=*/nullptr, /*w_maxptr=*/nullptr,
-                                                             /*y_maxptr=*/nullptr)));
+                                                            /*x_trans=*/false, /*w_trans=*/false,
+                                                            /*x_maxptr=*/nullptr, /*w_maxptr=*/nullptr,
+                                                            /*y_maxptr=*/nullptr)));
   }
 
   ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_y, dev_fy, m * n)));
@@ -521,9 +657,9 @@ TEST_F(KunlunGemmKernelTest, FcFusionBf16WTrans) {
   {
     XpuTimer timer("XpuFcFusion<bf16> w_trans", stream);
     ASSERT_EQ(0, (XpuFcFusion<bfloat16, bfloat16, bfloat16>(ctx, dev_x, dev_w, dev_y, m, n, k,
-                                                             /*x_trans=*/false, /*w_trans=*/true,
-                                                             /*x_maxptr=*/nullptr, /*w_maxptr=*/nullptr,
-                                                             /*y_maxptr=*/nullptr)));
+                                                            /*x_trans=*/false, /*w_trans=*/true,
+                                                            /*x_maxptr=*/nullptr, /*w_maxptr=*/nullptr,
+                                                            /*y_maxptr=*/nullptr)));
   }
 
   ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_y, dev_fy, m * n)));
@@ -542,6 +678,282 @@ TEST_F(KunlunGemmKernelTest, FcFusionBf16WTrans) {
   XPU_CHECK(xpu_free(dev_x));
   XPU_CHECK(xpu_free(dev_w));
   XPU_CHECK(xpu_free(dev_y));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// XpuBatchedMatMulInt8Mixed — mixed-dtype int8 batched matmul (absorb bmm path)
+//   C[M, B, N]<T_OUT> = dequant(quant(A[M, B, K]<T_IN>) × B_int8[B, N, K]^T)
+// The activation is quantized in T_IN, the GEMM accumulates/outputs in T_OUT.
+// Two instantiations exercise the fast-bf16 absorb bmm: w_uk_t (bf16→xbf16) and
+// w_uv (xbf16→bf16). xbfloat16 shares float16's e5m10 layout, so a float32
+// reference with the same relative tolerance as the bf16 int8 test applies.
+//
+// XpuCast has no xbfloat16_t instantiation; float↔xbf16 goes through the linked
+// xdnn::cus_cast<float,xbfloat16> / cus_cast<xbfloat16,float> instances.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+namespace {
+inline int CastToXbf16(xdnn::Context* ctx, const float* in, xbfloat16_t* out, int64_t len) {
+  return xdnn::cus_cast<float, xbfloat16>(ctx, in, reinterpret_cast<xbfloat16*>(out), len);
+}
+inline int CastFromXbf16(xdnn::Context* ctx, const xbfloat16_t* in, float* out, int64_t len) {
+  return xdnn::cus_cast<xbfloat16, float>(ctx, reinterpret_cast<const xbfloat16*>(in), out, len);
+}
+}  // namespace
+
+// ── XpuBatchedMatMulInt8Mixed<bfloat16, xbfloat16_t> (w_uk_t / decode q bmm) ──
+TEST_F(KunlunGemmKernelTest, BatchedMatMulInt8MixedBf16ToXbf16) {
+  constexpr int64_t m = 4, n = 8, k = 64, batch = 2;
+  std::mt19937 rng(2024);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> host_a(m * batch * k);
+  for (auto& v : host_a) v = dist(rng);
+
+  std::vector<float> host_b_float(batch * n * k);
+  for (auto& v : host_b_float) v = dist(rng);
+
+  std::vector<int8_t> host_b(batch * n * k);
+  std::vector<float> host_b_scales(batch * n);
+  for (int b = 0; b < batch; ++b) {
+    for (int j = 0; j < n; ++j) {
+      float max_abs = 0.0f;
+      for (int kk = 0; kk < k; ++kk) max_abs = std::max(max_abs, std::fabs(host_b_float[b * n * k + j * k + kk]));
+      if (max_abs < 1e-8f) max_abs = 1e-8f;
+      host_b_scales[b * n + j] = max_abs;
+      for (int kk = 0; kk < k; ++kk) {
+        int q = static_cast<int>(std::round(host_b_float[b * n * k + j * k + kk] / max_abs * 127.0f));
+        q = std::max(-127, std::min(127, q));
+        host_b[b * n * k + j * k + kk] = static_cast<int8_t>(q);
+      }
+    }
+  }
+
+  std::vector<float> ref(m * batch * n, 0.0f);
+  for (int i = 0; i < m; ++i)
+    for (int b = 0; b < batch; ++b)
+      for (int j = 0; j < n; ++j) {
+        float acc = 0.0f;
+        for (int kk = 0; kk < k; ++kk) acc += host_a[i * batch * k + b * k + kk] * host_b_float[b * n * k + j * k + kk];
+        ref[i * batch * n + b * n + j] = acc;
+      }
+
+  float *dev_fa, *dev_fc;
+  bfloat16* dev_a;     // T_IN = bf16
+  xbfloat16_t* dev_c;  // T_OUT = xbf16
+  int8_t* dev_b;
+  float* dev_b_scales;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fa), m * batch * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fc), m * batch * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_a), m * batch * k * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_c), m * batch * n * sizeof(xbfloat16_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b), batch * n * k * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b_scales), batch * n * sizeof(float), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fa, host_a.data(), m * batch * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fa, dev_a, m * batch * k)));
+  XPU_CHECK(xpu_memcpy(dev_b, host_b.data(), batch * n * k * sizeof(int8_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_b_scales, host_b_scales.data(), batch * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuBatchedMatMulInt8Mixed<bf16->xbf16>", stream);
+    ASSERT_EQ(
+        0, (XpuBatchedMatMulInt8Mixed<bfloat16, xbfloat16_t>(ctx, dev_a, dev_b, dev_b_scales, dev_c, m, n, k, batch)));
+  }
+
+  ASSERT_EQ(0, CastFromXbf16(ctx, dev_c, dev_fc, m * batch * n));
+  std::vector<float> host_c(m * batch * n);
+  XPU_CHECK(xpu_memcpy(host_c.data(), dev_fc, m * batch * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (int i = 0; i < m * batch * n; ++i) {
+    ASSERT_TRUE(std::isfinite(host_c[i])) << "NaN/Inf at [" << i << "]";
+    float abs_err = std::fabs(host_c[i] - ref[i]);
+    float scale = std::fabs(ref[i]) + 1.0f;
+    EXPECT_LT(abs_err / scale, 0.3f) << "mismatch at [" << i << "] got=" << host_c[i] << " ref=" << ref[i];
+  }
+
+  XPU_CHECK(xpu_free(dev_fa));
+  XPU_CHECK(xpu_free(dev_fc));
+  XPU_CHECK(xpu_free(dev_a));
+  XPU_CHECK(xpu_free(dev_c));
+  XPU_CHECK(xpu_free(dev_b));
+  XPU_CHECK(xpu_free(dev_b_scales));
+}
+
+// ── XpuBatchedMatMulInt8Mixed<xbfloat16_t, bfloat16> (w_uv bmm) ──────────────
+TEST_F(KunlunGemmKernelTest, BatchedMatMulInt8MixedXbf16ToBf16) {
+  constexpr int64_t m = 4, n = 8, k = 64, batch = 2;
+  std::mt19937 rng(2025);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  std::vector<float> host_a(m * batch * k);
+  for (auto& v : host_a) v = dist(rng);
+
+  std::vector<float> host_b_float(batch * n * k);
+  for (auto& v : host_b_float) v = dist(rng);
+
+  std::vector<int8_t> host_b(batch * n * k);
+  std::vector<float> host_b_scales(batch * n);
+  for (int b = 0; b < batch; ++b) {
+    for (int j = 0; j < n; ++j) {
+      float max_abs = 0.0f;
+      for (int kk = 0; kk < k; ++kk) max_abs = std::max(max_abs, std::fabs(host_b_float[b * n * k + j * k + kk]));
+      if (max_abs < 1e-8f) max_abs = 1e-8f;
+      host_b_scales[b * n + j] = max_abs;
+      for (int kk = 0; kk < k; ++kk) {
+        int q = static_cast<int>(std::round(host_b_float[b * n * k + j * k + kk] / max_abs * 127.0f));
+        q = std::max(-127, std::min(127, q));
+        host_b[b * n * k + j * k + kk] = static_cast<int8_t>(q);
+      }
+    }
+  }
+
+  std::vector<float> ref(m * batch * n, 0.0f);
+  for (int i = 0; i < m; ++i)
+    for (int b = 0; b < batch; ++b)
+      for (int j = 0; j < n; ++j) {
+        float acc = 0.0f;
+        for (int kk = 0; kk < k; ++kk) acc += host_a[i * batch * k + b * k + kk] * host_b_float[b * n * k + j * k + kk];
+        ref[i * batch * n + b * n + j] = acc;
+      }
+
+  float *dev_fa, *dev_fc;
+  xbfloat16_t* dev_a;  // T_IN = xbf16
+  bfloat16* dev_c;     // T_OUT = bf16
+  int8_t* dev_b;
+  float* dev_b_scales;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fa), m * batch * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fc), m * batch * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_a), m * batch * k * sizeof(xbfloat16_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_c), m * batch * n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b), batch * n * k * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b_scales), batch * n * sizeof(float), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fa, host_a.data(), m * batch * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, CastToXbf16(ctx, dev_fa, dev_a, m * batch * k));
+  XPU_CHECK(xpu_memcpy(dev_b, host_b.data(), batch * n * k * sizeof(int8_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_b_scales, host_b_scales.data(), batch * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuBatchedMatMulInt8Mixed<xbf16->bf16>", stream);
+    ASSERT_EQ(
+        0, (XpuBatchedMatMulInt8Mixed<xbfloat16_t, bfloat16>(ctx, dev_a, dev_b, dev_b_scales, dev_c, m, n, k, batch)));
+  }
+
+  ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_c, dev_fc, m * batch * n)));
+  std::vector<float> host_c(m * batch * n);
+  XPU_CHECK(xpu_memcpy(host_c.data(), dev_fc, m * batch * n * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  for (int i = 0; i < m * batch * n; ++i) {
+    ASSERT_TRUE(std::isfinite(host_c[i])) << "NaN/Inf at [" << i << "]";
+    float abs_err = std::fabs(host_c[i] - ref[i]);
+    float scale = std::fabs(ref[i]) + 1.0f;
+    EXPECT_LT(abs_err / scale, 0.3f) << "mismatch at [" << i << "] got=" << host_c[i] << " ref=" << ref[i];
+  }
+
+  XPU_CHECK(xpu_free(dev_fa));
+  XPU_CHECK(xpu_free(dev_fc));
+  XPU_CHECK(xpu_free(dev_a));
+  XPU_CHECK(xpu_free(dev_c));
+  XPU_CHECK(xpu_free(dev_b));
+  XPU_CHECK(xpu_free(dev_b_scales));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// XpuBatchedMatMulInt8Mixed<bfloat16, xbfloat16_t> with in_stride/out_stride.
+//
+// Models the MLA fast-bf16 absorb/decode-q bmm with a reserved qk_rope tail:
+//   A is [M, B, K+D] (bf16), C is [M, B, N+D] (xbf16).
+// Mixed path (T_IN != T_OUT) does NOT copy2d the reserved tail — the caller
+// (RoPE v2) fills C[..., N:N+D] separately. So this test asserts ONLY the valid
+// [0,N) region against the fp32 reference and does NOT check the reserved region.
+// ═══════════════════════════════════════════════════════════════════════════════
+TEST_F(KunlunGemmKernelTest, BatchedMatMulInt8MixedBf16ToXbf16Strided) {
+  // MLA-flavored dims: K=qk_nope, N=kv_lora_rank, D=qk_rope.
+  constexpr int64_t m = 4, n = 128, k = 128, batch = 2, d = 64;
+  constexpr int64_t a_ldn = k + d;  // in_stride
+  constexpr int64_t c_ldn = n + d;  // out_stride
+  std::mt19937 rng(2026);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // A physically [M, B, K+D]; only [0,K) participates in the matmul.
+  std::vector<float> host_a(m * batch * a_ldn);
+  for (auto& v : host_a) v = dist(rng);
+
+  std::vector<float> host_b_float(batch * n * k);
+  for (auto& v : host_b_float) v = dist(rng);
+  std::vector<int8_t> host_b(batch * n * k);
+  std::vector<float> host_b_scales(batch * n);
+  for (int b = 0; b < batch; ++b) {
+    for (int j = 0; j < n; ++j) {
+      float max_abs = 0.0f;
+      for (int kk = 0; kk < k; ++kk) max_abs = std::max(max_abs, std::fabs(host_b_float[b * n * k + j * k + kk]));
+      if (max_abs < 1e-8f) max_abs = 1e-8f;
+      host_b_scales[b * n + j] = max_abs;
+      for (int kk = 0; kk < k; ++kk) {
+        int q = static_cast<int>(std::round(host_b_float[b * n * k + j * k + kk] / max_abs * 127.0f));
+        q = std::max(-127, std::min(127, q));
+        host_b[b * n * k + j * k + kk] = static_cast<int8_t>(q);
+      }
+    }
+  }
+
+  // CPU reference (valid region only), reading A's valid [0,K) columns (stride a_ldn).
+  std::vector<float> ref(m * batch * n, 0.0f);
+  for (int i = 0; i < m; ++i)
+    for (int b = 0; b < batch; ++b)
+      for (int j = 0; j < n; ++j) {
+        float acc = 0.0f;
+        for (int kk = 0; kk < k; ++kk)
+          acc += host_a[(i * batch + b) * a_ldn + kk] * host_b_float[b * n * k + j * k + kk];
+        ref[i * batch * n + b * n + j] = acc;
+      }
+
+  float *dev_fa, *dev_fc;
+  bfloat16* dev_a;     // T_IN = bf16
+  xbfloat16_t* dev_c;  // T_OUT = xbf16
+  int8_t* dev_b;
+  float* dev_b_scales;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fa), m * batch * a_ldn * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fc), m * batch * c_ldn * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_a), m * batch * a_ldn * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_c), m * batch * c_ldn * sizeof(xbfloat16_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b), batch * n * k * sizeof(int8_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_b_scales), batch * n * sizeof(float), XPU_MEM_MAIN));
+
+  XPU_CHECK(xpu_memcpy(dev_fa, host_a.data(), m * batch * a_ldn * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fa, dev_a, m * batch * a_ldn)));
+  XPU_CHECK(xpu_memcpy(dev_b, host_b.data(), batch * n * k * sizeof(int8_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_b_scales, host_b_scales.data(), batch * n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuBatchedMatMulInt8Mixed<bf16->xbf16> strided", stream);
+    ASSERT_EQ(0, (XpuBatchedMatMulInt8Mixed<bfloat16, xbfloat16_t>(ctx, dev_a, dev_b, dev_b_scales, dev_c, m, n, k,
+                                                                   batch, /*in_stride=*/a_ldn, /*out_stride=*/c_ldn)));
+  }
+
+  ASSERT_EQ(0, CastFromXbf16(ctx, dev_c, dev_fc, m * batch * c_ldn));
+  std::vector<float> host_c(m * batch * c_ldn);
+  XPU_CHECK(xpu_memcpy(host_c.data(), dev_fc, m * batch * c_ldn * sizeof(float), XPU_DEVICE_TO_HOST));
+
+  // Valid region [0,N) only (mixed path leaves the reserved tail to the caller).
+  for (int i = 0; i < m; ++i)
+    for (int b = 0; b < batch; ++b)
+      for (int j = 0; j < n; ++j) {
+        float got = host_c[(i * batch + b) * c_ldn + j];
+        float r = ref[i * batch * n + b * n + j];
+        ASSERT_TRUE(std::isfinite(got)) << "NaN/Inf at i=" << i << " b=" << b << " j=" << j;
+        float abs_err = std::fabs(got - r);
+        float scale = std::fabs(r) + 1.0f;
+        EXPECT_LT(abs_err / scale, 0.3f) << "valid mismatch at i=" << i << " b=" << b << " j=" << j;
+      }
+
+  XPU_CHECK(xpu_free(dev_fa));
+  XPU_CHECK(xpu_free(dev_fc));
+  XPU_CHECK(xpu_free(dev_a));
+  XPU_CHECK(xpu_free(dev_c));
+  XPU_CHECK(xpu_free(dev_b));
+  XPU_CHECK(xpu_free(dev_b_scales));
 }
 
 #endif  // ENABLE_KUNLUN

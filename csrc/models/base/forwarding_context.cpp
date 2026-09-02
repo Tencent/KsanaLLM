@@ -426,9 +426,8 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
       std::max(model_input->multi_token_request_max_tokens, model_input->single_token_request_max_tokens),
       model_input->context_kv_cache_block_num + model_input->decode_kv_cache_block_num};
 #elif defined(ENABLE_KUNLUN)
-  // Kunlun reuses the CUDA 13D forward_shape layout (above) and appends one Kunlun-specific
-  // slot [13] for dp_max_prefix_per_req (used by FlashMlaAttentionLayer as cross-attention
-  // max_seq_kv). This avoids maintaining a separate Kunlun layout and lets each Kunlun layer
+  // Kunlun reuses the CUDA 13D forward_shape layout (above) and appends Kunlun-specific
+  // slots at the tail. This avoids maintaining a separate Kunlun layout and lets each Kunlun layer
   // read the same DP-group-scoped slots as its CUDA counterpart:
   //   Kunlun consumers:
   //     PagedAttentionLayer (standard MHA decode): shape[9] = dp_single_token_request_num
@@ -438,8 +437,11 @@ void ForwardingContext::UpdateBeforeForward(std::vector<ForwardRequest>& forward
   //       shape[11] = dp_total_prefix_len             (total prefix tokens)
   //       shape[13] = dp_max_prefix_per_req           (cross-attn max_seq_kv, Kunlun-specific)
   //     flash_mla_attention.cpp: shape[11] = dp_total_prefix_len
-  //   PagedMlaAttentionLayer does not read forward_shape.
+  //     PagedMlaAttentionLayer: shape[14] = max_context_len (max seq_len across batch,
+  //       pre-computed in ModelInput::PrepareATBKVCache so the layer avoids a per-forward host loop).
   attn_ctx_.forward_shape.shape.push_back(model_input->dp_max_prefix_per_req);
+  // max_context_len is pre-computed in PrepareATBKVCache; stash it at shape[14] for the layer.
+  attn_ctx_.forward_shape.shape.push_back(static_cast<size_t>(model_input->max_context_len));
 #endif
   // Pass the `use_cache` flag to `flag_tensor_`.
   attn_ctx_.flag_tensor.template GetPtr<bool>()[0] = model_input->use_cache;

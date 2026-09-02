@@ -138,39 +138,26 @@ Status FlashMlaAttention::Forward(const std::shared_ptr<ModelInput>& model_input
   } else {
     // When prefix cache hits, the following proj must be applied after fetching the prefix from kv cache
 #ifdef ENABLE_KUNLUN
-    const size_t dp_total_prefix_tokens = attn_ctx.forward_shape.shape[11];
-    // Kunlun: always execute kv_b_proj_combined for new tokens here.
+    // Kunlun: always execute kv_b_proj_combined for new tokens here (regardless of prefix hit).
     // Prefix tokens' kv_b_proj will be done inside the layer after gather_cache.
     //
-    // Buffer placement depends on whether prefix cache is active:
-    //   - With prefix: kv_b_proj output → k_buffer (hidden_buffer_1)
-    //     Step1 reads kv from hidden_buffer_1, writes new k to hidden_buffer_0 (output),
-    //     o_new/o_prefix to hidden_buffer_1, final merge output to hidden_buffer_0.
-    //   - Without prefix: kv_b_proj output → output_tensors (hidden_buffer_0)
-    //     Step1 reads kv from hidden_buffer_0, writes new k to hidden_buffer_1 (k_buffer),
-    //     attention output directly to hidden_buffer_0 (output).
-    //     Constraint: kv input (hidden_buffer_0) ≠ k/v output (hidden_buffer_1/v_buffer) ✓
-    //                 k/v input (hidden_buffer_1/v_buffer) ≠ output (hidden_buffer_0) ✓
-    if (dp_total_prefix_tokens > 0) {
-      k_buffer[0].shape = {k_buffer[0].shape[0], kv_b_proj_output_dim_};
-      STATUS_CHECK_RETURN(kv_b_proj_combined_->Forward(kv_buffer_tensor, k_buffer));
-    } else {
-      output_tensors[0].shape = {output_tensors[0].shape[0], kv_b_proj_output_dim_};
-      STATUS_CHECK_RETURN(kv_b_proj_combined_->Forward(kv_buffer_tensor, output_tensors));
-    }
+    // Unified buffer placement (both prefix and no-prefix): kv_b_proj output → output_tensors
+    // (hidden_buffer_0). The layer's Step1 then reads kv from hidden_buffer_0 and writes new_k to
+    // hidden_buffer_1 (k_buffer) / new_v to reduce_buffer. Attention outputs (o_new/o_prefix) live
+    // in the layer_workspace, and the final merge output goes back to hidden_buffer_0. This removes
+    // the old prefix/no-prefix divergence and makes hidden_buffer_1 free for the xbf16 cast chain
+    // (q_xbf16) when enable_fast_xbfp16_attn_ is on. See flash_mla_attention_layer.cpp header.
+    output_tensors[0].shape = {output_tensors[0].shape[0], kv_b_proj_output_dim_};
+    STATUS_CHECK_RETURN(kv_b_proj_combined_->Forward(kv_buffer_tensor, output_tensors));
 #else
     const size_t dp_total_prefix_tokens = attn_ctx.forward_shape.shape[11];
-#endif
     if (dp_total_prefix_tokens == 0) {
-#ifdef ENABLE_KUNLUN
-      // Already handled above — no-op for Kunlun in this branch
-#else
       // The quantized result of kv_buffer is stored in the workspace_buffer shared across layers,
       // and immediately required by v_head_proj, so no layer operations can be inserted between them
       STATUS_CHECK_RETURN(kv_b_nope_proj_->Forward(kv_buffer_tensor, output_tensors));
       STATUS_CHECK_RETURN(v_head_proj_->Forward(kv_buffer_tensor, v_buffer));
-#endif
     }
+#endif
 
     FlashMlaAttentionInputs mla_inputs{
         .dp_input_offset = &model_input->dp_input_offset_uint64_tensor,

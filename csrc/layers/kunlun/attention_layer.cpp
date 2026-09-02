@@ -102,6 +102,10 @@ Status AttentionLayer::Init(const std::vector<std::any>& parameters, const Runti
   block_size_ = runtime_config.attn_backend_config.block_size;
   block_token_num_ = runtime_config.attn_backend_config.block_token_num;
 
+  // Fast bf16 (xbfloat16) MLA attention path switch, sourced from YAML
+  // (setting.global.enable_fast_xbfp16_attn). Consumed by the Kunlun MLA layers only.
+  enable_fast_xbfp16_attn_ = runtime_config.enable_fast_xbfp16_attn;
+
   // DeepSeek yarn rope: override rotary_dim to qk_rope_head_dim (matching NVIDIA's AttentionLayer behavior).
   // The cos_sin_cache buffer was allocated with this dimension in forwarding_context.cpp.
   if (rope_scaling_factor_config.type == "yarn" && rope_scaling_factor_config.use_deepseek_rope) {

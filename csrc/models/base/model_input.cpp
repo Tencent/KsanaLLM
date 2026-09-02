@@ -260,6 +260,10 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   const size_t max_slot_mapping_dim = std::max(max_token_num, max_batch_size * batch_config.max_decode_tokens_per_req);
   seq_len_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   context_len_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
+  // valid_batch: [0,1,...,batch_size-1] prefix sequence for xfa MLA paged attention kernel.
+  // Host + device mirrors, populated once per batch in PrepareATBKVCache.
+  valid_batch_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
+  valid_batch_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {static_cast<uint64_t>(max_batch_size)});
   layers_slot_mapping =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
              {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_slot_mapping_dim)});
@@ -785,6 +789,7 @@ void ModelInput::PrepareXDRopePos(const std::vector<ForwardRequest>& forward_req
 }
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+// NOTE(zhongzhicao): attention dp not supported
 void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward) {
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = forward_reqs.front().block_allocator_manager;
 
@@ -994,6 +999,19 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   // so each attention layer forward can avoid H2D copy and stream sync.
   MemcpyAsync(context_len_device.GetPtr<void>(), seq_len_host.GetPtr<void>(), batch_size * sizeof(int32_t),
               MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+
+  // Prepare valid_batch [0,1,...,batch_size-1] host + device once per batch.
+  // xfa::speculative_multi_latent_attention's VectorParam::to_xpu() would otherwise auto-alloc+copy
+  // on every layer forward; pre-uploading the device mirror eliminates that per-forward H2D.
+  int32_t* valid_batch_host_ptr = valid_batch_host.GetPtr<int32_t>();
+  for (size_t i = 0; i < batch_size; ++i) {
+    valid_batch_host_ptr[i] = static_cast<int32_t>(i);
+  }
+  valid_batch_host.shape = {batch_size};
+  valid_batch_device.shape = {batch_size};
+  MemcpyAsync(valid_batch_device.GetPtr<void>(), valid_batch_host.GetPtr<void>(), batch_size * sizeof(int32_t),
+              MEMCPY_HOST_TO_DEVICE, context_->device->GetH2DStream());
+
   if (!is_multi_token_forward && batch_size > 0) {
     graph_seq_len_buf.shape = {batch_size};
     MemcpyAsync(graph_seq_len_buf.GetPtr<void>(), seq_len_host.GetPtr<void>(), batch_size * sizeof(int32_t),
@@ -1165,6 +1183,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
   dp_single_token_request_max_tokens = 0;
   dp_max_forwarding_tokens = 0;  // used for blocked_prefill
   dp_max_prefix_per_req = 0;     // max prefix length among dp requests
+  max_context_len = 0;           // max context length across the batch (max of seq_len_host)
 
   std::vector<size_t> logits_idx_list(total_sampling_token_num_);
   size_t logits_idx_list_idx = 0;
@@ -1185,6 +1204,10 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     KLLM_LOG_DEBUG << "forwarding_tokens_num " << input_length << ", skip_token_num " << skip_token_num
                    << ", kv_cached_token_num " << req.kv_cached_token_num << ", prefix_cache_len "
                    << req.prefix_cache_len;
+
+    // Track max context length across the whole batch (mirrors seq_len_host max, computed once
+    // here so PagedMlaAttentionLayer skips its per-forward O(batch) host loop).
+    max_context_len = std::max(max_context_len, static_cast<int64_t>(input_length));
 
     input_ids_cpu.insert(input_ids_cpu.end(), forwarding_tokens.begin() + skip_token_num, forwarding_tokens.end());
     // build-ahead: 记录该 req 末位 token 在 flat input_ids 中的下标，供 Replace/WriteRing kernel 使用。

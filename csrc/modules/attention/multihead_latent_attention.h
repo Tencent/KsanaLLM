@@ -90,6 +90,11 @@ class MultiHeadLatentAttention {
   std::shared_ptr<KunlunRmsnormSplitColLayer> rmsnorm_split_col_layer_;
   Tensor q_a_layernorm_weight_;
   Tensor kv_a_layernorm_weight_;
+  // Fast-bf16 (xbfloat16) decode attention switch. When on, the decode absorb bmms run mixed-dtype
+  // (w_uk_t: bf16→xbf16, w_uv: xbf16→bf16), the w_uk_t bmm stride-writes q into a rope-reserved
+  // buffer (no q split), and paged MLA attention runs in xbf16. Upper layer guarantees this is only
+  // true when inter_data_type is bf16.
+  bool enable_fast_xbfp16_attn_ = false;
 #endif
 
   // Use dsa only if input_length > context_dsa_threshold_ for efficiency

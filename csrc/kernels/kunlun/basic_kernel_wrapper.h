@@ -4,6 +4,7 @@
 #pragma once
 
 #include <xpu/kernel/cluster3_type.h>
+#include <xpu/refactor/util/xtdk_xbf16.h>  // ::xbfloat16 (Kunlun "fast bf16" / InITTE 2-byte type)
 #include <xpu/runtime.h>
 #include <xpu/xdnn.h>
 
@@ -19,6 +20,18 @@
 // Both are 2 bytes with identical memory layout → reinterpret_cast is safe.
 using xdnn_fp16 = ::float16;
 using xdnn_bf16 = ::bfloat16;
+
+// xbfloat16 ("fast bf16" / InITTE): a Kunlun 2-byte type that shares bf16's
+// storage size but uses a different value encoding and compute path.
+// Unlike float16/bfloat16 — whose KsanaLLM storage types (int16_t / uint16_t)
+// differ from the xdnn structs and therefore need an XdnnType mapping — we use
+// the SDK struct ::xbfloat16 itself as the template selector. It is a DISTINCT
+// C++ type from ksana_llm::bfloat16 (which is uint16_t), so explicit template
+// instantiations keyed on it do not collide, and XdnnType's primary template
+// already maps it to itself (xdnn_t<xbfloat16_t> == ::xbfloat16) — no
+// specialization needed. Wrappers only pass pointers via reinterpret_cast, so
+// the struct's host float ctor / operator float() is never invoked on device.
+using xbfloat16_t = ::xbfloat16;
 
 template <typename T>
 struct XdnnType {

@@ -496,6 +496,13 @@ struct RuntimeConfig {
 
   bool enable_o_proj_out_of_dp = false;  // Whether to enable out-of-data-parallelism for o_proj in attention.
 
+  // Fast bf16 (xbfloat16 / "InITTE") MLA attention path switch. Configured via
+  // setting.global.enable_fast_xbfp16_attn in the YAML config. Backend-neutral bool: only the
+  // Kunlun MLA layers consume it (xbfloat16 is a Kunlun SDK type), so on other backends it is a
+  // harmless no-op. Fixed at model init; the KV cache storage dtype (bf16 vs xbf16) depends on it,
+  // so it must not change at runtime.
+  bool enable_fast_xbfp16_attn = false;
+
   // MOE topk score threshold, tokens with score below this threshold will be filtered
   float moe_topk_score_threshold = 0.0f;
 

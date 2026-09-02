@@ -29,9 +29,17 @@ Status Bmm::Forward(const Tensor& input, Tensor& output) {
   }
 
 #ifdef ENABLE_KUNLUN
-  // Kunlun: weight is stored as [B, N, K] (trans_b=true for xblas::fc_batch).
-  // Check: input[B] == weight[B] && input[K] == weight[K(dim2)]
-  if (input.shape[1] == weight_.shape[0] && input.shape[2] == weight_.shape[2]) {
+  // Kunlun: weight is stored as [B, N, K] (trans_b=true for xblas::fc_batch), and the
+  // activation may carry a reserved RoPE tail in its last dim (input.shape[2] = K + D_in
+  // for the fast-bf16 decode-q bmm), so the contraction dim is weight_.shape[2] and the
+  // activation's last dim is >= it. BatchedMatMulLayer derives the stride from the shapes.
+  // Check: input[B] == weight[B] && input[K] >= weight[K(dim2)]
+  if (input.shape[1] == weight_.shape[0] && input.shape[2] >= weight_.shape[2]) {
+    KLLM_LOG_DEBUG << fmt::format(
+        "Bmm::Forward kunlun: input shape={} dtype={}, weight shape={} dtype={}, output shape={} dtype={}",
+        Vector2Str(std::vector<size_t>(input.shape)), input.dtype,
+        Vector2Str(std::vector<size_t>(weight_.shape)), weight_.dtype,
+        Vector2Str(std::vector<size_t>(output.shape)), output.dtype);
     return bmm_layer_->Forward(&input, &weight_, &output);
   }
 #endif
