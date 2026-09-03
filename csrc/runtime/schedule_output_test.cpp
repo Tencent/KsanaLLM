@@ -270,6 +270,108 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   EXPECT_FALSE(patch->is_last_prefill_step);
 }
 
+// DeepSeek-V4 SWA + c128/c4/c4-indexer transfer targets round-trip through the
+// full InferRequest (engine) → ExecutorInferRequest (executor) serialization.
+// Covers SerializeInferRequests (schedule_output.cpp:434-443) and
+// DeserializeInferRequests (schedule_output.cpp:602-611), including the
+// multi-target loop and the disabled-compressor-slot (id=-1) case.
+TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto full_req = BuildInferRequest(request, 3001, /*patch_transfer=*/false);
+
+  // rank 0: full transfer (SWA + c128 + c4 + c4-indexer all enabled).
+  pd_v2::DecodeTargetLite t0;
+  t0.decode_attn_tp_rank_in_group = 0;
+  t0.kv_pool_base_va = 0xABCD0000ull;
+  t0.kv_block_ids = {10, 11, 12};
+  t0.swa_kv_pool_base_va = 0x11110000ull;
+  t0.swa_kv_block_ids = {20, 21};
+  t0.swa_cached_block_count = 1;
+  t0.c128_state_base_va = 0x22220000ull;
+  t0.decode_compressor_slot_id = 5;
+  t0.c128_slot_stride_bytes = 256;
+  t0.c4_state_base_va = 0x33330000ull;
+  t0.c4_slot_stride_bytes = 128;
+  t0.c4_indexer_state_base_va = 0x44440000ull;
+  t0.c4_indexer_slot_stride_bytes = 64;
+
+  // rank 1: compressor-slot transfer disabled (id=-1), SWA only.
+  pd_v2::DecodeTargetLite t1;
+  t1.decode_attn_tp_rank_in_group = 1;
+  t1.kv_pool_base_va = 0xDCBA0000ull;
+  t1.kv_block_ids = {30};
+  t1.swa_kv_pool_base_va = 0x55550000ull;
+  t1.swa_kv_block_ids = {40, 41, 42};
+  t1.swa_cached_block_count = 0;
+  t1.c128_state_base_va = 0x66660000ull;
+  t1.decode_compressor_slot_id = -1;
+  t1.c128_slot_stride_bytes = 0;
+  t1.c4_state_base_va = 0x77770000ull;
+  t1.c4_slot_stride_bytes = 32;
+  t1.c4_indexer_state_base_va = 0x88880000ull;
+  t1.c4_indexer_slot_stride_bytes = 16;
+
+  full_req->pd_v2.decode_targets = {t0, t1};
+  full_req->pd_v2.decode_engine_inference_addr = "dec-engine:12345";
+  full_req->pd_v2.decode_attn_dp_group_id = 7;
+
+  ScheduleOutput src = BuildScheduleOutput();
+  src.running_reqs = {full_req};
+
+  size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
+  std::vector<uint8_t> buffer(bytes);
+  size_t serialized_bytes = 0;
+  Status status = ScheduleOutputParser::SerializeScheduleOutput(&src, buffer.data(), &serialized_bytes);
+  EXPECT_TRUE(status.OK());
+
+  ScheduleOutput dst;
+  status = ScheduleOutputParser::DeserializeScheduleOutput(buffer.data(), &dst);
+  EXPECT_TRUE(status.OK());
+
+  ASSERT_EQ(dst.executor_running_reqs.size(), 1u);
+  const auto& exec_req = dst.executor_running_reqs[0];
+
+  ASSERT_EQ(exec_req->pd_v2_decode_targets.size(), 2u);
+  const auto& dt0 = exec_req->pd_v2_decode_targets[0];
+  EXPECT_EQ(dt0.decode_attn_tp_rank_in_group, 0u);
+  EXPECT_EQ(dt0.kv_pool_base_va, 0xABCD0000ull);
+  EXPECT_EQ(dt0.kv_block_ids, (std::vector<int>{10, 11, 12}));
+  EXPECT_EQ(dt0.swa_kv_pool_base_va, 0x11110000ull);
+  EXPECT_EQ(dt0.swa_kv_block_ids, (std::vector<int>{20, 21}));
+  EXPECT_EQ(dt0.swa_cached_block_count, 1u);
+  EXPECT_EQ(dt0.c128_state_base_va, 0x22220000ull);
+  EXPECT_EQ(dt0.decode_compressor_slot_id, 5);
+  EXPECT_EQ(dt0.c128_slot_stride_bytes, 256ull);
+  EXPECT_EQ(dt0.c4_state_base_va, 0x33330000ull);
+  EXPECT_EQ(dt0.c4_slot_stride_bytes, 128ull);
+  EXPECT_EQ(dt0.c4_indexer_state_base_va, 0x44440000ull);
+  EXPECT_EQ(dt0.c4_indexer_slot_stride_bytes, 64ull);
+
+  const auto& dt1 = exec_req->pd_v2_decode_targets[1];
+  EXPECT_EQ(dt1.decode_attn_tp_rank_in_group, 1u);
+  EXPECT_EQ(dt1.kv_pool_base_va, 0xDCBA0000ull);
+  EXPECT_EQ(dt1.kv_block_ids, (std::vector<int>{30}));
+  EXPECT_EQ(dt1.swa_kv_pool_base_va, 0x55550000ull);
+  EXPECT_EQ(dt1.swa_kv_block_ids, (std::vector<int>{40, 41, 42}));
+  EXPECT_EQ(dt1.swa_cached_block_count, 0u);
+  EXPECT_EQ(dt1.c128_state_base_va, 0x66660000ull);
+  EXPECT_EQ(dt1.decode_compressor_slot_id, -1);
+  EXPECT_EQ(dt1.c128_slot_stride_bytes, 0ull);
+  EXPECT_EQ(dt1.c4_state_base_va, 0x77770000ull);
+  EXPECT_EQ(dt1.c4_slot_stride_bytes, 32ull);
+  EXPECT_EQ(dt1.c4_indexer_state_base_va, 0x88880000ull);
+  EXPECT_EQ(dt1.c4_indexer_slot_stride_bytes, 16ull);
+
+  EXPECT_EQ(exec_req->pd_v2_decode_engine_inference_addr, "dec-engine:12345");
+  EXPECT_EQ(exec_req->pd_v2_decode_attn_dp_group_id, 7u);
+}
+
 // =============================================================================
 // build-ahead 相关：IsLaunchable(max_depth) / LaunchScheduleOutput placeholder / 序列化快照
 // =============================================================================

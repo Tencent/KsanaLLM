@@ -18,9 +18,11 @@
 #include <vector>
 
 #include "batch_scheduler/event_driven_scheduler/schedule_context.h"
+#include "configure/environment.h"
 #include "runtime/infer_request.h"
 #include "utils/request.h"
 #include "utils/ret_code.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 namespace pd_v2 {
@@ -36,16 +38,24 @@ class MockDecodeConnector : public PdV2ConnectorInterface {
   PdRequestCompleteCb captured_cb = nullptr;
   void* captured_ctx = nullptr;
   uint64_t last_req_id = 0;
+  // Last SubmitPrefillRequest arguments the hook handed over.
+  PdV2SwaC128Submit last_swa_c128;
+  uint32_t last_cached_block_count = 0;
+  uint32_t last_decode_prefix_cache_offset = 0;
 
   bool CanAccept(uint64_t, uint32_t) override { return route_result.has_value(); }
   std::optional<RouteArm> RouteRequest(uint64_t, const LocalArmContext&) override { return route_result; }
   Status SubmitPrefillRequest(uint64_t req_id, const std::vector<int>&, const std::vector<int>&,
-                              const SamplingConfigWire&, uint32_t, uint32_t, uint32_t, PdRequestCompleteCb on_complete,
-                              void* ctx) override {
+                              const SamplingConfigWire&, uint32_t, uint32_t cached_block_count,
+                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete, void* ctx,
+                              const PdV2SwaC128Submit& swa_c128) override {
     ++submit_calls;
     captured_cb = on_complete;
     captured_ctx = ctx;
     last_req_id = req_id;
+    last_swa_c128 = swa_c128;
+    last_cached_block_count = cached_block_count;
+    last_decode_prefix_cache_offset = decode_prefix_cache_offset;
     return submit_ok ? Status() : Status(RET_RUNTIME_FAILED, "mock submit fail");
   }
   Status Release(uint64_t) override {
@@ -466,6 +476,86 @@ TEST(PdV2DecodeHookTest, SubmitRegistersReleaseOnDestroy) {
   // Dropping the InferRequest fires the AddOnDestroy hook -> connector->Release.
   req.reset();
   EXPECT_EQ(conn->release_calls, 1);
+}
+
+// ---- SWA / compressor-state (DSV4-attn) submit payload ----
+
+namespace {
+
+// RAII: inject use_dsv4_attn=true into the Environment singleton and restore
+// the previous config on scope exit (other tests in this binary read it).
+class ScopedDsv4AttnConfig {
+ public:
+  explicit ScopedDsv4AttnConfig(bool use_dsv4_attn) {
+    auto env = Singleton<Environment>::GetInstance();
+    env->GetModelConfig(prev_);  // may fail if never initialized; prev_ stays default
+    ModelConfig mc = prev_;
+    mc.use_dsv4_attn = use_dsv4_attn;
+    env->SetModelConfig(mc);
+  }
+  ~ScopedDsv4AttnConfig() { Singleton<Environment>::GetInstance()->SetModelConfig(prev_); }
+
+ private:
+  ModelConfig prev_;
+};
+
+}  // namespace
+
+// A request with SWA blocks on a non-DSV4-attn model: the swa_c128 payload
+// still carries the SWA block ids (the hook does not gate on model type),
+// and the prefix hints flow through unchanged.
+TEST(PdV2DecodeHookTest, SubmitCarriesSwaBlocksNonDsv4) {
+  ScopedDsv4AttnConfig dsv4(/*use_dsv4_attn=*/false);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(70, 50);
+  req->swa_kv_cache_blocks = {5, 6};
+  req->swa_kv_cache_block_idx_offsets = {0, 1};
+  req->prefix_cache_len = 16;  // 1 block of 16 -> cached_block_count=1, swa_cached=1
+  auto result = hook.Process({req}, ctx);
+  ASSERT_EQ(conn->submit_calls, 1);
+  EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{5, 6}));
+  EXPECT_EQ(conn->last_swa_c128.swa_cached_block_count, 1u);
+  EXPECT_EQ(conn->last_cached_block_count, 1u);
+  EXPECT_EQ(conn->last_decode_prefix_cache_offset, 16u);
+}
+
+// DSV4-attn model: prefix-cache reuse is force-disabled — the hook zeroes
+// decode_prefix_cache_offset / cached_block_count (and therefore
+// swa_cached_block_count) so peer Prefill transfers everything from block 0.
+TEST(PdV2DecodeHookTest, SubmitDsv4ForcesFullTransferPrefixZero) {
+  ScopedDsv4AttnConfig dsv4(/*use_dsv4_attn=*/true);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(71, 50);
+  req->swa_kv_cache_blocks = {7, 8, 9};
+  req->swa_kv_cache_block_idx_offsets = {0, 1, 2};
+  req->prefix_cache_len = 16;  // would be 1 cached block without the override
+  auto result = hook.Process({req}, ctx);
+  ASSERT_EQ(conn->submit_calls, 1);
+  // SWA block ids still carried in full...
+  EXPECT_EQ(conn->last_swa_c128.swa_kv_block_ids, (std::vector<int>{7, 8, 9}));
+  // ...but every prefix/skip hint is forced to zero (full transfer).
+  EXPECT_EQ(conn->last_swa_c128.swa_cached_block_count, 0u);
+  EXPECT_EQ(conn->last_cached_block_count, 0u);
+  EXPECT_EQ(conn->last_decode_prefix_cache_offset, 0u);
+}
+
+// Non-DSV4 model with no SWA blocks: the swa_c128 payload is empty and the
+// connector treats the request as a plain FA-only transfer.
+TEST(PdV2DecodeHookTest, SubmitNonDsv4NoSwaLeavesPayloadEmpty) {
+  ScopedDsv4AttnConfig dsv4(/*use_dsv4_attn=*/false);
+  auto conn = MakeConnector();
+  auto hook = MakeHook(conn);
+  ScheduleContext ctx;
+  auto req = MakeReq(72, 50);
+  hook.Process({req}, ctx);
+  ASSERT_EQ(conn->submit_calls, 1);
+  EXPECT_TRUE(conn->last_swa_c128.swa_kv_block_ids.empty());
+  EXPECT_EQ(conn->last_swa_c128.swa_cached_block_count, 0u);
+  EXPECT_EQ(conn->last_swa_c128.decode_compressor_slot_ids.empty(), true);
 }
 
 }  // namespace pd_v2

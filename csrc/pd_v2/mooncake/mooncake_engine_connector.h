@@ -82,6 +82,20 @@ class MooncakeEngineConnector : public PdV2ConnectorInterface {
                         size_t /*num_layers*/) override;
   Status GetKvBufferVa(int rank, uint64_t* out_kv_pool_base_va, uint64_t* out_total_bytes) override;
 
+  // DeepSeek-V4: engine-side lookups of the executor's SWA pool base VA and
+  // c128_state pool base VA + slot stride (IPC + per-rank cache). Mirror
+  // GetKvBufferVa but tag the query with the pool type.
+  Status GetSwaBufferVa(int rank, uint64_t* out_swa_pool_base_va, uint64_t* out_total_bytes) override;
+  Status GetC128StateBufferVa(int rank, uint64_t* out_base_va, uint64_t* out_slot_stride_bytes) override;
+  Status GetC4StateBufferVa(int rank, uint64_t* out_base_va, uint64_t* out_slot_stride_bytes) override;
+  Status GetC4IndexerStateBufferVa(int rank, uint64_t* out_base_va, uint64_t* out_slot_stride_bytes) override;
+
+  // DeepSeek-V4 M1: reserve/release the Decode-side compressor slot for a
+  // request via IPC to executor[rank]. Reserve returns the executor-local slot
+  // id so BuildPrefillRequest can tell peer Prefill where to write c128_state.
+  Status ReserveCompressorSlot(int rank, uint64_t req_id, int* out_decode_slot_id) override;
+  Status ReleaseCompressorSlot(int rank, uint64_t req_id) override;
+
   // ===== Decode side =====
 
   bool CanAccept(uint64_t req_id, uint32_t input_token_count) override;
@@ -94,7 +108,8 @@ class MooncakeEngineConnector : public PdV2ConnectorInterface {
   Status SubmitPrefillRequest(uint64_t req_id, const std::vector<int>& input_tokens,
                               const std::vector<int>& kv_pool_block_ids, const SamplingConfigWire& sampling_config,
                               uint32_t attn_dp_group_id, uint32_t cached_block_count,
-                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete, void* ctx) override;
+                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete, void* ctx,
+                              const PdV2SwaC128Submit& swa_c128) override;
   Status Release(uint64_t req_id) override;
 
   // Health: whether at least one Prefill peer is currently healthy. False
@@ -166,7 +181,8 @@ class MooncakeEngineConnector : public PdV2ConnectorInterface {
   // attn-TP rank's KV buffer VA. Acquires/releases nothing; returns
   // non-OK (the GetKvBufferVa error) if any rank lookup fails.
   Status BuildPrefillRequest(uint64_t req_id, const SamplingConfigWire& sampling_config, uint32_t attn_dp_group_id,
-                             uint32_t cached_block_count, uint32_t decode_prefix_cache_offset, PrefillRequest* req);
+                             uint32_t cached_block_count, uint32_t decode_prefix_cache_offset,
+                             const PdV2SwaC128Submit& swa_c128, PrefillRequest* req);
 
   // Reserve a stage slot range on the peer's read-side PeerCredits ring sized
   // for stage_bytes and compute the absolute remote target_offset for
@@ -236,6 +252,9 @@ class MooncakeEngineConnector : public PdV2ConnectorInterface {
     uint32_t attn_dp_group_id = 0;
     uint32_t cached_block_count = 0;
     uint32_t decode_prefix_cache_offset = 0;
+    // DeepSeek-V4 SWA + c128_state 传输目标（M1）。ProcessSubmit/BuildPrefillRequest
+    // 据此把 SWA block_ids + 各 rank 的 c128 decode_slot_id 打进 wire。空 = 无 SWA/c128。
+    PdV2SwaC128Submit swa_c128;
   };
 
   // Worker loop: pops PendingSubmit tasks and runs ProcessSubmit. Started
@@ -291,14 +310,27 @@ class MooncakeEngineConnector : public PdV2ConnectorInterface {
   // (returns SegmentID) → server_name for SendNotification.
   std::unordered_map<uint64_t, std::string> peer_server_name_by_seg_;
 
-  // Engine-side cache: rank → (kv_pool_base_va, total_bytes).
-  // Populated lazily by GetKvBufferVa via IpcFuncWrapper RPC.
+  // Engine-side cache entry for one rank's pool descriptor.
+  //   Block-addressed pools (main KV / SWA): kv_pool_base_va + total_bytes.
+  //   Slot-addressed pools (c128 / c4 / c4-indexer state): kv_pool_base_va +
+  //   slot_stride_bytes. Each pool kind uses its own field; the unused one
+  //   stays 0 so the two semantics never get conflated.
   struct KvVaCacheEntry {
     uint64_t kv_pool_base_va = 0;
-    uint64_t total_bytes = 0;
+    uint64_t total_bytes = 0;        // block-addressed pools: whole-pool bytes
+    uint64_t slot_stride_bytes = 0;  // slot-addressed pools: per-slot stride
   };
   mutable std::mutex kv_va_cache_mu_;
+  // Main KV pool cache: rank → (kv_pool_base_va, total_bytes).
   std::unordered_map<int, KvVaCacheEntry> rank_kv_va_cache_;
+  // SWA pool cache: rank → (swa_pool_base_va, total_bytes).
+  std::unordered_map<int, KvVaCacheEntry> rank_swa_va_cache_;
+  // c128_state pool cache: rank → (base_va, slot_stride_bytes).
+  std::unordered_map<int, KvVaCacheEntry> rank_c128_va_cache_;
+  // c4_state pool cache: rank → (base_va, slot_stride_bytes).
+  std::unordered_map<int, KvVaCacheEntry> rank_c4_va_cache_;
+  // c4_indexer_state pool cache: rank → (base_va, slot_stride_bytes).
+  std::unordered_map<int, KvVaCacheEntry> rank_c4_indexer_va_cache_;
 
   // Notify-dispatch thread.
   std::thread poller_;
@@ -355,6 +387,14 @@ class MooncakeEngineConnector : public PdV2ConnectorInterface {
   // Admission state for in-flight Decode-side requests.
   mutable std::mutex state_mu_;
   std::unordered_map<uint64_t, AdmissionState> in_flight_;
+
+  // DeepSeek-V4 M1: req_id → device_ids whose Decode-side compressor slot was
+  // reserved in BuildPrefillRequest. Released in Release(req_id) when the
+  // request fails / is cancelled before reaching the Decode executor decode
+  // step (where CompressorSlotResource normally frees it). Guarded by its own
+  // mutex (never nested under state_mu_).
+  mutable std::mutex c128_reserve_mu_;
+  std::unordered_map<uint64_t, std::vector<int>> reserved_c128_devices_;
 
   // LinUCB only: requests routed kLocal whose deferred LOCAL-arm reward has
   // not yet been applied, keyed by req_id. The reward is multiplicative:

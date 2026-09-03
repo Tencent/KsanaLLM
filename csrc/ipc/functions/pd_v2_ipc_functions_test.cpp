@@ -97,7 +97,7 @@ class FakePdV2Connector : public pd_v2::PdV2ConnectorInterface {
   bool CanAccept(uint64_t, uint32_t) override { return true; }
   Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&,
                               const pd_v2::SamplingConfigWire&, uint32_t, uint32_t, uint32_t,
-                              pd_v2::PdRequestCompleteCb, void*) override {
+                              pd_v2::PdRequestCompleteCb, void*, const pd_v2::PdV2SwaC128Submit&) override {
     return Status();
   }
   Status Release(uint64_t) override { return Status(); }
@@ -120,7 +120,10 @@ class FakePdV2Connector : public pd_v2::PdV2ConnectorInterface {
 
 class CreateBlockManagerSerdeTest : public ::testing::Test {
  protected:
-  void SetUp() override { buf_ = new uint8_t[64 * 1024]; std::memset(buf_, 0, 64 * 1024); }
+  void SetUp() override {
+    buf_ = new uint8_t[64 * 1024];
+    std::memset(buf_, 0, 64 * 1024);
+  }
   void TearDown() override { delete[] buf_; }
   uint8_t* buf_;
 };
@@ -332,7 +335,41 @@ TEST(GetKvPoolBaseVaSerdeTest, ResponseRoundTrip) {
   EXPECT_TRUE(restored.registered);
   EXPECT_EQ(restored.kv_pool_base_va, 0xdeadbeefu);
   EXPECT_EQ(restored.total_bytes, 4096u);
+  EXPECT_EQ(restored.block_size, 256u);
+  EXPECT_EQ(restored.num_blocks, 16u);
   EXPECT_EQ(restored.num_layers, 62u);
+}
+
+TEST(GetKvPoolBaseVaSerdeTest, RequestRoundTrip) {
+  uint8_t buf[1024];
+  std::memset(buf, 0, sizeof(buf));
+  GetKvPoolBaseVaRequest req;
+  req.pool_type = 4;  // kC4IndexerState
+
+  size_t bytes = 0;
+  ASSERT_TRUE(req.Serialize(buf, &bytes).OK());
+
+  GetKvPoolBaseVaRequest restored;
+  ASSERT_TRUE(restored.Deserialize(buf).OK());
+  EXPECT_EQ(restored.pool_type, 4u);
+}
+
+TEST(GetKvPoolBaseVaSerdeTest, RequestPoolTypeRoundTripsAllValues) {
+  // Each pd_v2 pool type must survive the wire format byte-for-byte.
+  for (uint32_t pool_type : {0u, 1u, 2u, 3u, 4u}) {
+    uint8_t buf[64];
+    std::memset(buf, 0, sizeof(buf));
+    GetKvPoolBaseVaRequest req;
+    req.pool_type = pool_type;
+
+    size_t bytes = 0;
+    ASSERT_TRUE(req.Serialize(buf, &bytes).OK());
+    ASSERT_GT(bytes, 0u) << "serialized size must account for pool_type";
+
+    GetKvPoolBaseVaRequest restored;
+    ASSERT_TRUE(restored.Deserialize(buf).OK());
+    EXPECT_EQ(restored.pool_type, pool_type);
+  }
 }
 
 TEST(GetKvPoolBaseVaCallableTest, NoQueryFnReturnsUnregistered) {
@@ -346,14 +383,15 @@ TEST(GetKvPoolBaseVaCallableTest, NoQueryFnReturnsUnregistered) {
 
 TEST(GetKvPoolBaseVaCallableTest, QueryFnPopulatesFields) {
   GetKvPoolBaseVaCallable callable;
-  callable.SetQueryFn([](uint64_t* base, uint64_t* total, uint64_t* bs, uint64_t* nb, uint64_t* nl) {
-    *base = 0x1000;
-    *total = 8192;
-    *bs = 512;
-    *nb = 16;
-    *nl = 60;
-    return true;
-  });
+  callable.SetQueryFn(
+      [](uint32_t /*pool_type*/, uint64_t* base, uint64_t* total, uint64_t* bs, uint64_t* nb, uint64_t* nl) {
+        *base = 0x1000;
+        *total = 8192;
+        *bs = 512;
+        *nb = 16;
+        *nl = 60;
+        return true;
+      });
   GetKvPoolBaseVaRequest req;
   GetKvPoolBaseVaResponse rsp;
   EXPECT_TRUE(callable.Call(&req, &rsp, nullptr).OK());

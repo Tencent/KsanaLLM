@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -41,6 +42,44 @@ struct LocalArmContext {
 enum class RouteArm : uint8_t {
   kRemotePeer = 0,  // forward to a Prefill peer (current default behavior)
   kLocal = 1,       // run remaining prefill + decode on this node
+};
+
+// pd_v2 memory pool类型（SWA / compressor-state 多池传输）。
+//   kMainKv    : 现有主 KV pool（FA / kv-cache），按 block_id * block_size 寻址。
+//   kSwa       : SWA pool（每层 [swa|tail_attn|tail_indexer]），与主 KV 同构，
+//                按 block_id * swa_block_size 寻址；其 tail 区承载 c4 / c4-indexer
+//                compressor 状态，随 SWA block 整块传输。
+//   kC128State : per-request c128 compressor 状态池（device Tensor
+//                c128_state_buffer），按 slot_id * slot_stride_bytes 寻址。
+//   kC4State   : per-request c4 compressor 状态池（device Tensor
+//                c4_state_buffer），与 c128 同构，按 slot_id * slot_stride_bytes 寻址。
+//   kC4IndexerState : per-request c4-indexer compressor 状态池（device Tensor
+//                c4_indexer_state_buffer），与 c128 同构，按 slot_id * slot_stride_bytes 寻址。
+enum class PdV2PoolType : uint8_t {
+  kMainKv = 0,
+  kSwa = 1,
+  kC128State = 2,
+  kC4State = 3,
+  kC4IndexerState = 4,
+};
+
+// SWA + compressor-state 传输目标，附加在 SubmitPrefillRequest 上。
+// 与模型无关：任何启用了 SWA / compressor 的模型填写即可；整体留空 =
+// 无 SWA / compressor 传输（连接器视为 no-op），行为与原有一致。
+struct PdV2SwaC128Submit {
+  // 当前请求的 SWA block ids（Decode 侧分配，全量整块传输）。
+  // 空表示无 SWA 传输。
+  std::vector<int> swa_kv_block_ids;
+
+  // prefix-cache 命中的 SWA 前缀 block 数量（Decode 侧计算）。这些前缀 SWA block
+  // 与其他请求物理共享，peer Prefill 跳过不写，避免覆盖正在 decode 的滑窗 KV。
+  // 0 表示不跳过。
+  uint32_t swa_cached_block_count = 0;
+
+  // Decode 侧经 ReserveCompressorSlot 预留的 compressor slot id 序列，按
+  // Decode attn_TP rank 排列（size == attn_TP_decode，与 decode_targets 对齐）。
+  // 每个元素 < 0 表示该 rank 无 compressor-state 传输；整体为空表示不传输。
+  std::vector<int> decode_compressor_slot_ids;
 };
 
 // pd_v2 connector ABI. One instance per process (engine or executor).
@@ -124,6 +163,98 @@ class PdV2ConnectorInterface {
   // Returns error if the connector is executor-deployed.
   virtual Status GetKvBufferVa(int rank, uint64_t* out_kv_pool_base_va, uint64_t* out_total_bytes) = 0;
 
+  // ===== SWA + compressor-state auxiliary pools, boot-time =====
+  //
+  // These mirror RegisterKvPool / GetKvBufferVa for the SWA pool and the
+  // per-request compressor-state pools. Defaulted to no-op / not-found
+  // so non-Mooncake backends (mock/tests) and models without SWA /
+  // compressor state compile + run unchanged. The Mooncake executor
+  // connector overrides the register + GetLocal* accessors; the Mooncake
+  // engine connector overrides the GetSwaBufferVa / GetC128StateBufferVa
+  // RPC lookups.
+
+  // [executor] Register the local SWA KV pool (same structure as the main
+  // KV pool: one contiguous region, block-addressed). block_size is the
+  // per-SWA-block byte size; peer Prefill writes via target_offset =
+  // swa_base_va + block_id * swa_block_size.
+  virtual Status RegisterSwaPool(void* /*swa_pool_base*/, size_t /*total_bytes*/, size_t /*swa_block_size*/,
+                                 size_t /*num_blocks*/) {
+    return Status();
+  }
+
+  // [executor] Register the local c128 compressor-state pool (device Tensor
+  // c128_state_buffer). It is slot-addressed: a request's state lives at
+  // c128_state_base_va + slot_id * slot_stride_bytes, where slot_stride_bytes
+  // = slot_num * per-slot layout bytes. slot_num is carried for validation.
+  virtual Status RegisterC128StatePool(void* /*c128_state_base*/, size_t /*total_bytes*/,
+                                       size_t /*slot_stride_bytes*/, size_t /*slot_num*/) {
+    return Status();
+  }
+
+  // [executor] Register the local c4 compressor-state pool (device Tensor
+  // c4_state_buffer). Slot-addressed, structurally identical to c128:
+  // a request's state lives at c4_state_base_va + slot_id * slot_stride_bytes.
+  // c4 slot_num / layout differ from c128, so it is registered independently.
+  virtual Status RegisterC4StatePool(void* /*c4_state_base*/, size_t /*total_bytes*/, size_t /*slot_stride_bytes*/,
+                                     size_t /*slot_num*/) {
+    return Status();
+  }
+
+  // [executor] Register the local c4-indexer compressor-state pool (device
+  // Tensor c4_indexer_state_buffer). Slot-addressed, structurally identical
+  // to c128/c4: state lives at c4_indexer_state_base_va + slot_id * slot_stride_bytes.
+  virtual Status RegisterC4IndexerStatePool(void* /*c4_indexer_state_base*/, size_t /*total_bytes*/,
+                                            size_t /*slot_stride_bytes*/, size_t /*slot_num*/) {
+    return Status();
+  }
+
+  // [engine] Look up the SWA pool (base_va, total_bytes) for a given local
+  // rank via IPC to the executor process (cached). Returns error if the
+  // connector is executor-deployed or SWA is not registered on that rank.
+  virtual Status GetSwaBufferVa(int /*rank*/, uint64_t* /*out_swa_pool_base_va*/, uint64_t* /*out_total_bytes*/) {
+    return Status();
+  }
+
+  // [engine] Look up the c128_state pool descriptor for a given local rank
+  // via IPC to the executor process (cached). out_slot_stride_bytes is the
+  // per-slot byte stride used to compute target_offset = base_va +
+  // decode_slot_id * slot_stride_bytes.
+  virtual Status GetC128StateBufferVa(int /*rank*/, uint64_t* /*out_base_va*/, uint64_t* /*out_slot_stride_bytes*/) {
+    return Status();
+  }
+
+  // [engine] Look up the c4_state pool descriptor for a given local rank via
+  // IPC to the executor process (cached). out_slot_stride_bytes is the per-slot
+  // byte stride used to compute target_offset = base_va + decode_slot_id *
+  // slot_stride_bytes. Parallel to GetC128StateBufferVa.
+  virtual Status GetC4StateBufferVa(int /*rank*/, uint64_t* /*out_base_va*/, uint64_t* /*out_slot_stride_bytes*/) {
+    return Status();
+  }
+
+  // [engine] Look up the c4_indexer_state pool descriptor for a given local
+  // rank via IPC to the executor process (cached). Parallel to
+  // GetC128StateBufferVa / GetC4StateBufferVa.
+  virtual Status GetC4IndexerStateBufferVa(int /*rank*/, uint64_t* /*out_base_va*/,
+                                           uint64_t* /*out_slot_stride_bytes*/) {
+    return Status();
+  }
+
+  // [engine] Reserve a compressor slot on the executor process for `rank` so
+  // the Decode-side decode_slot_id is known BEFORE PrefillComplete (M1). The
+  // executor's CompressorSlotResource::Alloc(req_id) is idempotent, so the
+  // later decode-step ProcessScheduleOutput reuses this same slot. Returns
+  // the reserved slot id in *out_decode_slot_id (-1 when unsupported). Must
+  // be paired with ReleaseCompressorSlot on request failure / Release.
+  virtual Status ReserveCompressorSlot(int /*rank*/, uint64_t /*req_id*/, int* out_decode_slot_id) {
+    if (out_decode_slot_id) *out_decode_slot_id = -1;
+    return Status();
+  }
+
+  // [engine] Release a previously reserved compressor slot for `rank`
+  // (request failed / cancelled before it ever reached the Decode executor
+  // decode step). Idempotent for unknown req_id.
+  virtual Status ReleaseCompressorSlot(int /*rank*/, uint64_t /*req_id*/) { return Status(); }
+
   // ===== ksana_engine process (per-request) =====
 
   // ----- Decode side -----
@@ -174,7 +305,12 @@ class PdV2ConnectorInterface {
                                       // wire DecodeTarget for full rationale. Both default 0 = no
                                       // prefix cache hit, all blocks transferred (current behavior).
                                       uint32_t cached_block_count, uint32_t decode_prefix_cache_offset,
-                                      PdRequestCompleteCb on_complete, void* ctx) = 0;
+                                      PdRequestCompleteCb on_complete, void* ctx,
+                                      // DeepSeek-V4 SWA + c128_state 传输目标（M1）。默认空 =
+                                      // 无 SWA / 无 c128_state（非 v4 或未启用），行为与原有一致。
+                                      // 调用方走 PdV2ConnectorInterface* 基类指针，故此默认值生效；
+                                      // 各 override 需带上该参数（不重复默认值）。
+                                      const PdV2SwaC128Submit& swa_c128 = PdV2SwaC128Submit{}) = 0;
 
   // [Decode role] Health: whether at least one Prefill peer is currently
   // healthy (selectable) in the PeerSelector table. Used by the Decode node's
@@ -235,6 +371,39 @@ class PdV2ConnectorInterface {
   virtual bool GetLocalKvPoolShape(uint64_t* /*out_kv_pool_base_va*/, uint64_t* /*out_total_bytes*/,
                                    size_t* /*out_block_size*/, size_t* /*out_num_blocks*/,
                                    size_t* /*out_num_layers*/) const {
+    return false;
+  }
+
+  // Read back the local SWA pool shape registered via RegisterSwaPool.
+  // PdV2KvDispatcher consumes swa_block_size to compute per-SWA-block
+  // target/source offsets (whole-block copy — layout identical on both
+  // sides). Default returns false (no SWA pool registered).
+  virtual bool GetLocalSwaPoolShape(uint64_t* /*out_swa_pool_base_va*/, uint64_t* /*out_total_bytes*/,
+                                    size_t* /*out_swa_block_size*/, size_t* /*out_num_blocks*/) const {
+    return false;
+  }
+
+  // Read back the local c128_state pool shape registered via
+  // RegisterC128StatePool. PdV2KvDispatcher consumes slot_stride_bytes to
+  // locate the source (prefill_slot) and target (decode_slot) slots.
+  // Default returns false (no c128_state pool registered).
+  virtual bool GetLocalC128StateShape(uint64_t* /*out_base_va*/, uint64_t* /*out_total_bytes*/,
+                                      size_t* /*out_slot_stride_bytes*/, size_t* /*out_slot_num*/) const {
+    return false;
+  }
+
+  // Read back the local c4_state pool shape registered via RegisterC4StatePool.
+  // PdV2KvDispatcher consumes slot_stride_bytes to locate source/target slots.
+  // Default returns false (no c4_state pool registered).
+  virtual bool GetLocalC4StateShape(uint64_t* /*out_base_va*/, uint64_t* /*out_total_bytes*/,
+                                    size_t* /*out_slot_stride_bytes*/, size_t* /*out_slot_num*/) const {
+    return false;
+  }
+
+  // Read back the local c4_indexer_state pool shape registered via
+  // RegisterC4IndexerStatePool. Default returns false (not registered).
+  virtual bool GetLocalC4IndexerStateShape(uint64_t* /*out_base_va*/, uint64_t* /*out_total_bytes*/,
+                                           size_t* /*out_slot_stride_bytes*/, size_t* /*out_slot_num*/) const {
     return false;
   }
 
@@ -310,6 +479,40 @@ class PdV2ConnectorInterface {
 // link option in this backend's CMakeLists isolates vendored gflags/glog
 // statics and is unrelated to STL ABI.)
 extern "C" std::shared_ptr<PdV2ConnectorInterface> ksana_pd_v2_create_connector(const PdV2ConnectorConfig& cfg);
+
+// ===== Process-local executor connector accessor (compressor-state pools) =====
+//
+// The compressor-state pools (CompressorSharedAttentionMeta::
+// c128_state_buffer / c4_state_buffer / c4_indexer_state_buffer) are allocated
+// on the model's ModelInput, which is built AFTER
+// InferenceExecutor::BootstrapPdV2Connector runs — so they cannot be registered
+// in create_block_manager (as the main KV / SWA pools are). Instead they are
+// registered lazily from the model's attention-meta creator
+// (WireInflightResources — runs once, post-load, with the shared meta
+// available). To reach the connector from that model-layer code without
+// threading it through the whole model-build chain, the executor publishes its
+// (executor-role) connector pointer here.
+//
+// ODR-safe: this inline function's function-local static has a single instance
+// across the host executable (both InferenceExecutor and the model code are
+// compiled into the host process, not the backend .so). The pointed-to
+// connector object may live in the backend .so; only the raw pointer is stored
+// here. nullptr when pd_v2 is disabled.
+//
+// Threading: the pointer is written once at executor boot (before the model
+// build that reads it), but the C++ data-race rules still make an unsynchronized
+// raw pointer write/read UB. Use std::atomic with release/acquire ordering to
+// make it well-defined.
+inline std::atomic<PdV2ConnectorInterface*>& LocalExecutorPdV2ConnectorRef() {
+  static std::atomic<PdV2ConnectorInterface*> g_local_executor_connector{nullptr};
+  return g_local_executor_connector;
+}
+inline void SetLocalExecutorPdV2Connector(PdV2ConnectorInterface* connector) {
+  LocalExecutorPdV2ConnectorRef().store(connector, std::memory_order_release);
+}
+inline PdV2ConnectorInterface* GetLocalExecutorPdV2Connector() {
+  return LocalExecutorPdV2ConnectorRef().load(std::memory_order_acquire);
+}
 
 }  // namespace pd_v2
 }  // namespace ksana_llm

@@ -4,11 +4,18 @@
 #include "pd_v2/decode/pd_v2_decode_hook.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
 
+#include "configure/environment.h"
 #include "pd_v2/decode/local_load.h"
+#include "pd_v2/public/pd_v2_model_traits.h"
 #include "profiler/timer.h"
 #include "runtime/infer_request.h"
 #include "utils/logger.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 namespace pd_v2 {
@@ -64,14 +71,14 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
   for (const auto& req : requests) {
     // pd_v2 warmup bypass: Decode warmup requests carry req_id == -1
     // (set by inference_engine.cpp::DoWarmupRun for pd_v2 DECODE role,
-    // mirroring V1 PREFILL convention). Skip the SubmitPrefillRequest
-    // round-trip and run warmup locally so Decode bring-up doesn't
-    // depend on a peer Prefill being alive at warmup time, and so the
-    // partial PD state propagation issues (kv_from_remote / kv_cached
-    // not flowing to executor) don't crash warmup before any user
-    // request arrives.
+    // same convention as the standalone (non-PD) prefill warmup). Skip
+    // the SubmitPrefillRequest round-trip and run warmup locally so
+    // Decode bring-up doesn't depend on a peer Prefill being alive at
+    // warmup time, and so the partial PD state propagation issues
+    // (kv_from_remote / kv_cached not flowing to executor) don't crash
+    // warmup before any user request arrives.
     if (req->req_id < 0) {
-      KLLM_LOG_INFO << "PdV2DecodeHook: req_id=" << req->req_id << " (warmup) → bypass Prefill, run locally";
+      KLLM_LOG_DEBUG << "PdV2DecodeHook: req_id=" << req->req_id << " (warmup) → bypass Prefill, run locally";
       continue;
     }
 
@@ -89,7 +96,7 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
       continue;
     }
 
-    // global cache 全命中 (V1 standalone 行为下): GlobalCacheFetcher 已经
+    // global cache 全命中 (与非 PD 单机模式行为一致): GlobalCacheFetcher 已经
     //   - 把 KV 数据写入 kv_cache_blocks (executor QueryAndFetch 阶段)
     //   - 把 infer_stage flip 为 kDecode
     //   - 已 AppendCachedTokens (有 cached tokens 时) 或 HandleFullPrefixCacheHit
@@ -199,6 +206,13 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
 
     SamplingConfigWire wire = MakeWireSamplingConfig(req->sampling_config);
 
+    // SWA 模型：携带该请求的 SWA blocks 让 peer Prefill 全量传输（c4 /
+    // c4-indexer compressor state 随 SWA block tail 一起传）。c128 compressor
+    // slot 由 BuildPrefillRequest 侧预留（它知道 per-rank device_ids）。
+    // swa_kv_cache_blocks 为空 ⇒ 非 SWA 模型 ⇒ 连接器按纯 FA 传输处理（不变）。
+    PdV2SwaC128Submit swa_c128;
+    swa_c128.swa_kv_block_ids = req->swa_kv_cache_blocks;
+
     // pd_v2 prefix-cache hint to peer Prefill. The cached prefix length combines:
     //   - 本地 prefix cache 命中 (req->prefix_cache_len)
     //   - global cache 部分命中 (planning_workload.prefill_start_offset 由 fetcher
@@ -208,9 +222,50 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
     // 跳过已经被 fetcher / 本地 prefix 写好的 block, 避免重算 + RDMA 覆盖.
     const int local_prefix = std::max(0, req->prefix_cache_len);
     const int fetcher_prefix = static_cast<int>(req->GetPlanningWorkload().prefill_start_offset);
-    const uint32_t decode_prefix_cache_offset = static_cast<uint32_t>(std::max(local_prefix, fetcher_prefix));
+    uint32_t decode_prefix_cache_offset = static_cast<uint32_t>(std::max(local_prefix, fetcher_prefix));
     const uint32_t block_token_num = req->block_token_num > 0 ? static_cast<uint32_t>(req->block_token_num) : 1u;
-    const uint32_t cached_block_count = decode_prefix_cache_offset / block_token_num;
+    uint32_t cached_block_count = decode_prefix_cache_offset / block_token_num;
+
+    // PD + SWA 模型简化实现：D 节点不复用 prefix cache（GlobalCacheQueryHook 已对启用
+    // SWA/compressor 的 pd_v2 Decode 请求跳过 prefix 查询、全新分配 block），这里强制清零
+    // prefix 提示，让 peer Prefill 全量传输 FA / SWA / compressor state，不跳过任何 block
+    // （dispatcher 从 i=0 起）。这样跨节点无需协调 compressor/indexer 的前缀状态一致性，
+    // 规避 decode 乱码。传输量增大，后续再优化。判定基于模型能力开关（use_dsv4_attn）
+    // 而非模型名，进程内不变。
+    if (ModelUsesDsv4Attention()) {
+      decode_prefix_cache_offset = 0;
+      cached_block_count = 0;
+    }
+
+    // DeepSeek-V4 SWA prefix-cache 对称跳过：统计落在 prefix 命中区间内的前缀 SWA block 数。
+    // swa_kv_cache_block_idx_offsets[i] 是第 i 个 SWA block 对应的 FA 全局 block 索引；
+    // FA 前 cached_block_count 个 block 属于 prefix 命中 ⇒ offset < cached_block_count 的 SWA
+    // block 即为 prefix-cache 命中、与其他请求物理共享的块。SWA 数组按 FA 索引升序排列，命中的
+    // 前缀块必为最前面的连续段，遇到首个非命中即停。peer Prefill 会跳过这前 N 个 SWA block 的
+    // 全量整块写，避免覆盖其他请求正在 decode 的滑窗 KV（否则 decode 立即乱码/重复输出）。
+    uint32_t swa_cached_block_count = 0;
+    for (size_t i = 0; i < req->swa_kv_cache_block_idx_offsets.size(); ++i) {
+      if (req->swa_kv_cache_block_idx_offsets[i] < static_cast<size_t>(cached_block_count)) {
+        ++swa_cached_block_count;
+      } else {
+        break;
+      }
+    }
+    swa_c128.swa_cached_block_count = swa_cached_block_count;
+
+    // ===== PD 传输前 (D传输前 / Decode 派发给 peer Prefill) 详细日志 =====
+    // 汇总 Decode 侧计算出的、要告诉 Prefill 的全部前缀/块信息。重点看 FA 与 SWA 的
+    // 前缀命中块数是否一致（swa_cached 是否 <= cached），以及 offsets 分布。
+    KLLM_LOG_DEBUG << "[PD-DUMP][D传输前] req=" << req->req_id << " attn_dp_group_id=" << req->attn_dp_group_id
+                   << " prefill_tokens(" << Vector2Str(prefill_tokens) << ")"
+                   << " | prefix: prefix_cache_len=" << req->prefix_cache_len
+                   << " fetcher_prefill_start_offset=" << fetcher_prefix
+                   << " decode_prefix_cache_offset=" << decode_prefix_cache_offset
+                   << " block_token_num=" << block_token_num << " cached_block_count=" << cached_block_count
+                   << " | FA kv_cache_blocks(" << Vector2Str(req->kv_cache_blocks) << ")"
+                   << " | SWA swa_kv_cache_blocks(" << Vector2Str(req->swa_kv_cache_blocks) << ")"
+                   << " swa_kv_cache_block_idx_offsets(" << Vector2Str(req->swa_kv_cache_block_idx_offsets) << ")"
+                   << " swa_cached_block_count=" << swa_cached_block_count;
 
     // GlobalCacheQueryHook 是 KV block 分配的单一所有者 (hook_idx=0)。pd_v2 Decode 角色下
     // 它在 alloc 失败时会自行挂起重试 (defer_admission_on_block_full), 因此能走到这里的 req
@@ -227,7 +282,7 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
     Status s = connector_->SubmitPrefillRequest(static_cast<uint64_t>(req->req_id), prefill_tokens,
                                                 req->kv_cache_blocks, wire, req->attn_dp_group_id, cached_block_count,
                                                 decode_prefix_cache_offset, &PdV2DecodeHook::OnPrefillComplete,
-                                                /*ctx=*/this);
+                                                /*ctx=*/this, swa_c128);
 
     if (!s.OK()) {
       KLLM_LOG_ERROR << "PdV2DecodeHook: SubmitPrefillRequest failed for req_id=" << req->req_id << ": "
@@ -251,7 +306,7 @@ ReqIdToNextStep PdV2DecodeHook::Process(const std::vector<InferRequestPtr>& requ
     // T2: request dispatched to peer Prefill (RDMA flight window opens here).
     StampOnce(req->pd_v2.prefill_dispatched_time_us);
     // PD 链路关键点[1/4]: decode 已受理请求并派发给 peer Prefill (保留 INFO 便于阻塞定位)。
-    KLLM_LOG_INFO << "PdV2DecodeHook: req_id=" << req->req_id << " submitted to peer Prefill, waiting for complete";
+    KLLM_LOG_DEBUG << "PdV2DecodeHook: req_id=" << req->req_id << " submitted to peer Prefill, waiting for complete";
     result[req->req_id] = NextStep{NextStepAction::kWaitAsyncResult, 0};
   }
   return result;
@@ -266,6 +321,14 @@ void PdV2DecodeHook::OnPrefillComplete(uint64_t req_id, PdCompleteStatus status,
     KLLM_LOG_ERROR << "PdV2DecodeHook::OnPrefillComplete: null ctx for req_id=" << req_id;
     return;
   }
+
+  // ===== PD 接收后 (D接收后 / Decode 收到 Prefill 完成回调，KV/首 token 已落地) 详细日志 =====
+  KLLM_LOG_DEBUG << "[PD-DUMP][D接收后] req=" << req_id << " status=" << static_cast<int>(status)
+                 << " prefill_peer=" << prefill_peer << " generated_tokens(" << Vector2Str(generated_tokens) << ")"
+                 << " | pf_metrics: prefix_hit=" << prefill_metrics.prefix_cache_hit_tokens
+                 << " queue_us=" << prefill_metrics.queue_us << " compute_us=" << prefill_metrics.compute_us
+                 << " send_us=" << prefill_metrics.send_us;
+
   {
     std::lock_guard<std::mutex> lk(self->mu_);
     PendingResult pr;

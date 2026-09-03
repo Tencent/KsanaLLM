@@ -53,7 +53,7 @@ void PdV2PrefillCompletion::OnBarrierDone(int64_t req_id, uint8_t status) {
     if (status != 0) {
       entry.barrier_status = PdCompleteStatus::kFailed;
     }
-    KLLM_LOG_INFO << "PdV2PrefillCompletion::OnBarrierDone: req_id=" << req_id
+    KLLM_LOG_DEBUG << "PdV2PrefillCompletion::OnBarrierDone: req_id=" << req_id
                   << " received=" << entry.received_barrier_reports << " expected=" << entry.expected_barrier_reports
                   << " incoming_status=" << static_cast<int>(status)
                   << " aggregated_status=" << static_cast<int>(entry.barrier_status);
@@ -95,6 +95,7 @@ void PdV2PrefillCompletion::DoSendPrefillComplete(std::shared_ptr<PdV2ConnectorI
                                                   PdCompleteStatus status, std::vector<int> tokens, uint64_t req_id) {
   if (request != nullptr && tokens.empty() && status == PdCompleteStatus::kOk) {
     std::lock_guard<std::mutex> ol(request->output_mutex);
+    // TODO(winminkong): 如开启 MTP 要再额外传输 draft tokens
     tokens = request->output_tokens;
   }
 

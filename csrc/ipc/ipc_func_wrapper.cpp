@@ -33,6 +33,7 @@
 #ifdef ENABLE_CUDA
 #  include "ipc/functions/nccl_operations.h"
 #endif
+#include "ipc/functions/pd_v2_compressor_slot.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "ipc/functions/report_sampling_output.h"
 #include "ipc/functions/reset_pipeline_config.h"
@@ -169,6 +170,10 @@ void IpcFuncWrapper::SetIpcFunctions() {
   ipc_func_proxy_->SetFuncInfo<SetEPCommunicationConfigCallable, SetEPCommunicationConfigRequest,
                                SetEPCommunicationConfigResponse, SetEPCommunicationConfigCallback>(
       IPC_FUNC_SET_EP_COMMUNICATION_CONFIG);
+
+  // pd_v2 (DeepSeek-V4): engine → executor reserve/release compressor slot (M1).
+  ipc_func_proxy_->SetFuncInfo<PdV2CompressorSlotCallable, PdV2CompressorSlotRequest, PdV2CompressorSlotResponse,
+                               PdV2CompressorSlotCallback>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
 
 #ifdef ENABLE_CUDA
   // Connector NCCL operations
@@ -364,8 +369,9 @@ Status IpcFuncWrapper::GetDeviceMemory(size_t* device_free, size_t* device_total
   return Status();
 }
 
-Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
-                                           uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers) {
+Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va,
+                                           uint64_t* total_bytes, uint64_t* block_size, uint64_t* num_blocks,
+                                           uint64_t* num_layers) {
   // share_callable=true: SetPdV2KvPoolQueryFn binds query_fn_ on the
   // shared (executor_id=-1) callable, so IPC dispatch must look it up
   // there too. Without this, the per-executor callable runs with an
@@ -375,10 +381,12 @@ Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, 
       CreateEngine2ExecutorContext(IPC_FUNC_PD_V2_GET_KV_POOL_BASE_VA, rank, /*is_async=*/false, /*is_oneway=*/false,
                                    /*share_callable=*/true, /*share_callback=*/false);
   auto request = std::make_shared<GetKvPoolBaseVaRequest>();
+  request->pool_type = pool_type;
   auto response = std::make_shared<GetKvPoolBaseVaResponse>();
   STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
   if (!response->registered) {
-    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) + "] has not RegisterKvPool yet");
+    return Status(RET_RUNTIME_FAILED, "pd_v2 executor[" + std::to_string(rank) + "] pool_type=" +
+                                          std::to_string(pool_type) + " not registered yet");
   }
   if (kv_pool_base_va) *kv_pool_base_va = response->kv_pool_base_va;
   if (total_bytes) *total_bytes = response->total_bytes;
@@ -389,10 +397,45 @@ Status IpcFuncWrapper::PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, 
 }
 
 void IpcFuncWrapper::SetPdV2KvPoolQueryFn(
-    std::function<bool(uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn) {
+    std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn) {
   auto callable =
       ipc_func_proxy_->GetSharedIpcFuncCallable<GetKvPoolBaseVaCallable>(IPC_FUNC_PD_V2_GET_KV_POOL_BASE_VA);
   callable->SetQueryFn(std::move(fn));
+}
+
+Status IpcFuncWrapper::PdV2ReserveCompressorSlot(int rank, uint64_t req_id, int64_t* out_slot_id) {
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_PD_V2_COMPRESSOR_SLOT, rank, /*is_async=*/false, /*is_oneway=*/false,
+                                   /*share_callable=*/true, /*share_callback=*/false);
+  auto request = std::make_shared<PdV2CompressorSlotRequest>();
+  request->op = 0;  // reserve
+  request->req_id = req_id;
+  auto response = std::make_shared<PdV2CompressorSlotResponse>();
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
+  if (!response->finished) {
+    return Status(RET_RUNTIME_FAILED,
+                  "pd_v2 executor[" + std::to_string(rank) + "] reserve compressor slot failed (no resource?)");
+  }
+  if (out_slot_id) *out_slot_id = response->slot_id;
+  return Status();
+}
+
+Status IpcFuncWrapper::PdV2ReleaseCompressorSlot(int rank, uint64_t req_id) {
+  std::shared_ptr<IpcContext> ipc_context =
+      CreateEngine2ExecutorContext(IPC_FUNC_PD_V2_COMPRESSOR_SLOT, rank, /*is_async=*/false, /*is_oneway=*/false,
+                                   /*share_callable=*/true, /*share_callback=*/false);
+  auto request = std::make_shared<PdV2CompressorSlotRequest>();
+  request->op = 1;  // release
+  request->req_id = req_id;
+  auto response = std::make_shared<PdV2CompressorSlotResponse>();
+  STATUS_CHECK_RETURN(ipc_func_proxy_->Invoke(request.get(), response.get(), ipc_context.get()));
+  return Status();
+}
+
+void IpcFuncWrapper::SetPdV2CompressorSlotFn(std::function<bool(uint32_t, uint64_t, int64_t*)> fn) {
+  auto callable =
+      ipc_func_proxy_->GetSharedIpcFuncCallable<PdV2CompressorSlotCallable>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
+  callable->SetSlotFn(std::move(fn));
 }
 
 Status IpcFuncWrapper::ReportPdV2BarrierDone(int64_t req_id, uint8_t status) {

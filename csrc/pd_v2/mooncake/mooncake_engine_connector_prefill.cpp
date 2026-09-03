@@ -44,7 +44,7 @@ Status MooncakeEngineConnector::SendPrefillComplete(const std::string& decode_en
   SerializePrefillRequestComplete(msg, &body);
   Notification notify{kChPrefillComplete, std::string(body.begin(), body.end())};
   // PD 链路关键点[4/4]: Prefill 处理完请求, 回发 PrefillComplete 通知给 decode (保留 INFO 便于阻塞定位)。
-  KLLM_LOG_INFO << "MooncakeEngineConnector::SendPrefillComplete req_id=" << req_id
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::SendPrefillComplete req_id=" << req_id
                 << " decode_addr=" << decode_engine_inference_addr << " status=" << static_cast<int>(status)
                 << " tokens=" << generated_tokens.size();
   return tent_->SendNotification(decode_engine_inference_addr, notify);
@@ -89,6 +89,9 @@ void MooncakeEngineConnector::OnPrefillReq(const Notification& n) {
     } else {
       for (auto& t : req.decode_targets) {
         t.kv_block_ids = stage_payload.kv_block_ids;
+        // DeepSeek-V4: SWA block ids are shared across all targets (identical
+        // logical ids per rank), same as kv_block_ids. Empty when no SWA.
+        t.swa_kv_block_ids = stage_payload.swa_kv_block_ids;
       }
     }
   }
@@ -149,7 +152,7 @@ void MooncakeEngineConnector::OnPrefillReq(const Notification& n) {
   in.num_decode_targets = static_cast<uint32_t>(req.decode_targets.size());
   in.decode_attn_dp_group_id = req.decode_attn_dp_group_id;
   // PD 链路关键点[3/4]: Prefill 收到 decode 发来的请求并派发给 hook (保留 INFO 便于阻塞定位)。
-  KLLM_LOG_INFO << "MooncakeEngineConnector::OnPrefillReq dispatching to hook: "
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::OnPrefillReq dispatching to hook: "
                 << "req_id=" << req.req_id << " decode_addr=" << req.decode_engine_inference_addr
                 << " input_tokens=" << in.input_tokens.size() << " decode_targets=" << req.decode_targets.size()
                 << " decode_attn_dp_group_id=" << req.decode_attn_dp_group_id;

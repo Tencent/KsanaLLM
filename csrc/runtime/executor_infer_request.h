@@ -44,6 +44,11 @@ class ExecutorInferRequest {
   // Get addr ptr of blocks.
   std::vector<void *> GetBlockPtrs(int attn_dp_rank_id);
 
+  // DeepSeek-V4: get addr ptr of this request's SWA blocks (source pointers for
+  // the pd_v2 SWA RDMA write). Uses swa_block_allocator_manager + swa_kv_cache_blocks.
+  // Returns empty when SWA is disabled (swa_block_allocator_manager null).
+  std::vector<void *> GetSWABlockPtrs(int attn_dp_rank_id);
+
   // Get this infer request's KV occupied devices.
   std::vector<int> GetKVOccupiedDevices();
 
@@ -149,6 +154,11 @@ class ExecutorInferRequest {
   std::shared_ptr<ModelInstance> model_instance;
 
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager = nullptr;
+
+  // DeepSeek-V4 SWA block allocator manager (nullptr when SWA disabled). Set by
+  // ModelBuilder::BuildForwardRequests alongside block_allocator_manager; used
+  // by GetSWABlockPtrs for the pd_v2 SWA transfer source pointers.
+  std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager = nullptr;
 
   // data parallel id of this request.
   uint32_t attn_dp_group_id = 0;

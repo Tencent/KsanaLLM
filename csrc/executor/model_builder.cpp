@@ -29,6 +29,10 @@ void ModelBuilder::BuildForwardRequests(std::vector<std::shared_ptr<ExecutorInfe
   PROFILE_EVENT_SCOPE(build_forward_requests, "Exec.BuildModelInput.BuildForwardRequests");
   for (auto& req_ptr : reqs) {
     req_ptr->block_allocator_manager = block_allocator_manager_;
+    // DeepSeek-V4: propagate the SWA block allocator manager so the pd_v2
+    // dispatcher can resolve this request's SWA block source pointers via
+    // ExecutorInferRequest::GetSWABlockPtrs. nullptr when SWA is disabled.
+    req_ptr->swa_block_allocator_manager = swa_block_allocator_manager_;
     req_ptr->model_instance = model_instance_;
     req_ptr->step += 1;
 

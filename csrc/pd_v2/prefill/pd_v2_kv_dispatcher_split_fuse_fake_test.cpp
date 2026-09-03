@@ -27,8 +27,11 @@
 #include <vector>
 
 #include "cache_manager/block_allocator/block_allocator_manager.h"
+#include "configure/schedule_config_parser.h"
 #include "executor/executor_request_manager.h"
+#include "executor/inflight_resource.h"
 #include "ipc/ipc_func_wrapper.h"  // fake: records ReportPdV2BarrierDone
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "pd_v2/mooncake/mooncake_executor_connector.h"
 #include "pd_v2/prefill/pd_v2_kv_barrier.h"
 #include "pd_v2/prefill/pd_v2_kv_dispatcher.h"
@@ -157,6 +160,49 @@ PdV2KvDispatcher::Deps MakeDeps(PdV2ConnectorInterface* conn, ExecutorRequestMan
   d.use_mla = false;
   d.barrier = nullptr;  // barrier wiring not needed to observe the write trigger
   return d;
+}
+
+// Same as MakeDeps but with a real barrier wired in. The dispatcher's
+// DeepSeek-V4 SWA/c128/c4/c4i emit path (emit_swa_c128) only runs on the
+// final layer when deps_.barrier is non-null, so SWA-transfer tests must use
+// this. Also optionally injects an InflightResourceManager for the
+// compressor-slot source resolution.
+PdV2KvDispatcher::Deps MakeDepsWithBarrier(PdV2ConnectorInterface* conn, ExecutorRequestManager* rm,
+                                           PdV2KvBarrier* barrier, InflightResourceManager* irm = nullptr) {
+  PdV2KvDispatcher::Deps d = MakeDeps(conn, rm);
+  d.barrier = barrier;
+  d.inflight_resource_mgr = irm;
+  return d;
+}
+
+// Build a req that also carries DeepSeek-V4 SWA source blocks: the request's
+// own swa_block_allocator_manager resolves swa_kv_cache_blocks → source host
+// pointers (swa_src_ptrs), while swa_kv_cache_block_idx_offsets records each
+// SWA block's FA global index. The caller-supplied DecodeTargetLite already
+// carries the SWA/c128 transfer targets (swa_kv_pool_base_va, swa_kv_block_ids,
+// c128_state_base_va, decode_compressor_slot_id, ...).
+std::shared_ptr<ExecutorInferRequest> BuildSwaReq(int64_t req_id, const std::vector<void*>& fa_src_ptrs,
+                                                  const std::vector<void*>& swa_src_ptrs,
+                                                  const DecodeTargetLite& target) {
+  auto fa_dev = std::make_shared<FakeBlockAllocator>(fa_src_ptrs);
+  auto fa_group = std::make_shared<FakeBlockGroup>(fa_dev);
+  auto swa_dev = std::make_shared<FakeBlockAllocator>(swa_src_ptrs);
+  auto swa_group = std::make_shared<FakeBlockGroup>(swa_dev);
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = req_id;
+  req->infer_stage = InferStage::kContext;
+  req->step = 0;
+  req->is_last_prefill_step = true;
+  req->attn_dp_group_id = 0;
+  req->kv_cache_blocks = {0, 1};
+  req->block_allocator_manager = std::make_shared<FakeBlockManager>(fa_group);
+  req->swa_block_allocator_manager = std::make_shared<FakeBlockManager>(swa_group);
+  req->swa_kv_cache_blocks = {0, 1};
+  req->swa_kv_cache_block_idx_offsets = {0, 1};
+  req->pd_v2_decode_targets = {target};
+  req->pd_v2_decode_engine_inference_addr = "remote";
+  req->pd_v2_decode_attn_dp_group_id = 0;
+  return req;
 }
 
 // Spin until the barrier has reported `total` outcomes (completed + failed) or
@@ -417,6 +463,500 @@ TEST_F(SplitFuseTransferFakeTest, BarrierReportsFailedOnDispatchFailure) {
   EXPECT_EQ(barrier.CompletedCountForTest(), 0u);
   EXPECT_EQ(ipc.barrier_report_count_, 1);
   EXPECT_EQ(ipc.last_barrier_req_id_, 404);
+  EXPECT_EQ(ipc.last_barrier_status_, 1);  // kBarrierStatusFailed
+}
+
+// ---- DeepSeek-V4 SWA / c128 / c4 / c4-indexer transfer (M1) ----------------
+
+namespace {
+// Shared layout: main KV pool 2 blocks, SWA pool 2 blocks, c128/c4/c4i pools 1
+// slot each, all 64-byte block/slot size.
+constexpr size_t kSwaBlockSize = 64;
+constexpr size_t kSwaNumBlocks = 2;
+constexpr size_t kSlotStride = 64;
+}  // namespace
+
+// Final chunk with SWA blocks: dispatcher writes the request's own SWA source
+// blocks into the Decode-side SWA pool (whole-block, aligned by FA global
+// offset), alongside the FA KV write. Barrier fires after the SWA batch lands.
+TEST_F(SplitFuseTransferFakeTest, FinalChunkTransfersSwaBlocks) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> remote_swa(kSwaNumBlocks * kSwaBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterSwaPool(remote_swa.data(), remote_swa.size(), kSwaBlockSize, kSwaNumBlocks).OK());
+
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> sender_swa(kSwaNumBlocks * kSwaBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterSwaPool(sender_swa.data(), sender_swa.size(), kSwaBlockSize, kSwaNumBlocks).OK());
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize);
+  for (size_t i = 0; i < fa_src.size(); ++i) fa_src[i] = static_cast<uint8_t>(i + 1);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+  std::vector<uint8_t> swa_src(kSwaNumBlocks * kSwaBlockSize);
+  for (size_t i = 0; i < swa_src.size(); ++i) swa_src[i] = static_cast<uint8_t>(0x80 + i);
+  std::vector<void*> swa_ptrs = {swa_src.data(), swa_src.data() + kSwaBlockSize};
+
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+  t.swa_kv_pool_base_va = reinterpret_cast<uint64_t>(remote_swa.data());
+  t.swa_kv_block_ids = {0, 1};
+  t.swa_cached_block_count = 0;
+  t.decode_compressor_slot_id = -1;  // no compressor state transfer
+
+  ExecutorRequestManager rm;
+  auto req = BuildSwaReq(/*req_id=*/701, fa_ptrs, swa_ptrs, t);
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  PdV2KvDispatcher dispatcher(MakeDepsWithBarrier(&sender, &rm, &barrier));
+  dispatcher.CaptureEpochReqs(/*epoch_id=*/1, {req});
+  dispatcher.OnLayerComplete(/*rank=*/0, /*epoch_id=*/1, /*layer_index=*/kNumLayers - 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // FA KV + SWA blocks both landed, byte-for-byte.
+  EXPECT_EQ(std::memcmp(remote_kv.data(), fa_src.data(), fa_src.size()), 0);
+  EXPECT_EQ(std::memcmp(remote_swa.data(), swa_src.data(), swa_src.size()), 0);
+  // Barrier drained the FA + SWA batches and reported kOk.
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.CompletedCountForTest(), 1u);
+  EXPECT_EQ(barrier.FailedCountForTest(), 0u);
+  EXPECT_EQ(ipc.last_barrier_status_, 0);  // kOk
+}
+
+// SWA alignment invariant: the P-side FA-offset array indexes the D-side SWA
+// block id list (not the array index). With a gap in the P-side offsets, block
+// k must land at D's swa_kv_block_ids[offset_k], not [k]. Offsets {0,2} with
+// D ids {0,1,2} → P block 0 → D block 0, P block 1 → D block 2.
+TEST_F(SplitFuseTransferFakeTest, SwaAlignmentUsesFaOffsetNotArrayIndex) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> remote_swa(3 * kSwaBlockSize, 0);  // D holds offsets 0..2
+  ASSERT_TRUE(remote.RegisterSwaPool(remote_swa.data(), remote_swa.size(), kSwaBlockSize, 3).OK());
+
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> sender_swa(2 * kSwaBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterSwaPool(sender_swa.data(), sender_swa.size(), kSwaBlockSize, 2).OK());
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize, 0x11);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+  std::vector<uint8_t> swa_src(2 * kSwaBlockSize, 0);
+  for (size_t i = 0; i < kSwaBlockSize; ++i) swa_src[i] = 0xA1;              // offset 0
+  for (size_t i = 0; i < kSwaBlockSize; ++i) swa_src[kSwaBlockSize + i] = 0xA2;  // offset 2
+  std::vector<void*> swa_ptrs = {swa_src.data(), swa_src.data() + kSwaBlockSize};
+
+  // P holds offsets {0, 2} (skipped offset 1), D holds {0,1,2}.
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+  t.swa_kv_pool_base_va = reinterpret_cast<uint64_t>(remote_swa.data());
+  t.swa_kv_block_ids = {0, 1, 2};
+  t.swa_cached_block_count = 0;
+
+  auto fa_dev = std::make_shared<FakeBlockAllocator>(fa_ptrs);
+  auto fa_group = std::make_shared<FakeBlockGroup>(fa_dev);
+  auto swa_dev = std::make_shared<FakeBlockAllocator>(swa_ptrs);
+  auto swa_group = std::make_shared<FakeBlockGroup>(swa_dev);
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 702;
+  req->infer_stage = InferStage::kContext;
+  req->step = 0;
+  req->is_last_prefill_step = true;
+  req->attn_dp_group_id = 0;
+  req->kv_cache_blocks = {0, 1};
+  req->block_allocator_manager = std::make_shared<FakeBlockManager>(fa_group);
+  req->swa_block_allocator_manager = std::make_shared<FakeBlockManager>(swa_group);
+  req->swa_kv_cache_blocks = {0, 1};
+  req->swa_kv_cache_block_idx_offsets = {0, 2};  // gap at offset 1
+  req->pd_v2_decode_targets = {t};
+  req->pd_v2_decode_engine_inference_addr = "remote";
+  req->pd_v2_decode_attn_dp_group_id = 0;
+
+  ExecutorRequestManager rm;
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  PdV2KvDispatcher dispatcher(MakeDepsWithBarrier(&sender, &rm, &barrier));
+  dispatcher.CaptureEpochReqs(1, {req});
+  dispatcher.OnLayerComplete(0, 1, kNumLayers - 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // D block 0 (offset 0) gets 0xA1; D block 2 (offset 2) gets 0xA2; D block 1
+  // (offset 1, not held by P) untouched.
+  EXPECT_EQ(std::memcmp(remote_swa.data(), swa_src.data(), kSwaBlockSize), 0);
+  std::vector<uint8_t> untouched(kSwaBlockSize, 0);
+  EXPECT_EQ(std::memcmp(remote_swa.data() + kSwaBlockSize, untouched.data(), kSwaBlockSize), 0);
+  EXPECT_EQ(std::memcmp(remote_swa.data() + 2 * kSwaBlockSize, swa_src.data() + kSwaBlockSize, kSwaBlockSize), 0);
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.CompletedCountForTest(), 1u);
+  EXPECT_EQ(barrier.FailedCountForTest(), 0u);
+}
+
+// SWA block ptr / offset-array mismatch: dispatcher logs + drops SWA (fail-safe)
+// but still transfers FA and fires the barrier with a non-failed status
+// (FA path unaffected). Exercises the `swa_block_ptrs.size() != offsets.size()`
+// guard in BuildDispatchPlans.
+TEST_F(SplitFuseTransferFakeTest, SwaPtrMismatchDropsSwaKeepsFa) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> remote_swa(2 * kSwaBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterSwaPool(remote_swa.data(), remote_swa.size(), kSwaBlockSize, 2).OK());
+
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> sender_swa(2 * kSwaBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterSwaPool(sender_swa.data(), sender_swa.size(), kSwaBlockSize, 2).OK());
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize, 0x33);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+  std::vector<uint8_t> swa_src(2 * kSwaBlockSize, 0x44);
+  std::vector<void*> swa_ptrs = {swa_src.data(), swa_src.data() + kSwaBlockSize};
+
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+  t.swa_kv_pool_base_va = reinterpret_cast<uint64_t>(remote_swa.data());
+  t.swa_kv_block_ids = {0, 1};
+
+  auto fa_dev = std::make_shared<FakeBlockAllocator>(fa_ptrs);
+  auto fa_group = std::make_shared<FakeBlockGroup>(fa_dev);
+  auto swa_dev = std::make_shared<FakeBlockAllocator>(swa_ptrs);
+  auto swa_group = std::make_shared<FakeBlockGroup>(swa_dev);
+  auto req = std::make_shared<ExecutorInferRequest>();
+  req->req_id = 703;
+  req->infer_stage = InferStage::kContext;
+  req->step = 0;
+  req->is_last_prefill_step = true;
+  req->attn_dp_group_id = 0;
+  req->kv_cache_blocks = {0, 1};
+  req->block_allocator_manager = std::make_shared<FakeBlockManager>(fa_group);
+  req->swa_block_allocator_manager = std::make_shared<FakeBlockManager>(swa_group);
+  req->swa_kv_cache_blocks = {0, 1};
+  // Deliberately mismatch: only 1 offset for 2 SWA blocks.
+  req->swa_kv_cache_block_idx_offsets = {0};
+  req->pd_v2_decode_targets = {t};
+  req->pd_v2_decode_engine_inference_addr = "remote";
+  req->pd_v2_decode_attn_dp_group_id = 0;
+
+  ExecutorRequestManager rm;
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  PdV2KvDispatcher dispatcher(MakeDepsWithBarrier(&sender, &rm, &barrier));
+  dispatcher.CaptureEpochReqs(1, {req});
+  dispatcher.OnLayerComplete(0, 1, kNumLayers - 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // FA KV landed; SWA dropped (remote SWA pool untouched).
+  EXPECT_EQ(std::memcmp(remote_kv.data(), fa_src.data(), fa_src.size()), 0);
+  std::vector<uint8_t> zero(remote_swa.size(), 0);
+  EXPECT_EQ(std::memcmp(remote_swa.data(), zero.data(), remote_swa.size()), 0);
+  // SWA dropped by the pointer-mismatch guard → no dispatch failure from SWA.
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.CompletedCountForTest(), 1u);
+  EXPECT_EQ(barrier.FailedCountForTest(), 0u);
+}
+
+// SWA pool shape unavailable on the sender: the SWA write is skipped and the
+// request is marked dispatch_failed (barrier reports kFailed). FA still lands.
+TEST_F(SplitFuseTransferFakeTest, SwaPoolUnavailableFailsDispatch) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> remote_swa(2 * kSwaBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterSwaPool(remote_swa.data(), remote_swa.size(), kSwaBlockSize, 2).OK());
+
+  // Sender registers only the main KV pool — NO SWA pool → GetLocalSwaPoolShape
+  // returns false.
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize, 0x55);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+  std::vector<uint8_t> swa_src(2 * kSwaBlockSize, 0x66);
+  std::vector<void*> swa_ptrs = {swa_src.data(), swa_src.data() + kSwaBlockSize};
+
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+  t.swa_kv_pool_base_va = reinterpret_cast<uint64_t>(remote_swa.data());
+  t.swa_kv_block_ids = {0, 1};
+
+  ExecutorRequestManager rm;
+  auto req = BuildSwaReq(/*req_id=*/704, fa_ptrs, swa_ptrs, t);
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  auto deps = MakeDeps(&sender, &rm);
+  deps.barrier = &barrier;
+  PdV2KvDispatcher dispatcher(deps);
+  dispatcher.CaptureEpochReqs(1, {req});
+  dispatcher.OnLayerComplete(0, 1, kNumLayers - 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // FA KV landed; SWA skipped; barrier fired with kFailed (dispatch_failed).
+  EXPECT_EQ(std::memcmp(remote_kv.data(), fa_src.data(), fa_src.size()), 0);
+  std::vector<uint8_t> zero(remote_swa.size(), 0);
+  EXPECT_EQ(std::memcmp(remote_swa.data(), zero.data(), remote_swa.size()), 0);
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.FailedCountForTest(), 1u);
+  EXPECT_EQ(ipc.last_barrier_status_, 1);  // kBarrierStatusFailed
+}
+
+// c128 / c4 / c4-indexer compressor-state whole-slot transfer at the final
+// layer. Requires an inflight CompressorSlotResource with a slot for the req
+// (resolved on the Prefill executor) and registered c128/c4/c4i pools on both
+// sides. Exercises BuildDispatchPlans' slot-source resolution + emit_swa_c128's
+// three slot writes + the barrier notify.
+TEST_F(SplitFuseTransferFakeTest, FinalChunkTransfersCompressorState) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  std::vector<uint8_t> remote_c128(kSlotStride, 0), remote_c4(kSlotStride, 0), remote_c4i(kSlotStride, 0);
+  ASSERT_TRUE(remote.RegisterC128StatePool(remote_c128.data(), remote_c128.size(), kSlotStride, 1).OK());
+  ASSERT_TRUE(remote.RegisterC4StatePool(remote_c4.data(), remote_c4.size(), kSlotStride, 1).OK());
+  ASSERT_TRUE(remote.RegisterC4IndexerStatePool(remote_c4i.data(), remote_c4i.size(), kSlotStride, 1).OK());
+
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+  // The sender's local c128/c4/c4i pools hold the compressor-state bytes that
+  // the dispatcher RDMA-writes to the Decode side. Fill them with test data.
+  std::vector<uint8_t> sender_c128(kSlotStride, 0), sender_c4(kSlotStride, 0), sender_c4i(kSlotStride, 0);
+  for (size_t i = 0; i < kSlotStride; ++i) {
+    sender_c128[i] = static_cast<uint8_t>(0x12 + i);
+    sender_c4[i] = static_cast<uint8_t>(0x34 + i);
+    sender_c4i[i] = static_cast<uint8_t>(0x56 + i);
+  }
+  ASSERT_TRUE(sender.RegisterC128StatePool(sender_c128.data(), sender_c128.size(), kSlotStride, 1).OK());
+  ASSERT_TRUE(sender.RegisterC4StatePool(sender_c4.data(), sender_c4.size(), kSlotStride, 1).OK());
+  ASSERT_TRUE(sender.RegisterC4IndexerStatePool(sender_c4i.data(), sender_c4i.size(), kSlotStride, 1).OK());
+
+  // Compressor slot resource: capacity 1 → the single alloc returns slot 0.
+  RuntimeConfig rc;
+  rc.max_batch_size = 1;
+  rc.max_pp_batch_num = 1;
+  auto slot_res = std::make_shared<CompressorSlotResource>();
+  slot_res->Init(rc);
+  slot_res->Alloc(705);
+  ASSERT_EQ(slot_res->Get(705), 0);
+  InflightResourceManager irm;
+  irm.RegisterResource("compressor_slot", slot_res);
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize, 0x77);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+  t.decode_compressor_slot_id = 0;
+  t.c128_state_base_va = reinterpret_cast<uint64_t>(remote_c128.data());
+  t.c128_slot_stride_bytes = kSlotStride;
+  t.c4_state_base_va = reinterpret_cast<uint64_t>(remote_c4.data());
+  t.c4_slot_stride_bytes = kSlotStride;
+  t.c4_indexer_state_base_va = reinterpret_cast<uint64_t>(remote_c4i.data());
+  t.c4_indexer_slot_stride_bytes = kSlotStride;
+
+  // Plain req (no SWA blocks) carrying the compressor-state transfer targets.
+  ExecutorRequestManager rm;
+  auto req = BuildReq(/*req_id=*/705, /*is_last_prefill_step=*/true, reinterpret_cast<uint64_t>(remote_kv.data()),
+                      fa_ptrs);
+  req->pd_v2_decode_targets = {t};
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  auto deps = MakeDeps(&sender, &rm);
+  deps.barrier = &barrier;
+  deps.inflight_resource_mgr = &irm;
+  PdV2KvDispatcher dispatcher(deps);
+  dispatcher.CaptureEpochReqs(1, {req});
+  dispatcher.OnLayerComplete(0, 1, kNumLayers - 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // FA KV landed.
+  EXPECT_EQ(std::memcmp(remote_kv.data(), fa_src.data(), fa_src.size()), 0);
+  // The three compressor-state slots landed byte-for-byte from the sender pools
+  // (source = sender pool base + slot*stride, slot id 0 → base).
+  EXPECT_EQ(std::memcmp(remote_c128.data(), sender_c128.data(), kSlotStride), 0) << "c128 slot content mismatch";
+  EXPECT_EQ(std::memcmp(remote_c4.data(), sender_c4.data(), kSlotStride), 0) << "c4 slot content mismatch";
+  EXPECT_EQ(std::memcmp(remote_c4i.data(), sender_c4i.data(), kSlotStride), 0) << "c4i slot content mismatch";
+  // Barrier completes cleanly (no dispatch failure).
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.CompletedCountForTest(), 1u);
+  EXPECT_EQ(barrier.FailedCountForTest(), 0u);
+  EXPECT_EQ(ipc.last_barrier_status_, 0);  // kOk
+}
+
+// No SWA / no compressor-slot targets on the req: emit_swa_c128 is a no-op,
+// FA transfer + barrier behave exactly as pre-v4. Locks in the "non-v4 /
+// SWA-disabled request is unaffected" backwards-compat invariant.
+TEST_F(SplitFuseTransferFakeTest, NoSwaNoCompressorStateTransfer) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize, 0x99);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+
+  // Plain req (no SWA blocks, no compressor slot): swa_kv_block_ids empty and
+  // decode_compressor_slot_id == -1.
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+
+  ExecutorRequestManager rm;
+  auto req = BuildReq(/*req_id=*/706, /*is_last_prefill_step=*/true, reinterpret_cast<uint64_t>(remote_kv.data()),
+                      fa_ptrs);
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  auto deps = MakeDeps(&sender, &rm);
+  deps.barrier = &barrier;
+  PdV2KvDispatcher dispatcher(deps);
+  dispatcher.CaptureEpochReqs(1, {req});
+  dispatcher.OnLayerComplete(0, 1, kNumLayers - 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  EXPECT_EQ(std::memcmp(remote_kv.data(), fa_src.data(), fa_src.size()), 0);
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.CompletedCountForTest(), 1u);
+  EXPECT_EQ(barrier.FailedCountForTest(), 0u);
+  EXPECT_EQ(ipc.last_barrier_status_, 0);  // kOk
+}
+
+// Abandoned-epoch path: the epoch ends BEFORE its final layer fires (forward
+// abort / executor short-circuit). SealEpoch reclaims the leftover dispatch
+// plans and — the regression this test pins — notifies the Decode-side
+// barrier with dispatch_failed=true so Decode un-blocks instead of waiting
+// forever for a final-layer WaitAndNotify that will never arrive.
+TEST_F(SplitFuseTransferFakeTest, AbandonedEpochNotifiesDecodeBarrierFailed) {
+  MooncakeExecutorConnector remote, sender;
+  ASSERT_TRUE(remote.Initialize(ExecConfig("remote", 0, 24000)).OK());
+  std::vector<uint8_t> remote_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(remote.RegisterKvPool(remote_kv.data(), remote_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+
+  ASSERT_TRUE(sender.Initialize(ExecConfig("sender", 0, 24001)).OK());
+  std::vector<uint8_t> sender_kv(kNumBlocks * kBlockSize, 0);
+  ASSERT_TRUE(sender.RegisterKvPool(sender_kv.data(), sender_kv.size(), kBlockSize, kNumBlocks, kNumLayers).OK());
+
+  std::vector<uint8_t> fa_src(kNumBlocks * kBlockSize, 0xAA);
+  std::vector<void*> fa_ptrs = {fa_src.data(), fa_src.data() + kBlockSize};
+
+  DecodeTargetLite t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = reinterpret_cast<uint64_t>(remote_kv.data());
+  t.kv_block_ids = {0, 1};
+  t.cached_block_count = 0;
+
+  ExecutorRequestManager rm;
+  auto req = BuildReq(/*req_id=*/707, /*is_last_prefill_step=*/true, reinterpret_cast<uint64_t>(remote_kv.data()),
+                      fa_ptrs);
+  req->pd_v2_decode_targets = {t};
+  rm.AddInferRequest(req->req_id, req);
+
+  IpcFuncWrapper ipc;
+  PdV2KvBarrier::Deps bd;
+  bd.connector = &sender;
+  bd.ipc_func_wrapper = &ipc;
+  bd.poll_interval = std::chrono::microseconds(50);
+  bd.per_req_timeout = std::chrono::milliseconds(2000);
+  PdV2KvBarrier barrier(bd);
+
+  // transfer_layer_chunk_size=1: layer 0 is a (non-final) chunk-end layer, so
+  // the first OnLayerComplete creates the dispatch plan + submits the first
+  // chunk — while the final layer (and its WaitAndNotify) never fires.
+  auto deps = MakeDeps(&sender, &rm, /*transfer_layer_chunk_size=*/1);
+  deps.barrier = &barrier;
+  PdV2KvDispatcher dispatcher(deps);
+
+  dispatcher.CaptureEpochReqs(1, {req});
+  dispatcher.OnLayerComplete(/*rank=*/0, /*epoch_id=*/1, /*layer_index=*/0);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // Epoch torn down mid-forward: OnEpochEnd must reclaim the plan AND fail-
+  // notify the barrier for the request.
+  dispatcher.OnEpochEnd(0, 1);
+  ASSERT_TRUE(dispatcher.WaitUntilIdleForTest());
+
+  // The barrier drained the request with a FAILED outcome (dispatch_failed
+  // seeded by the abandoned-epoch path), reported to the Decode engine.
+  ASSERT_TRUE(WaitForBarrierOutcomes(barrier, 1));
+  EXPECT_EQ(barrier.FailedCountForTest(), 1u);
+  EXPECT_EQ(barrier.CompletedCountForTest(), 0u);
+  EXPECT_EQ(ipc.last_barrier_req_id_, 707);
   EXPECT_EQ(ipc.last_barrier_status_, 1);  // kBarrierStatusFailed
 }
 

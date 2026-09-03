@@ -6,6 +6,7 @@
 #include "batch_scheduler/event_driven_scheduler/global_cache_query_hook.h"
 
 #include "configure/environment.h"
+#include "pd_v2/public/pd_v2_model_traits.h"
 #include "profiler/reporter.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
@@ -122,15 +123,40 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
   size_t req_step_block_num = 0;
   size_t shared_token_num = 0;
 
+  // PD + DSV4-attn 简化实现：pd_v2 Decode 节点对启用 SWA/compressor 的模型"注册请求
+  // 但不复用 prefix cache"。原因：SWA 滑窗 KV 与 compressor(c4/c128)/indexer 状态在 PD
+  // 跨节点场景下与 prefix 命中复用存在不一致（串行/并发均会导致 decode 乱码）——SWA 的
+  // block 内容与 token 位置解耦（滑窗滚动），Decode 命中的前缀 SWA block 布局与 Prefill
+  // 侧不一致，直接复用会读到错位数据。做法：仍然照常调用 GetRequestPrefixBlockNumber ——
+  // 它内部通过 CreateCachedRequest 承担"把请求注册进 cache manager"的职责，绝不能跳过，
+  // 否则后续 GetRequestStepBlockNumber / AllocateRequestBlocks 会因 "req not exist" 崩溃
+  // —— 但把 check_token_num 传 0，使其匹配 0 个前缀块、shared=0、cached_blocks 为空，
+  // 从而由 GetRequestStepBlockNumber/AllocateRequestBlocks 全新分配全部 block，再由 peer
+  // Prefill 全量 RDMA 回传全部 KV，从根本上规避跨节点状态不一致。代价是传输量增大，后续
+  // 再优化。DirectCacheManager（D 关 prefix cache）本就恒返回 shared=0，不受影响。
+  // 判定基于模型能力开关（use_dsv4_attn）而非模型名，进程内不变，缓存一次。
+  // TODO(winminkong): will be removed after pd_v2 Decode supports SWA prefix cache reuse
+  const bool no_prefix_reuse_for_pd_decode = defer_admission_on_block_full_ && pd_v2::ModelUsesDsv4Attention();
+
+  KLLM_LOG_DEBUG << "GlobalCacheQueryHook: req_id=" << req->req_id
+                << " no_prefix_reuse_for_pd_decode=" << no_prefix_reuse_for_pd_decode
+                << ", planning_workload.prefill_start_offset=" << planning_workload.prefill_start_offset;
   if (planning_workload.prefill_start_offset == 0) {
-    cache_manager->GetRequestPrefixBlockNumber(req->req_id, req->GetPrefillingTokens(), seq_token_num, shared_block_num,
-                                               req_step_block_num, shared_token_num);
+    // DSV4-attn pd_v2 Decode：check_token_num=0 → 只注册请求、不匹配任何前缀块（全量接收 KV）。
+    const size_t check_token_num = no_prefix_reuse_for_pd_decode ? 0 : seq_token_num;
+    if (no_prefix_reuse_for_pd_decode) {
+      KLLM_LOG_DEBUG << "GlobalCacheQueryHook: req_id=" << req->req_id
+                     << " pd_v2 Decode + SWA model → 注册但不复用 prefix cache（全量接收 KV）";
+    }
+    cache_manager->GetRequestPrefixBlockNumber(req->req_id, req->GetPrefillingTokens(), check_token_num,
+                                               shared_block_num, req_step_block_num, shared_token_num);
     if (shared_token_num > 0) {
       REPORT_COUNTER("prefix_cache_hit_req_num", static_cast<size_t>(1));
       REPORT_COUNTER("prefix_cache_hit_token_num", shared_token_num);
       REPORT_COUNTER("prefix_cache_hit_block_num", shared_block_num);
       KLLM_LOG_SCHEDULER << "GlobalCacheQueryHook: req_id=" << req->req_id
-                         << " find shared_block_num=" << shared_block_num << ", shared_token_num=" << shared_token_num;
+                         << " find shared_block_num=" << shared_block_num << ", shared_token_num=" << shared_token_num
+                         << ", req_step_block_num=" << req_step_block_num;
       // Single source of truth: the Request member. Works even when req_ctx is null (pd_v2
       // Prefill). KsanaPythonOutput / StreamingIterator read it back for the access log.
       req->prefix_cache_hit_tokens = static_cast<int>(shared_token_num);
@@ -143,7 +169,7 @@ bool GlobalCacheQueryHook::PrepareRequest(InferRequestPtr& req, std::shared_ptr<
   RuntimeConfig runtime_config;
   Singleton<Environment>::GetInstance()->GetRuntimeConfig(runtime_config);
   req_step_block_num =
-      cache_manager->GetRequestStepBlockNumber(req->req_id, seq_token_num, runtime_config.mtp_step_num);
+      cache_manager->GetRequestStepBlockNumber(req->req_id, seq_token_num + runtime_config.mtp_step_num);
 
   KLLM_LOG_SCHEDULER << "GlobalCacheQueryHook: req_id=" << req->req_id << ", seq_token_num=" << seq_token_num
                      << ", req_step_block_num=" << req_step_block_num << ", shared_token_num=" << shared_token_num;

@@ -11,9 +11,11 @@
 #include "layers/paged_dsv4_attention_layer.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
+#include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
 #include "profiler/profile_event.h"
 #include "utils/indexer_skip_config.h"
 #include "utils/memory_utils.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
@@ -313,6 +315,22 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
 
       skip_tokens += current_tokens;
     }
+  }
+
+  // pd_v2 Prefill: per-layer KV-write hook. DSv4 attention runs through this
+  // Dsv4Mqa module (FlashDsv4AttentionLayer), NOT flash_mla_attention_layer, so
+  // the PdV2 layer-progress hook must be replicated here. Without it the tracker
+  // never observes any layer completing → the final-layer barrier never fires →
+  // KV is never RDMA-written back and the barrier is never reported → the engine
+  // side PdV2PrefillCompletion never gets barrier_done → SendPrefillComplete is
+  // never sent → the Decode peer hangs forever in preprocessing. IsActive()
+  // gates this to Prefill-role executors that wired the PdV2 tracker; it is a
+  // no-op on Decode / non-pd_v2 processes. layer_idx_ is the global layer index
+  // (0..num_layer-1), matching the tracker's Initialize(num_layer).
+  auto pd_v2_tracker = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
+  if (pd_v2_tracker->IsActive()) {
+    pd_v2_tracker->RecordLayerProgress(rank, layer_idx_,
+                                       forwarding_context.GetContext()->device->GetPrimaryComputeStream());
   }
 
   // Restore output shape after attention (in hidden_buffer_tensors_0)

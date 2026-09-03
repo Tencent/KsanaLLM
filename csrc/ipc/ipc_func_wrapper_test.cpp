@@ -27,6 +27,7 @@
 #ifdef ENABLE_MULTICAST
 #  include "ipc/functions/init_multicast_communication.h"
 #endif
+#include "ipc/functions/pd_v2_compressor_slot.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "profiler/timer.h"
 #include "runtime/infer_request.h"
@@ -63,6 +64,125 @@ class IpcFuncWrapperCommunicationTest : public ::testing::Test {
   ncclUniqueId nccl_uid;
 #endif
 };
+
+// ============================================================================
+// pd_v2 (DeepSeek-V4) compressor-slot IPC round-trip tests (fork-based)
+// ============================================================================
+// These tests fork out an executor child process. They are deliberately placed
+// BEFORE the multicast tests below, because the multicast tests initialize a
+// CUDA context in the parent process; forking afterwards would make the child's
+// cudaSetDevice fail with "initialization error" and abort the child.
+
+// End-to-end engine→executor reserve/release over the real IPC channels.
+// Executor child: registers the answerer (SetPdV2CompressorSlotFn) and reports
+// ready (AddExecutor). Engine parent: waits for the executor, then drives
+// IpcFuncWrapper::PdV2ReserveCompressorSlot / PdV2ReleaseCompressorSlot and
+// asserts the executor's reply round-trips (slot id + ok flag).
+TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveAndReleaseRoundTripOverIpc) {
+  const size_t executor_num = 1;
+
+  auto ExecutorFunc = [&](const int executor_id) {
+    auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
+    // Answerer: reserve (op=0) returns slot 5; release (op=1) ok.
+    executor_wrapper->SetPdV2CompressorSlotFn([](uint32_t op, uint64_t /*req_id*/, int64_t* out_slot) -> bool {
+      if (op == 0) {
+        if (out_slot) *out_slot = 5;
+      } else {
+        if (out_slot) *out_slot = -1;
+      }
+      return true;
+    });
+    // Report ready to the engine.
+    EXPECT_TRUE(executor_wrapper->AddExecutor().OK());
+    // Keep alive until the engine drives the round trip.
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    std::exit(0);
+  };
+
+  auto EngineFunc = [&]() {
+    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    std::vector<int64_t> executor_pids;
+    engine_wrapper->WaitAllExecutorsReady(executor_pids);
+    EXPECT_EQ(executor_pids.size(), executor_num);
+
+    // Reserve: engine → executor → slot id 5.
+    int64_t slot = -1;
+    Status s = engine_wrapper->PdV2ReserveCompressorSlot(/*rank=*/0, /*req_id=*/1234, &slot);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+    EXPECT_EQ(slot, 5);
+
+    // Release: engine → executor → ok.
+    s = engine_wrapper->PdV2ReleaseCompressorSlot(0, 1234);
+    EXPECT_TRUE(s.OK()) << s.GetMessage();
+
+    engine_wrapper->Shutdown();
+  };
+
+  std::vector<pid_t> pids;
+  pids.reserve(executor_num);
+  for (size_t executor_id = 0; executor_id < executor_num; ++executor_id) {
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0) << "Fork failed";
+    if (pid == 0) {  // Child process
+      ExecutorFunc(executor_id);
+    }
+    pids.push_back(pid);
+  }
+
+  EngineFunc();
+
+  // Wait and check child process.
+  for (pid_t pid : pids) {
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+  }
+}
+
+// Reserve against a peer that never registers the answerer: the executor still
+// replies, but with ok=false and slot=-1 (no resource / unbound fn). Locks in
+// the "executor not booted with CompressorSlotResource" degradation path.
+TEST(IpcFuncWrapperPdV2CompressorSlotTest, ReserveWithoutAnswererReturnsFailure) {
+  const size_t executor_num = 1;
+
+  auto ExecutorFunc = [&](const int executor_id) {
+    // NOTE: no SetPdV2CompressorSlotFn — the callable stays unbound, so the
+    // executor replies ok=false / slot=-1.
+    auto executor_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, false, executor_id);
+    EXPECT_TRUE(executor_wrapper->AddExecutor().OK());
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    std::exit(0);
+  };
+
+  auto EngineFunc = [&]() {
+    auto engine_wrapper = std::make_shared<IpcFuncWrapper>(executor_num, true, -1);
+    std::vector<int64_t> executor_pids;
+    engine_wrapper->WaitAllExecutorsReady(executor_pids);
+    EXPECT_EQ(executor_pids.size(), executor_num);
+
+    int64_t slot = -1;
+    Status s = engine_wrapper->PdV2ReserveCompressorSlot(0, 99, &slot);
+    // response->finished == false -> wrapper maps it to a runtime-failed Status.
+    EXPECT_FALSE(s.OK());
+    EXPECT_EQ(s.GetCode(), RET_RUNTIME_FAILED);
+    EXPECT_EQ(slot, -1);
+
+    engine_wrapper->Shutdown();
+  };
+
+  pid_t pid = fork();
+  ASSERT_GE(pid, 0) << "Fork failed";
+  if (pid == 0) {
+    ExecutorFunc(0);
+  }
+  EngineFunc();
+
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
 
 // ============================================================================
 // Basic Multicast Tests
@@ -454,6 +574,74 @@ TEST(ReportGlobalCachePutDoneIpcTest, ExecutorReportsToEngine) {
 
   engine.GetIpcFuncProxy()->Destroy();
   engine.GetIpcFuncProxy()->UnlinkIpcResource();
+}
+
+// ============================================================================
+// pd_v2 (DeepSeek-V4) compressor-slot IPC surface
+// ============================================================================
+//
+// IpcFuncWrapper::SetPdV2CompressorSlotFn binds the shared
+// PdV2CompressorSlotCallable that the executor-side answerer uses for
+// reserve/release. The registration of IPC_FUNC_PD_V2_COMPRESSOR_SLOT in
+// SetIpcFunctions (ipc_func_wrapper.cpp) is exercised by constructing a
+// wrapper (its ctor calls SetIpcFunctions), and the bind is verified by
+// driving the callable directly through the proxy.
+TEST(IpcFuncWrapperPdV2CompressorSlotTest, SetFnWiresSharedCallable) {
+  // Engine-side wrapper ctor registers IPC_FUNC_PD_V2_COMPRESSOR_SLOT and all
+  // other funcs (SetIpcFunctions). No IPC traffic happens in this test; the
+  // executor_num=1 engine wrapper only creates shared-memory channels.
+  const size_t executor_num = 1;
+  auto wrapper = std::make_shared<IpcFuncWrapper>(executor_num, /*is_engine=*/true, /*executor_id=*/-1);
+
+  // The shared callable exists right after construction (registered in
+  // SetIpcFunctions). Unbound -> finished=false, slot=-1.
+  {
+    auto callable = wrapper->GetIpcFuncProxy()->GetSharedIpcFuncCallable<PdV2CompressorSlotCallable>(
+        IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
+    ASSERT_NE(callable, nullptr);
+    PdV2CompressorSlotRequest req;
+    req.op = 0;
+    req.req_id = 1;
+    PdV2CompressorSlotResponse rsp;
+    EXPECT_TRUE(callable->Call(&req, &rsp, nullptr).OK());
+    EXPECT_FALSE(rsp.finished);
+    EXPECT_EQ(rsp.slot_id, -1);
+  }
+
+  // Bind the answerer via IpcFuncWrapper::SetPdV2CompressorSlotFn.
+  wrapper->SetPdV2CompressorSlotFn([](uint32_t op, uint64_t /*req_id*/, int64_t* out_slot) -> bool {
+    if (op == 0) {
+      if (out_slot) *out_slot = 13;
+    } else {
+      if (out_slot) *out_slot = -1;
+    }
+    return true;
+  });
+
+  // Same shared callable now dispatches to the bound fn.
+  auto callable =
+      wrapper->GetIpcFuncProxy()->GetSharedIpcFuncCallable<PdV2CompressorSlotCallable>(IPC_FUNC_PD_V2_COMPRESSOR_SLOT);
+  ASSERT_NE(callable, nullptr);
+  {
+    PdV2CompressorSlotRequest req;
+    req.op = 0;  // reserve
+    req.req_id = 7;
+    PdV2CompressorSlotResponse rsp;
+    EXPECT_TRUE(callable->Call(&req, &rsp, nullptr).OK());
+    EXPECT_TRUE(rsp.finished);
+    EXPECT_EQ(rsp.slot_id, 13);
+  }
+  {
+    PdV2CompressorSlotRequest req;
+    req.op = 1;  // release
+    req.req_id = 7;
+    PdV2CompressorSlotResponse rsp;
+    EXPECT_TRUE(callable->Call(&req, &rsp, nullptr).OK());
+    EXPECT_TRUE(rsp.finished);
+    EXPECT_EQ(rsp.slot_id, -1);
+  }
+
+  wrapper->Shutdown();
 }
 
 }  // namespace ksana_llm

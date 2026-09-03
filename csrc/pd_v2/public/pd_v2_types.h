@@ -85,6 +85,34 @@ struct DecodeTargetLite {
   // skipped. See wire DecodeTarget for the full rationale.
   uint32_t cached_block_count = 0;
   uint32_t decode_prefix_cache_offset = 0;
+
+  // DeepSeek-V4 SWA + c128_state transfer targets (runtime-local mirror of the
+  // wire DecodeTarget fields). All default to "disabled" so non-v4 / non-SWA
+  // requests behave exactly as before (dispatcher skips empty/negative fields).
+  //
+  // SWA pool (block-addressed, same shape model as the main KV pool):
+  //   target_va = swa_kv_pool_base_va + swa_block_id * swa_block_size.
+  uint64_t swa_kv_pool_base_va = 0;
+  std::vector<int> swa_kv_block_ids;
+  // Number of leading SWA blocks that hit the prefix cache on Decode (shared,
+  // content-fixed). Prefill dispatcher skips writing these — symmetric with FA's
+  // cached_block_count — so it doesn't overwrite SWA KV another request is
+  // actively decoding from. 0 = no skip. See wire DecodeTarget for rationale.
+  uint32_t swa_cached_block_count = 0;
+  // c128 compressor-state pool (slot-addressed):
+  //   target_va = c128_state_base_va + decode_compressor_slot_id * c128_slot_stride_bytes.
+  //   decode_compressor_slot_id < 0 => no c128_state transfer for this rank.
+  uint64_t c128_state_base_va = 0;
+  int32_t decode_compressor_slot_id = -1;
+  uint64_t c128_slot_stride_bytes = 0;
+  // c4 / c4-indexer compressor-state pools (slot-addressed, structurally
+  // identical to c128; reuse the same decode_compressor_slot_id):
+  //   target_va = c4_state_base_va + decode_compressor_slot_id * c4_slot_stride_bytes.
+  //   target_va = c4_indexer_state_base_va + decode_compressor_slot_id * c4_indexer_slot_stride_bytes.
+  uint64_t c4_state_base_va = 0;
+  uint64_t c4_slot_stride_bytes = 0;
+  uint64_t c4_indexer_state_base_va = 0;
+  uint64_t c4_indexer_slot_stride_bytes = 0;
 };
 
 // Prefill-side per-request metrics shipped back to Decode on completion, so the Decode

@@ -23,15 +23,15 @@ namespace ksana_llm {
 
 class IpcFuncWrapper {
  public:
-  using KvQueryFn = std::function<bool(uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)>;
+  using KvQueryFn = std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)>;
 
   void SetPdV2KvPoolQueryFn(KvQueryFn fn) { kv_query_fn_ = std::move(fn); }
 
-  Status PdV2GetKvPoolBaseVa(int /*rank*/, uint64_t* kv_pool_base_va, uint64_t* total_bytes, uint64_t* block_size,
-                             uint64_t* num_blocks, uint64_t* num_layers) {
+  Status PdV2GetKvPoolBaseVa(int /*rank*/, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
+                             uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers) {
     if (!kv_query_fn_) return Status(RET_RUNTIME_FAILED, "fake ipc: no kv query fn registered");
     uint64_t b = 0, t = 0, s = 0, n = 0, l = 0;
-    bool ok = kv_query_fn_(&b, &t, &s, &n, &l);
+    bool ok = kv_query_fn_(pool_type, &b, &t, &s, &n, &l);
     if (kv_pool_base_va) *kv_pool_base_va = b;
     if (total_bytes) *total_bytes = t;
     if (block_size) *block_size = s;
@@ -57,6 +57,26 @@ class IpcFuncWrapper {
   int64_t last_barrier_req_id_ = -1;
   uint8_t last_barrier_status_ = 0;
   int barrier_report_count_ = 0;
+
+  // pd_v2 M1 compressor-slot reserve/release stubs. The fake resolves reserve
+  // through slot_fn_ (bound in-process); release is a no-op. Enough for the
+  // connector .cpp to compile + link in the coverage tests.
+  using SlotFn = std::function<bool(uint32_t, uint64_t, int64_t*)>;
+  void SetPdV2CompressorSlotFn(SlotFn fn) { slot_fn_ = std::move(fn); }
+  Status PdV2ReserveCompressorSlot(int /*rank*/, uint64_t req_id, int64_t* out_slot_id) {
+    int64_t slot = -1;
+    bool ok = slot_fn_ ? slot_fn_(0, req_id, &slot) : false;
+    if (out_slot_id) *out_slot_id = slot;
+    return ok ? Status() : Status(RET_RUNTIME_FAILED, "fake ipc: reserve compressor slot failed");
+  }
+  Status PdV2ReleaseCompressorSlot(int /*rank*/, uint64_t req_id) {
+    if (slot_fn_) {
+      int64_t slot = -1;
+      slot_fn_(1, req_id, &slot);
+    }
+    return Status();
+  }
+  SlotFn slot_fn_;
 };
 
 }  // namespace ksana_llm

@@ -22,6 +22,7 @@ namespace ksana_llm {
 
 class ExecutorRequestManager;
 class ExecutorInferRequest;
+class InflightResourceManager;
 
 namespace pd_v2 {
 
@@ -45,6 +46,11 @@ class PdV2KvDispatcher {
     bool use_mla = false;
     // Optional; nullptr in tests / when unwired.
     PdV2KvBarrier* barrier = nullptr;
+
+    // DeepSeek-V4: inflight resource manager on this Prefill executor, used to
+    // resolve the request's local compressor slot id (source) for the
+    // c128_state RDMA write. nullptr disables c128 transfer (non-DSv4 / tests).
+    InflightResourceManager* inflight_resource_mgr = nullptr;
   };
 
   explicit PdV2KvDispatcher(Deps deps);
@@ -77,6 +83,22 @@ class PdV2KvDispatcher {
     std::string target_server_name;
     std::vector<void*> block_ptrs;
     uint32_t cached = 0;
+
+    // DeepSeek-V4 SWA source block pointers (this Prefill rank's own SWA blocks),
+    // parallel to picked->swa_kv_block_ids. Empty when no SWA transfer.
+    std::vector<void*> swa_block_ptrs;
+    // DeepSeek-V4 c128_state source: this Prefill rank's local c128 slot pointer
+    // (c128_base + prefill_slot_id * slot_stride) and the per-slot byte length.
+    // c128_src == nullptr when no c128 transfer for this req/rank.
+    void* c128_src = nullptr;
+    size_t c128_len = 0;
+    // DeepSeek-V4 c4 / c4-indexer_state sources: same structure as c128
+    // (base + prefill_slot_id * slot_stride) and per-slot byte length.
+    // nullptr when no transfer for this req/rank.
+    void* c4_src = nullptr;
+    size_t c4_len = 0;
+    void* c4_indexer_src = nullptr;
+    size_t c4_indexer_len = 0;
   };
 
   std::vector<ReqDispatchPlan> BuildDispatchPlans(int rank, uint64_t epoch_id) const;

@@ -83,7 +83,7 @@ void InitSwaBasePointersIfNeeded(MqaSharedAttentionMeta& mqa_shared, const ReqPt
   void** layer_tail_indexer_ptr = mqa_shared.layer_tail_indexer_cache_ptr_tensor.GetPtr<void*>() + 1;
   uint8_t* const cache_base_ptr = static_cast<uint8_t*>(swa_pool_base);
 
-  KLLM_LOG_INFO << fmt::format(
+  KLLM_LOG_DEBUG << fmt::format(
       "init MQA SWA pool base_ptr={} swa_pool_block_num={} swa_block_size={} block_size(main)={}",
       static_cast<const void*>(cache_base_ptr), swa_pool_block_num, mqa_shared.swa_block_size, mqa_shared.block_size);
 

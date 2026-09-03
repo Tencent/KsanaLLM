@@ -77,8 +77,8 @@ class FakePdV2Connector : public PdV2ConnectorInterface {
   Status SubmitPrefillRequest(uint64_t req_id, const std::vector<int>& input_tokens,
                               const std::vector<int>& kv_pool_block_ids, const SamplingConfigWire& sampling_config,
                               uint32_t attn_dp_group_id, uint32_t cached_block_count,
-                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete,
-                              void* ctx) override;
+                              uint32_t decode_prefix_cache_offset, PdRequestCompleteCb on_complete, void* ctx,
+                              const PdV2SwaC128Submit& swa_c128 = PdV2SwaC128Submit{}) override;
   bool HasHealthyPrefillPeer() const override;
   Status Release(uint64_t req_id) override;
 

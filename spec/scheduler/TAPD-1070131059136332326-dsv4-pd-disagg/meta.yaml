@@ -1,0 +1,67 @@
+skill_version: "0.4.1"
+status: reviewing
+complexity: L
+work_type: feature
+subdomain: scheduler
+cross_subdomains: [distributed, models, cache_manager]
+
+source:
+  type: tapd
+  id: "1070131059136332326"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059136332326"
+  workspace_id: "70131059"
+  fetch_status: ok
+  upload_status: n/a
+
+execution_env:
+  coding:
+    agent: "codebuddy"
+    last_active: 2026-09-02T18:22:03+0800
+  container:
+    agent: "mnet-server remote shell (dev GPU machine)"
+    last_run: 2026-09-01T12:10:00+0800
+
+models:
+  review: opus
+
+handoff:
+  pending: false
+  manifest: 2-handoff-manifest.json
+  produced_at: null          # 补档：未按标准流程产出 manifest
+  produced_by_commit: "54f17e3c"
+  consumed_at: 2026-09-01T12:10:00+0800
+  consumed_by_commit: "54f17e3c"
+
+verify_attempts: 3
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: 2026-09-02T18:22:03+0800, stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:    {produced_at: 2026-09-02T18:22:03+0800, stale: false, revision: 1, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:         {produced_at: 2026-09-02T18:22:03+0800, stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:      {produced_at: null, stale: false, revision: 0, produced_by_env: n/a}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: pass}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: pass}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: 2026-09-02T18:22:03+0800, stale: false, revision: 1, filename: "4-reviews/20260902-1822-go_only.md", mode: go_only, model: opus}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: 2026-07-20T23:49:16+0800, by: tapd, env: coding, reason: "TAPD story 创建（dsv4 支持 PD分离）"}
+  - {status: draft, at: 2026-09-02T18:22:03+0800, by: /ai-clarify, env: coding, reason: "补档（backfill）：需求已实现，依据 TAPD + 开发计划文档 + MR !1936 事后产出澄清文档"}
+  - {status: designing, at: 2026-09-02T18:22:03+0800, by: /ai-design, env: coding, reason: "补档：依据已落地代码与 .codebuddy/plans/deepseek-v4-pd-v2-swa-transfer_5a77599b.md 产出改动地图"}
+  - {status: developing, at: 2026-07-21T00:00:00+0800, by: /ai-go, env: coding, reason: "实际开发于 2026-07 至 2026-08 完成（30 commits，13c84c76..54f17e3c）"}
+  - {status: pending_verification, at: 2026-09-01T10:00:00+0800, by: /ai-go, env: coding, reason: "补档标记：代码合入评审修复后进入验证"}
+  - {status: verifying, at: 2026-09-01T12:10:00+0800, by: /ai-verify, env: container, reason: "远程 GPU 机器编译 100% + 相关单测全部通过（详见 4-reviews 报告 E 节）；3 次编译修复迭代（9eaa5ae9/a5e68d2b/54f17e3c）"}
+  - {status: reviewing, at: 2026-09-02T18:22:03+0800, by: /ai-review, env: coding, reason: "补档：MR !1936 人工评审（zakwang 12 条 + xingjinglu 16 条）已全部处理并 resolved，汇总为 go_only 评审报告"}
+
+skipped_phases: []          # 注：2/3 号产物（coding-snapshot / handoff-manifest / verify-report）未按标准流程落盘，验证以远程编译+单测实测代替，证据见 4-reviews 报告
+paused_from: null
+blocked_reason: null
+blocked_at: null

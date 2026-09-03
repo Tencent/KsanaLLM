@@ -147,7 +147,10 @@ class Environment {
   // TODO(robertyuan): remove later.
   Status UpdateModelConfig();
 
-  void SetModelConfig(ModelConfig &model_config) { model_config_ = model_config; }
+  void SetModelConfig(ModelConfig &model_config) {
+    model_config_ = model_config;
+    model_config_initialized_ = true;
+  }
   void SetBatchSchedulerConfig(BatchSchedulerConfig &batch_manager_config) {
     schedule_config_parser_.SetBatchSchedulerConfig(batch_manager_config);
   }

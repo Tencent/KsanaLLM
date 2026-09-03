@@ -6,6 +6,8 @@
 
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "pd_v2/public/pd_v2_connector.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -123,6 +125,67 @@ void DeepSeekV4AttentionMetaCreator::WireInflightResources(InflightResourceManag
   // CreateSharedAttentionMeta above), so static_cast is safe here.
   auto* dsv4 = static_cast<DeepSeekV4SharedAttentionMeta*>(shared_meta);
   dsv4->compressor.slot_resource_ = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
+
+  // pd_v2 (DeepSeek-V4) c1 惰性注册：把 c128 compressor-state 池注册到本进程的 executor
+  // 连接器。该 buffer (c128_state_buffer) 位于 model 的 ModelInput 上，在
+  // create_block_manager 阶段尚未分配（不同于主 KV / SWA 池），故在此 Load 后一次性 hook
+  // 注册。pd_v2 未启用 (connector 为空) 或模型无 c128 层 (buffer 空) 时 no-op。
+  // 寻址：某请求的 c128 状态位于 base + decode_slot_id * slot_stride_bytes，其中
+  //   slot_stride_bytes = total_bytes / slot_pool_capacity (= c128_slot_num * layout_size)。
+  // TODO(winminkong): FastPathController 双 ModelInput 时每个 shared_meta 各有独立 c128_state_buffer，
+  // 本期 c128 传输假设单 ModelInput；若二次注册的 base 不同会覆盖，dual-path + pd_v2 c128
+  // 需后续单独支持（此处仅注册，warn 留待引入 dual-path 时处理）。
+  if (auto* connector = pd_v2::GetLocalExecutorPdV2Connector(); connector != nullptr) {
+    Tensor& c128_buf = dsv4->compressor.c128_state_buffer;
+    const size_t total_bytes = c128_buf.GetTotalBytes();
+    const size_t slot_pool_capacity = c128_buf.shape.empty() ? 0 : c128_buf.shape[0];
+    if (total_bytes > 0 && slot_pool_capacity > 0) {
+      void* base = c128_buf.GetPtr<void>();
+      const size_t slot_stride_bytes = total_bytes / slot_pool_capacity;
+      Status s = connector->RegisterC128StatePool(base, total_bytes, slot_stride_bytes, slot_pool_capacity);
+      if (!s.OK()) {
+        KLLM_LOG_ERROR << "pd_v2 RegisterC128StatePool failed: " << s.GetMessage();
+      } else {
+        KLLM_LOG_INFO << "pd_v2 RegisterC128StatePool: base=" << base << " total_bytes=" << total_bytes
+                      << " slot_stride_bytes=" << slot_stride_bytes << " slot_pool_capacity=" << slot_pool_capacity;
+      }
+    }
+
+    // 平行注册 c4_state / c4_indexer_state 池（与 c128 同构，slot 复用同一
+    // decode_compressor_slot_id；stride 各自独立，= total_bytes / slot_pool_capacity）。
+    Tensor& c4_buf = dsv4->compressor.c4_state_buffer;
+    const size_t c4_total_bytes = c4_buf.GetTotalBytes();
+    const size_t c4_slot_pool_capacity = c4_buf.shape.empty() ? 0 : c4_buf.shape[0];
+    if (c4_total_bytes > 0 && c4_slot_pool_capacity > 0) {
+      void* base = c4_buf.GetPtr<void>();
+      const size_t slot_stride_bytes = c4_total_bytes / c4_slot_pool_capacity;
+      Status s = connector->RegisterC4StatePool(base, c4_total_bytes, slot_stride_bytes, c4_slot_pool_capacity);
+      if (!s.OK()) {
+        KLLM_LOG_ERROR << "pd_v2 RegisterC4StatePool failed: " << s.GetMessage();
+      } else {
+        KLLM_LOG_INFO << "pd_v2 RegisterC4StatePool: base=" << base << " total_bytes=" << c4_total_bytes
+                      << " slot_stride_bytes=" << slot_stride_bytes
+                      << " slot_pool_capacity=" << c4_slot_pool_capacity;
+      }
+    }
+
+    Tensor& c4_indexer_buf = dsv4->compressor.c4_indexer_state_buffer;
+    const size_t c4i_total_bytes = c4_indexer_buf.GetTotalBytes();
+    const size_t c4i_slot_pool_capacity = c4_indexer_buf.shape.empty() ? 0 : c4_indexer_buf.shape[0];
+    if (c4i_total_bytes > 0 && c4i_slot_pool_capacity > 0) {
+      void* base = c4_indexer_buf.GetPtr<void>();
+      const size_t slot_stride_bytes = c4i_total_bytes / c4i_slot_pool_capacity;
+      Status s =
+          connector->RegisterC4IndexerStatePool(base, c4i_total_bytes, slot_stride_bytes, c4i_slot_pool_capacity);
+      if (!s.OK()) {
+        KLLM_LOG_ERROR << "pd_v2 RegisterC4IndexerStatePool failed: " << s.GetMessage();
+      } else {
+        KLLM_LOG_INFO << "pd_v2 RegisterC4IndexerStatePool: base=" << base << " total_bytes=" << c4i_total_bytes
+                      << " slot_stride_bytes=" << slot_stride_bytes
+                      << " slot_pool_capacity=" << c4i_slot_pool_capacity;
+      }
+    }
+  }
 }
 
 }  // namespace ksana_llm

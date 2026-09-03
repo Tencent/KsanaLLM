@@ -141,10 +141,42 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
     const size_t total_bytes = (num_blocks + 1) * block_size;
     ModelConfig model_config;
     env_for_pd_v2_->GetModelConfig(model_config);
-    // pd_v2 注册的 num_layers 需要包含 MTP / nextn 层。KV cache block 布局按
-    // num_layer + num_nextn_predict_layers 分配；若只注册 num_layer，Prefill 侧
-    // PdV2KvDispatcher 会算错每层 element_size，导致层偏移和 MTP slot 写入错误。
-    const size_t num_layers = model_config.num_layer + model_config.num_nextn_predict_layers;
+    // pd_v2 注册的 num_layers 必须与本地 KV cache block 布局的层数【严格一致】，因为
+    // PdV2KvDispatcher 用 element_size = block_size / num_layers 反推每层字节数，再乘以
+    // 传输层数得到整块字节。block 布局层数由 pipeline_config 决定（见
+    // DeepSeekV4CacheLayout::Initialize 与 InferenceEngine 的 layer range 设置）：
+    //   本节点主层数 = upper_layer_idx - lower_layer_idx + 1
+    //   nextn/MTP 层数 = 仅当 predict_nextn(lower_nextn_layer_idx >= num_layer) 时才计入
+    // 而 MTP 层只有在运行时 mtp_step_num>0 时才会被 pipeline_config 计入。
+    //
+    // 【修复】此前用 model_config.num_layer + num_nextn_predict_layers 是错的：
+    // num_nextn_predict_layers 是模型“结构”参数（模型带 MTP 权重即 >0），与运行时是否启用
+    // MTP 无关。当 mtp_step_num=0 时，本地布局只有 num_layer 层，却被注册成 num_layer+1，
+    // 使 dispatcher 的 element_size 偏小；整块传输时 chunk_bytes = element_size * 主层数 <
+    // block_size，导致每个 FA block 尾部约 1/N 的 KV 少传 → Decode 高层 KV 为脏值 →
+    // decode 乱码/重复。改为按 pipeline_config 的实际层数计算（同时天然兼容 pipeline 并行
+    // 下本节点只持有部分层、以及 mtp_step_num=0 关闭 MTP 的情形）。
+    PipelineConfig pipeline_config;
+    env_for_pd_v2_->GetPipelineConfig(pipeline_config);
+    size_t num_layers = 0;
+    if (pipeline_config.lower_layer_idx >= 0 && pipeline_config.upper_layer_idx >= 0) {
+      const size_t main_layer_num =
+          static_cast<size_t>(pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1);
+      const bool predict_nextn =
+          static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
+      const size_t nextn_layer_num =
+          predict_nextn
+              ? static_cast<size_t>(pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1)
+              : 0;
+      num_layers = main_layer_num + nextn_layer_num;
+    } else {
+      // pipeline range 未初始化（异常兜底）：退回全模型主层数。此路径下 MTP 层未知，
+      // 不纳入（与 mtp 关闭时布局一致），至少保证不多算 MTP 层导致 element_size 偏小。
+      num_layers = model_config.num_layer;
+      KLLM_LOG_WARNING << "pd_v2 RegisterKvPool: pipeline_config layer range uninitialized "
+                       << "(lower=" << pipeline_config.lower_layer_idx << " upper=" << pipeline_config.upper_layer_idx
+                       << "), fallback num_layers=" << num_layers;
+    }
     Status s = pd_v2_connector_->RegisterKvPool(base, total_bytes, block_size, num_blocks, num_layers);
     if (!s.OK()) {
       KLLM_LOG_ERROR << "pd_v2 RegisterKvPool failed: " << s.GetMessage();
@@ -154,6 +186,38 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
     } else {
       KLLM_LOG_INFO << "pd_v2 RegisterKvPool: base=" << base << " total_bytes=" << total_bytes
                     << " block_size=" << block_size << " num_blocks=" << num_blocks << " num_layers=" << num_layers;
+    }
+
+    // pd_v2 SWA pool 注册 (DeepSeek-V4)：SWA pool 与主 KV pool 同构 —— 独立的连续显存池，
+    // 按 block_id * swa_block_size 寻址。SWA block 整块传输 (含 tail_attn/tail_indexer，
+    // 承载 c4/c4-indexer compressor 状态)，dispatcher 只需 base + swa_block_size 计算偏移。
+    // 仅当模型启用 sliding window (executor 侧注入了 swa_block_allocator_manager_) 时才注册。
+    if (swa_block_allocator_manager_ != nullptr) {
+      auto swa_group = swa_block_allocator_manager_->GetBlockAllocatorGroup(dp_group_id_);
+      if (swa_group == nullptr) {
+        KLLM_LOG_WARNING << "pd_v2 RegisterSwaPool skipped: SWA BlockAllocatorGroup(" << dp_group_id_ << ") is null";
+      } else {
+        auto swa_dev_alloc = swa_group->GetDeviceBlockAllocator(device_idx_in_dp_group_);
+        void* swa_base = (swa_dev_alloc == nullptr) ? nullptr : swa_dev_alloc->GetBlocksBasePtr();
+        if (swa_base == nullptr) {
+          KLLM_LOG_WARNING << "pd_v2 RegisterSwaPool skipped: SWA GetBlocksBasePtr() returned null "
+                              "(dp_group_id="
+                           << dp_group_id_ << " device_idx_in_dp_group=" << device_idx_in_dp_group_ << ")";
+        } else {
+          const auto& swa_cfg = swa_group->GetBlockAllocatorGroupConfig();
+          const size_t swa_num_blocks = swa_cfg.device_block_num;
+          const size_t swa_block_size = swa_cfg.block_size;
+          // One extra slot reserved by PreAllocateBlocks ((num_blocks+1)*block_size), same as main KV.
+          const size_t swa_total_bytes = (swa_num_blocks + 1) * swa_block_size;
+          Status ss = pd_v2_connector_->RegisterSwaPool(swa_base, swa_total_bytes, swa_block_size, swa_num_blocks);
+          if (!ss.OK()) {
+            KLLM_LOG_ERROR << "pd_v2 RegisterSwaPool failed: " << ss.GetMessage();
+          } else {
+            KLLM_LOG_INFO << "pd_v2 RegisterSwaPool: base=" << swa_base << " total_bytes=" << swa_total_bytes
+                          << " block_size=" << swa_block_size << " num_blocks=" << swa_num_blocks;
+          }
+        }
+      }
     }
   }
   return Status();

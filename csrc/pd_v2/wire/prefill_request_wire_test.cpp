@@ -126,6 +126,104 @@ TEST(PrefillRequestWireTest, RoundTripPrefillRequestMultiTarget) {
   EXPECT_TRUE(out.decode_targets[1].kv_block_ids.empty());
 }
 
+// DeepSeek-V4: DecodeTarget carries SWA pool base VA + c128_state target
+// (base / decode_slot_id / slot_stride) in the msgpack MAP. Verify round-trip
+// and that ToLite() mirrors them into the runtime-local struct.
+TEST(PrefillRequestWireTest, RoundTripDecodeTargetSwaC128Fields) {
+  PrefillRequest req;
+  req.decode_engine_inference_addr = "dec";
+  req.req_id = 7;
+  req.sampling_config = MakeSamplingConfig();
+
+  DecodeTarget t;
+  t.decode_attn_tp_rank_in_group = 0;
+  t.kv_pool_base_va = 0x1000;
+  t.swa_kv_pool_base_va = 0x2000;
+  t.swa_cached_block_count = 3;
+  t.c128_state_base_va = 0x3000;
+  t.decode_compressor_slot_id = 5;
+  t.c128_slot_stride_bytes = 4096;
+  t.c4_state_base_va = 0x4000;
+  t.c4_slot_stride_bytes = 2048;
+  t.c4_indexer_state_base_va = 0x5000;
+  t.c4_indexer_slot_stride_bytes = 1024;
+  req.decode_targets.push_back(t);
+
+  std::vector<uint8_t> buf;
+  SerializePrefillRequest(req, &buf);
+  PrefillRequest out;
+  ASSERT_EQ(DeserializePrefillRequest(buf.data(), buf.size(), &out), buf.size());
+  ASSERT_EQ(out.decode_targets.size(), 1u);
+  const auto& ot = out.decode_targets[0];
+  EXPECT_EQ(ot.swa_kv_pool_base_va, 0x2000u);
+  EXPECT_EQ(ot.swa_cached_block_count, 3u);
+  EXPECT_EQ(ot.c128_state_base_va, 0x3000u);
+  EXPECT_EQ(ot.decode_compressor_slot_id, 5);
+  EXPECT_EQ(ot.c128_slot_stride_bytes, 4096u);
+  EXPECT_EQ(ot.c4_state_base_va, 0x4000u);
+  EXPECT_EQ(ot.c4_slot_stride_bytes, 2048u);
+  EXPECT_EQ(ot.c4_indexer_state_base_va, 0x5000u);
+  EXPECT_EQ(ot.c4_indexer_slot_stride_bytes, 1024u);
+
+  DecodeTargetLite lite = ot.ToLite();
+  EXPECT_EQ(lite.swa_kv_pool_base_va, 0x2000u);
+  EXPECT_EQ(lite.swa_cached_block_count, 3u);
+  EXPECT_EQ(lite.c128_state_base_va, 0x3000u);
+  EXPECT_EQ(lite.decode_compressor_slot_id, 5);
+  EXPECT_EQ(lite.c128_slot_stride_bytes, 4096u);
+  EXPECT_EQ(lite.c4_state_base_va, 0x4000u);
+  EXPECT_EQ(lite.c4_slot_stride_bytes, 2048u);
+  EXPECT_EQ(lite.c4_indexer_state_base_va, 0x5000u);
+  EXPECT_EQ(lite.c4_indexer_slot_stride_bytes, 1024u);
+}
+
+// DeepSeek-V4: swa_kv_block_ids ride the PrefillStagePayload (like kv_block_ids)
+// to stay under the 64 KB notify limit. Verify round-trip.
+TEST(PrefillRequestWireTest, RoundTripStagePayloadSwaBlockIds) {
+  PrefillStagePayload payload;
+  payload.input_tokens = {1, 2, 3, 4};
+  payload.kv_block_ids = {10, 11, 12};
+  payload.swa_kv_block_ids = {20, 21};
+
+  std::vector<uint8_t> buf;
+  SerializePrefillStagePayload(payload, &buf);
+  PrefillStagePayload out;
+  ASSERT_GT(DeserializePrefillStagePayload(buf.data(), buf.size(), &out), 0u);
+  EXPECT_EQ(out.input_tokens, payload.input_tokens);
+  EXPECT_EQ(out.kv_block_ids, payload.kv_block_ids);
+  EXPECT_EQ(out.swa_kv_block_ids, payload.swa_kv_block_ids);
+}
+
+// Rolling-upgrade safety: a DecodeTarget serialized by an OLD Prefill/Decode
+// (no SWA/c128 keys) still deserializes, with the new fields defaulting to 0/-1.
+TEST(PrefillRequestWireTest, SchemaEvolutionDecodeTargetMissingSwaC128) {
+  // Hand-pack a DecodeTarget MAP with only the legacy 4 keys.
+  msgpack::sbuffer sbuf;
+  msgpack::packer<msgpack::sbuffer> pk(&sbuf);
+  pk.pack_map(4);
+  pk.pack(std::string("decode_attn_tp_rank_in_group"));
+  pk.pack(static_cast<uint32_t>(0));
+  pk.pack(std::string("kv_pool_base_va"));
+  pk.pack(static_cast<uint64_t>(0x1000));
+  pk.pack(std::string("cached_block_count"));
+  pk.pack(static_cast<uint32_t>(0));
+  pk.pack(std::string("decode_prefix_cache_offset"));
+  pk.pack(static_cast<uint32_t>(0));
+
+  DecodeTarget out;
+  msgpack::object_handle h = msgpack::unpack(sbuf.data(), sbuf.size());
+  h.get().convert(out);
+  EXPECT_EQ(out.kv_pool_base_va, 0x1000u);
+  EXPECT_EQ(out.swa_kv_pool_base_va, 0u);
+  EXPECT_EQ(out.c128_state_base_va, 0u);
+  EXPECT_EQ(out.decode_compressor_slot_id, -1);
+  EXPECT_EQ(out.c128_slot_stride_bytes, 0u);
+  EXPECT_EQ(out.c4_state_base_va, 0u);
+  EXPECT_EQ(out.c4_slot_stride_bytes, 0u);
+  EXPECT_EQ(out.c4_indexer_state_base_va, 0u);
+  EXPECT_EQ(out.c4_indexer_slot_stride_bytes, 0u);
+}
+
 TEST(PrefillRequestWireTest, RoundTripPrefillStagePayloadLargeTokens) {
   // Mimic a 32K-token prefill — the size that originally drove the
   // control-stage redesign. Body should land well above the 64 KB

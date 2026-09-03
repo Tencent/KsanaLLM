@@ -129,6 +129,15 @@ target_link_libraries(pd_v2_connector_mooncake PRIVATE
 target_link_options(pd_v2_connector_mooncake PRIVATE -Wl,--exclude-libs,ALL)
 
 if(WITH_STANDALONE_TEST)
+    # PdV2ConnectorInterface default-implementation contract test. Header-only
+    # (pd_v2_public), no fake tent needed: pins every defaulted method's
+    # behavior so non-Mooncake backends / non-DeepSeek-V4 deployments stay
+    # binary-compatible with the interface.
+    cpp_test(pd_v2_connector_interface_test
+        SRCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/pd_v2_connector_interface_test.cpp
+        DEPS pd_v2_public utils)
+
     # Cross-device copy contract test. Pins down the CUDA-runtime premises the
     # vendored Mooncake patch depends on. Skips at runtime if fewer than 2 GPUs
     # are visible. Doesn't link Mooncake; it's a pure cuda_runtime contract test.
@@ -279,7 +288,9 @@ if(WITH_STANDALONE_TEST)
             ${CMAKE_CURRENT_SOURCE_DIR}/redis_alive_store.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/fake_tent/fake_tent_engine.cpp
             ${PROJECT_SOURCE_DIR}/csrc/executor/executor_request_manager.cpp
+            ${PROJECT_SOURCE_DIR}/csrc/executor/inflight_resource.cpp
             ${PROJECT_SOURCE_DIR}/csrc/runtime/executor_infer_request.cpp
+            ${PROJECT_SOURCE_DIR}/csrc/models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.cpp
         DEPS pd_v2_public pd_v2_wire utils device cache_manager
         LIBS ${PD_V2_MOONCAKE_DEPS_PREFIX}/lib/libhiredis.a)
     if(TARGET pd_v2_split_fuse_transfer_fake_test)

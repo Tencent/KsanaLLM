@@ -152,7 +152,8 @@ std::optional<RouteArm> MooncakeEngineConnector::RouteRequest(uint64_t req_id, c
 
 Status MooncakeEngineConnector::BuildPrefillRequest(uint64_t req_id, const SamplingConfigWire& sampling_config,
                                                     uint32_t attn_dp_group_id, uint32_t cached_block_count,
-                                                    uint32_t decode_prefix_cache_offset, PrefillRequest* req) {
+                                                    uint32_t decode_prefix_cache_offset,
+                                                    const PdV2SwaC128Submit& swa_c128, PrefillRequest* req) {
   // decode_targets[].kv_pool_base_va is filled here per local Decode
   // attn-TP rank via GetKvBufferVa (IPC RPC to the per-rank executor
   // process, cached after first miss).
@@ -160,6 +161,14 @@ Status MooncakeEngineConnector::BuildPrefillRequest(uint64_t req_id, const Sampl
   req->req_id = req_id;
   req->sampling_config = sampling_config;
   req->decode_attn_dp_group_id = attn_dp_group_id;
+
+  // DeepSeek-V4: this request carries SWA / c128_state targets when the hook
+  // supplied SWA blocks. Non-v4 / non-SWA requests leave swa_c128 empty → all
+  // aux fields stay 0. c128 is needed by DeepSeek-V4 (SWA ⟹ compressor), so we
+  // gate it on SWA presence and reserve the Decode-side compressor slot here
+  // (BuildPrefillRequest already enumerates the exact per-rank device_ids).
+  const bool has_swa = !swa_c128.swa_kv_block_ids.empty();
+  std::vector<int> reserved_devices;  // device_ids whose compressor slot we reserved (for rollback / Release)
 
   const uint32_t attn_tp = config_.engine.attn_tp_decode == 0 ? 1 : config_.engine.attn_tp_decode;
   req->decode_targets.reserve(attn_tp);
@@ -198,7 +207,86 @@ Status MooncakeEngineConnector::BuildPrefillRequest(uint64_t req_id, const Sampl
     // shares the same block layout for a single request).
     t.cached_block_count = cached_block_count;
     t.decode_prefix_cache_offset = decode_prefix_cache_offset;
+
+    // DeepSeek-V4 SWA target: this rank's Decode SWA pool base VA. swa_kv_block_ids
+    // are shared across ranks and travel in the stage payload (filled below in
+    // ProcessSubmit), so only the base VA is per-target here.
+    if (has_swa) {
+      uint64_t swa_base = 0, swa_total = 0;
+      Status ss = GetSwaBufferVa(device_id, &swa_base, &swa_total);
+      if (!ss.OK()) {
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetSwaBufferVa(device_id=" << device_id << ") failed: "
+                       << ss.GetMessage() << ", aborting req " << req_id;
+        return ss;
+      }
+      t.swa_kv_pool_base_va = swa_base;
+      // prefix-cache 命中的 SWA 前缀 block 数量。所有 rank 共享同一 block 布局，
+      // 故每个 target 取同一值。peer Prefill 分发器据此跳过对共享前缀 SWA block 的
+      // 全量整块写，避免覆盖其他请求正在 decode 的滑窗 KV。
+      t.swa_cached_block_count = swa_c128.swa_cached_block_count;
+    }
+
+    // DeepSeek-V4 c128_state target: this rank's c128 pool base VA + slot stride,
+    // plus a freshly reserved Decode-side compressor slot id (M1). Reserving here
+    // (before PrefillComplete) makes the slot id known so peer Prefill can
+    // RDMA-write c128_state; CompressorSlotResource::Alloc is idempotent so the
+    // later decode-step ProcessScheduleOutput reuses this same slot.
+    if (has_swa) {
+      uint64_t c128_base = 0, c128_stride = 0;
+      Status cs = GetC128StateBufferVa(device_id, &c128_base, &c128_stride);
+      if (!cs.OK()) {
+        // SWA present but c128 pool missing on the executor is a setup error for
+        // DeepSeek-V4 — roll back any slots reserved so far and fail the request.
+        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetC128StateBufferVa(device_id=" << device_id
+                       << ") failed: " << cs.GetMessage() << ", aborting req " << req_id;
+        return cs;
+      }
+      int slot_id = -1;
+      Status rs = ReserveCompressorSlot(device_id, req_id, &slot_id);
+      if (!rs.OK()) {
+        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: ReserveCompressorSlot(device_id=" << device_id
+                       << ") failed: " << rs.GetMessage() << ", aborting req " << req_id;
+        return rs;
+      }
+      reserved_devices.push_back(device_id);
+      t.c128_state_base_va = c128_base;
+      t.c128_slot_stride_bytes = c128_stride;
+      t.decode_compressor_slot_id = slot_id;
+
+      // DeepSeek-V4 c4 / c4-indexer_state targets: same rank, same reserved
+      // slot_id; only base VA + slot stride differ per pool. Missing on the
+      // executor while SWA is present is the same setup error as c128 — roll
+      // back reserved slots and fail.
+      uint64_t c4_base = 0, c4_stride = 0;
+      Status c4s = GetC4StateBufferVa(device_id, &c4_base, &c4_stride);
+      if (!c4s.OK()) {
+        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetC4StateBufferVa(device_id=" << device_id
+                       << ") failed: " << c4s.GetMessage() << ", aborting req " << req_id;
+        return c4s;
+      }
+      uint64_t c4i_base = 0, c4i_stride = 0;
+      Status c4is = GetC4IndexerStateBufferVa(device_id, &c4i_base, &c4i_stride);
+      if (!c4is.OK()) {
+        for (int dev : reserved_devices) ReleaseCompressorSlot(dev, req_id).GetMessage();
+        KLLM_LOG_ERROR << "SubmitPrefillRequest: GetC4IndexerStateBufferVa(device_id=" << device_id
+                       << ") failed: " << c4is.GetMessage() << ", aborting req " << req_id;
+        return c4is;
+      }
+      t.c4_state_base_va = c4_base;
+      t.c4_slot_stride_bytes = c4_stride;
+      t.c4_indexer_state_base_va = c4i_base;
+      t.c4_indexer_slot_stride_bytes = c4i_stride;
+    }
     req->decode_targets.push_back(std::move(t));
+  }
+  // Remember the reserved slots so Release(req_id) can free them if the request
+  // fails / is cancelled before it ever reaches the Decode executor decode step.
+  if (!reserved_devices.empty()) {
+    std::lock_guard<std::mutex> lk(c128_reserve_mu_);
+    reserved_c128_devices_[req_id] = std::move(reserved_devices);
   }
   return Status();
 }
@@ -335,7 +423,7 @@ Status MooncakeEngineConnector::AcquirePeerStageSlotsWithFallback(const std::str
     Status alt = AcquirePeerStageSlots(name, stage_bytes, /*timeout_ms=*/0, out_credits, out_start_slot, out_n_slots,
                                        out_target_offset);
     if (alt.OK()) {
-      KLLM_LOG_INFO << "SubmitPrefillRequest: primary peer " << primary_peer << " stage pool full, rerouted to "
+      KLLM_LOG_DEBUG << "SubmitPrefillRequest: primary peer " << primary_peer << " stage pool full, rerouted to "
                     << name;
       *out_used_peer = name;
       return alt;
@@ -479,7 +567,8 @@ Status MooncakeEngineConnector::SubmitPrefillRequest(uint64_t req_id, const std:
                                                      const SamplingConfigWire& sampling_config,
                                                      uint32_t attn_dp_group_id, uint32_t cached_block_count,
                                                      uint32_t decode_prefix_cache_offset,
-                                                     PdRequestCompleteCb on_complete, void* ctx) {
+                                                     PdRequestCompleteCb on_complete, void* ctx,
+                                                     const PdV2SwaC128Submit& swa_c128) {
   // Phase 1 (on the EDS scheduling thread, fast + non-blocking): admission
   // lookup + register the completion callback. The heavy, potentially
   // blocking pipeline (build wire frame → acquire stage slots → RDMA-WRITE
@@ -521,6 +610,7 @@ Status MooncakeEngineConnector::SubmitPrefillRequest(uint64_t req_id, const std:
   task.attn_dp_group_id = attn_dp_group_id;
   task.cached_block_count = cached_block_count;
   task.decode_prefix_cache_offset = decode_prefix_cache_offset;
+  task.swa_c128 = swa_c128;
   {
     std::lock_guard<std::mutex> lk(submit_mu_);
     submit_queue_.push_back(std::move(task));
@@ -583,7 +673,7 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
     std::lock_guard<std::mutex> lk(state_mu_);
     auto it = in_flight_.find(req_id);
     if (it == in_flight_.end()) {
-      KLLM_LOG_INFO << "ProcessSubmit: req " << req_id << " released before dispatch, dropping";
+      KLLM_LOG_DEBUG << "ProcessSubmit: req " << req_id << " released before dispatch, dropping";
       return;
     }
     primary_peer = it->second.peer_server_name;
@@ -593,7 +683,7 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
   // slot reference is stamped after the write drains).
   PrefillRequest req;
   Status bs = BuildPrefillRequest(req_id, task.sampling_config, task.attn_dp_group_id, task.cached_block_count,
-                                  task.decode_prefix_cache_offset, &req);
+                                  task.decode_prefix_cache_offset, task.swa_c128, &req);
   if (!bs.OK()) {
     FailSubmit(req_id, bs);
     return;
@@ -605,6 +695,8 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
   PrefillStagePayload stage_payload;
   stage_payload.input_tokens = task.input_tokens;
   stage_payload.kv_block_ids = task.kv_pool_block_ids;
+  // DeepSeek-V4: SWA block ids ride the stage payload (shared across targets).
+  stage_payload.swa_kv_block_ids = task.swa_c128.swa_kv_block_ids;
   std::vector<uint8_t> stage_buf;
   SerializePrefillStagePayload(stage_payload, &stage_buf);
 
@@ -632,7 +724,7 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
     auto it = in_flight_.find(req_id);
     if (it == in_flight_.end()) {
       credits->ReleaseSlots(start_slot, n_slots);
-      KLLM_LOG_INFO << "ProcessSubmit: req " << req_id << " released during acquire, rolled back slots";
+      KLLM_LOG_DEBUG << "ProcessSubmit: req " << req_id << " released during acquire, rolled back slots";
       return;
     }
     it->second.peer_server_name = used_peer;
@@ -660,7 +752,7 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
     std::lock_guard<std::mutex> lk(state_mu_);
     if (in_flight_.find(req_id) == in_flight_.end()) {
       credits->ReleaseSlots(start_slot, n_slots);
-      KLLM_LOG_INFO << "ProcessSubmit: req " << req_id << " released during stage write, rolled back slots";
+      KLLM_LOG_DEBUG << "ProcessSubmit: req " << req_id << " released during stage write, rolled back slots";
       return;
     }
     stage_alloc_by_req_[req_id] = {used_peer, start_slot, n_slots};
@@ -671,7 +763,7 @@ void MooncakeEngineConnector::ProcessSubmit(const PendingSubmit& task) {
   SerializePrefillRequest(req, &body);
   Notification notify{kChPrefillReq, std::string(body.begin(), body.end())};
   // PD 链路关键点[2/4]: decode 实际把 PrefillReq 通知发往 peer Prefill (保留 INFO 便于阻塞定位)。
-  KLLM_LOG_INFO << "MooncakeEngineConnector::ProcessSubmit req=" << req.req_id << " peer=" << used_peer
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::ProcessSubmit req=" << req.req_id << " peer=" << used_peer
                 << " stage_bytes=" << stage_buf.size() << " stage_start_slot=" << start_slot
                 << " stage_n_slots=" << n_slots << " notify_body=" << body.size();
   Status s = tent_->SendNotification(used_peer, notify);
@@ -728,6 +820,24 @@ Status MooncakeEngineConnector::Release(uint64_t req_id) {
       pit->second.credits->ReleaseSlots(stage_alloc.start_slot, stage_alloc.n_slots);
     }
   }
+
+  // DeepSeek-V4 M1: release any Decode-side compressor slots reserved for this
+  // req in BuildPrefillRequest. Normally the Decode executor's decode step owns
+  // the slot's lifetime (freed via ProcessScheduleOutput), but a request that
+  // fails / is cancelled before it ever reaches that step must return the slot
+  // here so the pool doesn't leak. No-op when nothing was reserved.
+  std::vector<int> reserved_devices;
+  {
+    std::lock_guard<std::mutex> lk(c128_reserve_mu_);
+    auto it = reserved_c128_devices_.find(req_id);
+    if (it != reserved_c128_devices_.end()) {
+      reserved_devices = std::move(it->second);
+      reserved_c128_devices_.erase(it);
+    }
+  }
+  for (int dev : reserved_devices) {
+    ReleaseCompressorSlot(dev, req_id).GetMessage();
+  }
   return Status();
 }
 
@@ -756,7 +866,7 @@ void MooncakeEngineConnector::OnPrefillComplete(const Notification& n) {
     return;
   }
   // PD 链路关键点[4/4]: decode 收到 Prefill 回发的完成通知 (保留 INFO 便于阻塞定位)。
-  KLLM_LOG_INFO << "MooncakeEngineConnector::OnPrefillComplete req_id=" << msg.req_id
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::OnPrefillComplete req_id=" << msg.req_id
                 << " status=" << static_cast<int>(msg.status) << " tokens=" << msg.generated_tokens.size();
   PdRequestCompleteCb cb = nullptr;
   void* ctx = nullptr;

@@ -173,13 +173,36 @@ void MooncakeExecutorConnector::SetIpcFuncWrapper(IpcFuncWrapper* ipc_func_wrapp
   // backend at link time. Capturing `this` is safe — the connector
   // outlives the IpcFuncWrapper (both owned by InferenceExecutor and
   // torn down LIFO in its destructor).
-  ipc_func_wrapper->SetPdV2KvPoolQueryFn([this](uint64_t* base_va, uint64_t* total_bytes, uint64_t* block_size,
-                                                uint64_t* num_blocks, uint64_t* num_layers) -> bool {
-    size_t bs = 0, nb = 0, nl = 0;
-    bool ok = this->GetLocalKvPool(base_va, total_bytes, &bs, &nb, &nl);
-    if (block_size) *block_size = bs;
-    if (num_blocks) *num_blocks = nb;
-    if (num_layers) *num_layers = nl;
+  ipc_func_wrapper->SetPdV2KvPoolQueryFn([this](uint32_t pool_type, uint64_t* base_va, uint64_t* total_bytes,
+                                                uint64_t* block_size, uint64_t* num_blocks,
+                                                uint64_t* num_layers) -> bool {
+    size_t a = 0, b = 0, c = 0;
+    bool ok = false;
+    switch (static_cast<PdV2PoolType>(pool_type)) {
+      case PdV2PoolType::kSwa:
+        // SWA: a=swa_block_size, b=num_blocks (num_layers unused).
+        ok = this->GetLocalSwaPoolShape(base_va, total_bytes, &a, &b);
+        break;
+      case PdV2PoolType::kC128State:
+        // c128: a=slot_stride_bytes, b=slot_num (num_layers unused).
+        ok = this->GetLocalC128StateShape(base_va, total_bytes, &a, &b);
+        break;
+      case PdV2PoolType::kC4State:
+        // c4: a=slot_stride_bytes, b=slot_num (num_layers unused).
+        ok = this->GetLocalC4StateShape(base_va, total_bytes, &a, &b);
+        break;
+      case PdV2PoolType::kC4IndexerState:
+        // c4-indexer: a=slot_stride_bytes, b=slot_num (num_layers unused).
+        ok = this->GetLocalC4IndexerStateShape(base_va, total_bytes, &a, &b);
+        break;
+      case PdV2PoolType::kMainKv:
+      default:
+        ok = this->GetLocalKvPool(base_va, total_bytes, &a, &b, &c);
+        break;
+    }
+    if (block_size) *block_size = a;
+    if (num_blocks) *num_blocks = b;
+    if (num_layers) *num_layers = c;
     return ok;
   });
 }
@@ -229,6 +252,142 @@ bool MooncakeExecutorConnector::GetLocalKvPoolShape(uint64_t* out_kv_pool_base_v
   return GetLocalKvPool(out_kv_pool_base_va, out_total_bytes, out_block_size, out_num_blocks, out_num_layers);
 }
 
+Status MooncakeExecutorConnector::RegisterSwaPool(void* swa_pool_base, size_t total_bytes, size_t swa_block_size,
+                                                  size_t num_blocks) {
+  if (tent_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterSwaPool before Initialize");
+  }
+  if (swa_pool_base == nullptr || total_bytes == 0) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterSwaPool: invalid args");
+  }
+  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  STATUS_CHECK_RETURN(tent_->RegisterKvPool(swa_pool_base, total_bytes, location));
+
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  swa_pool_base_va_ = reinterpret_cast<uint64_t>(swa_pool_base);
+  swa_pool_total_bytes_ = total_bytes;
+  swa_block_size_ = swa_block_size;
+  swa_num_blocks_ = num_blocks;
+  swa_pool_registered_ = true;
+  KLLM_LOG_INFO << "MooncakeExecutorConnector::RegisterSwaPool stored base_va=0x" << std::hex << swa_pool_base_va_
+                << std::dec << " bytes=" << total_bytes << " swa_block_size=" << swa_block_size
+                << " num_blocks=" << num_blocks;
+  return Status();
+}
+
+Status MooncakeExecutorConnector::RegisterC128StatePool(void* c128_state_base, size_t total_bytes,
+                                                        size_t slot_stride_bytes, size_t slot_num) {
+  if (tent_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterC128StatePool before Initialize");
+  }
+  if (c128_state_base == nullptr || total_bytes == 0) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterC128StatePool: invalid args");
+  }
+  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  STATUS_CHECK_RETURN(tent_->RegisterKvPool(c128_state_base, total_bytes, location));
+
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  c128_state_base_va_ = reinterpret_cast<uint64_t>(c128_state_base);
+  c128_state_total_bytes_ = total_bytes;
+  c128_slot_stride_bytes_ = slot_stride_bytes;
+  c128_slot_num_ = slot_num;
+  c128_state_registered_ = true;
+  KLLM_LOG_INFO << "MooncakeExecutorConnector::RegisterC128StatePool stored base_va=0x" << std::hex
+                << c128_state_base_va_ << std::dec << " bytes=" << total_bytes
+                << " slot_stride_bytes=" << slot_stride_bytes << " slot_num=" << slot_num;
+  return Status();
+}
+
+bool MooncakeExecutorConnector::GetLocalSwaPoolShape(uint64_t* out_swa_pool_base_va, uint64_t* out_total_bytes,
+                                                     size_t* out_swa_block_size, size_t* out_num_blocks) const {
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  if (!swa_pool_registered_) return false;
+  if (out_swa_pool_base_va) *out_swa_pool_base_va = swa_pool_base_va_;
+  if (out_total_bytes) *out_total_bytes = swa_pool_total_bytes_;
+  if (out_swa_block_size) *out_swa_block_size = swa_block_size_;
+  if (out_num_blocks) *out_num_blocks = swa_num_blocks_;
+  return true;
+}
+
+bool MooncakeExecutorConnector::GetLocalC128StateShape(uint64_t* out_base_va, uint64_t* out_total_bytes,
+                                                       size_t* out_slot_stride_bytes, size_t* out_slot_num) const {
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  if (!c128_state_registered_) return false;
+  if (out_base_va) *out_base_va = c128_state_base_va_;
+  if (out_total_bytes) *out_total_bytes = c128_state_total_bytes_;
+  if (out_slot_stride_bytes) *out_slot_stride_bytes = c128_slot_stride_bytes_;
+  if (out_slot_num) *out_slot_num = c128_slot_num_;
+  return true;
+}
+
+Status MooncakeExecutorConnector::RegisterC4StatePool(void* c4_state_base, size_t total_bytes,
+                                                      size_t slot_stride_bytes, size_t slot_num) {
+  if (tent_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterC4StatePool before Initialize");
+  }
+  if (c4_state_base == nullptr || total_bytes == 0) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterC4StatePool: invalid args");
+  }
+  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  STATUS_CHECK_RETURN(tent_->RegisterKvPool(c4_state_base, total_bytes, location));
+
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  c4_state_base_va_ = reinterpret_cast<uint64_t>(c4_state_base);
+  c4_state_total_bytes_ = total_bytes;
+  c4_slot_stride_bytes_ = slot_stride_bytes;
+  c4_slot_num_ = slot_num;
+  c4_state_registered_ = true;
+  KLLM_LOG_INFO << "MooncakeExecutorConnector::RegisterC4StatePool stored base_va=0x" << std::hex << c4_state_base_va_
+                << std::dec << " bytes=" << total_bytes << " slot_stride_bytes=" << slot_stride_bytes
+                << " slot_num=" << slot_num;
+  return Status();
+}
+
+bool MooncakeExecutorConnector::GetLocalC4StateShape(uint64_t* out_base_va, uint64_t* out_total_bytes,
+                                                     size_t* out_slot_stride_bytes, size_t* out_slot_num) const {
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  if (!c4_state_registered_) return false;
+  if (out_base_va) *out_base_va = c4_state_base_va_;
+  if (out_total_bytes) *out_total_bytes = c4_state_total_bytes_;
+  if (out_slot_stride_bytes) *out_slot_stride_bytes = c4_slot_stride_bytes_;
+  if (out_slot_num) *out_slot_num = c4_slot_num_;
+  return true;
+}
+
+Status MooncakeExecutorConnector::RegisterC4IndexerStatePool(void* c4_indexer_state_base, size_t total_bytes,
+                                                             size_t slot_stride_bytes, size_t slot_num) {
+  if (tent_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterC4IndexerStatePool before Initialize");
+  }
+  if (c4_indexer_state_base == nullptr || total_bytes == 0) {
+    return Status(RET_INVALID_ARGUMENT, "RegisterC4IndexerStatePool: invalid args");
+  }
+  const std::string location = "cuda:" + std::to_string(config_.executor.executor_rank);
+  STATUS_CHECK_RETURN(tent_->RegisterKvPool(c4_indexer_state_base, total_bytes, location));
+
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  c4_indexer_state_base_va_ = reinterpret_cast<uint64_t>(c4_indexer_state_base);
+  c4_indexer_state_total_bytes_ = total_bytes;
+  c4_indexer_slot_stride_bytes_ = slot_stride_bytes;
+  c4_indexer_slot_num_ = slot_num;
+  c4_indexer_state_registered_ = true;
+  KLLM_LOG_INFO << "MooncakeExecutorConnector::RegisterC4IndexerStatePool stored base_va=0x" << std::hex
+                << c4_indexer_state_base_va_ << std::dec << " bytes=" << total_bytes
+                << " slot_stride_bytes=" << slot_stride_bytes << " slot_num=" << slot_num;
+  return Status();
+}
+
+bool MooncakeExecutorConnector::GetLocalC4IndexerStateShape(uint64_t* out_base_va, uint64_t* out_total_bytes,
+                                                            size_t* out_slot_stride_bytes, size_t* out_slot_num) const {
+  std::lock_guard<std::mutex> lk(kv_state_mu_);
+  if (!c4_indexer_state_registered_) return false;
+  if (out_base_va) *out_base_va = c4_indexer_state_base_va_;
+  if (out_total_bytes) *out_total_bytes = c4_indexer_state_total_bytes_;
+  if (out_slot_stride_bytes) *out_slot_stride_bytes = c4_indexer_slot_stride_bytes_;
+  if (out_slot_num) *out_slot_num = c4_indexer_slot_num_;
+  return true;
+}
+
 Status MooncakeExecutorConnector::GetKvBufferVa(int /*rank*/, uint64_t* /*out_kv_pool_base_va*/,
                                                 uint64_t* /*out_total_bytes*/) {
   return Status(RET_INVALID_ARGUMENT, kInvalidEngineSide);
@@ -239,7 +398,8 @@ Status MooncakeExecutorConnector::SubmitPrefillRequest(uint64_t /*req_id*/, cons
                                                        const SamplingConfigWire& /*sampling_config*/,
                                                        uint32_t /*attn_dp_group_id*/, uint32_t /*cached_block_count*/,
                                                        uint32_t /*decode_prefix_cache_offset*/,
-                                                       PdRequestCompleteCb /*on_complete*/, void* /*ctx*/) {
+                                                       PdRequestCompleteCb /*on_complete*/, void* /*ctx*/,
+                                                       const PdV2SwaC128Submit& /*swa_c128*/) {
   return Status(RET_INVALID_ARGUMENT, kInvalidEngineSide);
 }
 

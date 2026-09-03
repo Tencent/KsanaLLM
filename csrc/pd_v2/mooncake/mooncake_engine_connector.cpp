@@ -60,10 +60,10 @@ Status MooncakeEngineConnector::Initialize(const PdV2ConnectorConfig& config) {
     lc.remaining_ref_tokens = config.engine.linucb_remaining_ref_tokens;
     lc.remote_lat_ref_us = config.engine.linucb_remote_lat_ref_us;
     linucb_ = std::make_unique<LinUCBRouter>(lc);
-    KLLM_LOG_INFO << "MooncakeEngineConnector: LinUCB router enabled (alpha=" << lc.alpha
-                  << " tpot_target_us=" << lc.tpot_target_us << " tpot_safety_factor=" << lc.tpot_safety_factor
-                  << " ttft_threshold_us=" << lc.ttft_threshold_us << " running_ref=" << lc.running_ref
-                  << " remaining_ref_tokens=" << lc.remaining_ref_tokens << ")";
+    KLLM_LOG_DEBUG << "MooncakeEngineConnector: LinUCB router enabled (alpha=" << lc.alpha
+                   << " tpot_target_us=" << lc.tpot_target_us << " tpot_safety_factor=" << lc.tpot_safety_factor
+                   << " ttft_threshold_us=" << lc.ttft_threshold_us << " running_ref=" << lc.running_ref
+                   << " remaining_ref_tokens=" << lc.remaining_ref_tokens << ")";
   }
 
   // Service discovery is Redis-backed (design §3.3): Decode self-registers
@@ -98,8 +98,8 @@ Status MooncakeEngineConnector::Initialize(const PdV2ConnectorConfig& config) {
       redis_alive_.reset();
     }
   } else if (config.node_role == NodeRole::kPrefill || config.node_role == NodeRole::kDecode) {
-    KLLM_LOG_INFO << "MooncakeEngineConnector: metadata_addr='" << config.metadata_addr
-                  << "' is not redis://, S3 Redis service discovery disabled";
+    KLLM_LOG_DEBUG << "MooncakeEngineConnector: metadata_addr='" << config.metadata_addr
+                   << "' is not redis://, S3 Redis service discovery disabled";
   }
 
   // Decode role: spawn the keepalive thread when Redis is connected.
@@ -110,7 +110,7 @@ Status MooncakeEngineConnector::Initialize(const PdV2ConnectorConfig& config) {
     boot_epoch_ms_ = NowMs();
     keepalive_stop_.store(false);
     keepalive_ = std::thread(&MooncakeEngineConnector::RedisKeepaliveLoop, this);
-    KLLM_LOG_INFO << "MooncakeEngineConnector: Decode keepalive started, epoch=" << boot_epoch_ms_;
+    KLLM_LOG_DEBUG << "MooncakeEngineConnector: Decode keepalive started, epoch=" << boot_epoch_ms_;
   }
 
   // Decode role: allocate a registered host write-side scratch arena for serialized PrefillStagePayload writes.
@@ -137,8 +137,8 @@ Status MooncakeEngineConnector::Initialize(const PdV2ConnectorConfig& config) {
       return Status(ts.GetCode(), fmt::format("write-side PeerCredits::Init({} slots) failed: {}",
                                               tx_pool_->total_slots(), ts.GetMessage()));
     }
-    KLLM_LOG_INFO << "MooncakeEngineConnector(Decode): write-side scratch ready base=" << tx_pool_->base()
-                  << " bytes=" << tx_pool_->total_bytes() << " slots=" << tx_pool_->total_slots();
+    KLLM_LOG_DEBUG << "MooncakeEngineConnector(Decode): write-side scratch ready base=" << tx_pool_->base()
+                   << " bytes=" << tx_pool_->total_bytes() << " slots=" << tx_pool_->total_slots();
 
     // Async submit worker pool: the SubmitPrefillRequest stage handshake
     // (acquire slots + RDMA-WRITE drain) runs here, OFF the EDS scheduling
@@ -151,7 +151,7 @@ Status MooncakeEngineConnector::Initialize(const PdV2ConnectorConfig& config) {
     for (uint32_t i = 0; i < n_workers; ++i) {
       submit_workers_.emplace_back(&MooncakeEngineConnector::SubmitWorkerLoop, this);
     }
-    KLLM_LOG_INFO << "MooncakeEngineConnector(Decode): async submit worker pool started, threads=" << n_workers;
+    KLLM_LOG_DEBUG << "MooncakeEngineConnector(Decode): async submit worker pool started, threads=" << n_workers;
   }
 
   // Prefill role: spawn the heartbeat broadcaster. Decode side has
@@ -179,16 +179,16 @@ Status MooncakeEngineConnector::Initialize(const PdV2ConnectorConfig& config) {
     if (!rs.OK()) {
       return Status(rs.GetCode(), fmt::format("EngineTent::RegisterStageMemory failed: {}", rs.GetMessage()));
     }
-    KLLM_LOG_INFO << "MooncakeEngineConnector(Prefill): HostStagePool ready base=" << stage_pool_->base()
-                  << " bytes=" << stage_pool_->total_bytes() << " slots=" << stage_pool_->total_slots()
-                  << " slots_per_peer=" << stage_pool_->slots_per_peer();
+    KLLM_LOG_DEBUG << "MooncakeEngineConnector(Prefill): HostStagePool ready base=" << stage_pool_->base()
+                   << " bytes=" << stage_pool_->total_bytes() << " slots=" << stage_pool_->total_slots()
+                   << " slots_per_peer=" << stage_pool_->slots_per_peer();
 
     heartbeat_stop_.store(false);
     heartbeat_ = std::thread(&MooncakeEngineConnector::HeartbeatLoop, this);
   }
 
-  KLLM_LOG_INFO << "MooncakeEngineConnector initialized inference_addr=" << config.inference_addr
-                << " role=" << static_cast<int>(config.node_role);
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector initialized inference_addr=" << config.inference_addr
+                 << " role=" << static_cast<int>(config.node_role);
   return Status();
 }
 
@@ -328,12 +328,14 @@ Status MooncakeEngineConnector::GetKvBufferVa(int rank, uint64_t* out_kv_pool_ba
   // finished registering the contiguous KV pool). Retry once with a
   // short backoff before failing the request — under steady state both
   // calls hit the cache and never enter this path.
-  Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, &base_va, &total, &block_size, &num_blocks, &num_layers);
+  Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, /*pool_type=*/0, &base_va, &total, &block_size, &num_blocks,
+                                                    &num_layers);
   if (!s.OK()) {
     KLLM_LOG_WARNING << "GetKvBufferVa first attempt failed for rank=" << rank << ": " << s.GetMessage()
                      << "; retrying in 50ms";
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, &base_va, &total, &block_size, &num_blocks, &num_layers);
+    s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, /*pool_type=*/0, &base_va, &total, &block_size, &num_blocks,
+                                               &num_layers);
     if (!s.OK()) {
       return s;
     }
@@ -344,14 +346,179 @@ Status MooncakeEngineConnector::GetKvBufferVa(int rank, uint64_t* out_kv_pool_ba
   }
   *out_kv_pool_base_va = base_va;
   *out_total_bytes = total;
-  KLLM_LOG_INFO << "MooncakeEngineConnector::GetKvBufferVa rank=" << rank << " base_va=0x" << std::hex << base_va
-                << std::dec << " total=" << total << " block_size=" << block_size << " num_blocks=" << num_blocks
-                << " num_layers=" << num_layers;
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetKvBufferVa rank=" << rank << " base_va=0x" << std::hex << base_va
+                 << std::dec << " total=" << total << " block_size=" << block_size << " num_blocks=" << num_blocks
+                 << " num_layers=" << num_layers;
+  return Status();
+}
+
+Status MooncakeEngineConnector::GetSwaBufferVa(int rank, uint64_t* out_swa_pool_base_va, uint64_t* out_total_bytes) {
+  if (out_swa_pool_base_va == nullptr || out_total_bytes == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetSwaBufferVa: null out param");
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    auto it = rank_swa_va_cache_.find(rank);
+    if (it != rank_swa_va_cache_.end()) {
+      *out_swa_pool_base_va = it->second.kv_pool_base_va;
+      *out_total_bytes = it->second.total_bytes;
+      return Status();
+    }
+  }
+  if (ipc_func_wrapper_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetSwaBufferVa: IpcFuncWrapper not bound");
+  }
+  uint64_t base_va = 0, total = 0, swa_block_size = 0, num_blocks = 0, unused = 0;
+  Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kSwa), &base_va, &total,
+                                                    &swa_block_size, &num_blocks, &unused);
+  if (!s.OK()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kSwa), &base_va, &total,
+                                               &swa_block_size, &num_blocks, &unused);
+    if (!s.OK()) return s;
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    rank_swa_va_cache_[rank] = {base_va, total};
+  }
+  *out_swa_pool_base_va = base_va;
+  *out_total_bytes = total;
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetSwaBufferVa rank=" << rank << " base_va=0x" << std::hex << base_va
+                 << std::dec << " total=" << total << " swa_block_size=" << swa_block_size
+                 << " num_blocks=" << num_blocks;
+  return Status();
+}
+
+Status MooncakeEngineConnector::GetC128StateBufferVa(int rank, uint64_t* out_base_va, uint64_t* out_slot_stride_bytes) {
+  if (out_base_va == nullptr || out_slot_stride_bytes == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetC128StateBufferVa: null out param");
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    auto it = rank_c128_va_cache_.find(rank);
+    if (it != rank_c128_va_cache_.end()) {
+      *out_base_va = it->second.kv_pool_base_va;
+      *out_slot_stride_bytes = it->second.slot_stride_bytes;
+      return Status();
+    }
+  }
+  if (ipc_func_wrapper_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetC128StateBufferVa: IpcFuncWrapper not bound");
+  }
+  uint64_t base_va = 0, total = 0, slot_stride = 0, slot_num = 0, unused = 0;
+  Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC128State), &base_va,
+                                                    &total, &slot_stride, &slot_num, &unused);
+  if (!s.OK()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC128State), &base_va, &total,
+                                               &slot_stride, &slot_num, &unused);
+    if (!s.OK()) return s;
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    rank_c128_va_cache_[rank] = {base_va, slot_stride};
+  }
+  *out_base_va = base_va;
+  *out_slot_stride_bytes = slot_stride;
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetC128StateBufferVa rank=" << rank << " base_va=0x" << std::hex
+                 << base_va << std::dec << " slot_stride_bytes=" << slot_stride << " slot_num=" << slot_num;
+  return Status();
+}
+
+Status MooncakeEngineConnector::GetC4StateBufferVa(int rank, uint64_t* out_base_va, uint64_t* out_slot_stride_bytes) {
+  if (out_base_va == nullptr || out_slot_stride_bytes == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetC4StateBufferVa: null out param");
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    auto it = rank_c4_va_cache_.find(rank);
+    if (it != rank_c4_va_cache_.end()) {
+      *out_base_va = it->second.kv_pool_base_va;
+      *out_slot_stride_bytes = it->second.slot_stride_bytes;
+      return Status();
+    }
+  }
+  if (ipc_func_wrapper_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetC4StateBufferVa: IpcFuncWrapper not bound");
+  }
+  uint64_t base_va = 0, total = 0, slot_stride = 0, slot_num = 0, unused = 0;
+  Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC4State), &base_va,
+                                                    &total, &slot_stride, &slot_num, &unused);
+  if (!s.OK()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC4State), &base_va, &total,
+                                               &slot_stride, &slot_num, &unused);
+    if (!s.OK()) return s;
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    rank_c4_va_cache_[rank] = {base_va, slot_stride};
+  }
+  *out_base_va = base_va;
+  *out_slot_stride_bytes = slot_stride;
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetC4StateBufferVa rank=" << rank << " base_va=0x" << std::hex << base_va
+                 << std::dec << " slot_stride_bytes=" << slot_stride << " slot_num=" << slot_num;
+  return Status();
+}
+
+Status MooncakeEngineConnector::GetC4IndexerStateBufferVa(int rank, uint64_t* out_base_va,
+                                                          uint64_t* out_slot_stride_bytes) {
+  if (out_base_va == nullptr || out_slot_stride_bytes == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetC4IndexerStateBufferVa: null out param");
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    auto it = rank_c4_indexer_va_cache_.find(rank);
+    if (it != rank_c4_indexer_va_cache_.end()) {
+      *out_base_va = it->second.kv_pool_base_va;
+      *out_slot_stride_bytes = it->second.slot_stride_bytes;
+      return Status();
+    }
+  }
+  if (ipc_func_wrapper_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "GetC4IndexerStateBufferVa: IpcFuncWrapper not bound");
+  }
+  uint64_t base_va = 0, total = 0, slot_stride = 0, slot_num = 0, unused = 0;
+  Status s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC4IndexerState),
+                                                    &base_va, &total, &slot_stride, &slot_num, &unused);
+  if (!s.OK()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    s = ipc_func_wrapper_->PdV2GetKvPoolBaseVa(rank, static_cast<uint32_t>(PdV2PoolType::kC4IndexerState), &base_va,
+                                               &total, &slot_stride, &slot_num, &unused);
+    if (!s.OK()) return s;
+  }
+  {
+    std::lock_guard<std::mutex> lk(kv_va_cache_mu_);
+    rank_c4_indexer_va_cache_[rank] = {base_va, slot_stride};
+  }
+  *out_base_va = base_va;
+  *out_slot_stride_bytes = slot_stride;
+  KLLM_LOG_DEBUG << "MooncakeEngineConnector::GetC4IndexerStateBufferVa rank=" << rank << " base_va=0x" << std::hex
+                 << base_va << std::dec << " slot_stride_bytes=" << slot_stride << " slot_num=" << slot_num;
   return Status();
 }
 
 void MooncakeEngineConnector::SetIpcFuncWrapper(IpcFuncWrapper* ipc_func_wrapper) {
   ipc_func_wrapper_ = ipc_func_wrapper;
+}
+
+Status MooncakeEngineConnector::ReserveCompressorSlot(int rank, uint64_t req_id, int* out_decode_slot_id) {
+  if (out_decode_slot_id) *out_decode_slot_id = -1;
+  if (ipc_func_wrapper_ == nullptr) {
+    return Status(RET_INVALID_ARGUMENT, "ReserveCompressorSlot: IpcFuncWrapper not bound");
+  }
+  int64_t slot = -1;
+  Status s = ipc_func_wrapper_->PdV2ReserveCompressorSlot(rank, req_id, &slot);
+  if (!s.OK()) return s;
+  if (out_decode_slot_id) *out_decode_slot_id = static_cast<int>(slot);
+  return Status();
+}
+
+Status MooncakeEngineConnector::ReleaseCompressorSlot(int rank, uint64_t req_id) {
+  if (ipc_func_wrapper_ == nullptr) {
+    return Status();  // nothing was reserved (pd_v2 wiring absent) — no-op.
+  }
+  return ipc_func_wrapper_->PdV2ReleaseCompressorSlot(rank, req_id);
 }
 
 void MooncakeEngineConnector::SetSnapshotProvider(std::function<PeerHealth()> provider) {

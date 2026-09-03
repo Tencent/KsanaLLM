@@ -3,7 +3,14 @@
 ==============================================================================*/
 #include "endpoints/pd_v2/pd_v2_prefill_endpoint.h"
 
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
 #include "endpoints/local/local_endpoint.h"
+#include "pd_v2/public/pd_v2_debug_utils.h"
 #include "pd_v2/wire/prefill_request_wire.h"
 #include "pd_v2/wire/sampling_config_wire.h"
 #include "utils/logger.h"
@@ -108,6 +115,26 @@ void PdV2PrefillEndpoint::OnIncoming(const IncomingPrefillRequest& req) {
     for (uint32_t i = 0; i < req.num_decode_targets; ++i) {
       targets_lite.push_back(targets_wire[i].ToLite());
     }
+  }
+
+  // ===== PD 接收后 (P接收后 / Prefill 收到 PrefillRequest 并解析出 decode targets) 详细日志 =====
+  KLLM_LOG_DEBUG << "[PD-DUMP][P接收后] req=" << req.req_id << " peer=" << peer_addr << " input_tokens("
+                 << Vector2Str(req.input_tokens) << ") num_decode_targets=" << req.num_decode_targets
+                 << " decode_attn_dp_group_id=" << req.decode_attn_dp_group_id
+                 << " max_new_tokens=" << wire_sc->max_new_tokens;
+  for (size_t i = 0; i < targets_lite.size(); ++i) {
+    const auto& t = targets_lite[i];
+    KLLM_LOG_DEBUG << "[PD-DUMP][P接收后] req=" << req.req_id << " target[" << i << "]"
+                   << " rank_in_group=" << t.decode_attn_tp_rank_in_group << " | FA kv_block_ids("
+                   << Vector2Str(t.kv_block_ids) << ") cached_block_count=" << t.cached_block_count
+                   << " decode_prefix_cache_offset=" << t.decode_prefix_cache_offset
+                   << " kv_pool_base_va=" << Hex(t.kv_pool_base_va) << " | SWA swa_kv_block_ids("
+                   << Vector2Str(t.swa_kv_block_ids) << ") swa_cached_block_count=" << t.swa_cached_block_count
+                   << " swa_kv_pool_base_va=" << Hex(t.swa_kv_pool_base_va)
+                   << " | STATE slot_id=" << t.decode_compressor_slot_id << " c128_base=" << Hex(t.c128_state_base_va)
+                   << " c128_stride=" << t.c128_slot_stride_bytes << " c4_base=" << Hex(t.c4_state_base_va)
+                   << " c4_stride=" << t.c4_slot_stride_bytes << " c4i_base=" << Hex(t.c4_indexer_state_base_va)
+                   << " c4i_stride=" << t.c4_indexer_slot_stride_bytes;
   }
 
   request->is_pd_v2_prefill = true;

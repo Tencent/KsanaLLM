@@ -146,7 +146,7 @@ void PdV2KvBarrier::MaybeLogBacklog(uint64_t in_flight_req_id) {
     std::lock_guard<std::mutex> lk(mu_);
     pending = queue_.size();
   }
-  KLLM_LOG_INFO << "PdV2KvBarrier backlog: pending=" << pending
+  KLLM_LOG_DEBUG << "PdV2KvBarrier backlog: pending=" << pending
                 << " peak=" << max_queue_depth_.load(std::memory_order_relaxed)
                 << " last_wait_ms=" << last_dequeue_wait_ms_ << " processing_req_id=" << in_flight_req_id
                 << " completed=" << completed_count_.load(std::memory_order_relaxed)

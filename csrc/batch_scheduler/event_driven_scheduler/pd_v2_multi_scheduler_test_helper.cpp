@@ -76,7 +76,8 @@ Status FakePdV2Connector::SubmitPrefillRequest(uint64_t req_id, const std::vecto
                                                const std::vector<int>& kv_pool_block_ids,
                                                const SamplingConfigWire& sampling_config, uint32_t attn_dp_group_id,
                                                uint32_t cached_block_count, uint32_t decode_prefix_cache_offset,
-                                               PdRequestCompleteCb on_complete, void* ctx) {
+                                               PdRequestCompleteCb on_complete, void* ctx,
+                                               const PdV2SwaC128Submit& swa_c128) {
   std::string peer_addr;
   {
     std::lock_guard<std::mutex> lk(mu_);

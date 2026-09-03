@@ -69,6 +69,11 @@ enum {
   // submitTransfer batches for a request have drained (sender-side
   // barrier). Engine then sends PrefillRequestComplete back to peer.
   IPC_FUNC_PD_V2_BARRIER_DONE,
+
+  // pd_v2 (DeepSeek-V4): engine → executor sync reserve/release of a
+  // compressor slot (M1), so the Decode-side c128_state slot id is known at
+  // SubmitPrefillRequest time (before the request reaches the decode step).
+  IPC_FUNC_PD_V2_COMPRESSOR_SLOT,
 };
 
 // Used to call some pre-defined functions in different process.
@@ -191,14 +196,28 @@ class IpcFuncWrapper {
   // 设置 GlobalCachePutDone callable 的 tracker 依赖
   void SetGlobalCachePutDoneCallableTracker(std::shared_ptr<GlobalCachePutTracker> tracker);
 
-  // pd_v2: engine queries executor[rank] for its Mooncake-registered KV
-  // pool base VA + shape. Wired by MooncakeEngineConnector::GetKvBufferVa.
-  Status PdV2GetKvPoolBaseVa(int rank, uint64_t* kv_pool_base_va, uint64_t* total_bytes, uint64_t* block_size,
-                             uint64_t* num_blocks, uint64_t* num_layers);
+  // pd_v2: engine queries executor[rank] for its Mooncake-registered pool
+  // base VA + shape. pool_type: 0 = main KV, 1 = SWA, 2 = c128 state.
+  // Wired by MooncakeEngineConnector::GetKvBufferVa / GetSwaBufferVa /
+  // GetC128StateBufferVa.
+  Status PdV2GetKvPoolBaseVa(int rank, uint32_t pool_type, uint64_t* kv_pool_base_va, uint64_t* total_bytes,
+                             uint64_t* block_size, uint64_t* num_blocks, uint64_t* num_layers);
   // Bind the executor-side answerer (called by the pd_v2 executor
-  // connector during its SetIpcFuncWrapper override). Engine-side
+  // connector during its SetIpcFuncWrapper override). The fn takes a
+  // pool_type and dispatches to the matching GetLocal*Shape. Engine-side
   // process must NOT call this.
-  void SetPdV2KvPoolQueryFn(std::function<bool(uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn);
+  void SetPdV2KvPoolQueryFn(
+      std::function<bool(uint32_t, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t*)> fn);
+
+  // pd_v2 (DeepSeek-V4) M1: engine reserves/releases a compressor slot on
+  // executor[rank]. Reserve returns the executor-local slot id via
+  // *out_slot_id. Wired by MooncakeEngineConnector::Reserve/ReleaseCompressorSlot.
+  Status PdV2ReserveCompressorSlot(int rank, uint64_t req_id, int64_t* out_slot_id);
+  Status PdV2ReleaseCompressorSlot(int rank, uint64_t req_id);
+  // Bind the executor-side answerer (reserve→Alloc+Get / release→Free on the
+  // CompressorSlotResource). Called by ksana_executor boot. Engine-side process
+  // must NOT call this.
+  void SetPdV2CompressorSlotFn(std::function<bool(uint32_t, uint64_t, int64_t*)> fn);
 
   // pd_v2: executor → engine async barrier-done report. Status: 0 = kOk,
   // 1 = kFailed (any in-flight batch terminated FAILED/TIMEOUT/CANCELED).

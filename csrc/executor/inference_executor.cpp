@@ -13,10 +13,13 @@
 
 #include "cache_manager/cache_layout/cache_layout_factory.h"
 #include "connector/config.h"
+#include "executor/executor_runtime.h"
 #include "executor/global_cache_put_worker.h"
+#include "executor/inflight_resource.h"
 #include "executor/layer_progress_tracker.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "ipc/functions/create_block_manager.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/public/pd_v2_connector_bootstrap.h"
 #include "profiler/profiler.h"
@@ -401,6 +404,39 @@ void InferenceExecutor::BootstrapPdV2Connector() {
   pd_v2_connector_ = pd_v2::CreateAndInitConnector(pd_cfg, pd_v2_rt.redis_password, ipc_func_wrapper_.get(),
                                                    &pd_v2_dlopen_handle_, /*context_hint=*/"executor");
 
+  // Publish this process's executor connector so the model's attention-meta
+  // wiring (WireInflightResources) can lazily register the compressor-state
+  // pools — those buffers live on the model's ModelInput (built later) and are
+  // not reachable at create_block_manager time like the main KV / SWA pools are.
+  pd_v2::SetLocalExecutorPdV2Connector(pd_v2_connector_.get());
+
+  // pd_v2 M1: bind the compressor-slot reserve/release answerer.
+  // Captures executor_runtime_ (outlives the wrapper); resolves the
+  // CompressorSlotResource lazily at call time — it is registered at model
+  // load, which completes before any request-time reserve IPC arrives.
+  // reserve (op=0) → Alloc(req_id) (idempotent) + Get slot id; release (op=1) → Free.
+  {
+    std::weak_ptr<ExecutorRuntime> rt_weak = executor_runtime_;
+    ipc_func_wrapper_->SetPdV2CompressorSlotFn(
+        [rt_weak](uint32_t op, uint64_t req_id, int64_t* out_slot_id) -> bool {
+          if (out_slot_id) *out_slot_id = -1;
+          auto rt = rt_weak.lock();
+          if (rt == nullptr) return false;
+          auto mgr = rt->GetInflightResourceManager();
+          if (mgr == nullptr) return false;
+          auto* res = mgr->GetTypedResource<CompressorSlotResource>("compressor_slot");
+          if (res == nullptr) return false;  // model without compressor state
+          const int64_t rid = static_cast<int64_t>(req_id);
+          if (op == 0) {  // reserve
+            res->Alloc(rid);
+            if (out_slot_id) *out_slot_id = static_cast<int64_t>(res->Get(rid));
+          } else {  // release
+            res->Free(rid);
+          }
+          return true;
+        });
+  }
+
   // Wire the connector into CreateBlockManagerCallable so RegisterKvPool
   // fires automatically after block_allocator_manager_->Initialize.
   auto cbm_callable = ipc_func_wrapper_->GetIpcFuncProxy()->GetSharedIpcFuncCallable<CreateBlockManagerCallable>(
@@ -427,7 +463,17 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
   env_->GetModelConfig(pd_v2_model_config);
   const uint32_t num_layers = pd_v2_model_config.num_layer;
   const uint32_t prefill_tp = static_cast<uint32_t>(context_->global->GetAttentionTensorParallelSize());
-  const uint32_t chunk_size = pd_v2_rt.transfer_layer_chunk_size;
+  uint32_t chunk_size = pd_v2_rt.transfer_layer_chunk_size;
+  // DeepSeek-V4: per-layer KV block sizes differ (c0/c4/c128 + indexer), so the
+  // dispatcher's uniform element_size = block_size / num_layers chunk math is
+  // invalid. Force whole-block transfer (chunk_size=0 → one transfer at the
+  // final layer, byte-for-byte block copy) — the only layout-agnostic-safe mode.
+  // SWA / c128_state are likewise whole-transferred at the final layer.
+  if (pd_v2_model_config.use_dsv4_attn && chunk_size != 0) {
+    KLLM_LOG_INFO << "pd_v2 DeepSeek-V4: forcing transfer_layer_chunk_size=0 (was " << chunk_size
+                  << ") — per-layer compressed KV requires whole-block transfer.";
+    chunk_size = 0;
+  }
 
   pd_v2_layer_tracker_ = Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance();
   pd_v2_layer_tracker_->Initialize(executor_id_, static_cast<int>(num_layers));
@@ -449,6 +495,11 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
   disp_deps.prefill_attn_tp_per_dp = prefill_tp;
   disp_deps.use_mla = pd_v2_model_config.use_mla;
   disp_deps.barrier = pd_v2_kv_barrier_.get();
+  // DeepSeek-V4: give the dispatcher this Prefill executor's inflight resource
+  // manager so it can resolve the request's local compressor slot id (source)
+  // for the c128_state RDMA write. nullptr on non-DSv4 → c128 write skipped.
+  disp_deps.inflight_resource_mgr =
+      executor_runtime_ ? executor_runtime_->GetInflightResourceManager().get() : nullptr;
   pd_v2_kv_dispatcher_ = std::make_unique<pd_v2::PdV2KvDispatcher>(disp_deps);
 
   auto *dispatcher_raw = pd_v2_kv_dispatcher_.get();

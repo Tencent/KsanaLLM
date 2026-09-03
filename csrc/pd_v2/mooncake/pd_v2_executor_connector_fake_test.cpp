@@ -104,7 +104,7 @@ TEST_F(ExecutorConnectorFakeTest, SetIpcFuncWrapperWiresQueryFn) {
 
   // Engine-side RPC resolves through the registered query fn.
   uint64_t base = 0, total = 0, bs = 0, nb = 0, nl = 0;
-  ASSERT_TRUE(ipc.PdV2GetKvPoolBaseVa(/*rank=*/0, &base, &total, &bs, &nb, &nl).OK());
+  ASSERT_TRUE(ipc.PdV2GetKvPoolBaseVa(/*rank=*/0, /*pool_type=*/0, &base, &total, &bs, &nb, &nl).OK());
   EXPECT_EQ(base, reinterpret_cast<uint64_t>(kv.data()));
   EXPECT_EQ(bs, 128u);
   EXPECT_EQ(nl, 2u);
@@ -121,7 +121,7 @@ TEST_F(ExecutorConnectorFakeTest, EngineOnlyMethodsReturnInvalid) {
   EXPECT_FALSE(conn.GetKvBufferVa(0, &a, &b).OK());
   EXPECT_FALSE(conn.Release(1).OK());
   SamplingConfigWire sc;
-  EXPECT_FALSE(conn.SubmitPrefillRequest(1, {}, {}, sc, 0, 0, 0, nullptr, nullptr).OK());
+  EXPECT_FALSE(conn.SubmitPrefillRequest(1, {}, {}, sc, 0, 0, 0, nullptr, nullptr, {}).OK());
   PeerHealth h;
   PdPrefillMetrics m;
   EXPECT_FALSE(conn.SendPrefillComplete("addr", 1, PdCompleteStatus::kOk, {}, h, m).OK());
@@ -205,6 +205,129 @@ TEST_F(ExecutorConnectorFakeTest, BarrierSurfaceBeforeInitialize) {
   uint64_t batch = 3;
   std::vector<uint8_t> src(8, 0);
   EXPECT_FALSE(conn.SubmitWriteAsyncForRequest("x", 0, src.data(), src.size(), 1, &batch).OK());
+}
+
+// ---- DeepSeek-V4 SWA / c128 / c4 / c4-indexer pool registration -----------
+
+TEST_F(ExecutorConnectorFakeTest, RegisterSwaPoolAndQuery) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", /*rank=*/0, 21000)).OK());
+  std::vector<uint8_t> swa(2048, 0);
+  ASSERT_TRUE(conn.RegisterSwaPool(swa.data(), swa.size(), /*swa_block_size=*/512, /*num_blocks=*/4).OK());
+
+  uint64_t base = 0, total = 0;
+  size_t bs = 0, nb = 0;
+  ASSERT_TRUE(conn.GetLocalSwaPoolShape(&base, &total, &bs, &nb));
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(swa.data()));
+  EXPECT_EQ(total, swa.size());
+  EXPECT_EQ(bs, 512u);
+  EXPECT_EQ(nb, 4u);
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
+TEST_F(ExecutorConnectorFakeTest, RegisterC128StatePoolAndQuery) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", 0, 21000)).OK());
+  std::vector<uint8_t> c128(4096, 0);
+  ASSERT_TRUE(conn.RegisterC128StatePool(c128.data(), c128.size(), /*slot_stride=*/256, /*slot_num=*/16).OK());
+
+  uint64_t base = 0, total = 0;
+  size_t stride = 0, slots = 0;
+  ASSERT_TRUE(conn.GetLocalC128StateShape(&base, &total, &stride, &slots));
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(c128.data()));
+  EXPECT_EQ(total, c128.size());
+  EXPECT_EQ(stride, 256u);
+  EXPECT_EQ(slots, 16u);
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
+TEST_F(ExecutorConnectorFakeTest, RegisterC4StatePoolAndQuery) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", 0, 21000)).OK());
+  std::vector<uint8_t> c4(1024, 0);
+  ASSERT_TRUE(conn.RegisterC4StatePool(c4.data(), c4.size(), /*slot_stride=*/128, /*slot_num=*/8).OK());
+
+  uint64_t base = 0, total = 0;
+  size_t stride = 0, slots = 0;
+  ASSERT_TRUE(conn.GetLocalC4StateShape(&base, &total, &stride, &slots));
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(c4.data()));
+  EXPECT_EQ(total, c4.size());
+  EXPECT_EQ(stride, 128u);
+  EXPECT_EQ(slots, 8u);
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
+TEST_F(ExecutorConnectorFakeTest, RegisterC4IndexerStatePoolAndQuery) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", 0, 21000)).OK());
+  std::vector<uint8_t> c4i(512, 0);
+  ASSERT_TRUE(conn.RegisterC4IndexerStatePool(c4i.data(), c4i.size(), /*slot_stride=*/64, /*slot_num=*/8).OK());
+
+  uint64_t base = 0, total = 0;
+  size_t stride = 0, slots = 0;
+  ASSERT_TRUE(conn.GetLocalC4IndexerStateShape(&base, &total, &stride, &slots));
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(c4i.data()));
+  EXPECT_EQ(total, c4i.size());
+  EXPECT_EQ(stride, 64u);
+  EXPECT_EQ(slots, 8u);
+  ASSERT_TRUE(conn.Shutdown().OK());
+}
+
+TEST_F(ExecutorConnectorFakeTest, SwaPoolShapeFalseBeforeRegister) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", 0, 21000)).OK());
+  uint64_t base = 0, total = 0;
+  size_t bs = 0, nb = 0;
+  EXPECT_FALSE(conn.GetLocalSwaPoolShape(&base, &total, &bs, &nb));
+  EXPECT_FALSE(conn.GetLocalC128StateShape(&base, &total, &bs, &nb));
+  EXPECT_FALSE(conn.GetLocalC4StateShape(&base, &total, &bs, &nb));
+  EXPECT_FALSE(conn.GetLocalC4IndexerStateShape(&base, &total, &bs, &nb));
+}
+
+TEST_F(ExecutorConnectorFakeTest, RegisterAuxPoolsRejectedBeforeInitialize) {
+  MooncakeExecutorConnector conn;  // never initialized
+  std::vector<uint8_t> buf(256, 0);
+  EXPECT_FALSE(conn.RegisterSwaPool(buf.data(), buf.size(), 64, 4).OK());
+  EXPECT_FALSE(conn.RegisterC128StatePool(buf.data(), buf.size(), 64, 4).OK());
+  EXPECT_FALSE(conn.RegisterC4StatePool(buf.data(), buf.size(), 64, 4).OK());
+  EXPECT_FALSE(conn.RegisterC4IndexerStatePool(buf.data(), buf.size(), 64, 4).OK());
+}
+
+TEST_F(ExecutorConnectorFakeTest, RegisterAuxPoolsRejectsInvalidArgs) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", 0, 21000)).OK());
+  EXPECT_FALSE(conn.RegisterSwaPool(nullptr, 0, 64, 4).OK());
+  EXPECT_FALSE(conn.RegisterC128StatePool(nullptr, 0, 64, 4).OK());
+  EXPECT_FALSE(conn.RegisterC4StatePool(nullptr, 0, 64, 4).OK());
+  EXPECT_FALSE(conn.RegisterC4IndexerStatePool(nullptr, 0, 64, 4).OK());
+  // Null with nonzero size is also rejected.
+  std::vector<uint8_t> buf(256, 0);
+  EXPECT_FALSE(conn.RegisterSwaPool(nullptr, buf.size(), 64, 4).OK());
+}
+
+TEST_F(ExecutorConnectorFakeTest, SetIpcFuncWrapperWiresAuxPoolQueryFns) {
+  MooncakeExecutorConnector conn;
+  ASSERT_TRUE(conn.Initialize(ExecConfig("decode0", 0, 21000)).OK());
+  std::vector<uint8_t> swa(512, 0), c128(1024, 0);
+  ASSERT_TRUE(conn.RegisterSwaPool(swa.data(), swa.size(), 128, 4).OK());
+  ASSERT_TRUE(conn.RegisterC128StatePool(c128.data(), c128.size(), 256, 4).OK());
+
+  IpcFuncWrapper ipc;
+  conn.SetIpcFuncWrapper(&ipc);
+  ASSERT_TRUE(static_cast<bool>(ipc.kv_query_fn_));
+
+  // pool_type 1 = SWA, 2 = c128 state.
+  uint64_t base = 0, total = 0, bs = 0, nb = 0, nl = 0;
+  ASSERT_TRUE(ipc.PdV2GetKvPoolBaseVa(/*rank=*/0, /*pool_type=*/1, &base, &total, &bs, &nb, &nl).OK());
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(swa.data()));
+  EXPECT_EQ(bs, 128u);
+
+  ASSERT_TRUE(ipc.PdV2GetKvPoolBaseVa(0, /*pool_type=*/2, &base, &total, &bs, &nb, &nl).OK());
+  EXPECT_EQ(base, reinterpret_cast<uint64_t>(c128.data()));
+  EXPECT_EQ(bs, 256u);
+
+  // Unregistered pool type -> not registered.
+  EXPECT_FALSE(ipc.PdV2GetKvPoolBaseVa(0, /*pool_type=*/3, &base, &total, &bs, &nb, &nl).OK());
 }
 
 }  // namespace mooncake_backend

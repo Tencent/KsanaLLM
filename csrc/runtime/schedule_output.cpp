@@ -451,6 +451,17 @@ static Status SerializeInferRequests(
       SerializePod<uint32_t>(t.decode_attn_tp_rank_in_group, ptr, offset);
       SerializePod<uint64_t>(t.kv_pool_base_va, ptr, offset);
       SerializeVector<int>(t.kv_block_ids, ptr, offset);
+      // DeepSeek-V4 SWA + c128_state targets (mirror deserialize side below).
+      SerializePod<uint64_t>(t.swa_kv_pool_base_va, ptr, offset);
+      SerializeVector<int>(t.swa_kv_block_ids, ptr, offset);
+      SerializePod<uint32_t>(t.swa_cached_block_count, ptr, offset);
+      SerializePod<uint64_t>(t.c128_state_base_va, ptr, offset);
+      SerializePod<int32_t>(t.decode_compressor_slot_id, ptr, offset);
+      SerializePod<uint64_t>(t.c128_slot_stride_bytes, ptr, offset);
+      SerializePod<uint64_t>(t.c4_state_base_va, ptr, offset);
+      SerializePod<uint64_t>(t.c4_slot_stride_bytes, ptr, offset);
+      SerializePod<uint64_t>(t.c4_indexer_state_base_va, ptr, offset);
+      SerializePod<uint64_t>(t.c4_indexer_slot_stride_bytes, ptr, offset);
     }
     SerializeString(req->pd_v2.decode_engine_inference_addr, ptr, offset);
     SerializePod<uint32_t>(req->pd_v2.decode_attn_dp_group_id, ptr, offset);
@@ -612,6 +623,17 @@ static Status DeserializeInferRequests(std::vector<std::shared_ptr<ExecutorInfer
         req->pd_v2_decode_targets[i].decode_attn_tp_rank_in_group = DeserializePod<uint32_t>(ptr, offset);
         req->pd_v2_decode_targets[i].kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
         DeserializeVector<int>(req->pd_v2_decode_targets[i].kv_block_ids, ptr, offset);
+        // DeepSeek-V4 SWA + c128_state targets (mirror serialize side above).
+        req->pd_v2_decode_targets[i].swa_kv_pool_base_va = DeserializePod<uint64_t>(ptr, offset);
+        DeserializeVector<int>(req->pd_v2_decode_targets[i].swa_kv_block_ids, ptr, offset);
+        req->pd_v2_decode_targets[i].swa_cached_block_count = DeserializePod<uint32_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].c128_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].decode_compressor_slot_id = DeserializePod<int32_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].c128_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].c4_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].c4_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].c4_indexer_state_base_va = DeserializePod<uint64_t>(ptr, offset);
+        req->pd_v2_decode_targets[i].c4_indexer_slot_stride_bytes = DeserializePod<uint64_t>(ptr, offset);
       }
       req->pd_v2_decode_engine_inference_addr = DeserializeString(ptr, offset);
       req->pd_v2_decode_attn_dp_group_id = DeserializePod<uint32_t>(ptr, offset);

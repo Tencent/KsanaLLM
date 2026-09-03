@@ -108,6 +108,15 @@ void PreparePrefillPlan(const std::vector<const ForwardRequest*>& dp_reqs,
         }
       }
     }
+
+    // [PD-DUMP] compressor 压缩计划：prefix 命中时 c4/c128 都只压缩 [prefix_len, seq_len)。
+    // 关注 prefix_len 是否 128 对齐（block=256），以及 c128 跳过的前缀块数（prefix_len/128）。
+    KLLM_LOG_DEBUG << "[PD-DUMP][compressor-plan] req=" << req->req_id << " seq_len=" << seq_len
+                  << " extend_len=" << extend_len << " prefix_len=" << prefix_len
+                  << " prefix_len%128=" << (prefix_len % kC128Ratio)
+                  << " c4_compress_delta=" << (seq_len / kC4Ratio - prefix_len / kC4Ratio)
+                  << " c128_compress_delta=" << (seq_len / kC128Ratio - prefix_len / kC128Ratio)
+                  << " c128_skipped_prefix_chunks=" << (prefix_len / kC128Ratio);
   }
   compressor_shared.c4_compress_plan_tensor.shape[0] = c4_compress_num;
   compressor_shared.c4_write_plan_tensor.shape[0] = c4_write_num;
@@ -128,6 +137,12 @@ void PrepareTailIndices(const std::vector<ForwardRequest>& reqs, const std::unor
   for (const auto& req : reqs) {
     if (req.attn_dp_group_id != compressor_shared.attn_dp_group_id) continue;
     if (new_req_ids.find(req.req_id) == new_req_ids.end()) continue;
+    // pd_v2: PD 交接请求（kv_from_remote）的 c4 / c4-indexer state 已由 Prefill 整
+    // slot RDMA 直传到其 slot，不能再用 SWA tail 的历史 kv_score 重建覆盖。跳过
+    // tail-READ 索引生成即可让该请求首步不触发 CopyTailToState（后续 step 因
+    // new_req_ids 机制本就不再进入此分支）。注意：此处仅跳过 tail-READ；下方
+    // 第二个循环的 tail-WRITE 仍对本请求照常执行（承载真实 SWA KV 写入），不得跳过。
+    if (req.kv_from_remote) continue;
 
     const int seq_len = static_cast<int>(req.forwarding_tokens->size());
     const int extend_len = static_cast<int>(req.GetInputIdsLength());
@@ -147,9 +162,17 @@ void PrepareTailIndices(const std::vector<ForwardRequest>& reqs, const std::unor
       const int slot_id = slot_resource->Get(req.req_id);
       const int sub_slot_load =
           GetSubSlotId(prefix_len, kC4Ratio, compressor_shared.c4_slot_num, compressor_shared.c128_slot_num);
-      tail_target_indices_host.push_back(
+      const int tail_target_page =
           GetPageIndex(slot_id, sub_slot_load, kC4Ratio, compressor_shared.c4_slot_num, compressor_shared.c128_slot_num,
-                       compressor_shared.c4_layer_num_on_node, compressor_shared.c128_layer_num_on_node));
+                       compressor_shared.c4_layer_num_on_node, compressor_shared.c128_layer_num_on_node);
+      tail_target_indices_host.push_back(tail_target_page);
+      // [PD-DUMP] c4/c4_indexer 的 prefix tail 重建（CopyTailToState 的目标）。c128 无此重建。
+      // 关注 prefix-hit 请求在 P（kv_from_remote=false）上是否走到这里重建 c4 前缀状态。
+      KLLM_LOG_DEBUG << "[PD-DUMP][compressor-tail-read] req=" << req.req_id << " kv_from_remote=" << req.kv_from_remote
+                    << " seq_len=" << seq_len << " extend_len=" << extend_len << " prefix_len=" << prefix_len
+                    << " last_prefix_block_idx=" << last_prefix_block_idx
+                    << " tail_read_swa_block_id=" << tail_read_block_id << " slot_id=" << slot_id
+                    << " c4_sub_slot_load=" << sub_slot_load << " c4_tail_target_page=" << tail_target_page;
     }
   }
 
@@ -224,6 +247,14 @@ void PrepareIndices(CompressorAttentionMeta& compressor, CompressorSharedAttenti
         GetPageIndex(slot_id, c128_curr_slot_id, kC128Ratio, c4_slot_num, c128_slot_num, c4_layer_num, c128_layer_num);
     compressor.c128_indices_host.push_back(c128_curr_page);
 
+    // [PD-DUMP] compressor 每请求索引：is_paged=false 为 prefill 路径，true 为 decode 路径。
+    // slot_id 为本请求 compressor state 槽；curr 为“当前块”sub-slot/page。
+    KLLM_LOG_DEBUG << "[PD-DUMP][compressor-idx] req=" << req->req_id << " is_paged=" << is_paged
+                  << " slot_id=" << slot_id << " seq_len=" << seq_len << " prefix_len=" << prefix_len
+                  << " c4_curr_slot=" << c4_curr_slot_id << " c4_prev_slot=" << c4_prev_slot_id
+                  << " c4_curr_page=" << c4_curr_page << " c4_prev_page=" << c4_prev_page
+                  << " c128_curr_slot=" << c128_curr_slot_id << " c128_curr_page=" << c128_curr_page;
+
     if (!is_paged) {
       const int c4_load_second_slot_id = GetSubSlotId(prefix_len, kC4Ratio, c4_slot_num, c128_slot_num);
       const int c4_load_first_slot_id = GetC4PrevSlotId(c4_load_second_slot_id, c4_slot_num);
@@ -240,8 +271,22 @@ void PrepareIndices(CompressorAttentionMeta& compressor, CompressorSharedAttenti
       compressor.c4_indices_bundle_host.push_back(c4_prev_page);
       compressor.c4_indices_bundle_host.push_back(c4_prev_prev_page);
       const int c128_load_slot_id = GetSubSlotId(prefix_len, kC128Ratio, c4_slot_num, c128_slot_num);
-      compressor.c128_load_indices_host.push_back(GetPageIndex(slot_id, c128_load_slot_id, kC128Ratio, c4_slot_num,
-                                                               c128_slot_num, c4_layer_num, c128_layer_num));
+      const int c128_load_page = GetPageIndex(slot_id, c128_load_slot_id, kC128Ratio, c4_slot_num, c128_slot_num,
+                                              c4_layer_num, c128_layer_num);
+      compressor.c128_load_indices_host.push_back(c128_load_page);
+      // [PD-DUMP] ★重点排查★ c128_load_indices = GetSubSlotId(prefix_len)。
+      // c128 每 128 token 压一次、block=256（128 倍数）→ 前缀边界必 128 对齐，首个 suffix chunk
+      // 概念上不需要历史 state。但 kernel 仍会按此 index 去 load：
+      //   - chunked prefill：该 sub-slot 是“本请求”上一块写的 → 有效；
+      //   - prefix-cache 命中：prefix 段由“别的请求”算的，本请求 state 槽是全新分配 →
+      //     GetSubSlotId(prefix_len) 指向的 sub-slot 本请求从未写过 → 读到脏值（疑似乱码根源）。
+      // 观察点：prefix_len>0（命中）时 c128_load_slot 是否 == 某个本次未写过的槽；对比 c128_curr_slot。
+      KLLM_LOG_DEBUG << "[PD-DUMP][compressor-idx-prefill] req=" << req->req_id << " prefix_len=" << prefix_len
+                    << " prefix_len%128=" << (prefix_len % kC128Ratio) << " seq_len=" << seq_len
+                    << " c128_load_slot=" << c128_load_slot_id << " c128_load_page=" << c128_load_page
+                    << " c128_curr_slot=" << c128_curr_slot_id << " c4_load_first_slot=" << c4_load_first_slot_id
+                    << " c4_load_second_slot=" << c4_load_second_slot_id
+                    << " (prefix_len>0 且 load_slot 本次未写 => c128 读脏值)";
     } else {
       compressor.c4_indices_prev_host.push_back(c4_prev_page);
     }

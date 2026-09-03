@@ -36,7 +36,8 @@ class FakeConnector : public PdV2ConnectorInterface {
   Status GetKvBufferVa(int, uint64_t*, uint64_t*) override { return Status(); }
   bool CanAccept(uint64_t, uint32_t) override { return true; }
   Status SubmitPrefillRequest(uint64_t, const std::vector<int>&, const std::vector<int>&, const SamplingConfigWire&,
-                              uint32_t, uint32_t, uint32_t, PdRequestCompleteCb, void*) override {
+                              uint32_t, uint32_t, uint32_t, PdRequestCompleteCb, void*,
+                              const PdV2SwaC128Submit&) override {
     return Status();
   }
   Status Release(uint64_t req_id) override {

@@ -11,6 +11,18 @@
 
 namespace ksana_llm {
 
+Status GetKvPoolBaseVaRequest::Serialize(void* ptr, size_t* bytes) const {
+  SerializeInit(*bytes);
+  SerializePod<uint32_t>(pool_type, ptr, *bytes);
+  return Status();
+}
+
+Status GetKvPoolBaseVaRequest::Deserialize(const void* ptr) {
+  size_t offset = 0;
+  pool_type = DeserializePod<uint32_t>(ptr, offset);
+  return Status();
+}
+
 Status GetKvPoolBaseVaResponse::Serialize(void* ptr, size_t* bytes) const {
   SerializeInit(*bytes);
   SerializePod<uint8_t>(registered ? 1 : 0, ptr, *bytes);
@@ -35,14 +47,16 @@ Status GetKvPoolBaseVaResponse::Deserialize(const void* ptr) {
 
 void GetKvPoolBaseVaCallable::SetQueryFn(GetKvPoolBaseVaQueryFn fn) { query_fn_ = std::move(fn); }
 
-Status GetKvPoolBaseVaCallable::Call(const IpcRequest* /*request*/, IpcResponse* response, IpcContext* /*context*/) {
+Status GetKvPoolBaseVaCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* /*context*/) {
+  const GetKvPoolBaseVaRequest* real_req = reinterpret_cast<const GetKvPoolBaseVaRequest*>(request);
   GetKvPoolBaseVaResponse* real_rsp = reinterpret_cast<GetKvPoolBaseVaResponse*>(response);
   if (!query_fn_) {
     real_rsp->registered = false;
     return Status();
   }
-  real_rsp->registered = query_fn_(&real_rsp->kv_pool_base_va, &real_rsp->total_bytes, &real_rsp->block_size,
-                                   &real_rsp->num_blocks, &real_rsp->num_layers);
+  const uint32_t pool_type = real_req ? real_req->pool_type : 0u;
+  real_rsp->registered = query_fn_(pool_type, &real_rsp->kv_pool_base_va, &real_rsp->total_bytes,
+                                   &real_rsp->block_size, &real_rsp->num_blocks, &real_rsp->num_layers);
   return Status();
 }
 

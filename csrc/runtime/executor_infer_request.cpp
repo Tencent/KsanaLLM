@@ -119,6 +119,18 @@ std::vector<void *> ExecutorInferRequest::GetBlockPtrs(int attn_dp_rank_id) {
   return block_ptrs;
 }
 
+std::vector<void *> ExecutorInferRequest::GetSWABlockPtrs(int attn_dp_rank_id) {
+  // SWA disabled (non-DSv4 / sliding_window == 0) or request has no SWA blocks.
+  if (swa_block_allocator_manager == nullptr || swa_kv_cache_blocks.empty()) {
+    return {};
+  }
+  std::vector<void *> swa_block_ptrs(swa_kv_cache_blocks.size());
+  swa_block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
+      ->GetDeviceBlockAllocator(attn_dp_rank_id)
+      ->GetBlockPtrs(swa_kv_cache_blocks, swa_block_ptrs);
+  return swa_block_ptrs;
+}
+
 std::vector<int> ExecutorInferRequest::GetKVOccupiedDevices() {
   std::vector<int> kv_occupied_devices;
   return kv_occupied_devices;
