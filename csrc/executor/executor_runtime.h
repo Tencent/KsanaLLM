@@ -96,6 +96,12 @@ class ExecutorRuntime {
  private:
   Status InitializeStructuredGeneratorFactory();
 
+  // Eagerly resolves MQA SWA/tail base pointers on every ModelInput slot's shared attention
+  // meta, using this rank's SWA device block pool. Called once during Initialize() when a SWA
+  // block allocator manager exists, so KV-write paths that bypass PrepareMqa (e.g. DSpark
+  // InjectKV) never observe raw per-layer offsets. No-op when the model has no MQA SWA meta.
+  Status ResolveMqaSwaBasePointers();
+
   // Post-init callbacks: invoked synchronously at end of Initialize().
   std::vector<std::function<void()>> post_init_cbs_;
 

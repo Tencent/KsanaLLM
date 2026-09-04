@@ -3,8 +3,10 @@
 ==============================================================================*/
 
 #include "executor/executor_runtime.h"
+#include "models/base/forwarding_context.h"
 #include "models/base/model_delegate.h"
 #include "models/common/common_model.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
 #include "runtime/structured_generation/xgrammar/xgrammar_structured_generator_creator.h"
 #include "utils/logger.h"
@@ -105,6 +107,12 @@ Status ExecutorRuntime::Initialize() {
   model_builder_->SetBlockAllocatorManager(block_allocator_manager_);
   if (swa_block_allocator_manager_) {
     model_builder_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
+    // Resolve MQA SWA/tail base pointers eagerly so that KV-write paths that bypass PrepareMqa
+    // (e.g. DSpark InjectKV) never observe raw per-layer offsets.
+    Status swa_status = ResolveMqaSwaBasePointers();
+    if (!swa_status.OK()) {
+      return swa_status;
+    }
   }
 
   model_executor_ = std::make_shared<ModelExecutor>();
@@ -128,6 +136,16 @@ Status ExecutorRuntime::Initialize() {
   }
 
   return Status();
+}
+
+Status ExecutorRuntime::ResolveMqaSwaBasePointers() {
+  auto* delegate = dynamic_cast<ModelDelegate*>(model_instance_->GetBaseModel().get());
+  if (delegate == nullptr) {
+    // Not a delegate-based model; MQA SWA eager resolve not applicable.
+    return Status();
+  }
+  // The resolution itself lives in models/deepseek_v4 so model tests can exercise it directly.
+  return ksana_llm::ResolveMqaSwaBasePointers(delegate->GetForwardingContext(), swa_block_allocator_manager_);
 }
 
 void ExecutorRuntime::UpdateCachedRequests(std::shared_ptr<ScheduleOutput> schedule_output) {

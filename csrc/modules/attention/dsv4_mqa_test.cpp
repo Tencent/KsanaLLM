@@ -62,6 +62,17 @@ class Dsv4MqaTestModel : public CommonModel {
 
   Status CommonAttention(const int layer_idx, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
                          const bool is_multi_token_forward, const std::vector<ForwardRequest>& forward_reqs) {
+    // Production resolves MQA SWA/tail base pointers eagerly at executor startup; tests do the
+    // same explicitly here (InitSwaBasePointersIfNeeded now hard-fails when uninitialized).
+    auto* mqa_shared = forwarding_context_->GetModelInput()->shared_attention_meta->GetMqa();
+    if (mqa_shared != nullptr && !mqa_shared->layer_kv_cache_ptr_initialized) {
+      for (const auto& req : forward_reqs) {
+        if (req.swa_block_base_addr != nullptr) {
+          EXPECT_TRUE(mqa_shared->ResolveSwaBasePointers(req.swa_block_base_addr, req.swa_pool_block_num).OK());
+          break;
+        }
+      }
+    }
     forwarding_context_->GetModelInput()->ParseFromRequests(forward_reqs);
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);

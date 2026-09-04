@@ -718,9 +718,8 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     if (file_weight_name.find("attn.wq_b") != std::string::npos ||
         file_weight_name.find("attn.wo_a") != std::string::npos) {
       Tensor dev_tensor;
-      size_t tensor_para_size = context_->global->GetTensorParallelSize();
       bool is_this_weight_quant = deepseek_v4_config_->is_quant && !deepseek_v4_config_->is_compressed_tensors;
-      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, tensor_para_size, !is_this_weight_quant);
+      weight_impl_->SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !is_this_weight_quant);
       if (file_weight_name.find("attn.wo_a") != std::string::npos &&
           (dev_tensor.dtype == DataType::TYPE_FP16 || dev_tensor.dtype == DataType::TYPE_BF16)) {
         KLLM_CHECK_WITH_INFO(o_local_groups * o_lora_rank == dev_tensor.shape[0],
@@ -738,8 +737,7 @@ Status DeepSeekV4WeightLoader::ProcessModelWeights(const std::unordered_map<std:
     if (file_weight_name.find("attn.wo_b") != std::string::npos) {
       Tensor dev_tensor;
       bool is_this_weight_quant = deepseek_v4_config_->is_quant && !deepseek_v4_config_->is_compressed_tensors;
-      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank,
-                                       context_->global->GetTensorParallelSize(), is_this_weight_quant);
+      weight_impl_->TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, is_this_weight_quant);
       device_model_weights[file_weight_name] = dev_tensor;
       KLLM_LOG_DEBUG << fmt::format("V4: Dev_rank: {}, [attn wo_b] stored: {}, shape: {}, dtype: {}", dev_rank,
                                     file_weight_name, Vector2Str(std::vector<size_t>(dev_tensor.shape)),

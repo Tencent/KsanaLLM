@@ -14,6 +14,7 @@
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/deepseek_v4/deepseek_v4_model.h"
 #include "runtime/hidden_unit_buffer.h"
@@ -172,6 +173,15 @@ class DeepSeekV4TestBase : public testing::Test {
     model->SetInflightResourceManager(inflight_resource_mgr_.get());
     auto* slot_resource = inflight_resource_mgr_->GetTypedResource<CompressorSlotResource>("compressor_slot");
     EXPECT_NE(slot_resource, nullptr);
+
+    // Production resolves MQA SWA/tail base pointers eagerly at executor startup via the same
+    // free function (ExecutorRuntime::ResolveMqaSwaBasePointers -> ksana_llm::ResolveMqaSwaBasePointers);
+    // tests invoke it directly here (InitSwaBasePointersIfNeeded now hard-fails when uninitialized).
+    if (swa_block_manager_) {
+      ForwardingContext* fc = model->GetForwardingContext();
+      EXPECT_NE(fc, nullptr);
+      EXPECT_TRUE(ResolveMqaSwaBasePointers(fc, swa_block_manager_).OK());
+    }
     *out_weight = weight;
     *out_weight_inst = std::move(weight_inst);
     return model;

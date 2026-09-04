@@ -1186,6 +1186,193 @@ TEST_F(DeepSeekV4WeightLoaderIntegrationTest, AllDsparkMtpWeightsLoaded) {
   EXPECT_NE(device_weights.find("model.layers.4.h_proj.weight"), device_weights.end());
 }
 
+// ---------------------------------------------------------------------------
+// Attention split uses attn_tp (= TP/ADP), not full TP.
+// is_quant=true so SplitOptTrans does not transpose; BF16 wo_a CHECK reads
+// the split dim0 (same axis as Flash FP8 after dequant).
+// ---------------------------------------------------------------------------
+
+class DeepSeekV4AttnTpSplitTest : public testing::Test {
+ protected:
+  static constexpr size_t kHidden = 64;
+  static constexpr size_t kOGroups = 8;
+  static constexpr size_t kOLora = 16;
+  static constexpr size_t kWoADim0 = kOGroups * kOLora;  // 128
+  static constexpr size_t kWoADim1 = 32;
+  static constexpr size_t kWqBDim0 = 128;
+  static constexpr size_t kQLora = 16;
+
+  void TearDown() override { DeviceSynchronize(); }
+
+  Tensor CreateHostTensor(const std::vector<size_t>& shape, float value) {
+    Tensor tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, shape);
+    bfloat16* ptr = tensor.GetPtr<bfloat16>();
+    const size_t n = tensor.GetElementNumber();
+    for (size_t i = 0; i < n; ++i) {
+      ptr[i] = bfloat16(value);
+    }
+    return tensor;
+  }
+
+  void BuildLoader(size_t tp, size_t adp) {
+    InitLoguru();
+    const auto& env = Singleton<Environment>::GetInstance();
+    context_ = std::make_shared<Context>();
+    context_->global.reset(new GlobalContext(tp, adp, 1, env));
+    context_->global->InitDistributedConfig();
+    context_->device = std::make_shared<DeviceContext>(1);
+    ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
+    context_->device->ext->InitNcclParam(nccl_uid);
+
+    auto v4_config = std::make_shared<DeepSeekV4Config>();
+    v4_config->type = "deepseek_v4";
+    v4_config->num_layer = 4;
+    v4_config->num_nextn_predict_layers = 1;
+    v4_config->hidden_units = kHidden;
+    v4_config->size_per_head = 64;
+    v4_config->head_num = 8;
+    v4_config->vocab_size = 100;
+    v4_config->weight_data_type = DataType::TYPE_BF16;
+    v4_config->is_quant = true;
+    v4_config->is_compressed_tensors = false;
+    v4_config->tensor_para_size = tp;
+    v4_config->attn_data_para_size = adp;
+    v4_config->expert_para_size = 1;
+    v4_config->moe_tensor_para_size = 1;
+    v4_config->moe_config.num_experts = 4;
+    v4_config->moe_config.moe_inter_size = 128;
+    v4_config->moe_config.shared_expert_inter_size = 128;
+    v4_config->moe_config.use_vllm_moe = false;
+    v4_config->moe_config.first_k_dense_replace = 0;
+    v4_config->expert_parallel_config.expert_world_size = 1;
+    v4_config->expert_parallel_config.expert_para_size = 1;
+    v4_config->expert_parallel_config.expert_node_rank = 0;
+    v4_config->quant_config.is_fp8_blockwise = true;
+    v4_config->quant_config.expert_dtype = "fp4";
+    v4_config->quant_config.weight_block_size = {128, 128};
+    v4_config->dspark_config.dspark_block_size = 0;
+    v4_config->dsv4_attn_config.q_lora_rank = kQLora;
+    v4_config->dsv4_attn_config.o_groups = kOGroups;
+    v4_config->dsv4_attn_config.o_lora_rank = kOLora;
+    v4_config->dsv4_attn_config.qk_rope_head_dim = 8;
+    v4_config->mhc_config.hc_mult = 4;
+    model_config_ = v4_config;
+
+    ModelConfig env_model_config;
+    env_model_config.num_layer = v4_config->num_layer;
+    env_model_config.num_nextn_predict_layers = v4_config->num_nextn_predict_layers;
+    env_model_config.hidden_units = v4_config->hidden_units;
+    env_model_config.size_per_head = v4_config->size_per_head;
+    env_model_config.head_num = v4_config->head_num;
+    env_model_config.vocab_size = v4_config->vocab_size;
+    env_model_config.weight_data_type = v4_config->weight_data_type;
+    env_model_config.type = v4_config->type;
+    env_model_config.use_dsa = true;
+    env_model_config.use_dsv4_attn = true;
+    env_model_config.use_mhc = true;
+    env_model_config.moe_config = v4_config->moe_config;
+    env_model_config.quant_config = v4_config->quant_config;
+    env_model_config.dspark_config = v4_config->dspark_config;
+    env_model_config.dsv4_attn_config = v4_config->dsv4_attn_config;
+    env_model_config.mhc_config = v4_config->mhc_config;
+    env->SetModelConfig(env_model_config);
+
+    PipelineConfig pipeline_config;
+    pipeline_config.lower_layer_idx = 0;
+    pipeline_config.upper_layer_idx = 3;
+    pipeline_config.lower_nextn_layer_idx = 4;
+    pipeline_config.upper_nextn_layer_idx = 4;
+    env->SetPipelineConfig(pipeline_config);
+
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.tensor_parallel_size = tp;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_data_parallel_size = adp;
+    env->schedule_config_parser_.runtime_config_.parallel_basic_config.attn_tensor_parallel_size = tp / adp;
+    env->schedule_config_parser_.runtime_config_.mtp_step_num = 1;
+    env->schedule_config_parser_.runtime_config_.enable_full_shared_expert = false;
+
+    weight_loader_ = std::make_unique<TestDeepSeekV4WeightLoader>(model_config_, env, context_);
+  }
+
+  Status LoadAttnWeights(int dev_rank, std::unordered_map<std::string, Tensor>& device_weights) {
+    std::unordered_map<std::string, Tensor> host_weights;
+    std::unordered_map<std::string, Tensor> left_host_weights;
+    host_weights["model.layers.0.attn.wo_a.weight"] = CreateHostTensor({kWoADim0, kWoADim1}, 1.0f);
+    host_weights["model.layers.0.attn.wq_b.weight"] = CreateHostTensor({kWqBDim0, kQLora}, 2.0f);
+    host_weights["model.layers.0.attn.wo_b.weight"] = CreateHostTensor({kHidden, kWoADim0}, 3.0f);
+    return weight_loader_->ProcessModelWeights(host_weights, dev_rank, device_weights, left_host_weights);
+  }
+
+  std::shared_ptr<BaseModelConfig> model_config_;
+  std::shared_ptr<Context> context_;
+  std::unique_ptr<TestDeepSeekV4WeightLoader> weight_loader_;
+};
+
+TEST_F(DeepSeekV4AttnTpSplitTest, Tp4Adp2ShapesMatchAttnTp) {
+  BuildLoader(/*tp=*/4, /*adp=*/2);
+  ASSERT_EQ(context_->global->GetTensorParallelSize(), 4u);
+  ASSERT_EQ(context_->global->GetAttentionTensorParallelSize(), 2u);
+
+  const size_t attn_tp = 2;
+  const size_t o_local_groups = kOGroups / attn_tp;
+  const size_t wo_a_rows = o_local_groups * kOLora;
+  const size_t wq_b_dim0 = kWqBDim0 / attn_tp;
+  const size_t wo_b_k = kWoADim0 / attn_tp;
+
+  std::vector<std::vector<size_t>> wo_a_shapes(4);
+  for (int rank = 0; rank < 4; ++rank) {
+    std::unordered_map<std::string, Tensor> device_weights;
+    Status status = LoadAttnWeights(rank, device_weights);
+    EXPECT_TRUE(status.OK()) << "rank " << rank << ": " << status.GetMessage();
+
+    ASSERT_NE(device_weights.find("model.layers.0.attn.wo_a.weight"), device_weights.end());
+    const auto& wo_a = device_weights.at("model.layers.0.attn.wo_a.weight");
+    ASSERT_EQ(wo_a.shape.size(), 3u) << "rank " << rank;
+    EXPECT_EQ(wo_a.shape[0], o_local_groups) << "rank " << rank;
+    EXPECT_EQ(wo_a.shape[1], kOLora) << "rank " << rank;
+    EXPECT_EQ(wo_a.shape[2], kWoADim1) << "rank " << rank;
+    EXPECT_EQ(wo_a_rows, wo_a.shape[0] * wo_a.shape[1]);
+    wo_a_shapes[rank] = {wo_a.shape[0], wo_a.shape[1], wo_a.shape[2]};
+
+    ASSERT_NE(device_weights.find("model.layers.0.attn.wq_b.weight"), device_weights.end());
+    const auto& wq_b = device_weights.at("model.layers.0.attn.wq_b.weight");
+    ASSERT_EQ(wq_b.shape.size(), 2u) << "rank " << rank;
+    EXPECT_EQ(wq_b.shape[0], wq_b_dim0) << "rank " << rank;
+
+    ASSERT_NE(device_weights.find("model.layers.0.attn.wo_b.weight"), device_weights.end());
+    const auto& wo_b = device_weights.at("model.layers.0.attn.wo_b.weight");
+    ASSERT_EQ(wo_b.shape.size(), 2u) << "rank " << rank;
+    EXPECT_EQ(wo_b.shape[0], kHidden) << "rank " << rank;
+    EXPECT_EQ(wo_b.shape[1], wo_b_k) << "rank " << rank;
+  }
+
+  EXPECT_EQ(wo_a_shapes[0], wo_a_shapes[2]);
+  EXPECT_EQ(wo_a_shapes[1], wo_a_shapes[3]);
+}
+
+TEST_F(DeepSeekV4AttnTpSplitTest, Tp4Adp1RegressionUsesFullTp) {
+  BuildLoader(/*tp=*/4, /*adp=*/1);
+  ASSERT_EQ(context_->global->GetAttentionTensorParallelSize(), 4u);
+
+  const size_t attn_tp = 4;
+  const size_t o_local_groups = kOGroups / attn_tp;
+  std::unordered_map<std::string, Tensor> device_weights;
+  Status status = LoadAttnWeights(/*dev_rank=*/0, device_weights);
+  EXPECT_TRUE(status.OK()) << status.GetMessage();
+
+  const auto& wo_a = device_weights.at("model.layers.0.attn.wo_a.weight");
+  ASSERT_EQ(wo_a.shape.size(), 3u);
+  EXPECT_EQ(wo_a.shape[0], o_local_groups);
+  EXPECT_EQ(wo_a.shape[1], kOLora);
+  EXPECT_EQ(wo_a.shape[0] * wo_a.shape[1], kOGroups / 4 * kOLora);
+
+  const auto& wq_b = device_weights.at("model.layers.0.attn.wq_b.weight");
+  EXPECT_EQ(wq_b.shape[0], kWqBDim0 / attn_tp);
+
+  const auto& wo_b = device_weights.at("model.layers.0.attn.wo_b.weight");
+  EXPECT_EQ(wo_b.shape[0], kHidden);
+  EXPECT_EQ(wo_b.shape[1], kWoADim0 / attn_tp);
+}
+
 #endif  // ENABLE_CUDA
 
 }  // namespace ksana_llm

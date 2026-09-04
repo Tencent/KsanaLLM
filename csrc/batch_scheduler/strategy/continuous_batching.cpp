@@ -248,19 +248,22 @@ void ContinuousBatchingStrategy::StopRequest(std::shared_ptr<InferRequest> req, 
 }
 
 void ContinuousBatchingStrategy::SyncStopRequest(std::shared_ptr<InferRequest> req, Status ret_status,
-                                                 RequestState req_state) {
+                                                 RequestState /*req_state*/) {
   StampOnce(req->finish_time_us);
   ResetRequest(req, ret_status, true);
-  // Record finish req_id
-  if (req_state == RequestState::kRunning) {
-    if (req->attn_dp_group_id >= batch_state_->schedule_output->finish_req_ids.size()) {
-      size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->finish_req_ids.size() + 1;
-      for (size_t idx = 0; idx < needed_push_size; ++idx) {
-        batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{});
-      }
+  // finish_req_ids is the executor Free list, not classified by stop reason.
+  // Callers already distinguished finish vs timeout vs abort via ret_status
+  // (ResetRequest writes that into req->finish_status for the client). Every
+  // stop still records the id here so the executor can Free compressor slots.
+  // Waiting-queue stops may still hold a slot (split-fuse); Free is a no-op if
+  // the req never ran. Do not gate this on req_state == kRunning.
+  if (req->attn_dp_group_id >= batch_state_->schedule_output->finish_req_ids.size()) {
+    size_t needed_push_size = req->attn_dp_group_id - batch_state_->schedule_output->finish_req_ids.size() + 1;
+    for (size_t idx = 0; idx < needed_push_size; ++idx) {
+      batch_state_->schedule_output->finish_req_ids.push_back(std::vector<int64_t>{});
     }
-    batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
   }
+  batch_state_->schedule_output->finish_req_ids[req->attn_dp_group_id].push_back(req->req_id);
   KLLM_LOG_SCHEDULER << "Stopped req_id=" << req->req_id << ", finished=" << req->finished
                      << ", ret_status=" << ret_status.GetCode() << ", batch_state=" << *batch_state_;
 }
@@ -362,6 +365,20 @@ void ContinuousBatchingStrategy::ResetRequest(std::shared_ptr<InferRequest> req,
   }
 }
 
+size_t ContinuousBatchingStrategy::GetSplitFuseHoldingReqNum() const {
+  if (batch_scheduler_config_.split_fuse_token_num == 0) {
+    return 0;
+  }
+
+  size_t holding_req_num = 0;
+  for (const auto &req : batch_state_->waiting_queue) {
+    if (!req->kv_cache_blocks.empty()) {
+      ++holding_req_num;
+    }
+  }
+  return holding_req_num;
+}
+
 std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepTokens(
     const std::vector<std::shared_ptr<InferRequest>> &checking_reqs,
     std::vector<std::shared_ptr<InferRequest>> &passed_reqs) {
@@ -379,6 +396,13 @@ std::pair<size_t, size_t> ContinuousBatchingStrategy::CheckRunningQueueStepToken
     scheduler_shared_counter_->step_token_num.Reset(0);
     scheduler_shared_counter_->step_logits_num.Reset(0);
   }
+
+  scheduler_ticktok_->Barrier();
+
+  // 续块请求不在 decoding_queue 里，但它在 executor 侧持有的 per-req 资源池按 max_batch_size 定容，
+  // 故必须占住名额：否则 decode 吃满 max_batch_size 后，持有资源的请求总数会超出池容量。
+  // 各 dp 分别累加自己的份额，再用 Barrier 保证全部可见后才有 dp 开始消费名额。
+  scheduler_shared_counter_->step_batch_size.Increase(split_fuse_holding_req_num_);
 
   scheduler_ticktok_->Barrier();
 
@@ -589,6 +613,7 @@ void ContinuousBatchingStrategy::ProcessDecodingQueue() {
                                                           req->mamba_kv_cache_block_id);
     if (status.OK()) {
       DetermineDraftNum(req);
+      req->attn_dp_group_id = static_cast<uint32_t>(dp_group_id_);
       batch_state_->schedule_output->running_reqs.push_back(req);
       ++it;
       continue;
@@ -661,7 +686,10 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
       CheckRunningQueueStepTokens(batch_state_->schedule_output->running_reqs, passed_reqs);
   KLLM_CHECK(passed_reqs.size() == batch_state_->schedule_output->running_reqs.size());
 
-  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size() + batch_state_->transfer_queue.size();
+  // 与 CheckRunningQueueStepTokens 同理：续块请求已持有 per-req 资源，先占住名额。它们本轮若被重新准入，
+  // 不会再占第二个名额（见下方 holds_batch_slot），故这里种下的是「恰好一次」而非额外加码。
+  size_t step_batch_size = batch_state_->schedule_output->running_reqs.size() +
+                           batch_state_->transfer_queue.size() + split_fuse_holding_req_num_;
   // Per-DP local batch count, tracks this DP's own request count (not shared across DPs).
   size_t per_dp_batch_size = step_batch_size;
   size_t step_logits_num = 0;
@@ -708,7 +736,9 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     auto req = *it;
     EstimateRequestPlanningWorkload(req, GetAggregatedSchedulingInfo().workload_multiplier);
 
-    // Check timeout, no finished req in waiting queue.
+    // Waiting timeout / abort: reason is the Status passed to StopRequest.
+    // SyncStopRequest still pushes req_id into finish_req_ids (same list as a
+    // successful finish) so the executor can Free any held compressor slot.
     if (CheckRequestTimeout(req)) {
       KLLM_LOG_SCHEDULER << "req timeout in waiting:" << req->req_id
                          << ", schedule_time_in_ms=" << batch_state_->schedule_time_in_ms
@@ -844,14 +874,22 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
     // Reserve at least mtp_step_num tokens per request to ensure
     // prefill drafts fit within buffers sized for speculative decoding.
     req_token_num = std::max(req_token_num, runtime_config_.mtp_step_num);
-    if (step_logits_num + req->sampling_token_num <= dp_max_logits_num_ && step_batch_size < dp_max_batch_size_ &&
-        per_dp_batch_size < per_dp_max_batch_size_ && step_token_num + req_token_num <= dp_max_step_token_num_ &&
+    // 续块请求的名额已计入上面的 split_fuse_holding_req_num_ 预留，本次准入不占新名额：既不受 batch 上限
+    // 阻挡，也不累加计数器。两者缺一不可——若仍受上限阻挡，预留量顶满 max_batch_size 时它会把自己挡在门外，
+    // 永远等不到下一块、永不释放资源（死锁）；若仍累加，同一请求会被计两次而虚占名额。
+    // token / logits / block 上限照旧遵守：它确实要进本步 forward，那几个上限约束的是 buffer 尺寸。
+    const bool holds_batch_slot = !req->kv_cache_blocks.empty();
+    if (step_logits_num + req->sampling_token_num <= dp_max_logits_num_ &&
+        (holds_batch_slot || (step_batch_size < dp_max_batch_size_ && per_dp_batch_size < per_dp_max_batch_size_)) &&
+        step_token_num + req_token_num <= dp_max_step_token_num_ &&
         req_step_block_num + launch_block_threshold <= total_free_block_num) {
       // Assume we could succ, so that the AllocateRequestBlocks is not blocked.
-      scheduler_shared_counter_->step_batch_size.Increase(1);
+      if (!holds_batch_slot) {
+        scheduler_shared_counter_->step_batch_size.Increase(1);
+        per_dp_batch_size++;
+      }
       scheduler_shared_counter_->step_token_num.Increase(req_token_num);
       scheduler_shared_counter_->step_logits_num.Increase(req->sampling_token_num);
-      per_dp_batch_size++;
       scheduler_ticktok_->Unlock();
 
       Status status = cache_manager_->AllocateRequestBlocks(
@@ -885,6 +923,7 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
 
         // pd_v2 split-fuse: whether this forward is the final prefill chunk.
         req->is_last_prefill_step = is_last_prefill_step;
+        req->attn_dp_group_id = static_cast<uint32_t>(dp_group_id_);
         batch_state_->schedule_output->running_reqs.push_back(req);
         // Update batch shared prefix information after split fuse
         // Must be called AFTER the request is confirmed admitted into running_reqs.
@@ -918,7 +957,10 @@ void ContinuousBatchingStrategy::ProcessWaitingQueue() {
         continue;
       } else {
         // decrease counter if failed, thread-safe, no timing-control needed.
-        scheduler_shared_counter_->step_batch_size.Decrease(1);
+        // 持槽请求上面没有 Increase，这里也不能 Decrease，否则会把预留量减穿。
+        if (!holds_batch_slot) {
+          scheduler_shared_counter_->step_batch_size.Decrease(1);
+        }
         scheduler_shared_counter_->step_token_num.Decrease(req_token_num);
         scheduler_shared_counter_->step_logits_num.Decrease(req->sampling_token_num);
 
@@ -978,6 +1020,7 @@ void ContinuousBatchingStrategy::Schedule(std::vector<std::shared_ptr<InferReque
   ProcessTransferQueue();
   auto transfer_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_transfer_queue_time_us", transfer_queue_end_us - start_us);
+  split_fuse_holding_req_num_ = GetSplitFuseHoldingReqNum();
   ProcessDecodingQueue();
   auto running_queue_end_us = ProfileTimer::GetCurrentTimeInUs();
   REPORT_METRIC("batch_scheduler_running_queue_time_us", running_queue_end_us - transfer_queue_end_us);

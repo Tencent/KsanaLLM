@@ -47,56 +47,20 @@ inline int GetSwaBufferTokenPos(int token_pos, int block_token_num, int req_buff
 
 // ── Helper: one-time SWA / tail base-pointer init ────────────────────────────
 
-// Resolve the per-layer SWA / tail base pointers from the first request that has a valid
-// swa_block_base_addr.  Guarded by layer_kv_cache_ptr_initialized; safe to call from both
-// PrepareMqaFlash and PrepareMqaPaged so that pure-decode steps are also covered.
+// Fallback guard: SWA / tail base pointers are resolved eagerly at executor startup via
+// MqaSharedAttentionMeta::ResolveSwaBasePointers, so any forward reaching here with an
+// uninitialized table means the eager path was skipped. Fail loudly instead of letting
+// KV-write paths that bypass PrepareMqa (e.g. DSpark InjectKV) dereference raw offsets.
 template <typename ReqPtrContainer>
 void InitSwaBasePointersIfNeeded(MqaSharedAttentionMeta& mqa_shared, const ReqPtrContainer& dp_reqs) {
   if (mqa_shared.layer_kv_cache_ptr_initialized) return;
 
-  void* swa_pool_base = nullptr;
-  int64_t swa_pool_block_num = 0;
-  for (const auto* req : dp_reqs) {
-    if (req->swa_block_base_addr != nullptr) {
-      swa_pool_base = req->swa_block_base_addr;
-      swa_pool_block_num = req->swa_pool_block_num;
-      break;
-    }
-  }
-  KLLM_CHECK_WITH_INFO(swa_pool_base != nullptr,
-                       "PrepareMqa: forward_req.swa_block_base_addr is nullptr "
-                       "(SWA pool not enabled or model_builder did not populate it).");
-  KLLM_CHECK_WITH_INFO(swa_pool_block_num > 0, "PrepareMqa: swa_pool_block_num must be > 0.");
-
-  mqa_shared.layer_kv_cache_ptr_initialized = true;
-
-  int64_t* swa_meta = mqa_shared.layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>();
-  int64_t* tail_attn_meta = mqa_shared.layer_tail_attn_cache_ptr_tensor.GetPtr<int64_t>();
-  int64_t* tail_indexer_meta = mqa_shared.layer_tail_indexer_cache_ptr_tensor.GetPtr<int64_t>();
-  swa_meta[0] = swa_pool_block_num;
-  // swa_meta[1] (swa_block_size) was written during Init(); leave it unchanged.
-  tail_attn_meta[0] = swa_pool_block_num;
-  tail_indexer_meta[0] = swa_pool_block_num;
-
-  void** layer_swa_ptr = mqa_shared.layer_swa_kv_cache_ptr_tensor.GetPtr<void*>() + 2;
-  void** layer_tail_attn_ptr = mqa_shared.layer_tail_attn_cache_ptr_tensor.GetPtr<void*>() + 1;
-  void** layer_tail_indexer_ptr = mqa_shared.layer_tail_indexer_cache_ptr_tensor.GetPtr<void*>() + 1;
-  uint8_t* const cache_base_ptr = static_cast<uint8_t*>(swa_pool_base);
-
-  KLLM_LOG_DEBUG << fmt::format(
-      "init MQA SWA pool base_ptr={} swa_pool_block_num={} swa_block_size={} block_size(main)={}",
-      static_cast<const void*>(cache_base_ptr), swa_pool_block_num, mqa_shared.swa_block_size, mqa_shared.block_size);
-
-  for (int layer_idx = 0; layer_idx < mqa_shared.layer_num_on_node; ++layer_idx) {
-    *layer_swa_ptr = cache_base_ptr + reinterpret_cast<size_t>(*layer_swa_ptr);
-    *layer_tail_attn_ptr = cache_base_ptr + reinterpret_cast<size_t>(*layer_tail_attn_ptr);
-    *layer_tail_indexer_ptr = cache_base_ptr + reinterpret_cast<size_t>(*layer_tail_indexer_ptr);
-    KLLM_LOG_DEBUG << fmt::format("layer {} swa_base={} tail_attn_base={} tail_indexer_base={}", layer_idx,
-                                  *layer_swa_ptr, *layer_tail_attn_ptr, *layer_tail_indexer_ptr);
-    ++layer_swa_ptr;
-    ++layer_tail_attn_ptr;
-    ++layer_tail_indexer_ptr;
-  }
+  KLLM_CHECK_WITH_INFO(false, fmt::format(
+                                "MqaSharedAttentionMeta SWA/tail base pointers not resolved before first use "
+                                "(attn_dp_group_id={} attn_dp_rank_id={} dp_reqs={}). Expected "
+                                "MqaSharedAttentionMeta::ResolveSwaBasePointers to be called at executor startup; "
+                                "unit tests must invoke it explicitly during setup.",
+                                mqa_shared.attn_dp_group_id, mqa_shared.attn_dp_rank_id, dp_reqs.size()));
 }
 
 // ── Helper: SWA cache buffer range ───────────────────────────────────────────

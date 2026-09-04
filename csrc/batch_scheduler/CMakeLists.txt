@@ -64,6 +64,7 @@ cpp_test(continuous_batching_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_schedule
 #cpp_test(batch_scheduler_balance_reqs_algo_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/batch_scheduler_balance_reqs_algo_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 cpp_test(pp_multibatch_balancer_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/workload_balance/pp_multibatch_balancer_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 cpp_test(schedule_processor_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/schedule_processor_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
+cpp_test(schedule_output_process_test SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/schedule_output_process_test.cpp DEPS ${MODELS_TEST_DEPS} LIBS ${MODELS_TEST_LIBS})
 
 cpp_test(pd_v2_multi_scheduler_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/batch_scheduler/event_driven_scheduler/pd_v2_multi_scheduler_test.cpp

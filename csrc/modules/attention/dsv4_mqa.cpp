@@ -6,9 +6,11 @@
 
 #include <fmt/core.h>
 #include <string>
+#include <vector>
 
 #include "layers/flash_dsv4_attention_layer.h"
 #include "layers/paged_dsv4_attention_layer.h"
+#include "device/device_utils.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "pd_v2/prefill/pd_v2_layer_event_tracker.h"
@@ -193,43 +195,77 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   const int rank = forwarding_context.GetCurrentRank();
   const auto& x_tensors = hidden_buffer_tensors_0;  // [T, hidden_size]
   const size_t total_tokens = x_tensors[0].shape[0];
+  const size_t hidden_units = x_tensors[0].shape[1];
 
   PROFILE_EVENT_SCOPE(dsv4_mqa_forward, fmt::format("dsv4_mqa_layer_seq_{}_hidden_units_{}", total_tokens, head_dim_),
                       rank);
+
+  const auto& model_input = forwarding_context.GetModelInput();
+  auto& mqa_shared = *model_input->shared_attention_meta->GetMqa();
+
+  // ADP: tokens in the unified batch are laid out contiguously by attention-DP group, and this
+  // rank only computes its own group's range [dp_token_offset, dp_token_offset + dp_total).
+  // (Aligns with V3 MLA: "Only take tokens assigned to the current dp group".) The
+  // attention-output AllReduce spans the full TP group, so rows outside the own range must
+  // contribute zeros to reduce_buffer.
+  const size_t attn_dp_group_id = model_input->attn_dp_group_id_;
+  const size_t dp_token_offset =
+      (attn_dp_group_id < model_input->attn_dp_group_offsets_.size())
+          ? static_cast<size_t>(model_input->attn_dp_group_offsets_[attn_dp_group_id])
+          : 0;
+  const size_t dp_context_tokens = model_input->dp_context_tokens;
+  const size_t dp_decode_tokens = model_input->dp_decode_tokens;
+  const size_t dp_total_tokens = dp_context_tokens + dp_decode_tokens;
+  const bool need_zero_padding = forwarding_context.GetModelCommunicator() != nullptr &&
+                                 (dp_token_offset > 0 || dp_total_tokens < total_tokens);
+
+  // Idle rank (no own-group tokens in this batch): contribute zeros to the AllReduce and skip
+  // all attention computation. (wo_a/wo_b on the raw input would otherwise inject garbage.)
+  if (dp_total_tokens == 0) {
+    if (forwarding_context.GetModelCommunicator()) {
+      reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
+      reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
+      MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
+                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    }
+    return Status();
+  }
+
+  // View of this group's token rows within the unified-batch input.
+  Tensor dp_x = hidden_buffer_tensors_0[0].GetView({dp_total_tokens, hidden_units}, dp_token_offset * hidden_units);
 
   // ── Step 1: Q path + KV path ──────────────────────────────────────────
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
 
   // ── Fused wqkv_a path ───────────────────────────────────────────────────
-  // wqkv_a: [T, hidden_size] → [T, q_lora_rank + head_dim] (in hidden_buffer_tensors_1)
+  // wqkv_a: [T_dp, hidden_size] → [T_dp, q_lora_rank + head_dim] (in hidden_buffer_tensors_1)
   std::vector<Tensor>& qkv_a_tensors = hidden_buffer_tensors_1;
-  STATUS_CHECK_RETURN(wqkv_a_proj_->Forward(x_tensors[0], qkv_a_tensors[0]));
+  STATUS_CHECK_RETURN(wqkv_a_proj_->Forward(dp_x, qkv_a_tensors[0]));
 
   // Parallel RMSNorm: reads strided q_a and kv_a from wqkv_a output, writes contiguous
-  //   q_a_input:  ptr = base,               shape = {T, q_lora_rank}, stride = q_lora_rank + head_dim
-  //   kv_a_input: ptr = base + q_lora_rank, shape = {T, head_dim},    stride = q_lora_rank + head_dim
+  //   q_a_input:  ptr = base,               shape = {T_dp, q_lora_rank}, stride = q_lora_rank + head_dim
+  //   kv_a_input: ptr = base + q_lora_rank, shape = {T_dp, head_dim},    stride = q_lora_rank + head_dim
   // Place normed q_a/kv_a in reduce_buffer_tensors
-  std::vector<Tensor> q_a_tensors{reduce_buffer_tensors[0].GetView({total_tokens, static_cast<size_t>(q_lora_rank_)})};
-  Tensor kv_a_tensor{reduce_buffer_tensors[0].GetView({total_tokens, static_cast<size_t>(head_dim_)},
+  std::vector<Tensor> q_a_tensors{
+      reduce_buffer_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(q_lora_rank_)})};
+  Tensor kv_a_tensor{reduce_buffer_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(head_dim_)},
                                                       q_a_tensors[0].GetElementNumber())};
   STATUS_CHECK_RETURN(qkv_a_norm_->ForwardParallel(
-      qkv_a_tensors[0].GetView({total_tokens, static_cast<size_t>(q_lora_rank_)}),
-      qkv_a_tensors[0].GetView({total_tokens, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensors[0],
+      qkv_a_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(q_lora_rank_)}),
+      qkv_a_tensors[0].GetView({dp_total_tokens, static_cast<size_t>(head_dim_)}, q_lora_rank_), q_a_tensors[0],
       kv_a_tensor));
 
   // Now hidden_buffer_tensors_1 is free
 
-  const auto& model_input = forwarding_context.GetModelInput();
-  auto& mqa_shared = *model_input->shared_attention_meta->GetMqa();
-
   // ── C4 Indexer (compress_ratio == 4) ─────────────────────────────────────
   auto& topk_indices_tensor = mqa_shared.c4_block_indices_tensor;
   if (c4_indexer_) {
-    // Pass x [T, hidden_size] and q_a [T, q_lora_rank] (after normed) to c4_indexer.
+    // Pass x [T_dp, hidden_size] and q_a [T_dp, q_lora_rank] (after normed) to c4_indexer.
     // Use hidden_buffer_tensors_1[0] as workspace for c4_indexer intermediates.
-    // Output kv_compressed_output_tensor [T, head_dim] and topk_indices [T, index_topk] stored in pre-allocated buffer.
+    // Output kv_compressed_output_tensor [T_dp, head_dim] and topk_indices [T_dp, index_topk] stored in
+    // pre-allocated buffer.
     CREATE_BUFFER_SCOPE(q_indexer_tensors, dsv4_attn_buffer_.q_indexer_buffer);
-    STATUS_CHECK_RETURN(c4_indexer_->Forward(x_tensors[0], q_a_tensors[0],
+    STATUS_CHECK_RETURN(c4_indexer_->Forward(dp_x, q_a_tensors[0],
                                              /*workspace*/ hidden_buffer_tensors_1[0], q_indexer_tensors,
                                              topk_indices_tensor, forwarding_context));
   }
@@ -238,10 +274,10 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
   CREATE_BUFFER_SCOPE(kv_compressed_output_tensors, dsv4_attn_buffer_.kv_compressed_output_buffer);
   Tensor& kv_compressed_output_tensor = kv_compressed_output_tensors[0];
   if (compressor_) {
-    // Pass x [T, hidden_size] to compressor.
+    // Pass x [T_dp, hidden_size] to compressor.
     // Use hidden_buffer_tensors_1[0] as workspace for compressor intermediates.
-    // Output kv_compressed_output_tensor [T, head_dim] stored in pre-allocated buffer.
-    STATUS_CHECK_RETURN(compressor_->Forward(x_tensors[0], /*workspace*/ hidden_buffer_tensors_1[0],
+    // Output kv_compressed_output_tensor [T_dp, head_dim] stored in pre-allocated buffer.
+    STATUS_CHECK_RETURN(compressor_->Forward(dp_x, /*workspace*/ hidden_buffer_tensors_1[0],
                                              kv_compressed_output_tensor, forwarding_context));
   }
 
@@ -256,9 +292,10 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
 
   // ── Step 2: DSV4 MQA attention ─────────────────────────────────────────────
   // DSV4 attention layers handle RoPE, KV cache store, and sparse MQA internally.
-  Tensor& attn_output = hidden_buffer_tensors_0[0];
-  const size_t dp_context_tokens = model_input->dp_context_tokens;
-  const size_t dp_decode_tokens = model_input->dp_decode_tokens;
+  // Attention output is written in-place at this group's absolute row range of the unified
+  // batch buffer; q/kv are group-local (dense from row 0 of the slice).
+  Tensor attn_output = hidden_buffer_tensors_0[0].GetView({dp_total_tokens, n_local_heads_ * head_dim_},
+                                                          dp_token_offset * n_local_heads_ * head_dim_);
   const size_t q_stride = n_local_heads_ * head_dim_;
   const size_t kv_stride = head_dim_;
 
@@ -333,25 +370,34 @@ Status Dsv4Mqa::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std::vecto
                                        forwarding_context.GetContext()->device->GetPrimaryComputeStream());
   }
 
-  // Restore output shape after attention (in hidden_buffer_tensors_0)
-  // Reshape for group-wise Bmm: [T, n_local_heads * head_dim] → [T, n_local_groups, d_per_group]
+  // Reshape for group-wise Bmm: [T_dp, n_local_heads * head_dim] → [T_dp, n_local_groups, d_per_group]
   const size_t d_per_group = n_local_heads_ * head_dim_ / o_local_groups_;
-  attn_output.shape = {total_tokens, o_local_groups_, d_per_group};
+  attn_output.shape = {dp_total_tokens, o_local_groups_, d_per_group};
 
   // Now hidden_buffer_tensors_1 and reduce_buffer_tensors are free
 
   // ── Step 3: Output path ─────────────────────────────────────────────────────
-  // wo_a Bmm: [T, n_local_groups, d_per_group] × [n_local_groups, d_per_group, o_lora_rank]
-  //         → [T, n_local_groups, o_lora_rank]
-  STATUS_CHECK_RETURN(wo_a_bmm_->Forward(/*attn_output*/ hidden_buffer_tensors_0[0], hidden_buffer_tensors_1[0]));
+  // wo_a Bmm: [T_dp, n_local_groups, d_per_group] × [n_local_groups, d_per_group, o_lora_rank]
+  //         → [T_dp, n_local_groups, o_lora_rank]
+  STATUS_CHECK_RETURN(wo_a_bmm_->Forward(attn_output, hidden_buffer_tensors_1[0]));
 
-  // Flatten for wo_b: [T, n_local_groups * o_lora_rank]
-  hidden_buffer_tensors_1[0].shape = {total_tokens, o_local_groups_ * o_lora_rank_};
+  // Flatten for wo_b: [T_dp, n_local_groups * o_lora_rank]
+  hidden_buffer_tensors_1[0].shape = {dp_total_tokens, o_local_groups_ * o_lora_rank_};
 
-  // wo_b: [T, n_local_groups * o_lora_rank] → [T, hidden_size]
-  // (in reduce_buffer_tensors if TP mode, otherwise in hidden_buffer_tensors_0)
+  // wo_b: [T_dp, n_local_groups * o_lora_rank] → [T_dp, hidden_size]
+  // TP mode: write this group's partial output into its absolute row range of the full-batch
+  // reduce buffer; rows outside the range were zeroed so the full-TP AllReduce composes each
+  // row from exactly the owning group's contribution.
   if (forwarding_context.GetModelCommunicator()) {
-    STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], reduce_buffer_tensors[0]));
+    reduce_buffer_tensors[0].shape = {total_tokens, hidden_units};
+    reduce_buffer_tensors[0].dtype = x_tensors[0].dtype;
+    if (need_zero_padding) {
+      MemsetAsync(reduce_buffer_tensors[0].GetPtr<void>(), 0, reduce_buffer_tensors[0].GetTotalBytes(),
+                  forwarding_context.GetContext()->device->GetPrimaryComputeStream());
+    }
+    Tensor dp_reduce_out =
+        reduce_buffer_tensors[0].GetView({dp_total_tokens, hidden_units}, dp_token_offset * hidden_units);
+    STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], dp_reduce_out));
   } else {
     STATUS_CHECK_RETURN(wo_b_proj_->Forward(hidden_buffer_tensors_1[0], hidden_buffer_tensors_0[0]));
   }

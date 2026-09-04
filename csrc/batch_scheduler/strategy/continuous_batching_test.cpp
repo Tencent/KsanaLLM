@@ -81,6 +81,7 @@ class ContinuousBatchingStrategyTest : public ContinuousBatchingStrategy {
  public:
   using ContinuousBatchingStrategy::AddTransferMeta;
   using ContinuousBatchingStrategy::ContinuousBatchingStrategy;
+  using ContinuousBatchingStrategy::GetSplitFuseHoldingReqNum;
   using ContinuousBatchingStrategy::ProcessDecodeTransferQueue;
   using ContinuousBatchingStrategy::ProcessPrefillTransferQueue;
   using ContinuousBatchingStrategy::ProcessWaitingQueue;
@@ -363,6 +364,39 @@ TEST_F(ContinuousBatchingTest, BatchSharedTest) {
   EXPECT_EQ(req2->shared_req_ids[0], 1);
   EXPECT_EQ(req2->shared_req_ids[1], 1);
 }
+
+// 只锁预留量的判据本身（续块请求 = waiting 队列里已分配过 block 的请求）与「关掉 split fuse 后恒为 0」。
+// 注意：本用例锁不住「预留量参与准入后调度仍能推进」——那条要靠 BatchSchedulerTest.SplitFuse* 端到端用例，
+// 它们才是死锁的闸门（曾实测捕获过一次预留量把续块请求自己挡在门外的死锁）。
+TEST_F(ContinuousBatchingTest, GetSplitFuseHoldingReqNumTest) {
+  auto MakeWaitingReq = [](int64_t req_id, bool holding) {
+    auto ksana_python_input = std::make_shared<KsanaPythonInput>();
+    auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+    auto request = std::make_shared<Request>(ksana_python_input, req_ctx);
+    auto req = std::make_shared<InferRequest>(request, 0);
+    req->req_id = req_id;
+    if (holding) {
+      req->kv_cache_blocks.push_back(0);
+    }
+    return req;
+  };
+
+  auto &waiting_queue = continuous_batching_strategy_->batch_state_->waiting_queue;
+  EXPECT_EQ(continuous_batching_strategy_->GetSplitFuseHoldingReqNum(), 0);
+
+  // 未分配过 block 的新请求不占名额，只有续块请求（kv_cache_blocks 非空）才占。
+  waiting_queue.push_back(MakeWaitingReq(1, false));
+  waiting_queue.push_back(MakeWaitingReq(2, true));
+  waiting_queue.push_back(MakeWaitingReq(3, true));
+  EXPECT_EQ(continuous_batching_strategy_->GetSplitFuseHoldingReqNum(), 2);
+
+  // 关掉 split fuse 后不可能出现续块请求，预留量恒为 0，行为与改动前一致。
+  continuous_batching_strategy_->SetSplitFuseTokenNum(0);
+  EXPECT_EQ(continuous_batching_strategy_->GetSplitFuseHoldingReqNum(), 0);
+
+  waiting_queue.clear();
+}
+
 // 测试ProcessDecodeTransferQueue函数 - 使用 PREFILL role 避免 connector 依赖
 // 仅测试 IsRecvDone 路径（无 transfer meta 时返回 -1，请求保留在 transfer_queue）
 TEST_F(ContinuousBatchingTest, ProcessDecodeTransferQueueTest) {

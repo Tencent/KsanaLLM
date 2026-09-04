@@ -10,11 +10,14 @@
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_sparse_mla/flash_sparse_mla.h"
 #endif
+#include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/cache_layout/deepseek_v4_cache_layout.h"
 #include "configure/environment.h"
 #include "device/device_utils.h"
+#include "models/base/forwarding_context.h"
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
+#include "utils/status.h"
 
 namespace ksana_llm {
 
@@ -286,6 +289,98 @@ void MqaSharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
   c4_num_splits_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {num_splits_size});
   c128_num_splits_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {num_splits_size});
 #endif
+}
+
+Status MqaSharedAttentionMeta::ResolveSwaBasePointers(const void* pool_base, int64_t pool_block_num) {
+  if (layer_num_on_node == 0) {
+    // MQA not in use on this rank (use_dsv4_attn was false at Init).
+    return Status();
+  }
+  KLLM_CHECK_WITH_INFO(
+      !layer_kv_cache_ptr_initialized,
+      "MqaSharedAttentionMeta::ResolveSwaBasePointers: already initialized (attn_dp_group_id=" +
+          std::to_string(attn_dp_group_id) + ", attn_dp_rank_id=" + std::to_string(attn_dp_rank_id) + ")");
+  KLLM_CHECK_WITH_INFO(pool_base != nullptr,
+                       "MqaSharedAttentionMeta::ResolveSwaBasePointers: pool_base is nullptr (attn_dp_group_id=" +
+                           std::to_string(attn_dp_group_id) + ", attn_dp_rank_id=" + std::to_string(attn_dp_rank_id) +
+                           ")");
+  KLLM_CHECK_WITH_INFO(pool_block_num > 0, "MqaSharedAttentionMeta::ResolveSwaBasePointers: invalid pool_block_num=" +
+                                               std::to_string(pool_block_num));
+
+  // NOTE: slots currently hold per-layer offsets (written by Init). Convert all three pointer
+  // tables (SWA / tail_attn / tail_indexer) in-place to absolute pointers (pool_base + offset).
+  // swa_meta[1] (swa_block_size) was written during Init(); leave it unchanged.
+  int64_t* swa_meta = layer_swa_kv_cache_ptr_tensor.GetPtr<int64_t>();
+  int64_t* tail_attn_meta = layer_tail_attn_cache_ptr_tensor.GetPtr<int64_t>();
+  int64_t* tail_indexer_meta = layer_tail_indexer_cache_ptr_tensor.GetPtr<int64_t>();
+  swa_meta[0] = pool_block_num;
+  tail_attn_meta[0] = pool_block_num;
+  tail_indexer_meta[0] = pool_block_num;
+
+  void** layer_swa_ptr = layer_swa_kv_cache_ptr_tensor.GetPtr<void*>() + 2;
+  void** layer_tail_attn_ptr = layer_tail_attn_cache_ptr_tensor.GetPtr<void*>() + 1;
+  void** layer_tail_indexer_ptr = layer_tail_indexer_cache_ptr_tensor.GetPtr<void*>() + 1;
+  uint8_t* const cache_base_ptr = static_cast<uint8_t*>(const_cast<void*>(pool_base));
+
+  for (int layer_idx = 0; layer_idx < layer_num_on_node; ++layer_idx) {
+    *layer_swa_ptr = cache_base_ptr + reinterpret_cast<size_t>(*layer_swa_ptr);
+    *layer_tail_attn_ptr = cache_base_ptr + reinterpret_cast<size_t>(*layer_tail_attn_ptr);
+    *layer_tail_indexer_ptr = cache_base_ptr + reinterpret_cast<size_t>(*layer_tail_indexer_ptr);
+    KLLM_LOG_DEBUG << fmt::format("layer {} swa_base={} tail_attn_base={} tail_indexer_base={}", layer_idx,
+                                  *layer_swa_ptr, *layer_tail_attn_ptr, *layer_tail_indexer_ptr);
+    ++layer_swa_ptr;
+    ++layer_tail_attn_ptr;
+    ++layer_tail_indexer_ptr;
+  }
+  layer_kv_cache_ptr_initialized = true;
+
+  KLLM_LOG_INFO << fmt::format(
+      "Resolved MQA SWA pool base at startup, base_ptr={} pool_block_num={} swa_block_size={} layers={} "
+      "attn_dp_group_id={} attn_dp_rank_id={}",
+      static_cast<const void*>(cache_base_ptr), pool_block_num, swa_block_size, layer_num_on_node, attn_dp_group_id,
+      attn_dp_rank_id);
+  return Status();
+}
+
+Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
+                                 const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager) {
+  if (forwarding_context == nullptr) {
+    KLLM_LOG_INFO << "ResolveMqaSwaBasePointers: forwarding context not ready, skip";
+    return Status();
+  }
+
+  const size_t slot_num = forwarding_context->HasDoubleModelInput() ? 2 : 1;
+  for (size_t slot = 0; slot < slot_num; ++slot) {
+    auto& model_input = forwarding_context->GetModelInput(slot);
+    if (!model_input || !model_input->shared_attention_meta) {
+      continue;
+    }
+    MqaSharedAttentionMeta* mqa = model_input->shared_attention_meta->GetMqa();
+    if (mqa == nullptr || mqa->layer_num_on_node == 0 || mqa->layer_kv_cache_ptr_initialized) {
+      continue;
+    }
+
+    std::shared_ptr<BlockAllocatorGroupInterface> swa_group =
+        swa_block_allocator_manager->GetBlockAllocatorGroup(static_cast<int>(mqa->attn_dp_group_id));
+    KLLM_CHECK_WITH_INFO(swa_group != nullptr,
+                         "ResolveMqaSwaBasePointers: no SWA block allocator group for attn_dp_group_id=" +
+                             std::to_string(mqa->attn_dp_group_id));
+    std::shared_ptr<BlockAllocatorInterface> dev_allocator =
+        swa_group->GetDeviceBlockAllocator(static_cast<int>(mqa->attn_dp_rank_id));
+    KLLM_CHECK_WITH_INFO(dev_allocator != nullptr,
+                         "ResolveMqaSwaBasePointers: no SWA device block allocator for attn_dp_rank_id=" +
+                             std::to_string(mqa->attn_dp_rank_id) + " (attn_dp_group_id=" +
+                             std::to_string(mqa->attn_dp_group_id) + ")");
+
+    std::vector<void*> block_ptrs;
+    STATUS_CHECK_RETURN(dev_allocator->GetBlockPtrs({0}, block_ptrs));
+    KLLM_CHECK_WITH_INFO(!block_ptrs.empty() && block_ptrs[0] != nullptr,
+                         "ResolveMqaSwaBasePointers: SWA block 0 pointer is null (pool not preallocated yet?)");
+    const int64_t pool_block_num =
+        static_cast<int64_t>(swa_group->GetBlockAllocatorGroupConfig().device_block_num);
+    STATUS_CHECK_RETURN(mqa->ResolveSwaBasePointers(block_ptrs[0], pool_block_num));
+  }
+  return Status();
 }
 
 }  // namespace ksana_llm

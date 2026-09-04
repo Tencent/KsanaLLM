@@ -19,6 +19,8 @@ namespace ksana_llm {
 
 // Forward declaration to avoid depending on executor/ from models/deepseek_v4/.
 class CompressorSlotResource;
+class ForwardingContext;
+class BlockAllocatorManager;
 
 // Compressor-specific shared tensors and persistent per-request state.
 // Pre-allocated once at model startup; shared tensors serve as the backing store
@@ -153,13 +155,34 @@ struct MqaSharedAttentionMeta {
   uint32_t attn_dp_group_id = 0;
   uint32_t attn_dp_rank_id = 0;
 
-  // Persistent cross-batch state: SWA / tail base addresses are resolved on first Prepare
+  // Persistent cross-batch state: SWA / tail base addresses are resolved eagerly at executor
+  // startup via ResolveSwaBasePointers (no longer on first Prepare).
   bool layer_kv_cache_ptr_initialized = false;
 
   // Allocates all tensors and initialises configuration. No-op when use_dsv4_attn is false.
   void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+
+  // Resolves SWA pool base addresses eagerly: converts the per-layer offsets written by Init()
+  // in layer_swa_kv_cache_ptr_tensor (slots 2..2+N-1), layer_tail_attn_cache_ptr_tensor and
+  // layer_tail_indexer_cache_ptr_tensor (slots 1..N) into absolute pointers (pool_base + offset),
+  // and fills slot 0 of all three tables with pool_block_num. Must be called once at executor
+  // startup, before any forward uploads the meta to device — KV-write paths that bypass
+  // PrepareMqa (e.g. DSpark InjectKV) dereference these pointers unconditionally. A second call
+  // is a contract violation (in-place offset→pointer conversion is not reversible).
+  // pool_base: base address of this rank's SWA device block pool (block 0 of the allocator).
+  // pool_block_num: number of device blocks in the pool.
+  Status ResolveSwaBasePointers(const void* pool_base, int64_t pool_block_num);
 };
+
+// Eagerly resolves MQA SWA/tail base pointers on every ModelInput slot's shared attention meta
+// of the given forwarding context, using the SWA device block pool addressed by each meta's
+// attn_dp_group_id / attn_dp_rank_id. Called once at executor startup (and by tests mirroring
+// that startup step), so KV-write paths that bypass PrepareMqa (e.g. DSpark InjectKV) never
+// observe raw per-layer offsets. No-op when any slot has no MQA SWA meta or it is already
+// resolved.
+Status ResolveMqaSwaBasePointers(ForwardingContext* forwarding_context,
+                                 const std::shared_ptr<BlockAllocatorManager>& swa_block_allocator_manager);
 
 // Compressor-specific per-batch attention input tensors.
 // Each tensor is a view sliced from CompressorSharedAttentionMeta's backing tensors.

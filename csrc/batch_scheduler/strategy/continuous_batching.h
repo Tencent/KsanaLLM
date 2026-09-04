@@ -59,6 +59,13 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   std::pair<size_t, size_t> CheckRunningQueueStepTokens(const std::vector<std::shared_ptr<InferRequest>> &checking_reqs,
                                                         std::vector<std::shared_ptr<InferRequest>> &passed_reqs);
 
+  // 统计 waiting_queue 里的 split-fuse「续块」请求。
+  // 含义：split_fuse_token_num>0 时，长 prefill 按该上限切成多块；已经跑过至少一块
+  // （kv_cache_blocks 非空，executor 侧 per-req 资源例如 compressor slot 仍占着），但还没
+  // prefill 完，因此人留在 waiting_queue（it++），没有进 decoding_queue。
+  // 不是新 waiting（KV 仍空），也不是 decode。split_fuse_token_num==0 时恒为 0。
+  size_t GetSplitFuseHoldingReqNum() const;
+
   // Schedule the running/waiting queue.
   void ProcessDecodingQueue();
   void ProcessWaitingQueue();
@@ -124,6 +131,11 @@ class ContinuousBatchingStrategy : public BaseScheduleStrategy {
   // world_size
   // == rank % world_size) will be scheduled
   size_t active_dp_group_id_ = 0;
+
+  // 本轮 split-fuse 续块请求数快照（见 GetSplitFuseHoldingReqNum：waiting 里 KV 已分配、
+  // 仍在切块 prefill 的请求）。decoding / waiting 两次准入必须读同一个值，否则中途新请求
+  // 入队会让 ProcessWaitingQueue 里 passed_reqs 与 running_reqs 的等长断言失败。
+  size_t split_fuse_holding_req_num_ = 0;
 };
 
 }  // namespace ksana_llm
