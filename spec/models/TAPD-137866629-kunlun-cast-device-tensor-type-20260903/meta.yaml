@@ -1,0 +1,77 @@
+skill_version: "0.4.1"
+status: done
+complexity: M                         # 单子域(models);改动集中在 CastDeviceTensorType + 少量调用点,但基类函数被 ~15 个模型复用,blast radius 记入 §风险
+work_type: refactor
+subdomain: models
+cross_subdomains: []
+
+source:
+  type: tapd
+  id: "137866629"
+  long_id: "1070131059137866629"
+  url: "https://tapd.woa.com/tapd_fe/70131059/story/detail/1070131059137866629"
+  workspace_id: "70131059"
+  fetch_status: n/a
+  upload_status: ok
+
+tapd_sync:
+  last_synced: "2026-09-03T06:20:00Z"
+  action: update
+  entry_type: stories
+  entry_id: "137866629"
+  long_id: "1070131059137866629"
+  workspace_id: "70131059"
+  fields: [description]
+  artifact: change-plan
+  skipped: null
+
+execution_env:
+  coding:
+    agent: ""
+    last_active: "2026-09-03T11:44:27+08:00"
+  container:
+    agent: ""
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: true
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-09-03T12:40:00+08:00"
+  produced_by_commit: "2ec6b77a1e3b6a7316e64ee7ace77546b9310ebc"
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: "2026-09-03T11:44:27+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:    {produced_at: "2026-09-03T12:10:00+08:00", stale: false, revision: 2, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:         {produced_at: "2026-09-03T12:10:00+08:00", stale: false, revision: 1, produced_by_env: coding}
+  coding-snapshot:      {produced_at: "2026-09-03T15:30:00+08:00", stale: false, revision: 3, produced_by_env: coding, updated_by_stages: [go, bugfix]}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-03T14:27:00+08:00", stale: false, revision: 1, filename: "4-reviews/20260903-1427-go_only.md", mode: go_only, model: "glm-5.2 (session; meta.yaml.models.review=opus unavailable)"}
+
+knowledge_base_feedback:
+  status: proposed
+  proposal_count: 3
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-03T11:44:27+08:00", by: /ai-clarify, env: coding, reason: ""}
+  - {status: designing, at: "2026-09-03T12:10:00+08:00", by: /ai-design, env: coding, reason: ""}
+  - {status: pending_verification, at: "2026-09-03T12:40:00+08:00", by: /ai-go, env: coding, reason: ""}
+  - {status: done, at: "2026-09-03T14:30:00+08:00", by: /ai-reflect, env: coding, reason: "verify skipped by user (no kunlun SDK locally); go_only review completed, P1 wontfix by user, no P0/P1 blocking; device-side equivalence unverified"}
+  - {status: done, at: "2026-09-03T15:30:00+08:00", by: bugfix, env: coding, reason: "Rev3: kunlun_kimi_model_loader_test 暴露 W4A8_KLX 孤儿源 scale 被降精度到 bf16。修复采用即用即 erase / 不存方案（非保 FP32，非兜底统一收集）——孤儿源 scale 是融合/切分后的死权重、无 kernel 消费：CreateW4A8KlxScales 在派生 scale 生成后就地 erase 消费掉的源（deepseek_v3_weight_loader.cpp:169-170/197/282-283，targeted find 无迭代器失效），LoadW4A8KlxWeightScale 对 kv_b_proj.weight_scale 直接不写入设备 map；erase 触发 Tensor 析构真正释放显存；通用兜底循环恢复无 weight_scale 特判。测试侧零改动（C++ 遍历实际权重、checker 缺失即 SKIP）。容器侧复验未跑（无昆仑 SDK）"}
+
+skipped_phases: [verify]                # 用户显式跳过容器侧 verify（编码环境无昆仑 SDK，无法本地编译；用户选择跳过，风险见 2-coding-snapshot §Verification Handoff）
+paused_from: null
+blocked_reason: null
+blocked_at: null

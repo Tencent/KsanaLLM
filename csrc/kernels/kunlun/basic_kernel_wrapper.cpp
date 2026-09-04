@@ -136,6 +136,28 @@ template int XpuCast<bfloat16, bfloat16>(xpukernel::Context*, const bfloat16*, b
 template int XpuCast<int32_t, int64_t>(xpukernel::Context*, const int32_t*, int64_t*, int64_t);
 template int XpuCast<int64_t, int32_t>(xpukernel::Context*, const int64_t*, int32_t*, int64_t);
 
+// Dispatch out-of-place device cast by runtime (src_dtype, dst_dtype) to the
+// matching XpuCast<TX,TY> instantiation. ctx/src/dst/dtypes follow the header
+// contract; returns 0 on success, -1 if the pair is not one of the 6 supported
+// directions (fp32/fp16/bf16 pairwise).
+int XpuCastDeviceTensor(xpukernel::Context* ctx, const void* src, DataType src_dtype, void* dst, DataType dst_dtype,
+                        int64_t len) {
+  if (src_dtype == DataType::TYPE_FP32 && dst_dtype == DataType::TYPE_FP16) {
+    return XpuCast<float, float16>(ctx, static_cast<const float*>(src), static_cast<float16*>(dst), len);
+  } else if (src_dtype == DataType::TYPE_FP32 && dst_dtype == DataType::TYPE_BF16) {
+    return XpuCast<float, bfloat16>(ctx, static_cast<const float*>(src), static_cast<bfloat16*>(dst), len);
+  } else if (src_dtype == DataType::TYPE_FP16 && dst_dtype == DataType::TYPE_FP32) {
+    return XpuCast<float16, float>(ctx, static_cast<const float16*>(src), static_cast<float*>(dst), len);
+  } else if (src_dtype == DataType::TYPE_BF16 && dst_dtype == DataType::TYPE_FP32) {
+    return XpuCast<bfloat16, float>(ctx, static_cast<const bfloat16*>(src), static_cast<float*>(dst), len);
+  } else if (src_dtype == DataType::TYPE_FP16 && dst_dtype == DataType::TYPE_BF16) {
+    return XpuCast<float16, bfloat16>(ctx, static_cast<const float16*>(src), static_cast<bfloat16*>(dst), len);
+  } else if (src_dtype == DataType::TYPE_BF16 && dst_dtype == DataType::TYPE_FP16) {
+    return XpuCast<bfloat16, float16>(ctx, static_cast<const bfloat16*>(src), static_cast<float16*>(dst), len);
+  }
+  return -1;
+}
+
 template <typename T>
 int XpuSilu(xpukernel::Context* ctx, const T* x, T* y, int64_t len) {
   return xpukernel::silu<xdnn_t<T>>(ctx, xcast(x), xcast_m(y), len);

@@ -491,7 +491,86 @@ TEST_F(KunlunKernelWrapperTest, CastFloat16RoundTripTest) {
   XPU_CHECK(xpu_free(dev_f32_out));
 }
 
-// ── XpuLayerNorm ──────────────────────────────────────────────────────────────
+// ── XpuCastDeviceTensor: runtime (src,dst) dtype dispatch ─────────────────────
+// Exercises the weight-load-time dispatcher used by CastDeviceTensorType across
+// all 6 supported directions (fp32↔fp16, fp32↔bf16, fp16↔bf16) via round-trips
+// through the void*/DataType dispatch path, plus an unsupported dtype pair which
+// must return -1 (caller then KLLM_THROWs).
+
+TEST_F(KunlunKernelWrapperTest, CastDeviceTensorDispatchTest) {
+  constexpr int64_t n = 256;
+  std::mt19937 rng(23);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> host_f32(n), host_roundtrip(n);
+  for (auto& v : host_f32) v = dist(rng);
+
+  float* dev_f32_in;
+  float16* dev_f16;
+  bfloat16* dev_bf16;
+  float* dev_f32_out;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f32_in), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f16), n * sizeof(float16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_bf16), n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f32_out), n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_f32_in, host_f32.data(), n * sizeof(float), XPU_HOST_TO_DEVICE));
+
+  // fp32 -> fp16 -> fp32 round-trip
+  {
+    XpuTimer timer("XpuCastDeviceTensor fp32<->fp16", stream);
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32_in, DataType::TYPE_FP32, dev_f16, DataType::TYPE_FP16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f16, DataType::TYPE_FP16, dev_f32_out, DataType::TYPE_FP32, n));
+  }
+  XPU_CHECK(xpu_memcpy(host_roundtrip.data(), dev_f32_out, n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int i = 0; i < n; ++i) {
+    float rel_err = std::fabs(host_roundtrip[i] - host_f32[i]) / (std::fabs(host_f32[i]) + 1e-6f);
+    EXPECT_LT(rel_err, 2e-3f) << "fp32<->fp16 round-trip at [" << i << "]: " << host_f32[i] << " -> "
+                              << host_roundtrip[i];
+  }
+
+  // fp32 -> bf16 -> fp32 round-trip
+  {
+    XpuTimer timer("XpuCastDeviceTensor fp32<->bf16", stream);
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32_in, DataType::TYPE_FP32, dev_bf16, DataType::TYPE_BF16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_bf16, DataType::TYPE_BF16, dev_f32_out, DataType::TYPE_FP32, n));
+  }
+  XPU_CHECK(xpu_memcpy(host_roundtrip.data(), dev_f32_out, n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int i = 0; i < n; ++i) {
+    float rel_err = std::fabs(host_roundtrip[i] - host_f32[i]) / (std::fabs(host_f32[i]) + 1e-6f);
+    EXPECT_LT(rel_err, 1e-2f) << "fp32<->bf16 round-trip at [" << i << "]: " << host_f32[i] << " -> "
+                              << host_roundtrip[i];
+  }
+
+  // fp16 -> bf16 -> fp16 round-trip (via fp32 golden)
+  //   First produce a fp16 reference from the host golden, then cast fp16->bf16->fp16
+  //   and compare against the fp16 representation of the golden (within bf16 precision).
+  float16* dev_f16_ref;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_f16_ref), n * sizeof(float16), XPU_MEM_MAIN));
+  ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f32_in, DataType::TYPE_FP32, dev_f16_ref, DataType::TYPE_FP16, n));
+
+  {
+    XpuTimer timer("XpuCastDeviceTensor fp16<->bf16", stream);
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f16_ref, DataType::TYPE_FP16, dev_bf16, DataType::TYPE_BF16, n));
+    ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_bf16, DataType::TYPE_BF16, dev_f16, DataType::TYPE_FP16, n));
+  }
+  // Compare by round-tripping the result fp16 back to fp32 and matching the golden.
+  ASSERT_EQ(0, XpuCastDeviceTensor(xpuctx, dev_f16, DataType::TYPE_FP16, dev_f32_out, DataType::TYPE_FP32, n));
+  XPU_CHECK(xpu_memcpy(host_roundtrip.data(), dev_f32_out, n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int i = 0; i < n; ++i) {
+    float rel_err = std::fabs(host_roundtrip[i] - host_f32[i]) / (std::fabs(host_f32[i]) + 1e-6f);
+    EXPECT_LT(rel_err, 2e-2f) << "fp16<->bf16 round-trip at [" << i << "]: " << host_f32[i] << " -> "
+                              << host_roundtrip[i];
+  }
+
+  // Unsupported dtype pair (INT8 not covered) must return -1, not 0.
+  EXPECT_EQ(-1, XpuCastDeviceTensor(xpuctx, dev_f32_in, DataType::TYPE_INT8, dev_f32_out, DataType::TYPE_FP32, n));
+
+  XPU_CHECK(xpu_free(dev_f32_in));
+  XPU_CHECK(xpu_free(dev_f16));
+  XPU_CHECK(xpu_free(dev_bf16));
+  XPU_CHECK(xpu_free(dev_f16_ref));
+  XPU_CHECK(xpu_free(dev_f32_out));
+}
+
 // y[m,i] = (x[m,i] - mean(x[m,:])) / sqrt(var(x[m,:]) + eps) * scale[i] + bias[i]
 
 TEST_F(KunlunKernelWrapperTest, LayerNormTest) {
@@ -1164,7 +1243,7 @@ TEST_F(KunlunKernelWrapperTest, ConcatAxis1Test) {
 
 TEST_F(KunlunKernelWrapperTest, SplitTest) {
   // x: [5, 3] = [1..15], split along axis 0 into sizes [2, 3]
-  std::vector<float> host_x = {1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f, 8.0f,
+  std::vector<float> host_x = {1.0f, 2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f, 8.0f,
                                9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f};
   std::vector<float> host_y0(6), host_y1(9);
 
@@ -1881,8 +1960,8 @@ TEST_F(KunlunKernelWrapperTest, IndexSelect1DTest) {
 
   {
     XpuTimer timer("XpuIndexSelect<int32,int32> 1D", stream);
-    ASSERT_EQ(0, (XpuIndexSelect<int32_t, int32_t>(xpuctx, dev_table, dev_index32, dev_output,
-                                                    {table_len, 1}, num_indices, /*axis=*/0)));
+    ASSERT_EQ(0, (XpuIndexSelect<int32_t, int32_t>(xpuctx, dev_table, dev_index32, dev_output, {table_len, 1},
+                                                   num_indices, /*axis=*/0)));
   }
   XPU_CHECK(xpu_memcpy(host_output.data(), dev_output, num_indices * sizeof(int32_t), XPU_DEVICE_TO_HOST));
   EXPECT_EQ(host_output[0], 500);

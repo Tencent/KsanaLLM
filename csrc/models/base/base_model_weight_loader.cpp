@@ -18,6 +18,11 @@
 #  include "kernels/ascend/kernel_wrapper.h"
 #endif
 
+#ifdef ENABLE_KUNLUN
+#  include "device/device_context.h"
+#  include "kernels/kunlun/basic_kernel_wrapper.h"
+#endif
+
 #include "device/device_types.h"
 #include "kernels/permute.h"
 #include "kernels/trans_layout.h"
@@ -213,6 +218,18 @@ Status BaseModelWeightLoader::CastDeviceTensorType(Tensor& input_tensor, DataTyp
   } else {
     KLLM_THROW(fmt::format("Unsupported tensor cast from type {} to {}", input_tensor.dtype, new_dtype));
   }
+#endif
+#ifdef ENABLE_KUNLUN
+  // Kunlun has no in-place cast kernel: always allocate a new tensor and cast
+  // out-of-place via XpuCast (device-side). Note bf16<->fp16 here diverges from
+  // the CUDA branch (which casts in-place) — callers must use the rewritten
+  // input_tensor reference, not a cached pointer to the old buffer.
+  Tensor new_tensor(MemoryLocation::LOCATION_DEVICE, new_dtype, input_tensor.shape);
+  auto* ctx = static_cast<xpytorch::xpu::api::Context*>(
+      GetXpuKernelCtxPtr(context_->device.get(), context_->device->GetMemoryManageStream()));
+  XPU_CHECK(XpuCastDeviceTensor(ctx, input_tensor.GetPtr<void>(), input_tensor.dtype, new_tensor.GetPtr<void>(),
+                                new_dtype, input_tensor.GetElementNumber()));
+  input_tensor = new_tensor;
 #endif
   return Status();
 }
