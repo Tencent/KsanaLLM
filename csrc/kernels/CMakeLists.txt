@@ -97,6 +97,12 @@ if(WITH_KUNLUN)
     ${PROJECT_SOURCE_DIR}/csrc/kernels/kunlun/*.cpp)
   list(FILTER kunlun_kernels_SRCS EXCLUDE REGEX ".*test.cpp")
   list(FILTER kunlun_kernels_SRCS EXCLUDE REGEX ".*_launcher\\.cpp")
+  # Standalone smoke binaries have their own main(); keep them out of libkernels.a
+  # or gtest executables (kunlun_layer_test) never reach gtest_main.
+  list(FILTER kunlun_kernels_SRCS EXCLUDE REGEX ".*_smoke\\.cpp")
+  # Untracked leftover shims (e.g. add_one_wrapper_shim.cpp) duplicate
+  # XpuAddOneI32/I64 already defined in basic_kernel_wrapper.cpp.
+  list(FILTER kunlun_kernels_SRCS EXCLUDE REGEX ".*_shim\\.cpp")
 
   # --- 2. .xpu device kernel (xpu-clang) ---
   if(DEFINED ENV{XTDK_DIR} AND EXISTS "$ENV{XTDK_DIR}/bin/clang")
@@ -128,7 +134,7 @@ if(WITH_KUNLUN)
           -I${XMLIR_DIR}/xre/include
           -I${PROJECT_SOURCE_DIR}/csrc
           -c ${launcher_src} -o ${_obj}
-        DEPENDS ${launcher_src}
+        DEPENDS ${launcher_src} ${kunlun_xpu_SRCS}
         COMMENT "XPU-CLANG (launcher): ${launcher_name}")
       list(APPEND kunlun_xpu_OBJS ${_obj})
     endforeach()
@@ -209,6 +215,9 @@ if(WITH_KUNLUN AND WITH_TESTING)
       set(_CUPTI_LIB_DIR "/data/miniconda3/envs/env-3.10/lib/python3.10/site-packages/nvidia/cuda_cupti/lib")
     endif()
     target_link_directories(kunlun_kernel_test PRIVATE ${XPU_LIB_DIRS} ${_TORCH_LIB_DIR} ${_CUPTI_LIB_DIR})
+    if(TARGET kunlun_xpu_kernels)
+      add_dependencies(kunlun_kernel_test kunlun_xpu_kernels)
+    endif()
     set_target_properties(kunlun_kernel_test PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
       BUILD_RPATH "${_KUNLUN_RUNTIME_RPATH}")

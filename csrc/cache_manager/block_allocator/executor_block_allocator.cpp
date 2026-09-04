@@ -3,6 +3,9 @@
 ==============================================================================*/
 #include "cache_manager/block_allocator/executor_block_allocator.h"
 
+#include <cstdint>
+#include <vector>
+
 #include "configure/context.h"
 #include "configure/environment.h"
 #include "connector/config.h"
@@ -86,6 +89,7 @@ ExecutorBlockAllocator::~ExecutorBlockAllocator() { Clear(); }
 void ExecutorBlockAllocator::PreAllocateBlocks() {
   bool use_continuous_memory = false;
   void* base_mem_ptr = nullptr;
+  const size_t allocation_bytes = (block_num_ + 1) * block_size_;
 
   if (location_ == MemoryLocation::LOCATION_DEVICE) {
     SetDevice(rank_);
@@ -94,8 +98,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
 #if defined(ENABLE_ACL) || defined(ENABLE_FLASH_ATTN_WITH_CACHE) || defined(ENABLE_KUNLUN)
   if (location_ == MemoryLocation::LOCATION_DEVICE) {
     use_continuous_memory = true;
-    size_t dev_bytes = (block_num_ + 1) * block_size_;
-    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), dev_bytes);
+    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), allocation_bytes);
     blocks_base_ptr_ = base_mem_ptr;
   }
 #endif
@@ -105,8 +108,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
   // KV pool slots via Mooncake using target_offset = block_id * block_size.
   if (!use_continuous_memory && location_ == MemoryLocation::LOCATION_DEVICE && IsPdV2ContiguousKvEnabled()) {
     use_continuous_memory = true;
-    size_t dev_bytes = (block_num_ + 1) * block_size_;
-    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), dev_bytes);
+    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), allocation_bytes);
     // The constructor above bound `malloc_fn_` to sync `cudaMalloc` for
     // the pd_v2 path so nv_peer_mem can register the buffer for GPU
     // Direct RDMA. Sync alloc returns only after physical backing is
@@ -119,8 +121,7 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
   // Host contiguous path: single cudaHostAlloc + pointer slicing.
   if (!use_continuous_memory && location_ == MemoryLocation::LOCATION_HOST) {
     use_continuous_memory = true;
-    size_t dev_bytes = (block_num_ + 1) * block_size_;
-    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), dev_bytes);
+    malloc_fn_(reinterpret_cast<void**>(&base_mem_ptr), allocation_bytes);
     blocks_base_ptr_ = base_mem_ptr;
   }
 
@@ -134,6 +135,15 @@ void ExecutorBlockAllocator::PreAllocateBlocks() {
       malloc_fn_(&memory_ptr, block_size_);
     }
     allocated_blocks_.emplace(block_id, memory_ptr);
+  }
+
+  // The pool is allocated once during startup. Initialize the entire device
+  // allocation on its allocation stream so every backend starts from clean KV.
+  if (use_continuous_memory && base_mem_ptr != nullptr && allocation_bytes > 0 &&
+      location_ == MemoryLocation::LOCATION_DEVICE) {
+    Stream& memory_stream = context_->device->GetMemoryManageStream();
+    MemsetAsync(base_mem_ptr, 0, allocation_bytes, memory_stream);
+    StreamSynchronize(memory_stream);
   }
 }
 

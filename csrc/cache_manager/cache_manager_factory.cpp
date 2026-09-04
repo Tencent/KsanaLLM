@@ -4,8 +4,7 @@
 
 #include "cache_manager/cache_manager_factory.h"
 
-#include "cache_manager/direct_cache_manager.h"
-#include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -19,12 +18,13 @@ std::shared_ptr<CacheManagerInterface> CacheManagerFactory::CreateCacheManager(
     KLLM_THROW("Mamba cache does not support prefix caching.");
   }
 
+  // Default*：昆仑是 KunlunDirect/Prefix（预留 dummy page），其它后端就是基类。
   if (cache_manager_config.enable_prefix_caching) {
-    return std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group, swa_block_allocator_group);
-  } else {
-    return std::make_shared<DirectCacheManager>(cache_manager_config, block_allocator_group, swa_block_allocator_group,
-                                                mamba_block_allocator_group);
+    return std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, block_allocator_group,
+                                                       swa_block_allocator_group);
   }
+  return std::make_shared<DefaultDirectCacheManager>(cache_manager_config, block_allocator_group,
+                                                     swa_block_allocator_group, mamba_block_allocator_group);
 }
 
 }  // namespace ksana_llm

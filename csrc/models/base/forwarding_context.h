@@ -179,7 +179,7 @@ class ForwardingContext {
   inline const PipelineConfig& GetPipelineConfig() { return pipeline_config_; }
 
   inline bool IsGraphCapturing() const { return is_graph_capturing_; }
-  inline void SetGraphCapturing(bool capturing) { is_graph_capturing_ = capturing; }
+  void SetGraphCapturing(bool capturing);
 
  private:
   // Rank of current inference device

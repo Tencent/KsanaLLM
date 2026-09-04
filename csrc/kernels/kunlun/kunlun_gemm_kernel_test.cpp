@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -954,6 +955,76 @@ TEST_F(KunlunGemmKernelTest, BatchedMatMulInt8MixedBf16ToXbf16Strided) {
   XPU_CHECK(xpu_free(dev_c));
   XPU_CHECK(xpu_free(dev_b));
   XPU_CHECK(xpu_free(dev_b_scales));
+}
+
+TEST_F(KunlunGemmKernelTest, InitTeAndFcFusionXbf16NullArgs) {
+  EXPECT_EQ(-1, XpuInitTeWeight(nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0));
+  EXPECT_EQ(-1, XpuInitTePerToken(ctx, nullptr, nullptr, nullptr, 0, 0));
+  EXPECT_EQ(-1, XpuFcFusionXbf16(ctx, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 1));
+}
+
+// Weight [n,k] + activation [m,k] through init_te then XpuFcFusionXbf16 (Fast BFP16).
+TEST_F(KunlunGemmKernelTest, FcFusionXbf16MatchesNaive) {
+  constexpr int64_t m = 4, n = 8, k = 16;
+  std::mt19937 rng(501);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> host_x(m * k), host_w(n * k);
+  for (auto& v : host_x) v = dist(rng);
+  for (auto& v : host_w) v = dist(rng);
+  std::vector<float> ref(m * n, 0.0f);
+  for (int i = 0; i < m; ++i) {
+    for (int j = 0; j < n; ++j) {
+      float acc = 0.0f;
+      for (int kk = 0; kk < k; ++kk) acc += host_x[i * k + kk] * host_w[j * k + kk];
+      ref[i * n + j] = acc;
+    }
+  }
+
+  const int64_t ncluster = ctx->ncluster() > 0 ? ctx->ncluster() : 1;
+  float *dev_fx, *dev_fw, *dev_fy, *dev_abs, *dev_wscale, *dev_ascale;
+  bfloat16 *dev_x, *dev_w, *dev_y;
+  void* dev_a_xbf16 = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fx), m * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fw), n * k * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_fy), m * n * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_x), m * k * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_w), n * k * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_y), m * n * sizeof(bfloat16), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(&dev_a_xbf16, m * k * sizeof(uint16_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_abs), ncluster * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_wscale), sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_ascale), m * sizeof(float), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_fx, host_x.data(), m * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_fw, host_w.data(), n * k * sizeof(float), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fx, dev_x, m * k)));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, dev_fw, dev_w, n * k)));
+  setenv("XSGL_INTERTYPE_BFP16", "1", 0);
+
+  {
+    XpuTimer timer("XpuInitTeWeight+PerToken+FcFusionXbf16", stream);
+    ASSERT_EQ(0, XpuInitTeWeight(ctx, dev_w, dev_w, dev_wscale, dev_abs, ncluster, n * k));
+    ASSERT_EQ(0, XpuInitTePerToken(ctx, dev_x, dev_a_xbf16, dev_ascale, m, k));
+    ASSERT_EQ(0, XpuFcFusionXbf16(ctx, dev_a_xbf16, dev_ascale, dev_w, dev_wscale, dev_y, m, n, k));
+  }
+  ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, dev_y, dev_fy, m * n)));
+  std::vector<float> host_y(m * n);
+  XPU_CHECK(xpu_memcpy(host_y.data(), dev_fy, m * n * sizeof(float), XPU_DEVICE_TO_HOST));
+  for (int i = 0; i < m * n; ++i) {
+    float abs_err = std::fabs(host_y[i] - ref[i]);
+    float scale = std::fabs(ref[i]) + 1.0f;
+    EXPECT_LT(abs_err / scale, 0.35f) << "mismatch at [" << i << "] got=" << host_y[i] << " ref=" << ref[i];
+  }
+
+  XPU_CHECK(xpu_free(dev_fx));
+  XPU_CHECK(xpu_free(dev_fw));
+  XPU_CHECK(xpu_free(dev_fy));
+  XPU_CHECK(xpu_free(dev_x));
+  XPU_CHECK(xpu_free(dev_w));
+  XPU_CHECK(xpu_free(dev_y));
+  XPU_CHECK(xpu_free(dev_a_xbf16));
+  XPU_CHECK(xpu_free(dev_abs));
+  XPU_CHECK(xpu_free(dev_wscale));
+  XPU_CHECK(xpu_free(dev_ascale));
 }
 
 #endif  // ENABLE_KUNLUN

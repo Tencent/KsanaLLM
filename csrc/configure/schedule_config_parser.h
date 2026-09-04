@@ -226,6 +226,14 @@ struct CacheManagerConfig {
 
   // Whether enable intra batch prefix caching.
   bool enable_batch_shared = false;
+
+  // 仅昆仑 xfa paged_attention：从物理 0 起预留的 dummy KV 块数，永不分配给请求。
+  // 默认 1（物理 0）。空列保持 0（ATB page 0 = 物理 0、第 0 层）。
+  // dummy 整页为零，后层读 L0 dummy 切片仍是零。
+  // 必须 >= 1：pad 指向 page 0，物理 0 必须预留。
+  // n>1 只多扣容量，pad 目标仍是 ATB page 0。
+  // YAML: setting.cache_manager.kunlun_dummy_block_num
+  size_t kunlun_dummy_block_num = 1;
 };
 
 // For multiple node pipeline.
@@ -441,6 +449,12 @@ struct RuntimeConfig {
   bool enable_full_shared_expert = false;
   bool enable_cuda_graph = false;
   std::vector<int> cuda_graph_bs;
+  // Kunlun yaml setting.global.use_fast_bfp16_fc (default on). False unsets XSGL_INTERTYPE_BFP16.
+#ifdef ENABLE_KUNLUN
+  bool use_fast_bfp16_fc = true;
+#else
+  bool use_fast_bfp16_fc = false;
+#endif
   bool separate_prefill_decode = false;
   CompressorConfig compressor_config;
 
@@ -705,6 +719,9 @@ class ScheduleConfigParser {
   // IPC heavy long-task 线程数（与 global_cache_connector 解耦；启动时与 fetch_thread_num 对齐）。
   int long_task_thread_num_ = 4;
 
+  void ParseEplbEnvConfig();
+  void ParseKunlunFastBfp16Fc(YamlReader &yaml_reader);
+  void InjectXpuGraphRuntimeEnv();
   void InitIpcConfig(YamlReader &yaml_reader);
   void AlignLongTaskAndFetchThreadNum();
 

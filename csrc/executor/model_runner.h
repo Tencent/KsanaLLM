@@ -3,9 +3,12 @@
 ==============================================================================*/
 #pragma once
 
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 
 #include "device/device_context.h"
+#include "device/device_utils.h"
 #include "executor/executor_runtime.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "runtime/model_input.h"
@@ -50,6 +53,8 @@ class ModelRunner {
   Status HandlePreprocess();
   Status HandleExecute();
   // 慢路径（build-ahead 关闭）: Execute 只跑 Forward，Postprocess 独立线程做 Sampling。
+  // Record compute-stream completion so preprocess H2D of the next step can wait on it.
+  void RecordStepCompletion();
   Status HandlePostprocess();
   // build-ahead 路径: Execute 内单次调用 HandlePostprocess（不经 model_output_queue_）。
   Status HandlePostprocessInline(std::shared_ptr<NewModelOutput> model_output);
@@ -92,6 +97,16 @@ class ModelRunner {
   // WriteRing target from the previous step's ReplaceLastToken source. Only meaningful when
   // build-ahead is enabled; harmless otherwise.
   size_t cur_ring_slot_ = 0;
+
+  // Build-ahead H2D gate: preprocess(N+1) H2D must wait until forward(N) has finished reading
+  // the same tensors. Record on compute after Forward/Sampling/WriteRing; wait on H2D before
+  // BuildModelInput. CPU preprocess still overlaps; only the DMA tail is serialized.
+  // Created at init via EventCreateWithFlags (all backends). Wait/record still gated by FastPath.
+  Event prev_forward_event_;
+  std::mutex record_mu_;
+  std::condition_variable record_cv_;
+  size_t recorded_step_ = 0;    // execute steps whose record is enqueued; guarded by record_mu_
+  size_t preprocess_step_ = 0;  // preprocess-thread step index; touched by that thread only
 
  private:
   // Read schedule_output and build model input.

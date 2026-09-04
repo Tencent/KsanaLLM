@@ -62,6 +62,7 @@ class DirectCacheManager : public CacheManagerInterface,
                               std::shared_ptr<BlockAllocatorGroupInterface> block_allocator_group = nullptr,
                               std::shared_ptr<BlockAllocatorGroupInterface> swa_block_allocator_group = nullptr,
                               std::shared_ptr<BlockAllocatorGroupInterface> mamba_block_allocator_group = nullptr);
+  virtual ~DirectCacheManager();
 
   // Initialize all the memory blocks.
   void InitializeCachedBlocks() override;
@@ -152,6 +153,14 @@ class DirectCacheManager : public CacheManagerInterface,
 
   // Clear information about the batch shared prefix from the last batch of scheduled requests.
   void ClearBatchShared() override;
+
+  // 作为 xfa dummy 扣下的物理页数。非昆仑派生类为 0。
+  virtual size_t GetDummyReservedBlockNumber() const { return 0; }
+
+ protected:
+  // KunlunDirectCacheManager 预留物理 [0, n) 作为 xfa dummy page。
+  virtual bool TryReserveDummyPage(DirectCachedBlock* cached_block, int memory_block_id);
+  virtual void CheckDummyReservation();
 
  private:
   // SWA cache manager; null when SWA is not configured.

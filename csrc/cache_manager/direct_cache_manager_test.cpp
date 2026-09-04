@@ -1,8 +1,6 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "cache_manager/direct_cache_manager.h"
-
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -10,12 +8,12 @@
 #include <vector>
 
 #include "cache_manager/cache_manager_factory.h"
+#include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager_test_helper.h"
 #include "test.h"
 #include "utils/logger.h"
 #include "utils/memory_allocator.h"
 #include "utils/status.h"
-
-#include "cache_manager/prefix_cache_manager_test_helper.h"
 
 using namespace ksana_llm;
 
@@ -25,9 +23,11 @@ using namespace ksana_llm;
 class DirectCacheManagerTest : public testing::Test {
  protected:
   // Build a DirectCacheManager without SWA (sliding_window_size == 0).
-  void SetUpNoSwa(size_t device_block_num = 64, size_t block_token_num = 16, size_t mamba_block_num = 0) {
+  void SetUpNoSwa(size_t device_block_num = 64, size_t block_token_num = 16, size_t mamba_block_num = 0,
+                  size_t kunlun_dummy_block_num = 1) {
     device_block_num_ = device_block_num;
     block_token_num_ = block_token_num;
+    dummy_block_num_ = kunlun_dummy_block_num == 0 ? 1 : kunlun_dummy_block_num;
 
     BlockAllocatorGroupConfig group_config;
     group_config.devices = {0};
@@ -63,9 +63,10 @@ class DirectCacheManagerTest : public testing::Test {
     cfg.block_token_num = block_token_num_;
     cfg.tensor_para_size = 1;
     cfg.sliding_window_size = 0;  // SWA disabled
+    cfg.kunlun_dummy_block_num = dummy_block_num_;
 
-    cache_manager_ =
-        std::make_unique<DirectCacheManager>(cfg, block_allocator_group_, nullptr, mamba_block_allocator_group_);
+    cache_manager_ = std::make_unique<DefaultDirectCacheManager>(cfg, block_allocator_group_, nullptr,
+                                                                 mamba_block_allocator_group_);
     cache_manager_->InitializeCachedBlocks();
   }
 
@@ -103,8 +104,10 @@ class DirectCacheManagerTest : public testing::Test {
     cfg.block_token_num = block_token_num_;
     cfg.tensor_para_size = 1;
     cfg.sliding_window_size = sliding_window_size_;
+    cfg.kunlun_dummy_block_num = dummy_block_num_;
 
-    cache_manager_ = std::make_unique<DirectCacheManager>(cfg, block_allocator_group_, swa_block_allocator_group_);
+    cache_manager_ =
+        std::make_unique<DefaultDirectCacheManager>(cfg, block_allocator_group_, swa_block_allocator_group_);
     cache_manager_->InitializeCachedBlocks();
   }
 
@@ -139,6 +142,12 @@ class DirectCacheManagerTest : public testing::Test {
   std::shared_ptr<BlockAllocatorGroupInterface> mamba_block_allocator_group_;
 
   std::unique_ptr<DirectCacheManager> cache_manager_;
+  size_t dummy_block_num_ = 1;
+
+  // Dummy pages (if any) are withheld from the free list; ask the instance.
+  size_t UsableDeviceBlocks() const {
+    return device_block_num_ - cache_manager_->GetDummyReservedBlockNumber();
+  }
 };
 
 // ===========================================================================
@@ -169,8 +178,8 @@ TEST_F(DirectCacheManagerTest, NoSwa_AllocateRequestBlocks_Basic) {
   EXPECT_TRUE(swa_req_block_ids.empty());
   EXPECT_TRUE(swa_block_idx_offsets.empty());  // not written by the function
 
-  // Free block count decreased by 3.
-  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), 16u - 3u);
+  // 空闲块少 3 个（昆仑：dummy page 0 不可用）。
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), UsableDeviceBlocks() - 3u);
 }
 
 TEST_F(DirectCacheManagerTest, NoSwa_AllocateRequestBlocks_AllocatesMambaBlock) {
@@ -400,10 +409,10 @@ TEST_F(DirectCacheManagerTest, NoSwa_DestroyFinishedRequest_FreesBlocks) {
   int mamba_kv_cache_block_id = -1;
   ASSERT_TRUE(cache_manager_->AllocateRequestBlocks(req_id, 4, req_block_ids, swa_req_block_ids, swa_block_idx_offsets,
                                                     mamba_kv_cache_block_id).OK());
-  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), 4u);
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), UsableDeviceBlocks() - 4u);
 
   cache_manager_->DestroyFinishedRequest(req_id);
-  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), 8u);
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), UsableDeviceBlocks());
 }
 
 // ===========================================================================
@@ -661,8 +670,8 @@ TEST_F(DirectCacheManagerTest, Swa_DestroyFinishedRequest_FreesAllSwaBlocks) {
   // All 3 SWA blocks returned.
   EXPECT_EQ(swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(), 16u);
 
-  // KV blocks also returned.
-  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), 16u);
+  // KV 块也归还（昆仑上 dummy page 0 仍预留）。
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), UsableDeviceBlocks());
 }
 
 // Two concurrent requests each get independent SWA block sets.
@@ -801,4 +810,27 @@ TEST_F(DirectCacheManagerTest, DropUnbackedSwaBlocks_KeepAllWhenStartIsZero) {
 
   EXPECT_EQ(swa_req_block_ids.size(), 3u);
   EXPECT_EQ(swa_block_allocator_group_->GetDeviceBlockAllocator(0)->GetFreeBlockNumber(), free_before);
+}
+
+TEST_F(DirectCacheManagerTest, KunlunDummyBlockNumReservesLeadingPages) {
+  SetUpNoSwa(/*device_block_num=*/16, /*block_token_num=*/16, /*mamba_block_num=*/0,
+             /*kunlun_dummy_block_num=*/2);
+  if (cache_manager_->GetDummyReservedBlockNumber() == 0) {
+    GTEST_SKIP() << "dummy pages are reserved only by Kunlun cache manager";
+  }
+  EXPECT_EQ(cache_manager_->GetUsableBlockNumber(), 14u);
+
+  const int64_t req_id = 1;
+  RegisterRequest(req_id);
+  std::vector<int> req_block_ids;
+  std::vector<int> swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offsets;
+  int mamba_kv_cache_block_id = -1;
+  Status s = cache_manager_->AllocateRequestBlocks(req_id, /*block_num=*/3, req_block_ids, swa_req_block_ids,
+                                                   swa_block_idx_offsets, mamba_kv_cache_block_id);
+  ASSERT_TRUE(s.OK()) << s.GetMessage();
+  ASSERT_EQ(req_block_ids.size(), 3u);
+  for (int id : req_block_ids) {
+    EXPECT_GE(id, 2) << "reserved dummy pages [0, 2) must not be allocated";
+  }
 }

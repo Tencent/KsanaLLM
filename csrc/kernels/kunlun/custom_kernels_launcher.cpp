@@ -24,6 +24,8 @@ __attribute__((global)) void replace_last_token_kernel(int32_t* input_ids, const
 __attribute__((global)) void write_ring_kernel(int64_t* ring, const int64_t* prev_ring, const int64_t* cur_pairs,
                                                const uint32_t* sampled_tokens, const int64_t* evict_ids,
                                                int64_t evict_count, int64_t batch_size, int64_t ring_capacity);
+__attribute__((global)) void add_one_i32_kernel(int32_t* x, int n);
+__attribute__((global)) void add_one_i64_kernel(int64_t* x, int n);
 
 // ═══════════════════════════════════════════════════════════════
 // Host launcher: 被 kernel_wrapper.cpp 里的 XpuAdd<float> 调用
@@ -50,4 +52,18 @@ extern "C" int launch_write_ring_kernel(int64_t* ring, const int64_t* prev_ring,
                                         int64_t batch_size, int64_t ring_capacity, void* stream) {
   return write_ring_kernel<<<1, 1, (XPUStream)stream>>>(ring, prev_ring, cur_pairs, sampled_tokens, evict_ids,
                                                         evict_count, batch_size, ring_capacity);
+}
+
+extern "C" int launch_add_one_i32_kernel(int32_t* x, int n, void* stream) {
+  if (n <= 0) {
+    return 0;
+  }
+  return add_one_i32_kernel<<<4, 8, (XPUStream)stream>>>(x, n);
+}
+
+extern "C" int launch_add_one_i64_kernel(int64_t* x, int n, void* stream) {
+  if (n <= 0) {
+    return 0;
+  }
+  return add_one_i64_kernel<<<4, 8, (XPUStream)stream>>>(x, n);
 }

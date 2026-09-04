@@ -229,6 +229,14 @@ class PrefixCacheManager : public CacheManagerInterface,
   // Clear information about the batch shared prefix from the last batch of scheduled requests.
   void ClearBatchShared() override;
 
+  // 作为 xfa dummy 扣下的物理页数。非昆仑派生类为 0。
+  virtual size_t GetDummyReservedBlockNumber() const { return 0; }
+
+ protected:
+  // KunlunPrefixCacheManager 预留物理 [0, n) 作为 xfa dummy page。
+  virtual bool TryReserveDummyPage(PrefixCachedBlock* cached_block, int memory_block_id);
+  virtual void CheckDummyReservation();
+
  private:
   // Ensures free_cached_blocks_ has >= fa_block_num entries (calling FreeCachedBlocks if
   // needed), then allocates fa_block_num new FA blocks and appends them to

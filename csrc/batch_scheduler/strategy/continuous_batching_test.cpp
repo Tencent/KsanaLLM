@@ -17,6 +17,7 @@
 #include "cache_manager/block_allocator/block_allocator_manager.h"
 #include "cache_manager/cache_manager_interface.h"
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "profiler/timer.h"
 #include "runtime/infer_stage.h"
 #include "transfer/transfer_engine.h"
@@ -154,7 +155,7 @@ class ContinuousBatchingTest : public testing::Test {
     if (test_name.find("BatchSharedTest") != std::string::npos) {
       cache_manager_config.enable_batch_shared = true;
     }
-    auto cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group);
+    auto cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, block_allocator_group);
     cache_manager->InitializeCachedBlocks();
     continuous_batching_strategy_->SetCacheManager(cache_manager);
 

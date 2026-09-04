@@ -6,6 +6,7 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "device/device_types.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
@@ -68,7 +69,7 @@ class LlamaTest : public testing::Test {
     BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
                                                   block_allocator_creation_fn_);
     block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
-    cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
+    cache_manager_ = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, block_allocator_group_);
   }
 
   void TearDown() override {}

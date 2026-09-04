@@ -28,6 +28,7 @@ void AttentionMetaCreator::InitStandardSharedAttentionMeta(StandardSharedAttenti
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + decode_token_num_threshold});
   shared_meta.rotary_embedding_pos = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.rotary_embedding_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
+  shared_meta.decode_rotary_mask_ones_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_token_num});
   shared_meta.block_table = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size * max_table_block_num});
 
   if (runtime_config.enable_flexible_caching) {

@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include "runtime/forward_request.h"
 #include "runtime/infer_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/request.h"
@@ -541,6 +542,34 @@ TEST_F(InferRequestTest, FastPath_EosDropsExtraStep) {
   // EOS 多算一步: output_tokens 不变, forwarding_tokens 不再被推进
   EXPECT_EQ(req->output_tokens.size(), output_before2);
   EXPECT_EQ(req->forwarding_tokens.size(), fwd_before2);
+}
+
+TEST(ComputeSkipTokenNumTest, ClampsWhenSkipExceedsTokenLen) {
+  EXPECT_EQ(ComputeSkipTokenNum(80, 0, 64), 64u);
+  EXPECT_EQ(ComputeSkipTokenNum(80, 32, 64), 64u);
+  EXPECT_EQ(ComputeSkipTokenNum(80, 79, 0), 79u);
+  EXPECT_EQ(ComputeSkipTokenNum(16, 0, 64), 16u) << "prefix_cache_len > token_len must not wrap size_t";
+  EXPECT_EQ(ComputeSkipTokenNum(16, 100, 0), 16u);
+  EXPECT_EQ(ComputeSkipTokenNum(0, 0, 64), 0u);
+  EXPECT_EQ(ComputeSkipTokenNum(8, 0, -1), 0u) << "negative prefix_cache_len must not become SIZE_MAX";
+}
+
+TEST(SaturatingSubTest, DoesNotWrapSizeT) {
+  EXPECT_EQ(SaturatingSub(80, 64), 16u);
+  EXPECT_EQ(SaturatingSub(16, 64), 0u) << "prefix_len > token_len must not wrap";
+  EXPECT_EQ(SaturatingSub(0, 1), 0u);
+  EXPECT_EQ(SaturatingSub(0, 0), 0u);
+}
+
+TEST(ForwardRequestSkipTest, GetInputIdsLengthDoesNotUnderflow) {
+  InitLoguru();
+  ForwardRequest req;
+  req.req_id = 1;
+  req.forwarding_tokens = std::make_shared<std::vector<int>>(16, 7);
+  req.prefix_cache_len = 64;
+  req.kv_cached_token_num = 0;
+  EXPECT_EQ(req.GetSkipTokenNum(), 16u);
+  EXPECT_EQ(req.GetInputIdsLength(), 0u);
 }
 
 }  // namespace ksana_llm

@@ -171,9 +171,7 @@ Status PagedAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
     inputs.layers_block_table = &model_input->layers_block_table;
     inputs.k_cache_blocks_base = &model_input->k_cache_blocks_base;
     inputs.v_cache_blocks_base = &model_input->v_cache_blocks_base;
-    // PagedAttention is the single-token decode path; multi-token forwards go through FlashAttention.
-    // seq_len is H2D'd into graph_seq_len_buf every single-token step in PrepareATBKVCache (both graph
-    // and non-graph modes), so pass the device buffer here and avoid a per-layer compute-stream H2D.
+    // Decode seq_len is already in graph_seq_len_buf; pass the device buffer (no per-layer H2D).
     inputs.seq_len_host = &model_input->graph_seq_len_buf;
     inputs.forward_shape = &forward_context.forward_shape;
     inputs.atb_attention_attr = &model_input->atb_attention_attr;

@@ -41,7 +41,11 @@ Status FlashAttentionLayer::ForwardT(const KunlunForwardParams& p, Tensor* outpu
   // output:
   //   output[0]: flash_attention_output
 
+  // 混部 prefill+decode：decode token 打在 QKV 尾巴（NVIDIA layout）。
   int32_t total_token_num = static_cast<int32_t>(p.qkv->shape[0]);
+  if (p.single_token_request_num > 0 && total_token_num > p.single_token_request_num) {
+    total_token_num -= p.single_token_request_num;
+  }
   int64_t batch_size = static_cast<int64_t>(p.batch_size);
 
   output->shape[0] = total_token_num;

@@ -3,21 +3,58 @@
 ==============================================================================*/
 
 #include "layers/matmul_layer.h"
-#include "device/kunlun/kunlun_device_context_impl.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <type_traits>
+
+#include "configure/environment.h"
+#include "device/kunlun/kunlun_device_context_impl.h"
 #include "kernels/kunlun/basic_kernel_wrapper.h"
+#include "utils/logger.h"
+#include "utils/singleton.h"
+#include "utils/utils.h"
 
 namespace ksana_llm {
+
+namespace {
+
+bool UseFastBfp16Fc() {
+  return IsEnvEnabled("USE_FAST_BFP16_FC") || IsEnvEnabled("KSANA_USE_FAST_BFP16_FC");
+}
+
+}  // namespace
 
 Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
                          std::shared_ptr<Context> context, int rank) {
   context_ = context;
   rank_ = rank;
   inter_data_type_ = runtime_config.inter_data_type;
+  use_fast_bfp16_fc_ =
+      (runtime_config.use_fast_bfp16_fc || UseFastBfp16Fc()) && inter_data_type_ == TYPE_BF16;
+  if (use_fast_bfp16_fc_) {
+    ModelConfig model_config;
+    size_t max_k = 32768;
+    if (Singleton<Environment>::GetInstance()->GetModelConfig(model_config).OK()) {
+      max_k = std::max(static_cast<size_t>(model_config.hidden_units), static_cast<size_t>(model_config.inter_size));
+      if (max_k == 0) {
+        max_k = 32768;
+      }
+    }
+    const size_t max_m = std::max(runtime_config.max_step_token_num, static_cast<size_t>(1));
+    workspace_bytes_ = max_m * max_k * sizeof(uint16_t) + max_m * sizeof(float);
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      KLLM_LOG_INFO << "MatMulLayer USE_FAST_BFP16_FC: xbfloat16 + init_te_per_token GEMM, workspace="
+                    << workspace_bytes_ << " max_m=" << max_m << " max_k=" << max_k;
+    }
+  }
   return Status();
 }
 
-size_t MatMulLayer::GetWorkspaceSize() { return 0; }
+size_t MatMulLayer::GetWorkspaceSize() { return workspace_bytes_; }
 
 Status MatMulLayer::Forward(const Tensor* input, const Tensor* weight, Tensor* output,
                             const LayerExecContext& exec_ctx) {
@@ -45,6 +82,42 @@ Status MatMulLayer::ForwardT(const Tensor& input, const Tensor& weight, Tensor& 
   const T* x = input.GetPtr<T>();
   const T* w = weight.GetPtr<T>();
   T* y = output.GetPtr<T>();
+
+  if constexpr (std::is_same_v<T, bfloat16>) {
+    if (use_fast_bfp16_fc_) {
+      if (!weight_converted_) {
+        // In-place TE rewrite, same as xsglang. Init has no weight pointer; 14B Linear is not tied.
+        const int64_t ncluster = std::max(xctx->ncluster(), 1);
+        findmax_ws_.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(ncluster)});
+        weight_scale_.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {1});
+        int cret = XpuInitTeWeight(xctx, w, const_cast<void*>(static_cast<const void*>(w)),
+                                   weight_scale_.GetPtr<float>(), findmax_ws_.GetPtr<float>(), ncluster, n * k);
+        if (cret != 0) {
+          return Status(RET_RUNTIME_FAILED, fmt::format("XpuInitTeWeight failed ret={}", cret));
+        }
+        weight_converted_ = true;
+      }
+      const size_t need_ws =
+          static_cast<size_t>(m) * static_cast<size_t>(k) * 2 + static_cast<size_t>(m) * sizeof(float);
+      if (workspace_buffer_ == nullptr || workspace_buffer_->GetTotalBytes() < need_ws) {
+        return Status(RET_RUNTIME_FAILED, "fast bfp16 fc workspace too small");
+      }
+      uint8_t* ws = workspace_buffer_->GetPtr<uint8_t>();
+      void* a_xbf16 = ws;
+      float* a_scale = reinterpret_cast<float*>(ws + static_cast<size_t>(m) * k * sizeof(uint16_t));
+      int pret = XpuInitTePerToken(xctx, x, a_xbf16, a_scale, m, k);
+      if (pret != 0) {
+        return Status(RET_RUNTIME_FAILED, fmt::format("XpuInitTePerToken failed ret={}", pret));
+      }
+      int ret = XpuFcFusionXbf16(xctx, a_xbf16, a_scale, w, weight_scale_.GetPtr<float>(), y, m, n, k);
+      if (ret != 0) {
+        return Status(RET_RUNTIME_FAILED, fmt::format("XpuFcFusionXbf16 failed ret={}", ret));
+      }
+      output.shape = {static_cast<size_t>(m), static_cast<size_t>(n)};
+      output.dtype = input.dtype;
+      return Status();
+    }
+  }
 
   // w_trans=true: xBLAS 将 weight 视为 [n,k] 的转置 → 逻辑 [k,n]，
   // 内层沿 k 维归约时 weight 的访存 stride=1（因为 weight 在内存中是 [n,k] 行主序，k 维是内层维）。

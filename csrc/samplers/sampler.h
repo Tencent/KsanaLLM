@@ -172,6 +172,10 @@ class Sampler {
   // write_ring kernel (which reads cur_pairs[2*i]) consumes them unchanged. H2D'd inside WriteRing
   // from cur_req_ids_host. Sized 2*ring_entry_capacity int64.
   int64_t* device_write_pairs_ = nullptr;
+  // Host staging for WriteRing MemcpyAsync. Locals would be freed while the DMA
+  // is still in flight on the compute stream.
+  std::vector<int64_t> write_pairs_host_;
+  std::vector<int64_t> evict_ids_staging_host_;
   // Build-ahead slot-1 mirrors. Kunlun uses a single persistent ring (slot1 aliases slot0), so these
   // stay null/empty here and the unconditional GetDeviceOutputTokens/Ptrs/Host accessors fall back to
   // slot0/base. Declared in this branch too (not only in the #else) so those accessors resolve on Kunlun.

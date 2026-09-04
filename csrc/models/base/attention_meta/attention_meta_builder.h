@@ -42,6 +42,8 @@ struct AttentionBuilderConfig {
   RunMode run_mode = RunMode::kMain;
   bool xpu_graph_mode = false;
   Tensor* graph_rotary_pos_buf_ptr = nullptr;
+  // Updated by ForwardingContext while cudaStream capture is active.
+  bool graph_capturing = false;
 };
 
 // Empty base class for all shared attention meta objects.
@@ -91,6 +93,15 @@ struct StandardSharedAttentionMeta : public SharedAttentionMeta {
   // keep source alive past async H2D since KUNLUN drops the host sync in decode path).
   std::vector<int64_t> decode_rotary_pos_host;
   std::vector<int64_t> decode_rotary_mask_ones;
+  // Dedicated decode all-ones mask. Prefill writes non-ones into rotary_embedding_mask, so decode
+  // cannot reuse that buffer; this one is filled once and viewed every decode step.
+  Tensor decode_rotary_mask_ones_device;
+  bool decode_rotary_mask_ones_ready = false;
+
+  // Last decode step's host copies. Device +1 when each entry is previous+1
+  // (true decode, 1 token/req). First step / batch change still H2D.
+  std::vector<int> decode_input_length_cache;
+  std::vector<int64_t> decode_rotary_pos_cache;
 
   StandardSharedAttentionMeta* GetStandard() override { return this; }
   const StandardSharedAttentionMeta* GetStandard() const override { return this; }

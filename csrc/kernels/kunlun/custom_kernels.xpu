@@ -42,13 +42,28 @@ __global__ void replace_last_token_kernel(int32_t* input_ids, const int64_t* cur
         if (input_ids[dst_off] != -1) {
             continue;  // not a placeholder slot (e.g. prefill / chunked-prefill step): leave as-is
         }
+        int32_t filled = 0;
         for (int64_t j = 0; j < prev_count; ++j) {
             if (prev_ring[1 + 2 * j] == req_id) {
                 input_ids[dst_off] = static_cast<int32_t>(prev_ring[1 + 2 * j + 1]);
+                filled = 1;
                 break;
             }
         }
-        // No match found: input_ids[dst_off] keeps its -1 placeholder (defensive fallback).
+        // xsglang never feeds invalid ids into embedding. A leftover -1 (ring miss
+        // / cold start) casts to int64 and OOB-reads the vocab table — garbage
+        // hidden states that collapse into token loops. Clamp to 0 (valid id).
+        if (!filled) {
+            input_ids[dst_off] = 0;
+        }
+    }
+    // cur_batch_pairs only covers reqs with input_ids_len>0. Graph replay can still
+    // read every id in [0, input_ids_len). Leftover -1 (padding, skipped pair, H2D
+    // tail) is the XPU -714 embedding OOB on FastPath+graph. Always write the slot
+    // so xpu-clang -O2 cannot delete this scan as dead after the pair loop.
+    for (int64_t t = 0; t < input_ids_len; ++t) {
+        const int32_t v = input_ids[t];
+        input_ids[t] = (v < 0) ? 0 : v;
     }
 }
 
@@ -126,4 +141,22 @@ __global__ void write_ring_kernel(int64_t* ring, const int64_t* prev_ring, const
     }
     // 3. publish entry count.
     ring[0] = dst;
+}
+
+// In-place +1 for page-internal decode metadata (seq_len int32, slot/rotary int64).
+// n is tiny (batch, or layers*batch); same launch grid as vector_add.
+__global__ void add_one_i32_kernel(int32_t* x, int n) {
+    int tid = core_id() * cluster_num() + cluster_id();
+    int total_threads = core_num() * cluster_num();
+    for (int i = tid; i < n; i += total_threads) {
+        x[i] += 1;
+    }
+}
+
+__global__ void add_one_i64_kernel(int64_t* x, int n) {
+    int tid = core_id() * cluster_num() + cluster_id();
+    int total_threads = core_num() * cluster_num();
+    for (int i = tid; i < n; i += total_threads) {
+        x[i] += 1;
+    }
 }

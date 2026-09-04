@@ -43,6 +43,12 @@ PrefixCacheManager::~PrefixCacheManager() {
   delete root_cached_block_;
 }
 
+bool PrefixCacheManager::TryReserveDummyPage(PrefixCachedBlock* /*cached_block*/, int /*memory_block_id*/) {
+  return false;
+}
+
+void PrefixCacheManager::CheckDummyReservation() {}
+
 void PrefixCacheManager::InitializeCachedBlocks() {
   size_t total_device_block_num = block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber();
 
@@ -54,8 +60,12 @@ void PrefixCacheManager::InitializeCachedBlocks() {
     std::vector<int> blocks;
     block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
     cached_block->memory_block_id = blocks[0];
+    if (TryReserveDummyPage(cached_block, blocks[0])) {
+      continue;
+    }
     free_cached_blocks_.push(cached_block);
   }
+  CheckDummyReservation();
   KLLM_LOG_DEBUG << "PrefixCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();

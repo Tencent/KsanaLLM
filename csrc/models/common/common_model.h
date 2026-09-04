@@ -91,6 +91,9 @@ class CommonModel : public BaseModel, public ModelDelegate {
   Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
                  HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode = RunMode::kMain, size_t model_input_slot = 0,
                  const int64_t* prev_ring_dev = nullptr, bool gpu_input_already_prepared = false) override;
+  // ABI shim for 5-arg Forward callers; forwards to the 7-arg override.
+  Status Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight, std::vector<ForwardRequest>& forward_reqs,
+                 HiddenUnitDeviceBuffer* hidden_unit, RunMode run_mode, const int64_t* prev_ring_dev);
 
   // Single-position correction applied after the final logits have been produced.
   Status ForwardHead(std::vector<ForwardRequest>& forward_reqs, size_t step_index,
@@ -133,8 +136,11 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // Execute the forward of specific layers.
   virtual Status LayerForward(ForwardingContext& forwarding_context, const RunMode run_mode = RunMode::kMain) = 0;
 
-  // XPU Graph wrapper: handles capture/replay, then falls through to LayerForward.
-  Status LayerForwardWithGraph(ForwardingContext& forwarding_context, const RunMode run_mode);
+#ifdef ENABLE_KUNLUN
+  // Decode graph capture/replay (common_model_xpu_graph.cpp). TP=1: embed+layers+lm_head; TP>1: layers only.
+  Status DecodeForwardWithGraph(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                                std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode);
+#endif
 
   // Execute the lm head, and generate the logits.
   virtual Status LmHead(ForwardingContext& forwarding_context, std::shared_ptr<ksana_llm::BaseWeight>& base_weight,

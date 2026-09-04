@@ -7,6 +7,7 @@
 #include <fstream>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
 #include "models/hunyuan_turbo/hunyuan_turbo_model.h"
@@ -106,7 +107,7 @@ class HunyuanTurboTest : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = false;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit_buffer_helper = std::make_shared<HiddenUnitBufferHelper>(env);
     hidden_unit = hidden_unit_buffer_helper->CreateDeviceBuffer();

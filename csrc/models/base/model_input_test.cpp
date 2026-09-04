@@ -1246,11 +1246,11 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
         EXPECT_EQ(model_input->layers_block_table_host[idx], expected)
             << "Mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
       }
-      // Padding blocks should be -1
+      // 空列 pad 跟 block_table_unused_id_（昇腾 -1，昆仑 0）。
       for (size_t blk_idx = block_ids[req_idx].size(); blk_idx < max_num_blocks_per_query; ++blk_idx) {
         size_t idx = layer_idx * batch_size * max_num_blocks_per_query + req_idx * max_num_blocks_per_query + blk_idx;
-        EXPECT_EQ(model_input->layers_block_table_host[idx], -1)
-            << "Padding not -1 at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
+        EXPECT_EQ(model_input->layers_block_table_host[idx], model_input->block_table_unused_id_)
+            << "Padding mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
       }
     }
   }
@@ -1332,6 +1332,11 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
         EXPECT_EQ(model_input->layers_block_table_host[idx], expected)
             << "Mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
       }
+      for (size_t blk_idx = block_ids[req_idx].size(); blk_idx < max_num_blocks_per_query; ++blk_idx) {
+        size_t idx = layer_idx * batch_size * max_num_blocks_per_query + req_idx * max_num_blocks_per_query + blk_idx;
+        EXPECT_EQ(model_input->layers_block_table_host[idx], model_input->block_table_unused_id_)
+            << "MLA dummy pad mismatch at layer=" << layer_idx << " req=" << req_idx << " blk=" << blk_idx;
+      }
     }
   }
 }
@@ -1407,6 +1412,10 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
 
   // Verify layers_block_table_host is empty for multi-token mode
   EXPECT_TRUE(model_input->layers_block_table_host.empty());
+#ifdef ENABLE_KUNLUN
+  EXPECT_TRUE(model_input->h2d_atb_wait_h2d_stream_)
+      << "prefill pack is on the H2D stream; attention must wait that event";
+#endif
 }
 
 // Test PrepareATBKVCache for MLA model (native Kimi-K2.6) in multi-token (prefill) mode
@@ -1478,6 +1487,29 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLAPrefillTest) {
   }
 }
 
+// Write path puts layer in slot_mapping; read path puts it on kv_cache_layer_ptr.
+// Same element when t == inner. See flash_mla_attention_layer.cpp.
+TEST(MlaCacheLayoutTest, WriteSlotAndReadPtrLandOnSameElement) {
+  constexpr int layer_num = 4;
+  constexpr int block_token_num = 64;
+  constexpr int kv_cache_dim = 576;
+  for (int orig_blk : {0, 1, 3}) {
+    for (int layer_idx = 0; layer_idx < layer_num; ++layer_idx) {
+      for (int inner : {0, 1, block_token_num - 1}) {
+        const int64_t adjusted_blk = static_cast<int64_t>(orig_blk) * layer_num;
+        const int64_t write_elem =
+            ((adjusted_blk + layer_idx) * block_token_num + inner) * kv_cache_dim;
+        const int64_t layer_ptr_elem =
+            static_cast<int64_t>(layer_idx) * block_token_num * kv_cache_dim;
+        const int64_t read_elem =
+            layer_ptr_elem + (adjusted_blk * block_token_num + inner) * kv_cache_dim;
+        EXPECT_EQ(write_elem, read_elem)
+            << "orig_blk=" << orig_blk << " layer=" << layer_idx << " inner=" << inner;
+      }
+    }
+  }
+}
+
 // Test PrepareATBKVCache k_cache_blocks_base shape update for both MHA and MLA
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
   const int layer_num = model_input->layer_num_on_node_;
@@ -1523,6 +1555,165 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
   size_t expected_total_blocks_mla = device_block_num * 1 * layer_num;
   EXPECT_EQ(model_input->k_cache_blocks_base.shape[0], expected_total_blocks_mla);
   EXPECT_EQ(model_input->v_cache_blocks_base.shape[0], expected_total_blocks_mla);
+}
+
+// Graph capture/replay holds device pointers, not table contents. Unchanged blk_ids
+// must skip rebuilding layers_block_table_host even when xpu_graph_mode_ is on.
+TEST_F(ATBKVCacheTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
+  ASSERT_TRUE(model_input->xpu_graph_mode_);
+
+  const int layer_num = model_input->layer_num_on_node_;
+  const size_t device_block_num = 10;
+  char fake_base[1024];
+  void* base_ptr = static_cast<void*>(fake_base);
+  auto mock_manager = std::make_shared<MockBlockAllocatorManagerForATB>(device_block_num, base_ptr);
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  std::vector<int> seq_lens = {5, 10};
+  std::vector<std::vector<int32_t>> block_ids = {
+      {0, static_cast<int32_t>(layer_num * 2)},
+      {0, static_cast<int32_t>(layer_num * 2), static_cast<int32_t>(layer_num * 2 * 2)}};
+
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(seq_lens[i], 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].kv_cached_token_num = seq_lens[i] - 1;
+    forward_reqs[i].prefix_cache_len = 0;
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].block_allocator_manager =
+        std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
+            mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
+    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
+  }
+
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  ASSERT_FALSE(model_input->layers_block_table_host.empty());
+  ASSERT_FALSE(model_input->block_table_cache_sig_.empty());
+  const std::vector<int32_t> first_table = model_input->layers_block_table_host;
+
+  // Same blk_ids, seq_len grows inside the current page: skip host rebuild.
+  tokens_storage[0]->push_back(0);
+  model_input->layers_block_table_host.assign(model_input->layers_block_table_host.size(), 0x7fffffff);
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->layers_block_table_host, std::vector<int32_t>(first_table.size(), 0x7fffffff))
+      << "unchanged blk_ids under xpu graph must skip rebuilding layers_block_table_host";
+
+  // New page / extra block id: signature changes, table is rebuilt.
+  forward_reqs[0].atb_kv_cache_base_blk_ids[0].push_back(static_cast<int32_t>(layer_num * 2 * 3));
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->layers_block_table_host.size(), first_table.size());
+  EXPECT_NE(model_input->layers_block_table_host[0], 0x7fffffff);
+}
+
+TEST_F(ATBKVCacheTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
+  ASSERT_TRUE(model_input->xpu_graph_mode_);
+
+  const int layer_num = model_input->layer_num_on_node_;
+  const size_t device_block_num = 10;
+  char fake_base[1024];
+  void* base_ptr = static_cast<void*>(fake_base);
+  auto mock_manager = std::make_shared<MockBlockAllocatorManagerForATB>(device_block_num, base_ptr);
+
+  const int batch_size = 2;
+  std::vector<ForwardRequest> forward_reqs(batch_size);
+  std::vector<std::shared_ptr<std::vector<int>>> tokens_storage(batch_size);
+  std::vector<int> seq_lens = {5, 10};
+  std::vector<std::vector<int32_t>> block_ids = {
+      {0, static_cast<int32_t>(layer_num * 2)},
+      {0, static_cast<int32_t>(layer_num * 2), static_cast<int32_t>(layer_num * 2 * 2)}};
+
+  for (int i = 0; i < batch_size; ++i) {
+    tokens_storage[i] = std::make_shared<std::vector<int>>(seq_lens[i], 0);
+    forward_reqs[i].forwarding_tokens = tokens_storage[i];
+    forward_reqs[i].kv_cached_token_num = seq_lens[i] - 1;
+    forward_reqs[i].prefix_cache_len = 0;
+    forward_reqs[i].attn_dp_group_id = 0;
+    forward_reqs[i].block_allocator_manager =
+        std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
+            mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
+    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
+  }
+
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  ASSERT_FALSE(model_input->layers_slot_mapping_host.empty());
+#ifdef ENABLE_KUNLUN
+  EXPECT_TRUE(model_input->h2d_atb_wait_h2d_stream_) << "first decode copies block_table on the H2D stream";
+#endif
+  const auto first_slots = model_input->layers_slot_mapping_host;
+
+  tokens_storage[0]->push_back(0);
+  tokens_storage[1]->push_back(0);
+  using SlotT = ModelInput::AtbSlotId;
+  const SlotT poison = static_cast<SlotT>(0x7fffffff);
+  model_input->layers_slot_mapping_host.assign(model_input->layers_slot_mapping_host.size(), poison);
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[0], 6);
+  EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[1], 11);
+  EXPECT_EQ(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
+      << "in-page seq_len+1 must skip rebuilding layers_slot_mapping_host";
+#ifdef ENABLE_KUNLUN
+  EXPECT_FALSE(model_input->h2d_atb_wait_h2d_stream_)
+      << "in-page graph AddOne runs on compute; skip H2D-stream wait";
+#endif
+
+#ifdef ENABLE_KUNLUN
+  StreamSynchronize(model_input->context_->device->GetPrimaryComputeStream());
+  std::vector<int32_t> dev_seq(batch_size);
+  Memcpy(dev_seq.data(), model_input->context_len_device.GetPtr<void>(), batch_size * sizeof(int32_t),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(dev_seq[0], 6);
+  EXPECT_EQ(dev_seq[1], 11);
+  std::vector<SlotT> expected_slots(first_slots.begin(), first_slots.end());
+  for (auto& s : expected_slots) {
+    s += 1;
+  }
+  std::vector<SlotT> dev_slots(first_slots.size());
+  Memcpy(dev_slots.data(), model_input->layers_slot_mapping.GetPtr<void>(), first_slots.size() * sizeof(SlotT),
+         MEMCPY_DEVICE_TO_HOST);
+  EXPECT_EQ(dev_slots, expected_slots);
+#endif
+}
+
+
+TEST_F(ATBKVCacheTest, PrepareATBKVCachePageBoundaryRebuildsSlots) {
+  ASSERT_TRUE(model_input->xpu_graph_mode_);
+  const int layer_num = model_input->layer_num_on_node_;
+  const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
+  ASSERT_GT(block_token_num, 1);
+  const size_t device_block_num = 10;
+  char fake_base[1024];
+  void* base_ptr = static_cast<void*>(fake_base);
+  auto mock_manager = std::make_shared<MockBlockAllocatorManagerForATB>(device_block_num, base_ptr);
+
+  std::vector<ForwardRequest> forward_reqs(1);
+  auto tokens = std::make_shared<std::vector<int>>(block_token_num, 0);
+  forward_reqs[0].forwarding_tokens = tokens;
+  forward_reqs[0].kv_cached_token_num = block_token_num - 1;
+  forward_reqs[0].prefix_cache_len = 0;
+  forward_reqs[0].attn_dp_group_id = 0;
+  forward_reqs[0].block_allocator_manager =
+      std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
+          mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
+  forward_reqs[0].atb_kv_cache_base_blk_ids = {{0, static_cast<int32_t>(layer_num * 2)}};
+  forward_reqs[0].kv_cache_ptrs.resize(2, nullptr);
+
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  ASSERT_FALSE(model_input->layers_slot_mapping_host.empty());
+  using SlotT = ModelInput::AtbSlotId;
+  const SlotT poison = static_cast<SlotT>(0x7fffffff);
+  const auto first_slots = model_input->layers_slot_mapping_host;
+
+  // Crossing a page: seq_len page_size -> page_size+1. Must rebuild slots, not device +1.
+  tokens->push_back(0);
+  model_input->layers_slot_mapping_host.assign(model_input->layers_slot_mapping_host.size(), poison);
+  model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
+  EXPECT_EQ(model_input->seq_len_host.GetPtr<int32_t>()[0], block_token_num + 1);
+  EXPECT_NE(model_input->layers_slot_mapping_host, std::vector<SlotT>(first_slots.size(), poison))
+      << "page-boundary decode must rebuild layers_slot_mapping_host instead of in-place +1";
 }
 
 #endif  // defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)

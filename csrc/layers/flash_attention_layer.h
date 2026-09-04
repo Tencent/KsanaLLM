@@ -78,10 +78,11 @@ class FlashAttentionLayer : public AttentionLayer {
     const Tensor* k_cache_blocks_base;
     const Tensor* v_cache_blocks_base;
     const Tensor* seq_len_host;
-    // Scalars formerly encoded in forward_shape (input[6]):
-    int batch_size;       // shape[0]
-    int max_tokens;       // shape[1]
-    int layer_block_num;  // shape[2]
+    // Scalars from CUDA 13D forward_shape (see forwarding_context.cpp):
+    int batch_size;                // shape[7] = dp_multi_token_request_num
+    int max_tokens;                // shape[8]
+    int layer_block_num;           // shape[2]
+    int single_token_request_num = 0;  // shape[9]；混部时 decode token 在 QKV 尾巴
     const Tensor* atb_attention_attr;
     // QK Norm weights (Kunlun-specific, for use_qk_norm)
     const Tensor* query_layernorm_weight;

@@ -34,6 +34,13 @@ class ModelInput {
   // Parse forward request into model input tensors.
   void ParseFromRequests(const std::vector<ForwardRequest>& forward_reqs, const RunMode run_mode = RunMode::kMain);
 
+  // H2D decode rotary pos onto graph_rotary_pos_buf on the compute stream (not captured AddOne).
+  // 非昆仑空实现。
+  void UploadDecodeRotaryPos(const std::vector<ForwardRequest>& forward_reqs);
+
+  // Propagate graph capture state to attention meta builders.
+  void SetGraphCapturing(bool capturing);
+
   // build-ahead: 指定本 step 使用的 ModelInput slot，H2D 走对应 slot stream。
   void SetParseSlot(size_t slot) { parse_slot_ = slot; }
 
@@ -83,6 +90,8 @@ class ModelInput {
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   void PrepareATBKVCache(const std::vector<ForwardRequest>& forward_reqs, bool is_multi_token_forward);
+  bool PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>& forward_reqs,
+                                    size_t& max_num_blocks_per_query);
 #endif
 
  public:
@@ -250,17 +259,19 @@ class ModelInput {
   Event kvcache_offset_event;
   Event rotary_embedding_event;
   Event input_ids_event;
-#if defined(ENABLE_KUNLUN)
-  // Signaled when all H2D copies in PrepareATBKVCache complete.
-  // compute stream waits on this before first attention layer instead of
-  // blocking the host with StreamSynchronize(H2DStream).
+  // PrepareATBKVCache 完成时 record。未 record 的后端不要 wait（默认 false）。
   Event h2d_atb_event;
-#endif
+  bool h2d_atb_wait_h2d_stream_ = false;
+  bool input_ids_wait_h2d_stream_ = true;
+  // 昆仑不走 CUDA kv_list H2D，等 kvcache_offset_event 会等到未 record 的 event。
+  bool wait_kvcache_offset_event_ = true;
+  bool xpu_graph_mode_{false};
 
 #if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
   // record all reqs token number on host, shape: [batch_size]
   Tensor seq_len_host;
-  // device mirror of seq_len_host, prepared once per batch in PrepareATBKVCache
+  // device mirror of seq_len_host, prepared once per batch in PrepareATBKVCache.
+  // Aliased with graph_seq_len_buf via atb_kv_pack_device_ (one seq_len H2D).
   Tensor context_len_device;
   // valid_batch for xfa MLA paged attention kernel: host-side [0,1,...,batch_size-1] prefix sequence.
   // Prepared once per batch in PrepareATBKVCache together with its device mirror, so the kernel's
@@ -276,7 +287,15 @@ class ModelInput {
 
   // for multi-token forwarding: layers_slot_mapping shape is [num_layers, all_reqs_tokens_num]
   // for single-token forwarding: layers_block_table shape is [num_layers, batch_size]
-  std::vector<int32_t> layers_slot_mapping_host;
+  // Slot id ABI follows current Kunlun/ATB reshape_and_cache SDK (int32).
+  using AtbSlotId = int32_t;
+  std::vector<AtbSlotId> layers_slot_mapping_host;
+  // 空列 pad：昇腾 -1，昆仑 0（dummy ATB page 0）。只用于填表，不当功能开关。
+  int32_t block_table_unused_id_ = -1;
+  // 昆仑构造时赋 true。混部 compact decode table、页内 AddOne、h2d_atb_event 各看对应 flag。
+  bool compact_mixed_decode_block_table_ = false;
+  bool enable_inpage_addone_ = false;
+  bool enable_h2d_atb_event_ = false;
   Tensor layers_slot_mapping;
 
   // only used for single-token forwarding: layers_block_table shape is [num_layers, batch_size *
@@ -284,15 +303,15 @@ class ModelInput {
   std::vector<int32_t> layers_block_table_host;
   Tensor layers_block_table;
 
-  // Cache signature for the P2 block-table skip-if-unchanged optimization. Captures batch_size and each
-  // selected request's block-id vector; when unchanged across steps we skip the host triple-loop construction
-  // and the H2D copy. Not updated under xpu_graph_mode_ (graph capture/replay must always see the fresh table).
+  // Skip host rebuild + H2D when blk_ids are unchanged. Graph captures the table pointer, not contents.
   std::vector<int32_t> block_table_cache_sig_;
 
-  // Reusable all-ones host buffer for PrepareDecodeRotary's rotary mask (P3). The decode mask is always all
-  // ones and never mutated; we reuse this buffer across steps to avoid the per-step vector allocation + fill(1).
-  // The H2D is still performed each step because PrepareFlashRotary (prefill) writes non-ones into the same
-  // device buffer, so a skip would read stale prefill data.
+  // Previous decode seq_len_host. In-page +1 on device when each req grew by 1 and
+  // (seq_len-1)%page_size != 0 (new page still H2Ds the ATB pack).
+  std::vector<int32_t> decode_seq_len_cache_;
+
+  // Host staging leftover; decode mask H2D now uses StandardSharedAttentionMeta::decode_rotary_mask_ones_device
+  // (filled once). Prefill still writes non-ones into the shared rotary_embedding_mask buffer.
   std::vector<int64_t> decode_rotary_mask_ones_;
 
   // Reusable host staging buffer for PrepareDecodeRotary's rotary positions. On KUNLUN that path no longer
@@ -314,11 +333,10 @@ class ModelInput {
   std::vector<void*> kv_cache_ptrs;
   Tensor kv_cache_ptrs_tensor;
 
-  // XPU Graph mode: fixed-address device buffers for decode graph capture/replay.
-  // Activated by KSANA_DECODE_GRAPH=1 env var.
-  bool xpu_graph_mode_{false};
+  // decode-graph 钉死的缓冲。空列 block_table 用 block_table_unused_id_。
   size_t graph_fixed_max_blocks_per_query_{0};
   Tensor graph_rotary_pos_buf;
+  // View of context_len_device (same ATB pack slot). PagedAttention reads this in decode.
   Tensor graph_seq_len_buf;
 #endif
   // Shared attention tensors, flexible-cache tensors, and lazy-initialized kv-cache pointer state.
@@ -401,6 +419,27 @@ class ModelInput {
   InputPackLayout input_pack_layout_;
   Tensor input_pack_host_;
   Tensor input_pack_device_;
+
+#if defined(ENABLE_ACL) || defined(ENABLE_KUNLUN)
+  // Fixed-offset pack for per-step ATB small tensors: last_token | seq_len | slot_mapping.
+  // Device views (last_token_index_tensor, context_len_device, graph_seq_len_buf, layers_slot_mapping)
+  // pin graph-stable pointers; each step copies header + this-step slot_mapping in one H2D.
+  struct AtbKvPackLayout {
+    size_t off_last_token = 0;
+    size_t off_seq_len = 0;
+    size_t off_slot_mapping = 0;
+    size_t header_bytes = 0;
+    size_t last_token_bytes = 0;
+    size_t seq_len_bytes = 0;
+    size_t slot_capacity_bytes = 0;
+    size_t slot_mapping_dim = 0;
+    size_t total_pack_bytes = 0;
+  };
+  AtbKvPackLayout atb_kv_pack_layout_;
+  Tensor atb_kv_pack_host_;
+  Tensor atb_kv_pack_device_;
+  void BindAtbKvPackDeviceViews();
+#endif
 
   // ParseFromRequests 期间使用的 slot (决定 GetParseH2DStream).
   size_t parse_slot_ = 0;

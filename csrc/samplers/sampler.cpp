@@ -725,18 +725,19 @@ void Sampler::WriteRing(size_t slot, const std::vector<int64_t>& cur_req_ids_hos
   // req_id half). This is the sampled batch's own req_ids (device_output_tokens_ order), NOT the
   // shared ModelInput cur_batch_pairs which is unsafe under multi-forward-per-step. Synchronous H2D
   // of a handful of int64 — off the transformer-layer fast path.
-  std::vector<int64_t> write_pairs_host(2 * batch_size, 0);
-  for (int64_t i = 0; i < batch_size; ++i) write_pairs_host[2 * i] = cur_req_ids_host[i];
-  Memcpy(device_write_pairs_, write_pairs_host.data(), sizeof(int64_t) * 2 * batch_size, MEMCPY_HOST_TO_DEVICE);
+  // write_pairs_host_ is a member; call WriteRing on the execute thread only.
+  write_pairs_host_.assign(2 * batch_size, 0);
+  for (int64_t i = 0; i < batch_size; ++i) write_pairs_host_[2 * i] = cur_req_ids_host[i];
+  MemcpyAsync(device_write_pairs_, write_pairs_host_.data(), sizeof(int64_t) * 2 * batch_size,
+              MEMCPY_HOST_TO_DEVICE, stream);
 
-  // Stage this step's finished req_ids into device_evict_ids_ so the kernel can drop them from the
-  // carried-forward union. Clamp to capacity (defensive; a single step never finishes more reqs than
-  // the active set). Synchronous H2D — evictions are infrequent (only on steps where reqs stop).
   int64_t evict_count = 0;
   const int64_t* evict_dev = nullptr;
   if (!evict_ids_host.empty() && device_evict_ids_ != nullptr) {
     evict_count = std::min(static_cast<int64_t>(evict_ids_host.size()), ring_capacity);
-    Memcpy(device_evict_ids_, evict_ids_host.data(), sizeof(int64_t) * evict_count, MEMCPY_HOST_TO_DEVICE);
+    evict_ids_staging_host_.assign(evict_ids_host.begin(), evict_ids_host.begin() + evict_count);
+    MemcpyAsync(device_evict_ids_, evict_ids_staging_host_.data(), sizeof(int64_t) * evict_count,
+                MEMCPY_HOST_TO_DEVICE, stream);
     evict_dev = device_evict_ids_;
   }
 

@@ -34,6 +34,16 @@ DirectCacheManager::DirectCacheManager(const CacheManagerConfig& cache_manager_c
   }
 }
 
+DirectCacheManager::~DirectCacheManager() {
+  KLLM_LOG_DEBUG << "DirectCacheManager destroyed.";
+}
+
+bool DirectCacheManager::TryReserveDummyPage(DirectCachedBlock* /*cached_block*/, int /*memory_block_id*/) {
+  return false;
+}
+
+void DirectCacheManager::CheckDummyReservation() {}
+
 void DirectCacheManager::InitializeCachedBlocks() {
   size_t total_device_block_num = block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber();
 
@@ -44,8 +54,12 @@ void DirectCacheManager::InitializeCachedBlocks() {
     std::vector<int> blocks;
     block_allocator_group_->GetDeviceBlockAllocator(0)->AllocateBlocks(1, blocks);
     cached_block->memory_block_id = blocks[0];
+    if (TryReserveDummyPage(cached_block, blocks[0])) {
+      continue;
+    }
     free_cached_blocks_.push(cached_block);
   }
+  CheckDummyReservation();
   KLLM_LOG_DEBUG << "DirectCacheManager initialized, device num:" << block_device_num_
                  << ", device block num:" << free_cached_blocks_.size()
                  << ", host block num:" << block_allocator_group_->GetHostBlockAllocator()->GetFreeBlockNumber();

@@ -4,6 +4,7 @@
 
 #include "configure/schedule_config_parser.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -22,6 +23,30 @@ class MaxLogVerbosityEnv : public ::testing::Environment {
   void SetUp() override { loguru::g_stderr_verbosity = loguru::Verbosity_MAX; }
 };
 static auto *unused_log_env = ::testing::AddGlobalTestEnvironment(new MaxLogVerbosityEnv());
+
+// Restores getenv(name) when the test finishes so later cases are not polluted.
+class EnvGuard {
+ public:
+  explicit EnvGuard(const char *name) : name_(name) {
+    const char *v = std::getenv(name);
+    if (v != nullptr) {
+      old_ = v;
+      had_ = true;
+    }
+  }
+  ~EnvGuard() {
+    if (had_) {
+      setenv(name_.c_str(), old_.c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  std::string old_;
+  bool had_ = false;
+};
 }  // namespace
 
 class ScheduleConfigParserTest : public ::testing::Test {
@@ -94,7 +119,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
   std::string CreateTempYamlConfigWithSwa(float swa_block_num_ratio = -1.0f,
                                           bool enable_non_contiguous_swa_mode = false,
                                           bool has_enable_non_contiguous_swa_mode = false,
-                                          float mamba_block_num_ratio = -1.0f) {
+                                          float mamba_block_num_ratio = -1.0f,
+                                          int kunlun_dummy_block_num = -1) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -122,7 +148,8 @@ class ScheduleConfigParserTest : public ::testing::Test {
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
-    if (swa_block_num_ratio >= 0.0f || has_enable_non_contiguous_swa_mode || mamba_block_num_ratio >= 0.0f) {
+    if (swa_block_num_ratio >= 0.0f || has_enable_non_contiguous_swa_mode || mamba_block_num_ratio >= 0.0f ||
+        kunlun_dummy_block_num >= 0) {
       file << "  cache_manager:\n";
       if (swa_block_num_ratio >= 0.0f) {
         file << "    swa_block_num_ratio: " << swa_block_num_ratio << "\n";
@@ -132,6 +159,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
       }
       if (mamba_block_num_ratio >= 0.0f) {
         file << "    mamba_block_num_ratio: " << mamba_block_num_ratio << "\n";
+      }
+      if (kunlun_dummy_block_num >= 0) {
+        file << "    kunlun_dummy_block_num: " << kunlun_dummy_block_num << "\n";
       }
     }
     file << "model_spec:\n";
@@ -228,6 +258,52 @@ class ScheduleConfigParserTest : public ::testing::Test {
     if (enable_async) {
       file << "    enable_async: true\n";
     }
+    file << "  block_manager:\n";
+    file << "    block_token_num: 16\n";
+    file << "    reserved_device_memory_ratio: 0.01\n";
+    file << "model_spec:\n";
+    file << "  base_model:\n";
+    file << "    model_dir: \"" << model_dir.string() << "\"\n";
+    file.close();
+    return temp_file_path.string();
+  }
+
+  // yaml for Kunlun Fast BFP16 / XPU-graph env injection (ParseKunlunFastBfp16Fc,
+  // InjectXpuGraphRuntimeEnv). use_fast_bfp16_fc == nullptr omits the key.
+  std::string CreateTempYamlConfigWithKunlunPerf(bool enable_cuda_graph,
+                                                 const char *use_fast_bfp16_fc = nullptr,
+                                                 bool enable_prefix_caching = false) {
+    std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
+    std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
+    std::filesystem::path temp_file_path = temp_dir / filename;
+    temp_files_.push_back(temp_file_path.string());
+
+    std::filesystem::path model_dir = temp_dir / ("test_model_dir_" + std::to_string(test_file_counter_));
+    temp_dirs_.push_back(model_dir.string());
+    if (std::filesystem::exists(model_dir)) {
+      std::filesystem::remove_all(model_dir);
+    }
+    std::filesystem::create_directory(model_dir);
+
+    std::ofstream file(temp_file_path);
+    if (!file.is_open()) {
+      return "";
+    }
+
+    file << "setting:\n";
+    file << "  global:\n";
+    file << "    tensor_para_size: 1\n";
+    file << "    pipeline_para_size: 1\n";
+    file << "    enable_cuda_graph: " << (enable_cuda_graph ? "true" : "false") << "\n";
+    if (use_fast_bfp16_fc != nullptr) {
+      file << "    use_fast_bfp16_fc: " << use_fast_bfp16_fc << "\n";
+    }
+    file << "  batch_scheduler:\n";
+    file << "    max_waiting_queue_len: 100\n";
+    file << "    max_token_len: 4096\n";
+    file << "    max_step_tokens: 4096\n";
+    file << "    max_batch_size: 32\n";
+    file << "    enable_auto_prefix_cache: " << (enable_prefix_caching ? "true" : "false") << "\n";
     file << "  block_manager:\n";
     file << "    block_token_num: 16\n";
     file << "    reserved_device_memory_ratio: 0.01\n";
@@ -1691,6 +1767,48 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioReadFromYaml) {
   EXPECT_FLOAT_EQ(batch_config.swa_block_num_ratio, 0.3f) << "swa_block_num_ratio should be the value read from YAML";
 }
 
+
+TEST_F(ScheduleConfigParserTest, KunlunDummyBlockNumDefaultsToOneWhenNotConfigured) {
+  std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_EQ(cache_config.kunlun_dummy_block_num, 1u)
+      << "kunlun_dummy_block_num should default to 1 (physical 0 reserved for ATB pad)";
+}
+
+TEST_F(ScheduleConfigParserTest, KunlunDummyBlockNumReadFromYaml) {
+  std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f, false, false, -1.0f, /*kunlun_dummy_block_num=*/2);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_EQ(cache_config.kunlun_dummy_block_num, 2u);
+}
+
+TEST_F(ScheduleConfigParserTest, KunlunDummyBlockNumZeroClampedToOne) {
+  std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f, false, false, -1.0f, /*kunlun_dummy_block_num=*/0);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  CacheManagerConfig cache_config;
+  ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
+  EXPECT_EQ(cache_config.kunlun_dummy_block_num, 1u)
+      << "kunlun_dummy_block_num==0 must clamp to 1 because unused columns pad ATB page 0";
+}
+
 TEST_F(ScheduleConfigParserTest, NonContiguousSwaModeDefaultsToFalseWhenNotConfigured) {
   std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f);
   ASSERT_FALSE(yaml_path.empty());
@@ -2247,6 +2365,176 @@ TEST_F(ScheduleConfigParserTest, FastBf16AttnSkipsMlaDimCheckForNonMlaModel) {
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_TRUE(runtime_config.enable_fast_xbfp16_attn)
       << "Non-MLA model: switch must stay ON (MLA dim CHECK is skipped via use_mla guard)";
+}
+
+TEST_F(ScheduleConfigParserTest, UseFastBfp16FcYamlTrueSetsRuntimeConfig) {
+  EnvGuard g_use("USE_FAST_BFP16_FC");
+  EnvGuard g_ksana("KSANA_USE_FAST_BFP16_FC");
+  EnvGuard g_inter("XSGL_INTERTYPE_BFP16");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/false, "true");
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  model_config.max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.use_fast_bfp16_fc);
+#ifdef ENABLE_KUNLUN
+  ASSERT_NE(std::getenv("USE_FAST_BFP16_FC"), nullptr);
+  EXPECT_STREQ(std::getenv("USE_FAST_BFP16_FC"), "1");
+  ASSERT_NE(std::getenv("KSANA_USE_FAST_BFP16_FC"), nullptr);
+  EXPECT_STREQ(std::getenv("KSANA_USE_FAST_BFP16_FC"), "1");
+  ASSERT_NE(std::getenv("XSGL_INTERTYPE_BFP16"), nullptr);
+#endif
+}
+
+TEST_F(ScheduleConfigParserTest, UseFastBfp16FcYamlFalseUnsetsIntertype) {
+  EnvGuard g_use("USE_FAST_BFP16_FC");
+  EnvGuard g_ksana("KSANA_USE_FAST_BFP16_FC");
+  EnvGuard g_inter("XSGL_INTERTYPE_BFP16");
+  setenv("XSGL_INTERTYPE_BFP16", "1", 1);
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/false, "false");
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  model_config.max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.use_fast_bfp16_fc);
+#ifdef ENABLE_KUNLUN
+  ASSERT_NE(std::getenv("USE_FAST_BFP16_FC"), nullptr);
+  EXPECT_STREQ(std::getenv("USE_FAST_BFP16_FC"), "0");
+  EXPECT_EQ(std::getenv("XSGL_INTERTYPE_BFP16"), nullptr)
+      << "yaml false must unset XSGL_INTERTYPE_BFP16, not leave it as 0";
+#endif
+}
+
+TEST_F(ScheduleConfigParserTest, UseFastBfp16FcOmittedUsesPlatformDefault) {
+  EnvGuard g_use("USE_FAST_BFP16_FC");
+  EnvGuard g_ksana("KSANA_USE_FAST_BFP16_FC");
+  EnvGuard g_inter("XSGL_INTERTYPE_BFP16");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+#ifdef ENABLE_KUNLUN
+  EXPECT_TRUE(runtime_config.use_fast_bfp16_fc);
+  ASSERT_NE(std::getenv("XSGL_INTERTYPE_BFP16"), nullptr);
+#else
+  EXPECT_FALSE(runtime_config.use_fast_bfp16_fc);
+#endif
+}
+
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphInjectsXmlirEnv) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  EnvGuard g_dist("XMLIR_DIST_SINGLETON_STREAM");
+  EnvGuard g_multi("DIST_MULTI_STREAM");
+  EnvGuard g_ctx("XPU_USE_DEFAULT_CTX");
+  unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+  unsetenv("XMLIR_DIST_SINGLETON_STREAM");
+  unsetenv("DIST_MULTI_STREAM");
+  unsetenv("XPU_USE_DEFAULT_CTX");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  model_config.max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_TRUE(runtime_config.enable_cuda_graph);
+  ASSERT_NE(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
+  EXPECT_STREQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), "1");
+  ASSERT_NE(std::getenv("XMLIR_DIST_SINGLETON_STREAM"), nullptr);
+  EXPECT_STREQ(std::getenv("XMLIR_DIST_SINGLETON_STREAM"), "true");
+  ASSERT_NE(std::getenv("DIST_MULTI_STREAM"), nullptr);
+  EXPECT_STREQ(std::getenv("DIST_MULTI_STREAM"), "true");
+  ASSERT_NE(std::getenv("XPU_USE_DEFAULT_CTX"), nullptr);
+  EXPECT_STREQ(std::getenv("XPU_USE_DEFAULT_CTX"), "1");
+}
+
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphRespectsPresetXmlirEnv) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  EnvGuard g_dist("XMLIR_DIST_SINGLETON_STREAM");
+  EnvGuard g_multi("DIST_MULTI_STREAM");
+  EnvGuard g_ctx("XPU_USE_DEFAULT_CTX");
+  setenv("XMLIR_FORCE_USE_XPU_GRAPH", "0", 1);
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  model_config.max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+
+  ASSERT_NE(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
+  EXPECT_STREQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), "0")
+      << "overwrite=0 must keep an operator-provided XMLIR_FORCE_USE_XPU_GRAPH";
+}
+
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenPrefixCachingOn) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(
+      /*enable_cuda_graph=*/true, /*use_fast_bfp16_fc=*/nullptr, /*enable_prefix_caching=*/true);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  model_config.max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.enable_cuda_graph);
+  EXPECT_TRUE(runtime_config.enable_prefix_caching);
+  EXPECT_TRUE(runtime_config.cuda_graph_bs.empty());
+  EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr)
+      << "XMLIR env must not be injected after graph is disabled by the prefix-cache mutex";
+}
+
+TEST_F(ScheduleConfigParserTest, EnableCudaGraphFalseSkipsXmlirInject) {
+  EnvGuard g_graph("XMLIR_FORCE_USE_XPU_GRAPH");
+  unsetenv("XMLIR_FORCE_USE_XPU_GRAPH");
+
+  std::string yaml_path = CreateTempYamlConfigWithKunlunPerf(/*enable_cuda_graph=*/false);
+  ASSERT_FALSE(yaml_path.empty());
+  YamlReader yaml_reader;
+  ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
+  ModelConfig model_config;
+  model_config.num_key_value_heads = 1;
+  model_config.max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+
+  RuntimeConfig runtime_config;
+  ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
+  EXPECT_FALSE(runtime_config.enable_cuda_graph);
+  EXPECT_EQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
 }
 
 }  // namespace ksana_llm

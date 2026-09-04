@@ -20,7 +20,11 @@ void StandardFlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAt
     auto& standard_shared = *shared_meta.GetStandard();
     auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
     PrepareFlexibleCache(meta, shared_meta);
+#ifdef ENABLE_KUNLUN
+    // Same as paged path: Kunlun flash-attn does not consume kv_list / kv_cache_offset.
+#else
     PrepareKVCacheBlocks(standard_meta, standard_shared, config_);
+#endif
     OnPrepareKVCacheBlockTable(standard_meta, standard_shared);
   }
 

@@ -3,6 +3,7 @@
 ==============================================================================*/
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -14,6 +15,17 @@
 #include "utils/request.h"
 
 namespace ksana_llm {
+
+// skip = max(kv_cached, prefix). Callers subtract this from token_len as size_t;
+// if skip > token_len the subtraction wraps to ~2^64 and Kunlun MemcpyAsync
+// surfaces XPU -707 (Invalid parameter). Always clamp.
+inline size_t SaturatingSub(size_t a, size_t b) { return a >= b ? a - b : 0; }
+
+inline size_t ComputeSkipTokenNum(size_t token_len, size_t kv_cached_token_num, int prefix_cache_len) {
+  const size_t prefix = prefix_cache_len > 0 ? static_cast<size_t>(prefix_cache_len) : 0;
+  const size_t skip = std::max(kv_cached_token_num, prefix);
+  return skip > token_len ? token_len : skip;
+}
 
 // The classified types of forward requests
 enum class ForwardRequestType : uint8_t {
@@ -167,11 +179,19 @@ struct ForwardRequest {
   std::vector<std::vector<int32_t>> atb_kv_cache_base_blk_ids;
 #endif
 
+  // Tokens already in KV / prefix cache. Clamped to forwarding_tokens->size().
+  size_t GetSkipTokenNum() const {
+    const size_t token_len = forwarding_tokens ? forwarding_tokens->size() : 0;
+    const size_t kv = kv_cached_token_num > 0 ? static_cast<size_t>(kv_cached_token_num) : 0;
+    return ComputeSkipTokenNum(token_len, kv, prefix_cache_len);
+  }
+
   // Actual input length during model forward pass, excluding cached length
   size_t GetInputIdsLength() const {
     // Due to flexible cache, during context phase, `prefix_cache_len` of this forward request is increased by
     // `flexible_cache_len`, potentially exceed `kv_cached_token_num`; so the maximum of the two is taken here
-    return forwarding_tokens->size() - std::max(kv_cached_token_num, prefix_cache_len);
+    const size_t token_len = forwarding_tokens ? forwarding_tokens->size() : 0;
+    return SaturatingSub(token_len, GetSkipTokenNum());
   }
 
   // Get the request type, flash for prefill, page for decode

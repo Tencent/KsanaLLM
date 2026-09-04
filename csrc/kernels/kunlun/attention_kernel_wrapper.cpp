@@ -120,7 +120,7 @@ int XpuFlashAttentionContext(xdnn::Context* ctx, const T* q, const T* k, const T
       /*alibi_slopes=*/nullptr, qlod_param, kvlod_param, mask_bias_shape, alibi_slopes_shape, is_causal,
       /*is_qkv_fusion=*/false,
       /*qkv_layout=*/0x0010,  // ATTN_BLHD
-      /*vsl_type=*/0,         // ATTN_NOVSL
+      /*vsl_type=*/0x10,      // ATTN_LVSL：按 qlod/kvlod 划界的 packed 变长输入
       /*q_maxptr=*/q_maxptr_dev, /*k_maxptr=*/nullptr, /*v_maxptr=*/nullptr, /*o_maxptr=*/nullptr, vo_head_dim,
       reinterpret_cast<const xfa_cache_t*>(k_cache), reinterpret_cast<const xfa_cache_t*>(v_cache),
       /*k_cache_maxptr=*/nullptr, /*v_cache_maxptr=*/nullptr, block_size, max_blocks_per_seq, /*prefill_len=*/-1,
@@ -173,7 +173,7 @@ int XpuFlashAttentionContext<bfloat16, bfloat16, int32_t>(
       /*mask_bias=*/nullptr, xcast_m(output), batch_num, max_seq_q, max_seq_kv, head_num, head_dim, kv_head_num,
       /*alibi_slopes=*/nullptr, qlod_param, kvlod_param, mask_bias_shape, alibi_slopes_shape, is_causal,
       /*is_qkv_fusion=*/false,
-      /*qkv_layout=*/0x0010, /*vsl_type=*/0,
+      /*qkv_layout=*/0x0010, /*vsl_type=*/0x10,  // ATTN_LVSL：按 qlod/kvlod 划界的 packed 变长输入
       /*q_maxptr=*/q_maxptr_dev, nullptr, nullptr, nullptr, vo_head_dim, xcast(k_cache), xcast(v_cache), nullptr,
       nullptr, block_size, max_blocks_per_seq, /*prefill_len=*/-1, block_table, softmax_scale, /*swa_left_size=*/-1,
       /*swa_right_size=*/-1,

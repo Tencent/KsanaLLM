@@ -1,13 +1,13 @@
 /* Copyright 2024 Tencent Inc.  All rights reserved.
 
 ==============================================================================*/
-#include "cache_manager/prefix_cache_manager.h"
-
 #include <gtest/gtest.h>
 
 #include <memory>
 #include <utility>
 
+#include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager_test_helper.h"
 #include "runtime/request_state.h"
 #include "test.h"
 #include "utils/logger.h"
@@ -17,9 +17,15 @@
 #include "utils/status.h"
 #include "utils/string_utils.h"
 
-#include "cache_manager/prefix_cache_manager_test_helper.h"
-
 using namespace ksana_llm;
+
+namespace {
+PrefixCacheManager* NewPrefixCacheManager(
+    const CacheManagerConfig& cfg, std::shared_ptr<BlockAllocatorGroupInterface> fa,
+    std::shared_ptr<BlockAllocatorGroupInterface> swa = nullptr) {
+  return new DefaultPrefixCacheManager(cfg, fa, swa);
+}
+}  // namespace
 
 class PrefixCacheManagerTest : public testing::Test {
  protected:
@@ -45,7 +51,7 @@ class PrefixCacheManagerTest : public testing::Test {
 
     block_allocator_group_ = std::make_shared<FakedBlockAllocatorGroup>(group_1_config, memory_allocator_, context_,
                                                                         block_allocator_creation_fn_);
-    cache_manager = new PrefixCacheManager(cache_manager_config, block_allocator_group_);
+    cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
     faked_token_generator = new FakedTokenGenerator();
   }
 
@@ -97,6 +103,11 @@ class PrefixCacheManagerTest : public testing::Test {
   size_t block_token_num = 16;
   size_t tensor_para_size = 2;
   size_t attn_data_parallel_size = 1;
+
+  // Dummy pages (if any) are withheld from the free list; ask the instance.
+  size_t UsableDeviceBlocks() const {
+    return device_block_num - cache_manager->GetDummyReservedBlockNumber();
+  }
 };
 
 TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
@@ -104,7 +115,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // All blocks should be used.
   EXPECT_EQ(block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber(), 0);
-  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
+  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), UsableDeviceBlocks());
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num);
 
   // Create a faked request.
@@ -145,7 +156,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(req_block_ids.size(), unique_block_num);
 
   // Recheck usable block num.
-  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - unique_block_num);
+  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), UsableDeviceBlocks() - unique_block_num);
 
   // Generate new token and update request.
   faked_token_generator->GenerateOneToken(1, output_token_ids);
@@ -161,7 +172,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   cache_manager->DestroyFinishedRequest(req_id);
 
   // All block should be usable.
-  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
+  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), UsableDeviceBlocks());
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num);
 
   // All filled block should be reusable now.
@@ -173,7 +184,7 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
 
   // Now the reusable block should decrease by 2.
   EXPECT_EQ(cache_manager->reusable_cached_blocks_.size(), unique_block_num - 3);
-  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
+  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), UsableDeviceBlocks());
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num);
 
   // ///////////////////////////////////////////////////////////////////////////////
@@ -319,17 +330,48 @@ TEST_F(PrefixCacheManagerTest, SingleRequestTest) {
   EXPECT_EQ(req_block_ids_6.size(), 7);
 }
 
+
+TEST_F(PrefixCacheManagerTest, KunlunDummyBlockNumReservesLeadingPages) {
+  delete cache_manager;
+  cache_manager_config.kunlun_dummy_block_num = 2;
+  cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
+  cache_manager->InitializeCachedBlocks();
+  if (cache_manager->GetDummyReservedBlockNumber() == 0) {
+    GTEST_SKIP() << "dummy pages are reserved only by Kunlun cache manager";
+  }
+
+  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num - 2);
+
+  std::vector<int> output_token_ids;
+  faked_token_generator->GeneratePromptTokens({std::make_pair(1, 48)}, output_token_ids);
+  int64_t req_id = 1;
+  size_t shared_token_num = 0, shared_block_num = 0, unique_block_num = 0;
+  cache_manager->GetRequestPrefixBlockNumber(req_id, output_token_ids, output_token_ids.size(), shared_block_num,
+                                             unique_block_num, shared_token_num);
+  std::vector<int> req_block_ids;
+  std::vector<int> swa_req_block_ids;
+  std::vector<size_t> swa_block_idx_offset;
+  int mamba_kv_cache_block_id = -1;
+  Status status = cache_manager->AllocateRequestBlocks(req_id, unique_block_num, req_block_ids, swa_req_block_ids,
+                                                       swa_block_idx_offset, mamba_kv_cache_block_id);
+  ASSERT_TRUE(status.OK()) << status.GetMessage();
+  ASSERT_FALSE(req_block_ids.empty());
+  for (int id : req_block_ids) {
+    EXPECT_GE(id, 2) << "reserved dummy pages [0, 2) must not be allocated";
+  }
+}
+
 TEST_F(PrefixCacheManagerTest, FlexibleCacheTest) {
   if (cache_manager != nullptr) {
     delete cache_manager;
   }
   cache_manager_config.min_flexible_cache_num = 32;
-  cache_manager = new PrefixCacheManager(cache_manager_config, block_allocator_group_);
+  cache_manager = NewPrefixCacheManager(cache_manager_config, block_allocator_group_);
   cache_manager->InitializeCachedBlocks();
 
   // All blocks should be used.
   EXPECT_EQ(block_allocator_group_->GetDeviceBlockAllocator()->GetFreeBlockNumber(), 0);
-  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), device_block_num);
+  EXPECT_EQ(cache_manager->GetUsableBlockNumber(), UsableDeviceBlocks());
   EXPECT_EQ(cache_manager->GetHostFreeBlockNumber(), host_block_num);
 
   // Create a faked request.
@@ -477,7 +519,7 @@ class PrefixCacheManagerSWATest : public testing::Test {
     cache_manager_config_.sliding_window_size = sliding_window_size;
 
     cache_manager_ =
-        new PrefixCacheManager(cache_manager_config_, fa_block_allocator_group_, swa_block_allocator_group_);
+        NewPrefixCacheManager(cache_manager_config_, fa_block_allocator_group_, swa_block_allocator_group_);
     cache_manager_->InitializeCachedBlocks();
 
     faked_token_generator_ = new FakedTokenGenerator();
@@ -1120,7 +1162,7 @@ TEST_F(PrefixCacheManagerSWATest, SWADisabledWhenNoAllocatorGroup) {
   auto fa_group = std::make_shared<FakedBlockAllocatorGroup>(fa_group_config, memory_allocator_, context_,
                                                              block_allocator_creation_fn_);
 
-  PrefixCacheManager* no_swa_mgr = new PrefixCacheManager(no_swa_config, fa_group, nullptr);
+  PrefixCacheManager* no_swa_mgr = NewPrefixCacheManager(no_swa_config, fa_group, nullptr);
   no_swa_mgr->InitializeCachedBlocks();
 
   std::vector<int> token_ids;
@@ -1415,7 +1457,7 @@ class PrefixCacheManagerRemoteCacheTest : public testing::Test {
     cache_manager_config_.sliding_window_size = sliding_window_size;
 
     cache_manager_ =
-        new PrefixCacheManager(cache_manager_config_, fa_block_allocator_group_, swa_block_allocator_group_);
+        NewPrefixCacheManager(cache_manager_config_, fa_block_allocator_group_, swa_block_allocator_group_);
     cache_manager_->InitializeCachedBlocks();
 
     faked_token_generator_ = new FakedTokenGenerator();
@@ -1702,7 +1744,7 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, ConfirmRemoteCache_PreCheck_NoSWA_TooS
   auto fa_group = std::make_shared<FakedBlockAllocatorGroup>(fa_group_config, memory_allocator_, context_,
                                                              block_allocator_creation_fn_);
 
-  PrefixCacheManager* no_swa_mgr = new PrefixCacheManager(no_swa_config, fa_group, nullptr);
+  PrefixCacheManager* no_swa_mgr = NewPrefixCacheManager(no_swa_config, fa_group, nullptr);
   no_swa_mgr->InitializeCachedBlocks();
 
   // Seed 3 blocks = 48 tokens.
@@ -1774,7 +1816,7 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, ConfirmRemoteCache_NoSWA_TruncationAnd
   auto fa_group = std::make_shared<FakedBlockAllocatorGroup>(fa_group_config, memory_allocator_, context_,
                                                              block_allocator_creation_fn_);
 
-  PrefixCacheManager* no_swa_mgr = new PrefixCacheManager(no_swa_config, fa_group, nullptr);
+  PrefixCacheManager* no_swa_mgr = NewPrefixCacheManager(no_swa_config, fa_group, nullptr);
   no_swa_mgr->InitializeCachedBlocks();
 
   // Build token_ids: first 48 tokens (3 blocks) seeded into tree; last 32 tokens (2 blocks) are remote.
@@ -2058,7 +2100,7 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, AllocateBlocksForRemoteCache_OOMRollba
   auto tight_swa_group = std::make_shared<FakedBlockAllocatorGroup>(tight_swa_group_config, memory_allocator_, context_,
                                                                     block_allocator_creation_fn_);
 
-  PrefixCacheManager* tight_mgr = new PrefixCacheManager(tight_swa_config, fa_group, tight_swa_group);
+  PrefixCacheManager* tight_mgr = NewPrefixCacheManager(tight_swa_config, fa_group, tight_swa_group);
   tight_mgr->InitializeCachedBlocks();
 
   // No prefix cache; request directly enters remote loading with 0 matched blocks.
@@ -2259,7 +2301,7 @@ TEST_F(PrefixCacheManagerRemoteCacheTest, ConfirmRemoteCache_NoSWA_NoBlockAlloca
   fa_group_config.block_size = block_token_num * 1024 * 1024;
   auto fa_group = std::make_shared<FakedBlockAllocatorGroup>(fa_group_config, memory_allocator_, context_,
                                                              block_allocator_creation_fn_);
-  PrefixCacheManager* no_swa_mgr = new PrefixCacheManager(no_swa_config, fa_group, nullptr);
+  PrefixCacheManager* no_swa_mgr = NewPrefixCacheManager(no_swa_config, fa_group, nullptr);
   no_swa_mgr->InitializeCachedBlocks();
 
   // Build token_ids: first 48 tokens (3 blocks) seeded into tree; last 32 tokens (2 blocks) are remote.

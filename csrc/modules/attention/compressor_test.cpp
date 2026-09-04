@@ -7,6 +7,7 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "executor/inflight_resource.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
@@ -285,7 +286,7 @@ class CompressorTest : public testing::Test {
     cache_manager_config.block_token_num = block_manager_config.device_allocator_config.block_token_num;
     cache_manager_config.tensor_para_size = 1;
     cache_manager_config.enable_prefix_caching = true;
-    cache_manager = std::make_shared<PrefixCacheManager>(cache_manager_config, engine_block_group);
+    cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
   }
 
   void TearDown() override {

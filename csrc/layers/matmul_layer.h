@@ -35,6 +35,16 @@ class MatMulLayer : public MatMulBaseLayer {
 #ifdef ENABLE_ACL
   llm_kernels::utils::ATBOperationExecutor atb_op_executor_;
 #endif  // ENABLE_ACL
+
+#ifdef ENABLE_KUNLUN
+  // xsglang USE_FAST_BFP16_FC: Linear GEMM uses xbfloat16 + scale instead of IEEE bf16 fc_fusion.
+  // weight_converted_: first Forward rewrites the weight buffer in place; not concurrent.
+  bool use_fast_bfp16_fc_{false};
+  bool weight_converted_{false};
+  size_t workspace_bytes_{0};
+  Tensor weight_scale_;
+  Tensor findmax_ws_;
+#endif
 };
 
 }  // namespace ksana_llm

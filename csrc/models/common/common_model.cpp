@@ -4,6 +4,7 @@
 #include "models/common/common_model.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -70,6 +71,14 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 #ifdef ENABLE_KUNLUN
   xpu_graph_enabled_ = runtime_config_.enable_cuda_graph;
   cuda_graph_bs_ = runtime_config_.cuda_graph_bs;
+  if (xpu_graph_enabled_ && prefix_caching_enabled_) {
+    KLLM_LOG_WARNING << "[XPU Graph] disabled: prefix cache / split-fuse is on.";
+    xpu_graph_enabled_ = false;
+  }
+  if (xpu_graph_enabled_ && std::getenv("DISABLE_XPU_GRAPH") != nullptr) {
+    KLLM_LOG_WARNING << "[XPU Graph] disabled by DISABLE_XPU_GRAPH=1; running eager decode.";
+    xpu_graph_enabled_ = false;
+  }
   if (xpu_graph_enabled_) {
     std::string bs_str;
     for (size_t i = 0; i < cuda_graph_bs_.size(); ++i) {
@@ -275,7 +284,7 @@ Status CommonModel::LmHeadPost(ForwardingContext& forwarding_context,
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+  if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
     EventRecord(forwarding_context.GetModelOutput()->compute_ready_event, context_->device->GetPrimaryComputeStream());
     StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
   }
@@ -327,11 +336,13 @@ Status CommonModel::EmbedTokensUseCpu(Tensor& embedding_weight, std::vector<Forw
 }
 
 Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContext& forwarding_context) {
-  // Wait the computation of input_ids.
-  StreamWaitEvent(context_->device->GetPrimaryComputeStream(), forwarding_context.GetModelInput()->input_ids_event);
-  if (model_run_config_.emb_lookup_use_rotary_embedding_pos) {
-    StreamWaitEvent(context_->device->GetPrimaryComputeStream(),
-                    forwarding_context.GetModelInput()->rotary_embedding_event);
+  // Cross-stream waits cannot be recorded into ModeRelaxed graphs; replay re-arms them.
+  if (!forwarding_context.IsGraphCapturing()) {
+    StreamWaitEvent(context_->device->GetPrimaryComputeStream(), forwarding_context.GetModelInput()->input_ids_event);
+    if (model_run_config_.emb_lookup_use_rotary_embedding_pos) {
+      StreamWaitEvent(context_->device->GetPrimaryComputeStream(),
+                      forwarding_context.GetModelInput()->rotary_embedding_event);
+    }
   }
 
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
@@ -356,7 +367,7 @@ Status CommonModel::EmbedTokensUseGpu(Tensor& embedding_weight, ForwardingContex
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+  if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
     EventRecord(forwarding_context.GetModelOutput()->compute_ready_event, context_->device->GetPrimaryComputeStream());
     StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
   }
@@ -487,112 +498,11 @@ void CommonModel::GetCurBatchPairs(size_t model_input_slot, const int64_t** out_
   }
 }
 
-Status CommonModel::LayerForwardWithGraph(ForwardingContext& forwarding_context, const RunMode run_mode) {
-// CUDA/XPU Graph capture strategy (Kunlun): graphs are built ON THE FLY during normal decode,
-// not in a separate warmup pass. For each wanted batch size the first kXpuGraphWarmupSteps decode
-// steps run eager (just counting); once past that, the next step captures the graph inline — the
-// LayerForward invoked inside cudaStreamBeginCapture becomes the graph body — and immediately
-// replays it. This avoids a dedicated warmup phase and keeps capture in lock-step with real
-// traffic, at the cost that the first steps of each new bs pay eager latency. See the
-// wait_prepare_events note below for why cross-stream deps are re-added at launch time.
-#ifdef ENABLE_KUNLUN
-  const bool is_multi_token_forward = forwarding_context.GetModelInput()->multi_token_request_num > 0;
-  if (!is_multi_token_forward && xpu_graph_enabled_ && !graph_replay_disabled_) {
-    const int cur_bs = static_cast<int>(forwarding_context.GetModelInput()->batch_size);
-    const bool bs_wanted = std::find(cuda_graph_bs_.begin(), cuda_graph_bs_.end(), cur_bs) != cuda_graph_bs_.end() &&
-                           graph_disabled_bs_.count(cur_bs) == 0;
-
-    if (bs_wanted) {
-      cudaStream_t xpu_stream =
-          static_cast<cudaStream_t>(forwarding_context.GetContext()->device->GetPrimaryComputeStream().Get());
-
-      // 补回 graph 模式下缺失的跨流依赖。
-      //
-      // eager 路径由 CommonAttention::Forward (layer 0) 里的 StreamWaitEvent 保证
-      // 「H2D / rotary / kvcache-offset 这些别的流上的准备工作先于 attention 完成」，
-      // 但那段 wait 在 graph 模式下两头都落空：
-      //   - capture 时被 `!IsGraphCapturing()` 显式跳过（跨流 event 会破坏 capture）；
-      //   - replay 时压根不执行 LayerForward，只有 cudaGraphLaunch。
-      // 而 capture 前的 StreamSynchronize 只同步了 compute stream，且只发生一次。
-      // 结果是每次 replay 都可能在 H2D 落地前就跑 attention（buffer 小、通常侥幸不炸，
-      // 属于换机器/加压才现形的竞态）。这里在 launch 前显式等一次：纯 stream 侧等待，
-      // 不阻塞 host，与 eager 路径语义一致。
-      auto wait_prepare_events = [&forwarding_context]() {
-        auto compute_stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-        auto model_input = forwarding_context.GetModelInput();
-        StreamWaitEvent(compute_stream, model_input->kvcache_offset_event);
-        StreamWaitEvent(compute_stream, model_input->rotary_embedding_event);
-        StreamWaitEvent(compute_stream, model_input->h2d_atb_event);
-      };
-
-      auto exec_it = decode_graph_execs_.find(cur_bs);
-      if (exec_it != decode_graph_execs_.end()) {
-        wait_prepare_events();
-        cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec_it->second), xpu_stream);
-        return Status();
-      }
-
-      int& warmup = warmup_counts_[cur_bs];
-      if (warmup < kXpuGraphWarmupSteps) {
-        warmup++;
-        KLLM_LOG_DEBUG << "[XPU Graph] bs=" << cur_bs << " warmup " << warmup << "/" << kXpuGraphWarmupSteps;
-      } else {
-        KLLM_LOG_INFO << "[XPU Graph] capturing decode graph for bs=" << cur_bs << "...";
-
-        // Sync all streams before capture so no pending ops bleed into the graph.
-        StreamSynchronize(forwarding_context.GetContext()->device->GetPrimaryComputeStream());
-        forwarding_context.SetGraphCapturing(true);
-
-        cudaGraph_t graph = nullptr;
-        // Use ModeRelaxed: only capture ops on compute stream, don't bake in
-        // cross-stream event dependencies. 这些依赖不会进图，因此由上面的
-        // wait_prepare_events() 在每次 launch 前于 stream 上补齐
-        // （注意 PrepareATBKVCache 只 EventRecord、并不 StreamSynchronize）。
-        cudaError_t err = cudaStreamBeginCapture(xpu_stream, cudaStreamCaptureModeRelaxed);
-        if (err != cudaSuccess) {
-          KLLM_LOG_WARNING << "[XPU Graph] cudaStreamBeginCapture failed for bs=" << cur_bs << " ("
-                           << cudaGetErrorString(err) << "), disabling graph permanently.";
-          forwarding_context.SetGraphCapturing(false);
-          graph_replay_disabled_ = true;
-        } else {
-          LayerForward(forwarding_context, run_mode);
-
-          err = cudaStreamEndCapture(xpu_stream, &graph);
-          forwarding_context.SetGraphCapturing(false);
-
-          if (err != cudaSuccess || graph == nullptr) {
-            KLLM_LOG_WARNING << "[XPU Graph] cudaStreamEndCapture failed for bs=" << cur_bs << " ("
-                             << cudaGetErrorString(err) << "), disabling graph permanently.";
-            graph_replay_disabled_ = true;
-          } else {
-            cudaGraphExec_t exec = nullptr;
-            err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            cudaGraphDestroy(graph);
-
-            if (err != cudaSuccess || exec == nullptr) {
-              // 实例化失败是「这张图」的问题（例如图太大/资源不足），不代表 capture 机制坏掉，
-              // 因此只禁用该 batch size；其余 bs 仍可继续捕获，避免一次偶发失败让整个进程
-              // 永久退回 eager。BeginCapture/EndCapture 失败才是流级故障，那两处仍全局禁用。
-              KLLM_LOG_WARNING << "[XPU Graph] cudaGraphInstantiate failed for bs=" << cur_bs << " ("
-                               << cudaGetErrorString(err) << "), disabling graph for this batch size only.";
-              graph_disabled_bs_.insert(cur_bs);
-            } else {
-              decode_graph_execs_[cur_bs] = static_cast<void*>(exec);
-              KLLM_LOG_INFO << "[XPU Graph] captured bs=" << cur_bs << ", total_captured=" << decode_graph_execs_.size()
-                            << "/" << cuda_graph_bs_.size() << ", launching first replay";
-              // capture 期间 LayerForward 的 kernel 只进图未执行，这次 launch 才是本 step 的
-              // 真正计算，同样需要先等准备流。
-              wait_prepare_events();
-              cudaGraphLaunch(exec, xpu_stream);
-              return Status();
-            }
-          }
-        }
-      }
-    }
-  }
-#endif
-  return LayerForward(forwarding_context, run_mode);
+Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
+                            std::vector<ForwardRequest>& forward_reqs, HiddenUnitDeviceBuffer* hidden_unit,
+                            RunMode run_mode, const int64_t* prev_ring_dev) {
+  return Forward(base_weight, forward_reqs, hidden_unit, run_mode, /*model_input_slot=*/0, prev_ring_dev,
+                 /*gpu_input_already_prepared=*/false);
 }
 
 Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
@@ -646,16 +556,30 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
       (!context_->global->IsDistributedWorker() ||
        (run_mode == RunMode::kNextN && context_->global->IsSamplingNode()))) {
     auto& model_input = forwarding_context_->GetModelInput();
-    const int64_t batch_size = static_cast<int64_t>(forward_reqs.size());
-    if (batch_size > 0 && model_input->input_ids.shape[0] > 0) {
+    const int64_t pair_elems = static_cast<int64_t>(model_input->cur_batch_pairs_tensor.shape[0]);
+    const int64_t pair_count = pair_elems / 2;
+    if (model_input->input_ids.shape[0] > 0) {
       StreamWaitEvent(context_->device->GetPrimaryComputeStream(), model_input->input_ids_event);
       auto* xpu_ctx = static_cast<xpytorch::xpu::api::Context*>(
           GetXpuKernelCtxPtr(context_->device.get(), context_->device->GetPrimaryComputeStream()));
       const int64_t ids_len = static_cast<int64_t>(model_input->input_ids.shape[0]);
       XpuReplaceLastToken(xpu_ctx, model_input->input_ids.template GetPtr<int32_t>(false),
                           model_input->cur_batch_pairs_tensor.template GetPtr<int64_t>(false), prev_ring_dev,
-                          batch_size, ids_len);
+                          pair_count, ids_len);
     }
+  }
+#endif
+
+#ifdef ENABLE_KUNLUN
+  // Decode XPU graph (embed+layers+lm_head on TP=1). Prefill / profile / CPU-embed stay eager.
+  if (!runtime_config_.is_profile_mode && xpu_graph_enabled_ && !graph_replay_disabled_ &&
+      !prefix_caching_enabled_ &&
+      forwarding_context_->GetModelInput()->multi_token_request_num == 0 &&
+      !runtime_config_.embed_tokens_use_cpu) {
+    STATUS_CHECK_RETURN(DecodeForwardWithGraph(base_weight, forward_reqs, run_mode));
+    time_t end_time_ms = ProfileTimer::GetCurrentTimeInMs();
+    KLLM_LOG_DEBUG << "CommonModel Forward, time cost=" << end_time_ms - start_time_ms << "ms";
+    return Status();
   }
 #endif
 
@@ -665,11 +589,11 @@ Status CommonModel::Forward(std::shared_ptr<ksana_llm::BaseWeight>& base_weight,
 
   forwarding_context_->SetIsForwardingLayers(true);
   if (!runtime_config_.is_profile_mode) {
-    LayerForwardWithGraph(*forwarding_context_, run_mode);
+    LayerForward(*forwarding_context_, run_mode);
   } else {
     // Used for layer forwarding performance profile
     for (size_t idx = 0; idx < g_profile_layer_forwarding_round; idx++) {
-      LayerForwardWithGraph(*forwarding_context_, run_mode);
+      LayerForward(*forwarding_context_, run_mode);
     }
   }
   forwarding_context_->SetIsForwardingLayers(false);
@@ -886,7 +810,7 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
 
   // NOTE(karlluo): multiple event in nccl will cause preformance regression
   // nccl multiple event just enable when context.IsRunContextDecodeAndDecodeSerially() == false
-  if (!context_->global->IsRunContextDecodeAndDecodeSerially()) {
+  if (!context_->global->IsRunContextDecodeAndDecodeSerially() && !forwarding_context.IsGraphCapturing()) {
     EventRecord(forwarding_context.GetModelOutput()->compute_ready_event, context_->device->GetPrimaryComputeStream());
     StreamWaitEvent(context_->device->GetCommStream(), forwarding_context.GetModelOutput()->compute_ready_event);
   }
@@ -912,7 +836,9 @@ Status CommonModel::LmHead(ForwardingContext& forwarding_context, std::shared_pt
       typed_cast_layer->Forward(&hidden_buffer_tensors_0[0], fs.shape[0], fs.shape[1], fs.shape[2], &logits_buffer[0]));
 
 #ifndef ENABLE_CUDA
-  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  if (!forwarding_context.IsGraphCapturing()) {
+    StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  }
 #endif
   input_refit_layer_->Clear();
   return Status();

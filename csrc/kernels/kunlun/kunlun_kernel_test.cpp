@@ -134,6 +134,72 @@ TEST_F(KunlunKernelWrapperTest, AddTest) {
   XPU_CHECK(xpu_free(dev_c));
 }
 
+TEST_F(KunlunKernelWrapperTest, AddOneI32Test) {
+  constexpr int64_t n = 32;  // decode batch-sized
+  std::vector<int32_t> host_in(n), host_out(n);
+  for (int i = 0; i < n; ++i) {
+    host_in[i] = 100 + i;
+  }
+  int32_t* dev = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev), n * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev, host_in.data(), n * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, launch_add_one_i32_kernel(dev, static_cast<int>(n), stream));
+  XPU_CHECK(xpu_wait(stream));
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev, n * sizeof(int32_t), XPU_DEVICE_TO_HOST));
+  for (int i = 0; i < n; ++i) {
+    EXPECT_EQ(host_out[i], host_in[i] + 1) << "i=" << i;
+  }
+  XPU_CHECK(xpu_free(dev));
+}
+
+TEST_F(KunlunKernelWrapperTest, AddOneI64Test) {
+  constexpr int64_t n = 40 * 8;  // layers * batch, typical slot_mapping
+  std::vector<int64_t> host_in(n), host_out(n);
+  for (int64_t i = 0; i < n; ++i) {
+    host_in[i] = 1000 + i * 3;
+  }
+  int64_t* dev = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev), n * sizeof(int64_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev, host_in.data(), n * sizeof(int64_t), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, launch_add_one_i64_kernel(dev, static_cast<int>(n), stream));
+  XPU_CHECK(xpu_wait(stream));
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev, n * sizeof(int64_t), XPU_DEVICE_TO_HOST));
+  for (int64_t i = 0; i < n; ++i) {
+    EXPECT_EQ(host_out[i], host_in[i] + 1) << "i=" << i;
+  }
+  XPU_CHECK(xpu_free(dev));
+}
+
+TEST_F(KunlunKernelWrapperTest, AddOneEmptyIsNoop) {
+  EXPECT_EQ(0, launch_add_one_i32_kernel(nullptr, 0, stream));
+  EXPECT_EQ(0, launch_add_one_i64_kernel(nullptr, 0, stream));
+}
+
+TEST_F(KunlunKernelWrapperTest, AddOneWrapperNullOrEmptyIsNoop) {
+  EXPECT_EQ(0, XpuAddOneI32(stream, nullptr, 0));
+  EXPECT_EQ(0, XpuAddOneI32(stream, nullptr, 4));
+  EXPECT_EQ(0, XpuAddOneI64(stream, nullptr, 0));
+  EXPECT_EQ(0, XpuAddOneI64(stream, nullptr, 4));
+}
+
+TEST_F(KunlunKernelWrapperTest, AddOneI32WrapperIncrements) {
+  constexpr int64_t n = 8;
+  std::vector<int32_t> host_in(n), host_out(n);
+  for (int i = 0; i < n; ++i) {
+    host_in[i] = i;
+  }
+  int32_t* dev = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev), n * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev, host_in.data(), n * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  ASSERT_EQ(0, XpuAddOneI32(stream, dev, n));
+  XPU_CHECK(xpu_wait(stream));
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev, n * sizeof(int32_t), XPU_DEVICE_TO_HOST));
+  for (int i = 0; i < n; ++i) {
+    EXPECT_EQ(host_out[i], host_in[i] + 1) << "i=" << i;
+  }
+  XPU_CHECK(xpu_free(dev));
+}
+
 TEST_F(KunlunKernelWrapperTest, SiluTest) {
   constexpr int64_t n = 512;
   std::mt19937 rng(42);
@@ -1537,15 +1603,15 @@ TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenMissTest) {
   std::vector<int32_t> host_out(input_ids_len);
   XPU_CHECK(xpu_memcpy(host_out.data(), dev_input_ids, input_ids_len * sizeof(int32_t), XPU_DEVICE_TO_HOST));
 
-  EXPECT_EQ(host_out[3], kPlaceholder);  // stays -1
+  EXPECT_EQ(host_out[3], 0);  // miss: clamp placeholder so embedding is in-vocab
 
   XPU_CHECK(xpu_free(dev_input_ids));
   XPU_CHECK(xpu_free(dev_cur_pairs));
   XPU_CHECK(xpu_free(dev_prev_ring));
 }
 
-// Cold start: prev_ring[0] == 0 (nothing written yet) -> the scan is vacuous,
-// input_ids stays unchanged at its -1 placeholder. This is the first-step case.
+// Cold start: prev_ring[0] == 0 (nothing written yet) -> the scan is vacuous.
+// Placeholder is clamped to 0 so EmbLookup cannot OOB.
 TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenColdStartTest) {
   constexpr int64_t bs = 1, input_ids_len = 4, ring_cap = 4;
   constexpr int64_t kReqId = 42, kLastOff = 3;
@@ -1570,7 +1636,7 @@ TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenColdStartTest) {
   std::vector<int32_t> host_out(input_ids_len);
   XPU_CHECK(xpu_memcpy(host_out.data(), dev_input_ids, input_ids_len * sizeof(int32_t), XPU_DEVICE_TO_HOST));
 
-  EXPECT_EQ(host_out[3], kPlaceholder);  // unchanged
+  EXPECT_EQ(host_out[3], 0);  // cold start: clamp -1 so embedding stays in-vocab
 
   XPU_CHECK(xpu_free(dev_input_ids));
   XPU_CHECK(xpu_free(dev_cur_pairs));
@@ -1727,6 +1793,73 @@ TEST_F(KunlunKernelWrapperTest, WriteRingThenReplaceLastTokenRoundTripTest) {
   XPU_CHECK(xpu_free(dev_sampled));
   XPU_CHECK(xpu_free(dev_input_ids));
   XPU_CHECK(xpu_free(dev_cur_pairs_n1));
+}
+
+// Unpaired leftover -1 (not in cur_batch_pairs) must still clamp to 0 so graph
+// embed cannot OOB (XPU -714 on FastPath 220-load). Slot 1 is a leftover
+// placeholder, not an artificial non-placeholder negative id.
+TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenClampsUnpairedNegativeId) {
+  constexpr int64_t bs = 1, input_ids_len = 3, ring_cap = 4;
+  constexpr int64_t kReqId = 7, kLastOff = 0, kTok = 11;
+
+  std::vector<int32_t> host_input_ids = {kPlaceholder, kPlaceholder, 42};
+  std::vector<int64_t> host_cur_pairs = {kReqId, kLastOff};
+  std::vector<int64_t> host_prev_ring(1 + 2 * ring_cap, 0);
+  host_prev_ring[0] = 1;
+  host_prev_ring[1] = kReqId;
+  host_prev_ring[2] = kTok;
+
+  int32_t* dev_input_ids;
+  int64_t *dev_cur_pairs, *dev_prev_ring;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_input_ids), input_ids_len * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_cur_pairs), 2 * bs * sizeof(int64_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_prev_ring), (1 + 2 * ring_cap) * sizeof(int64_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_input_ids, host_input_ids.data(), input_ids_len * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_cur_pairs, host_cur_pairs.data(), 2 * bs * sizeof(int64_t), XPU_HOST_TO_DEVICE));
+  XPU_CHECK(xpu_memcpy(dev_prev_ring, host_prev_ring.data(), (1 + 2 * ring_cap) * sizeof(int64_t), XPU_HOST_TO_DEVICE));
+
+  {
+    XpuTimer timer("XpuReplaceLastToken(clamp-unpaired)", stream);
+    ASSERT_EQ(0, XpuReplaceLastToken(xpuctx, dev_input_ids, dev_cur_pairs, dev_prev_ring, bs, input_ids_len));
+  }
+  std::vector<int32_t> host_out(input_ids_len);
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_input_ids, input_ids_len * sizeof(int32_t), XPU_DEVICE_TO_HOST));
+  EXPECT_EQ(host_out[0], static_cast<int32_t>(kTok));
+  EXPECT_EQ(host_out[1], 0) << "unpaired leftover -1 must clamp to 0";
+  EXPECT_EQ(host_out[2], 42);
+
+  XPU_CHECK(xpu_free(dev_input_ids));
+  XPU_CHECK(xpu_free(dev_cur_pairs));
+  XPU_CHECK(xpu_free(dev_prev_ring));
+}
+
+TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenNullOrEmptyIsNoop) {
+  EXPECT_EQ(0, XpuReplaceLastToken(xpuctx, nullptr, nullptr, nullptr, /*bs=*/1, /*len=*/0));
+  EXPECT_EQ(0, XpuReplaceLastToken(xpuctx, nullptr, nullptr, nullptr, /*bs=*/1, /*len=*/3));
+}
+
+// batch_size==0 still launches so leftover -1 in [0, input_ids_len) is clamped.
+TEST_F(KunlunKernelWrapperTest, ReplaceLastTokenZeroBatchStillClamps) {
+  constexpr int64_t input_ids_len = 2;
+  std::vector<int32_t> host_input_ids = {kPlaceholder, 42};
+  int32_t* dev_input_ids = nullptr;
+  int64_t* dev_cur_pairs = nullptr;
+  int64_t* dev_prev_ring = nullptr;
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_input_ids), input_ids_len * sizeof(int32_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_cur_pairs), 2 * sizeof(int64_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dev_prev_ring), 9 * sizeof(int64_t), XPU_MEM_MAIN));
+  XPU_CHECK(xpu_memcpy(dev_input_ids, host_input_ids.data(), input_ids_len * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+  {
+    XpuTimer timer("XpuReplaceLastToken(bs=0 clamp)", stream);
+    ASSERT_EQ(0, XpuReplaceLastToken(xpuctx, dev_input_ids, dev_cur_pairs, dev_prev_ring, /*bs=*/0, input_ids_len));
+  }
+  std::vector<int32_t> host_out(input_ids_len);
+  XPU_CHECK(xpu_memcpy(host_out.data(), dev_input_ids, input_ids_len * sizeof(int32_t), XPU_DEVICE_TO_HOST));
+  EXPECT_EQ(host_out[0], 0);
+  EXPECT_EQ(host_out[1], 42);
+  XPU_CHECK(xpu_free(dev_input_ids));
+  XPU_CHECK(xpu_free(dev_cur_pairs));
+  XPU_CHECK(xpu_free(dev_prev_ring));
 }
 
 #endif  // ENABLE_KUNLUN

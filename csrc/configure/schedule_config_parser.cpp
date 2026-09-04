@@ -173,38 +173,12 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Mod
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_fast_xbfp16_attn", false);
   runtime_config_.enable_cuda_graph =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.enable_cuda_graph", false);
+  ParseKunlunFastBfp16Fc(yaml_reader);
   YAML::Node cuda_graph_bs_node = yaml_reader.GetSequence(yaml_reader.GetRootNode(), "setting.global.cuda_graph_bs");
   if (cuda_graph_bs_node.IsSequence()) {
     for (const auto &item : cuda_graph_bs_node) {
       runtime_config_.cuda_graph_bs.push_back(item.as<int>());
     }
-  }
-  if (runtime_config_.enable_cuda_graph) {
-    // Consumers are the Kunlun XMLIR / XRE runtime libraries loaded beneath us
-    // (libxmlir, libxpurt) — not KsanaLLM code. They are read once when the XPU
-    // runtime initializes, so they must be injected here at config-parse time,
-    // before the first XPU call, rather than at the capture site in common_model.cpp.
-    //   XMLIR_FORCE_USE_XPU_GRAPH   — turns on XMLIR's graph capture/replay backend.
-    //   XMLIR_DIST_SINGLETON_STREAM — pins collectives to a single stream so capture
-    //                                 sees a stable stream topology.
-    //   DIST_MULTI_STREAM           — permits compute/communication overlap.
-    //   XPU_USE_DEFAULT_CTX         — keeps one XPU context so graphs captured for one
-    //                                 layer stay replayable across the others.
-    // overwrite=0 is deliberate: an operator-provided value (e.g. a CI job pinning
-    // XMLIR_FORCE_USE_XPU_GRAPH=0) takes precedence over this default. The check below
-    // surfaces that mismatch instead of letting it fail silently.
-    setenv("XMLIR_FORCE_USE_XPU_GRAPH", "1", 0);
-    setenv("XMLIR_DIST_SINGLETON_STREAM", "true", 0);
-    setenv("DIST_MULTI_STREAM", "true", 0);
-    setenv("XPU_USE_DEFAULT_CTX", "1", 0);
-    const char *graph_env = std::getenv("XMLIR_FORCE_USE_XPU_GRAPH");
-    if (graph_env != nullptr && std::string(graph_env) != "1") {
-      KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph=true but XMLIR_FORCE_USE_XPU_GRAPH=" << graph_env
-                       << " is preset in the environment; the XMLIR backend will NOT use XPU Graph. "
-                          "Unset it to let KsanaLLM enable graph capture.";
-    }
-    KLLM_LOG_INFO << "[XPU Graph] injected xputx env: XMLIR_FORCE_USE_XPU_GRAPH=1, "
-                     "XMLIR_DIST_SINGLETON_STREAM=true, DIST_MULTI_STREAM=true, XPU_USE_DEFAULT_CTX=1";
   }
   if (runtime_config_.parallel_basic_config.tensor_parallel_size == 0) {
     int device_size = -1;
@@ -212,38 +186,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Mod
     runtime_config_.parallel_basic_config.tensor_parallel_size = static_cast<size_t>(device_size);
   }
 
-  // Load EPLB-related environment variable configurations.
-  const char *enable_dump_eplb = std::getenv("ENABLE_DUMP_EPLB");
-  if (enable_dump_eplb) {
-    std::string enable_dump_str(enable_dump_eplb);
-    std::transform(enable_dump_str.begin(), enable_dump_str.end(), enable_dump_str.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    runtime_config_.enable_dump_eplb_data = (enable_dump_str == "true" || enable_dump_str == "1");
-  }
-
-  const char *dump_eplb_path = std::getenv("DUMP_EPLB_PATH");
-  if (dump_eplb_path) {
-    runtime_config_.dump_eplb_path = std::string(dump_eplb_path);
-  } else {
-    // Set default path: ~/.cache/KsanaLLM/EPLB/
-    const char *home_dir = std::getenv("HOME");
-    if (home_dir) {
-      runtime_config_.dump_eplb_path = std::string(home_dir) + "/.cache/KsanaLLM/EPLB/";
-    } else {
-      runtime_config_.dump_eplb_path = ".cache/KsanaLLM/EPLB/";
-    }
-  }
-
-  const char *eplb_config_path = std::getenv("EPLB_CONFIG_PATH");
-  if (eplb_config_path) {
-    runtime_config_.enable_load_eplb_config = true;
-    runtime_config_.eplb_config_path = std::string(eplb_config_path);
-  }
-
-  KLLM_LOG_INFO << "EPLB Configuration - enable_dump_eplb_data: " << runtime_config_.enable_dump_eplb_data
-                << ", dump_eplb_path: " << runtime_config_.dump_eplb_path
-                << ", enable_load_eplb_config: " << runtime_config_.enable_load_eplb_config
-                << ", eplb_config_path: " << runtime_config_.eplb_config_path;
+  ParseEplbEnvConfig();
 
   // Parsing w4afp8_moe_backend from env
   const char *w4afp8_moe_backend = std::getenv("W4AFP8_MOE_BACKEND");
@@ -561,6 +504,12 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
       yaml_reader.GetRootNode(), "setting.cache_manager.enable_non_contiguous_swa_mode", false);
   cache_manager_config_.enable_batch_shared = yaml_reader.GetScalar<bool>(
       yaml_reader.GetRootNode(), "setting.batch_scheduler.enable_intra_batch_prefix_cache", false);
+  cache_manager_config_.kunlun_dummy_block_num = yaml_reader.GetScalar<size_t>(
+      yaml_reader.GetRootNode(), "setting.cache_manager.kunlun_dummy_block_num", 1);
+  if (cache_manager_config_.kunlun_dummy_block_num == 0) {
+    cache_manager_config_.kunlun_dummy_block_num = 1;
+    KLLM_LOG_WARNING << "kunlun_dummy_block_num==0 非法（空列 pad ATB page 0），强制为 1";
+  }
   // Platform/model-specific overrides: disable unsupported features before the generic dependency check below.
 #ifdef ENABLE_ACL
   if (cache_manager_config_.enable_prefix_caching) {
@@ -805,6 +754,18 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   if (!global_cache_connector_config_.service_endpoint.empty()) {
     KLLM_LOG_INFO << "Global cache connector config parsed: " << global_cache_connector_config_.ToString();
   }
+
+  // Graph capture needs a decode-only table. Prefix / split-fuse rewrite it, so
+  // disable graph here (before return: tests and Environment call this first).
+  if (runtime_config_.enable_cuda_graph &&
+      (cache_manager_config_.enable_prefix_caching || batch_scheduler_config_.split_fuse_token_num > 0)) {
+    KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph conflicts with prefix cache / "
+                        "split-fuse; disabling graph.";
+    runtime_config_.enable_cuda_graph = false;
+    runtime_config_.cuda_graph_bs.clear();
+  }
+  InjectXpuGraphRuntimeEnv();
+
   return Status();
 }
 
@@ -1317,6 +1278,14 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
       cache_manager_config_.enable_prefix_caching || batch_scheduler_config_.split_fuse_token_num > 0;
   runtime_config_.enable_flexible_caching = cache_manager_config_.min_flexible_cache_num > 0;
 
+  // Prefix is finalized here (includes split-fuse). Same mutex as ParseScheduleConfig.
+  if (runtime_config_.enable_cuda_graph && runtime_config_.enable_prefix_caching) {
+    KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph conflicts with prefix cache / "
+                        "split-fuse; disabling graph.";
+    runtime_config_.enable_cuda_graph = false;
+    runtime_config_.cuda_graph_bs.clear();
+  }
+
   // Propagate SWA sliding_window_size from DeepSeek v4 model config.
   if (model_config.use_dsv4_attn) {
     cache_manager_config_.sliding_window_size = model_config.dsv4_attn_config.sliding_window;
@@ -1628,6 +1597,80 @@ void ScheduleConfigParser::InitializeExpertParallelConfig() {
                 << ", expert_node_rank:" << expert_parallel_config.expert_node_rank
                 << ", use_tcp: " << expert_parallel_config.use_tcp;
   SetExpertParallelConfig(expert_parallel_config);
+}
+
+void ScheduleConfigParser::ParseEplbEnvConfig() {
+  // Load EPLB-related environment variable configurations.
+  const char *enable_dump_eplb = std::getenv("ENABLE_DUMP_EPLB");
+  if (enable_dump_eplb) {
+    std::string enable_dump_str(enable_dump_eplb);
+    std::transform(enable_dump_str.begin(), enable_dump_str.end(), enable_dump_str.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    runtime_config_.enable_dump_eplb_data = (enable_dump_str == "true" || enable_dump_str == "1");
+  }
+
+  const char *dump_eplb_path = std::getenv("DUMP_EPLB_PATH");
+  if (dump_eplb_path) {
+    runtime_config_.dump_eplb_path = std::string(dump_eplb_path);
+  } else {
+    // Set default path: ~/.cache/KsanaLLM/EPLB/
+    const char *home_dir = std::getenv("HOME");
+    if (home_dir) {
+      runtime_config_.dump_eplb_path = std::string(home_dir) + "/.cache/KsanaLLM/EPLB/";
+    } else {
+      runtime_config_.dump_eplb_path = ".cache/KsanaLLM/EPLB/";
+    }
+  }
+
+  const char *eplb_config_path = std::getenv("EPLB_CONFIG_PATH");
+  if (eplb_config_path) {
+    runtime_config_.enable_load_eplb_config = true;
+    runtime_config_.eplb_config_path = std::string(eplb_config_path);
+  }
+
+  KLLM_LOG_INFO << "EPLB Configuration - enable_dump_eplb_data: " << runtime_config_.enable_dump_eplb_data
+                << ", dump_eplb_path: " << runtime_config_.dump_eplb_path
+                << ", enable_load_eplb_config: " << runtime_config_.enable_load_eplb_config
+                << ", eplb_config_path: " << runtime_config_.eplb_config_path;
+}
+
+void ScheduleConfigParser::ParseKunlunFastBfp16Fc(YamlReader &yaml_reader) {
+#ifdef ENABLE_KUNLUN
+  runtime_config_.use_fast_bfp16_fc =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.use_fast_bfp16_fc", true);
+  // overwrite=1 so yaml is the source of truth (including explicit false).
+  setenv("USE_FAST_BFP16_FC", runtime_config_.use_fast_bfp16_fc ? "1" : "0", 1);
+  setenv("KSANA_USE_FAST_BFP16_FC", runtime_config_.use_fast_bfp16_fc ? "1" : "0", 1);
+  // EnvFlagOn only treats 1/true/yes as on. Still unset on false so leftover "0" is not "present".
+  if (runtime_config_.use_fast_bfp16_fc) {
+    setenv("XSGL_INTERTYPE_BFP16", "1", 1);
+  } else {
+    unsetenv("XSGL_INTERTYPE_BFP16");
+  }
+  KLLM_LOG_INFO << "[Kunlun] use_fast_bfp16_fc=" << (runtime_config_.use_fast_bfp16_fc ? "true" : "false");
+#else
+  runtime_config_.use_fast_bfp16_fc =
+      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.global.use_fast_bfp16_fc", false);
+#endif
+}
+
+void ScheduleConfigParser::InjectXpuGraphRuntimeEnv() {
+  if (!runtime_config_.enable_cuda_graph) {
+    return;
+  }
+  // XMLIR/XRE read these once at XPU init. overwrite=0 so a preset env wins.
+  setenv("XMLIR_FORCE_USE_XPU_GRAPH", "1", 0);
+  setenv("XMLIR_DIST_SINGLETON_STREAM", "true", 0);
+  setenv("DIST_MULTI_STREAM", "true", 0);
+  setenv("XPU_USE_DEFAULT_CTX", "1", 0);
+  const char *graph_env = std::getenv("XMLIR_FORCE_USE_XPU_GRAPH");
+  if (graph_env != nullptr && std::string(graph_env) != "1") {
+    KLLM_LOG_WARNING << "[XPU Graph] enable_cuda_graph=true but XMLIR_FORCE_USE_XPU_GRAPH=" << graph_env
+                     << " is preset in the environment; the XMLIR backend will NOT use XPU Graph. "
+                        "Unset it to let KsanaLLM enable graph capture.";
+  }
+  KLLM_LOG_INFO << "[XPU Graph] injected xputx env: XMLIR_FORCE_USE_XPU_GRAPH=1, "
+                   "XMLIR_DIST_SINGLETON_STREAM=true, DIST_MULTI_STREAM=true, XPU_USE_DEFAULT_CTX=1";
 }
 
 void ScheduleConfigParser::InitIpcConfig(YamlReader &yaml_reader) {

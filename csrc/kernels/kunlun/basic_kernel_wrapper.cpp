@@ -4,15 +4,20 @@
 
 #include "kernels/kunlun/basic_kernel_wrapper.h"
 
-#include <infer_ops.h>         // infer_ops::swiglu, infer_ops::add_rms_layer_norm
+#include <infer_ops.h>         // infer_ops::swiglu, infer_ops::add_rms_layer_norm, init_te_per_token
 #include <xblas_legacy_api.h>  // xblas::fc_fusion (bf16 GEMM)
+#include <xpu/refactor/util/xtdk_xbf16.h>
 #include <xpu/xdnn.h>
+
+#include <array>
+#include <cstdlib>
 
 // xpytorch::xpu::api host APIs (libxdnn_pytorch.so) — same path XSGLANG /
 // torch_xmlir backend uses for torch.Tensor.scatter_ / scatter_nd. The mirror
 // xdnn (= baidu::xpu::api) versions in libxpuapi.so hang on this build, so for
 // scatter / scatter_nd we go through these wrappers instead. Same signatures.
 #include "runtime/xpu_context.h"
+#include "utils/utils.h"
 #include "xpu/refactor/xpukernel_math.h"
 // xdnn_pytorch Tensor-based bridge APIs (libxdnn_pytorch.so). Used for ops whose
 // XSGLANG-aligned device kernel is only reachable through this layer — e.g.
@@ -309,6 +314,59 @@ template int XpuFcFusion<bfloat16, bfloat16, bfloat16>(xdnn::Context*, const bfl
                                                        const float*, float*);
 template int XpuFcFusion<float, float, float>(xdnn::Context*, const float*, const float*, float*, int64_t, int64_t,
                                               int64_t, bool, bool, const float*, const float*, float*);
+
+int XpuInitTeWeight(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, float* abs_max_ws,
+                    int64_t abs_max_len, int64_t len) {
+  if (ctx == nullptr || x == nullptr || y_xbf16 == nullptr || scale == nullptr || abs_max_ws == nullptr || len <= 0) {
+    return -1;
+  }
+  if (abs_max_len < ctx->ncluster()) {
+    return -1;
+  }
+  int ret = xdnn::findmax<xdnn_bf16>(ctx, xcast(x), abs_max_ws, len);
+  if (ret != 0) {
+    return ret;
+  }
+  return xdnn::init_te(ctx, xcast(x), abs_max_ws, reinterpret_cast<xbfloat16*>(y_xbf16), scale, len);
+}
+
+int XpuInitTePerToken(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, int64_t m,
+                      int64_t k) {
+  if (ctx == nullptr || x == nullptr || y_xbf16 == nullptr || scale == nullptr || m <= 0 || k <= 0) {
+    return -1;
+  }
+  static const bool use_xdnn = std::getenv("XSGL_XDNN_CASTTE") != nullptr;
+  return infer_ops::init_te_per_token(ctx, xcast(x), reinterpret_cast<xbfloat16*>(y_xbf16), scale, nullptr, m, k,
+                                      use_xdnn);
+}
+
+int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
+                     const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k) {
+  if (ctx == nullptr || a_xbf16 == nullptr || b_xbf16 == nullptr || b_scale == nullptr || y == nullptr || m <= 0 ||
+      n <= 0 || k <= 0) {
+    return -1;
+  }
+  xdnn::ctx_guard guard(ctx);
+  const auto* a_ptr = reinterpret_cast<const xbfloat16*>(a_xbf16);
+  const auto* b_ptr = reinterpret_cast<const xbfloat16*>(b_xbf16);
+  auto* y_ptr = xcast_m(y);
+
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> a{
+      a_ptr, nullptr, {m, k}, {k, 1}, a_scale, {1, k}, {m, 1}, {1, 1}};
+  const xblas::NdScaleTensor<2, const xbfloat16, const float> b{
+      b_ptr, nullptr, {n, k}, {k, 1}, b_scale, {n, k}, {1, 1}, {1, 1}};
+  const xblas::FcFusionTensor<const xdnn_bf16> c{y_ptr, nullptr, m, n, n, false};
+  xblas::FcFusionTensor<xdnn_bf16> d{y_ptr, nullptr, m, n, n, false};
+  const xblas::FcFusionEpilogueV3<float> epilogue{xdnn::Activation_t::LINEAR, nullptr, nullptr, nullptr};
+
+  static const bool inter_bf16 = ksana_llm::IsEnvEnabled("XSGL_INTERTYPE_BFP16");
+  if (inter_bf16) {
+    const xblas::FcFusionDescV2<xbfloat16, float, xdnn_bf16> desc{false, true, 1.0f, 0.0f, nullptr};
+    return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+  }
+  const xblas::FcFusionDescV2<xbfloat16, float, float> desc{false, true, 1.0f, 0.0f, nullptr};
+  return xblas::fc_fusion(ctx, a, b, c, d, desc, epilogue);
+}
 
 // ── Norm ops ──────────────────────────────────────────────────────────────────
 
@@ -829,11 +887,27 @@ template int XpuScatter<int64_t, int64_t>(xpukernel::Context*, const int64_t*, c
 // cross-core synchronization to reason about.
 int XpuReplaceLastToken(xpukernel::Context* ctx, int32_t* input_ids, const int64_t* cur_pairs, const int64_t* prev_ring,
                         int64_t batch_size, int64_t input_ids_len) {
-  if (batch_size <= 0) {
-    return 0;  // nothing to do; mirrors LaunchReplaceLastTokenKernel's early-out
+  if (input_ids_len <= 0 || input_ids == nullptr) {
+    return 0;
   }
+  // batch_size==0 still launches: the kernel clamps leftover negative ids in
+  // [0, input_ids_len) so graph embed cannot OOB on an unpaired -1.
   return launch_replace_last_token_kernel(input_ids, cur_pairs, prev_ring, batch_size, input_ids_len,
                                           ctx->get_stream());
+}
+
+int XpuAddOneI32(void* stream, int32_t* x, int64_t n) {
+  if (n <= 0 || x == nullptr) {
+    return 0;
+  }
+  return launch_add_one_i32_kernel(x, static_cast<int>(n), stream);
+}
+
+int XpuAddOneI64(void* stream, int64_t* x, int64_t n) {
+  if (n <= 0 || x == nullptr) {
+    return 0;
+  }
+  return launch_add_one_i64_kernel(x, static_cast<int>(n), stream);
 }
 
 int XpuWriteRing(xpukernel::Context* ctx, int64_t* ring, const int64_t* prev_ring, const int64_t* cur_pairs,

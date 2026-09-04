@@ -156,6 +156,20 @@ template <typename TX, typename TW, typename TY>
 int XpuFcFusion(xdnn::Context* ctx, const TX* x, const TW* w, TY* y, int64_t m, int64_t n, int64_t k, bool x_trans,
                 bool w_trans, const float* x_maxptr, const float* w_maxptr, float* y_maxptr);
 
+// xsglang USE_FAST_BFP16_FC: IEEE bf16 weight -> xbfloat16 + per-tensor scale (once).
+// abs_max_ws must hold at least ctx->ncluster() floats on device. y_xbf16 may alias x.
+int XpuInitTeWeight(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, float* abs_max_ws,
+                    int64_t abs_max_len, int64_t len);
+
+// Per-token activation cast: IEEE bf16 [m,k] -> xbfloat16 [m,k] + scale [m].
+int XpuInitTePerToken(xdnn::Context* ctx, const ksana_llm::bfloat16* x, void* y_xbf16, float* scale, int64_t m,
+                      int64_t k);
+
+// xblas::fc_fusion on NdScaleTensor<xbfloat16> (xsglang klx_initte_per_token_gemm_kernel).
+// a is [m,k] xbf16, b is [n,k] xbf16, y is IEEE bf16 [m,n].
+int XpuFcFusionXbf16(xdnn::Context* ctx, const void* a_xbf16, const float* a_scale, const void* b_xbf16,
+                     const float* b_scale, ksana_llm::bfloat16* y, int64_t m, int64_t n, int64_t k);
+
 // ── Utility ops (XSGLANG-aligned) ─────────────────────────────────────────────
 
 // arange: fill y with increasing sequence y[i] = begin + i * step
@@ -329,6 +343,10 @@ int XpuWriteRing(xpytorch::xpu::api::Context* ctx, int64_t* ring, const int64_t*
                  const uint32_t* sampled_tokens, const int64_t* evict_ids, int64_t evict_count, int64_t batch_size,
                  int64_t ring_capacity);
 
+// In-place x[i] += 1. seq_len/slot: PrepareATBKVCache (not in graph). rotary: H2D before launch.
+int XpuAddOneI32(void* stream, int32_t* x, int64_t n);
+int XpuAddOneI64(void* stream, int64_t* x, int64_t n);
+
 // masked_fill: y[i] = (mask[i] != 0) ? value : x[i]
 template <typename T>
 int XpuMaskedFill(xpytorch::xpu::api::Context* ctx, const T* x, const bool* mask, T* y, float value, int64_t len);
@@ -365,3 +383,5 @@ extern "C" int launch_replace_last_token_kernel(int32_t* input_ids, const int64_
 extern "C" int launch_write_ring_kernel(int64_t* ring, const int64_t* prev_ring, const int64_t* cur_pairs,
                                         const uint32_t* sampled_tokens, const int64_t* evict_ids, int64_t evict_count,
                                         int64_t batch_size, int64_t ring_capacity, void* stream);
+extern "C" int launch_add_one_i32_kernel(int32_t* x, int n, void* stream);
+extern "C" int launch_add_one_i64_kernel(int64_t* x, int n, void* stream);

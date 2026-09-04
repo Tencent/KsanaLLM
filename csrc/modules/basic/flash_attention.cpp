@@ -172,6 +172,7 @@ Status FlashAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0, std
   params.batch_size = static_cast<int>(fs.shape[7]);
   params.max_tokens = static_cast<int>(fs.shape[8]);
   params.layer_block_num = static_cast<int>(fs.shape[2]);
+  params.single_token_request_num = static_cast<int>(fs.shape[9]);
   params.atb_attention_attr = &model_input->atb_attention_attr;
   params.query_layernorm_weight = &query_layernorm_weight;
   params.key_layernorm_weight = &key_layernorm_weight;

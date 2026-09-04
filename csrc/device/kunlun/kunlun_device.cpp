@@ -4,6 +4,7 @@
 
 #include "device/kunlun/kunlun_device.h"
 
+#include <cuda_runtime.h>
 #include <xpu/xpuml.h>
 
 #include <algorithm>
@@ -16,6 +17,12 @@
 namespace ksana_llm {
 
 namespace {
+
+inline void CheckCudaCompatError(cudaError_t result, const char* operation) {
+  if (result != cudaSuccess) {
+    throw std::runtime_error(std::string(operation) + " failed: " + cudaGetErrorString(result));
+  }
+}
 
 // Slice `count` bytes into kMaxDmaChunkSize-sized pieces and invoke
 // `copy_chunk(dst_i, src_i, chunk_i)` for each — shared by the sync/async
@@ -266,19 +273,17 @@ void FreeAsyncT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, StreamT<DEVICE_TYPE_KUNLUN> s
 
 template <>
 void MemsetAsyncT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, int value, size_t count, StreamT<DEVICE_TYPE_KUNLUN> stream) {
-  if (count == 0) return;
-  throw std::runtime_error("MemsetAsyncT is not supported on Kunlun XPU.");
-  (void)dev_ptr;
-  (void)value;
-  (void)stream;
+  if (count > 0) {
+    CheckCudaCompatError(cudaMemsetAsync(dev_ptr, value, count, static_cast<cudaStream_t>(stream.Get())),
+                         "cudaMemsetAsync");
+  }
 }
 
 template <>
 void MemsetT<DEVICE_TYPE_KUNLUN>(void* dev_ptr, int value, size_t count) {
-  if (count == 0) return;
-  throw std::runtime_error("MemsetT is not supported on Kunlun XPU.");
-  (void)dev_ptr;
-  (void)value;
+  if (count > 0) {
+    CheckCudaCompatError(cudaMemset(dev_ptr, value, count), "cudaMemset");
+  }
 }
 
 template <>

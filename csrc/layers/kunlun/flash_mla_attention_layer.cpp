@@ -253,6 +253,41 @@ Status FlashMlaAttentionLayer::ForwardT(const FlashMlaAttentionInputs& inputs, T
   // ── Step 2: KV cache write (latent_cache roped → paged cache) ──────────
   uint64_t slot_mapping_dim_1 = atb_attention_attr.GetPtr<uint64_t>()[0];
   int32_t* slot_mapping = layers_slot_mapping.GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1;
+  // ── MLA paged cache 指针体系（写入 vs 读取路径的等价性说明）──────────────
+  //
+  // 物理内存布局（由 schedule_config_parser 计算 / model_input 构造）：
+  //   k_cache_base_ptr 指向 [device_block_num, layer_num_on_node, block_token_num, kv_cache_dim]
+  //   每个 block 字节数 = block_token_num * kv_cache_dim * sizeof(T) * layer_num_on_node
+  //   （MLA 下 K/V 共享同一区域，kv_multiplier=1；见 schedule_config_parser.cpp:882）
+  //
+  // 两个指针语义不同，请勿混用：
+  //   - kv_cache_base       : layer_kv_cache[1] = k_cache_base_ptr + 0（无 layer 偏移）。
+  //                           用于 XpuMlaReshapeCachedKV 写入当前 layer 的 latent_cache。
+  //                           写入路径（reshape_and_cache）内部 block_size=1，每 token 一 slot，
+  //                           layer 偏移编码在 slot_mapping 中：
+  //                             slot = (adjusted_blk + layer_idx) * block_token_num + inner_offset
+  //                           其中 adjusted_blk = original_block_id * layer_num（atb_block_ids / 2）。
+  //                           写入位置 = slot * kv_cache_dim
+  //                                   = ((orig_blk*layer_num + layer_idx)*block_token_num + inner) * kv_cache_dim
+  //
+  //   - kv_cache_layer_ptr  : layer_kv_cache[1 + layer_idx*2]
+  //                         = k_cache_base_ptr + layer_idx * block_size_per_layer（字节偏移）
+  //                         = k_cache_base_ptr + layer_idx * block_token_num * kv_cache_dim * sizeof(T)
+  //                           即偏移 layer_idx * block_token_num 个 token。
+  //                           用于 XpuGatherMlaCache 从 paged cache gather 前缀 KV。
+  //                           读取路径（gather_cache fused 版本）block_size = block_token_num_，
+  //                           block_table 值 = original_block_id * layer_num（不含 layer_idx）。
+  //                           读取位置（相对 kv_cache_layer_ptr）
+  //                             = block_idx * block_token_num * kv_cache_dim + t * kv_cache_dim
+  //                             = orig_blk*layer_num*block_token_num*kv_cache_dim + t*kv_cache_dim
+  //                           换算到相对 k_cache_base_ptr（补上 layer_idx 偏移）：
+  //                             = (orig_blk*layer_num + layer_idx)*block_token_num*kv_cache_dim + t*kv_cache_dim
+  //
+  // 当 t == inner_offset 时，写入位置 == 读取位置 ✓
+  // 两条路径在物理地址上完全等价，只是 layer 偏移的承载方式不同：
+  //   写入：layer 偏移在 slot_mapping 里（指针无偏移）
+  //   读取：layer 偏移在指针里（block_table 无 layer_idx）
+  // 混用两个指针会导致跨层读写错误。
   T* kv_cache_base = reinterpret_cast<T*>(layer_kv_cache.GetPtr<void*>()[1]);
   T* kv_cache_layer_ptr = reinterpret_cast<T*>(layer_kv_cache.GetPtr<void*>()[1 + this->layer_index_ * 2]);
   int64_t num_blocks = layer_kv_cache.GetPtr<int64_t>()[0];

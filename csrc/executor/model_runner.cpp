@@ -28,6 +28,8 @@ namespace ksana_llm {
 ModelRunner::ModelRunner(std::shared_ptr<Context> context) {
   context_ = context;
 
+  EventCreateWithFlags(&prev_forward_event_, EVENT_DISABLE_TIMING);
+
   schedule_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<ScheduleOutput>>>();
   model_input_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<NewModelInput>>>();
   model_output_queue_ = std::make_shared<BlockingQueue<std::shared_ptr<NewModelOutput>>>();
@@ -115,6 +117,9 @@ Status ModelRunner::Start() {
 
 Status ModelRunner::Stop() {
   terminated_.store(true, std::memory_order_relaxed);
+  // Unblock the H2D gate in case the preprocess thread is parked in the record CV while the
+  // execute thread has already drained its queue (queue Stop below does not reach this CV).
+  record_cv_.notify_all();
 
   schedule_output_queue_->Stop();
   model_input_queue_->Stop();
@@ -142,6 +147,8 @@ Status ModelRunner::Stop() {
   if (result_report_thread_.joinable()) {
     result_report_thread_.join();
   }
+
+  EventDestroy(prev_forward_event_);
 
   return Status();
 }
@@ -229,6 +236,18 @@ Status ModelRunner::HandlePreprocess() {
       PROFILE_EVENT_SCOPE(preprocess_inflight_resource, "Exec.HandlePreprocess.InflightResource");
       inflight_resource_mgr_->ProcessScheduleOutput(*schedule_output);
     }
+
+    // Wait for forward(N-1) compute record, then H2D-wait that event before BuildModelInput.
+    // Step 0 has no predecessor; shutdown unblocks via terminated_. FastPath off → no wait.
+    if (FastPathController::GetInstance().IsEnabledAtStartup() && preprocess_step_ > 0) {
+      std::unique_lock<std::mutex> record_lock(record_mu_);
+      record_cv_.wait(record_lock, [this] {
+        return recorded_step_ >= preprocess_step_ || terminated_.load(std::memory_order_relaxed);
+      });
+      record_lock.unlock();
+      StreamWaitEvent(context_->device->GetH2DStream(), prev_forward_event_);
+    }
+    ++preprocess_step_;
 
     std::shared_ptr<NewModelInput> model_input = std::make_shared<NewModelInput>();
     {
@@ -346,6 +365,7 @@ Status ModelRunner::HandleExecute() {
       if (FastPathController::GetInstance().IsEnabledAtStartup()) {
         // fast path: Forward 与 Sampling/WriteRing 同线程串行, 结果上报走独立线程.
         HandlePostprocessInline(model_output);
+        RecordStepCompletion();
       } else {
         // slow path: 三线程模型, Sampling 在 HandlePostprocess.
         model_output_queue_->Put(model_output);
@@ -361,6 +381,11 @@ Status ModelRunner::HandleExecute() {
       // tracker's free pool.
       Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance()->ResetState(model_output->pd_v2_epoch_id);
       preprocess_drain_waiter_->Notify();
+      // Non-sampling node (e.g. PP worker): the preprocess thread's H2D gate still needs this
+      // step's record, even though sampling/WriteRing run elsewhere.
+      if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+        RecordStepCompletion();
+      }
     }
 
     // TP: 采样卡 rank 0 WriteRing 后，所有 rank（含非采样 PP stage 上的 TP worker）必须参与 collective。
@@ -576,4 +601,15 @@ Status ModelRunner::HandleResultReportProcess() {
   }
   return Status();
 }
+
+void ModelRunner::RecordStepCompletion() {
+  // Record after this step's last kernel that reads H2D tensors; preprocess waits on it next step.
+  EventRecord(prev_forward_event_, context_->device->GetPrimaryComputeStream());
+  {
+    std::lock_guard<std::mutex> record_lock(record_mu_);
+    ++recorded_step_;
+  }
+  record_cv_.notify_all();
+}
+
 }  // namespace ksana_llm

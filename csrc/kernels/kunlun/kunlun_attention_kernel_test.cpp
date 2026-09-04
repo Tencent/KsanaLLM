@@ -422,7 +422,7 @@ TEST_F(KunlunAttentionKernelTest, RotaryEmbeddingNeoxTest) {
 TEST_F(KunlunAttentionKernelTest, ReshapeCachedKVTest) {
   constexpr int64_t num_tokens = 4, num_heads = 2, head_size = 8;
   constexpr int64_t block_size = 4, num_blocks = 2;
-  // slot_mapping: token i -> slot i (all in block 0)
+  // slot_mapping: token i -> slot i (all in block 0). SDK slot id is int32.
   std::vector<int32_t> hslots = {0, 1, 2, 3};
 
   std::mt19937 rng(88);
@@ -593,6 +593,305 @@ TEST_F(KunlunAttentionKernelTest, PagedAttentionTest) {
 // MLA stores [latent|k_pe] as single head (num_heads=1, block_size=1).
 // kv_cache_dim = kv_lora_rank + qk_rope_head_dim = 576 for DeepSeek V2.
 
+
+// 空列 block_table 保持 0（dummy ATB page 0 / 物理 0 第 0 层），不要填最后一个真块。
+// 昆仑 xfa 不接受 -1；xsglang free_pages 从 1 起。
+// 若 kernel 按 max_context_len == table 宽扫空列，last-valid pad 会重复 attend 真 KV（乱码回环）；
+// dummy 零向量不会。
+TEST_F(KunlunAttentionKernelTest, PagedAttentionDummyPagePad) {
+  constexpr int64_t batch = 1;
+  constexpr int64_t num_heads = 4, num_kv_heads = 2, head_dim = 16;
+  constexpr int64_t block_size = 4, num_blocks = 3;
+  constexpr int64_t ctx_len = 4;      // one real block
+  constexpr int64_t max_blocks = 4;   // wide table, like mixed-batch / graph replay
+  constexpr int64_t table_capacity = max_blocks * block_size;
+  constexpr float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+  constexpr int64_t q_elems = batch * num_heads * head_dim;
+  constexpr int64_t cache_elems = num_blocks * num_kv_heads * block_size * head_dim;
+  constexpr int64_t out_elems = batch * num_heads * head_dim;
+  constexpr int64_t block_elems = num_kv_heads * block_size * head_dim;
+
+  std::mt19937 rng(101);
+  std::uniform_real_distribution<float> flt(-0.5f, 0.5f);
+
+  std::vector<float> hq_f(q_elems), hkc_f(cache_elems, 0.f), hvc_f(cache_elems, 0.f);
+  for (auto& v : hq_f) v = flt(rng);
+  // block 0 保持全零（dummy）。block 1 = 真 KV。block 2 = poison。
+  for (int64_t i = 0; i < block_elems; ++i) {
+    hkc_f[block_elems + i] = flt(rng);
+    hvc_f[block_elems + i] = flt(rng);
+    hkc_f[2 * block_elems + i] = 8.0f;
+    hvc_f[2 * block_elems + i] = 8.0f;
+  }
+
+  auto run = [&](const std::vector<int32_t>& h_btable, int64_t max_ctx) {
+    float *df_q, *df_kc, *df_vc, *df_out;
+    float16 *dq, *dk_cache, *dv_cache, *dout;
+    int32_t *d_btable, *d_ctxlen;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_q), q_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_kc), cache_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_vc), cache_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_out), out_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dq), q_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dk_cache), cache_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dv_cache), cache_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dout), out_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_btable), batch * max_blocks * sizeof(int32_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_ctxlen), batch * sizeof(int32_t), XPU_MEM_MAIN));
+    std::vector<int32_t> h_ctxlen(batch, static_cast<int32_t>(ctx_len));
+    XPU_CHECK(xpu_memcpy(df_q, hq_f.data(), q_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(df_kc, hkc_f.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(df_vc, hvc_f.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_btable, h_btable.data(), batch * max_blocks * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_ctxlen, h_ctxlen.data(), batch * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_q, dq, q_elems)));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_kc, dk_cache, cache_elems)));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_vc, dv_cache, cache_elems)));
+    XPU_CHECK(xpu_wait(stream));
+    EXPECT_EQ(0, (XpuPagedAttention<float16, int32_t>(ctx, dout, dq, dk_cache, dv_cache, num_kv_heads, scale, d_btable,
+                                                      d_ctxlen, block_size, max_ctx, batch, num_heads, head_dim,
+                                                      max_blocks)));
+    XPU_CHECK(xpu_wait(stream));
+    EXPECT_EQ(0, (XpuCast<float16, float>(xpuctx, dout, df_out, out_elems)));
+    XPU_CHECK(xpu_wait(stream));
+    std::vector<float> h_out(out_elems);
+    XPU_CHECK(xpu_memcpy(h_out.data(), df_out, out_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_free(df_q));
+    XPU_CHECK(xpu_free(df_kc));
+    XPU_CHECK(xpu_free(df_vc));
+    XPU_CHECK(xpu_free(df_out));
+    XPU_CHECK(xpu_free(dq));
+    XPU_CHECK(xpu_free(dk_cache));
+    XPU_CHECK(xpu_free(dv_cache));
+    XPU_CHECK(xpu_free(dout));
+    XPU_CHECK(xpu_free(d_btable));
+    XPU_CHECK(xpu_free(d_ctxlen));
+    return h_out;
+  };
+
+  std::vector<int32_t> dummy_pad(max_blocks, 0);
+  dummy_pad[0] = 1;  // real block, rest dummy page 0
+
+  const auto out_dummy = run(dummy_pad, table_capacity);
+  const auto out_exact = run(dummy_pad, ctx_len);
+
+  int dummy_finite = 0, exact_diff = 0;
+  for (int64_t i = 0; i < out_elems; ++i) {
+    ASSERT_TRUE(std::isfinite(out_dummy[i])) << "dummy pad NaN at " << i;
+    ASSERT_TRUE(std::isfinite(out_exact[i])) << "exact-ctx NaN at " << i;
+    if (std::fabs(out_dummy[i]) > 1e-7f) ++dummy_finite;
+    if (std::fabs(out_dummy[i] - out_exact[i]) > 2e-2f) ++exact_diff;
+  }
+  EXPECT_GT(dummy_finite, 0) << "dummy page 0 pad produced all-zero output";
+  EXPECT_EQ(exact_diff, 0) << "dummy zeros at unused table slots changed attention";
+}
+
+
+// Intra-page dirty tails: ctx_len=2 inside block_size=4, poison slots 2..3.
+// xsglang does not memset last-page tails; it relies on context_len.
+// If poison vs zeros change the output, the kernel attends leftover tokens
+// in the same page and Ksana would need a write-path fix (not a wrapper scalar).
+TEST_F(KunlunAttentionKernelTest, PagedAttentionIntraPageContextLen) {
+  constexpr int64_t batch = 1;
+  constexpr int64_t num_heads = 4, num_kv_heads = 2, head_dim = 16;
+  constexpr int64_t block_size = 4, num_blocks = 1;
+  constexpr int64_t ctx_len = 2;
+  constexpr int64_t max_blocks = 1;
+  constexpr float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  constexpr int64_t q_elems = batch * num_heads * head_dim;
+  constexpr int64_t cache_elems = num_blocks * num_kv_heads * block_size * head_dim;
+  constexpr int64_t out_elems = batch * num_heads * head_dim;
+
+  std::mt19937 rng(202);
+  std::uniform_real_distribution<float> flt(-0.5f, 0.5f);
+  std::vector<float> hq_f(q_elems), hkc_live(cache_elems, 0.f), hvc_live(cache_elems, 0.f);
+  for (auto& v : hq_f) v = flt(rng);
+  // cache layout [num_blocks, num_kv_heads, block_size, head_dim]
+  for (int64_t h = 0; h < num_kv_heads; ++h) {
+    for (int64_t t = 0; t < ctx_len; ++t) {
+      for (int64_t d = 0; d < head_dim; ++d) {
+        const int64_t idx = ((h * block_size) + t) * head_dim + d;
+        hkc_live[idx] = flt(rng);
+        hvc_live[idx] = flt(rng);
+      }
+    }
+  }
+  std::vector<float> hkc_poison = hkc_live, hvc_poison = hvc_live;
+  for (int64_t h = 0; h < num_kv_heads; ++h) {
+    for (int64_t t = ctx_len; t < block_size; ++t) {
+      for (int64_t d = 0; d < head_dim; ++d) {
+        const int64_t idx = ((h * block_size) + t) * head_dim + d;
+        hkc_poison[idx] = 8.0f;
+        hvc_poison[idx] = 8.0f;
+      }
+    }
+  }
+
+  auto run = [&](const std::vector<float>& hkc, const std::vector<float>& hvc) {
+    float *df_q, *df_kc, *df_vc, *df_out;
+    float16 *dq, *dk_cache, *dv_cache, *dout;
+    int32_t *d_btable, *d_ctxlen;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_q), q_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_kc), cache_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_vc), cache_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_out), out_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dq), q_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dk_cache), cache_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dv_cache), cache_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dout), out_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_btable), batch * max_blocks * sizeof(int32_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_ctxlen), batch * sizeof(int32_t), XPU_MEM_MAIN));
+    std::vector<int32_t> h_btable(batch * max_blocks, 0);
+    std::vector<int32_t> h_ctxlen(batch, static_cast<int32_t>(ctx_len));
+    XPU_CHECK(xpu_memcpy(df_q, hq_f.data(), q_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(df_kc, hkc.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(df_vc, hvc.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_btable, h_btable.data(), batch * max_blocks * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_ctxlen, h_ctxlen.data(), batch * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_q, dq, q_elems)));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_kc, dk_cache, cache_elems)));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_vc, dv_cache, cache_elems)));
+    XPU_CHECK(xpu_wait(stream));
+    EXPECT_EQ(0, (XpuPagedAttention<float16, int32_t>(ctx, dout, dq, dk_cache, dv_cache, num_kv_heads, scale, d_btable,
+                                                      d_ctxlen, block_size, /*max_ctx=*/64, batch, num_heads, head_dim,
+                                                      max_blocks)));
+    XPU_CHECK(xpu_wait(stream));
+    EXPECT_EQ(0, (XpuCast<float16, float>(xpuctx, dout, df_out, out_elems)));
+    XPU_CHECK(xpu_wait(stream));
+    std::vector<float> h_out(out_elems);
+    XPU_CHECK(xpu_memcpy(h_out.data(), df_out, out_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_free(df_q));
+    XPU_CHECK(xpu_free(df_kc));
+    XPU_CHECK(xpu_free(df_vc));
+    XPU_CHECK(xpu_free(df_out));
+    XPU_CHECK(xpu_free(dq));
+    XPU_CHECK(xpu_free(dk_cache));
+    XPU_CHECK(xpu_free(dv_cache));
+    XPU_CHECK(xpu_free(dout));
+    XPU_CHECK(xpu_free(d_btable));
+    XPU_CHECK(xpu_free(d_ctxlen));
+    return h_out;
+  };
+
+  const auto out_zero = run(hkc_live, hvc_live);
+  const auto out_poison = run(hkc_poison, hvc_poison);
+  int diff = 0, finite = 0;
+  for (int64_t i = 0; i < out_elems; ++i) {
+    ASSERT_TRUE(std::isfinite(out_zero[i])) << "zero-tail NaN at " << i;
+    ASSERT_TRUE(std::isfinite(out_poison[i])) << "poison-tail NaN at " << i;
+    if (std::fabs(out_zero[i]) > 1e-7f) ++finite;
+    if (std::fabs(out_zero[i] - out_poison[i]) > 2e-2f) ++diff;
+  }
+  EXPECT_GT(finite, 0) << "intra-page test produced all-zero output";
+  EXPECT_EQ(diff, 0) << "kernel attended intra-page dirty tails (poison vs zeros differ)";
+}
+
+// Fork F: freeze max_context_len far past the row stride, batch=2, one real block
+// per row. If req0's output changes when row1's KV is poisoned, xfa::paged_attention
+// scanned past max_num_blocks_per_seq into the next row (neighbor KV). That is the
+// graph-off 3/32 mechanism: production freezes max_ctx at max_position_embeddings
+// while eager table width is only the step's longest request.
+// This probe must stay batch=2 + stride=1; batch=1 cannot observe a next row.
+TEST_F(KunlunAttentionKernelTest, PagedAttentionCrossRowMaxCtx) {
+  constexpr int64_t batch = 2;
+  constexpr int64_t num_heads = 4, num_kv_heads = 2, head_dim = 16;
+  constexpr int64_t block_size = 4, num_blocks = 2;
+  constexpr int64_t ctx_len = 4;     // one full real page per row
+  constexpr int64_t max_blocks = 1;  // row stride = 1 column
+  constexpr int64_t max_ctx = 64;    // tokens: covers into row1 if kernel ignores stride
+  constexpr float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+  constexpr int64_t q_elems = batch * num_heads * head_dim;
+  constexpr int64_t cache_elems = num_blocks * num_kv_heads * block_size * head_dim;
+  constexpr int64_t out_elems = batch * num_heads * head_dim;
+  constexpr int64_t req0_elems = num_heads * head_dim;
+  constexpr int64_t block_elems = num_kv_heads * block_size * head_dim;
+
+  std::mt19937 rng(303);
+  std::uniform_real_distribution<float> flt(-0.5f, 0.5f);
+  std::vector<float> hq_f(q_elems), hkc_a(cache_elems, 0.f), hvc_a(cache_elems, 0.f);
+  for (auto& v : hq_f) v = flt(rng);
+  // block 0 = pattern A (req0). block 1 starts as zeros (control).
+  for (int64_t i = 0; i < block_elems; ++i) {
+    hkc_a[i] = flt(rng);
+    hvc_a[i] = flt(rng);
+  }
+  std::vector<float> hkc_poison = hkc_a, hvc_poison = hvc_a;
+  for (int64_t i = 0; i < block_elems; ++i) {
+    hkc_poison[block_elems + i] = 8.0f;
+    hvc_poison[block_elems + i] = 8.0f;
+  }
+  // Packed table: row0 -> block 0, row1 -> block 1. Size = batch * 1.
+  const std::vector<int32_t> h_btable = {0, 1};
+
+  auto run = [&](const std::vector<float>& hkc, const std::vector<float>& hvc) {
+    float *df_q, *df_kc, *df_vc, *df_out;
+    float16 *dq, *dk_cache, *dv_cache, *dout;
+    int32_t *d_btable, *d_ctxlen;
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_q), q_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_kc), cache_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_vc), cache_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&df_out), out_elems * sizeof(float), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dq), q_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dk_cache), cache_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dv_cache), cache_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&dout), out_elems * sizeof(float16), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_btable), batch * max_blocks * sizeof(int32_t), XPU_MEM_MAIN));
+    XPU_CHECK(xpu_malloc(reinterpret_cast<void**>(&d_ctxlen), batch * sizeof(int32_t), XPU_MEM_MAIN));
+    std::vector<int32_t> h_ctxlen(batch, static_cast<int32_t>(ctx_len));
+    XPU_CHECK(xpu_memcpy(df_q, hq_f.data(), q_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(df_kc, hkc.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(df_vc, hvc.data(), cache_elems * sizeof(float), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_btable, h_btable.data(), batch * max_blocks * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    XPU_CHECK(xpu_memcpy(d_ctxlen, h_ctxlen.data(), batch * sizeof(int32_t), XPU_HOST_TO_DEVICE));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_q, dq, q_elems)));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_kc, dk_cache, cache_elems)));
+    EXPECT_EQ(0, (XpuCast<float, float16>(xpuctx, df_vc, dv_cache, cache_elems)));
+    XPU_CHECK(xpu_wait(stream));
+    const int ret = XpuPagedAttention<float16, int32_t>(
+        ctx, dout, dq, dk_cache, dv_cache, num_kv_heads, scale, d_btable, d_ctxlen, block_size, max_ctx, batch,
+        num_heads, head_dim, max_blocks);
+    EXPECT_EQ(0, ret) << "paged_attention ret=" << ret << " (719/OOB counts as F)";
+    XPU_CHECK(xpu_wait(stream));
+    EXPECT_EQ(0, (XpuCast<float16, float>(xpuctx, dout, df_out, out_elems)));
+    XPU_CHECK(xpu_wait(stream));
+    std::vector<float> h_out(out_elems);
+    XPU_CHECK(xpu_memcpy(h_out.data(), df_out, out_elems * sizeof(float), XPU_DEVICE_TO_HOST));
+    XPU_CHECK(xpu_free(df_q));
+    XPU_CHECK(xpu_free(df_kc));
+    XPU_CHECK(xpu_free(df_vc));
+    XPU_CHECK(xpu_free(df_out));
+    XPU_CHECK(xpu_free(dq));
+    XPU_CHECK(xpu_free(dk_cache));
+    XPU_CHECK(xpu_free(dv_cache));
+    XPU_CHECK(xpu_free(dout));
+    XPU_CHECK(xpu_free(d_btable));
+    XPU_CHECK(xpu_free(d_ctxlen));
+    return h_out;
+  };
+
+  const auto out_zero = run(hkc_a, hvc_a);
+  const auto out_poison = run(hkc_poison, hvc_poison);
+  int req0_diff = 0, req0_finite = 0;
+  for (int64_t i = 0; i < req0_elems; ++i) {
+    ASSERT_TRUE(std::isfinite(out_zero[i])) << "req0 zero-row1 NaN at " << i;
+    ASSERT_TRUE(std::isfinite(out_poison[i])) << "req0 poison-row1 NaN at " << i;
+    if (std::fabs(out_zero[i]) > 1e-7f) ++req0_finite;
+    if (std::fabs(out_zero[i] - out_poison[i]) > 2e-2f) ++req0_diff;
+  }
+  EXPECT_GT(req0_finite, 0) << "req0 output all-zero; probe invalid";
+  // 2026-09-01: measured F does not hold (req0_diff==0, ret==0). Lock the stride bound.
+  RecordProperty("cross_row_req0_diff", req0_diff);
+  EXPECT_EQ(req0_diff, 0) << "F holds: frozen max_ctx scanned into next row, diffs=" << req0_diff;
+  if (req0_diff > 0) {
+    KLLM_LOG_WARNING << "[F] HOLDS: req0 output changed with row1 poison, diffs=" << req0_diff << "/" << req0_elems
+                     << " (frozen max_ctx scanned past stride into next row)";
+  } else {
+    KLLM_LOG_INFO << "[F] DOES_NOT_HOLD: req0 output unchanged with row1 poison "
+                  << "(scan bound is row stride, not frozen max_ctx)";
+  }
+}
+
 TEST_F(KunlunAttentionKernelTest, MlaReshapeCachedKVFp16) {
   constexpr int64_t kv_lora_rank = 512;
   constexpr int64_t qk_rope_head_dim = 64;
@@ -601,7 +900,7 @@ TEST_F(KunlunAttentionKernelTest, MlaReshapeCachedKVFp16) {
   constexpr int64_t num_blocks = 4;
   constexpr int64_t block_size = 1;
 
-  // slot_mapping: token 0 → slot 2, token 1 → slot 0
+  // slot_mapping: token 0 → slot 2, token 1 → slot 0 (int32 SDK slot id)
   std::vector<int32_t> h_slots = {2, 0};
 
   // Input: sequential pattern so we can identify each token's data
@@ -3012,7 +3311,7 @@ TEST_F(KunlunAttentionKernelTest, DpskDecodeRotaryEmbeddingV2Numeric) {
   XPU_CHECK(xpu_memcpy(h_k_v1_out.data(), df_k_v1, k_elems * sizeof(float), XPU_DEVICE_TO_HOST));
 
   // ── Assertions ────────────────────────────────────────────────────────────
-  for (int64_t i = 0; i < q_out_elems; ++i) ASSERT_TRUE(std::isfinite(h_q_out_res[i])) << "query_out NaN/Inf at " << i;
+  // query_out[0:kv_lora_rank] is prewritten by the upstream BMM in production; RoPE v2 only owns the tail.
   for (int64_t i = 0; i < k_elems; ++i) ASSERT_TRUE(std::isfinite(h_k_out[i])) << "key NaN/Inf at " << i;
 
   // (1) Absolute: v2 roped q tail == host split-half reference.

@@ -47,17 +47,21 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   //   3: blocks_table shape [layer_num * batch_size * max_num_blocks_per_query], type int32_t
   //   4: k_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
   //   5: v_cache shape [max_block_num, block_token_num, num_kv_heads, head_size]
-  //   6: seq_len_host shape [batch_size], type int32_t
-  //   7: forward_shape (CUDA 13D + Kunlun [13]) — see forwarding_context.cpp.
-  //      PagedAttentionLayer reads shape[9] = dp_single_token_request_num as batch_size.
-  //   8: atb_attention_attr shape: [2], content: 0: layers_slot_mapping_dim_1; 1: max_num_blocks_per_query
+  //   6: seq_len — host in unit tests; device graph_seq_len_buf in production
+  //   7: forward_shape; shape[9] = dp_single_token_request_num as batch_size
+  //   8: atb_attention_attr [2]: slot_mapping_dim_1, max_num_blocks_per_query
   // output_tensors:
   //   0: paged_attention_output
 
   int64_t batch_size = input_tensors[7].shape[9];
   int64_t hidden_units = static_cast<int64_t>(this->num_heads_) * this->head_size_;
+  // 混部：QKV 是 [prefill_tokens + decode_batch, qkv]。decode query 在尾巴
+  // （NVIDIA layout）。prefill 条数是 shape[7]，decode 条数是 shape[9]。
+  const int64_t qkv_rows = static_cast<int64_t>(input_tensors[0].shape[0]);
+  const int64_t prefill_tokens = (qkv_rows > batch_size) ? (qkv_rows - batch_size) : 0;
 
-  output_tensors[0].shape = {static_cast<uint64_t>(batch_size), static_cast<uint64_t>(hidden_units)};
+  output_tensors[0].shape = {static_cast<uint64_t>(prefill_tokens + batch_size),
+                             static_cast<uint64_t>(hidden_units)};
   output_tensors[0].dtype = input_tensors[0].dtype;
 
   namespace xpukernel = xpytorch::xpu::api;
@@ -65,24 +69,29 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
   xdnn::Context* xctx = static_cast<xdnn::Context*>(context_->device->ext->GetXdnnContext(stream));
   auto* xpuctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream));
 
-  T* qkv_ptr = input_tensors[0].GetPtr<T>();
+  int q_dim = num_heads_ * head_size_;
+  int kv_dim = num_kv_heads_ * head_size_;
+  int qkv_stride = q_dim + 2 * kv_dim;
+
+  T* qkv_ptr = input_tensors[0].GetPtr<T>() + prefill_tokens * qkv_stride;
   int64_t* positions = input_tensors[1].GetPtr<int64_t>();
   T* k_cache = input_tensors[4].GetPtr<T>();
   T* v_cache = input_tensors[5].GetPtr<T>();
   int32_t* seq_len_host = input_tensors[6].GetPtr<int32_t>();
-  T* output = output_tensors[0].GetPtr<T>();
+  T* output = output_tensors[0].GetPtr<T>() + prefill_tokens * hidden_units;
 
   uint64_t* atb_attention_attr_ptr = input_tensors[8].GetPtr<uint64_t>();
   uint64_t slot_mapping_dim_1 = atb_attention_attr_ptr[0];
   uint64_t max_num_blocks_per_query = atb_attention_attr_ptr[1];
 
-  int32_t* slot_mapping = input_tensors[2].GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1;
+  // 拼接的 slot_mapping 是 [prefill 新 token ..., 每个 decode 1 个]。decode slot 在最后。
+  const uint64_t decode_slot_off =
+      (slot_mapping_dim_1 > static_cast<uint64_t>(batch_size)) ? (slot_mapping_dim_1 - batch_size) : 0;
+  int32_t* slot_mapping =
+      input_tensors[2].GetPtr<int32_t>() + this->layer_index_ * slot_mapping_dim_1 + decode_slot_off;
   int32_t* block_table =
       input_tensors[3].GetPtr<int32_t>() + this->layer_index_ * batch_size * max_num_blocks_per_query;
 
-  int q_dim = num_heads_ * head_size_;
-  int kv_dim = num_kv_heads_ * head_size_;
-  int qkv_stride = q_dim + 2 * kv_dim;
   int32_t total_token_num = static_cast<int32_t>(batch_size);  // decode: 1 token per sequence
 
   size_t q_bytes = static_cast<size_t>(batch_size) * q_dim * sizeof(T);
@@ -152,8 +161,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
     //     (modules/basic/paged_attention.cpp)，于是 QKV 那块内存降级为 scratch；
     //   - 紧接着 o_proj 直接把结果覆盖写进这块 scratch
     //     (modules/attention/common_attention.cpp)，原始 QKV 内容此后无人读取。
-    //   - XPU Graph 模式下 capture 的是整个 LayerForward（含 qkv_proj GEMM），
-    //     每次 replay 都会先重写该 buffer，就地修改对 replay 幂等。
+    //   - XPU Graph 录的是整个 LayerForward，replay 会先重写该 buffer。
     // residual 走独立的 local_residual_buffer_，与 hidden_buffer_0/1 无别名。
     if (total_token_num == 1) {
       q_cont = qkv_ptr;
@@ -214,11 +222,36 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
 
   // 4. Paged Attention: Q vs cached K/V
   {
-    // Use block-table capacity as upper bound so the value stays valid across
-    // XPU Graph replay (where kernel args are frozen at capture time).
-    int64_t max_context_len = static_cast<int64_t>(max_num_blocks_per_query) * block_token_num_;
+    // Device seq_len：graph 捕获时冻在 max_position_embeddings_。
+    // Host seq_len（单测/eager）可以变短。空列保持 0（昆仑 dummy ATB page 0）。
+    auto max_seq_from_host = [&](const Tensor& t) -> int64_t {
+      if (t.location != MemoryLocation::LOCATION_HOST) {
+        return 0;
+      }
+      const int32_t* lens = t.GetPtr<int32_t>(/*check_nullptr=*/false);
+      if (lens == nullptr) {
+        return 0;
+      }
+      int64_t m = 0;
+      for (int64_t i = 0; i < batch_size; ++i) {
+        m = std::max(m, static_cast<int64_t>(lens[i]));
+      }
+      return m;
+    };
+    const int64_t table_capacity =
+        static_cast<int64_t>(max_num_blocks_per_query) * block_token_num_;
+    int64_t max_context_len = static_cast<int64_t>(max_position_embeddings_);
+    if (input_tensors[6].location == MemoryLocation::LOCATION_HOST) {
+      const int64_t host_max = max_seq_from_host(input_tensors[6]);
+      if (host_max > 0) {
+        max_context_len = host_max;
+      }
+    }
+    if (max_context_len <= 0) {
+      max_context_len = table_capacity;
+    }
 
-    // seq_len may already reside on device (XPU Graph mode).
+    // seq_len may already reside on device (graph_seq_len_buf).
     // Otherwise, copy from host into workspace tail on the compute stream.
     int32_t* context_len_device =
         reinterpret_cast<int32_t*>(reinterpret_cast<char*>(workspace) + q_bytes + 2 * kv_bytes);
@@ -226,8 +259,7 @@ Status PagedAttentionLayer::ForwardT(const PagedAttentionInputs& inputs, std::ve
       MemcpyAsync(context_len_device, seq_len_host, batch_size * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetPrimaryComputeStream());
     } else {
-      // XPU Graph mode: seq_len already resides on device; seq_len_host (the
-      // GetPtr result) is the device pointer here, so reuse it directly.
+      // Device seq_len: GetPtr of tensor[6] is already the device pointer.
       context_len_device = seq_len_host;
     }
 

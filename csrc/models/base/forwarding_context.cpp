@@ -362,6 +362,15 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const M
   }
 }
 
+void ForwardingContext::SetGraphCapturing(bool capturing) {
+  is_graph_capturing_ = capturing;
+  for (const auto& model_input : model_inputs_) {
+    if (model_input != nullptr) {
+      model_input->SetGraphCapturing(capturing);
+    }
+  }
+}
+
 void ForwardingContext::SetActiveModelInputSlot(size_t slot) {
   KLLM_CHECK_WITH_INFO(slot < model_inputs_.size(),
                        fmt::format("Invalid ModelInput slot {} (max {}).", slot, model_inputs_.size()));

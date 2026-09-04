@@ -16,7 +16,9 @@
 ==============================================================================*/
 
 #include <algorithm>
+#include <any>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -320,6 +322,105 @@ TEST_F(KunlunLayerTest, MatMulLayerTest) {
   for (size_t i = 0; i < h_out.size(); ++i) max_diff = std::max(max_diff, std::fabs(h_out[i] - h_ref[i]));
   KLLM_LOG_INFO << "MatMulLayer: M=" << M << " K=" << K << " N=" << N << " max_diff=" << max_diff;
   EXPECT_LT(max_diff, 1e-4);
+}
+
+TEST_F(KunlunLayerTest, MatMulLayerFastBfp16Fc) {
+  constexpr int64_t M = 4;
+  constexpr int64_t K = 16;
+  constexpr int64_t N = 8;
+
+  std::mt19937 rng(11);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> h_x(M * K), h_w(N * K), h_ref(M * N, 0.0f);
+  for (auto& v : h_x) v = dist(rng);
+  for (auto& v : h_w) v = dist(rng);
+  for (int64_t i = 0; i < M; ++i) {
+    for (int64_t j = 0; j < N; ++j) {
+      float s = 0.0f;
+      for (int64_t l = 0; l < K; ++l) s += h_x[i * K + l] * h_w[j * K + l];
+      h_ref[i * N + j] = s;
+    }
+  }
+
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.use_fast_bfp16_fc = true;
+  runtime_config.max_step_token_num = static_cast<size_t>(M);
+  // Same as KunlunGemmKernelTest.FcFusionXbf16MatchesNaive / yaml parser:
+  // XpuFcFusionXbf16 keys on getenv != nullptr (static, first call wins).
+  setenv("XSGL_INTERTYPE_BFP16", "1", 1);
+
+  TestableMatMulLayer layer;
+  std::vector<std::any> no_params;
+  ASSERT_TRUE(layer.Init(no_params, runtime_config, context_, 0).OK());
+  // Init sizes workspace from Environment hidden/inter (may be a tiny leftover
+  // config). This GEMM is K=16, so size for the actual m*k, not GetWorkspaceSize alone.
+  const size_t need_ws =
+      static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t) + static_cast<size_t>(M) * sizeof(float);
+  const size_t ws_bytes = std::max(layer.GetWorkspaceSize(), need_ws);
+  ASSERT_GT(ws_bytes, 0u);
+  auto ws = std::make_shared<Tensor>(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, std::vector<size_t>{ws_bytes});
+  ASSERT_TRUE(layer.SetWorkspaceBuffer(ws).OK());
+
+  namespace xpukernel = xpytorch::xpu::api;
+  void* stream_ptr = context_->device->GetPrimaryComputeStream().Get();
+  auto* xpuctx = static_cast<xpukernel::Context*>(context_->device->ext->GetXpuKernelContext(stream_ptr));
+
+  Tensor x_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, K});
+  Tensor w_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {N, K});
+  MemcpyAsync(x_fp32.GetPtr<void>(), h_x.data(), h_x.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  MemcpyAsync(w_fp32.GetPtr<void>(), h_w.data(), h_w.size() * sizeof(float), MEMCPY_HOST_TO_DEVICE,
+              context_->device->GetMemoryManageStream());
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+
+  Tensor x_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {M, K});
+  Tensor w_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {N, K});
+  Tensor y_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {M, N});
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, x_fp32.GetPtr<float>(), x_bf16.GetPtr<bfloat16>(), M * K)));
+  ASSERT_EQ(0, (XpuCast<float, bfloat16>(xpuctx, w_fp32.GetPtr<float>(), w_bf16.GetPtr<bfloat16>(), N * K)));
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  {
+    Status st = layer.Forward(&x_bf16, &w_bf16, &y_bf16);
+    ASSERT_TRUE(st.OK()) << st.GetMessage();
+  }
+  {
+    Status st = layer.Forward(&x_bf16, &w_bf16, &y_bf16);
+    ASSERT_TRUE(st.OK()) << "second forward should reuse converted weight: " << st.GetMessage();
+  }
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+
+  Tensor y_fp32(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {M, N});
+  ASSERT_EQ(0, (XpuCast<bfloat16, float>(xpuctx, y_bf16.GetPtr<bfloat16>(), y_fp32.GetPtr<float>(), M * N)));
+  StreamSynchronize(context_->device->GetPrimaryComputeStream());
+  std::vector<float> h_out(M * N);
+  Memcpy(h_out.data(), y_fp32.GetPtr<void>(), h_out.size() * sizeof(float), MEMCPY_DEVICE_TO_HOST);
+  for (size_t i = 0; i < h_out.size(); ++i) {
+    float abs_err = std::fabs(h_out[i] - h_ref[i]);
+    float scale = std::fabs(h_ref[i]) + 1.0f;
+    EXPECT_LT(abs_err / scale, 0.35f) << "fast-bfp16 mismatch at " << i;
+  }
+  unsetenv("XSGL_INTERTYPE_BFP16");
+}
+
+TEST_F(KunlunLayerTest, MatMulLayerFastBfp16WorkspaceTooSmall) {
+  constexpr int64_t M = 4;
+  constexpr int64_t K = 16;
+  constexpr int64_t N = 8;
+  runtime_config.inter_data_type = TYPE_BF16;
+  runtime_config.use_fast_bfp16_fc = true;
+  runtime_config.max_step_token_num = static_cast<size_t>(M);
+
+  TestableMatMulLayer layer;
+  std::vector<std::any> no_params;
+  ASSERT_TRUE(layer.Init(no_params, runtime_config, context_, 0).OK());
+
+  Tensor x_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {M, K});
+  Tensor w_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {N, K});
+  Tensor y_bf16(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {M, N});
+  Status st = layer.Forward(&x_bf16, &w_bf16, &y_bf16);
+  EXPECT_FALSE(st.OK());
+  EXPECT_NE(st.GetMessage().find("workspace too small"), std::string::npos);
 }
 
 // ── SiluMulLayer (two-input mode) test ────────────────────────────────────────

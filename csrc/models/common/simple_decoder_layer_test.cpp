@@ -6,6 +6,7 @@
 #include <filesystem>
 
 #include "cache_manager/prefix_cache_manager.h"
+#include "cache_manager/default_cache_manager.h"
 #include "models/baichuan/baichuan_model.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_model.h"
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_weight.h"
@@ -153,7 +154,7 @@ class FakeTinyWeightTest : public testing::Test {
     BlockAllocatorManager block_allocator_manager(true, block_allocator_manager_config, memory_allocator_, context_,
                                                   block_allocator_creation_fn_);
     block_allocator_group_ = block_allocator_manager.GetBlockAllocatorGroup(1);
-    cache_manager_ = std::make_shared<PrefixCacheManager>(cache_manager_config, block_allocator_group_);
+    cache_manager_ = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, block_allocator_group_);
   }
 
   void TearDown() override {}
