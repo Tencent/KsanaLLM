@@ -36,6 +36,10 @@ cpp_test(executor_block_manager_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/executor_block_manager_test.cpp
   DEPS executor cache_manager utils)
 
+cpp_test(executor_request_manager_test
+  SRCS ${PROJECT_SOURCE_DIR}/csrc/executor/executor_request_manager_test.cpp
+  DEPS executor utils)
+
 set(EXECUTOR_TEST_DEPS executor batch_scheduler runtime device utils
     ipc distributed connector transfer engine
     models model_loader cache_manager samplers configure service supervisor)

@@ -66,7 +66,7 @@ class SamplingOutput {
   std::vector<SamplingRequest> sampling_reqs;
 
   // The sampling result.
-  std::unordered_map<int64_t, std::vector<int>> sampling_result;
+  std::unordered_map<int64_t, GenerationResult> sampling_result;
 
   // The samling top logprobs.
   std::unordered_map<int64_t, std::vector<std::vector<std::pair<int, float>>>> target_logprobs;

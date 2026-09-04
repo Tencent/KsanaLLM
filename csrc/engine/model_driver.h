@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <thread>
+#include <unordered_set>
 
 #include "batch_scheduler/schedule_processor_interface.h"
 #include "distributed/distributed_control_coordinator.h"
@@ -146,6 +147,11 @@ class ModelDriver {
 
   // PD 分离：GlobalCache 角色，"prefill" 时在调度完成后发送 prefill 通知
   std::string global_cache_role_;
+
+  // Req ids that have been dispatched at least once to the executor side.
+  // Used by SetInferRequestTransferMode to decide whether a request should
+  // be transferred in full mode (first appearance) or patch mode (subsequent).
+  std::unordered_set<int64_t> req_ids_cache_;
 };
 
 }  // namespace ksana_llm

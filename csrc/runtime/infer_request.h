@@ -479,6 +479,14 @@ class InferRequest {
   // Whether dispatch infer request in patch mode.
   bool patch_transfer = false;
 
+  // The number of forwarding_tokens already synced to executor side.
+  // Used for incremental patch transfer. Reset to 0 when full re-sync is required
+  // (new request first enters running_reqs, or request recomputed and appears in
+  // recompute_req_ids). Additionally clamped to kv_cached_token_num during
+  // serialization, to guard against draft-token rejection shrinking
+  // forwarding_tokens below synced_num.
+  size_t forwarding_tokens_synced_num = 0;
+
   // GlobalCacheQueryHook 已 SubmitRequest、各卡 Query/H2D 尚未全部完成。
   // 此窗口内 abort 不得立刻 Stop/Free（H2D 仍可能写入本 req 的 KV）；等查询完成后再 FailAndEnd。
   bool awaiting_global_cache_query = false;

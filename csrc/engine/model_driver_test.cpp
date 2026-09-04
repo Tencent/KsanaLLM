@@ -16,6 +16,7 @@
 #include "pd_v2/public/pd_v2_types.h"
 #include "runtime/infer_request.h"
 #include "runtime/profile_metrics.h"
+#include "runtime/schedule_output.h"
 #include "test.h"
 #include "utils/request.h"
 #include "utils/tensor.h"
@@ -70,6 +71,10 @@ class ModelDriverTest : public ::testing::Test {
 
   void TearDown() override {}
 
+  ModelDriver MakeDriver() {
+    return ModelDriver(request_queue_, schedule_output_pool_, sampling_output_pool_, context_);
+  }
+
   // Import Python torch module and convert C++ tensor to Python object
   // This is only needed for tests that use py::object embeddings
   py::object tensor_to_pyobject(const torch::Tensor& tensor) {
@@ -78,16 +83,16 @@ class ModelDriverTest : public ::testing::Test {
     PyObject* obj = THPVariable_Wrap(tensor);
     return py::reinterpret_steal<py::object>(obj);
   }
+
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue_;
+  std::shared_ptr<ScheduleOutputPool> schedule_output_pool_ = std::make_shared<ScheduleOutputPool>();
+  std::shared_ptr<SamplingOutputPool> sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
+  std::shared_ptr<Context> context_ = std::make_shared<Context>();
 };
 
 // Test case 1: embeddings, embedding_pyobjects, additional_pyobjects are all empty
 TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingAllEmpty) {
-  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
-  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
-  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
-  auto context = std::make_shared<Context>();
-
-  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  auto driver = MakeDriver();
 
   // Create request without any embeddings
   auto ksana_input = std::make_shared<KsanaPythonInput>();
@@ -105,12 +110,7 @@ TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingAllEmpty) {
 
 // Test case 2: embeddings is not empty, embedding_pyobjects and additional_pyobjects are empty
 TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithVectorFloat) {
-  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
-  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
-  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
-  auto context = std::make_shared<Context>();
-
-  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  auto driver = MakeDriver();
 
   // Create embeddings data
   std::vector<std::vector<float>> embeddings = {
@@ -150,12 +150,7 @@ TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithVectorFloat) {
 
 // Test case 3: embeddings is empty, embedding_pyobjects and additional_pyobjects are both not empty
 TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithPyObjects) {
-  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
-  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
-  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
-  auto context = std::make_shared<Context>();
-
-  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  auto driver = MakeDriver();
 
   // Create torch::Tensor embeddings
   std::vector<torch::Tensor> torch_embeddings;
@@ -226,12 +221,7 @@ TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithPyObjects) {
 
 // Test case 4: embedding_bytes is not empty
 TEST_F(ModelDriverTest, ConvertMultimodalEmbeddingWithBytes) {
-  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
-  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
-  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
-  auto context = std::make_shared<Context>();
-
-  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  auto driver = MakeDriver();
 
   // Create embeddings data
   std::vector<std::vector<float>> embeddings = {
@@ -386,6 +376,276 @@ TEST_F(ModelDriverTest, UpdateSamplingOutputForwardsProfileMetricsToScheduler) {
   ASSERT_NE(attn, nullptr);
   EXPECT_EQ(attn->count, 32);
   EXPECT_EQ(driver.schedule_result_map_.count(42), 0u);
+}
+
+// ---------------------------------------------------------------------------
+// SetInferRequestTransferMode tests
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Sentinel value used to verify that synced nums get reset to 0 (or preserved)
+// by SetInferRequestTransferMode.
+constexpr size_t kSyncedNumSentinel = 99;
+
+std::shared_ptr<InferRequest> MakeInferRequest(int64_t req_id) {
+  auto input = std::make_shared<KsanaPythonInput>();
+  input->model_name = "test_model";
+  input->input_tokens = {1, 2, 3};
+  auto ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
+  auto request = std::make_shared<Request>(input, ctx);
+  auto infer_req = std::make_shared<InferRequest>(request, 0);
+  infer_req->req_id = req_id;
+  infer_req->patch_transfer = false;
+  infer_req->forwarding_tokens_synced_num = kSyncedNumSentinel;
+  return infer_req;
+}
+
+std::shared_ptr<ScheduleOutput> MakeScheduleOutput() { return std::make_shared<ScheduleOutput>(); }
+
+// Mimic what LaunchScheduleOutput does under schedule_mutex_: freeze the
+// race-prone fields the async IPC serialization will read. The patch_transfer
+// decision itself is written later by SetInferRequestTransferMode.
+void SeedSerializationSnapshot(const std::shared_ptr<ScheduleOutput>& so, const std::shared_ptr<InferRequest>& req) {
+  auto& snap = so->req_serialization_snapshots[req->req_id];
+  snap.forwarding_tokens = req->forwarding_tokens;
+  snap.kv_cached_token_num = req->kv_cached_token_num;
+}
+
+}  // namespace
+
+// Test: First time a request appears, patch_transfer=false and synced num reset to 0.
+TEST_F(ModelDriverTest, SetInferRequestTransferModeNewRequest) {
+  auto driver = MakeDriver();
+
+  auto so = MakeScheduleOutput();
+  auto req = MakeInferRequest(/*req_id=*/1);
+  so->running_reqs.push_back(req);
+
+  driver.SetInferRequestTransferMode(so);
+
+  EXPECT_FALSE(req->patch_transfer);
+  EXPECT_EQ(req->forwarding_tokens_synced_num, 0u);
+}
+
+// Test: Second time the same request appears, patch_transfer=true and synced
+// num is NOT touched (so the serializer can read the caller's prior values).
+TEST_F(ModelDriverTest, SetInferRequestTransferModeExistingRequest) {
+  auto driver = MakeDriver();
+
+  auto req = MakeInferRequest(/*req_id=*/1);
+
+  // First call: new request.
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req);
+  driver.SetInferRequestTransferMode(so1);
+  EXPECT_FALSE(req->patch_transfer);
+
+  // Second call: same req_id, should be patch mode now.
+  req->patch_transfer = false;  // reset
+  req->forwarding_tokens_synced_num = kSyncedNumSentinel;
+  auto so2 = MakeScheduleOutput();
+  so2->running_reqs.push_back(req);
+  driver.SetInferRequestTransferMode(so2);
+  EXPECT_TRUE(req->patch_transfer);
+  // Existing reqs must not be clobbered: the serializer relies on these values.
+  EXPECT_EQ(req->forwarding_tokens_synced_num, kSyncedNumSentinel);
+}
+
+// Test: Recompute removes request from cache, next appearance is full transfer.
+TEST_F(ModelDriverTest, SetInferRequestTransferModeRecomputeResetsCache) {
+  auto driver = MakeDriver();
+
+  auto req = MakeInferRequest(/*req_id=*/1);
+
+  // First call: add to cache.
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req);
+  driver.SetInferRequestTransferMode(so1);
+  EXPECT_FALSE(req->patch_transfer);
+
+  // Second call with recompute: should evict from cache, then re-add as new.
+  req->forwarding_tokens_synced_num = kSyncedNumSentinel;
+  auto so2 = MakeScheduleOutput();
+  so2->recompute_req_ids = {{req->req_id}};
+  so2->running_reqs.push_back(req);
+  driver.SetInferRequestTransferMode(so2);
+
+  EXPECT_FALSE(req->patch_transfer);
+  EXPECT_EQ(req->forwarding_tokens_synced_num, 0u);
+}
+
+// Test: Finish removes request from cache, next appearance is full transfer.
+TEST_F(ModelDriverTest, SetInferRequestTransferModeFinishResetsCache) {
+  auto driver = MakeDriver();
+
+  auto req = MakeInferRequest(/*req_id=*/1);
+
+  // First call: add to cache.
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req);
+  driver.SetInferRequestTransferMode(so1);
+
+  // Second call with finish: evict from cache.
+  auto so2 = MakeScheduleOutput();
+  so2->finish_req_ids = {{req->req_id}};
+  driver.SetInferRequestTransferMode(so2);
+
+  // Third call: req re-appears, should be treated as new.
+  req->forwarding_tokens_synced_num = kSyncedNumSentinel;
+  auto so3 = MakeScheduleOutput();
+  so3->running_reqs.push_back(req);
+  driver.SetInferRequestTransferMode(so3);
+
+  EXPECT_FALSE(req->patch_transfer);
+  EXPECT_EQ(req->forwarding_tokens_synced_num, 0u);
+}
+
+// Test: Multiple requests in one ScheduleOutput, mix of new and existing.
+TEST_F(ModelDriverTest, SetInferRequestTransferModeMixedNewAndExisting) {
+  auto driver = MakeDriver();
+
+  auto req_a = MakeInferRequest(/*req_id=*/1);
+  auto req_b = MakeInferRequest(/*req_id=*/2);
+
+  // First call: both are new.
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req_a);
+  so1->running_reqs.push_back(req_b);
+  driver.SetInferRequestTransferMode(so1);
+  EXPECT_FALSE(req_a->patch_transfer);
+  EXPECT_FALSE(req_b->patch_transfer);
+
+  // Second call: req_a is existing, req_c is new.
+  auto req_c = MakeInferRequest(/*req_id=*/3);
+  // Re-seed req_a synced value; it should survive the second call since
+  // req_a is already cached (patch mode).
+  req_a->forwarding_tokens_synced_num = kSyncedNumSentinel;
+  auto so2 = MakeScheduleOutput();
+  so2->running_reqs.push_back(req_a);
+  so2->running_reqs.push_back(req_c);
+  driver.SetInferRequestTransferMode(so2);
+  EXPECT_TRUE(req_a->patch_transfer);
+  // Existing req must not be clobbered.
+  EXPECT_EQ(req_a->forwarding_tokens_synced_num, kSyncedNumSentinel);
+  EXPECT_FALSE(req_c->patch_transfer);
+  EXPECT_EQ(req_c->forwarding_tokens_synced_num, 0u);
+}
+
+// Test: The patch_transfer decision must be synced into the per-schedule
+// req_serialization_snapshots entry (created by LaunchScheduleOutput), because
+// the async IPC serialization prefers the snapshot over the live req field.
+TEST_F(ModelDriverTest, SetInferRequestTransferModeWritesDecisionToSnapshot) {
+  auto driver = MakeDriver();
+
+  auto req = MakeInferRequest(/*req_id=*/1);
+
+  // First schedule: snapshot exists, decision not yet populated.
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req);
+  SeedSerializationSnapshot(so1, req);
+
+  driver.SetInferRequestTransferMode(so1);
+  const auto& snap1 = so1->req_serialization_snapshots[req->req_id];
+  EXPECT_TRUE(snap1.patch_transfer_populated);
+  EXPECT_FALSE(snap1.patch_transfer);
+
+  // Second schedule (its own ScheduleOutput + snapshot): req is now known.
+  auto so2 = MakeScheduleOutput();
+  so2->running_reqs.push_back(req);
+  SeedSerializationSnapshot(so2, req);
+
+  driver.SetInferRequestTransferMode(so2);
+  const auto& snap2 = so2->req_serialization_snapshots[req->req_id];
+  EXPECT_TRUE(snap2.patch_transfer_populated);
+  EXPECT_TRUE(snap2.patch_transfer);
+}
+
+// Test: End-to-end fast-path sequence: LaunchScheduleOutput seeds the snapshot
+// → SetInferRequestTransferMode writes the decision into it →
+// SnapshotTransferState partitions running_reqs by the SNAPSHOT decision, even
+// when the live req->patch_transfer was clobbered by a later schedule step
+// (e.g. a recompute evicted the req) before this schedule's IPC went out.
+TEST_F(ModelDriverTest, SetInferRequestTransferModeSnapshotDecisionDrivesTransferSplit) {
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  ScheduleOutputParser::SetScheduleProcessor(stub);
+
+  auto req = MakeInferRequest(/*req_id=*/1);
+  req->forwarding_tokens = {10, 11, 12, 13};
+  req->kv_cached_token_num = 4;
+
+  // Schedule N: first appearance → full transfer.
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req);
+  SeedSerializationSnapshot(so1, req);
+  driver.SetInferRequestTransferMode(so1);
+
+  // A later launch clobbered the live flag; the snapshot decision must win.
+  req->patch_transfer = true;
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(so1.get()).OK());
+  ASSERT_EQ(so1->running_reqs_full.size(), 1u);
+  EXPECT_TRUE(so1->running_req_patches.empty());
+
+  // Schedule N+1: req already dispatched once → patch transfer.
+  req->forwarding_tokens_synced_num = 2;
+  auto so2 = MakeScheduleOutput();
+  so2->running_reqs.push_back(req);
+  SeedSerializationSnapshot(so2, req);
+  driver.SetInferRequestTransferMode(so2);
+
+  // Simulate a later recompute resetting the live flag before IPC serialization.
+  req->patch_transfer = false;
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(so2.get()).OK());
+  EXPECT_TRUE(so2->running_reqs_full.empty());
+  ASSERT_EQ(so2->running_req_patches.size(), 1u);
+  const auto& patch = so2->running_req_patches[0];
+  EXPECT_EQ(patch->req_id, req->req_id);
+  // Delta computed from the launch-time snapshot tokens, offset by synced num.
+  EXPECT_EQ(patch->forwarding_tokens_offset, 2u);
+  EXPECT_EQ(patch->delta_forwarding_tokens, (std::vector<int>{12, 13}));
+}
+
+// Test (bug fix): the first patch after a full transfer must not resend the
+// whole prompt. Schedule N full-transfers the prefill prompt; by schedule N+1
+// (first decode, slow path with prefill complete) kv_cached_token_num covers
+// the prompt, so the patch only carries the newly appended token instead of
+// hitting the executor's offset==0 full-replace branch.
+TEST_F(ModelDriverTest, FirstPatchAfterFullTransferSendsOnlyNewTokens) {
+  auto driver = MakeDriver();
+  auto stub = std::make_shared<StubScheduleProcessor>();
+  ScheduleOutputParser::SetScheduleProcessor(stub);
+
+  auto req = MakeInferRequest(/*req_id=*/1);
+  const std::vector<int> prompt = {10, 11, 12, 13, 14};
+
+  // Schedule N (prefill): first appearance → full transfer of the whole prompt.
+  req->forwarding_tokens = prompt;
+  req->kv_cached_token_num = 0;
+  auto so1 = MakeScheduleOutput();
+  so1->running_reqs.push_back(req);
+  SeedSerializationSnapshot(so1, req);
+  driver.SetInferRequestTransferMode(so1);
+
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(so1.get()).OK());
+  ASSERT_EQ(so1->running_reqs_full.size(), 1u);
+  // The full transfer advanced the synced num to the serialized prompt length.
+  EXPECT_EQ(req->forwarding_tokens_synced_num, prompt.size());
+
+  // Schedule N+1 (first decode): prefill finished, one new token appended.
+  req->forwarding_tokens = {10, 11, 12, 13, 14, 99};
+  req->kv_cached_token_num = prompt.size();
+  auto so2 = MakeScheduleOutput();
+  so2->running_reqs.push_back(req);
+  SeedSerializationSnapshot(so2, req);
+  driver.SetInferRequestTransferMode(so2);
+
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(so2.get()).OK());
+  ASSERT_EQ(so2->running_req_patches.size(), 1u);
+  const auto& patch = so2->running_req_patches[0];
+  // Only the new tail token is transferred, not prompt + new token.
+  EXPECT_EQ(patch->forwarding_tokens_offset, prompt.size());
+  EXPECT_EQ(patch->delta_forwarding_tokens, (std::vector<int>{99}));
 }
 
 }  // namespace ksana_llm

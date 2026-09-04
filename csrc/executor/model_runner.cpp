@@ -205,7 +205,6 @@ Status ModelRunner::HandlePreprocess() {
       executor_runtime_->RebuildScheduleOutput(schedule_output);
     }
 
-
     auto generation_controller = executor_runtime_->GetGenerationController();
     if (generation_controller) {
       PROFILE_EVENT_SCOPE(preprocess_generator, "Exec.HandlePreprocess.RestoreGenerators");
@@ -408,16 +407,9 @@ void ModelRunner::BroadcastBuildAheadRingSlot(size_t slot) {
   sampler->BroadcastRingSlot(slot, context_->device->GetPrimaryComputeStream());
 }
 
-// TODO(robertyuan): Change serializing struct from SamplingOutput to GenerationResult.
-void SerializeGenerationResultToSamplingResult(const std::unordered_map<int64_t, GenerationResult>& generation_results,
-                                               std::shared_ptr<SamplingOutput> sampling_output) {
-  for (auto& [req_id, result] : generation_results) {
-    result.SerializeToVector(sampling_output->sampling_result[req_id]);
-  }
-}
-
 Status ModelRunner::HandlePostprocess() {
   SetDevice(context_->device->GetDeviceId());
+
   while (!terminated_.load(std::memory_order_relaxed)) {
     std::shared_ptr<NewModelOutput> model_output;
     // build-ahead：Execute 线程经 HandlePostprocessInline 注入本步输出，不经 model_output_queue_。
@@ -462,7 +454,11 @@ Status ModelRunner::HandlePostprocess() {
       auto& result = generation_results[req->req_id];
       result.generated_tokens = req->generated_tokens;
       result.accepted_tokens = req->spec_state.accepted_tokens;
-      sampling_output->target_logprobs[req->req_id] = req->logprobs;
+      result.draft_tokens = req->spec_state.draft_tokens;
+      if (!req->logprobs.empty()) {
+        sampling_output->target_logprobs[req->req_id] = req->logprobs;
+      }
+      // Check if request is finished (has structured generator and is terminated)
       if (req->structured_generator && req->structured_generator->IsTerminated()) {
         generation_controller->RemoveGenerator(req);
       }
@@ -488,10 +484,6 @@ Status ModelRunner::HandlePostprocess() {
     // not active on this process).
     Singleton<pd_v2::PdV2LayerEventTracker>::GetInstance()->ResetState(model_output->pd_v2_epoch_id);
 
-    for (auto& req : model_output->schedule_output->executor_running_reqs) {
-      generation_results[req->req_id].draft_tokens = req->spec_state.draft_tokens;
-    }
-
     if (global_cache_put_worker_) {
       KLLM_LOG_DEBUG << "ModelRunner::HandlePostprocess: calling SubmitFirstTokensPut, req_count="
                      << model_output->schedule_output->executor_running_reqs.size();
@@ -500,7 +492,7 @@ Status ModelRunner::HandlePostprocess() {
 
     {
       PROFILE_EVENT_SCOPE(postprocess_serialize_gen, "Exec.HandlePostprocess.SerializeGenerationResult");
-      SerializeGenerationResultToSamplingResult(generation_results, sampling_output);
+      sampling_output->sampling_result = std::move(generation_results);
     }
 
     // 结果出口：fast 入队给 HandleResultReportProcess，避免 Execute 线程阻塞 IPC；

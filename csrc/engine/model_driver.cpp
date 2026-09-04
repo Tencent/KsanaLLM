@@ -351,29 +351,28 @@ Status ModelDriver::HandleRequestRecv() {
 }
 
 void ModelDriver::SetInferRequestTransferMode(std::shared_ptr<ScheduleOutput> schedule_output) {
-  static std::unordered_set<int64_t> req_ids_cache;
-
   // clear local cache, transfer in full mode.
   for (const auto& v : schedule_output->recompute_req_ids) {
     for (const int64_t& req_id : v) {
-      req_ids_cache.erase(req_id);
+      req_ids_cache_.erase(req_id);
       KLLM_LOG_DEBUG << "Erase req " << req_id << " from local cache(recomputed).";
     }
   }
 
   for (const auto& v : schedule_output->finish_req_ids) {
     for (const int64_t& req_id : v) {
-      req_ids_cache.erase(req_id);
+      req_ids_cache_.erase(req_id);
       KLLM_LOG_DEBUG << "Erase req " << req_id << " from local cache(finished).";
     }
   }
 
   for (auto& req : schedule_output->running_reqs) {
     bool patch_transfer = false;
-    if (req_ids_cache.count(req->req_id) == 0) {
-      req_ids_cache.insert(req->req_id);
+    if (req_ids_cache_.count(req->req_id) == 0) {
+      req_ids_cache_.insert(req->req_id);
       KLLM_LOG_DEBUG << "Cache req " << req->req_id << " to local cache.";
       patch_transfer = false;
+      req->forwarding_tokens_synced_num = 0;
     } else {
       KLLM_LOG_DEBUG << "req " << req->req_id << " already in local cache.";
       patch_transfer = true;
@@ -460,6 +459,9 @@ Status ModelDriver::HandleSchedule() {
                      << ", num_reqs=" << schedule_output->running_reqs.size();
     }
 
+    // Snapshot transfer state once so local and remote serialization paths share the same deltas.
+    KLLM_CHECK(ScheduleOutputParser::SnapshotTransferState(schedule_output.get()).OK());
+
     // A1 优化：原 HandleScheduleOutputSend 线程在此被裁掉，直接发起 IPC dispatch，
     // 少一次 BlockingQueue Put/Get 带来的线程唤醒延迟。
     {
@@ -526,12 +528,11 @@ void ModelDriver::UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_
   for (auto& result_it : sampling_output->sampling_result) {
     auto req_it = schedule_result->running_reqs.find(result_it.first);
     if (req_it != schedule_result->running_reqs.end()) {
-      GenerationResult gen_result;
-      gen_result.DeserializeFromVector(result_it.second);
+      GenerationResult& gen_result = result_it.second;
       auto req = req_it->second;
-      req->generated_tokens = gen_result.generated_tokens;
-      req->accepted_tokens = gen_result.accepted_tokens;
-      req->draft_tokens = gen_result.draft_tokens;
+      req->generated_tokens = std::move(gen_result.generated_tokens);
+      req->accepted_tokens = std::move(gen_result.accepted_tokens);
+      req->draft_tokens = std::move(gen_result.draft_tokens);
 
       // 如果有transfer_engine，准备发送token数据
       if (transfer_engine_ && transfer_engine_->GetGroupRole() == GroupRole::PREFILL) {

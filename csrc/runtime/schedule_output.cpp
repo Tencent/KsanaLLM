@@ -778,21 +778,23 @@ void ScheduleOutputParser::SetScheduleProcessor(const std::shared_ptr<SchedulePr
   schedule_processor_ = schedule_processor;
 }
 
-Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
-  PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
+Status ScheduleOutputParser::SnapshotTransferState(ScheduleOutput* schedule_output) {
+  PROFILE_EVENT_SCOPE(snapshot_transfer_state_total, "Engine.SnapshotTransferState.Total");
   KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
-                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
-                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
-  {
-    PROFILE_EVENT_SCOPE(serialize_lock_wait, "Engine.SerializeScheduleOutput.LockWait");
-    schedule_processor_->Lock();
-  }
+                       "ScheduleOutputParser::schedule_processor_ is nullptr. "
+                       "Call SetScheduleProcessor before SnapshotTransferState.");
+
+  schedule_output->running_reqs_full.clear();
+  schedule_output->running_req_patches.clear();
+
   // 按 patch_transfer 分流: full transfer 走 InferRequest, 增量走 InferRequestPatch.
   // patch_transfer 与 forwarding_tokens 等字段均优先读 req_serialization_snapshots (见 schedule_output.h).
-  std::vector<std::shared_ptr<InferRequest>> full_running_reqs;
-  std::vector<std::shared_ptr<InferRequestPatch>> patch_running_reqs;
   {
-    PROFILE_EVENT_SCOPE(serialize_under_lock, "Engine.SerializeScheduleOutput.UnderLock");
+    PROFILE_EVENT_SCOPE(snapshot_lock_wait, "Engine.SnapshotTransferState.LockWait");
+    schedule_processor_->Lock();
+  }
+  {
+    PROFILE_EVENT_SCOPE(snapshot_under_lock, "Engine.SnapshotTransferState.UnderLock");
     for (const auto& req : schedule_output->running_reqs) {
       bool patch_transfer = req->patch_transfer;
       auto snap_it_pt = schedule_output->req_serialization_snapshots.find(req->req_id);
@@ -801,7 +803,13 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
         patch_transfer = snap_it_pt->second.patch_transfer;
       }
       if (!patch_transfer) {
-        full_running_reqs.push_back(req);
+        schedule_output->running_reqs_full.push_back(req);
+        // Advance forwarding_tokens_synced_num to the
+        // serialized token count so the first patch after a full transfer
+        // resumes from this offset instead of resending the whole prompt.
+        req->forwarding_tokens_synced_num = snap_it_pt != schedule_output->req_serialization_snapshots.end()
+                                                ? snap_it_pt->second.forwarding_tokens.size()
+                                                : req->forwarding_tokens.size();
         continue;
       }
 
@@ -819,16 +827,22 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
       // pd_v2 split-fuse: default to live; overridden by snapshot below when
       // present (snapshot is the race-free source, same as `step`).
       patch_req->is_last_prefill_step = req->is_last_prefill_step;
-      patch_req->forwarding_tokens_offset = 0;
+      // kv_cache_blocks are transferred in full, not incrementally.
       patch_req->kv_cache_blocks_offset = 0;
+
+      // forwarding_tokens follows the launch-time snapshot (race-free source)
+      // when present, same as the full-transfer path.
+      const std::vector<int>* forwarding_tokens = &req->forwarding_tokens;
+      size_t kv_cached_token_num = req->kv_cached_token_num;
 
       auto snap_it = schedule_output->req_serialization_snapshots.find(req->req_id);
       if (snap_it != schedule_output->req_serialization_snapshots.end()) {
         const auto& snap = snap_it->second;
+        forwarding_tokens = &snap.forwarding_tokens;
+        kv_cached_token_num = snap.kv_cached_token_num;
         patch_req->kv_cached_token_num = snap.kv_cached_token_num;
         patch_req->forwarding_tokens_draft_num = snap.forwarding_tokens_draft_num;
         patch_req->sampling_token_num = snap.sampling_token_num;
-        patch_req->delta_forwarding_tokens = snap.forwarding_tokens;
         patch_req->delta_kv_cache_blocks = snap.kv_cache_blocks;
         patch_req->swa_kv_cache_blocks = snap.swa_kv_cache_blocks;
         patch_req->swa_kv_cache_block_idx_offsets = snap.swa_kv_cache_block_idx_offsets;
@@ -840,47 +854,68 @@ Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* sched
         patch_req->kv_cached_token_num = req->kv_cached_token_num;
         patch_req->forwarding_tokens_draft_num = req->forwarding_tokens_draft_num;
         patch_req->sampling_token_num = req->sampling_token_num;
-        // TODO(yancyliu): transfer full forwarding_tokens & kv_cache_blocks now, change to incremental later.
-        patch_req->delta_forwarding_tokens = req->forwarding_tokens;
         patch_req->delta_kv_cache_blocks = req->kv_cache_blocks;
         patch_req->swa_kv_cache_blocks = req->swa_kv_cache_blocks;
         patch_req->swa_kv_cache_block_idx_offsets = req->swa_kv_cache_block_idx_offsets;
         patch_req->mamba_kv_cache_block_id = req->mamba_kv_cache_block_id;
       }
 
-      patch_running_reqs.push_back(patch_req);
-    }
+      // Incremental forwarding_tokens transfer: only send tokens not yet synced
+      // to the executor side. Clamp synced_num to kv_cached_token_num so
+      // draft-token rejection (which shrinks forwarding_tokens) resends from a
+      // safe prefix.
+      const size_t safe_tokens_synced =
+          std::min(std::min(req->forwarding_tokens_synced_num, kv_cached_token_num), forwarding_tokens->size());
+      patch_req->forwarding_tokens_offset = safe_tokens_synced;
+      patch_req->delta_forwarding_tokens.assign(forwarding_tokens->begin() + safe_tokens_synced,
+                                                forwarding_tokens->end());
+      req->forwarding_tokens_synced_num = forwarding_tokens->size();
 
-    SerializeInit(*bytes);
-
-    // schedule_id
-    SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
-
-    // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
-    SerializePod<bool>(schedule_output->enable_profile_metrics, ptr, *bytes);
-    SerializePod<int64_t>(schedule_output->schedule_dispatch_time_ns, ptr, *bytes);
-    SerializePod<bool>(schedule_output->model_perf_capture_start, ptr, *bytes);
-    SerializePod<bool>(schedule_output->model_perf_capture_stop, ptr, *bytes);
-
-    // finish_req_ids
-    SerializeVectorOfVector(schedule_output->finish_req_ids, ptr, *bytes);
-
-    // recompute_req_ids（必须在 finish_req_ids 之后，反序列化顺序需保持一致）
-    SerializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, *bytes);
-
-    // running reqs or executor running reqs.
-    // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
-    // And this will cause wrong serialized bytes.
-    {
-      PROFILE_EVENT_SCOPE(serialize_full_reqs, "Engine.SerializeScheduleOutput.FullReqs");
-      SerializeInferRequests(full_running_reqs, &schedule_output->req_serialization_snapshots, ptr, *bytes);
-    }
-    {
-      PROFILE_EVENT_SCOPE(serialize_patch_reqs, "Engine.SerializeScheduleOutput.PatchReqs");
-      SerializeInferRequestPatches(patch_running_reqs, ptr, *bytes);
+      schedule_output->running_req_patches.push_back(std::move(patch_req));
     }
   }
   schedule_processor_->Unlock();
+
+  return Status();
+}
+
+Status ScheduleOutputParser::SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes) {
+  PROFILE_EVENT_SCOPE(serialize_schedule_output_total, "Engine.SerializeScheduleOutput.Total");
+  KLLM_CHECK_WITH_INFO(schedule_processor_ != nullptr,
+                       "ScheduleOutputParser::schedule_processor_ is nullptr when serializing. "
+                       "Please call ScheduleOutputParser::SetScheduleProcessor(...) before SerializeScheduleOutput.");
+
+  SerializeInit(*bytes);
+
+  // schedule_id
+  SerializePod<size_t>(schedule_output->schedule_id, ptr, *bytes);
+
+  // enable_profile_metrics + schedule_dispatch_time_ns + ModelPerf capture range
+  SerializePod<bool>(schedule_output->enable_profile_metrics, ptr, *bytes);
+  SerializePod<int64_t>(schedule_output->schedule_dispatch_time_ns, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_capture_start, ptr, *bytes);
+  SerializePod<bool>(schedule_output->model_perf_capture_stop, ptr, *bytes);
+
+  // finish_req_ids
+  SerializeVectorOfVector(schedule_output->finish_req_ids, ptr, *bytes);
+
+  // recompute_req_ids（必须在 finish_req_ids 之后，反序列化顺序需保持一致）
+  SerializeVectorOfVector<int64_t>(schedule_output->recompute_req_ids, ptr, *bytes);
+
+  // running reqs or executor running reqs, precomputed by SnapshotTransferState.
+  // NOTE: Use lock & unlock here, because running_reqs maybe modified in scheduler thread.
+  // And this will cause wrong serialized bytes.
+  {
+    PROFILE_EVENT_SCOPE(serialize_full_reqs, "Engine.SerializeScheduleOutput.FullReqs");
+    schedule_processor_->Lock();
+    SerializeInferRequests(schedule_output->running_reqs_full, &schedule_output->req_serialization_snapshots, ptr,
+                           *bytes);
+    schedule_processor_->Unlock();
+  }
+  // The patches were snapshotted by SnapshotTransferState and are immutable
+  // afterwards, so no lock is needed here. This keeps repeated serialization
+  // (local dispatch + distributed send) idempotent.
+  SerializeInferRequestPatches(schedule_output->running_req_patches, ptr, *bytes);
 
   // NOTE: structured_generator_configs and need_create_generator_req_ids are now
   // embedded in each ExecutorInferRequest, so we don't need to serialize them separately

@@ -17,7 +17,15 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   SerializePod<size_t>(sampling_output->schedule_id, ptr, *bytes);
 
   // sampling_result
-  SerializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, *bytes);
+  // NOTE: each entry is a GenerationResult encoded via SerializeToVector (five
+  // length-prefixed int vectors).
+  std::vector<int> encoded_tokens;
+  SerializePod<size_t>(sampling_output->sampling_result.size(), ptr, *bytes);
+  for (const auto& [req_id, gen_result] : sampling_output->sampling_result) {
+    SerializePod<int64_t>(req_id, ptr, *bytes);
+    gen_result.SerializeToVector(encoded_tokens);
+    SerializeVector<int>(encoded_tokens, ptr, *bytes);
+  }
 
   // target_responses
   size_t target_response_size = 0;
@@ -44,10 +52,10 @@ Status SamplingOutputParser::SerializeSamplingOutput(const SamplingOutput* sampl
   // target_logprobs
   size_t target_logprobs_size = 0;
   for (const auto& sampling_req : sampling_output->sampling_reqs) {
-      if (!sampling_req.logprobs->empty()) {
-        ++target_logprobs_size;
-      }
+    if (!sampling_req.logprobs->empty()) {
+      ++target_logprobs_size;
     }
+  }
   SerializePod<size_t>(target_logprobs_size, ptr, *bytes);
   for (const auto& [req_id, req_logprobs] : sampling_output->target_logprobs) {
     if (!req_logprobs.empty()) {
@@ -87,7 +95,15 @@ Status SamplingOutputParser::DeserializeSamplingOutput(const void* ptr, Sampling
 
   // sampling_result
   sampling_output->sampling_result.clear();
-  DeserializeKeyToVector<int64_t, int>(sampling_output->sampling_result, ptr, offset);
+  std::vector<int> encoded_tokens;
+  const size_t sampling_result_size = DeserializePod<size_t>(ptr, offset);
+  for (size_t i = 0; i < sampling_result_size; ++i) {
+    const int64_t req_id = DeserializePod<int64_t>(ptr, offset);
+    DeserializeVector<int>(encoded_tokens, ptr, offset);
+    GenerationResult gen_result;
+    gen_result.DeserializeFromVector(encoded_tokens);
+    sampling_output->sampling_result.emplace(req_id, std::move(gen_result));
+  }
 
   // target_responses
   sampling_output->target_responses.clear();

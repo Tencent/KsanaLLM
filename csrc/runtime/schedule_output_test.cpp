@@ -70,8 +70,7 @@ std::shared_ptr<Request> BuildRequest(std::shared_ptr<KsanaPythonInput>& input) 
   input->sampling_config.topk = 3;
   input->sampling_config.temperature = 0.7f;
   input->sampling_config.stop_token_ids = {7, 9};
-  input->sampling_config.structural_tag =
-      R"({"type":"structural_tag","format":{"type":"const_string","value":"ok"}})";
+  input->sampling_config.structural_tag = R"({"type":"structural_tag","format":{"type":"const_string","value":"ok"}})";
   input->sampling_config.enable_structured_output = true;
   input->request_target["logits"] = BuildTargetDescribe();
 
@@ -198,6 +197,8 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   ScheduleOutput src = BuildScheduleOutput();
   src.running_reqs = {full_req, patch_req};
 
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
   std::vector<uint8_t> buffer(bytes);
 
@@ -250,8 +251,7 @@ TEST(ScheduleOutputTest, SerializeInferRequestAndPatch) {
   EXPECT_EQ(exec_req->sampling_config.temperature, full_req->sampling_config.temperature);
   EXPECT_EQ(exec_req->sampling_config.stop_token_ids, full_req->sampling_config.stop_token_ids);
   EXPECT_EQ(exec_req->sampling_config.structural_tag, full_req->sampling_config.structural_tag);
-  EXPECT_EQ(exec_req->sampling_config.enable_structured_output,
-            full_req->sampling_config.enable_structured_output);
+  EXPECT_EQ(exec_req->sampling_config.enable_structured_output, full_req->sampling_config.enable_structured_output);
 
   const auto& patch = dst.running_req_patches[0];
   EXPECT_EQ(patch->req_id, patch_req->req_id);
@@ -323,6 +323,10 @@ TEST(ScheduleOutputTest, SerializePdV2DecodeTargetsRoundTrip) {
 
   ScheduleOutput src = BuildScheduleOutput();
   src.running_reqs = {full_req};
+
+  // Serialize reads running_reqs_full, which SnapshotTransferState populates
+  // from running_reqs (patch_transfer=false → full transfer here).
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
 
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
   std::vector<uint8_t> buffer(bytes);
@@ -542,6 +546,8 @@ TEST(ScheduleOutputTest, SerializePreferSnapshotOverLiveForwardingTokens) {
   req->forwarding_tokens.push_back(InferRequest::kFastPathPlaceholderTokenId);
   req->forwarding_tokens.push_back(99999);
 
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&output).OK());
+
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&output);
   std::vector<uint8_t> buffer(bytes);
   size_t serialized_bytes = 0;
@@ -578,6 +584,8 @@ TEST(ScheduleOutputTest, SplitFuseIsLastPrefillStepPrefersSnapshotOverLive) {
   // step N+1 抢先覆写 live 字段为末 chunk。
   req->is_last_prefill_step = true;
 
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&output).OK());
+
   size_t bytes = ScheduleOutputParser::GetSerializedSize(&output);
   std::vector<uint8_t> buffer(bytes);
   size_t serialized_bytes = 0;
@@ -610,6 +618,294 @@ TEST(ScheduleOutputTest, IsLaunchableSkipsStoppedReqAtMaxDepth) {
 
   // active 在 max_depth=2 下仍可再 launch；stopped 已满 inflight 也不应阻塞。
   EXPECT_TRUE(output.IsLaunchable(/*max_depth=*/2));
+}
+
+TEST(ScheduleOutputTest, SnapshotTransferStateIncremental) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto patch_req = BuildInferRequest(request, 2001, true);
+  patch_req->forwarding_tokens = {10, 11, 12, 13, 14, 15, 16, 17};
+  patch_req->kv_cache_blocks = {101, 102, 103, 104};
+  patch_req->kv_cached_token_num = 8;
+  patch_req->forwarding_tokens_synced_num = 5;
+
+  ScheduleOutput src;
+  src.running_reqs = {patch_req};
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
+  EXPECT_TRUE(src.running_reqs_full.empty());
+  ASSERT_EQ(src.running_req_patches.size(), 1u);
+  const auto& patch = src.running_req_patches[0];
+  EXPECT_EQ(patch->forwarding_tokens_offset, 5u);
+  EXPECT_EQ(patch->delta_forwarding_tokens, (std::vector<int>{15, 16, 17}));
+  // kv_cache_blocks are always transferred in full.
+  EXPECT_EQ(patch->kv_cache_blocks_offset, 0u);
+  EXPECT_EQ(patch->delta_kv_cache_blocks, (std::vector<int>{101, 102, 103, 104}));
+
+  // synced_num must advance to full size so next step snapshots only the new tail.
+  EXPECT_EQ(patch_req->forwarding_tokens_synced_num, patch_req->forwarding_tokens.size());
+}
+
+// Draft-token rejection shrinks the confirmed prefix (kv_cached_token_num) below
+// the number of tokens already synced: the offset must be clamped back to
+// kv_cached_token_num and the tail re-sent from that safe prefix.
+TEST(ScheduleOutputTest, SnapshotTransferStateClampsOffsetOnDraftRejection) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto patch_req = BuildInferRequest(request, 2002, true);
+  // Last step synced 8 tokens (5 confirmed + 3 drafts); this step the 3 drafts
+  // were rejected, so only the 5-token prefix is still valid.
+  patch_req->forwarding_tokens = {10, 11, 12, 13, 14, 15, 16, 17};
+  patch_req->kv_cache_blocks = {101, 102, 103, 104};
+  patch_req->kv_cached_token_num = 5;
+  patch_req->forwarding_tokens_synced_num = 8;
+
+  ScheduleOutput src;
+  src.running_reqs = {patch_req};
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
+  EXPECT_TRUE(src.running_reqs_full.empty());
+  ASSERT_EQ(src.running_req_patches.size(), 1u);
+  const auto& patch = src.running_req_patches[0];
+  // Offset falls back from synced_num=8 to the safe prefix kv_cached_token_num=5.
+  EXPECT_EQ(patch->forwarding_tokens_offset, 5u);
+  // Tokens 15..17 are re-sent although already synced: the executor must drop
+  // the stale tail beyond the new offset before applying the delta.
+  EXPECT_EQ(patch->delta_forwarding_tokens, (std::vector<int>{15, 16, 17}));
+
+  EXPECT_EQ(patch_req->forwarding_tokens_synced_num, patch_req->forwarding_tokens.size());
+}
+
+// Full transfer serializes the launch-time snapshot's forwarding_tokens (or the
+// live vector when no snapshot exists). The synced num must advance to that
+// serialized token count, otherwise the first patch after a full transfer
+// resends the whole prompt: offset = min(0, kv_cached_token_num, size) = 0 hits
+// the executor's full-replace branch.
+TEST(ScheduleOutputTest, SnapshotTransferStateAdvancesSyncedNumAfterFullTransfer) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+
+  // req_a: full transfer with a snapshot; the live vector was already extended
+  // by a later launch, the snapshot is what SerializeInferRequests sends.
+  auto req_a = BuildInferRequest(request, 2201, /*patch_transfer=*/false);
+  req_a->forwarding_tokens = {10, 11, 12, 13, 999};
+  req_a->forwarding_tokens_synced_num = 0;  // reset by SetInferRequestTransferMode
+
+  // req_b: full transfer without a snapshot → the live vector is serialized.
+  auto req_b = BuildInferRequest(request, 2202, /*patch_transfer=*/false);
+  req_b->forwarding_tokens = {20, 21, 22};
+  req_b->forwarding_tokens_synced_num = 0;
+
+  ScheduleOutput src;
+  src.running_reqs = {req_a, req_b};
+
+  auto& snap_a = src.req_serialization_snapshots[req_a->req_id];
+  snap_a.forwarding_tokens = {10, 11, 12, 13};
+  snap_a.patch_transfer = false;
+  snap_a.patch_transfer_populated = true;
+
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
+  ASSERT_EQ(src.running_reqs_full.size(), 2u);
+  EXPECT_TRUE(src.running_req_patches.empty());
+
+  // Snapshot token count (4), not the polluted live size (5), not 0.
+  EXPECT_EQ(req_a->forwarding_tokens_synced_num, 4u);
+  // No snapshot → live vector size.
+  EXPECT_EQ(req_b->forwarding_tokens_synced_num, 3u);
+}
+
+// Fast-path safety: the previous schedule's full transfer advanced synced_num
+// to the prompt length; this schedule launched before the prefill finished
+// (kv_cached_token_num still 0), so the offset must clamp back to 0 and the
+// whole vector is resent from the safe prefix instead of assuming the executor
+// can merge starting from the prompt tail.
+TEST(ScheduleOutputTest, SnapshotTransferStateClampsOffsetWhilePrefillInFlight) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto patch_req = BuildInferRequest(request, 2203, true);
+  // Prompt of 4 tokens was full-transferred by the previous schedule...
+  patch_req->forwarding_tokens = {10, 11, 12, 13};
+  patch_req->kv_cache_blocks = {101, 102};
+  // ...but its prefill has not completed yet (fast path, max_depth=2).
+  patch_req->kv_cached_token_num = 0;
+  patch_req->forwarding_tokens_synced_num = 4;
+
+  ScheduleOutput src;
+  src.running_reqs = {patch_req};
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
+  EXPECT_TRUE(src.running_reqs_full.empty());
+  ASSERT_EQ(src.running_req_patches.size(), 1u);
+  const auto& patch = src.running_req_patches[0];
+  EXPECT_EQ(patch->forwarding_tokens_offset, 0u);
+  EXPECT_EQ(patch->delta_forwarding_tokens, (std::vector<int>{10, 11, 12, 13}));
+}
+
+// The full/patch split must prefer the snapshot's patch_transfer decision
+// (written by ModelDriver::SetInferRequestTransferMode into the per-schedule
+// req_serialization_snapshots) over the live req field, which a later schedule
+// step may clobber before this schedule's IPC serialization runs. Also proves
+// the patch payload (delta tokens) is computed from the launch-time snapshot,
+// not the clobbered live forwarding_tokens.
+TEST(ScheduleOutputTest, SnapshotTransferStatePrefersSnapshotPatchTransferOverLive) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+
+  // req_a: snapshot decision = patch (true); live flag clobbered to false.
+  auto req_a = BuildInferRequest(request, 2101, /*patch_transfer=*/false);
+  req_a->forwarding_tokens = {10, 11, 12, 13, 999};  // live copy polluted by a later launch
+  req_a->kv_cached_token_num = 4;
+  req_a->forwarding_tokens_synced_num = 2;
+
+  // req_b: snapshot decision = full (false); live flag clobbered to true.
+  auto req_b = BuildInferRequest(request, 2102, /*patch_transfer=*/true);
+
+  // req_c: snapshot exists but the decision was never populated → fall back
+  // to the live flag.
+  auto req_c = BuildInferRequest(request, 2103, /*patch_transfer=*/true);
+  req_c->forwarding_tokens = {20, 21, 22};
+  req_c->kv_cached_token_num = 3;
+  req_c->forwarding_tokens_synced_num = 1;
+
+  ScheduleOutput src;
+  src.running_reqs = {req_a, req_b, req_c};
+
+  auto& snap_a = src.req_serialization_snapshots[req_a->req_id];
+  snap_a.forwarding_tokens = {10, 11, 12, 13};  // launch-time copy
+  snap_a.kv_cached_token_num = 4;
+  snap_a.patch_transfer = true;
+  snap_a.patch_transfer_populated = true;
+
+  auto& snap_b = src.req_serialization_snapshots[req_b->req_id];
+  snap_b.patch_transfer = false;
+  snap_b.patch_transfer_populated = true;
+
+  auto& snap_c = src.req_serialization_snapshots[req_c->req_id];
+  snap_c.forwarding_tokens = req_c->forwarding_tokens;
+  snap_c.kv_cached_token_num = req_c->kv_cached_token_num;
+  // snap_c.patch_transfer_populated stays false.
+
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
+  // Populated snapshot decisions win over the live flags:
+  // req_a → patch, req_b → full.
+  ASSERT_EQ(src.running_reqs_full.size(), 1u);
+  EXPECT_EQ(src.running_reqs_full[0]->req_id, req_b->req_id);
+  ASSERT_EQ(src.running_req_patches.size(), 2u);
+
+  const auto& patch_a = src.running_req_patches[0];
+  EXPECT_EQ(patch_a->req_id, req_a->req_id);
+  // Delta comes from the SNAPSHOT tokens (offset 2 → {12, 13}), not the
+  // polluted live tail {12, 13, 999}.
+  EXPECT_EQ(patch_a->forwarding_tokens_offset, 2u);
+  EXPECT_EQ(patch_a->delta_forwarding_tokens, (std::vector<int>{12, 13}));
+
+  // Unpopulated snapshot falls back to the live flag: req_c → patch.
+  const auto& patch_c = src.running_req_patches[1];
+  EXPECT_EQ(patch_c->req_id, req_c->req_id);
+  EXPECT_EQ(patch_c->forwarding_tokens_offset, 1u);
+  EXPECT_EQ(patch_c->delta_forwarding_tokens, (std::vector<int>{21, 22}));
+}
+
+TEST(ScheduleOutputTest, SerializeScheduleOutputIsIdempotent) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto full_req = BuildInferRequest(request, 3001, false);
+  auto patch_req = BuildInferRequest(request, 3002, true);
+  patch_req->forwarding_tokens = {20, 21, 22, 23, 24};
+  patch_req->kv_cache_blocks = {201, 202, 203};
+  patch_req->kv_cached_token_num = 5;
+  patch_req->forwarding_tokens_synced_num = 2;
+
+  ScheduleOutput src;
+  src.running_reqs = {full_req, patch_req};
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+
+  const size_t bytes = ScheduleOutputParser::GetSerializedSize(&src);
+  std::vector<uint8_t> buffer_a(bytes);
+  std::vector<uint8_t> buffer_b(bytes);
+  size_t serialized_a = 0, serialized_b = 0;
+
+  // Serialize twice
+  EXPECT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer_a.data(), &serialized_a).OK());
+  EXPECT_TRUE(ScheduleOutputParser::SerializeScheduleOutput(&src, buffer_b.data(), &serialized_b).OK());
+
+  ASSERT_EQ(serialized_a, serialized_b);
+  EXPECT_EQ(std::memcmp(buffer_a.data(), buffer_b.data(), serialized_a), 0);
+
+  ScheduleOutput dst;
+  EXPECT_TRUE(ScheduleOutputParser::DeserializeScheduleOutput(buffer_a.data(), &dst).OK());
+  ASSERT_EQ(dst.running_req_patches.size(), 1u);
+  EXPECT_EQ(dst.running_req_patches[0]->delta_forwarding_tokens, (std::vector<int>{22, 23, 24}));
+  EXPECT_EQ(dst.running_req_patches[0]->delta_kv_cache_blocks, (std::vector<int>{201, 202, 203}));
+}
+
+// SnapshotTransferState advances forwarding_tokens_synced_num, so it is NOT
+// idempotent on the same ScheduleOutput: a second call re-slices the delta
+// from the advanced offset (empty delta here). This pins the "must be called
+// exactly once" contract from schedule_output.h; the only call site is
+// ModelDriver::HandleSchedule.
+TEST(ScheduleOutputTest, SnapshotTransferStateSecondCallReslicesFromAdvancedOffset) {
+  auto scheduler = std::make_shared<DummyBatchScheduler>();
+  auto schedule_processor = std::make_shared<DummyScheduleProcessor>();
+  schedule_processor->Initialize(scheduler);
+  ScheduleOutputParser::SetScheduleProcessor(schedule_processor);
+
+  auto input = std::make_shared<KsanaPythonInput>();
+  auto request = BuildRequest(input);
+  auto patch_req = BuildInferRequest(request, 3003, true);
+  patch_req->forwarding_tokens = {20, 21, 22, 23, 24};
+  patch_req->kv_cache_blocks = {201, 202, 203};
+  patch_req->kv_cached_token_num = 5;
+  patch_req->forwarding_tokens_synced_num = 2;
+
+  ScheduleOutput src;
+  src.running_reqs = {patch_req};
+  ASSERT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+  ASSERT_EQ(src.running_req_patches.size(), 1u);
+  EXPECT_EQ(src.running_req_patches[0]->forwarding_tokens_offset, 2u);
+  EXPECT_EQ(src.running_req_patches[0]->delta_forwarding_tokens, (std::vector<int>{22, 23, 24}));
+  EXPECT_EQ(patch_req->forwarding_tokens_synced_num, 5u);
+
+  // The second call re-slices from the advanced synced_num: offset jumps to
+  // the full size and the delta is empty. Duplicate calls are therefore
+  // forbidden by contract.
+  EXPECT_TRUE(ScheduleOutputParser::SnapshotTransferState(&src).OK());
+  ASSERT_EQ(src.running_req_patches.size(), 1u);
+  EXPECT_EQ(src.running_req_patches[0]->forwarding_tokens_offset, 5u);
+  EXPECT_TRUE(src.running_req_patches[0]->delta_forwarding_tokens.empty());
+  EXPECT_EQ(patch_req->forwarding_tokens_synced_num, 5u);
 }
 
 TEST(ScheduleOutputTest, ScheduleOutputPool) {

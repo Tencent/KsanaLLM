@@ -48,6 +48,8 @@ struct ScheduleOutput {
     structured_generator_configs.clear();
     need_create_generator_req_ids.clear();
     req_serialization_snapshots.clear();
+    running_reqs_full.clear();
+    running_req_patches.clear();
   }
 
   // 检查 batch 内每个活跃 req 是否还能再 push 一个 inflight task.
@@ -107,6 +109,8 @@ struct ScheduleOutput {
   void ClearRunningReqs() {
     running_reqs.clear();
     executor_running_reqs.clear();
+    running_reqs_full.clear();
+    running_req_patches.clear();
   }
 
   size_t schedule_id = DEFAULT_SCHEDULE_ID;
@@ -142,7 +146,9 @@ struct ScheduleOutput {
   // running, for executor process.
   std::vector<std::shared_ptr<ExecutorInferRequest>> executor_running_reqs;
 
-  // The incremental patch for running queue.
+  // running_reqs is partitioned into running_reqs_full (transferred in full) and
+  // running_req_patches (transferred as deltas).
+  std::vector<std::shared_ptr<InferRequest>> running_reqs_full;
   std::vector<std::shared_ptr<InferRequestPatch>> running_req_patches;
 
   // Structured generator configs for creating generators on Executor side
@@ -187,6 +193,10 @@ class ScheduleOutputParser {
   // We just assume the data memory is large enough, and do not check it.
   static Status SerializeScheduleOutput(const ScheduleOutput* schedule_output, void* ptr, size_t* bytes);
   static Status DeserializeScheduleOutput(const void* ptr, ScheduleOutput* schedule_output);
+
+  // Partition running_reqs into running_reqs_full / running_req_patches and advance
+  // forwarding_tokens_synced_num. Must be called exactly once before SerializeScheduleOutput.
+  static Status SnapshotTransferState(ScheduleOutput* schedule_output);
 
   // Get the serialized byte of a ScheduleOutput object.
   static size_t GetSerializedSize(const ScheduleOutput* schedule_output);
