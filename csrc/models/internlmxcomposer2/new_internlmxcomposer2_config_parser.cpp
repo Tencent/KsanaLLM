@@ -16,13 +16,14 @@ InternlmxComposer2ConfigParser::InternlmxComposer2ConfigParser() {}
 InternlmxComposer2ConfigParser::~InternlmxComposer2ConfigParser() {}
 
 Status InternlmxComposer2ConfigParser::ParseModelConfig(const nlohmann::json &config_json,
-                                                           const ParallelismBasicConfig &parallel_basic_config,
-                                                           const std::string &model_dir,
-                                                           std::shared_ptr<BaseModelConfig> &model_config) {
+                                                        const ParallelismBasicConfig &parallel_basic_config,
+                                                        const std::string &model_dir,
+                                                        std::shared_ptr<BaseModelConfig> &model_config) {
   std::shared_ptr<InternlmxComposer2Config> config = std::make_shared<InternlmxComposer2Config>();
   model_config = config;
 
   config->weight_data_type = GetModelDataType(config_json);
+  config->type = config_json.value("model_type", "internlmxcomposer2");
 
   config->head_num = config_json.value("num_attention_heads", 32);
   config->num_key_value_heads = config_json.value("num_key_value_heads", 8);
@@ -34,6 +35,7 @@ Status InternlmxComposer2ConfigParser::ParseModelConfig(const nlohmann::json &co
   config->layernorm_eps = config_json.value("rms_norm_eps", 1e-5f);
   config->start_id = config_json.value("bos_token_id", 1);
   config->end_id = config_json.value("eos_token_id", 2);
+  config->end_ids = std::vector<uint32_t>{config->end_id};
   config->pad_id = config_json.value("pad_token_id", 2);
   config->max_position_embeddings = config_json.value("max_position_embeddings", 32768);
 
@@ -47,6 +49,7 @@ Status InternlmxComposer2ConfigParser::ParseModelConfig(const nlohmann::json &co
   } else {
     config->size_per_head = config->hidden_units / config->head_num;
   }
+  config->rotary_embedding = config->size_per_head;
 
   config->is_visual = true;
   config->has_plora = true;
@@ -57,9 +60,9 @@ Status InternlmxComposer2ConfigParser::ParseModelConfig(const nlohmann::json &co
 }
 
 Status InternlmxComposer2ConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
-                                                           std::shared_ptr<InternlmxComposer2Config> config) {
-  config->is_quant = config_json.contains("quantization_config");
-  if (config->is_quant) {
+                                                        std::shared_ptr<InternlmxComposer2Config> config) {
+  config->quant = config_json.contains("quantization_config") ? &config->quant_config : nullptr;
+  if (config->quant != nullptr) {
     std::string quant_method = config_json["quantization_config"].value("quant_method", "");
     if (quant_method == "modelopt") {
       std::string algo = config_json["quantization_config"].value("quant_algo", "");
@@ -77,4 +80,3 @@ Status InternlmxComposer2ConfigParser::ParseQuantConfig(const nlohmann::json &co
 }
 
 }  // namespace ksana_llm
-

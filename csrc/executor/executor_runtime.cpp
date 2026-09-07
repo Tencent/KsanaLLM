@@ -30,7 +30,7 @@ void ExecutorRuntime::SetModelInstance(std::shared_ptr<ModelInstance> model_inst
   model_instance_ = model_instance;
 }
 
-void ExecutorRuntime::SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight) {
+void ExecutorRuntime::SetModelWeight(std::shared_ptr<BaseWeight> model_weight) {
   model_weight_ = model_weight;
 }
 

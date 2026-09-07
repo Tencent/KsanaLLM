@@ -12,7 +12,7 @@ namespace ksana_llm {
 
 FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creation_context,
                                const AttentionCreationConfig& attn_config)
-    : reuse_prefix_caching_(attn_config.reuse_prefix_caching),
+    : reuse_prefix_caching_(attn_config.layer_info.reuse_prefix_caching),
       context_(creation_context.context),
       rank_(creation_context.rank),
       enable_blocked_multi_token_forwarding_kv_(
@@ -21,24 +21,24 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
   flash_attention_layer_ = std::make_shared<FlashAttentionLayer>();
 
   std::vector<std::any> attention_param;
-  attention_param.push_back(attn_config.model_config.quant_config.method);  // for quant method
-  attention_param.push_back(attn_config.model_config.layernorm_eps);        // for q k layernorm
-  attention_param.push_back(attn_config.model_config.use_qk_norm);
+  attention_param.push_back(attn_config.layer_info.quant_method);             // for quant method
+  attention_param.push_back(attn_config.layer_info.base_cfg->layernorm_eps);  // for q k layernorm
+  attention_param.push_back(attn_config.layer_info.base_cfg->use_qk_norm);
   attention_param.push_back(attn_config.idx);
-  attention_param.push_back(attn_config.layer_num_on_node);
-  attention_param.push_back(attn_config.max_position_embeddings);
-  attention_param.push_back(attn_config.head_num_per_tp);
-  attention_param.push_back(attn_config.num_kv_heads_per_tp);
-  attention_param.push_back(attn_config.size_per_head);
-  attention_param.push_back(attn_config.stride_size);
-  attention_param.push_back(attn_config.tensor_para_size);
-  attention_param.push_back(attn_config.kv_cache_dtype);
+  attention_param.push_back(attn_config.layer_info.layer_num_on_node);
+  attention_param.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);
+  attention_param.push_back(attn_config.layer_info.head_num_per_tp);
+  attention_param.push_back(attn_config.layer_info.num_kv_heads_per_tp);
+  attention_param.push_back(attn_config.layer_info.base_cfg->size_per_head);
+  attention_param.push_back(attn_config.layer_info.stride_size);
+  attention_param.push_back(attn_config.layer_info.tensor_para_size);
+  attention_param.push_back(attn_config.layer_info.kv_cache_dtype);
   attention_param.push_back(
-      attn_config.model_config.k_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
+      attn_config.layer_info.k_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
   attention_param.push_back(
-      attn_config.model_config.v_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
-  attention_param.push_back(attn_config.rotary_embedding);
-  attention_param.push_back(attn_config.rope_theta);
+      attn_config.layer_info.v_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_theta);
   // new add for mla
   attention_param.push_back(zero);
   attention_param.push_back(zero);
@@ -47,27 +47,27 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
   attention_param.push_back(zero);
   // end new add for mla
   attention_param.push_back(is_neox);
-  attention_param.push_back(attn_config.position_encoding);
-  attention_param.push_back(attn_config.cos_sin_cache_ptr);
-  attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);
-  attention_param.push_back(attn_config.max_batch_size);
+  attention_param.push_back(attn_config.layer_info.position_encoding);
+  attention_param.push_back(attn_config.layer_info.cos_sin_cache_ptr);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);
+  attention_param.push_back(attn_config.layer_info.max_batch_size);
   // add for applying temperature tuning
-  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);
-  attention_param.push_back(attn_config.model_config.attn_scale);
-  attention_param.push_back(attn_config.model_config.floor_scale);
+  attention_param.push_back(attn_config.layer_info.attn_temperature_tuning);
+  attention_param.push_back(attn_config.layer_info.attn_scale);
+  attention_param.push_back(attn_config.layer_info.floor_scale);
   // end for applying temperature tuning
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);
-  if (attn_config.model_config.rope_scaling_factor_config.type == "mrope") {
-    flash_attention_param.push_back(attn_config.mrope_section_ptr);
+  if (attn_config.layer_info.base_cfg->rope_scaling_factor_config.type == "mrope") {
+    flash_attention_param.push_back(attn_config.layer_info.mrope_section_ptr);
     use_mrotary_ = true;
-  } else if (attn_config.model_config.rope_scaling_factor_config.type == "xdrope") {
-    flash_attention_param.push_back(attn_config.xdrope_section_ptr);
+  } else if (attn_config.layer_info.base_cfg->rope_scaling_factor_config.type == "xdrope") {
+    flash_attention_param.push_back(attn_config.layer_info.xdrope_section_ptr);
     use_xdrotary_ = true;
   } else {
     flash_attention_param.push_back(nullptr);
   }
-  flash_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
+  flash_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
   flash_attention_layer_->Init(flash_attention_param, creation_context.runtime_config, context_, rank_);
   // Workspace sizing for Kunlun: Q + K + V contiguous buffers.
   // Must be sized by max_step_token_num (total tokens in one forward step), NOT max_batch_size
@@ -80,10 +80,11 @@ FlashAttention::FlashAttention(bool is_neox, const LayerCreationContext& creatio
   size_t flash_ws_size;
 #ifdef ENABLE_KUNLUN
   flash_ws_size = static_cast<size_t>(creation_context.runtime_config.max_step_token_num) *
-                  static_cast<size_t>(attn_config.stride_size) * GetTypeSize(attn_config.model_config.weight_data_type);
+                  static_cast<size_t>(attn_config.layer_info.stride_size) *
+                  GetTypeSize(attn_config.layer_info.base_cfg->weight_data_type);
 #else
-  flash_ws_size =
-      static_cast<size_t>(attn_config.max_batch_size) * static_cast<size_t>(attn_config.stride_size) * sizeof(uint16_t);
+  flash_ws_size = static_cast<size_t>(attn_config.layer_info.max_batch_size) *
+                  static_cast<size_t>(attn_config.layer_info.stride_size) * sizeof(uint16_t);
 #endif
   // Ensure at least 8MB for safety (covers max_step_tokens * stride * fp16).
   flash_ws_size = std::max(flash_ws_size, static_cast<size_t>(8 * 1024 * 1024));

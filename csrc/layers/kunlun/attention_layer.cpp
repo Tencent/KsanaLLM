@@ -57,13 +57,13 @@ Status AttentionLayer::Init(const std::vector<std::any>& parameters, const Runti
   max_position_embeddings_ = std::any_cast<const int>(parameters[parameter_index++]);
   num_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
   num_kv_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
-  head_size_ = std::any_cast<const int>(parameters[parameter_index++]);
+  head_size_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   stride_size_ = std::any_cast<const int>(parameters[parameter_index++]);
   tensor_para_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   kv_cache_dtype_ = std::any_cast<DataType>(parameters[parameter_index++]);
   k_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
   v_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
-  uint32_t rotary_dim = std::any_cast<const int>(parameters[parameter_index++]);
+  uint32_t rotary_dim = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   base_ = std::any_cast<const float>(parameters[parameter_index++]);
   qk_rope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   qk_nope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);

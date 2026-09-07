@@ -20,9 +20,7 @@ namespace ksana_llm {
 
 namespace {
 
-bool UseFastBfp16Fc() {
-  return IsEnvEnabled("USE_FAST_BFP16_FC") || IsEnvEnabled("KSANA_USE_FAST_BFP16_FC");
-}
+bool UseFastBfp16Fc() { return IsEnvEnabled("USE_FAST_BFP16_FC") || IsEnvEnabled("KSANA_USE_FAST_BFP16_FC"); }
 
 }  // namespace
 
@@ -31,13 +29,12 @@ Status MatMulLayer::Init(const std::vector<std::any>& parameters, const RuntimeC
   context_ = context;
   rank_ = rank;
   inter_data_type_ = runtime_config.inter_data_type;
-  use_fast_bfp16_fc_ =
-      (runtime_config.use_fast_bfp16_fc || UseFastBfp16Fc()) && inter_data_type_ == TYPE_BF16;
+  use_fast_bfp16_fc_ = (runtime_config.use_fast_bfp16_fc || UseFastBfp16Fc()) && inter_data_type_ == TYPE_BF16;
   if (use_fast_bfp16_fc_) {
-    ModelConfig model_config;
     size_t max_k = 32768;
-    if (Singleton<Environment>::GetInstance()->GetModelConfig(model_config).OK()) {
-      max_k = std::max(static_cast<size_t>(model_config.hidden_units), static_cast<size_t>(model_config.inter_size));
+    auto base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+    if (base_cfg != nullptr) {
+      max_k = std::max(static_cast<size_t>(base_cfg->hidden_units), static_cast<size_t>(base_cfg->inter_size));
       if (max_k == 0) {
         max_k = 32768;
       }

@@ -191,7 +191,8 @@ size_t CutlassGroupWint4Afp8MoeLayer::GetWorkspaceSize() {
   return max_ws_bytes_;
 }
 
-Status CutlassGroupWint4Afp8MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status CutlassGroupWint4Afp8MoeLayer::Preprocess(const LayerCreateInfo& layer_info,
+                                                 const RuntimeConfig& runtime_config) {
   const size_t record_iters = GetEnvAsPositiveInt("QUANT_PROFILE", 15);
   if (record_iters == 0) {
     KLLM_LOG_DEBUG << "$QUANT_PROFILE==0, Skipping CutlassGroupWint4Afp8MoeLayer Preprocess";

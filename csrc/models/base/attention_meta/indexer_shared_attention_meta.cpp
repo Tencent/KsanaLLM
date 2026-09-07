@@ -3,25 +3,23 @@
 ==============================================================================*/
 
 #include "models/base/attention_meta/indexer_shared_attention_meta.h"
-
 #include "configure/environment.h"
 #include "utils/memory_utils.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
-void IndexerSharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                      int rank) {
-  if (!model_config.use_dsa) {
+void IndexerSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int rank) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+  if (base_cfg->dsa == nullptr) {
     return;
   }
-  InitCore(model_config, runtime_config, rank, /*compress_ratio_val=*/1);
+  InitCore(runtime_config, rank, /*compress_ratio_val=*/1);
 }
 
-void IndexerSharedAttentionMeta::InitCore(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                          int rank, int compress_ratio_val) {
+void IndexerSharedAttentionMeta::InitCore(const RuntimeConfig& runtime_config, int rank, int compress_ratio_val) {
   compress_ratio = compress_ratio_val;
-  attn_dp_group_id =
-      static_cast<uint32_t>(rank / runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+  attn_dp_group_id = static_cast<uint32_t>(rank / runtime_config.parallel_basic_config.attn_tensor_parallel_size);
   max_chunked_q_tokens = static_cast<int>(
       ComputeIndexerMaxQChunkSize(runtime_config.max_seq_len / compress_ratio_val, runtime_config.max_step_token_num));
   max_chunked_kv_tokens = static_cast<int>(runtime_config.max_chunked_kv_tokens);

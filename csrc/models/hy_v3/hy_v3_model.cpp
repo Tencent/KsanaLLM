@@ -37,7 +37,7 @@ HyV3DecoderLayer::HyV3DecoderLayer(int layer_idx, bool is_moe, TensorBuffer* moe
 
   if (is_moe) {
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                            model_creation_config.attn_config.model_config.quant_config.backend);
+                                            model_creation_config.attn_config.layer_info.quant_backend);
     moe_ = std::make_shared<MoE>(
         layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight", layer_prefix + ".mlp.experts.down_proj.weight",
         layer_prefix + ".mlp.gate.e_score_correction_bias", creation_context, MoeScaleNormMode::NO_NORM);
@@ -122,9 +122,11 @@ HyV3MtpLayer::HyV3MtpLayer(int layer_idx, LayerCreationContext& creation_context
                            ModelCreationConfig& model_creation_config,
                            std::shared_ptr<HyV3DecoderLayer> decoder_layer) {
   enorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                       creation_context);
   hnorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.hnorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                       creation_context);
 
   concat_layer_ = std::make_shared<ConcatLayer>();
   concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -133,7 +135,7 @@ HyV3MtpLayer::HyV3MtpLayer(int layer_idx, LayerCreationContext& creation_context
   gather_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 
   eh_proj_ = std::make_shared<Linear>(fmt::format("model.layers.{}.eh_proj.weight", layer_idx), creation_context,
-                                      model_creation_config.attn_config.model_config.quant_config.backend);
+                                      model_creation_config.attn_config.layer_info.quant_backend);
 
   decoder_layer_ = decoder_layer;
   tp_comm_ = std::make_shared<TpCommunicator>();
@@ -170,19 +172,19 @@ Status HyV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, ForwardingCon
   return Status();
 }
 
-Status HyV3::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status HyV3::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
 }
 
 Status HyV3::CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) {
-  auto& model_config = model_creation_config.attn_config.model_config;
-  DataType weight_type = model_config.weight_data_type;
-  first_k_dense_replace_ = model_config.moe_config.first_k_dense_replace;
+  const auto* base_cfg = model_creation_config.attn_config.layer_info.base_cfg;
+  DataType weight_type = base_cfg->weight_data_type;
+  first_k_dense_replace_ = base_cfg->moe->first_k_dense_replace;
 
   size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  size_t moe_buffer_size = max_token_num * model_config.hidden_units;
+  size_t moe_buffer_size = max_token_num * base_cfg->hidden_units;
   moe_buffer_ = creation_context.buffer_mgr_->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
@@ -204,12 +206,11 @@ Status HyV3::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& fo
   return Status();
 }
 
-HyV3Model::HyV3Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                     std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+HyV3Model::HyV3Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                     std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  hy_v3_.GetModelRunConfig(model_run_config, model_config);
+  hy_v3_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 
@@ -217,12 +218,12 @@ Status HyV3Model::CreateLayers(LayerCreationContext& creation_context, ModelCrea
   STATUS_CHECK_RETURN(hy_v3_.CreateLayers(creation_context, model_creation_config));
 
   // Create MTP (NextN) layers when MTP is active.
-  auto& model_config = model_creation_config.attn_config.model_config;
-  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config.num_layer)) {
-    const int first_k_dense_replace = model_config.moe_config.first_k_dense_replace;
-    const DataType weight_type = model_config.weight_data_type;
+  const auto* base_cfg = model_creation_config.attn_config.layer_info.base_cfg;
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(base_cfg->num_layer)) {
+    const int first_k_dense_replace = base_cfg->moe->first_k_dense_replace;
+    const DataType weight_type = base_cfg->weight_data_type;
     const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-    const size_t moe_buffer_size = max_token_num * model_config.hidden_units;
+    const size_t moe_buffer_size = max_token_num * base_cfg->hidden_units;
     TensorBuffer* mtp_moe_buffer =
         CommonModel::GetBufferManager()->CreateBufferTensor("mtp_moe_buffer", {moe_buffer_size}, weight_type);
 
@@ -242,14 +243,14 @@ Status HyV3Model::CreateLayers(LayerCreationContext& creation_context, ModelCrea
     if (context_->global->IsSamplingNode()) {
       nextn_shared_head_norm_ = std::make_unique<Layernorm>(
           fmt::format("model.layers.{}.final_layernorm.weight", pipeline_config_.lower_nextn_layer_idx),
-          model_config.layernorm_eps, creation_context);
+          base_cfg->layernorm_eps, creation_context);
     }
 
     // Allocate and inject the next-step hidden buffer for MTP (owned by the model).
     if (creation_context.runtime_config.mtp_step_num > 0) {
       next_step_hidden_tensors_ = {
           Tensor(MemoryLocation::LOCATION_DEVICE, weight_type,
-                 {max_token_num * model_config.hidden_units * model_config.mhc_config.hc_mult})};
+                 {max_token_num * base_cfg->hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1)})};
       forwarding_context_->GetForwardingBuffers()->SetExternalNextStepHiddenBuffer(&next_step_hidden_tensors_);
     }
 

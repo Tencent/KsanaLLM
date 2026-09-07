@@ -22,6 +22,7 @@
 #include "models/common/common_model.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta_creator.h"
+#include "models/kimi_linear/kimi_linear_config.h"
 #include "modules/attention/kimi_delta_attention.h"
 #include "tests/test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
@@ -38,8 +39,8 @@ constexpr size_t kLongPrefillTokens = 80;
 
 bool HasKdaAotArtifacts(uint32_t num_heads) {
   const std::string kernels_dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
-  const std::string stem = "fused_recurrent_kda_packed_decode_kernel_H_" + std::to_string(num_heads) +
-                           "_BK_128_BV_32_LB_0_SSM_fp32";
+  const std::string stem =
+      "fused_recurrent_kda_packed_decode_kernel_H_" + std::to_string(num_heads) + "_BK_128_BV_32_LB_0_SSM_fp32";
   const std::string canary = kernels_dir + "/kda/" + stem;
   return std::filesystem::exists(canary + ".json") && std::filesystem::exists(canary + ".cubin");
 }
@@ -65,16 +66,16 @@ bfloat16 MakePseudoBf16(size_t index) {
 
 class KimiDeltaAttentionTestModel : public CommonModel {
  public:
+  using CommonModel::base_model_config_;
   using CommonModel::context_;
   using CommonModel::forwarding_context_;
-  using CommonModel::model_config_;
 
   std::unique_ptr<KimiDeltaAttention> kda_;
 
-  KimiDeltaAttentionTestModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                              std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+  KimiDeltaAttentionTestModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                              std::shared_ptr<BaseWeight> base_weight,
                               std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-      : CommonModel(model_config, runtime_config, rank, context) {
+      : CommonModel(runtime_config, rank, context) {
     ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::NO_ROPE;
     CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
@@ -98,9 +99,9 @@ class KimiDeltaAttentionTestModel : public CommonModel {
     forwarding_context_->GetModelInput()->ParseFromRequests(forward_reqs);
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
-    const size_t hidden_units = model_config_.hidden_units;
+    const size_t hidden_units = base_model_config_->hidden_units;
     hidden_buffer_tensors_0[0].shape = {forwarding_context_->GetModelInput()->input_ids.shape[0], hidden_units};
-    hidden_buffer_tensors_0[0].dtype = model_config_.weight_data_type;
+    hidden_buffer_tensors_0[0].dtype = base_model_config_->weight_data_type;
 
     std::vector<bfloat16> input_bf16;
     input_bf16.reserve(hidden_buffer_tensors_0[0].GetElementNumber());
@@ -138,10 +139,13 @@ class KimiDeltaAttentionTestModel : public CommonModel {
 
 class KimiDeltaAttentionWeight : public BaseWeight {
  public:
-  KimiDeltaAttentionWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  KimiDeltaAttentionWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                            std::shared_ptr<Context> context)
-      : BaseWeight(model_config, runtime_config, rank, context) {}
+      : BaseWeight(runtime_config, rank, context), base_cfg_(&model_config) {}
   ~KimiDeltaAttentionWeight() override = default;
+
+ private:
+  const BaseModelConfig* base_cfg_ = nullptr;
 
   Tensor GetModelWeights(const std::string& weight_name) override {
     if (weights_map_.count(weight_name)) {
@@ -151,11 +155,11 @@ class KimiDeltaAttentionWeight : public BaseWeight {
   }
 
   void AddKdaWeights() {
-    const size_t hidden = model_config_.hidden_units;
-    const size_t heads = model_config_.head_num;
-    const size_t head_dim = model_config_.kimi_linear_config.head_dim;
+    const size_t hidden = base_cfg_->hidden_units;
+    const size_t heads = base_cfg_->head_num;
+    const size_t head_dim = base_cfg_->kimi_linear->head_dim;
     const size_t proj = heads * head_dim;
-    const bool use_full_rank_gate = model_config_.kimi_linear_config.use_full_rank_gate;
+    const bool use_full_rank_gate = base_cfg_->kimi_linear->use_full_rank_gate;
     const std::string prefix = "model.layers.0.self_attn";
 
     auto add_bf16 = [&](const std::string& name, const std::vector<size_t>& shape) {
@@ -224,23 +228,28 @@ class KimiDeltaAttentionTest : public testing::Test {
     context->device->ext->InitNcclParam(nccl_uid);
 
     env->ParseConfig(config_path, std::filesystem::absolute(config_path_relate.parent_path() / "deepseekv2").string());
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config, /*enable_mtp=*/false);
+    // deepseekv2 parses into a DeepSeekV3Config; rebuild as KimiLinearConfig so the
+    // kimi_linear pointer is bound to its value member.
+    model_config = std::make_shared<KimiLinearConfig>();
+    CopyDeepSeekV3ConfigFields(*std::static_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig()),
+                               *static_cast<DeepSeekV3Config*>(model_config.get()));
+    model_config->moe = &model_config->moe_config;
+    model_config->mla = &model_config->mla_config;
+    model_config->kimi_linear = &model_config->kimi_linear_config;
+    model_config->quant = nullptr;
+    InitPipelineConfigForTest(env, *model_config, /*enable_mtp=*/false);
 
-    model_config.num_layer = 1;
-    model_config.num_nextn_predict_layers = 0;
-    model_config.use_linear_attn = true;
-    model_config.use_mla = true;
-    model_config.is_quant = false;
-    model_config.weight_data_type = TYPE_BF16;
-    model_config.quant_config.method = QUANT_NONE;
-    model_config.kimi_linear_config.head_dim = kKdaHeadDim;
-    model_config.kimi_linear_config.short_conv_kernel_size = kKdaConvWidth;
-    model_config.kimi_linear_config.use_full_rank_gate = false;
-    model_config.kimi_linear_config.gate_lower_bound.reset();
-    model_config.kimi_linear_config.kda_layers = {1};
+    model_config->num_layer = 1;
+    model_config->num_nextn_predict_layers = 0;
+    model_config->use_linear_attn = true;
+    model_config->weight_data_type = TYPE_BF16;
+    model_config->kimi_linear_config.head_dim = kKdaHeadDim;
+    model_config->kimi_linear_config.short_conv_kernel_size = kKdaConvWidth;
+    model_config->kimi_linear_config.use_full_rank_gate = false;
+    model_config->kimi_linear_config.gate_lower_bound.reset();
+    model_config->kimi_linear_config.kda_layers = {1};
 
-    env->SetModelConfig(model_config);
+    env->SetBaseModelConfig(model_config);
 
     PipelineConfig forced_pipeline;
     env->GetPipelineConfig(forced_pipeline);
@@ -248,7 +257,7 @@ class KimiDeltaAttentionTest : public testing::Test {
     forced_pipeline.upper_layer_idx = 0;
     env->SetPipelineConfig(forced_pipeline);
 
-    SkipIfKdaUnavailable(static_cast<uint32_t>(model_config.head_num));
+    SkipIfKdaUnavailable(static_cast<uint32_t>(model_config->head_num));
 
     env->GetRuntimeConfig(runtime_config);
     runtime_config.inter_data_type = TYPE_BF16;
@@ -312,19 +321,19 @@ class KimiDeltaAttentionTest : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(blocks_needed, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
     forward.atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     return forward;
   }
 
   void RunPrefillAndOptionalDecode(bool use_full_rank_gate, size_t prefill_tokens, bool run_decode) {
     SetDevice(0);
-    model_config.kimi_linear_config.use_full_rank_gate = use_full_rank_gate;
-    auto base_weight = std::make_shared<KimiDeltaAttentionWeight>(model_config, runtime_config, 0, context);
+    model_config->kimi_linear_config.use_full_rank_gate = use_full_rank_gate;
+    auto base_weight = std::make_shared<KimiDeltaAttentionWeight>(*model_config, runtime_config, 0, context);
     base_weight->AddKdaWeights();
     std::shared_ptr<BaseWeight> bs1 = base_weight;
-    auto test_model = std::make_shared<KimiDeltaAttentionTestModel>(
-        model_config, runtime_config, 0, context, bs1, block_cache_layout_);
+    auto test_model =
+        std::make_shared<KimiDeltaAttentionTestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
 
     auto inflight_mgr = std::make_shared<InflightResourceManager>();
     auto slot_res = std::make_shared<CompressorSlotResource>();
@@ -351,7 +360,7 @@ class KimiDeltaAttentionTest : public testing::Test {
     ASSERT_TRUE(test_model->RunKda({forward}).OK());
   }
 
-  ModelConfig model_config;
+  std::shared_ptr<KimiLinearConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;

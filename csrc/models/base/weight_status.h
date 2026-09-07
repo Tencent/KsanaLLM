@@ -7,7 +7,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "configure/model_config_parser.h"
+#include "configure/model_structures.h"
 
 namespace ksana_llm {
 

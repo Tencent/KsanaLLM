@@ -48,7 +48,7 @@ class ForwardTest : public testing::Test {
  protected:
   void SetUp() override {
     context_ = std::make_shared<Context>();
-    // 解析 config.json，初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json，初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / "../../../examples/llama7b/ksana_llm.yaml";
@@ -56,8 +56,8 @@ class ForwardTest : public testing::Test {
 
     const auto& env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     BlockManagerConfig block_manager_config;
@@ -100,14 +100,14 @@ class ForwardTest : public testing::Test {
   std::pair<std::shared_ptr<LlamaModel>, std::shared_ptr<BaseWeight>> LoadModel() {
     int device_id = 0;
     SetDevice(device_id);
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       return {nullptr, nullptr};
     }
 
     std::shared_ptr<BaseWeight> llama_weight =
-        std::make_shared<LlamaWeight<weight_data_type>>(model_config, runtime_config, 0, context_);
+        std::make_shared<LlamaWeight<weight_data_type>>(*model_config, runtime_config, 0, context_);
     // Start Loader Weight
     ModelFileFormat model_file_format;
     std::vector<std::string> weights_file_list = SearchLocalPath(model_path, model_file_format);
@@ -124,14 +124,14 @@ class ForwardTest : public testing::Test {
       std::vector<std::string> weight_name_list = weights_loader->GetTensorNameList();
       std::vector<std::string> custom_name_list;
 
-      GetCustomNameList(model_config.path, model_config.type, weight_name_list, custom_name_list, model_file_format);
+      GetCustomNameList(model_config->path, model_config->type, weight_name_list, custom_name_list, model_file_format);
 
       llama_weight->LoadWeightsFromFile(weights_loader, weight_name_list, custom_name_list);
       StreamSynchronize(context_->device->GetMemoryManageStream());
     }
     llama_weight->ProcessWeights();  // End Loader Weight
     std::shared_ptr<LlamaModel> llama =
-        std::make_shared<LlamaModel>(model_config, runtime_config, 0, context_, llama_weight, block_cache_layout_);
+        std::make_shared<LlamaModel>(runtime_config, 0, context_, llama_weight, block_cache_layout_);
 
     return {llama, llama_weight};
   }
@@ -154,7 +154,7 @@ class ForwardTest : public testing::Test {
     // 创建 ForwardRequest
     ForwardRequest forward;
     std::vector<int> input_ids = {1, 529};  // 示例输入 token
-    ForwardRequestBuilderForTest request_builder(model_config, runtime_config, cache_manager_);
+    ForwardRequestBuilderForTest request_builder(*model_config, runtime_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
     // 设置 request_target 参数，使用 GATHER_ALL 模式
@@ -274,7 +274,7 @@ class ForwardTest : public testing::Test {
     // 创建 ForwardRequest
     ForwardRequest forward;
     std::vector<int> input_ids = {1, 529};  // 示例输入 token
-    ForwardRequestBuilderForTest request_builder(model_config, runtime_config, cache_manager_);
+    ForwardRequestBuilderForTest request_builder(*model_config, runtime_config, cache_manager_);
     request_builder.CreateForwardRequest(1, forward, input_ids);
 
     // 设置 request_target 参数，使用 GATHER_ALL 模式
@@ -361,7 +361,7 @@ class ForwardTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   std::shared_ptr<Context> context_{nullptr};
   std::shared_ptr<MemoryAllocatorInterface> memory_allocator_ = nullptr;
@@ -372,18 +372,14 @@ class ForwardTest : public testing::Test {
 
 TEST_F(ForwardTest, LogitsGatherAllTest) {
   // fp16 forward
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.quant_config.method = QUANT_NONE;
+  model_config->weight_data_type = TYPE_FP16;
   std::cout << "Test TYPE_FP16 weight_data_type with logits GATHER_ALL." << std::endl;
   TestLogitsGatherAll<float16>();
 }
 
 TEST_F(ForwardTest, LayernormGatherAllTest) {
   // fp16 forward
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.quant_config.method = QUANT_NONE;
+  model_config->weight_data_type = TYPE_FP16;
   std::cout << "Test TYPE_FP16 weight_data_type with layernorm GATHER_ALL." << std::endl;
   TestLayernormGatherAll<float16>();
 }

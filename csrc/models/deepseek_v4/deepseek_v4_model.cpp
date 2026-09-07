@@ -24,7 +24,7 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
       rank_(creation_context.rank),
-      num_hash_layers_(model_creation_config.attn_config.model_config.num_hash_layers),
+      num_hash_layers_(model_creation_config.attn_config.layer_info.base_cfg->num_hash_layers),
       mhc_buffers_(mhc_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
@@ -45,7 +45,7 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       shared_expert_->SetParallelBuffers(shared_expert_inter_buffer, shared_expert_output_buffer);
     }
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                            model_creation_config.attn_config.model_config.quant_config.backend);
+                                            model_creation_config.attn_config.layer_info.quant_backend);
     const bool is_hash_layer = layer_idx < static_cast<int>(num_hash_layers_);
     if (is_hash_layer) {
       // DSv4 hash layers feed a per-token-id expert lookup table (tid2eid)
@@ -53,7 +53,7 @@ DeepSeekV4DecoderLayer::DeepSeekV4DecoderLayer(int layer_idx, bool is_moe, Layer
       moe_ = std::make_shared<MoE>(layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight",
                                    layer_prefix + ".mlp.experts.down_proj.weight", layer_prefix + ".mlp.gate.tid2eid",
                                    creation_context, moe_scale_norm_mode);
-    } else if (model_creation_config.attn_config.model_config.moe_config.use_e_score_correction_bias) {
+    } else if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
       moe_ = std::make_shared<MoE>(
           layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight", layer_prefix + ".mlp.experts.down_proj.weight",
           layer_prefix + ".mlp.gate.e_score_correction_bias", creation_context, moe_scale_norm_mode);
@@ -141,23 +141,23 @@ Status DeepSeekV4DecoderLayer::Forward(std::vector<Tensor>& residual_buffer, con
     STATUS_CHECK_RETURN(
         CommonMlp(hidden_buffer_tensors_0, reduce_buffer_tensors, is_multi_token_forward, forwarding_context));
 
-  // When using Expert-Parallel (EP) parallelism, Data-Parallel (DP) parallelism is enabled by default.
-  // Since under EP, the MOE portion only computes the current DP data, so the data needs to be restored to the complete
-  // length when MOE computation is finished.
-  if (ep_dp_memcpy_active) {
-    PROFILE_EVENT_SCOPE(Dsv4LayerForward, fmt::format("Dsv4LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
-                        rank_);
-    std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
-    Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
-    MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + dp_bytes_offset, reduce_buffer_tensors[0].GetPtr<void>(),
-                dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
-    hidden_buffer_tensors_0[0].shape = {residual_buffer[0].shape[0], reduce_buffer_tensors[0].shape[1]};
-    reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
-    residual_buffer[0].shape = hidden_buffer_tensors_0[0].shape;
-  }
+    // When using Expert-Parallel (EP) parallelism, Data-Parallel (DP) parallelism is enabled by default.
+    // Since under EP, the MOE portion only computes the current DP data, so the data needs to be restored to the
+    // complete length when MOE computation is finished.
+    if (ep_dp_memcpy_active) {
+      PROFILE_EVENT_SCOPE(Dsv4LayerForward, fmt::format("Dsv4LayerForward_Memcpy_seq{}", residual_buffer[0].shape[0]),
+                          rank_);
+      std::swap(reduce_buffer_tensors, hidden_buffer_tensors_0);
+      Stream& stream = forwarding_context.GetContext()->device->GetPrimaryComputeStream();
+      MemcpyAsync(hidden_buffer_tensors_0[0].GetPtr<void>() + dp_bytes_offset, reduce_buffer_tensors[0].GetPtr<void>(),
+                  dp_bytes, MEMCPY_DEVICE_TO_DEVICE, stream);
+      hidden_buffer_tensors_0[0].shape = {residual_buffer[0].shape[0], reduce_buffer_tensors[0].shape[1]};
+      reduce_buffer_tensors[0].shape = hidden_buffer_tensors_0[0].shape;
+      residual_buffer[0].shape = hidden_buffer_tensors_0[0].shape;
+    }
 
-  tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
-  MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
+    tp_comm_->AllReduce(reduce_buffer_tensors, hidden_buffer_tensors_0, is_multi_token_forward, forwarding_context);
+    MODEL_PERF_OP_END(forwarding_context.current_forward_metrics, ForwardProfileOp::kFfn, ffn_t);
   }
 
   // FFN mhc post
@@ -285,20 +285,22 @@ Status DeepSeekV4DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tens
 DeepSeekV4MtpLayer::DeepSeekV4MtpLayer(const int layer_idx, LayerCreationContext& creation_context,
                                        ModelCreationConfig& model_creation_config,
                                        std::shared_ptr<DeepSeekV4DecoderLayer> decoder_layer)
-    : hc_mult(model_creation_config.attn_config.model_config.mhc_config.hc_mult),
-      hidden_dim(model_creation_config.attn_config.model_config.hidden_units) {
+    : hc_mult(model_creation_config.attn_config.layer_info.mhc->hc_mult),
+      hidden_dim(model_creation_config.attn_config.layer_info.base_cfg->hidden_units) {
   enorm_ = std::make_unique<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                       creation_context);
   hnorm_ = std::make_unique<Layernorm>(fmt::format("model.layers.{}.hnorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                       creation_context);
 
   gather_layer_ = std::make_unique<AssembleTokensHiddenLayer>();
   gather_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 
   e_proj_ = std::make_unique<Linear>(fmt::format("model.layers.{}.e_proj.weight", layer_idx), creation_context,
-                                     model_creation_config.attn_config.model_config.quant_config.backend);
+                                     model_creation_config.attn_config.layer_info.quant_backend);
   h_proj_ = std::make_unique<Linear>(fmt::format("model.layers.{}.h_proj.weight", layer_idx), creation_context,
-                                     model_creation_config.attn_config.model_config.quant_config.backend);
+                                     model_creation_config.attn_config.layer_info.quant_backend);
 
   add_ = std::make_unique<Add>(creation_context);
   decoder_layer_ = decoder_layer;
@@ -349,11 +351,11 @@ Status DeepSeekV4MtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forward
  * DeepSeekV4Model
  ***********************************************************/
 
-DeepSeekV4Model::DeepSeekV4Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                                 std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+DeepSeekV4Model::DeepSeekV4Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                                 std::shared_ptr<BaseWeight> base_weight,
                                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context),
-      first_k_dense_replace_(model_config.moe_config.first_k_dense_replace) {
+    : CommonModel(runtime_config, rank, context),
+      first_k_dense_replace_(base_model_config_->moe ? base_model_config_->moe->first_k_dense_replace : 0) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
 
@@ -368,11 +370,12 @@ void DeepSeekV4Model::RegisterInflightResources(InflightResourceManager& mgr) {
 
 Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
                                      ModelCreationConfig& model_creation_config) {
-  const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
+  const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
   const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
-  Mhc::CreateBuffers(CommonModel::GetBufferManager(), creation_context.model_config.mhc_config,
-                     creation_context.runtime_config, mhc_buffers_);
+  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
+  KLLM_CHECK_WITH_INFO(creation_context.base_cfg->mhc != nullptr, "DeepSeekV4 requires a non-null mhc config");
+  Mhc::CreateBuffers(CommonModel::GetBufferManager(), *creation_context.base_cfg->mhc, creation_context.runtime_config,
+                     mhc_buffers_);
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   // Allocate independent buffers for shared expert multi-stream parallel execution.
@@ -380,12 +383,11 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   static const bool enable_shared_expert_parallel = (GetEnvAsPositiveInt("SHARED_EXPERT_PARALLEL", 0) != 0);
   if (enable_shared_expert_parallel) {
     const size_t tp = creation_context.context->global->GetTensorParallelSize();
-    size_t shared_expert_inter_per_rank =
-        model_creation_config.attn_config.model_config.moe_config.shared_expert_inter_size;
+    size_t shared_expert_inter_per_rank = model_creation_config.attn_config.layer_info.moe->shared_expert_inter_size;
     if (!creation_context.runtime_config.enable_full_shared_expert) {
       shared_expert_inter_per_rank /= tp;
     }
-    const size_t hidden_units = model_creation_config.attn_config.model_config.hidden_units;
+    const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
     // intermediate buffer: gate_up_proj output shape [max_T, 2 * inter_size_per_rank]
     shared_expert_inter_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor(
         "shared_expert_inter_buffer", {max_token_num, 2 * shared_expert_inter_per_rank}, weight_type);
@@ -416,13 +418,17 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
   }
 
   if (pipeline_config_.lower_nextn_layer_idx >=
-      static_cast<int>(model_creation_config.attn_config.model_config.num_layer)) {
+      static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer)) {
+    // DSpark is enabled by a non-zero block size; match the runtime clearing of
+    // dspark_block_size (which does not reset the dspark pointer) when mtp_step_num==0.
+    const bool enable_dspark =
+        base_model_config_->dspark != nullptr && base_model_config_->dspark->dspark_block_size > 0;
     // Allocate DSpark cross-layer hidden state capture buffer (shared across all DSpark layers).
-    if (creation_context.model_config.dspark_config.dspark_block_size > 0) {
-      const size_t num_target = creation_context.model_config.dspark_config.dspark_target_layer_ids.size();
+    if (enable_dspark) {
+      const size_t num_target = base_model_config_->dspark->dspark_target_layer_ids.size();
       dspark_hidden_tensor_ =
-          Tensor(MemoryLocation::LOCATION_DEVICE, model_config_.weight_data_type,
-                 {creation_context.runtime_config.max_step_token_num * model_config_.hidden_units * num_target});
+          Tensor(MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
+                 {creation_context.runtime_config.max_step_token_num * base_model_config_->hidden_units * num_target});
     }
     for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
          ++layer_idx) {
@@ -431,7 +437,7 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
           layer_idx, is_moe, creation_context, model_creation_config, mhc_buffers_, dsv4_attn_buffer_, moe_buffer_,
           shared_expert_inter_buffer_, shared_expert_output_buffer_);
       // DSpark and MTP are mutually exclusive; create only one spec layer set.
-      if (creation_context.model_config.dspark_config.dspark_block_size > 0) {
+      if (enable_dspark) {
         dspark_layers_[layer_idx] = std::make_shared<DeepSeekV4DSparkLayer>(
             layer_idx, creation_context, model_creation_config, layers_[layer_idx], /*is_embed_layer=*/
             layer_idx == pipeline_config_.lower_nextn_layer_idx, &dspark_hidden_tensor_);
@@ -446,21 +452,21 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
       // Create spec-specific hc_head and shared_head.norm (shared across all MTP steps).
       const std::string layer_prefix = fmt::format("model.layers.{}", pipeline_config_.upper_nextn_layer_idx);
       nextn_final_mhc_ = std::make_unique<Mhc>(layer_prefix + ".hc_head", creation_context, mhc_buffers_);
-      nextn_shared_head_norm_ =
-          std::make_unique<Layernorm>(layer_prefix + ".shared_head.norm.weight",
-                                      model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+      nextn_shared_head_norm_ = std::make_unique<Layernorm>(
+          layer_prefix + ".shared_head.norm.weight",
+          model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps, creation_context);
 
       // Create DSpark markov head (additive logits-bias generator).
-      if (creation_context.model_config.dspark_config.dspark_block_size > 0) {
+      if (enable_dspark) {
         dspark_markov_head_ = std::make_unique<DSparkMarkovHead>(
             layer_prefix + ".markov_head.markov_w1.weight", layer_prefix + ".markov_head.markov_w2.weight",
-            creation_context, model_creation_config.attn_config.model_config.quant_config.backend);
+            creation_context, model_creation_config.attn_config.layer_info.quant_backend);
 
         // Single-step markov input.
         dspark_step_token_ids_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT32,
                                         {static_cast<size_t>(creation_context.runtime_config.max_batch_size)});
         dspark_step_token_ids_host_.resize(creation_context.runtime_config.max_batch_size);
-        dspark_block_size_ = creation_context.model_config.dspark_config.dspark_block_size;
+        dspark_block_size_ = base_model_config_->dspark->dspark_block_size;
 
         dspark_layer_ = std::make_unique<DSparkLayer>();
         dspark_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -468,11 +474,10 @@ Status DeepSeekV4Model::CreateLayers(LayerCreationContext& creation_context,
     }
 
     // Allocate and inject next-step hidden buffer for MTP (owned by model).
-    if (creation_context.model_config.dspark_config.dspark_block_size == 0 &&
-        creation_context.runtime_config.mtp_step_num > 0) {
-      next_step_hidden_tensors_ = {Tensor(MemoryLocation::LOCATION_DEVICE, model_config_.weight_data_type,
+    if (!enable_dspark && creation_context.runtime_config.mtp_step_num > 0) {
+      next_step_hidden_tensors_ = {Tensor(MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
                                           {creation_context.runtime_config.max_step_token_num *
-                                           model_config_.hidden_units * model_config_.mhc_config.hc_mult})};
+                                           base_model_config_->hidden_units * base_model_config_->mhc->hc_mult})};
       forwarding_context_->GetForwardingBuffers()->SetExternalNextStepHiddenBuffer(&next_step_hidden_tensors_);
     }
 
@@ -495,10 +500,10 @@ Status DeepSeekV4Model::LayerForward(ForwardingContext& forwarding_context, cons
     // Capture hidden states of layers in dspark_target_layer_ids for is_embed_layer.
     // Reduce-mean over the hc_mult axis on the fly.
     auto& dspark_buffer = dspark_hidden_tensor_;
-    const auto& dspark_target_set = model_config_.dspark_config.dspark_target_layer_ids;
-    const size_t num_target_layers = dspark_target_set.size();
+    const bool use_dspark = base_model_config_->dspark != nullptr;
+    const size_t num_target_layers = use_dspark ? base_model_config_->dspark->dspark_target_layer_ids.size() : 0;
     const size_t token_num = residual_buffer[0].shape[0];
-    const size_t hidden_bytes = model_config_.hidden_units * GetTypeSize(residual_buffer[0].dtype);
+    const size_t hidden_bytes = base_model_config_->hidden_units * GetTypeSize(residual_buffer[0].dtype);
     const size_t dst_pitch = num_target_layers * hidden_bytes;
     size_t dspark_slot = 0;
 
@@ -506,17 +511,17 @@ Status DeepSeekV4Model::LayerForward(ForwardingContext& forwarding_context, cons
          layer_idx <= forwarding_context.GetPipelineConfig().upper_layer_idx; ++layer_idx) {
       STATUS_CHECK_RETURN(layers_[layer_idx]->Forward(residual_buffer, is_multi_token_forward, forwarding_context));
 
-      if (dspark_target_set.count(layer_idx) > 0) {
+      if (use_dspark && base_model_config_->dspark->dspark_target_layer_ids.count(layer_idx) > 0) {
         STATUS_CHECK_RETURN(dspark_layer_->ForwardCaptureMeanReduce(
             dspark_buffer.template GetPtr<uint8_t>() + dspark_slot * hidden_bytes,
-            residual_buffer[0].template GetPtr<void>(), token_num, model_config_.mhc_config.hc_mult,
-            model_config_.hidden_units, dst_pitch, residual_buffer[0].dtype));
+            residual_buffer[0].template GetPtr<void>(), token_num, base_model_config_->mhc->hc_mult,
+            base_model_config_->hidden_units, dst_pitch, residual_buffer[0].dtype));
         ++dspark_slot;
       }
     }
 
     if (context_->global->IsSamplingNode() && num_target_layers > 0) {
-      dspark_buffer.shape = {token_num, num_target_layers * model_config_.hidden_units};
+      dspark_buffer.shape = {token_num, num_target_layers * base_model_config_->hidden_units};
       dspark_buffer.dtype = residual_buffer[0].dtype;
       dspark_step_logits_ptr_ = nullptr;  // Reset DSpark step logits ptr
 

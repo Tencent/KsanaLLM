@@ -10,7 +10,6 @@
 #include "models/qwen/qwen_config.h"
 #include "nlohmann/json.hpp"
 #include "test.h"
-#include "utils/environment.h"
 #include "utils/singleton.h"
 
 using namespace ksana_llm;
@@ -83,13 +82,13 @@ TEST_F(QwenConfigParserTest, ParseModelConfigBasic) {
   EXPECT_FALSE(qwen_config->is_visual);
 
   // Verify quantization
-  EXPECT_TRUE(qwen_config->is_quant);
+  EXPECT_NE(qwen_config->quant, nullptr);
   EXPECT_EQ(qwen_config->quant_config.method, QUANT_W4A8_AWQ);
 
   // Test without quantization
   nlohmann::json config_no_quant = CreateBaseConfig();
   auto qwen_config_no_quant = ParseConfig(config_no_quant);
-  EXPECT_FALSE(qwen_config_no_quant->is_quant);
+  EXPECT_EQ(qwen_config_no_quant->quant, nullptr);
 }
 
 // Test special field handling: head_dim, tie_word_embeddings, visual
@@ -121,6 +120,29 @@ TEST_F(QwenConfigParserTest, ParseModelConfigSpecialFields) {
   EXPECT_TRUE(qwen_config->is_visual);
 }
 
+// Test qk-norm / qkv-bias flags derived from model_type (previously patched in model_instance.cpp)
+TEST_F(QwenConfigParserTest, ParseModelConfigQkNormFlags) {
+  // qwen3 applies pre-RoPE QK-Norm and no QKV bias.
+  nlohmann::json qwen3_config = CreateBaseConfig();
+  qwen3_config["model_type"] = "qwen3";
+  auto qwen3 = ParseConfig(qwen3_config);
+  EXPECT_TRUE(qwen3->enable_qk_pre_norm_before_rotary_pos);
+  EXPECT_FALSE(qwen3->enable_add_qkv_bias);
+
+  // qwen (default model_type) uses QKV bias and no pre-RoPE QK-Norm.
+  nlohmann::json qwen_config = CreateBaseConfig();
+  auto qwen = ParseConfig(qwen_config);
+  EXPECT_FALSE(qwen->enable_qk_pre_norm_before_rotary_pos);
+  EXPECT_TRUE(qwen->enable_add_qkv_bias);
+
+  // qwen2 also uses QKV bias and no pre-RoPE QK-Norm.
+  nlohmann::json qwen2_config = CreateBaseConfig();
+  qwen2_config["model_type"] = "qwen2";
+  auto qwen2 = ParseConfig(qwen2_config);
+  EXPECT_FALSE(qwen2->enable_qk_pre_norm_before_rotary_pos);
+  EXPECT_TRUE(qwen2->enable_add_qkv_bias);
+}
+
 // Test quantization config parsing
 TEST_F(QwenConfigParserTest, ParseQuantConfig) {
   std::shared_ptr<QwenConfig> qwen_config = std::make_shared<QwenConfig>();
@@ -130,33 +152,33 @@ TEST_F(QwenConfigParserTest, ParseQuantConfig) {
       {"quantization_config",
        {{"quant_method", "modelopt"}, {"quant_algo", "W4A8_AWQ"}, {"producer", {{"name", "modelopt"}}}}}};
   parser_->ParseQuantConfig(config_w4a8, qwen_config, "", "");
-  EXPECT_TRUE(qwen_config->is_quant);
+  EXPECT_NE(qwen_config->quant, nullptr);
   EXPECT_EQ(qwen_config->quant_config.method, QUANT_W4A8_AWQ);
 
   // Test no quantization
   qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_no_quant = {{"model_type", "qwen3"}};
   parser_->ParseQuantConfig(config_no_quant, qwen_config, "", "");
-  EXPECT_FALSE(qwen_config->is_quant);
+  EXPECT_EQ(qwen_config->quant, nullptr);
 
   // Test unsupported quant_method (now logs error instead of throwing)
   qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_unsupported = {{"quantization_config", {{"quant_method", "unsupported"}}}};
   parser_->ParseQuantConfig(config_unsupported, qwen_config, "", "");
-  EXPECT_TRUE(qwen_config->is_quant);  // is_quant is set, but quant_config is not properly configured
+  EXPECT_NE(qwen_config->quant, nullptr);  // is_quant is set, but quant_config is not properly configured
 
   // Test unsupported quant_algo in modelopt (now logs error instead of throwing)
   qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_bad_algo = {
       {"quantization_config", {{"quant_method", "modelopt"}, {"quant_algo", "UNSUPPORTED"}}}};
   parser_->ParseQuantConfig(config_bad_algo, qwen_config, "", "");
-  EXPECT_TRUE(qwen_config->is_quant);  // is_quant is set, but quant_config is not properly configured
+  EXPECT_NE(qwen_config->quant, nullptr);  // is_quant is set, but quant_config is not properly configured
 
   // Test missing quant_algo in modelopt (will throw due to missing key in json)
   qwen_config = std::make_shared<QwenConfig>();
   nlohmann::json config_missing_algo = {{"quantization_config", {{"quant_method", "modelopt"}}}};
   parser_->ParseQuantConfig(config_missing_algo, qwen_config, "", "");
-  EXPECT_TRUE(qwen_config->is_quant);  // is_quant is set, but quant_config is not properly configured
+  EXPECT_NE(qwen_config->quant, nullptr);  // is_quant is set, but quant_config is not properly configured
 }
 
 // Test default values and comprehensive config
@@ -204,6 +226,6 @@ TEST_F(QwenConfigParserTest, ParseModelConfigDefaultsAndComprehensive) {
   EXPECT_TRUE(qwen_config->tie_word_embeddings);
   EXPECT_EQ(qwen_config->vocab_size, 50000);
   EXPECT_TRUE(qwen_config->is_visual);
-  EXPECT_TRUE(qwen_config->is_quant);
+  EXPECT_NE(qwen_config->quant, nullptr);
   EXPECT_EQ(qwen_config->quant_config.method, QUANT_W4A8_AWQ);
 }

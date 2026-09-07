@@ -27,8 +27,8 @@ class GatherIndexBuilderInterface;
 // Convert input ids to expected format.
 class ModelInput {
  public:
-  ModelInput(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
-             std::shared_ptr<Context> context, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~ModelInput();
 
   // Parse forward request into model input tensors.
@@ -359,7 +359,7 @@ class ModelInput {
   std::vector<int> attn_dp_group_offsets_;
 
  private:
-  ModelConfig model_config_;
+  const BaseModelConfig* base_cfg_ = nullptr;
   RuntimeConfig runtime_config_;
   ConnectorConfig connector_config_;
 

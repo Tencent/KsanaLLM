@@ -4,6 +4,7 @@
 
 #include "models/deepseek_v3/deepseek_v3_config_parser.h"
 
+#include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
 #include "utils/singleton.h"
@@ -17,7 +18,13 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   KLLM_LOG_INFO << "Parse config using new deepseek v3 config parser" << std::endl;
   std::shared_ptr<DeepSeekV3Config> deepseek_v3_config = std::make_shared<DeepSeekV3Config>();
   model_config = deepseek_v3_config;
+  return ParseFields(config_json, parallel_basic_config, model_dir, deepseek_v3_config);
+}
 
+Status DeepSeekV3ConfigParser::ParseFields(const nlohmann::json &config_json,
+                                           const ParallelismBasicConfig &parallel_basic_config,
+                                           const std::string &model_dir,
+                                           std::shared_ptr<DeepSeekV3Config> deepseek_v3_config) {
   deepseek_v3_config->model_dir = model_dir;
 
   auto env = Singleton<Environment>::GetInstance();
@@ -63,8 +70,8 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   // 2. parse moe config
   deepseek_v3_config->moe_config.num_experts = config_json.value("n_routed_experts", 256);
   if (deepseek_v3_config->moe_config.num_experts > 1) {
+    deepseek_v3_config->moe = &deepseek_v3_config->moe_config;
     deepseek_v3_config->moe_config.use_vllm_moe = true;
-    deepseek_v3_config->is_moe = true;
     deepseek_v3_config->moe_config.moe_inter_size =
         config_json.value("moe_intermediate_size", deepseek_v3_config->inter_size);
     deepseek_v3_config->moe_config.experts_topk = config_json.value("num_experts_per_tok", 8);
@@ -93,7 +100,7 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
       deepseek_v3_config->moe_config.use_e_score_correction_bias);
 
   // 3. parse mla config
-  deepseek_v3_config->use_mla = true;
+  deepseek_v3_config->mla = &deepseek_v3_config->mla_config;
   if (config_json.contains("q_lora_rank") && config_json["q_lora_rank"].is_number()) {
     deepseek_v3_config->mla_config.q_lora_rank = config_json.value("q_lora_rank", 1536);
   } else {
@@ -112,9 +119,12 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
       deepseek_v3_config->mla_config.qk_nope_head_dim, deepseek_v3_config->mla_config.qk_rope_head_dim,
       deepseek_v3_config->mla_config.v_head_dim);
 
+  // rope_scaling is parsed by the generic ParseRopeScaling step (after this parser),
+  // which also sets use_deepseek_rope based on the mla pointer.
+
   // 4. parse optional deepseek sparse mla config
   if (deepseek_v3_config->type == "deepseek_v32" || deepseek_v3_config->type == "glm_moe_dsa") {
-    deepseek_v3_config->use_dsa = true;
+    deepseek_v3_config->dsa = &deepseek_v3_config->dsa_config;
     deepseek_v3_config->dsa_config.index_head_dim = config_json.value("index_head_dim", 128);
     deepseek_v3_config->dsa_config.index_n_heads = config_json.value("index_n_heads", 64);
     deepseek_v3_config->dsa_config.index_topk = config_json.value("index_topk", 2048);
@@ -128,6 +138,14 @@ Status DeepSeekV3ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
         deepseek_v3_config->dsa_config.index_head_dim, deepseek_v3_config->dsa_config.index_n_heads,
         deepseek_v3_config->dsa_config.index_topk, deepseek_v3_config->dsa_config.index_share_for_mtp_iteration,
         deepseek_v3_config->dsa_config.index_skip_topk_offset, deepseek_v3_config->dsa_config.index_topk_freq);
+  }
+
+  // glm_moe_dsa specific: interleaved rope for indexer + rope_parameters from config.json.
+  if (deepseek_v3_config->type == "glm_moe_dsa") {
+    deepseek_v3_config->dsa_config.indexer_rope_interleave = config_json.value("indexer_rope_interleave", true);
+    const nlohmann::json rope_parameters = config_json.value("rope_parameters", nlohmann::json::object());
+    deepseek_v3_config->rope_theta = rope_parameters.value("rope_theta", 1000000.0f);
+    deepseek_v3_config->rope_scaling_factor_config.type = rope_parameters.value("rope_type", "default");
   }
 
   // 5. parse quantization config
@@ -147,28 +165,28 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
   nlohmann::json quantization_config;
   if (config_json.contains("quantization_config")) {
     // config.json 中有 quantization_config 字段（默认情况）
-    deepseek_v3_config->is_quant = true;
+    deepseek_v3_config->quant = &deepseek_v3_config->quant_config;
     quantization_config = config_json["quantization_config"];
   } else if (!quantize_config.empty()) {
     // config.json 中没有 quantization_config 字段，但有额外文件 quantization_config
     KLLM_LOG_INFO << "No quantization_config in config.json, but find quantize_config.json";
-    deepseek_v3_config->is_quant = true;
+    deepseek_v3_config->quant = &deepseek_v3_config->quant_config;
     quantization_config = quantize_config;
   } else if (!hf_quant_config.empty()) {
     // config.json 中没有 quantization_config 字段，没有文件 quantization_config.json，但有 hf_quant_config.json
     KLLM_LOG_INFO << "No quantization_config in config.json, no quantize_config.json, but find hf_quant_config.json";
-    deepseek_v3_config->is_quant = true;
+    deepseek_v3_config->quant = &deepseek_v3_config->quant_config;
     quantization_config = ParseAndConvertQuantConfig(hf_quant_config);
   }
 
-  if (deepseek_v3_config->is_quant) {
+  if (deepseek_v3_config->quant != nullptr) {
     std::string quant_method = quantization_config.at("quant_method");
     if (quant_method == "gptq" || quant_method == "rtn") {
-      ParseGPTQQuantConfig(quantization_config, deepseek_v3_config->is_moe, deepseek_v3_config->quant_config);
+      ParseGPTQQuantConfig(quantization_config, deepseek_v3_config->moe != nullptr, deepseek_v3_config->quant_config);
     } else if (quant_method == "fp8") {
-      ParseFP8QuantConfig(quantization_config, deepseek_v3_config->is_moe, deepseek_v3_config->quant_config);
+      ParseFP8QuantConfig(quantization_config, deepseek_v3_config->moe != nullptr, deepseek_v3_config->quant_config);
     } else if (quant_method == "compressed-tensors") {
-      ParseCompressedTensorsQuantConfig(quantization_config, deepseek_v3_config->is_moe,
+      ParseCompressedTensorsQuantConfig(quantization_config, deepseek_v3_config->moe != nullptr,
                                         deepseek_v3_config->quant_config, deepseek_v3_config->sub_quant_configs);
       deepseek_v3_config->is_compressed_tensors = true;
     } else if (quant_method == "mixed") {
@@ -177,9 +195,11 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
         QuantConfig quant_config;
         quant_method = quantization_config["configs"][it.key()]["method"];
         if (quant_method == "gptq" || quant_method == "rtn") {
-          ParseGPTQQuantConfig(quantization_config["configs"][it.key()], deepseek_v3_config->is_moe, quant_config);
+          ParseGPTQQuantConfig(quantization_config["configs"][it.key()], deepseek_v3_config->moe != nullptr,
+                               quant_config);
         } else if (quant_method == "fp8") {
-          ParseFP8QuantConfig(quantization_config["configs"][it.key()], deepseek_v3_config->is_moe, quant_config);
+          ParseFP8QuantConfig(quantization_config["configs"][it.key()], deepseek_v3_config->moe != nullptr,
+                              quant_config);
         } else {
           KLLM_THROW(fmt::format("Not support quant_method {}.", quant_method));
         }
@@ -202,13 +222,13 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
       KLLM_THROW(fmt::format("Not support quant method: {}", quant_method));
     }
   } else if (yaml_weight_quant_method != "auto" && !yaml_gptq_backend.empty()) {
-    if (deepseek_v3_config->is_moe) {
+    if (deepseek_v3_config->moe != nullptr) {
       KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", yaml_weight_quant_method));
     }
     if (yaml_weight_quant_method == "fp8_e4m3") {
       // when quantization_config in config.json is null,
       // quant method is decided by quantization_config in yaml.
-      deepseek_v3_config->is_quant = true;
+      deepseek_v3_config->quant = &deepseek_v3_config->quant_config;
       deepseek_v3_config->quant_config.method = QUANT_FP8_E4M3;
       deepseek_v3_config->quant_config.is_checkpoint_fp8_serialized = false;
       deepseek_v3_config->quant_config.is_activation_scheme_static = false;
@@ -225,7 +245,7 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
   // Kunlun W4A8 auto-detection: when no quantization_config is present in config.json and
   // the model contains INT8 weights with BF16 weight_scale (Kimi-K2.6-klx-w4a8-gptq format).
   // On Kunlun devices, this format is detected by checking for .weight_scale files alongside INT8 weights.
-  if (!deepseek_v3_config->is_quant) {
+  if (deepseek_v3_config->quant == nullptr) {
     // Check if model directory contains INT8 weights with weight_scale (heuristic: check safetensors index)
     nlohmann::json safetensors_index =
         ReadJsonFromFile(deepseek_v3_config->model_dir + "/model.safetensors.index.json");
@@ -241,7 +261,7 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
         }
       }
       if (has_int8_with_scale) {
-        deepseek_v3_config->is_quant = true;
+        deepseek_v3_config->quant = &deepseek_v3_config->quant_config;
         ParseW4A8KlxQuantConfig(deepseek_v3_config->quant_config);
       }
     }
@@ -249,7 +269,7 @@ Status DeepSeekV3ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
 #endif  // ENABLE_KUNLUN
 
   // Deepseek only support machete backend
-  if (deepseek_v3_config->is_quant && deepseek_v3_config->ContainGptqWeights()) {
+  if (deepseek_v3_config->quant != nullptr && deepseek_v3_config->ContainGptqWeights()) {
     deepseek_v3_config->quant_config.backend = MACHETE_LINEAR_BACKEND;
   } else {
     KLLM_LOG_INFO << "Not using any Quant Backend";

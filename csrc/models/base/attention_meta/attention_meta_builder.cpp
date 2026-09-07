@@ -19,7 +19,7 @@ namespace attention_meta_builder_detail {
 
 void PrepareKVCacheBlocks(StandardAttentionMeta& meta, StandardSharedAttentionMeta& shared_meta,
                           const AttentionBuilderConfig& config) {
-  if (config.model_config.use_dsv4_attn) {  // dsv4 does not require non-contiguous KV lists
+  if (config.model_config.dsv4_attn != nullptr) {  // dsv4 does not require non-contiguous KV lists
     return;
   }
 

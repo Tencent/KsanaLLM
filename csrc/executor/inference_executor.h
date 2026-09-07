@@ -20,7 +20,6 @@
 #include "pd_v2/public/pd_v2_connector.h"
 #include "runtime/hidden_unit_buffer_pool.h"
 #include "runtime/model_instance.h"
-#include "runtime/weight_instance_inferface.h"
 
 #ifdef ENABLE_CUDA
 #  include "executor/nccl_executor_handler.h"
@@ -50,6 +49,9 @@ class InferenceExecutor {
 
   // Stop the executor.
   void Stop();
+
+  // Load model weights. Called by IPC LoadWeight callback.
+  void LoadWeights();
 
  private:
   // pd_v2 引导：委托 pd_v2 层完成 dlopen + connector 创建/初始化
@@ -83,9 +85,11 @@ class InferenceExecutor {
   // manage hidden_unit_buffer, for both standalone and distributed mode.
   std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool_ = nullptr;
 
-  // The model and weight instances, do not support multiple model or lora.
+  // The model instance, does not support multiple model or lora.
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
-  std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
+
+  // The loaded model weight.
+  std::shared_ptr<BaseWeight> weight_ = nullptr;
 
   // The block allocator manager, used to manage device memory and kv block.
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;

@@ -123,7 +123,7 @@ class KimiK3AttentionMetaBuilderTest : public testing::Test {
     EventDestroy(rotary_embedding_event_);
   }
 
-  ModelConfig model_config_;
+  BaseModelConfig model_config_;
   RuntimeConfig runtime_config_;
   std::shared_ptr<Context> context_;
   std::vector<std::string> kv_cache_types_;
@@ -352,7 +352,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_PopulatesTensorsAndOffsets) {
   runtime_config_.max_pp_batch_num = 2;  // slot_pool_capacity = max_batch_size * max_pp_batch_num = 16
 
   KimiK3SharedAttentionMeta kimi_shared;
-  kimi_shared.Init(model_config_, runtime_config_, kLayerNum, /*rank=*/0, model_layout);
+  kimi_shared.Init(runtime_config_, kLayerNum, /*rank=*/0, model_layout);
 
   // state_indices_tensor: DEVICE INT32 [max_batch_size].
   EXPECT_EQ(kimi_shared.state_indices_tensor.shape, (std::vector<size_t>{8}));
@@ -385,7 +385,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_ConvOffsetMismatchThrows) {
   auto model_layout = std::make_shared<FakeModelCacheLayout>(block);
 
   KimiK3SharedAttentionMeta kimi_shared;
-  EXPECT_THROW(kimi_shared.Init(model_config_, runtime_config_, /*layer_num_on_node=*/1, /*rank=*/0, model_layout),
+  EXPECT_THROW(kimi_shared.Init(runtime_config_, /*layer_num_on_node=*/1, /*rank=*/0, model_layout),
                std::runtime_error);
 }
 
@@ -396,7 +396,7 @@ TEST_F(KimiK3AttentionMetaBuilderTest, SharedInit_RecurrentOffsetMismatchThrows)
   auto model_layout = std::make_shared<FakeModelCacheLayout>(block);
 
   KimiK3SharedAttentionMeta kimi_shared;
-  EXPECT_THROW(kimi_shared.Init(model_config_, runtime_config_, /*layer_num_on_node=*/1, /*rank=*/0, model_layout),
+  EXPECT_THROW(kimi_shared.Init(runtime_config_, /*layer_num_on_node=*/1, /*rank=*/0, model_layout),
                std::runtime_error);
 }
 

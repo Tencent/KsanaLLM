@@ -4,6 +4,7 @@
 
 #include "models/kimi_k3/kimi_k3_config_parser.h"
 
+#include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
 #include "utils/singleton.h"
@@ -31,7 +32,7 @@ Status KimiK3ConfigParser::ParseModelConfig(const nlohmann::json& config_json,
   kimi_k3_config->moe_tensor_para_size = kimi_k3_config->tensor_para_size / kimi_k3_config->expert_para_size;
   kimi_k3_config->weight_data_type = GetModelDataType(config_json);
 
-  // 1. Common attributes (aligned with PrepareCommonModelAttributes).
+  // 1. Common attributes.
   // 3. MLA config.
   // 4. MoE config (kimi_k3 key names differ from deepseek).
   // 5. Kimi Linear (KDA) hybrid attention config.
@@ -53,11 +54,17 @@ Status KimiK3ConfigParser::ParseModelConfig(const nlohmann::json& config_json,
   kimi_k3_config->max_position_embeddings = config_json.value("max_position_embeddings", 1048576);
   kimi_k3_config->exist_tie_embeddings_param = config_json.contains("tie_word_embeddings");
   kimi_k3_config->tie_word_embeddings = config_json.value("tie_word_embeddings", false);
+  kimi_k3_config->is_visual = config_json.contains("visual");
   kimi_k3_config->activation_situ_beta = config_json.value("activation_situ_beta", 4.0f);
   kimi_k3_config->activation_situ_linear_beta = config_json.value("activation_situ_linear_beta", 25.0f);
+  // Mirror onto MoeConfig so the MoE layer factory (moe_layer_factory.cpp) can pass
+  // the SiTU params down to the kernel, matching the pre-refactor ModelConfig fields.
+  kimi_k3_config->moe_config.situ_beta = kimi_k3_config->activation_situ_beta;
+  kimi_k3_config->moe_config.situ_linear_beta = kimi_k3_config->activation_situ_linear_beta;
   kimi_k3_config->moe_config.routed_expert_hidden_size = config_json.value("routed_expert_hidden_size", 3584);
   kimi_k3_config->moe_config.latent_moe_use_norm = config_json.value("latent_moe_use_norm", true);
   kimi_k3_config->attn_res_config.attn_res_block_size = config_json.value("attn_res_block_size", 0u);
+  kimi_k3_config->attn_res = &kimi_k3_config->attn_res_config;
   KLLM_CHECK_WITH_INFO(kimi_k3_config->kimi_linear_config.head_dim == kimi_k3_config->mla_config.v_head_dim,
                        "linear_attn_config.head_dim must equal v_head_dim");
   KLLM_LOG_INFO << fmt::format(
@@ -81,30 +88,30 @@ Status KimiK3ConfigParser::ParseQuantConfig(const nlohmann::json& config_json,
 
   nlohmann::json quantization_config;
   if (config_json.contains("quantization_config")) {
-    kimi_k3_config->is_quant = true;
+    kimi_k3_config->quant = &kimi_k3_config->quant_config;
     quantization_config = config_json["quantization_config"];
   } else if (!quantize_config.empty()) {
     KLLM_LOG_INFO << "No quantization_config in config.json, but find quantize_config.json";
-    kimi_k3_config->is_quant = true;
+    kimi_k3_config->quant = &kimi_k3_config->quant_config;
     quantization_config = quantize_config;
   } else if (!hf_quant_config.empty()) {
     KLLM_LOG_INFO << "No quantization_config in config.json, no quantize_config.json, but find hf_quant_config.json";
-    kimi_k3_config->is_quant = true;
+    kimi_k3_config->quant = &kimi_k3_config->quant_config;
     quantization_config = ParseAndConvertQuantConfig(hf_quant_config);
   }
 
-  if (kimi_k3_config->is_quant) {
+  if (kimi_k3_config->quant != nullptr) {
     std::string quant_method = quantization_config.at("quant_method");
     if (quant_method == "gptq" || quant_method == "rtn") {
-      ParseGPTQQuantConfig(quantization_config, kimi_k3_config->is_moe, kimi_k3_config->quant_config);
+      ParseGPTQQuantConfig(quantization_config, kimi_k3_config->moe != nullptr, kimi_k3_config->quant_config);
     } else if (quant_method == "awq") {
-      ParseAWQQuantConfig(quantization_config, kimi_k3_config->is_moe, kimi_k3_config->quant_config);
+      ParseAWQQuantConfig(quantization_config, kimi_k3_config->moe != nullptr, kimi_k3_config->quant_config);
     } else if (quant_method == "fp8") {
-      ParseFP8QuantConfig(quantization_config, kimi_k3_config->is_moe, kimi_k3_config->quant_config);
+      ParseFP8QuantConfig(quantization_config, kimi_k3_config->moe != nullptr, kimi_k3_config->quant_config);
     } else if (quant_method == "compressed-tensors") {
       // Kimi-K3 ships mxfp4-pack-quantized weights described as compressed-tensors.
-      ParseCompressedTensorsQuantConfig(quantization_config, kimi_k3_config->is_moe, kimi_k3_config->quant_config,
-                                        kimi_k3_config->sub_quant_configs);
+      ParseCompressedTensorsQuantConfig(quantization_config, kimi_k3_config->moe != nullptr,
+                                        kimi_k3_config->quant_config, kimi_k3_config->sub_quant_configs);
       kimi_k3_config->is_compressed_tensors = true;
     } else {
       KLLM_THROW(fmt::format("Not support quant method: {}", quant_method));
@@ -112,7 +119,7 @@ Status KimiK3ConfigParser::ParseQuantConfig(const nlohmann::json& config_json,
   }
   kimi_k3_config->quant_config.expert_dtype = config_json.value("expert_dtype", "none");
 
-  if (kimi_k3_config->is_quant && kimi_k3_config->ContainGptqWeights()) {
+  if (kimi_k3_config->quant != nullptr && kimi_k3_config->ContainGptqWeights()) {
     kimi_k3_config->quant_config.backend = MACHETE_LINEAR_BACKEND;
   } else {
     KLLM_LOG_INFO << "Not using any Quant Backend";

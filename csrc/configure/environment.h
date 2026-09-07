@@ -3,16 +3,17 @@
 ==============================================================================*/
 
 #pragma once
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-#include "configure/model_config_parser.h"
 #include "configure/schedule_config_parser.h"
 #include "configure/yaml_reader.h"
 #include "connector/config.h"
 #include "device/device_types.h"
 #include "global_cache_connector/global_cache_connector_types.h"
+#include "models/base/base_model_config.h"
 #include "utils/logger.h"
 #include "utils/search_path.h"
 #include "utils/status.h"
@@ -24,6 +25,16 @@ constexpr size_t kStepGenerateTokenNum = 1;  // The number of tokens that the mo
 // Threshold for determining decode vs prefill requests
 // `input_ids_len <= decode_token_num_threshold` will regard as decode (use page attention), default is 1
 size_t GetDecodeTokenNumThreshold();
+
+// Derive max_training_seq_len from BaseModelConfig (matching the legacy ParseModelMaxLength logic).
+// Exposed for unit testing; used by Environment::ParseModelAndScheduleConfig.
+size_t DeriveMaxTrainingSeqLen(const BaseModelConfig &cfg);
+
+// Detect embedding model and populate is_embedding_model / pooling_type / normalize_embedding
+// from 1_Pooling/config.json and modules.json under abs_model_dir.
+// Exposed for unit testing; used by Environment::ParseModelAndScheduleConfig.
+void DetectEmbeddingConfig(BaseModelConfig &cfg, bool yaml_is_embedding, const std::string &abs_model_dir);
+
 // Vocabulary information for structured output generation
 struct VocabInfo {
   std::vector<std::string> vocab;
@@ -78,18 +89,24 @@ struct ProfilerConfig {
 class Environment {
  public:
   Environment();
+  ~Environment();  // Defined in .cpp.
 
   void InitializeAttentionBackend();
 
   // Parse environment from YAML config file.
   // model_dir_override is used to override model_dir and tokenizer_dir in config_file.
-  // json_model_override_args: optional JSON string to override ModelConfig fields after parsing.
+  // json_model_override_args: optional JSON string to override config fields after parsing.
   Status ParseConfig(const std::string &config_file, const std::string &model_dir_override = "",
                      const std::string &model_config_filename = "config.json",
                      const std::string &json_model_override_args = "");
 
-  // Get the model config
-  Status GetModelConfig(ModelConfig &model_config);
+  // Get the new unified model config (BaseModelConfig subclass).
+  // Returns nullptr if base_model_config_ hasn't been initialized yet.
+  const std::shared_ptr<BaseModelConfig> &GetBaseModelConfig() const { return base_model_config_; }
+
+  // Set the new unified model config (BaseModelConfig subclass).
+  // Used by tests to inject a custom config.
+  void SetBaseModelConfig(std::shared_ptr<BaseModelConfig> base_model_config);
 
   // Get the config of batch manager.
   Status GetBatchSchedulerConfig(BatchSchedulerConfig &batch_manager_config);
@@ -104,7 +121,6 @@ class Environment {
   // Get the config of block manager.
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);
 
-  // TODO(yancyliu): remove from here later.
   Status CalculateBlockNumber(size_t device_free, size_t deivce_total);
   Status ResetPipelineBlockNumber();
   size_t GetTotalDeviceBlockNum();
@@ -135,22 +151,15 @@ class Environment {
   }
 
   // Calculate block size via model configs.
-  Status InitializeBlockManagerConfig(std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
-    return schedule_config_parser_.InitializeBlockManagerConfig(model_config_, block_cache_layout);
-  }
+  Status InitializeBlockManagerConfig(std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // Init Expert-Parallel Config from env.
   void InitializeExpertParallelConfig() { schedule_config_parser_.InitializeExpertParallelConfig(); }
 
  public:  // Used for test.
   // Update model config after batch scheduler config is updated.
-  // TODO(robertyuan): remove later.
   Status UpdateModelConfig();
 
-  void SetModelConfig(ModelConfig &model_config) {
-    model_config_ = model_config;
-    model_config_initialized_ = true;
-  }
   void SetBatchSchedulerConfig(BatchSchedulerConfig &batch_manager_config) {
     schedule_config_parser_.SetBatchSchedulerConfig(batch_manager_config);
   }
@@ -238,7 +247,7 @@ class Environment {
   int GetThinkEndTokenId() const { return vocab_info_.think_end_token_id; }
 
   // Get vocab size from model config
-  size_t GetVocabSize() const { return model_config_.vocab_size; }
+  size_t GetVocabSize() const;
 
  private:
   void Reset();
@@ -250,7 +259,9 @@ class Environment {
 
  private:
   bool model_config_initialized_;
-  ModelConfig model_config_;
+  // Unified model config (BaseModelConfig subclass), created during ParseConfig.
+  // Each model's ConfigParser creates the appropriate subclass.
+  std::shared_ptr<BaseModelConfig> base_model_config_;
 
   // The backend of gptq/awq quantization.
   std::string yaml_gptq_backend_;

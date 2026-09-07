@@ -4,6 +4,7 @@
 
 #include "modules/basic/mhc.h"
 #include "models/base/base_weight.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "modules/basic/layernorm.h"
 #include "tests/test.h"
 #include "utils/random_generator.h"
@@ -16,9 +17,8 @@ class MhcWeight : public BaseWeight {
   using BaseWeight::weights_map_;
 
  public:
-  MhcWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
-            std::shared_ptr<Context> context)
-      : BaseWeight(model_config, runtime_config, rank, context) {}
+  MhcWeight(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context)
+      : BaseWeight(runtime_config, rank, context) {}
 
   ~MhcWeight() override = default;
 
@@ -61,17 +61,19 @@ class MhcTest : public testing::Test {
  protected:
   void SetUp() override {
     // Initialize the relevant
-    model_config.hidden_units = 7168;
-    model_config.layernorm_eps = 1e-6;
-    model_config.mhc_config.hc_mult = 4;
-    model_config.mhc_config.hc_sinkhorn_iters = 20;
-    model_config.mhc_config.hc_eps = 1e-6;
+    model_config->hidden_units = 7168;
+    model_config->layernorm_eps = 1e-6;
+    model_config->mhc = &model_config->mhc_config;
+    model_config->mhc_config.hc_mult = 4;
+    model_config->mhc_config.hc_sinkhorn_iters = 20;
+    model_config->mhc_config.hc_eps = 1e-6;
 
     runtime_config.max_step_token_num = 10;
 
     context = std::make_shared<Context>();
     context->global.reset(new GlobalContext(1, 1, 1, Singleton<Environment>::GetInstance()));
     context->global->InitDistributedConfig();
+    Singleton<Environment>::GetInstance()->SetBaseModelConfig(model_config);
 
     ncclUniqueId nccl_uid = GenerateNCCLUniqueID();
     context->device = std::make_shared<DeviceContext>(1);
@@ -81,7 +83,7 @@ class MhcTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<DeepSeekV4Config> model_config = std::make_shared<DeepSeekV4Config>();
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<Context> context;
@@ -93,23 +95,23 @@ class MhcTest : public testing::Test {
     SetDevice(rank);
 
     // Prepare model weight
-    auto mhc_weight = std::make_shared<MhcWeight<T>>(model_config, runtime_config, rank, context);
+    auto mhc_weight = std::make_shared<MhcWeight<T>>(runtime_config, rank, context);
     mhc_weight->AddWeight();
 
     BufferManager buffer_mgr;
     buffer_mgr.SetRank(rank);
 
     LayerCreationContext creation_ctx;
-    creation_ctx.Init(mhc_weight, context, rank, pipeline_config, model_config, runtime_config, &buffer_mgr);
+    creation_ctx.Init(mhc_weight, context, rank, pipeline_config, runtime_config, &buffer_mgr);
 
     // Allocate buffers
     MhcBuffers mhc_buffers;
-    Mhc::CreateBuffers(&buffer_mgr, model_config.mhc_config, runtime_config, mhc_buffers);
+    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, runtime_config, mhc_buffers);
 
     // Prepare test data
     const size_t token_num = 6;
-    const size_t hidden_size = model_config.hidden_units;
-    Tensor input(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type, {token_num, hidden_size});
+    const size_t hidden_size = model_config->hidden_units;
+    Tensor input(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type, {token_num, hidden_size});
     std::vector<T> input_host(token_num * hidden_size);
     static RandomGenerator<float> gen(42);
     for (auto& val : input_host) {
@@ -118,9 +120,9 @@ class MhcTest : public testing::Test {
     MemcpyAsync(input.GetPtr<void>(), input_host.data(), input.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE,
                 context->device->GetPrimaryComputeStream());
 
-    const size_t hc_mult = model_config.mhc_config.hc_mult;
+    const size_t hc_mult = model_config->mhc_config.hc_mult;
     std::vector<Tensor> output{
-        Tensor(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type, {token_num, hc_mult * hidden_size})};
+        Tensor(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type, {token_num, hc_mult * hidden_size})};
 
     // Test initial forward
     Mhc initial_mhc("", creation_ctx, mhc_buffers);
@@ -183,7 +185,7 @@ class MhcTest : public testing::Test {
     }
 
     // Test final forward in-place
-    Tensor workspace(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type, {token_num, hidden_size});
+    Tensor workspace(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type, {token_num, hidden_size});
     std::vector<Tensor> inplace_tensors{input};
     // Without a workspace the in-place call must fail loudly instead of corrupting rows.
     EXPECT_ANY_THROW(final_mhc.FinalForward(inplace_tensors, inplace_tensors));
@@ -206,22 +208,22 @@ class MhcTest : public testing::Test {
 
     SetDevice(rank);
 
-    auto mhc_weight = std::make_shared<MhcWeight<T>>(model_config, runtime_config, rank, context);
+    auto mhc_weight = std::make_shared<MhcWeight<T>>(runtime_config, rank, context);
     mhc_weight->AddWeight();
 
     BufferManager buffer_mgr;
     buffer_mgr.SetRank(rank);
 
     LayerCreationContext creation_ctx;
-    creation_ctx.Init(mhc_weight, context, rank, pipeline_config, model_config, runtime_config, &buffer_mgr);
+    creation_ctx.Init(mhc_weight, context, rank, pipeline_config, runtime_config, &buffer_mgr);
 
     MhcBuffers mhc_buffers;
-    Mhc::CreateBuffers(&buffer_mgr, model_config.mhc_config, runtime_config, mhc_buffers);
+    Mhc::CreateBuffers(&buffer_mgr, model_config->mhc_config, runtime_config, mhc_buffers);
 
     const size_t token_num = 6;
-    const size_t hidden_size = model_config.hidden_units;
-    const size_t hc_mult = model_config.mhc_config.hc_mult;
-    const auto dtype = model_config.weight_data_type;
+    const size_t hidden_size = model_config->hidden_units;
+    const size_t hc_mult = model_config->mhc_config.hc_mult;
+    const auto dtype = model_config->weight_data_type;
     const auto& stream = context->device->GetPrimaryComputeStream();
 
     // Prepare input [t, hc * d]
@@ -247,7 +249,7 @@ class MhcTest : public testing::Test {
     auto [input_a, output_a] = make_path();
     Mhc mhc_a("model.layers.0.hc_attn", creation_ctx, mhc_buffers);
     EXPECT_TRUE(mhc_a.PreForward({input_a}, output_a).OK());
-    Layernorm norm("model.layers.0.input_layernorm.weight", model_config.layernorm_eps, creation_ctx);
+    Layernorm norm("model.layers.0.input_layernorm.weight", model_config->layernorm_eps, creation_ctx);
     EXPECT_TRUE(norm.Forward(output_a[0], output_a[0]).OK());
 
     // Path B: Fused PreForwardWithNorm
@@ -289,7 +291,7 @@ class MhcTest : public testing::Test {
 
 TEST_F(MhcTest, ForwardBf16Test) {
   // Set data type
-  model_config.weight_data_type = TYPE_BF16;
+  model_config->weight_data_type = TYPE_BF16;
   runtime_config.inter_data_type = TYPE_BF16;
   auto env = Singleton<Environment>::GetInstance();
   env->schedule_config_parser_.runtime_config_ = runtime_config;
@@ -298,7 +300,7 @@ TEST_F(MhcTest, ForwardBf16Test) {
 }
 
 TEST_F(MhcTest, PreForwardWithNormBf16Test) {
-  model_config.weight_data_type = TYPE_BF16;
+  model_config->weight_data_type = TYPE_BF16;
   runtime_config.inter_data_type = TYPE_BF16;
   auto env = Singleton<Environment>::GetInstance();
   env->schedule_config_parser_.runtime_config_ = runtime_config;

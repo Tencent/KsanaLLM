@@ -7,7 +7,7 @@
 #include <memory>
 #include <string>
 
-#include "models/common_moe/moe_config.h"
+#include "layers/base_moe_layer.h"
 #include "models/qwen3_5_moe/qwen3_5_moe_config.h"
 #include "models/qwen3_5_moe/qwen3_5_moe_config_parser.h"
 #include "nlohmann/json.hpp"
@@ -41,7 +41,9 @@ class Qwen3_5MoeConfigParserTest : public testing::Test {
             {"linear_num_value_heads", 48},
             {"full_attention_interval", 4},
             {"rope_parameters",
-             {{"rope_theta", 10000000.0}, {"partial_rotary_factor", 0.25}, {"mrope_interleaved", true},
+             {{"rope_theta", 10000000.0},
+              {"partial_rotary_factor", 0.25},
+              {"mrope_interleaved", true},
               {"mrope_section", {11, 11, 10}}}},
             // ---- MoE fields ----
             {"num_experts", 128},
@@ -90,7 +92,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsExplicit) {
   auto cfg = ParseConfig(CreateBaseConfig());
   ASSERT_NE(cfg, nullptr);
 
-  EXPECT_TRUE(cfg->is_moe);
+  EXPECT_NE(cfg->moe, nullptr);
   EXPECT_TRUE(cfg->has_shared_experts);
   EXPECT_EQ(cfg->moe_config.num_experts, 128u);
   EXPECT_EQ(cfg->moe_config.moe_inter_size, 768u);
@@ -110,7 +112,7 @@ TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsDefaults) {
 
   auto cfg = ParseConfig(cfg_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_TRUE(cfg->is_moe);
+  EXPECT_NE(cfg->moe, nullptr);
   // num_experts defaults to 256.
   EXPECT_EQ(cfg->moe_config.num_experts, 256u);
   // experts_topk defaults to 8, norm_topk_prob defaults to true.
@@ -158,29 +160,29 @@ TEST_F(Qwen3_5MoeConfigParserTest, ParseBlockFp8QuantConfig) {
 
   auto cfg = ParseConfig(cfg_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_TRUE(cfg->is_quant);
+  EXPECT_NE(cfg->quant, nullptr);
   EXPECT_EQ(cfg->quant_config.method, QUANT_BLOCK_FP8_E4M3);
   EXPECT_TRUE(cfg->quant_config.is_fp8_blockwise);
 }
 
-// PrepareQwen3_5MoeAttributes（engine 路径）直测：MoE 覆盖项 + 委托 Dense 主干。
-TEST_F(Qwen3_5MoeConfigParserTest, PrepareMoeAttributesDirect) {
+// MoE 覆盖项 + 委托 Dense 主干（executor 端 parser 路径）。
+TEST_F(Qwen3_5MoeConfigParserTest, ParseMoeFieldsWithDelegatedGdn) {
   nlohmann::json cfg_json = CreateBaseConfig();
-  ModelConfig model_config;
-  PrepareQwen3_5MoeAttributes(cfg_json, model_config);
+  auto cfg = ParseConfig(cfg_json);
 
   // MoE 覆盖项。
-  EXPECT_TRUE(model_config.is_moe);
-  EXPECT_EQ(model_config.moe_config.num_experts, 128u);
-  EXPECT_EQ(model_config.moe_config.moe_inter_size, 768u);
-  EXPECT_EQ(model_config.moe_config.experts_topk, 8u);
-  EXPECT_TRUE(model_config.has_shared_experts);
-  EXPECT_EQ(model_config.moe_config.shared_expert_inter_size, 512u);
+  EXPECT_NE(cfg->moe, nullptr);
+  EXPECT_EQ(cfg->moe_config.num_experts, 128u);
+  EXPECT_EQ(cfg->moe_config.moe_inter_size, 768u);
+  EXPECT_EQ(cfg->moe_config.experts_topk, 8u);
+  EXPECT_TRUE(cfg->has_shared_experts);
+  EXPECT_EQ(cfg->moe_config.shared_expert_inter_size, 512u);
 
   // 委托 Dense 主干：混合层调度表生效（interval=4 → 0-based 层 3/7 full）。
-  EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(3));
-  EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(7));
-  EXPECT_FALSE(model_config.gdn.IsFullAttentionLayer(0));
+  ASSERT_NE(cfg->gdn, nullptr);
+  EXPECT_TRUE(cfg->gdn->IsFullAttentionLayer(3));
+  EXPECT_TRUE(cfg->gdn->IsFullAttentionLayer(7));
+  EXPECT_FALSE(cfg->gdn->IsFullAttentionLayer(0));
 }
 
 }  // namespace ksana_llm

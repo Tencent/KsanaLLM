@@ -273,7 +273,7 @@ Status ModelDriver::Enqueue(std::shared_ptr<Request>& req) {
   if (req->sampling_config.ignore_eos) {  // Ignore any end ids.
     stop_token_ids.clear();
   } else {  // Supplement the end ids in model config or generation config.
-    for (int end_id : model_config_.end_ids) {
+    for (int end_id : Singleton<Environment>::GetInstance()->GetBaseModelConfig()->end_ids) {
       if (std::find(stop_token_ids.begin(), stop_token_ids.end(), end_id) == stop_token_ids.end()) {
         stop_token_ids.push_back(end_id);
       }

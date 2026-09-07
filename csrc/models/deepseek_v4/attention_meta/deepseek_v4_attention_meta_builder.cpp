@@ -17,8 +17,8 @@ DeepSeekV4FlashAttentionMetaBuilder::DeepSeekV4FlashAttentionMetaBuilder(const A
 
 void DeepSeekV4FlashAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                      StandardSharedAttentionMeta& shared_meta) {
-  const int layer_factor = config_.model_config.use_dsa ? 1 : config_.layer_num_on_node;
-  const int kv_factor = config_.model_config.use_mla ? 1 : 2;
+  const int layer_factor = config_.model_config.dsa != nullptr ? 1 : config_.layer_num_on_node;
+  const int kv_factor = config_.model_config.mla != nullptr ? 1 : 2;
   PrepareKVCacheBlockTable(meta, shared_meta, config_, layer_factor, kv_factor);
 }
 
@@ -29,22 +29,22 @@ void DeepSeekV4FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, Shared
   auto& dsv4_meta = static_cast<DeepSeekV4FlashAttentionMeta&>(meta);
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
-  if (config_.model_config.use_mla && config_.model_config.use_dsa) {
+  if (config_.model_config.mla != nullptr && config_.model_config.dsa != nullptr) {
     PrepareFlashMla(dsv4_meta.mla, dsv4_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
-  if (meta.use_cache && config_.model_config.use_dsa) {
+  if (meta.use_cache && config_.model_config.dsa != nullptr) {
     PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
   // Chunked-KV offset tensors for the MLA flash path (pure-MLA and MLA+DSA).
-  if (config_.model_config.use_mla && !meta.dp_reqs.empty()) {
+  if (config_.model_config.mla != nullptr && !meta.dp_reqs.empty()) {
     PrepareChunkKV(*shared_meta.GetMLA(), meta, config_);
   }
-  if (config_.model_config.use_dsv4_attn) {
+  if (config_.model_config.dsv4_attn != nullptr) {
     PrepareMqaFlash(dsv4_meta.mqa, *shared_meta.GetMqa(), meta, config_);
   }
   if (config_.run_mode == RunMode::kMain) {
-    if (config_.model_config.use_dsv4_attn && !meta.dp_reqs.empty()) {
+    if (config_.model_config.dsv4_attn != nullptr && !meta.dp_reqs.empty()) {
       auto& dsv4_shared = static_cast<DeepSeekV4SharedAttentionMeta&>(shared_meta);
       PrepareFlashC4Indexer(dsv4_meta.c4_indexer, dsv4_shared.c4_indexer, meta, config_);
     }
@@ -58,8 +58,8 @@ DeepSeekV4PagedAttentionMetaBuilder::DeepSeekV4PagedAttentionMetaBuilder(const A
 
 void DeepSeekV4PagedAttentionMetaBuilder::OnPrepareKVCacheBlockTable(StandardAttentionMeta& meta,
                                                                      StandardSharedAttentionMeta& shared_meta) {
-  const int layer_factor = config_.model_config.use_dsa ? 1 : config_.layer_num_on_node;
-  const int kv_factor = config_.model_config.use_mla ? 1 : 2;
+  const int layer_factor = config_.model_config.dsa != nullptr ? 1 : config_.layer_num_on_node;
+  const int kv_factor = config_.model_config.mla != nullptr ? 1 : 2;
   PrepareKVCacheBlockTable(meta, shared_meta, config_, layer_factor, kv_factor);
 }
 
@@ -69,18 +69,18 @@ void DeepSeekV4PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, Shared
   auto& dsv4_meta = static_cast<DeepSeekV4PagedAttentionMeta&>(meta);
   auto& standard_meta = static_cast<StandardAttentionMeta&>(meta);
 
-  if (config_.model_config.use_mla) {
+  if (config_.model_config.mla != nullptr) {
     PrepareFlashMla(dsv4_meta.mla, dsv4_meta.dsa, *shared_meta.GetMLA(), *shared_meta.GetDSA(), standard_meta, config_);
   }
-  if (config_.model_config.use_dsa) {
+  if (config_.model_config.dsa != nullptr) {
     PrepareStoreOutLoc(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
     PrepareDSAExpandedBlockTable(dsv4_meta.dsa, *shared_meta.GetDSA(), meta, config_);
   }
-  if (config_.model_config.use_dsv4_attn) {
+  if (config_.model_config.dsv4_attn != nullptr) {
     PrepareMqaPaged(dsv4_meta.mqa, *shared_meta.GetMqa(), meta, config_);
   }
   if (config_.run_mode == RunMode::kMain) {
-    if (config_.model_config.use_dsv4_attn && !meta.dp_reqs.empty()) {
+    if (config_.model_config.dsv4_attn != nullptr && !meta.dp_reqs.empty()) {
       auto& dsv4_shared = static_cast<DeepSeekV4SharedAttentionMeta&>(shared_meta);
       PreparePagedC4Indexer(dsv4_meta.c4_indexer, dsv4_shared.c4_indexer, meta, config_);
     }

@@ -7,8 +7,8 @@
 
 #include "runtime/fast_path_controller.h"
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
+#include "models/base/base_model_config.h"
 #include "test.h"
 
 namespace ksana_llm {
@@ -19,7 +19,7 @@ namespace {
 struct FastPathConfigFixture {
   BatchSchedulerConfig sched_cfg;
   RuntimeConfig runtime_cfg;
-  ModelConfig model_cfg;
+  BaseModelConfig model_cfg;
 
   FastPathConfigFixture() {
     sched_cfg.enable_executor_build_ahead = true;
@@ -39,10 +39,6 @@ struct FastPathConfigFixture {
     runtime_cfg.separate_prefill_decode = false;
 
     model_cfg.type = "qwen2";
-    model_cfg.is_moe = false;
-    model_cfg.use_mla = false;
-    model_cfg.use_dsa = false;
-    model_cfg.use_dsv4_attn = false;
     model_cfg.is_visual = false;
   }
 };
@@ -57,7 +53,7 @@ class FastPathControllerTest : public testing::Test {
 
 TEST_F(FastPathControllerTest, AllConditionsMetEnables) {
   FastPathConfigFixture f;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
   EXPECT_TRUE(FastPathController::GetInstance().DisableReason().empty());
 }
@@ -65,7 +61,7 @@ TEST_F(FastPathControllerTest, AllConditionsMetEnables) {
 TEST_F(FastPathControllerTest, YamlSwitchOffDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.enable_executor_build_ahead = false;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
   EXPECT_FALSE(FastPathController::GetInstance().DisableReason().empty());
 }
@@ -73,101 +69,99 @@ TEST_F(FastPathControllerTest, YamlSwitchOffDisables) {
 TEST_F(FastPathControllerTest, EnableAsyncRequired) {
   FastPathConfigFixture f;
   f.sched_cfg.enable_async = false;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, EventDrivenSchedulerDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.scheduler_type = SchedulerType::EVENT_DRIVEN;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, TpGreaterThanOneStillEnables) {
   FastPathConfigFixture f;
   f.runtime_cfg.parallel_basic_config.tensor_parallel_size = 2;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, DpGreaterThanOneDisables) {
   FastPathConfigFixture f;
   f.runtime_cfg.parallel_basic_config.attn_data_parallel_size = 2;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, PpBatchNumGreaterThanOneDisables) {
   FastPathConfigFixture f;
   f.runtime_cfg.max_pp_batch_num = 2;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, SpeculativeDecodingDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.enable_speculative_decoding = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, MtpStepNumDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.mtp_step_num = 1;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, XgrammarDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.enable_xgrammar = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, SplitFuseDisables) {
   FastPathConfigFixture f;
   f.sched_cfg.split_fuse_token_num = 256;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, PrefixCachingDisables) {
   FastPathConfigFixture f;
   f.runtime_cfg.enable_prefix_caching = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, FlexibleCachingDisables) {
   FastPathConfigFixture f;
   f.runtime_cfg.enable_flexible_caching = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, SeparatePrefillDecodeDisables) {
   FastPathConfigFixture f;
   f.runtime_cfg.separate_prefill_decode = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, EpGreaterThanOneDisables) {
   FastPathConfigFixture f;
   f.runtime_cfg.parallel_basic_config.expert_parallel_size = 2;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_FALSE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 
 TEST_F(FastPathControllerTest, AnyModelTypeEnablesWhenOtherChecksMet) {
   FastPathConfigFixture f;
   f.model_cfg.type = "llama";
-  f.model_cfg.is_moe = true;
-  f.model_cfg.use_mla = true;
   f.model_cfg.is_visual = true;
-  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg);
+  FastPathController::GetInstance().InitializeAtStartup(f.sched_cfg, f.runtime_cfg, f.model_cfg.type);
   EXPECT_TRUE(FastPathController::GetInstance().IsEnabledAtStartup());
 }
 

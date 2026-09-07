@@ -6,7 +6,6 @@
 #include <memory>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 #include "utils/memory_utils.h"
 
@@ -25,7 +24,7 @@ class MhaLayerCacheLayout : public BaseLayerCacheLayout {
 class MhaBlockCacheLayout : public BaseBlockCacheLayout {
  public:
   MhaBlockCacheLayout() {}
-  MhaBlockCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  MhaBlockCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                       const RuntimeConfig& runtime_config) {
     Initialize(model_config, pipeline_config, runtime_config);
   }
@@ -45,7 +44,7 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"attention"}; }
 
   // calc the block cache layout, invoked only once.
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     // MTP part.
     const bool predict_nextn =
@@ -72,7 +71,7 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
   }
 
  private:
-  void InitLayerCacheLayout(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
+  void InitLayerCacheLayout(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
                             std::shared_ptr<MhaLayerCacheLayout> mha_layer_cache_layout) {
     // the layer cache layout is:
     // [key:
@@ -80,11 +79,14 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
     // [value:
     //         {block_token_num, head_num, head_dim}]
     const size_t key_value_head_num =
-        DivRoundUp(model_config.num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+        DivRoundUp(model_config.num_key_value_heads,
+                   runtime_config.parallel_basic_config.attn_tensor_parallel_size);
 
     const DataType& kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
-    const size_t key_heads_bytes = model_config.size_per_head * GetTypeSize(kv_cache_dtype);
-    const size_t value_heads_bytes = model_config.size_per_head * GetTypeSize(kv_cache_dtype);
+    const size_t key_heads_bytes =
+        model_config.size_per_head * GetTypeSize(kv_cache_dtype);
+    const size_t value_heads_bytes =
+        model_config.size_per_head * GetTypeSize(kv_cache_dtype);
 
     const size_t block_token_bytes = key_value_head_num * (key_heads_bytes + value_heads_bytes);
     mha_layer_cache_layout->cache_size = block_token_bytes * runtime_config.attn_backend_config.block_token_num;
@@ -102,14 +104,14 @@ class MhaBlockCacheLayout : public BaseBlockCacheLayout {
 class MhaModelCacheLayout : public BaseModelCacheLayout {
  public:
   MhaModelCacheLayout() { RegisterBlockCacheLayout("kv-cache", std::make_shared<MhaBlockCacheLayout>()); }
-  MhaModelCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  MhaModelCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                       const RuntimeConfig& runtime_config) {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<MhaBlockCacheLayout>(model_config, pipeline_config, runtime_config));
   }
   virtual ~MhaModelCacheLayout() {}
 
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<MhaBlockCacheLayout>(model_config, pipeline_config, runtime_config));

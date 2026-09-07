@@ -49,7 +49,7 @@ class AttentionLayer : public BaseLayer {
   int block_token_num_;
   int num_heads_;
   int num_kv_heads_;
-  int head_size_;
+  uint32_t head_size_;
   int stride_size_;
   size_t tensor_para_size_;
   int max_position_embeddings_;

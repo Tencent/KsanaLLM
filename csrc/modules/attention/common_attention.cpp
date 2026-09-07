@@ -11,9 +11,9 @@ CommonAttention::CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, 
     : layer_idx_(layer_idx) {
   std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
   attn_o_projs_ = std::make_shared<Linear>(layer_prefix + ".self_attn.o_proj.weight", creation_context,
-                                           model_creation_config.attn_config.model_config.quant_config.backend);
+                                           model_creation_config.attn_config.layer_info.quant_backend);
 
-  if (use_qk_norm || model_creation_config.attn_config.model_config.enable_qk_pre_norm_before_rotary_pos) {
+  if (use_qk_norm || model_creation_config.attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos) {
     query_layernorm_weight_ =
         creation_context.base_weight->GetModelWeights(layer_prefix + ".self_attn.query_layernorm.weight");
     key_layernorm_weight_ =
@@ -21,10 +21,10 @@ CommonAttention::CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, 
   }
 
   model_creation_config.attn_config.idx = layer_idx - creation_context.pipeline_config.lower_layer_idx;
-  if (layer_idx >= static_cast<int>(model_creation_config.attn_config.model_config.num_layer)) {
+  if (layer_idx >= static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer)) {
     model_creation_config.attn_config.idx = creation_context.pipeline_config.upper_layer_idx -
                                             creation_context.pipeline_config.lower_layer_idx + layer_idx -
-                                            model_creation_config.attn_config.model_config.num_layer + 1;
+                                            model_creation_config.attn_config.layer_info.base_cfg->num_layer + 1;
   }
   flash_attentions_ = std::make_shared<FlashAttention>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention>(is_neox, creation_context, model_creation_config.attn_config);

@@ -4,6 +4,7 @@
 
 #include "models/kimi_linear/kimi_linear_config_parser.h"
 
+#include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "utils/logger.h"
 #include "utils/singleton.h"
@@ -11,18 +12,17 @@
 namespace ksana_llm {
 
 Status KimiLinearConfigParser::ParseModelConfig(const nlohmann::json& config_json,
-                                                 const ParallelismBasicConfig& parallel_basic_config,
-                                                 const std::string& model_dir,
-                                                 std::shared_ptr<BaseModelConfig>& model_config) {
+                                                const ParallelismBasicConfig& parallel_basic_config,
+                                                const std::string& model_dir,
+                                                std::shared_ptr<BaseModelConfig>& model_config) {
   KLLM_LOG_INFO << "Parse config using kimi_linear config parser";
   auto config = std::make_shared<KimiLinearConfig>();
   model_config = config;
   config->model_dir = model_dir;
   config->weight_data_type = GetModelDataType(config_json);
-  config->is_quant = config_json.contains("quantization_config") &&
-                     !config_json.at("quantization_config").is_null();
-  KLLM_CHECK_WITH_INFO(!config->is_quant,
-                       "Kimi-Linear only supports its BF16 checkpoint; quantization is disabled");
+  KLLM_CHECK_WITH_INFO(
+      !(config_json.contains("quantization_config") && !config_json.at("quantization_config").is_null()),
+      "Kimi-Linear only supports its BF16 checkpoint; quantization is disabled");
 
   Singleton<Environment>::GetInstance()->GetExpertParallelConfig(config->expert_parallel_config);
   config->tensor_para_size = parallel_basic_config.tensor_parallel_size;
@@ -53,6 +53,7 @@ Status KimiLinearConfigParser::ParseModelConfig(const nlohmann::json& config_jso
   }
   config->tie_word_embeddings = config_json.value("tie_word_embeddings", false);
   config->exist_tie_embeddings_param = config_json.contains("tie_word_embeddings");
+  config->is_visual = config_json.contains("visual");
   return Status();
 }
 

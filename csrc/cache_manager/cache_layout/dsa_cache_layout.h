@@ -4,7 +4,6 @@
 #pragma once
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 
 namespace ksana_llm {
@@ -25,7 +24,7 @@ class DsaLayerCacheLayout : public BaseLayerCacheLayout {
 class DsaBlockCacheLayout : public BaseBlockCacheLayout {
  public:
   DsaBlockCacheLayout() {}
-  DsaBlockCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  DsaBlockCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                       const RuntimeConfig& runtime_config) {
     Initialize(model_config, pipeline_config, runtime_config);
   }
@@ -51,11 +50,11 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"indexer", "attention"}; }
 
   // calc the block cache layout, invoked only once.
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     // MTP part.
-    const bool predict_nextn =
-        static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
+    const bool predict_nextn = static_cast<int>(pipeline_config.lower_nextn_layer_idx) >=
+                               static_cast<int>(model_config.num_layer);
     const size_t node_nextn_layer_num =
         predict_nextn ? pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1 : 0;
 
@@ -78,7 +77,7 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
   }
 
  private:
-  void InitLayerCacheLayout(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
+  void InitLayerCacheLayout(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
                             std::shared_ptr<DsaLayerCacheLayout> dsa_layer_cache_layout) {
     // The indexer part.
     // Always quant to fp8_e4m3
@@ -90,8 +89,10 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
     // [value:
     //         block_token_num x index_head_dim / 128 (fp32 scale)}]
     constexpr size_t QUANT_BLOCK_SIZE = 128;
-    const size_t key_head_bytes = model_config.dsa_config.index_head_dim * GetTypeSize(indexer_kv_cache_dtype);
-    const size_t value_head_bytes = model_config.dsa_config.index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
+    const size_t key_head_bytes = model_config.dsa->index_head_dim *
+                                  GetTypeSize(indexer_kv_cache_dtype);
+    const size_t value_head_bytes = model_config.dsa->index_head_dim /
+                                    QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
 
     // mla have only one head.
     size_t block_token_num = runtime_config.attn_backend_config.block_token_num;
@@ -111,15 +112,19 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
       //                                kv_lora_rank / 128<fp32 scale> +
       //                                qk_rope_head_dim)]
       constexpr size_t QUANT_BLOCK_SIZE = 128;
-      key_value_head_bytes = model_config.mla_config.kv_lora_rank * GetTypeSize(TYPE_FP8_E4M3) +
-                             model_config.mla_config.kv_lora_rank / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32) +
-                             model_config.mla_config.qk_rope_head_dim * GetTypeSize(model_config.weight_data_type);
+      key_value_head_bytes =
+          model_config.mla->kv_lora_rank * GetTypeSize(TYPE_FP8_E4M3) +
+          model_config.mla->kv_lora_rank / QUANT_BLOCK_SIZE *
+              GetTypeSize(TYPE_FP32) +
+          model_config.mla->qk_rope_head_dim *
+              GetTypeSize(model_config.weight_data_type);
     } else {
       // The memory layout is:
       // [key/value:
       //             block_token_num x (kv_lora_rank +
       //                                qk_rope_head_dim)]
-      key_value_head_bytes = (model_config.mla_config.kv_lora_rank + model_config.mla_config.qk_rope_head_dim) *
+      key_value_head_bytes = (model_config.mla->kv_lora_rank +
+                              model_config.mla->qk_rope_head_dim) *
                              GetTypeSize(mla_kv_cache_dtype);
     }
 
@@ -142,14 +147,14 @@ class DsaBlockCacheLayout : public BaseBlockCacheLayout {
 class DsaModelCacheLayout : public BaseModelCacheLayout {
  public:
   DsaModelCacheLayout() { RegisterBlockCacheLayout("kv-cache", std::make_shared<DsaBlockCacheLayout>()); }
-  DsaModelCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  DsaModelCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                       const RuntimeConfig& runtime_config) {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<DsaBlockCacheLayout>(model_config, pipeline_config, runtime_config));
   }
   virtual ~DsaModelCacheLayout() {}
 
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<DsaBlockCacheLayout>(model_config, pipeline_config, runtime_config));

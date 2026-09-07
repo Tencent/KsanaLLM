@@ -22,7 +22,7 @@ template <typename T>
 class FakeModel {
  public:
   FakeModel(std::shared_ptr<ModelInterface> model, std::shared_ptr<Context> context, const int rank,
-            ModelConfig& model_config, RuntimeConfig& runtime_config, PipelineConfig pipeline_config,
+            const BaseModelConfig& model_config, RuntimeConfig& runtime_config, PipelineConfig pipeline_config,
             std::shared_ptr<BaseWeight> base_weight,
             bool reuse_prefix_config,  // TODO(robertyuan): reuse_prefix_config is a weird param
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout = nullptr)
@@ -34,16 +34,15 @@ class FakeModel {
     SetDevice(rank_);
     buffer_mgr_.SetRank(rank_);
 
-    buffers_.Init(context_, rank_, model_config, runtime_config, &buffer_mgr_);
-    forwarding_context_.Init(context, rank, model_config, runtime_config, pipeline_config, buffers_.buffers_.get(),
-                             &buffer_mgr_, block_cache_layout);
+    buffers_.Init(context_, rank_, runtime_config, &buffer_mgr_);
+    forwarding_context_.Init(context, rank, runtime_config, pipeline_config, buffers_.buffers_.get(), &buffer_mgr_,
+                             block_cache_layout);
     // Initialize instances for each layer.
-    layer_creation_context_.Init(base_weight, context, rank, pipeline_config, model_config, runtime_config,
-                                 &buffer_mgr_);
+    layer_creation_context_.Init(base_weight, context, rank, pipeline_config, runtime_config, &buffer_mgr_);
 
     // Create residual buffer for test
-    size_t residual_buffer_size =
-        runtime_config.max_step_token_num * model_config.hidden_units * model_config.mhc_config.hc_mult;
+    size_t residual_buffer_size = runtime_config.max_step_token_num * model_config.hidden_units *
+                                  (model_config.mhc ? model_config.mhc->hc_mult : 1);
     TensorBuffer* residual_buffer_tb = buffer_mgr_.CreateBufferTensor(
         "residual_buffer_for_test_", {residual_buffer_size}, model_config.weight_data_type);
     residual_buffer_ = residual_buffer_tb->GetTensors();
@@ -61,7 +60,7 @@ class FakeModel {
     int layer_num_on_node = model_config.num_layer / runtime_config.parallel_basic_config.tensor_parallel_size;
 
     ModelRunConfig model_run_config;
-    model_->GetModelRunConfig(model_run_config, model_config);
+    model_->GetModelRunConfig(model_run_config);
 
     if (model_config.type == "qwen2_vl") {
       mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3});
@@ -74,7 +73,7 @@ class FakeModel {
                   model_config.rope_scaling_factor_config.xdrope_section.data(), 4 * sizeof(int), MEMCPY_HOST_TO_DEVICE,
                   context_->device->GetMemoryManageStream());
     }
-    model_creation_config.Init(model_config, runtime_config, buffers_.cos_sin_cache_tensor_,
+    model_creation_config.Init(runtime_config, buffers_.cos_sin_cache_tensor_, buffers_.compress_cos_sin_cache_tensor_,
                                model_run_config.position_encoding, reuse_prefix_config, layer_num_on_node,
                                mrotary_section_tensor_.GetPtr<const int>(),
                                xdrotary_section_tensor_.GetPtr<const int>());
@@ -180,7 +179,7 @@ class FakeModel {
 
 class ForwardRequestBuilderForTest {
  public:
-  explicit ForwardRequestBuilderForTest(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
+  explicit ForwardRequestBuilderForTest(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
                                         std::shared_ptr<CacheManagerInterface> cache_manager)
       : layer_num_(model_config.num_layer),
         block_token_num_(runtime_config.attn_backend_config.block_token_num),

@@ -24,7 +24,7 @@ class BlockwiseMatMulLayer : public MatMulBaseLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // --- test access ---
   void SetGemmType(BlockwiseMatMulLayer::Fp8GemmType gemm_type);

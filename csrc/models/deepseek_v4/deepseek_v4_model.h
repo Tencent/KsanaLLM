@@ -87,9 +87,8 @@ class DeepSeekV4DSparkLayer;
 
 class DeepSeekV4Model : public CommonModel {
  public:
-  DeepSeekV4Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                  std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  DeepSeekV4Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                  std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
 

@@ -15,6 +15,7 @@
 #include "models/common/common_model.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta_creator.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "modules/attention/dsv4_mqa.h"
 #include "tests/test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
@@ -25,18 +26,17 @@ namespace ksana_llm {
 
 class Dsv4MqaTestModel : public CommonModel {
  public:
+  using CommonModel::base_model_config_;
   using CommonModel::cast_layer_;
   using CommonModel::context_;
   using CommonModel::forwarding_context_;
-  using CommonModel::model_config_;
 
   std::unique_ptr<Dsv4Mqa> mqa_;
   Dsv4AttnBuffer dsv4_attn_buffer_;
 
-  Dsv4MqaTestModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                   std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                   std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-      : CommonModel(model_config, runtime_config, rank, context) {
+  Dsv4MqaTestModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                   std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+      : CommonModel(runtime_config, rank, context) {
     ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
     CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
@@ -79,9 +79,9 @@ class Dsv4MqaTestModel : public CommonModel {
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
 
     // Prepare input
-    const size_t hidden_units = model_config_.hidden_units;
+    const size_t hidden_units = base_model_config_->hidden_units;
     hidden_buffer_tensors_0[0].shape = {forwarding_context_->GetModelInput()->input_ids.shape[0], hidden_units};
-    hidden_buffer_tensors_0[0].dtype = model_config_.weight_data_type;
+    hidden_buffer_tensors_0[0].dtype = base_model_config_->weight_data_type;
 
     std::vector<bfloat16> input_bf16;
     input_bf16.reserve(hidden_buffer_tensors_0[0].GetElementNumber());
@@ -154,9 +154,9 @@ class Dsv4MqaWeight : public BaseWeight {
   using BaseWeight::weights_map_;
 
  public:
-  Dsv4MqaWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  Dsv4MqaWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                 std::shared_ptr<Context> context)
-      : BaseWeight(model_config, runtime_config, rank, context) {}
+      : BaseWeight(runtime_config, rank, context), model_config_(model_config) {}
   ~Dsv4MqaWeight() override = default;
 
   Tensor GetModelWeights(const std::string& weight_name) override {
@@ -165,7 +165,7 @@ class Dsv4MqaWeight : public BaseWeight {
   }
 
   void AddDsv4MqaWeight(int device_id = 0) {
-    const auto& dsv4_attn_config = model_config_.dsv4_attn_config;
+    const auto& dsv4_attn_config = *model_config_.dsv4_attn;
     const size_t hidden_units = model_config_.hidden_units;
     const size_t q_lora_rank = dsv4_attn_config.q_lora_rank;
     const size_t o_lora_rank = dsv4_attn_config.o_lora_rank;
@@ -193,6 +193,9 @@ class Dsv4MqaWeight : public BaseWeight {
       Memcpy(tensor.GetPtr<void>(), input_data.data(), tensor.GetTotalBytes(), MEMCPY_HOST_TO_DEVICE);
     }
   }
+
+ private:
+  const BaseModelConfig& model_config_;
 };
 
 class Dsv4MqaTest : public testing::Test {
@@ -217,22 +220,32 @@ class Dsv4MqaTest : public testing::Test {
     context->device->ext->InitNcclParam(nccl_uid);
 
     env->ParseConfig(config_path, std::filesystem::absolute(config_path_relate.parent_path() / "deepseekv2").string());
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    // deepseekv2 parses into a DeepSeekV3Config; rebuild as DeepSeekV4Config so the
+    // dsv4_attn/mhc/dspark pointers are bound to their value members.
+    model_config = std::make_shared<DeepSeekV4Config>();
+    CopyDeepSeekV3ConfigFields(*std::static_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig()),
+                               *static_cast<DeepSeekV3Config*>(model_config.get()));
+    model_config->moe = &model_config->moe_config;
+    model_config->mla = &model_config->mla_config;
+    model_config->dsa = &model_config->dsa_config;
+    model_config->quant = &model_config->quant_config;
+    model_config->dsv4_attn = &model_config->dsv4_attn_config;
+    model_config->mhc = &model_config->mhc_config;
+    model_config->dspark = &model_config->dspark_config;
+    InitPipelineConfigForTest(env, *model_config);
 
     // Override config for dsv4 MQA
-    model_config.use_dsv4_attn = true;
-    model_config.use_dsa = true;
-    model_config.dsv4_attn_config.o_groups = 8;
-    model_config.dsv4_attn_config.o_lora_rank = 1024;
-    model_config.dsv4_attn_config.q_lora_rank = 1024;
-    model_config.dsv4_attn_config.qk_rope_head_dim = 64;
-    model_config.dsv4_attn_config.sliding_window = 128;
-    model_config.dsv4_attn_config.compress_ratios.assign(model_config.num_layer, 0);
-    model_config.size_per_head = 512;
-    model_config.num_key_value_heads = 1;
-    model_config.rope_theta = 10000.0f;
-    model_config.rotary_embedding = model_config.dsv4_attn_config.qk_rope_head_dim;
+    model_config->dsa = &model_config->dsa_config;
+    model_config->dsv4_attn_config.o_groups = 8;
+    model_config->dsv4_attn_config.o_lora_rank = 1024;
+    model_config->dsv4_attn_config.q_lora_rank = 1024;
+    model_config->dsv4_attn_config.qk_rope_head_dim = 64;
+    model_config->dsv4_attn_config.sliding_window = 128;
+    model_config->dsv4_attn_config.compress_ratios.assign(model_config->num_layer, 0);
+    model_config->size_per_head = 512;
+    model_config->num_key_value_heads = 1;
+    model_config->rope_theta = 10000.0f;
+    model_config->rotary_embedding = model_config->dsv4_attn_config.qk_rope_head_dim;
 
     // Set kv_cache_dtype based on test name
     if (test_name.find("FP8DsMla") != std::string::npos) {
@@ -244,7 +257,7 @@ class Dsv4MqaTest : public testing::Test {
     // block_token_num must satisfy Dsv4MqaMeta (multiple of 128) and FlashDsv4 (page_bits in {1,6,8})
     env->schedule_config_parser_.runtime_config_.attn_backend_config.block_token_num = 256;
 
-    env->SetModelConfig(model_config);
+    env->SetBaseModelConfig(model_config);
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
     BlockManagerConfig block_manager_config;
@@ -302,7 +315,7 @@ class Dsv4MqaTest : public testing::Test {
 
  protected:
   std::string test_name;
-  ModelConfig model_config;
+  std::shared_ptr<DeepSeekV4Config> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
 
@@ -320,12 +333,11 @@ class Dsv4MqaTest : public testing::Test {
   int64_t swa_pool_block_num_ = 0;
 
   void SetupBf16Config() {
-    model_config.is_quant = false;
-    model_config.weight_data_type = TYPE_BF16;
-    model_config.quant_config.method = QUANT_NONE;
-    runtime_config.inter_data_type = model_config.weight_data_type;
+    model_config->weight_data_type = TYPE_BF16;
+    model_config->quant_config.method = QUANT_NONE;
+    runtime_config.inter_data_type = model_config->weight_data_type;
     const auto& env = Singleton<Environment>::GetInstance();
-    env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+    env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
   }
 
   // Build a forward request with a single block allocated and SWA pool wired up.
@@ -343,7 +355,7 @@ class Dsv4MqaTest : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
     forward.atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), {block_ids},
                              forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
 
     forward.swa_block_base_addr = swa_pool_base_;
@@ -355,12 +367,11 @@ class Dsv4MqaTest : public testing::Test {
 
   void TestMqaForward(int device_id = 0) {
     SetDevice(device_id);
-    auto base_weight = std::make_shared<Dsv4MqaWeight>(model_config, runtime_config, 0, context);
+    auto base_weight = std::make_shared<Dsv4MqaWeight>(*model_config, runtime_config, 0, context);
     base_weight->AddDsv4MqaWeight(device_id);
 
     std::shared_ptr<ksana_llm::BaseWeight> bs1 = base_weight;
-    auto test_model =
-        std::make_shared<Dsv4MqaTestModel>(model_config, runtime_config, 0, context, bs1, block_cache_layout_);
+    auto test_model = std::make_shared<Dsv4MqaTestModel>(runtime_config, 0, context, bs1, block_cache_layout_);
 
     // Wire InflightResourceManager so PrepareCompressor can look up compressor slots.
     auto inflight_mgr = std::make_shared<InflightResourceManager>();

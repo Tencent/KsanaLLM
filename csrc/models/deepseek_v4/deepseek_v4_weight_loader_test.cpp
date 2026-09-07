@@ -903,7 +903,7 @@ class DeepSeekV4WeightLoaderIntegrationTest : public testing::Test {
     v4_config->head_num = 1;
     v4_config->vocab_size = 100;
     v4_config->weight_data_type = DataType::TYPE_BF16;
-    v4_config->is_quant = false;
+    v4_config->quant = nullptr;
     v4_config->is_compressed_tensors = false;
 
     // Parallel config (direct members of DeepSeekV3Config)
@@ -946,27 +946,7 @@ class DeepSeekV4WeightLoaderIntegrationTest : public testing::Test {
     model_config_ = v4_config;
 
     // Set up environment configs.
-    // Environment::SetModelConfig takes ModelConfig&, but DeepSeekV4Config
-    // inherits from BaseModelConfig (not ModelConfig). We need to create a
-    // separate ModelConfig with the fields that Environment needs.
-    ModelConfig env_model_config;
-    env_model_config.num_layer = v4_config->num_layer;
-    env_model_config.num_nextn_predict_layers = v4_config->num_nextn_predict_layers;
-    env_model_config.hidden_units = v4_config->hidden_units;
-    env_model_config.size_per_head = v4_config->size_per_head;
-    env_model_config.head_num = v4_config->head_num;
-    env_model_config.vocab_size = v4_config->vocab_size;
-    env_model_config.weight_data_type = v4_config->weight_data_type;
-    env_model_config.type = v4_config->type;
-    env_model_config.use_dsa = true;
-    env_model_config.use_dsv4_attn = true;
-    env_model_config.use_mhc = true;
-    env_model_config.moe_config = v4_config->moe_config;
-    env_model_config.quant_config = v4_config->quant_config;
-    env_model_config.dspark_config = v4_config->dspark_config;
-    env_model_config.dsv4_attn_config = v4_config->dsv4_attn_config;
-    env_model_config.mhc_config = v4_config->mhc_config;
-    env->SetModelConfig(env_model_config);
+    env->SetBaseModelConfig(v4_config);
 
     PipelineConfig pipeline_config;
     pipeline_config.lower_layer_idx = 0;
@@ -1233,7 +1213,7 @@ class DeepSeekV4AttnTpSplitTest : public testing::Test {
     v4_config->head_num = 8;
     v4_config->vocab_size = 100;
     v4_config->weight_data_type = DataType::TYPE_BF16;
-    v4_config->is_quant = true;
+    v4_config->quant = &v4_config->quant_config;
     v4_config->is_compressed_tensors = false;
     v4_config->tensor_para_size = tp;
     v4_config->attn_data_para_size = adp;
@@ -1258,24 +1238,7 @@ class DeepSeekV4AttnTpSplitTest : public testing::Test {
     v4_config->mhc_config.hc_mult = 4;
     model_config_ = v4_config;
 
-    ModelConfig env_model_config;
-    env_model_config.num_layer = v4_config->num_layer;
-    env_model_config.num_nextn_predict_layers = v4_config->num_nextn_predict_layers;
-    env_model_config.hidden_units = v4_config->hidden_units;
-    env_model_config.size_per_head = v4_config->size_per_head;
-    env_model_config.head_num = v4_config->head_num;
-    env_model_config.vocab_size = v4_config->vocab_size;
-    env_model_config.weight_data_type = v4_config->weight_data_type;
-    env_model_config.type = v4_config->type;
-    env_model_config.use_dsa = true;
-    env_model_config.use_dsv4_attn = true;
-    env_model_config.use_mhc = true;
-    env_model_config.moe_config = v4_config->moe_config;
-    env_model_config.quant_config = v4_config->quant_config;
-    env_model_config.dspark_config = v4_config->dspark_config;
-    env_model_config.dsv4_attn_config = v4_config->dsv4_attn_config;
-    env_model_config.mhc_config = v4_config->mhc_config;
-    env->SetModelConfig(env_model_config);
+    env->SetBaseModelConfig(v4_config);
 
     PipelineConfig pipeline_config;
     pipeline_config.lower_layer_idx = 0;

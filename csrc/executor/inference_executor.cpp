@@ -20,6 +20,7 @@
 #include "global_cache_connector/global_cache_connector_factory.h"
 #include "ipc/functions/create_block_manager.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/public/pd_v2_connector_bootstrap.h"
 #include "profiler/profiler.h"
@@ -27,7 +28,6 @@
 #include "runtime/model_instance.h"
 #include "runtime/speculative/common/speculative_resource_profile.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
-#include "runtime/weight_instance.h"
 #include "utils/host_memory_pool.h"
 #include "utils/memory_allocator.h"
 
@@ -109,17 +109,36 @@ void InferenceExecutor::BlockingForever() {
   _exit(EXIT_FAILURE);
 }
 
+void InferenceExecutor::LoadWeights() {
+  auto model_config = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+  if (!model_config) {
+    KLLM_LOG_ERROR << "base_model_config not initialized";
+    return;
+  }
+  KLLM_LOG_INFO << "Start to load model weights";
+  ModelWeightLoader weight_loader(Singleton<Environment>::GetInstance(), context_);
+  auto dev_weight = std::make_shared<ModelWeight>();
+  Status status = weight_loader.LoadWeight(model_config, dev_weight);
+  if (!status.OK()) {
+    KLLM_LOG_ERROR << "LoadWeight failed: " << status.GetMessage();
+    return;
+  }
+  weight_ = dev_weight;
+  model_runner_->SetModelWeight(weight_);
+  model_instance_->SetModelWeight(weight_);
+}
+
 Status InferenceExecutor::Initialize() {
   KLLM_LOG_INFO << "InferenceExecutor::Initialize invoked.";
-
-  ModelConfig model_config;
-  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
 
   RuntimeConfig runtime_config;
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
 
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) return Status(RET_MODEL_INVALID, "base_model_config not initialized");
+
   size_t max_batch_size = runtime_config.max_batch_size;
-  size_t max_vocab_size = model_config.vocab_size;
+  size_t max_vocab_size = base_cfg->vocab_size;
   BatchSchedulerConfig batch_scheduler_config;
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(batch_scheduler_config));
 
@@ -130,16 +149,16 @@ Status InferenceExecutor::Initialize() {
                  << ", max_vocab_size: " << max_vocab_size;
 
   // 与 Engine 相同：在构造 ModelInstance / Sampler 之前完成启动期 gate 判定。
-  FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config, model_config);
+  FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config, base_cfg->type);
 
-  model_weight_ = std::make_shared<WeightInstance>(model_config, runtime_config, context_);
-  ipc_func_wrapper_->SetWeightInstance(model_weight_);
+  // Use std::function for the IPC load callback.
+  ipc_func_wrapper_->SetWeightLoader([this]() { LoadWeights(); });
 
-  model_instance_ = std::make_shared<ModelInstance>(model_config, runtime_config, context_, model_weight_);
+  model_instance_ = std::make_shared<ModelInstance>(runtime_config, context_, base_cfg);
   ipc_func_wrapper_->SetModelInstance(model_instance_);
 
-  // Create cache layout.
-  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(model_config);
+  // Create cache layout; flags are derived from the config inside the factory.
+  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg);
   model_instance_->SetBlockCacheLayout(block_cache_layout_);
   ipc_func_wrapper_->SetBlockCacheLayout(block_cache_layout_);
 
@@ -193,15 +212,15 @@ Status InferenceExecutor::Initialize() {
   ipc_func_wrapper_->SetBlockAllocatorManager(block_allocator_manager_, dp_group_id);
 
   // Create and register the SWA block allocator manager only when SWA is enabled,
-  // indicated by model_config.dsv4_attn_config.sliding_window > 0.
-  if (model_config.dsv4_attn_config.sliding_window > 0) {
-    KLLM_LOG_INFO << "InferenceExecutor create SWA block allocator manager, sliding_window="
-                  << model_config.dsv4_attn_config.sliding_window;
+  // indicated by dsv4_attn_config.sliding_window > 0.
+  uint32_t sliding_window = base_cfg->dsv4_attn ? base_cfg->dsv4_attn->sliding_window : 0;
+  if (sliding_window > 0) {
+    KLLM_LOG_INFO << "InferenceExecutor create SWA block allocator manager, sliding_window=" << sliding_window;
     swa_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
     ipc_func_wrapper_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
   }
 
-  if (model_config.use_linear_attn) {
+  if (base_cfg->use_linear_attn) {
     mamba_block_allocator_manager_ = std::make_shared<BlockAllocatorManager>(false, memory_allocator, context_);
     ipc_func_wrapper_->SetMambaBlockAllocatorManager(mamba_block_allocator_manager_);
   }
@@ -224,7 +243,6 @@ Status InferenceExecutor::Initialize() {
 
   model_runner_->SetExecutorRuntime(executor_runtime_);
   model_runner_->SetModelInstance(model_instance_);
-  model_runner_->SetModelWeight(model_weight_);
   model_runner_->SetBlockAllocatorManager(block_allocator_manager_);
   if (swa_block_allocator_manager_) {
     model_runner_->SetSwaBlockAllocatorManager(swa_block_allocator_manager_);
@@ -303,8 +321,8 @@ Status InferenceExecutor::Initialize() {
   // For standalone mode, the first argument is nullptr.
   hidden_unit_buffer_pool_ = std::make_shared<HiddenUnitBufferPool>(distributed_data_coordinator_, env_, context_);
   model_runner_->SetHiddenUnitBufferPool(hidden_unit_buffer_pool_);
-  Singleton<LayerProgressTracker>::GetInstance()->Initialize(
-      context_->device->GetDeviceId(), model_config.num_layer + context_->global->GetMtpStepNum());
+  Singleton<LayerProgressTracker>::GetInstance()->Initialize(context_->device->GetDeviceId(),
+                                                             base_cfg->num_layer + context_->global->GetMtpStepNum());
   Singleton<LayerProgressTracker>::GetInstance()->SetIpcFuncWrapper(ipc_func_wrapper_);
 
   // Initialize global cache connector for this executor's device.
@@ -459,9 +477,9 @@ void InferenceExecutor::BootstrapPdV2Connector() {
 }
 
 void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_rt) {
-  ModelConfig pd_v2_model_config;
-  env_->GetModelConfig(pd_v2_model_config);
-  const uint32_t num_layers = pd_v2_model_config.num_layer;
+  auto base_cfg = env_->GetBaseModelConfig();
+  const uint32_t num_layers = base_cfg ? base_cfg->num_layer : 0;
+  bool use_mla = base_cfg && base_cfg->mla != nullptr;
   const uint32_t prefill_tp = static_cast<uint32_t>(context_->global->GetAttentionTensorParallelSize());
   uint32_t chunk_size = pd_v2_rt.transfer_layer_chunk_size;
   // DeepSeek-V4: per-layer KV block sizes differ (c0/c4/c128 + indexer), so the
@@ -469,7 +487,7 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
   // invalid. Force whole-block transfer (chunk_size=0 → one transfer at the
   // final layer, byte-for-byte block copy) — the only layout-agnostic-safe mode.
   // SWA / c128_state are likewise whole-transferred at the final layer.
-  if (pd_v2_model_config.use_dsv4_attn && chunk_size != 0) {
+  if (base_cfg && base_cfg->dsv4_attn != nullptr && chunk_size != 0) {
     KLLM_LOG_INFO << "pd_v2 DeepSeek-V4: forcing transfer_layer_chunk_size=0 (was " << chunk_size
                   << ") — per-layer compressed KV requires whole-block transfer.";
     chunk_size = 0;
@@ -493,7 +511,7 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
   // local DeviceBlockAllocator slot. Already equals
   // GetAttentionTensorParallelSize() (= TP / DP).
   disp_deps.prefill_attn_tp_per_dp = prefill_tp;
-  disp_deps.use_mla = pd_v2_model_config.use_mla;
+  disp_deps.use_mla = use_mla;
   disp_deps.barrier = pd_v2_kv_barrier_.get();
   // DeepSeek-V4: give the dispatcher this Prefill executor's inflight resource
   // manager so it can resolve the request's local compressor slot id (source)
@@ -519,7 +537,7 @@ void InferenceExecutor::SetupPdV2PrefillKvWrite(const PdV2RuntimeConfig &pd_v2_r
       });
   KLLM_LOG_INFO << "pd_v2 Prefill executor: layer_tracker + kv_dispatcher + "
                 << "kv_barrier wired (num_layers=" << num_layers << " prefill_tp=" << prefill_tp
-                << " chunk_size=" << chunk_size << " use_mla=" << pd_v2_model_config.use_mla << ")";
+                << " chunk_size=" << chunk_size << " use_mla=" << use_mla << ")";
 }
 
 }  // namespace ksana_llm

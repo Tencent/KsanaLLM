@@ -42,11 +42,9 @@ void ModelInput::BindAtbKvPackDeviceViews() {
   const size_t max_batch_size = runtime_config_.max_batch_size;
   last_token_index_tensor =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {max_batch_size}, pack + layout.off_last_token);
-  context_len_device =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, pack + layout.off_seq_len);
+  context_len_device = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, pack + layout.off_seq_len);
   // Same seq_len buffer for MLA (context_len_device) and MHA paged attention (graph_seq_len_buf).
-  graph_seq_len_buf =
-      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, pack + layout.off_seq_len);
+  graph_seq_len_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size}, pack + layout.off_seq_len);
   const DataType slot_dtype = sizeof(AtbSlotId) == sizeof(int64_t) ? TYPE_INT64 : TYPE_INT32;
   layers_slot_mapping =
       Tensor(MemoryLocation::LOCATION_DEVICE, slot_dtype,
@@ -89,9 +87,9 @@ void ModelInput::BindInputPackDeviceViews() {
 #endif
 }
 
-ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
-                       std::shared_ptr<Context> context, std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : model_config_(model_config),
+ModelInput::ModelInput(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+    : base_cfg_(Singleton<Environment>::GetInstance()->GetBaseModelConfig().get()),
       runtime_config_(runtime_config),
       rank_(rank),
       context_(context),
@@ -124,7 +122,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   KLLM_LOG_INFO << "ModelInput upper_layer_idx:" << pipeline_config.upper_layer_idx
                 << ", lower_layer_idx:" << pipeline_config.lower_layer_idx;
 
-  if (pipeline_config.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+  if (pipeline_config.lower_nextn_layer_idx >= static_cast<int>(base_cfg_->num_layer)) {
     layer_num_on_node_ += pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1;
     KLLM_LOG_INFO << "ModelInput add next n, now layer: " << layer_num_on_node_;
   }
@@ -155,9 +153,9 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
 #ifdef ENABLE_KUNLUN
   // Graph 表宽跟模型 context_len，不跟 yaml max_token_len。
   // 多出来的列保持 0（昆仑 dummy ATB page 0）。见 PrepareATBKVCache。
-  if (model_config.max_position_embeddings > 0) {
+  if (base_cfg_->max_position_embeddings > 0) {
     const size_t xsglang_table_cols =
-        (static_cast<size_t>(model_config.max_position_embeddings) + block_token_num) / block_token_num;
+        (static_cast<size_t>(base_cfg_->max_position_embeddings) + block_token_num) / block_token_num;
     if (xsglang_table_cols > max_blocks_per_seq) {
       max_blocks_per_seq = xsglang_table_cols;
     }
@@ -237,10 +235,10 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
   dp_input_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
   dp_prefill_q_offset_uint64_host = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {max_batch_size + 1});
 
-  attention_meta_creator_ = std::make_unique<AttentionMetaCreator>(AttentionMetaCreator::Config{
-      model_config_, runtime_config_, layer_num_on_node_, max_table_block_num, max_token_num,
-      GetDecodeTokenNumThreshold(), enable_blocked_multi_token_forwarding_kv_, rank_, pipeline_config.lower_layer_idx,
-      block_cache_layout_, context_});
+  attention_meta_creator_ = std::make_unique<AttentionMetaCreator>(
+      AttentionMetaCreator::Config{*base_cfg_, runtime_config_, layer_num_on_node_, max_table_block_num, max_token_num,
+                                   GetDecodeTokenNumThreshold(), enable_blocked_multi_token_forwarding_kv_, rank_,
+                                   pipeline_config.lower_layer_idx, block_cache_layout_, context_});
   flash_meta = attention_meta_creator_->CreateFlashAttentionMeta();
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
@@ -275,7 +273,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
 #endif
 
   builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
-    model_config_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
         layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
         context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
@@ -327,12 +325,12 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
                               {static_cast<uint64_t>(layer_num_on_node_), static_cast<uint64_t>(max_block_table_cols)});
   // https://www.hiascend.com/document/detail/zh/canncommercial/80RC2/developmentguide/acce/ascendtb/ascendtb_01_0070.html
   // k/v_cache_blocks_base only support float16
-  k_cache_blocks_base = Tensor(
-      MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-      {1, runtime_config.attn_backend_config.block_token_num, model_config.head_num, model_config.size_per_head});
-  v_cache_blocks_base = Tensor(
-      MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
-      {1, runtime_config.attn_backend_config.block_token_num, model_config.head_num, model_config.size_per_head});
+  k_cache_blocks_base =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+             {1, runtime_config.attn_backend_config.block_token_num, base_cfg_->head_num, base_cfg_->size_per_head});
+  v_cache_blocks_base =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
+             {1, runtime_config.attn_backend_config.block_token_num, base_cfg_->head_num, base_cfg_->size_per_head});
   // 0: layers_slot_mapping_dim_1, 1: max_num_blocks_per_query
   atb_attention_attr = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT64, {2});
   kv_cache_ptrs_tensor =
@@ -348,8 +346,7 @@ ModelInput::ModelInput(const ModelConfig& model_config, const RuntimeConfig& run
     layout.off_slot_mapping = (layout.off_seq_len + layout.seq_len_bytes + 7u) & ~size_t{7};
     layout.header_bytes = layout.off_slot_mapping;
     layout.slot_mapping_dim = max_slot_mapping_dim;
-    layout.slot_capacity_bytes =
-        static_cast<size_t>(layer_num_on_node_) * max_slot_mapping_dim * slot_elem;
+    layout.slot_capacity_bytes = static_cast<size_t>(layer_num_on_node_) * max_slot_mapping_dim * slot_elem;
     layout.total_pack_bytes = layout.off_slot_mapping + layout.slot_capacity_bytes;
     atb_kv_pack_host_ = Tensor(MemoryLocation::LOCATION_HOST, TYPE_UINT8, {layout.total_pack_bytes});
     atb_kv_pack_device_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT8, {layout.total_pack_bytes});
@@ -368,7 +365,7 @@ void ModelInput::ReplaceAttentionMetaCreator(std::unique_ptr<AttentionMetaCreato
   shared_attention_meta = attention_meta_creator_->CreateSharedAttentionMeta();
 
   builder_config_ = std::make_unique<AttentionBuilderConfig>(AttentionBuilderConfig {
-    model_config_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
+    *base_cfg_, runtime_config_, enable_blocked_multi_token_forwarding_kv_, use_flashinfer_for_decode_, rank_,
         layer_num_on_node_, block_size_, kv_cache_types_, kv_cache_layer_offsets_, attn_dp_group_id_, attn_dp_rank_id_,
         context_, kvcache_offset_event, rotary_embedding_event, RunMode::kMain
 #if defined(ENABLE_KUNLUN)
@@ -388,30 +385,30 @@ ModelInput::~ModelInput() {
 }
 
 void ModelInput::CreateVLTensors() {
-  if (!model_config_.rope_scaling_factor_config.mrope_section.empty()) {
+  if (!base_cfg_->rope_scaling_factor_config.mrope_section.empty()) {
     dp_mrotary_embedding_pos =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {3, runtime_config_.max_step_token_num});
   }
-  if (model_config_.type == "arc_hunyuan_video") {
+  if (base_cfg_->type == "arc_hunyuan_video") {
     dp_xdrotary_embedding_pos =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {4, runtime_config_.max_step_token_num});
   }
-  if (model_config_.type == "internlmxcomposer2") {
+  if (base_cfg_->type == "internlmxcomposer2") {
     im_mask = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {runtime_config_.max_step_token_num});
   }
   // Pre-allocate DeepStack GPU buffers to avoid runtime OOM.
-  if (model_config_.is_visual && model_config_.num_deepstack_layers > 0) {
-    deepstack_data.num_layers = model_config_.num_deepstack_layers;
-    deepstack_data.layer_embeds.reserve(model_config_.num_deepstack_layers);
-    DataType embed_dtype = model_config_.weight_data_type;
-    for (int i = 0; i < model_config_.num_deepstack_layers; ++i) {
+  if (base_cfg_->is_visual && base_cfg_->num_deepstack_layers > 0) {
+    deepstack_data.num_layers = base_cfg_->num_deepstack_layers;
+    deepstack_data.layer_embeds.reserve(base_cfg_->num_deepstack_layers);
+    DataType embed_dtype = base_cfg_->weight_data_type;
+    for (int i = 0; i < base_cfg_->num_deepstack_layers; ++i) {
       deepstack_data.layer_embeds.emplace_back(
           MemoryLocation::LOCATION_DEVICE, embed_dtype,
-          std::vector<size_t>{runtime_config_.max_step_token_num, static_cast<size_t>(model_config_.hidden_units)});
+          std::vector<size_t>{runtime_config_.max_step_token_num, static_cast<size_t>(base_cfg_->hidden_units)});
     }
     KLLM_LOG_INFO << fmt::format("Pre-allocated {} DeepStack GPU buffers, each [{}, {}]",
-                                 model_config_.num_deepstack_layers, runtime_config_.max_step_token_num,
-                                 model_config_.hidden_units);
+                                 base_cfg_->num_deepstack_layers, runtime_config_.max_step_token_num,
+                                 base_cfg_->hidden_units);
   }
 }
 
@@ -424,12 +421,12 @@ void ModelInput::PrepareInputInfo(const std::vector<ForwardRequest>& forward_req
   shared_attention_meta.rotary_embedding_pos.shape = {0};
   shared_attention_meta.rotary_embedding_mask.shape = {0};
   shared_attention_meta.block_table.shape = {0};
-  if (model_config_.use_dsa) {
+  if (base_cfg_->dsa != nullptr) {
     auto& dsa_shared = *shared_attention_meta.GetDSA();
     dsa_shared.expanded_block_table.shape = {0};
     dsa_shared.store_out_loc.shape = {0};
   }
-  if (model_config_.use_mla) {
+  if ((base_cfg_->mla != nullptr)) {
     shared_attention_meta.GetMLA()->num_splits.shape = {0};
   }
 
@@ -524,19 +521,19 @@ void ModelInput::ParseFromRequests(const std::vector<ForwardRequest>& forward_re
 
 // TODO(ttsybyweng): VL_Model :Prepare moved into each Model Class
 void ModelInput::PrepareVLInputRefit(const std::vector<ForwardRequest>& forward_reqs) {
-  if (!model_config_.rope_scaling_factor_config.mrope_section.empty()) {
+  if (!base_cfg_->rope_scaling_factor_config.mrope_section.empty()) {
     PrepareMRopePos(forward_reqs);
   }
-  if (model_config_.type == "arc_hunyuan_video") {
+  if (base_cfg_->type == "arc_hunyuan_video") {
     PrepareXDRopePos(forward_reqs);
   }
-  if (model_config_.type == "qwen3_vl") {
+  if (base_cfg_->type == "qwen3_vl") {
     PrepareDeepstack(forward_reqs);
   }
 }
 
 void ModelInput::PrepareCutoffLayer(const std::vector<ForwardRequest>& forward_reqs) {
-  if (model_config_.type != "minicpm") {
+  if (base_cfg_->type != "minicpm") {
     return;
   }
   cutoff_layer = 0;
@@ -548,7 +545,7 @@ void ModelInput::PrepareCutoffLayer(const std::vector<ForwardRequest>& forward_r
     if (it != req.request_target->end()) {
       std::vector<int> cutoff_layers = it->second.cutoff_layer;
       if (cutoff_layers.empty()) {
-        cutoff_layer = model_config_.num_layer;
+        cutoff_layer = base_cfg_->num_layer;
         continue;
       }
       auto max_layer = std::max_element(cutoff_layers.begin(), cutoff_layers.end());
@@ -559,12 +556,12 @@ void ModelInput::PrepareCutoffLayer(const std::vector<ForwardRequest>& forward_r
 
 void ModelInput::PrepareVLRequest(const std::vector<ForwardRequest>& forward_reqs) {
   PROFILE_EVENT_SCOPE(PrepareVLRequest, "PrepareVLRequest", rank_);
-  if (model_config_.type == "internlmxcomposer2") {
+  if (base_cfg_->type == "internlmxcomposer2") {
     is_mask = false;
     size_t pos_num = cpu_input_refit_tensor.pos_tensor.shape[0];
     if ((multi_token_request_num > 0) && (pos_num > 0)) {
 #ifdef ENABLE_CUDA
-      DataType weight_data_type_ = model_config_.weight_data_type;
+      DataType weight_data_type_ = base_cfg_->weight_data_type;
       if (weight_data_type_ == TYPE_FP16) {
         PrepareImgMask<half>(pos_num);
       } else if (weight_data_type_ == TYPE_BF16) {
@@ -730,7 +727,7 @@ void ModelInput::PrepareDeepstack(const std::vector<ForwardRequest>& forward_req
 
   size_t batch_offset = 0;
   size_t global_embed_rows = 0;
-  size_t hidden_size = model_config_.hidden_units;
+  size_t hidden_size = base_cfg_->hidden_units;
 
   for (const auto& req : forward_reqs) {
     const auto& additional_tensors = (*req.input_refit_embedding).additional_tensors;
@@ -855,8 +852,7 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
     const auto& req = forward_reqs[req_idx];
     if (req.attn_dp_group_id == attn_dp_group_id_ && req.GetType() != ForwardRequestType::kFlash) {
       decode_req_indices.push_back(req_idx);
-      decode_max_blocks =
-          std::max(decode_max_blocks, req.atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
+      decode_max_blocks = std::max(decode_max_blocks, req.atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
     }
   }
   if (decode_req_indices.empty() || decode_max_blocks == 0) {
@@ -864,11 +860,10 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
   }
 
   max_num_blocks_per_query = decode_max_blocks;
-  layers_block_table_host.assign(
-      layer_num_on_node_ * decode_req_indices.size() * max_num_blocks_per_query, block_table_unused_id_);
+  layers_block_table_host.assign(layer_num_on_node_ * decode_req_indices.size() * max_num_blocks_per_query,
+                                 block_table_unused_id_);
   for (size_t decode_idx = 0; decode_idx < decode_req_indices.size(); ++decode_idx) {
-    const auto& block_ids =
-        forward_reqs[decode_req_indices[decode_idx]].atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
+    const auto& block_ids = forward_reqs[decode_req_indices[decode_idx]].atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
     for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
       int32_t* row = layers_block_table_host.data() +
                      (layer_idx * decode_req_indices.size() + decode_idx) * max_num_blocks_per_query;
@@ -904,7 +899,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   // NOTE(karlluo): block manager will change the block number in
   // ResetPreAllocatedBlocks, block_manager's allocator's blocks_num is difference from the allocator's member config,
   // so we need get it from allocator instance.
-  const size_t kv_multiplier = model_config_.use_mla ? 1 : 2;
+  const size_t kv_multiplier = base_cfg_->mla != nullptr ? 1 : 2;
   size_t total_block_num = device_block_num * kv_multiplier * layer_num_on_node_;
   if (total_block_num != k_cache_blocks_base.shape[0]) {
     void* cur_rank_block_base_ptr = device_allocator->GetBlocksBasePtr();
@@ -916,11 +911,11 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
                   << " block_size_=" << block_size_;
     k_cache_blocks_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                                  {total_block_num, runtime_config_.attn_backend_config.block_token_num,
-                                  model_config_.head_num, model_config_.size_per_head},
+                                  base_cfg_->head_num, base_cfg_->size_per_head},
                                  k_cache_base_ptr);
     v_cache_blocks_base = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16,
                                  {total_block_num, runtime_config_.attn_backend_config.block_token_num,
-                                  model_config_.head_num, model_config_.size_per_head},
+                                  base_cfg_->head_num, base_cfg_->size_per_head},
                                  v_cache_base_ptr);
   }
 
@@ -940,8 +935,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
       // slot_mapping only covers new tokens (skip prefix/kv_cached),
       // because the layer's cache-write kernel only processes new tokens.
       const size_t total_tokens = req.forwarding_tokens->size();
-      const size_t skip_tokens =
-          req.GetSkipTokenNum();
+      const size_t skip_tokens = req.GetSkipTokenNum();
       slot_mapping_dim_1 += total_tokens - skip_tokens;
       last_token_index_host[f_req_idx] = all_seq_len + req.forwarding_tokens->size() - 1;
       max_num_blocks_per_query =
@@ -1012,8 +1006,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
         // slot_mapping only covers new tokens (skip prefix/kv_cached),
         // matching the layer's cache-write which only processes new tokens.
         const size_t total_tokens = req.forwarding_tokens->size();
-        const size_t skip_tokens =
-            req.GetSkipTokenNum();
+        const size_t skip_tokens = req.GetSkipTokenNum();
 
         KLLM_LOG_DEBUG << "PrepareATBKVCache req=" << f_req_idx << " forwarding_tokens=" << total_tokens
                        << " skip_tokens=" << skip_tokens << " new_tokens=" << (total_tokens - skip_tokens)
@@ -1070,8 +1063,8 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
         const auto& blk_ids = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
         const size_t cur_query_blocks_num = blk_ids.size();
         for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
-          int32_t* row = layers_block_table_host.data() +
-                         (layer_idx * batch_size + f_req_idx) * max_num_blocks_per_query;
+          int32_t* row =
+              layers_block_table_host.data() + (layer_idx * batch_size + f_req_idx) * max_num_blocks_per_query;
           for (size_t i = 0; i < cur_query_blocks_num; ++i) {
             // K/V factor already baked into the block id by BuildFlatKVCacheBlkIds; use it directly.
             row[i] = blk_ids[i] + static_cast<int32_t>(layer_idx);
@@ -1138,22 +1131,20 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   graph_seq_len_buf.shape = {batch_size};
 
   // One H2D of last_token + seq_len + slot_mapping, or in-page device +1 (same pinned pointers).
-  Stream& pack_stream = (xpu_graph_mode_ && !is_multi_token_forward)
-                            ? context_->device->GetPrimaryComputeStream()
-                            : context_->device->GetH2DStream();
+  Stream& pack_stream = (xpu_graph_mode_ && !is_multi_token_forward) ? context_->device->GetPrimaryComputeStream()
+                                                                     : context_->device->GetH2DStream();
   if (can_device_inc) {
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
     XpuAddOneI32(pack_stream.Get(), context_len_device.GetPtr<int32_t>(), static_cast<int64_t>(batch_size));
     XpuAddOneI32(pack_stream.Get(), layers_slot_mapping.GetPtr<int32_t>(),
                  static_cast<int64_t>(layer_num_on_node_) * static_cast<int64_t>(batch_size));
-#endif
+#  endif
   } else {
     const auto& layout = atb_kv_pack_layout_;
     uint8_t* host_pack = atb_kv_pack_host_.GetPtr<uint8_t>();
     const size_t last_token_bytes = batch_size * sizeof(int64_t);
     const size_t seq_bytes = batch_size * sizeof(int32_t);
-    const size_t slot_bytes =
-        layer_num_on_node_ * slot_mapping_dim_1 * sizeof(layers_slot_mapping_host[0]);
+    const size_t slot_bytes = layer_num_on_node_ * slot_mapping_dim_1 * sizeof(layers_slot_mapping_host[0]);
     KLLM_CHECK_WITH_INFO(last_token_bytes <= layout.last_token_bytes, "ATB pack last_token overflow");
     KLLM_CHECK_WITH_INFO(seq_bytes <= layout.seq_len_bytes, "ATB pack seq_len overflow");
     KLLM_CHECK_WITH_INFO(slot_bytes <= layout.slot_capacity_bytes, "ATB pack slot_mapping overflow");
@@ -1174,7 +1165,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
   EventRecord(h2d_atb_event, wait_h2d ? context_->device->GetH2DStream() : pack_stream);
   // 昇腾仍用 ParseFromRequests 里的 D2H StreamSynchronize；只有昆仑靠这个 event。
   h2d_atb_wait_h2d_stream_ = wait_h2d && enable_h2d_atb_event_;
-#ifdef ENABLE_KUNLUN
+#  ifdef ENABLE_KUNLUN
   // Opt-in T2b probe: device context_len vs host seq. Default off.
   // Set KLLM_KUNLUN_D2H_CTXLEN=1. Syncs pack_stream then D2H; graph-off pack is H2D.
   {
@@ -1183,8 +1174,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     if (d2h_on && !is_multi_token_forward && batch_size > 0) {
       StreamSynchronize(pack_stream);
       std::vector<int32_t> dev_seq(batch_size, 0);
-      Memcpy(dev_seq.data(), context_len_device.GetPtr<void>(), batch_size * sizeof(int32_t),
-             MEMCPY_DEVICE_TO_HOST);
+      Memcpy(dev_seq.data(), context_len_device.GetPtr<void>(), batch_size * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
       const int32_t* host_seq = seq_len_host.GetPtr<int32_t>();
       static std::atomic<uint32_t> mismatch_logs{0};
       static std::atomic<uint32_t> step_count{0};
@@ -1197,28 +1187,25 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
             ++n_high;
           }
           if (mismatch_logs.fetch_add(1) < 64) {
-            KLLM_LOG_WARNING << "[CTXLEN] mismatch step=" << step << " req=" << i
-                             << " device=" << dev_seq[i] << " host=" << host_seq[i]
-                             << " inc=" << can_device_inc << " graph=" << xpu_graph_mode_;
+            KLLM_LOG_WARNING << "[CTXLEN] mismatch step=" << step << " req=" << i << " device=" << dev_seq[i]
+                             << " host=" << host_seq[i] << " inc=" << can_device_inc << " graph=" << xpu_graph_mode_;
           }
         }
       }
       if (step < 2 || (step % 256) == 0) {
-        KLLM_LOG_INFO << "[CTXLEN] probe step=" << step << " bs=" << batch_size
-                      << " ne=" << n_ne << " device_gt_host=" << n_high
-                      << " inc=" << can_device_inc;
+        KLLM_LOG_INFO << "[CTXLEN] probe step=" << step << " bs=" << batch_size << " ne=" << n_ne
+                      << " device_gt_host=" << n_high << " inc=" << can_device_inc;
       }
       if (did_table_h2d && !layers_block_table_host.empty() && max_num_blocks_per_query > 0) {
         std::vector<int32_t> dev_table(layers_block_table_host.size(), 0);
-        Memcpy(dev_table.data(), layers_block_table.GetPtr<void>(),
-               layers_block_table_host.size() * sizeof(int32_t), MEMCPY_DEVICE_TO_HOST);
+        Memcpy(dev_table.data(), layers_block_table.GetPtr<void>(), layers_block_table_host.size() * sizeof(int32_t),
+               MEMCPY_DEVICE_TO_HOST);
         int table_ne = 0, dummy_dirty = 0;
         for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
           for (size_t req_idx = 0; req_idx < batch_size; ++req_idx) {
             const size_t row = (layer_idx * batch_size + req_idx) * max_num_blocks_per_query;
             size_t real_n = 0;
-            if (req_idx < forward_reqs.size() &&
-                forward_reqs[req_idx].attn_dp_group_id == attn_dp_group_id_) {
+            if (req_idx < forward_reqs.size() && forward_reqs[req_idx].attn_dp_group_id == attn_dp_group_id_) {
               real_n = forward_reqs[req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size();
             }
             for (size_t b = 0; b < max_num_blocks_per_query; ++b) {
@@ -1242,7 +1229,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
       }
     }
   }
-#endif
+#  endif
 }
 #endif
 
@@ -1251,7 +1238,7 @@ template <typename T>
 void ModelInput::PrepareImgMask(size_t pos_num) {
   std::vector<T> mask(input_ids.shape[0], 0.0f);
   int64_t* cpu_input_refit_pos_pair = reinterpret_cast<int64_t*>(cpu_input_refit_tensor.pos_tensor.GetPtr<void>());
-  size_t hidden_size = model_config_.hidden_units;
+  size_t hidden_size = base_cfg_->hidden_units;
   for (size_t i = 0; i < pos_num; i++) {
     int64_t pos = cpu_input_refit_pos_pair[i * 2];
     int64_t len = cpu_input_refit_pos_pair[i * 2 + 1] / hidden_size;
@@ -1422,8 +1409,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     const bool in_dp_group = req.attn_dp_group_id == attn_dp_group_id_;
 
     // Skip prefix tokens (saturate so prefix_cache_len cannot underflow).
-    const size_t skip_token_num =
-        req.GetSkipTokenNum();
+    const size_t skip_token_num = req.GetSkipTokenNum();
     const size_t input_ids_len = input_length - skip_token_num;
     KLLM_LOG_DEBUG << "forwarding_tokens_num " << input_length << ", skip_token_num " << skip_token_num
                    << ", kv_cached_token_num " << req.kv_cached_token_num << ", prefix_cache_len "
@@ -1632,8 +1618,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
     Stream& pack_h2d_stream = (xpu_graph_mode_ && multi_token_request_num == 0)
                                   ? context_->device->GetPrimaryComputeStream()
                                   : GetParseH2DStream();
-    MemcpyAsync(input_pack_device_.GetPtr<void>(), host_pack, transfer_bytes, MEMCPY_HOST_TO_DEVICE,
-                pack_h2d_stream);
+    MemcpyAsync(input_pack_device_.GetPtr<void>(), host_pack, transfer_bytes, MEMCPY_HOST_TO_DEVICE, pack_h2d_stream);
   }
 
   size_t attn_dp_group_offset = 0;
@@ -1645,8 +1630,7 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
 
   // Decode-graph input_ids 走 compute stream，让 replay FIFO 看见。其它后端 xpu_graph_mode_ 为 false。
   const bool ids_on_h2d = !(xpu_graph_mode_ && multi_token_request_num == 0);
-  Stream& ids_event_stream = ids_on_h2d ? GetParseH2DStream()
-                                       : context_->device->GetPrimaryComputeStream();
+  Stream& ids_event_stream = ids_on_h2d ? GetParseH2DStream() : context_->device->GetPrimaryComputeStream();
   EventRecord(input_ids_event, ids_event_stream);
   input_ids_wait_h2d_stream_ = ids_on_h2d;
 #if defined(ENABLE_ACL)
@@ -1662,7 +1646,6 @@ void ModelInput::PrepareInputIds(const std::vector<ForwardRequest>& forward_reqs
 #  endif
 #endif
 }
-
 
 void ModelInput::SetGraphCapturing(bool capturing) {
   if (builder_config_ != nullptr) {
@@ -1699,10 +1682,9 @@ void ModelInput::UploadDecodeRotaryPos(const std::vector<ForwardRequest>& forwar
       continue;
     }
     const size_t input_len = req.forwarding_tokens->size() - req.kv_cached_token_num;
-    auto pos_offset = !model_config_.rope_scaling_factor_config.mrope_section.empty()
-                          ? *req.mrotary_embedding_pos_offset
-                          : 0;
-    pos_offset = model_config_.type == "arc_hunyuan_video" ? *req.xdrotary_embedding_pos_offset : pos_offset;
+    auto pos_offset =
+        !base_cfg_->rope_scaling_factor_config.mrope_section.empty() ? *req.mrotary_embedding_pos_offset : 0;
+    pos_offset = base_cfg_->type == "arc_hunyuan_video" ? *req.xdrotary_embedding_pos_offset : pos_offset;
     std::iota(rotary_pos_host.begin() + rotary_data_offset, rotary_pos_host.begin() + rotary_data_offset + input_len,
               req.kv_cached_token_num + pos_offset);
     rotary_data_offset += input_len;

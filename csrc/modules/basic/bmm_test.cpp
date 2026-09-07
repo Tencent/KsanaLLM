@@ -104,9 +104,8 @@ template <typename T>
 class BmmTestWeight : public BaseWeight {
  public:
   using BaseWeight::weights_map_;
-  BmmTestWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
-                std::shared_ptr<Context> context)
-      : BaseWeight(model_config, runtime_config, rank, context) {}
+  BmmTestWeight(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context)
+      : BaseWeight(runtime_config, rank, context) {}
   Tensor GetModelWeights(const std::string& weight_name) override {
     if (weights_map_.count(weight_name)) return weights_map_[weight_name];
     return Tensor();
@@ -116,12 +115,13 @@ class BmmTestWeight : public BaseWeight {
 template <typename T>
 void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size_t tokens, std::string test_type) {
   // Initialize the relevant
-  ModelConfig model_config;
-  model_config.weight_data_type = GetKsanaDataType<T>();
+  auto model_config = std::make_shared<BaseModelConfig>();
+  model_config->weight_data_type = GetKsanaDataType<T>();
 
   RuntimeConfig runtime_config;
   runtime_config.inter_data_type = GetKsanaDataType<T>();
   auto env = Singleton<Environment>::GetInstance();
+  env->SetBaseModelConfig(model_config);
   env->schedule_config_parser_.runtime_config_ = runtime_config;
 
   int rank = 0;
@@ -147,7 +147,7 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   size_t byte_size3 = elem_count3 * sizeof(T);
 
   // Create bmm_weight and Tensor
-  auto bmm_weight = std::make_shared<BmmTestWeight<T>>(model_config, runtime_config, rank, ctx);
+  auto bmm_weight = std::make_shared<BmmTestWeight<T>>(runtime_config, rank, ctx);
 
   void* new_buf = nullptr;
   cudaError_t e = cudaMalloc(&new_buf, byte_size1);
@@ -163,14 +163,14 @@ void TestBmmWithType(size_t heads, size_t qk_nope_dim, size_t kv_lora_rank, size
   // Initialize the layer weights
   bmm_weight->weights_map_[""] = new_tensor;
 
-  auto matmul_factory = std::make_shared<MatMulLayerFactory>(model_config, runtime_config, rank, ctx);
+  auto matmul_factory = std::make_shared<MatMulLayerFactory>(runtime_config, rank, ctx);
   auto pipeline_config = std::make_shared<PipelineConfig>();
   BufferManager buffer_mgr;
   buffer_mgr.SetRank(rank);
 
   LinearComputeBackend backend = DEFAULT_LINEAR_BACKEND;
   LayerCreationContext creation_ctx;
-  creation_ctx.Init(bmm_weight, ctx, rank, *pipeline_config, model_config, runtime_config, &buffer_mgr);
+  creation_ctx.Init(bmm_weight, ctx, rank, *pipeline_config, runtime_config, &buffer_mgr);
 
   Bmm my_bmm("", creation_ctx, backend);
 

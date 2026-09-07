@@ -33,7 +33,7 @@ void ModelExecutor::SetModelInstance(std::shared_ptr<ModelInstance> model_instan
   model_instance_ = model_instance;
 }
 
-void ModelExecutor::SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight) {
+void ModelExecutor::SetModelWeight(std::shared_ptr<BaseWeight> model_weight) {
   model_weight_ = model_weight;
 }
 
@@ -77,7 +77,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   Status result_status = Status();
 #ifdef ENABLE_CUDA
   result_status =
-      model_instance_->Forward(model_weight_->GetWeight(), InferStage::kDecode, model_input->reqs, hidden_unit,
+      model_instance_->Forward(model_weight_, InferStage::kDecode, model_input->reqs, hidden_unit,
                                model_input->run_mode, slot, prev_ring_dev, gpu_input_already_prepared);
 #else
   for (const auto& stage : {InferStage::kContext, InferStage::kDecode}) {
@@ -92,7 +92,7 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
       continue;
     }
     const Status status =
-        model_instance_->Forward(model_weight_->GetWeight(), stage, stage_reqs, hidden_unit, model_input->run_mode,
+        model_instance_->Forward(model_weight_, stage, stage_reqs, hidden_unit, model_input->run_mode,
                                  slot, prev_ring_dev, gpu_input_already_prepared);
     if (!status.OK()) {
       result_status = status;

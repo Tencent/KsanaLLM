@@ -5,6 +5,7 @@
 
 #include "device/device_types.h"
 #include "models/base/base_model.h"
+#include "models/base/base_model_config.h"
 
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
@@ -191,7 +192,7 @@ class FakeWeight : public BaseWeight {
 
 class FakeBaseLayersWeight : public FakeWeight {
  public:
-  FakeBaseLayersWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  FakeBaseLayersWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                        FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
@@ -218,13 +219,13 @@ class FakeBaseLayersWeight : public FakeWeight {
 
 class FakeMultiHeadAttentionWeight : public FakeWeight {
  public:
-  FakeMultiHeadAttentionWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  FakeMultiHeadAttentionWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                                bool add_qkv_bias, bool use_qk_norm,
                                FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer), add_qkv_bias_(add_qkv_bias), use_qk_norm_(use_qk_norm) {
     DataType dtype = model_config.weight_data_type;
 
-    use_cla_ = model_config.use_cla;
+    use_cla_ = model_config.cla_share_factor != 0;
     cla_share_factor_ = model_config.cla_share_factor;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, (size_t)model_config.hidden_units, (size_t)model_config.head_num);
@@ -266,7 +267,7 @@ class FakeMultiHeadAttentionWeight : public FakeWeight {
 
 class FakeTwoLayeredFFNWeight : public FakeWeight {
  public:
-  FakeTwoLayeredFFNWeight(const ModelConfig& model_config, int rank,
+  FakeTwoLayeredFFNWeight(const BaseModelConfig& model_config, int rank,
                           FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
@@ -290,16 +291,16 @@ class FakeTwoLayeredFFNWeight : public FakeWeight {
 
 class FakeMoeLayersWeight : public FakeWeight {
  public:
-  FakeMoeLayersWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  FakeMoeLayersWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                       bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer), use_shared_moe_(use_shared_moe) {
     DataType dtype = model_config.weight_data_type;
-    const std::vector<size_t>& moe_layers = model_config.moe_config.moe_layers;
-    size_t shared_expert_inter_size = (size_t)model_config.moe_config.shared_expert_inter_size;
-    size_t moe_inter_size = (size_t)model_config.moe_config.moe_inter_size;
+    const std::vector<size_t>& moe_layers = model_config.moe->moe_layers;
+    size_t shared_expert_inter_size = (size_t)model_config.moe->shared_expert_inter_size;
+    size_t moe_inter_size = (size_t)model_config.moe->moe_inter_size;
     size_t inter_size = (size_t)model_config.inter_size;
     size_t hidden_units = (size_t)model_config.hidden_units;
-    size_t num_experts = (size_t)model_config.moe_config.num_experts;
+    size_t num_experts = (size_t)model_config.moe->num_experts;
     for (uint32_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
       InitOneLayer(layer_idx, dtype, hidden_units, shared_expert_inter_size, num_experts, moe_inter_size, inter_size,
                    moe_layers);
@@ -350,7 +351,7 @@ class FakeMoeLayersWeight : public FakeWeight {
 
 class FakeGptBaseBiasLayersWeight : public FakeWeight {
  public:
-  FakeGptBaseBiasLayersWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  FakeGptBaseBiasLayersWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                               FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     DataType dtype = model_config.weight_data_type;
@@ -382,8 +383,9 @@ class FakeGptBaseBiasLayersWeight : public FakeWeight {
 
 class FakeSimpleWeight : public FakeWeight {
  public:
-  FakeSimpleWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank, bool add_qkv_bias,
-                   bool use_shared_moe, bool use_qk_norm, FakeWeightValueInitializer* value_initializer = nullptr)
+  FakeSimpleWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+                   bool add_qkv_bias, bool use_shared_moe, bool use_qk_norm,
+                   FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, runtime_config, rank, value_initializer);
     auto mha_weight = std::make_shared<FakeMultiHeadAttentionWeight>(model_config, runtime_config, rank, add_qkv_bias,
@@ -398,8 +400,8 @@ class FakeSimpleWeight : public FakeWeight {
 
 class FakeGptSimpleWeight : public FakeWeight {
  public:
-  FakeGptSimpleWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank, bool add_qkv_bias,
-                      bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
+  FakeGptSimpleWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+                      bool add_qkv_bias, bool use_shared_moe, FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, runtime_config, rank, value_initializer);
     auto bias_weight =
@@ -416,7 +418,7 @@ class FakeGptSimpleWeight : public FakeWeight {
 
 class FakeMoeWeight : public FakeWeight {
  public:
-  FakeMoeWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank, bool add_qkv_bias,
+  FakeMoeWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank, bool add_qkv_bias,
                 bool use_shared_moe, bool use_qk_norm, FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {
     auto base_weight = std::make_shared<FakeBaseLayersWeight>(model_config, runtime_config, rank, value_initializer);
@@ -433,7 +435,7 @@ class FakeMoeWeight : public FakeWeight {
 
 class FakeBgeRerankerWeight : public FakeWeight {
  public:
-  FakeBgeRerankerWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  FakeBgeRerankerWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                         bool add_qkv_bias, bool use_shared_moe, bool use_qk_norm,
                         FakeWeightValueInitializer* value_initializer = nullptr)
       : FakeWeight(rank, value_initializer) {

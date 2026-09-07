@@ -173,7 +173,7 @@ size_t MarlinFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
   return max_ws_bytes_;
 }
 
-Status MarlinFusedWfp4A16MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status MarlinFusedWfp4A16MoeLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   // Marlin FP4 kernel does not require profiling/preprocessing
   return Status();
 }

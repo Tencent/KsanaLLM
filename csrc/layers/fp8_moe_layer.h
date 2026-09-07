@@ -2,9 +2,9 @@
  *  *  * ==============================================================================*/
 #pragma once
 #include "csrc/utils/nvidia/workspace.h"
+#include "layers/base_moe_layer.h"
 #include "layers/moe_layer.h"
 #include "models/base/base_weight.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -19,7 +19,7 @@ class Fp8MoeLayer : public MoeLayer {
 
   virtual Status SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buffer) override;
 
-  virtual Status Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // eplb_map/e_score_bias/input_ids are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,
@@ -32,7 +32,7 @@ class Fp8MoeLayer : public MoeLayer {
   size_t GetWorkspaceSizeT();
 
   template <typename T>
-  Status PreprocessT(const ModelConfig& model_config_, const RuntimeConfig& runtime_config);
+  Status PreprocessT(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config);
 
   template <typename T>
   Status ForwardT(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,

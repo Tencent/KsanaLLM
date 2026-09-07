@@ -9,7 +9,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "configure/model_config.h"
+#include "configure/environment.h"
+#include "models/base/base_model_config.h"
+#include "utils/singleton.h"
+
 #include "configure/schedule_config_parser.h"
 
 namespace ksana_llm {
@@ -43,7 +46,7 @@ class BaseBlockCacheLayout {
   virtual ~BaseBlockCacheLayout() {}
 
   // calc the block cache layout, invoked only once.
-  virtual void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  virtual void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                           const RuntimeConfig& runtime_config) {
     throw std::runtime_error("Not implemented");
   }
@@ -71,7 +74,7 @@ class BaseModelCacheLayout {
 
   // Initialize all registered block cache layouts with the given configs.
   // Derived classes override this to (re-)initialize their underlying BlockCacheLayout.
-  virtual void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  virtual void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                           const RuntimeConfig& runtime_config) {
     throw std::runtime_error("BaseModelCacheLayout::Initialize not implemented");
   }

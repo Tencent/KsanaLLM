@@ -8,6 +8,7 @@
 #include "device/device_utils.h"
 #include "executor/inflight_resource.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/kimi_k3/kimi_k3_config.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
 #include "utils/memory_utils.h"
@@ -18,8 +19,7 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
                                        ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
                                        TensorBuffer* moe_buffer)
     : is_block_write_layer_(
-          layer_idx %
-              static_cast<int>(model_creation_config.attn_config.model_config.attn_res_config.attn_res_block_size) ==
+          layer_idx % static_cast<int>(model_creation_config.attn_config.layer_info.attn_res->attn_res_block_size) ==
           0),
       enable_full_shared_expert_(creation_context.runtime_config.enable_full_shared_expert),
       layer_idx_(layer_idx),
@@ -28,7 +28,6 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
 
-  const auto& model_config = model_creation_config.attn_config.model_config;
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
 
   attn_res_ = std::make_unique<AttnRes>(layer_prefix + ".self_attention_res", creation_context,
@@ -39,22 +38,23 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
   add_ = std::make_unique<Add>(creation_context);
 
   // The first `first_k_dense_replace` layers are dense; the rest are MoE.
-  if (layer_idx >= static_cast<int>(model_config.moe_config.first_k_dense_replace)) {
-    LinearComputeBackend linear_backend = model_config.quant_config.backend;
+  if (layer_idx >= static_cast<int>(model_creation_config.attn_config.layer_info.moe->first_k_dense_replace)) {
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                            model_config.quant_config.backend);
+                                            model_creation_config.attn_config.layer_info.quant_backend);
 
+    LinearComputeBackend linear_backend = model_creation_config.attn_config.layer_info.quant_backend;
     routed_expert_down_proj_ = std::make_shared<Linear>(layer_prefix + ".mlp.routed_expert_down_proj.weight",
                                                         creation_context, linear_backend, /*skip_quant=*/true);
     routed_expert_up_proj_ = std::make_shared<Linear>(layer_prefix + ".mlp.routed_expert_up_proj.weight",
                                                       creation_context, linear_backend, /*skip_quant=*/true);
 
-    if (model_config.moe_config.latent_moe_use_norm) {
-      routed_expert_norm_ = std::make_shared<Layernorm>(layer_prefix + ".mlp.routed_expert_norm.weight",
-                                                        model_config.layernorm_eps, creation_context);
+    if (model_creation_config.attn_config.layer_info.moe->latent_moe_use_norm) {
+      routed_expert_norm_ = std::make_shared<Layernorm>(
+          layer_prefix + ".mlp.routed_expert_norm.weight",
+          model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps, creation_context);
     }
 
-    if (model_config.moe_config.use_e_score_correction_bias) {
+    if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
       moe_ = std::make_shared<MoE>(
           layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight", layer_prefix + ".mlp.experts.down_proj.weight",
           layer_prefix + ".mlp.gate.e_score_correction_bias", creation_context, moe_scale_norm_mode);
@@ -70,7 +70,8 @@ KimiK3DecoderLayer::KimiK3DecoderLayer(int layer_idx, LayerCreationContext& crea
     mlp_ = std::make_unique<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);
   }
 
-  if (model_config.kimi_linear_config.IsKdaLayer(layer_idx)) {
+  if (static_cast<const KimiK3Config*>(model_creation_config.attn_config.layer_info.base_cfg)
+          ->kimi_linear_config.IsKdaLayer(layer_idx)) {
   } else {
     mla_ = std::make_unique<MultiHeadLatentAttention>(layer_idx, /*is_neox*/ false, creation_context,
                                                       model_creation_config, mla_buffers_);
@@ -205,13 +206,13 @@ Status KimiK3DecoderLayer::CommonMlp(std::vector<Tensor>& hidden_buffer_tensors_
  * KimiK3Model
  ***********************************************************/
 
-KimiK3Model::KimiK3Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                         std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+KimiK3Model::KimiK3Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                         std::shared_ptr<BaseWeight> base_weight,
                          std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding =
-      model_config.mla_config.mla_use_nope ? PositionEncoding::NO_ROPE : PositionEncoding::ROPE;
+      base_model_config_->mla->mla_use_nope ? PositionEncoding::NO_ROPE : PositionEncoding::ROPE;
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 
@@ -224,9 +225,9 @@ void KimiK3Model::RegisterInflightResources(InflightResourceManager& mgr) {
 Status KimiK3Model::CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) {
   MultiHeadLatentAttention::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                                           creation_context.runtime_config, mla_buffers_);
-  const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
+  const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
   const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  const size_t hidden_units = model_creation_config.attn_config.model_config.hidden_units;
+  const size_t hidden_units = model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
   const size_t moe_buffer_size = max_token_num * hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
@@ -250,13 +251,13 @@ Status KimiK3Model::LayerForward(ForwardingContext& forwarding_context, const Ru
   const auto& pipeline_config = forwarding_context.GetPipelineConfig();
   const int lower_layer_idx = pipeline_config.lower_layer_idx;
   const int upper_layer_idx = pipeline_config.upper_layer_idx;
-  const uint32_t block_size = model_config_.attn_res_config.attn_res_block_size;
+  const uint32_t block_size = base_model_config_->attn_res->attn_res_block_size;
   const uint32_t cur_valid_blocks = DivRoundUp<uint32_t>(upper_layer_idx + 1, block_size);
   const uint32_t prev_valid_blocks = is_first_pp ? 0 : DivRoundUp<uint32_t>(lower_layer_idx, block_size);
 
   std::vector<Tensor>& residual_buffer = GetHiddenUnitBufferTensors(forwarding_context);
   const size_t num_tokens = residual_buffer[0].shape[0];
-  const size_t hidden_units = model_config_.hidden_units;
+  const size_t hidden_units = base_model_config_->hidden_units;
 
   CREATE_BUFFER_SCOPE(prefix_buffer, forwarding_context.GetForwardingBuffers()->prefix_residual_buffer);
   prefix_buffer[0].shape = {num_tokens, hidden_units};

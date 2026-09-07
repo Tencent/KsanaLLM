@@ -19,6 +19,7 @@
 
 #include "batch_scheduler/event_driven_scheduler/schedule_context.h"
 #include "configure/environment.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "runtime/infer_request.h"
 #include "utils/request.h"
 #include "utils/ret_code.h"
@@ -488,15 +489,17 @@ class ScopedDsv4AttnConfig {
  public:
   explicit ScopedDsv4AttnConfig(bool use_dsv4_attn) {
     auto env = Singleton<Environment>::GetInstance();
-    env->GetModelConfig(prev_);  // may fail if never initialized; prev_ stays default
-    ModelConfig mc = prev_;
-    mc.use_dsv4_attn = use_dsv4_attn;
-    env->SetModelConfig(mc);
+    prev_ = env->GetBaseModelConfig();
+    auto mc = std::make_shared<DeepSeekV4Config>();
+    if (use_dsv4_attn) {
+      mc->dsv4_attn = &mc->dsv4_attn_config;
+    }
+    env->SetBaseModelConfig(mc);
   }
-  ~ScopedDsv4AttnConfig() { Singleton<Environment>::GetInstance()->SetModelConfig(prev_); }
+  ~ScopedDsv4AttnConfig() { Singleton<Environment>::GetInstance()->SetBaseModelConfig(prev_); }
 
  private:
-  ModelConfig prev_;
+  std::shared_ptr<BaseModelConfig> prev_;
 };
 
 }  // namespace

@@ -34,7 +34,7 @@ void TwoLayeredFFN::InitConfig(int layer_idx, LayerCreationContext& creation_con
     const std::string down_proj_weights_name =
         fmt::format("model.layers.{}" + weight_name_format, layer_idx, "down_proj");
     fuse_silu_mul_ = creation_context.base_weight->GetModelWeights(down_proj_weights_name).dtype == TYPE_FP8_E4M3 &&
-                     creation_context.model_config.quant_config.method == QUANT_BLOCK_FP8_E4M3;
+                     creation_context.base_cfg->quant->method == QUANT_BLOCK_FP8_E4M3;
   } else {
     fuse_gate_up_proj_ = false;
   }
@@ -52,7 +52,7 @@ void TwoLayeredFFN::InitConfig(int layer_idx, LayerCreationContext& creation_con
 void TwoLayeredFFN::InitLayers(int layer_idx, LayerCreationContext& creation_context,
                                ModelCreationConfig& model_creation_config, const std::string& weight_name_format) {
   const std::string layer_prefix = fmt::format("model.layers.{}", layer_idx);
-  LinearComputeBackend linear_compute_backend = model_creation_config.attn_config.model_config.quant_config.backend;
+  LinearComputeBackend linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
   if (fuse_gate_up_proj_) {
     mlp_gate_up_projs_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_up_proj"),
                                                   creation_context, linear_compute_backend);

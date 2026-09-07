@@ -17,7 +17,7 @@ class Qwen : public ModelInterface {
   Qwen() {}
   ~Qwen() = default;
 
-  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
   Status InjectDeepstack(std::vector<Tensor>& residual_buffer, const ModelInput::DeepstackData& deepstack,
@@ -32,9 +32,8 @@ class Qwen : public ModelInterface {
 
 class QwenModel : public CommonModel {
  public:
-  QwenModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-            std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-            std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  QwenModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+            std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~QwenModel() = default;
 
  private:

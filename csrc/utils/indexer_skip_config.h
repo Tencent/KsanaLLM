@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "configure/model_config.h"
+#include "configure/model_structures.h"
 #include "utils/logger.h"
 
 namespace ksana_llm {
@@ -98,6 +98,24 @@ inline const std::unordered_set<int>& GetIndexerSkipLayers(int num_layer, int ne
     return layers;
   }();
   return cached_layers;
+}
+
+// Overload accepting individual DSA/DSV4 fields from LayerCreateInfo.
+// Avoids depending on the full DsaConfig/Dsv4AttnConfig structs.
+inline const std::unordered_set<int>& GetIndexerSkipLayers(int num_layer, int nextn_num_layer,
+                                                           uint32_t dsa_index_skip_topk_offset,
+                                                           uint32_t dsa_index_topk_freq,
+                                                           bool dsa_index_share_for_mtp_iteration,
+                                                           const std::vector<uint32_t>* dsv4_compress_ratios_ptr) {
+  DsaConfig dsa_config;
+  dsa_config.index_skip_topk_offset = dsa_index_skip_topk_offset;
+  dsa_config.index_topk_freq = dsa_index_topk_freq;
+  dsa_config.index_share_for_mtp_iteration = dsa_index_share_for_mtp_iteration;
+  Dsv4AttnConfig dsv4_attn_config;
+  if (dsv4_compress_ratios_ptr != nullptr) {
+    dsv4_attn_config.compress_ratios = *dsv4_compress_ratios_ptr;
+  }
+  return GetIndexerSkipLayers(num_layer, nextn_num_layer, dsa_config, dsv4_attn_config);
 }
 
 }  // namespace ksana_llm

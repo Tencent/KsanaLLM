@@ -23,12 +23,12 @@ Status LoadWeightResponse::Deserialize(const void* ptr) {
   return Status();
 }
 
-void LoadWeightCallable::SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight) {
-  model_weight_ = model_weight;
+void LoadWeightCallable::SetWeightLoader(std::function<void()> load_fn) {
+  load_fn_ = load_fn;
 }
 
 Status LoadWeightCallable::Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) {
-  model_weight_->Load();
+  if (load_fn_) load_fn_();
   return Status();
 }
 

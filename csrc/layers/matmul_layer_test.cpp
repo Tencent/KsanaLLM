@@ -11,6 +11,7 @@
 #include "layers/marlin_matmul_layer.h"
 #include "layers/matmul_layer.h"
 #include "layers/matmul_layer_factory.h"
+#include "models/base/layer_creation_context.h"
 #include "utils/search_status.h"
 
 namespace ksana_llm {
@@ -138,8 +139,9 @@ TEST_F(LayerTest, MacheteMatMulLayerTest) {
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
 
-  machete_matmul_layer.Preprocess(model_config, runtime_config);
-  machete_matmul_layer.Preprocess(model_config, runtime_config);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  machete_matmul_layer.Preprocess(layer_info, runtime_config);
+  machete_matmul_layer.Preprocess(layer_info, runtime_config);
 
   // 执行最优矩阵计算
   Tensor output1 = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP16, {m, max_n});
@@ -245,8 +247,9 @@ TEST_F(LayerTest, CutlassMatMulLayerTest) {
     default_duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - begin_time).count();
   }
 
-  cutlass_matmul_layer.Preprocess(model_config, runtime_config);
-  cutlass_matmul_layer.Preprocess(model_config, runtime_config);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  cutlass_matmul_layer.Preprocess(layer_info, runtime_config);
+  cutlass_matmul_layer.Preprocess(layer_info, runtime_config);
 
   // 执行最优矩阵计算
   int64_t best_duration = 0;
@@ -513,10 +516,11 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
   const bool cutlass_use_gemv_cuda_core = false;
 
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
   auto t1 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
     for (const auto& nk : n_k_pairs) {
       std::shared_ptr<BaseLayer> layer =
           matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
@@ -524,7 +528,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                             QUANT_GPTQ, MACHETE_LINEAR_BACKEND);
       layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-      layer->Preprocess(model_config, runtime_config);
+      layer->Preprocess(layer_info, runtime_config);
     }
   }
 
@@ -534,7 +538,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
   auto t2 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
 
     auto func = [&]() {
       for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
@@ -545,7 +549,7 @@ TEST_F(LayerTest, MacheteSearchStatusTest) {
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                                 QUANT_GPTQ, MACHETE_LINEAR_BACKEND);
           layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-          layer->Preprocess(model_config, runtime_config);
+          layer->Preprocess(layer_info, runtime_config);
         }
       }
     };
@@ -584,10 +588,11 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
   const bool is_k_full = false;
   const bool cutlass_use_gemv_cuda_core = true;
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
   auto t1 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
     for (const auto& nk : n_k_pairs) {
       std::shared_ptr<BaseLayer> layer =
           matmul_layer_factory->CreateLayer(TYPE_I4_GROUP, TYPE_FP16, TYPE_FP16,
@@ -595,7 +600,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
                                              cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                             QUANT_GPTQ, CUTLASS_LINEAR_BACKEND);
       layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-      layer->Preprocess(model_config, runtime_config);
+      layer->Preprocess(layer_info, runtime_config);
     }
   }
 
@@ -605,7 +610,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
   auto t2 = std::chrono::high_resolution_clock::now();
   {
     std::shared_ptr<MatMulLayerFactory> matmul_layer_factory =
-        std::make_shared<MatMulLayerFactory>(model_config, runtime_config, kDeviceRank, context_);
+        std::make_shared<MatMulLayerFactory>(runtime_config, kDeviceRank, context_);
 
     auto func = [&]() {
       for (size_t layer_idx = 0; layer_idx < model_config.num_layer; layer_idx++) {
@@ -616,7 +621,7 @@ TEST_F(LayerTest, CutlassSearchStatusTest) {
                                                  cutlass_use_gemv_cuda_core, TYPE_I4_GROUP},
                                                 QUANT_GPTQ, CUTLASS_LINEAR_BACKEND);
           layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(layer->GetWorkspaceSize()));
-          layer->Preprocess(model_config, runtime_config);
+          layer->Preprocess(layer_info, runtime_config);
         }
       }
     };
@@ -702,7 +707,8 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
 
   // 设置环境变量跳过算子搜索，使用默认 tactic
   setenv("QUANT_PROFILE", "0", 1);
-  finegrained_gemm_layer.Preprocess(model_config, runtime_config);
+  auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
   unsetenv("QUANT_PROFILE");
 
   // 测试 decode 分支：m=16 < max_batch_size=128
@@ -721,9 +727,9 @@ TEST_F(LayerTest, FinegrainedMixedDtypeGemmLayerTest) {
   // ============================================================================
 
   // 执行算子搜索
-  finegrained_gemm_layer.Preprocess(model_config, runtime_config);
+  finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
   // 再次调用验证缓存复用
-  finegrained_gemm_layer.Preprocess(model_config, runtime_config);
+  finegrained_gemm_layer.Preprocess(layer_info, runtime_config);
 
   // 使用最优 tactic 执行 Forward
   Tensor output_optimized = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16, {m_decode, n});
@@ -832,7 +838,8 @@ TEST_F(LayerTest, BlockwiseMatMulLayerBackendSweepTest) {
     layer.Init({max_m, n, k, block_size, weight}, runtime_config, context_, kDeviceRank);
     std::shared_ptr<LayerWorkspaceManager> wm = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
     layer.SetWorkspaceBuffer(wm->GetWorkspace(layer.GetWorkspaceSize()));
-    layer.Preprocess(model_config, runtime_config);
+    auto layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+    layer.Preprocess(layer_info, runtime_config);
 
     cudaStream_t stream = context_->device->GetPrimaryComputeStream().Get();
     constexpr int kWarmup = 10;

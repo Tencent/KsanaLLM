@@ -9,21 +9,21 @@ namespace ksana_llm {
 void DeepSeekV3AttentionMetaCreator::InitDeepSeekV3SharedMeta(DeepSeekV3SharedAttentionMeta* meta) {
   InitStandardSharedAttentionMeta(*meta);
 
-  const ModelConfig& model_config = config_.model_config;
+  const BaseModelConfig& model_config = config_.model_config;
   const RuntimeConfig& runtime_config = config_.runtime_config;
 
-  meta->dsa.Init(model_config, runtime_config, config_.layer_num_on_node, config_.max_table_block_num,
-                 config_.max_token_num, config_.decode_token_num_threshold);
-  meta->mla.Init(model_config, runtime_config, config_.decode_token_num_threshold, config_.rank);
-  meta->indexer.Init(model_config, runtime_config, config_.rank);
+  meta->dsa.Init(runtime_config, config_.layer_num_on_node, config_.max_table_block_num, config_.max_token_num,
+                 config_.decode_token_num_threshold);
+  meta->mla.Init(runtime_config, config_.decode_token_num_threshold, config_.rank);
+  meta->indexer.Init(runtime_config, config_.rank);
 
-  if (runtime_config.enable_flexible_caching && model_config.use_mla) {
+  if (runtime_config.enable_flexible_caching && model_config.mla != nullptr) {
     meta->dp_dst_flexible_rotary_embedding_pos =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT64, {config_.max_token_num});
   }
 
   if (!runtime_config.enable_flexible_caching && config_.enable_blocked_multi_token_forwarding_kv &&
-      model_config.use_mla) {
+      model_config.mla != nullptr) {
     meta->dp_flexible_offset_uint64_tensor =
         Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_UINT64, {runtime_config.max_batch_size + 1});
   }
@@ -54,8 +54,7 @@ std::unique_ptr<PagedAttentionMetaBuilder> DeepSeekV3AttentionMetaCreator::Creat
 }
 
 AttentionMetaCreator::MetaArrays DeepSeekV3AttentionMetaCreator::BuildAttentionMetas(
-    const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id,
-    SharedAttentionMeta& shared_meta) {
+    const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id, SharedAttentionMeta& shared_meta) {
   // Reset indexer shared tensor cursors and statistics before each batch.
   auto& dsv3_shared = static_cast<DeepSeekV3SharedAttentionMeta&>(shared_meta);
   dsv3_shared.indexer.cu_seq_len_start_tensor.shape = {0};

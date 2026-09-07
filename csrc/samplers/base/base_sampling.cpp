@@ -7,13 +7,11 @@
 namespace ksana_llm {
 
 Status BaseSampling::Forward(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
-                             SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config,
-                             Stream& stream) {
+                             SamplingDeviceParameter sampling_device_parameter, Stream& stream) {
   // the same for all type sampling
 
   // specialized sampling for different type
-  STATUS_CHECK_RETURN(
-      RunSampling(logits, output_token, sampling_config, sampling_device_parameter, model_config, stream));
+  STATUS_CHECK_RETURN(RunSampling(logits, output_token, sampling_config, sampling_device_parameter, stream));
   return Status();
 }
 

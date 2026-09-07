@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "fmt/core.h"
+#include "nlohmann/json.hpp"
 
 #ifdef ENABLE_CUDA
 #  include "kernels/nvidia/kernel_wrapper.h"

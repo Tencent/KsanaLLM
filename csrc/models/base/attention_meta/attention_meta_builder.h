@@ -10,13 +10,13 @@
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
 #include "configure/context.h"
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 #include "device/device_utils.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/dsa_shared_attention_meta.h"
 #include "models/base/attention_meta/mla_shared_attention_meta.h"
 #include "models/base/base_model.h"
+#include "models/base/base_model_config.h"
 
 namespace ksana_llm {
 
@@ -25,7 +25,7 @@ struct MqaSharedAttentionMeta;       // forward declaration for SharedAttentionM
 struct IndexerSharedAttentionMeta;   // forward declaration for SharedAttentionMeta::GetIndexer()
 
 struct AttentionBuilderConfig {
-  const ModelConfig& model_config;
+  const BaseModelConfig& model_config;
   const RuntimeConfig& runtime_config;
   bool enable_blocked_multi_token_forwarding_kv = false;
   bool use_flashinfer_for_decode = false;

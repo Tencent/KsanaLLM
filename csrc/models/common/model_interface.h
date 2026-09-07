@@ -11,7 +11,7 @@ class ModelInterface {
   ModelInterface() {}
   ~ModelInterface() = default;
 
-  virtual Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) = 0;
+  virtual Status GetModelRunConfig(ModelRunConfig& model_run_config) = 0;
 
   virtual Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) = 0;
 

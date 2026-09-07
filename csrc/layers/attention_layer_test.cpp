@@ -54,13 +54,13 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          static_cast<int>(2048),
                          head_num,
                          kv_head_num,
-                         size_per_head,
+                         static_cast<uint32_t>(size_per_head),
                          stride_size,
                          static_cast<size_t>(1),
                          TYPE_FP16,
                          k_scale,
                          v_scale,
-                         rotary_embedding,
+                         static_cast<uint32_t>(rotary_embedding),
                          rope_theta,
                          v_head_dim,
                          qk_rope_head_dim,
@@ -185,13 +185,13 @@ TEST_F(LayerTest, AttentionLayerTest) {
                          static_cast<int>(2048),
                          static_cast<int>(head_num),
                          kv_head_num,
-                         static_cast<int>(size_per_head),
+                         static_cast<uint32_t>(size_per_head),
                          stride_size,
                          static_cast<size_t>(1),
                          TYPE_FP16,
                          k_scale,
                          v_scale,
-                         rotary_embedding,
+                         static_cast<uint32_t>(rotary_embedding),
                          rope_theta,
                          static_cast<uint32_t>(0),
                          static_cast<uint32_t>(0),
@@ -233,7 +233,7 @@ TEST_F(LayerTest, HpcPagedAttentionLayerTest) {
   const int size_per_head = 128;
   const int rotary_embedding = 128;
   const int stride_size = (head_num + kv_head_num * 2) * size_per_head;  // fused QKV row stride = 6144
-  const size_t block_token_num = 32;                                    // block_size in {32, 64}
+  const size_t block_token_num = 32;                                     // block_size in {32, 64}
   const int max_position_embeddings = 2048;
   const int max_batch_size = 1;
   const size_t attn_temperature_tuning = 0;
@@ -244,9 +244,9 @@ TEST_F(LayerTest, HpcPagedAttentionLayerTest) {
   const float rope_theta = 10000.0f;
   const bool is_neox = true;
   const bool enable_qk_pre_norm_before_rotary_pos = false;
-  const int qkv_cols = stride_size;                        // (num_heads + 2*num_kv_heads) * head_size
-  const int out_cols = head_num * size_per_head;           // attention output width
-  const size_t kv_block_bytes = 1 << 20;                   // 1 MiB per K/V block, >> what the kernels touch
+  const int qkv_cols = stride_size;               // (num_heads + 2*num_kv_heads) * head_size
+  const int out_cols = head_num * size_per_head;  // attention output width
+  const size_t kv_block_bytes = 1 << 20;          // 1 MiB per K/V block, >> what the kernels touch
   QuantMode quant_mode = QUANT_NONE;
   RoPEScalingFactor rope_scaling_factor;
 
@@ -288,13 +288,13 @@ TEST_F(LayerTest, HpcPagedAttentionLayerTest) {
                                  static_cast<int>(max_position_embeddings),
                                  head_num,
                                  kv_head_num,
-                                 size_per_head,
+                                 static_cast<uint32_t>(size_per_head),
                                  stride_size,
                                  static_cast<size_t>(1),
                                  TYPE_BF16,  // kv_cache_dtype (non-fp8)
                                  k_scale,
                                  v_scale,
-                                 rotary_embedding,
+                                 static_cast<uint32_t>(rotary_embedding),
                                  rope_theta,
                                  static_cast<uint32_t>(0),
                                  static_cast<uint32_t>(0),
@@ -350,8 +350,9 @@ TEST_F(LayerTest, HpcPagedAttentionLayerTest) {
     const int max_tokens = total_tokens;
 
     FlashAttentionLayer flash_attention_layer;
-    EXPECT_TRUE(flash_attention_layer.Init(make_init_params(/*is_multi_token_forward=*/true), runtime_config,
-                                           context_, 0).OK());
+    EXPECT_TRUE(
+        flash_attention_layer.Init(make_init_params(/*is_multi_token_forward=*/true), runtime_config, context_, 0)
+            .OK());
 
     Tensor qkv, output_tensor;
     CreateHalfDataTypeTensor(qkv, {static_cast<size_t>(total_tokens), static_cast<size_t>(qkv_cols)}, TYPE_BF16);
@@ -467,19 +468,9 @@ TEST_F(LayerTest, HpcPagedAttentionLayerTest) {
     // forward_shape carries scalars in its .shape vector (see forwarding_context.cpp):
     // [3]=batch, [4]=max_tokens, [5]=layer_block_num, [12]=total_decode_tokens.
     Tensor forward_shape(MemoryLocation::LOCATION_HOST, TYPE_INT32, {1});
-    forward_shape.shape = {0,
-                           0,
-                           0,
-                           static_cast<size_t>(batch),
-                           static_cast<size_t>(max_tokens),
-                           static_cast<size_t>(1),
-                           0,
-                           0,
-                           0,
-                           0,
-                           0,
-                           0,
-                           static_cast<size_t>(total_tokens)};
+    forward_shape.shape = {
+        0, 0, 0, static_cast<size_t>(batch),       static_cast<size_t>(max_tokens), static_cast<size_t>(1), 0, 0, 0,
+        0, 0, 0, static_cast<size_t>(total_tokens)};
 
     PagedAttentionInputs inputs;
     inputs.query = &query;

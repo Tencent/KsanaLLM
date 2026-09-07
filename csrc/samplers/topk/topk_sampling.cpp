@@ -61,8 +61,7 @@ TopkSampling::~TopkSampling() {
 }
 
 Status TopkSampling::RunSampling(float* logits, uint32_t* output_token, const SamplingConfig* sampling_config,
-                                 SamplingDeviceParameter sampling_device_parameter, const ModelConfig* model_config,
-                                 Stream& stream) {
+                                 SamplingDeviceParameter sampling_device_parameter, Stream& stream) {
   if (sampling_device_parameter.device_topKs == nullptr) {
 #ifdef ENABLE_CUDA
     ArgMax(logits, sampling_device_parameter.bs, sampling_device_parameter.vocab_size_padded, output_token, stream);

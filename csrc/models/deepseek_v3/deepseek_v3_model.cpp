@@ -27,7 +27,7 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
       mla_buffers_(mla_buffers),
       moe_buffer_(moe_buffer) {
   MoeScaleNormMode moe_scale_norm_mode;
-  if (model_creation_config.attn_config.model_config.mla_config.q_lora_rank != 0) {
+  if (model_creation_config.attn_config.layer_info.mla->q_lora_rank != 0) {
     moe_scale_norm_mode = MoeScaleNormMode::RE_NORM;
   } else {
     moe_scale_norm_mode = MoeScaleNormMode::NO_NORM;
@@ -55,8 +55,8 @@ DeepSeekV3DecoderLayer::DeepSeekV3DecoderLayer(int layer_idx, bool is_moe, Layer
     shared_mlp_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config,
                                                   ".mlp.shared_expert.{}.weight");
     expert_gate_ = std::make_shared<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                            model_creation_config.attn_config.model_config.quant_config.backend);
-    if (model_creation_config.attn_config.model_config.moe_config.use_e_score_correction_bias) {
+                                            model_creation_config.attn_config.layer_info.quant_backend);
+    if (model_creation_config.attn_config.layer_info.moe->use_e_score_correction_bias) {
       moe_ = std::make_shared<MoE>(
           layer_idx, layer_prefix + ".mlp.experts.up_gate_proj.weight", layer_prefix + ".mlp.experts.down_proj.weight",
           layer_prefix + ".mlp.gate.e_score_correction_bias", creation_context, moe_scale_norm_mode);
@@ -233,9 +233,11 @@ DeepSeekV3MtpLayer::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext
                                        ModelCreationConfig& model_creation_config,
                                        std::shared_ptr<DeepSeekV3DecoderLayer> decoder_layer) {
   enorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.enorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                       creation_context);
   hnorm_ = std::make_shared<Layernorm>(fmt::format("model.layers.{}.hnorm.weight", layer_idx),
-                                       model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+                                       model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                       creation_context);
 
   concat_layer_ = std::make_shared<ConcatLayer>();
   concat_layer_->Init({size_t{1}}, creation_context.runtime_config, creation_context.context, creation_context.rank);
@@ -247,7 +249,7 @@ DeepSeekV3MtpLayer::DeepSeekV3MtpLayer(const int layer_idx, LayerCreationContext
   emb_lookup_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 
   eh_proj_ = std::make_shared<Linear>(fmt::format("model.layers.{}.eh_proj.weight", layer_idx), creation_context,
-                                      model_creation_config.attn_config.model_config.quant_config.backend);
+                                      model_creation_config.attn_config.layer_info.quant_backend);
 
   decoder_layer_ = decoder_layer;
 
@@ -291,14 +293,14 @@ Status DeepSeekV3MtpLayer::Forward(std::vector<Tensor>& residual_buffer, Forward
  * DeepSeekV3Model
  ***********************************************************/
 
-DeepSeekV3Model::DeepSeekV3Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                                 std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+DeepSeekV3Model::DeepSeekV3Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                                 std::shared_ptr<BaseWeight> base_weight,
                                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context),
-      first_k_dense_replace_(model_config.moe_config.first_k_dense_replace) {
+    : CommonModel(runtime_config, rank, context),
+      first_k_dense_replace_(base_model_config_->moe->first_k_dense_replace) {
   ModelRunConfig model_run_config;
   model_run_config.position_encoding = PositionEncoding::ROPE;
-  if (model_config.type == "glm_moe_dsa") {
+  if (base_model_config_->type == "glm_moe_dsa") {
     model_run_config.return_hidden_states_before_norm = false;
   }
 
@@ -309,9 +311,9 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
                                      ModelCreationConfig& model_creation_config) {
   MultiHeadLatentAttention::CreateBuffers(CommonModel::GetBufferManager(), model_creation_config.attn_config,
                                           creation_context.runtime_config, mla_buffers_);
-  const DataType weight_type = model_creation_config.attn_config.model_config.weight_data_type;
+  const DataType weight_type = model_creation_config.attn_config.layer_info.base_cfg->weight_data_type;
   const size_t max_token_num = creation_context.runtime_config.max_step_token_num;
-  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.model_config.hidden_units;
+  const size_t moe_buffer_size = max_token_num * model_creation_config.attn_config.layer_info.base_cfg->hidden_units;
   moe_buffer_ = CommonModel::GetBufferManager()->CreateBufferTensor("moe_buffer_", {moe_buffer_size}, weight_type);
 
   for (int layer_idx = pipeline_config_.lower_layer_idx; layer_idx <= pipeline_config_.upper_layer_idx; ++layer_idx) {
@@ -321,7 +323,7 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
   }
 
   if (pipeline_config_.lower_nextn_layer_idx >=
-      static_cast<int>(model_creation_config.attn_config.model_config.num_layer)) {
+      static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer)) {
     for (int layer_idx = pipeline_config_.lower_nextn_layer_idx; layer_idx <= pipeline_config_.upper_nextn_layer_idx;
          ++layer_idx) {
       const bool is_moe = layer_idx >= first_k_dense_replace_;
@@ -337,14 +339,15 @@ Status DeepSeekV3Model::CreateLayers(LayerCreationContext& creation_context,
     if (context_->global->IsSamplingNode()) {
       nextn_shared_head_norm_ = std::make_unique<Layernorm>(
           fmt::format("model.layers.{}.shared_head.norm.weight", pipeline_config_.lower_nextn_layer_idx),
-          model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+          model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps, creation_context);
     }
 
     // Allocate and inject next-step hidden buffer for MTP (owned by model).
     if (creation_context.runtime_config.mtp_step_num > 0) {
-      next_step_hidden_tensors_ = {Tensor(MemoryLocation::LOCATION_DEVICE, model_config_.weight_data_type,
-                                          {creation_context.runtime_config.max_step_token_num *
-                                           model_config_.hidden_units * model_config_.mhc_config.hc_mult})};
+      const size_t hc_mult = base_model_config_->mhc ? base_model_config_->mhc->hc_mult : 1;
+      next_step_hidden_tensors_ = {
+          Tensor(MemoryLocation::LOCATION_DEVICE, base_model_config_->weight_data_type,
+                 {creation_context.runtime_config.max_step_token_num * base_model_config_->hidden_units * hc_mult})};
       forwarding_context_->GetForwardingBuffers()->SetExternalNextStepHiddenBuffer(&next_step_hidden_tensors_);
     }
 

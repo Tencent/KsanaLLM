@@ -20,6 +20,7 @@
 #include "layers/cast_layer.h"
 #include "models/base/model_weight.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "modules/attention/multihead_latent_attention.h"
 #include "samplers/sampler.h"
 #include "tests/test.h"
@@ -153,20 +154,19 @@ void AssignFromVector(Tensor& tensor, const std::vector<float>& f_vector, std::s
 template <typename T>
 class MultiHeadLatentAttentionTestModel : public CommonModel {
  public:
+  using CommonModel::base_model_config_;
   using CommonModel::context_;
   using CommonModel::forwarding_context_;
-  using CommonModel::model_config_;
 
   using CommonModel::cast_layer_;
 
   std::shared_ptr<MultiHeadLatentAttention> mla_;
   MlaBuffers mla_buffers_;
 
-  MultiHeadLatentAttentionTestModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                    const int rank, std::shared_ptr<Context> context,
-                                    std::shared_ptr<BaseWeight> base_weight,
+  MultiHeadLatentAttentionTestModel(const RuntimeConfig& runtime_config, const int rank,
+                                    std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
                                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-      : CommonModel(model_config, runtime_config, rank, context) {
+      : CommonModel(runtime_config, rank, context) {
     ModelRunConfig model_run_config;
     model_run_config.position_encoding = PositionEncoding::ROPE;
     CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
@@ -176,7 +176,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
 
   std::unique_ptr<AttentionMetaCreator> CreateCustomAttentionMetaCreator(
       const AttentionMetaCreator::Config& config) override {
-    if (model_config_.use_mla) {
+    if (base_model_config_->mla != nullptr) {
       return std::make_unique<DeepSeekV3AttentionMetaCreator>(config);
     }
     return nullptr;
@@ -203,27 +203,35 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     mi->ParseFromRequests(forward_reqs);
 
     // create forward shape tensor (CUDA 13D + Kunlun [13])
-    forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {
-        mi->multi_token_request_num,     mi->multi_token_request_max_tokens,     mi->context_kv_cache_block_num,
-        mi->single_token_request_num,    mi->single_token_request_max_tokens,    mi->decode_kv_cache_block_num,
-        mi->dp_max_forwarding_tokens,    mi->dp_multi_token_request_num,         mi->dp_multi_token_request_max_tokens,
-        mi->dp_single_token_request_num, mi->dp_single_token_request_max_tokens, mi->dp_total_prefix_len,
-        mi->dp_decode_tokens,            mi->dp_max_prefix_per_req};
+    forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {mi->multi_token_request_num,
+                                                                             mi->multi_token_request_max_tokens,
+                                                                             mi->context_kv_cache_block_num,
+                                                                             mi->single_token_request_num,
+                                                                             mi->single_token_request_max_tokens,
+                                                                             mi->decode_kv_cache_block_num,
+                                                                             mi->dp_max_forwarding_tokens,
+                                                                             mi->dp_multi_token_request_num,
+                                                                             mi->dp_multi_token_request_max_tokens,
+                                                                             mi->dp_single_token_request_num,
+                                                                             mi->dp_single_token_request_max_tokens,
+                                                                             mi->dp_total_prefix_len,
+                                                                             mi->dp_decode_tokens,
+                                                                             mi->dp_max_prefix_per_req};
 
     CREATE_BUFFER_SCOPE(hidden_buffer_tensors_0, forwarding_context_->buffers_->hidden_buffer_0);
     CREATE_BUFFER_SCOPE(reduce_buffer_tensors, forwarding_context_->buffers_->shared_buffer);
 
     forwarding_context_->GetAttentionForwardContext().flag_tensor.template GetPtr<bool>()[0] = mi->use_cache;
-    hidden_buffer_tensors_0[0].shape = {mi->input_ids.shape[0], model_config_.hidden_units};
-    hidden_buffer_tensors_0[0].dtype = model_config_.weight_data_type;
+    hidden_buffer_tensors_0[0].shape = {mi->input_ids.shape[0], base_model_config_->hidden_units};
+    hidden_buffer_tensors_0[0].dtype = base_model_config_->weight_data_type;
     std::vector<float> input_data;
     input_data.reserve(hidden_buffer_tensors_0[0].GetElementNumber());
     size_t count = 0;
     for (const auto& req : forward_reqs) {
       // Skip cached prefix
-      count += req.prefix_cache_len * model_config_.hidden_units;
+      count += req.prefix_cache_len * base_model_config_->hidden_units;
       for (size_t i = 0; i < req.GetInputIdsLength(); i++) {
-        for (size_t j = 0; j < model_config_.hidden_units; j++) {
+        for (size_t j = 0; j < base_model_config_->hidden_units; j++) {
           input_data.push_back(1.0f / (count % 97 * 0.1f + 1.0f) * pow(-1, (count % 7)));
           ++count;
         }
@@ -240,7 +248,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
     // the output stays in hidden_buffer_tensors_0[0]. Pick the output buffer by comm presence.
     std::vector<Tensor>& output_tensors =
         forwarding_context_->GetModelCommunicator() ? reduce_buffer_tensors : hidden_buffer_tensors_0;
-    output_tensors[0].dtype = model_config_.weight_data_type;
+    output_tensors[0].dtype = base_model_config_->weight_data_type;
     forwarding_context_->GetAttentionForwardContext().forward_shape.shape = {0, 1, 1};
     {
       CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context_->buffers_->hidden_buffer_1);
@@ -250,7 +258,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
       Memcpy(input_data.data(), hidden_buffer_tensors_1[0].template GetPtr<void>(),
              sizeof(float) * output_tensors[0].GetElementNumber(), MEMCPY_DEVICE_TO_HOST);
       // Reset dtype
-      hidden_buffer_tensors_1[0].dtype = model_config_.weight_data_type;
+      hidden_buffer_tensors_1[0].dtype = base_model_config_->weight_data_type;
     }
 #ifdef ENABLE_KUNLUN
     // 昆仑芯 W4A8(int8 权重 + fp32 scale)MLA 前向的期望输出。三种前向由
@@ -287,7 +295,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
 #endif
     std::vector<float> output;
     if (is_multi_token_forward) {
-      if (model_config_.use_dsa && std::getenv("CONTEXT_DSA_THRESHOLD") != nullptr) {
+      if (base_model_config_->dsa != nullptr && std::getenv("CONTEXT_DSA_THRESHOLD") != nullptr) {
         // Prefill phase (no prefix cache for DSA test)
         // The numerical difference here is due to sparse mla applies weight absorption for prefill tokens,
         // while in this test, weights w_uk_t/w_uv and kv_b_nope_proj/v_head_proj are not equivalent
@@ -320,7 +328,7 @@ class MultiHeadLatentAttentionTestModel : public CommonModel {
         }
       }
     } else {
-      if (model_config_.use_dsa) {
+      if (base_model_config_->dsa != nullptr) {
         if (runtime_config_.attn_backend_config.kv_cache_dtype == TYPE_FP8_DS_MLA) {
           output = {744, 748, 118, -684, 201, -716};
         } else {
@@ -347,9 +355,10 @@ class TestWeight : public BaseWeight {
  public:
   using ksana_llm::BaseWeight::weights_map_;
   TestWeight() {}
-  explicit TestWeight(const ksana_llm::ModelConfig& model_config, const ksana_llm::RuntimeConfig& runtime_config,
+  explicit TestWeight(const ksana_llm::BaseModelConfig& model_config, const ksana_llm::RuntimeConfig& runtime_config,
                       int rank, std::shared_ptr<ksana_llm::Context> context)
-      : ksana_llm::BaseWeight(model_config, runtime_config, rank, context) {}
+      : ksana_llm::BaseWeight(runtime_config, rank, context),
+        model_config_(static_cast<const ksana_llm::DeepSeekV3Config*>(&model_config)) {}
   ~TestWeight() override {}
 
   Tensor GetModelWeights(const std::string& weight_name) override {
@@ -379,17 +388,17 @@ class TestWeight : public BaseWeight {
     // 昆仑 MLA 走 fused_lora_a_proj + rmsnorm_split_col 融合路径(见
     // multihead_latent_attention.cpp:66),因此这里造 fused_lora_a_proj 而非未融合的
     // q_a_proj/kv_a_lora_proj/kv_a_rope_proj 三件套。
-    const size_t hidden = model_config_.hidden_units;
-    const size_t head_num = model_config_.head_num;
+    const size_t hidden = model_config_->hidden_units;
+    const size_t head_num = model_config_->head_num;
     // head_per_tp 必须与 forwarding_context.cpp:48 用同一公式、同一 attn_tensor_parallel_size,
     // 否则前向缓冲区(head_num_per_tp)与权重(o_proj/q_b 等)维度对不上。
     const size_t attn_tp = runtime_config_.parallel_basic_config.attn_tensor_parallel_size;
     const size_t head_per_tp = head_num / attn_tp;
-    const size_t q_lora = model_config_.mla_config.q_lora_rank;
-    const size_t kv_lora = model_config_.mla_config.kv_lora_rank;
-    const size_t nope = model_config_.mla_config.qk_nope_head_dim;
-    const size_t rope = model_config_.mla_config.qk_rope_head_dim;
-    const size_t v_head = model_config_.mla_config.v_head_dim;
+    const size_t q_lora = model_config_->mla_config.q_lora_rank;
+    const size_t kv_lora = model_config_->mla_config.kv_lora_rank;
+    const size_t nope = model_config_->mla_config.qk_nope_head_dim;
+    const size_t rope = model_config_->mla_config.qk_rope_head_dim;
+    const size_t v_head = model_config_->mla_config.v_head_dim;
     // 测试只创建 layer 0(见 MultiHeadLatentAttentionTestModel::CreateLayers),Kimi 权重维度很大
     // (hidden=7168),只造 layer 0 即可,避免为 61 层造巨量无用权重。
     const int layer_num = 1;
@@ -516,6 +525,9 @@ class TestWeight : public BaseWeight {
     }
 #endif
   }
+
+ private:
+  const ksana_llm::DeepSeekV3Config* model_config_ = nullptr;
 };
 
 // 定义一个 MlaTest 类,继承自 testing::Test
@@ -534,7 +546,7 @@ class MlaTest : public testing::Test {
     // 而不会被生产用 8卡 yaml 的 tensor_para_size=8 卡在 ParseConfig 的 device_num 守卫。
     const bool is_kunlun_test = test_name.find("Kunlun") != std::string::npos;
 
-    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json,初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate =
@@ -570,22 +582,22 @@ class MlaTest : public testing::Test {
       env->ParseConfig(config_path,
                        std::filesystem::absolute(config_path_relate.parent_path() / "deepseekv2").string());
     }
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = std::static_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig());
+    InitPipelineConfigForTest(env, *model_config);
 
     // kv_cache_dtype must be set before calling env->InitializeBlockManagerConfig()
     if (test_name.find("FlashMlaKvFP8") != std::string::npos) {
       env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
     } else if (test_name.find("FlashDsa") != std::string::npos) {
-      // For DSA test, we need to set use_dsa BEFORE InitializeBlockManagerConfig
+      // For DSA test, we need to set dsa pointer BEFORE InitializeBlockManagerConfig
       // so that indexer kv_cache_config can be properly initialized
-      model_config.use_dsa = true;
-      model_config.dsa_config.index_head_dim = 128;
-      model_config.dsa_config.index_n_heads = 32;
-      model_config.dsa_config.index_topk = 2048;
-      model_config.mla_config.q_lora_rank = 1536;
+      model_config->dsa = &model_config->dsa_config;
+      model_config->dsa_config.index_head_dim = 128;
+      model_config->dsa_config.index_n_heads = 32;
+      model_config->dsa_config.index_topk = 2048;
+      model_config->mla_config.q_lora_rank = 1536;
       // Update the environment's model config
-      env->SetModelConfig(model_config);
+      env->SetBaseModelConfig(model_config);
       if (test_name.find("FP8") != std::string::npos) {
         env->schedule_config_parser_.runtime_config_.attn_backend_config.kv_cache_dtype = TYPE_FP8_E4M3;
       } else {
@@ -641,7 +653,7 @@ class MlaTest : public testing::Test {
  protected:
   int origin_stderr_verbosity = loguru::Verbosity_MAX;
   std::string test_name;
-  ModelConfig model_config;
+  std::shared_ptr<DeepSeekV3Config> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -657,13 +669,13 @@ class MlaTest : public testing::Test {
   void TestMlaForward(int device_id = 0) {
     SetDevice(device_id);
     std::shared_ptr<TestWeight<weight_data_type>> base_weight =
-        std::make_shared<TestWeight<weight_data_type>>(model_config, runtime_config, 0, context);
+        std::make_shared<TestWeight<weight_data_type>>(*model_config, runtime_config, 0, context);
     base_weight->AddMlaWeight(device_id);
 
     std::shared_ptr<ksana_llm::BaseWeight> bs1 = base_weight;
     std::shared_ptr<MultiHeadLatentAttentionTestModel<weight_data_type>> test_mla_model =
-        std::make_shared<MultiHeadLatentAttentionTestModel<weight_data_type>>(model_config, runtime_config, 0, context,
-                                                                              bs1, block_cache_layout_);
+        std::make_shared<MultiHeadLatentAttentionTestModel<weight_data_type>>(runtime_config, 0, context, bs1,
+                                                                              block_cache_layout_);
 
     // ContextDecode
     ForwardRequest forward;
@@ -682,7 +694,7 @@ class MlaTest : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
     forward.atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), {block_ids},
                              forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
 
     test_mla_model->CommonAttention(0, bs1, true, {forward});
@@ -734,12 +746,11 @@ TEST_F(MlaTest, ForwardWithFlashMlaTest) {
     return;
   }
   // fp16 forward
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.quant_config.method = QUANT_NONE;
-  runtime_config.inter_data_type = model_config.weight_data_type;
+  model_config->weight_data_type = TYPE_FP16;
+  model_config->quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config->weight_data_type;
   const auto& env = Singleton<Environment>::GetInstance();
-  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
   std::cout << "Test TYPE_FP16 weight_data_type forward." << std::endl;
   TestMlaForward<float16>();
   return;
@@ -755,18 +766,17 @@ TEST_F(MlaTest, ForwardWithFlashMlaKvFP8Test) {
     return;
   }
   // bf16 forward, FA3 only supports BF16 output for FP8 input
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_NONE;
-  runtime_config.inter_data_type = model_config.weight_data_type;
+  model_config->weight_data_type = TYPE_BF16;
+  model_config->quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config->weight_data_type;
   const auto& env = Singleton<Environment>::GetInstance();
-  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   TestMlaForward<bfloat16>();
 
   // test kv scales, FA3 requires special scale input
-  model_config.k_scales[0] = 0.5f;
-  model_config.v_scales[0] = 0.5f;
+  model_config->k_scales[0] = 0.5f;
+  model_config->v_scales[0] = 0.5f;
   std::cout << "Test TYPE_BF16 weight_data_type forward with kv scales." << std::endl;
   TestMlaForward<bfloat16>();
   return;
@@ -783,12 +793,11 @@ TEST_F(MlaTest, ForwardWithFlashDsaTest) {
     return;
   }
   // BF16 forward, DeepSeek Sparse MLA only supports BF16
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_NONE;
-  runtime_config.inter_data_type = model_config.weight_data_type;
+  model_config->weight_data_type = TYPE_BF16;
+  model_config->quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config->weight_data_type;
   const auto& env = Singleton<Environment>::GetInstance();
-  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
   std::cout << "Test TYPE_BF16 weight_data_type forward." << std::endl;
   // Adaptive fall back
   TestMlaForward<bfloat16>();
@@ -811,12 +820,11 @@ TEST_F(MlaTest, ForwardWithFlashDsaFP8Test) {
     return;
   }
   // BF16 forward, DeepSeek Sparse MLA only supports BF16
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_NONE;
-  runtime_config.inter_data_type = model_config.weight_data_type;
+  model_config->weight_data_type = TYPE_BF16;
+  model_config->quant_config.method = QUANT_NONE;
+  runtime_config.inter_data_type = model_config->weight_data_type;
   const auto& env = Singleton<Environment>::GetInstance();
-  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
   std::cout << "Test TYPE_BF16 weight_data_type forward with kv fp8." << std::endl;
   // Force DSA
   setenv("CONTEXT_DSA_THRESHOLD", "0", 1);
@@ -836,12 +844,12 @@ TEST_F(MlaTest, ForwardWithFlashDsaFP8Test) {
 // = QUANT_W4A8_KLX(matmul_layer_factory 据此 + 权重实际 dtype=INT8 路由到
 // KunlunInt8MatMulLayer),权重由 AddMlaWeight 造成 int8+scale;激活/norm 仍用 fp16。
 TEST_F(MlaTest, ForwardWithKunlunMlaTest) {
-  model_config.is_quant = true;
-  model_config.weight_data_type = TYPE_FP16;  // 激活/norm dtype;GEMM 权重是 int8
-  model_config.quant_config.method = QUANT_W4A8_KLX;
-  runtime_config.inter_data_type = model_config.weight_data_type;
+  model_config->quant = &model_config->quant_config;
+  model_config->weight_data_type = TYPE_FP16;  // 激活/norm dtype;GEMM 权重是 int8
+  model_config->quant_config.method = QUANT_W4A8_KLX;
+  runtime_config.inter_data_type = model_config->weight_data_type;
   const auto& env = Singleton<Environment>::GetInstance();
-  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config.weight_data_type;
+  env->schedule_config_parser_.runtime_config_.inter_data_type = model_config->weight_data_type;
   std::cout << "Test Kunlun W4A8_KLX (int8 weight + fp32 scale) MLA forward." << std::endl;
   TestMlaForward<float16>();
   return;

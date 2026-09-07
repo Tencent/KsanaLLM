@@ -15,21 +15,21 @@
 #include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/glm4_moe/glm4_moe_config.h"
 #include "models/glm4_moe/glm4_moe_config_parser.h"
 #include "models/glm4_moe/glm4_moe_model.h"
 #include "models/glm4_moe/glm4_moe_weight_loader.h"
 #include "nlohmann/json.hpp"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
 
 using namespace ksana_llm;
 
@@ -68,7 +68,7 @@ class Glm4MoeTest : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = env->GetBaseModelConfig();
 
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -77,11 +77,11 @@ class Glm4MoeTest : public testing::Test {
     batch_scheduler_config.max_token_len = 128;
     env->SetBatchSchedulerConfig(batch_scheduler_config);
 
-    env->SetModelConfig(model_config);
+    env->SetBaseModelConfig(model_config);
     env->UpdateModelConfig();
 
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config, /* enable_mtp */ false);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config, /* enable_mtp */ false);
 
     block_cache_layout_ = GetTestModelCacheLayout(env_);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -118,8 +118,8 @@ class Glm4MoeTest : public testing::Test {
     cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit = new HiddenUnitDeviceBuffer();
-    hidden_unit->tensor = Tensor(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type,
-                                 {runtime_config.max_step_token_num, static_cast<size_t>(model_config.hidden_units)});
+    hidden_unit->tensor = Tensor(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type,
+                                 {runtime_config.max_step_token_num, static_cast<size_t>(model_config->hidden_units)});
   }
 
   void TearDown() override {
@@ -128,7 +128,7 @@ class Glm4MoeTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -155,7 +155,7 @@ class Glm4MoeTest : public testing::Test {
     weight_loader_config_->num_layer = 2;
     weight_loader_config_->inter_size = 1024;
     weight_loader_config_->vocab_size = 2048;
-    weight_loader_config_->is_moe = true;
+    weight_loader_config_->moe = &weight_loader_config_->moe_config;
     weight_loader_config_->has_shared_experts = true;
     weight_loader_config_->load_bias = true;
     weight_loader_config_->use_qk_norm = true;
@@ -191,12 +191,9 @@ class Glm4MoeTest : public testing::Test {
     EventCreate(&stop);
 
     // Load real weights from disk
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
-    std::shared_ptr<Glm4MoeModel> model = std::make_shared<Glm4MoeModel>(model_config, runtime_config, device_id,
-                                                                         context, model_weight, block_cache_layout_);
+    auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
+    std::shared_ptr<Glm4MoeModel> model =
+        std::make_shared<Glm4MoeModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     // ContextDecode forward
     auto forward = std::make_unique<ForwardRequest>();
@@ -219,7 +216,7 @@ class Glm4MoeTest : public testing::Test {
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
     forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), {block_ids},
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), {block_ids},
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -422,14 +419,19 @@ TEST_F(Glm4MoeTest, ConfigParserBasicTest) {
   EXPECT_FALSE(config->tie_word_embeddings);
 
   // GLM4-MoE specific features
-  EXPECT_TRUE(config->use_qk_norm);
+  // GLM4-MoE applies pre-RoPE QK-Norm (enable_qk_pre_norm_before_rotary_pos), not
+  // post-RoPE (use_qk_norm). The legacy Glm4MoeConfig::use_qk_norm shadowed
+  // BaseModelConfig::use_qk_norm and reflected config.json's use_qk_norm; after the
+  // shadowing was removed, use_qk_norm now means post-RoPE QK-Norm and stays false.
+  EXPECT_FALSE(config->use_qk_norm);
+  EXPECT_TRUE(config->enable_qk_pre_norm_before_rotary_pos);
   EXPECT_TRUE(config->enable_add_qkv_bias);
   EXPECT_TRUE(config->load_bias);
   EXPECT_FLOAT_EQ(config->partial_rotary_factor, 0.5f);
   EXPECT_EQ(config->rotary_embedding, 64);  // 128 * 0.5
 
   // MoE config
-  EXPECT_TRUE(config->is_moe);
+  ASSERT_NE(config->moe, nullptr);
   EXPECT_TRUE(config->has_shared_experts);
   EXPECT_EQ(config->moe_config.num_experts, 160);
   EXPECT_EQ(config->moe_config.experts_topk, 8);
@@ -473,7 +475,7 @@ TEST_F(Glm4MoeTest, ConfigParserQuantTest) {
     EXPECT_TRUE(status.OK());
     auto config = std::dynamic_pointer_cast<Glm4MoeConfig>(base_config);
     ASSERT_NE(config, nullptr);
-    EXPECT_TRUE(config->is_quant);
+    EXPECT_NE(config->quant, nullptr);
     EXPECT_EQ(config->quant_config.method, QUANT_W4A8_AWQ);
   }
 
@@ -488,7 +490,7 @@ TEST_F(Glm4MoeTest, ConfigParserQuantTest) {
     EXPECT_TRUE(status.OK());
     auto config = std::dynamic_pointer_cast<Glm4MoeConfig>(base_config);
     ASSERT_NE(config, nullptr);
-    EXPECT_TRUE(config->is_quant);
+    EXPECT_NE(config->quant, nullptr);
     EXPECT_EQ(config->quant_config.method, QUANT_BLOCK_FP8_E4M3);
   }
 
@@ -500,7 +502,7 @@ TEST_F(Glm4MoeTest, ConfigParserQuantTest) {
     EXPECT_TRUE(status.OK());
     auto config = std::dynamic_pointer_cast<Glm4MoeConfig>(base_config);
     ASSERT_NE(config, nullptr);
-    EXPECT_FALSE(config->is_quant);
+    EXPECT_EQ(config->quant, nullptr);
   }
 #endif
 }
@@ -572,58 +574,57 @@ TEST_F(Glm4MoeTest, ConfigParserMoeSpecificTest) {
 
 TEST_F(Glm4MoeTest, ConfigW4A8HelperTest) {
 #ifdef ENABLE_CUDA
-  // IsWeightMatchW4A8: primary W4A8
-  {
-    Glm4MoeConfig config;
-    config.quant_config.method = QUANT_W4A8_AWQ;
-    EXPECT_TRUE(config.IsWeightMatchW4A8("model.layers.0.mlp.experts.0.gate_proj.weight"));
-    EXPECT_TRUE(config.IsWeightMatchW4A8("model.layers.0.self_attn.q_proj.weight"));
-  }
+    // IsWeightMatchW4A8: primary W4A8
+    {Glm4MoeConfig config;
+config.quant_config.method = QUANT_W4A8_AWQ;
+EXPECT_TRUE(config.IsWeightMatchW4A8("model.layers.0.mlp.experts.0.gate_proj.weight"));
+EXPECT_TRUE(config.IsWeightMatchW4A8("model.layers.0.self_attn.q_proj.weight"));
+}
 
-  // IsWeightMatchW4A8: mixed quantization (FP8 primary + W4A8 sub for experts)
-  {
-    Glm4MoeConfig config;
-    config.quant_config.method = QUANT_FP8_E4M3;
-    QuantConfig sub_config;
-    sub_config.method = QUANT_W4A8_AWQ;
-    sub_config.pattern_layers = {".mlp.experts."};
-    sub_config.ignored_layers = {"model.layers.92"};
-    config.sub_quant_configs.push_back(sub_config);
+// IsWeightMatchW4A8: mixed quantization (FP8 primary + W4A8 sub for experts)
+{
+  Glm4MoeConfig config;
+  config.quant_config.method = QUANT_FP8_E4M3;
+  QuantConfig sub_config;
+  sub_config.method = QUANT_W4A8_AWQ;
+  sub_config.pattern_layers = {".mlp.experts."};
+  sub_config.ignored_layers = {"model.layers.92"};
+  config.sub_quant_configs.push_back(sub_config);
 
-    EXPECT_TRUE(config.IsWeightMatchW4A8("model.layers.0.mlp.experts.0.gate_proj.weight"));
-    EXPECT_FALSE(config.IsWeightMatchW4A8("model.layers.92.mlp.experts.0.gate_proj.weight"));
-    EXPECT_FALSE(config.IsWeightMatchW4A8("model.layers.0.self_attn.q_proj.weight"));
-  }
+  EXPECT_TRUE(config.IsWeightMatchW4A8("model.layers.0.mlp.experts.0.gate_proj.weight"));
+  EXPECT_FALSE(config.IsWeightMatchW4A8("model.layers.92.mlp.experts.0.gate_proj.weight"));
+  EXPECT_FALSE(config.IsWeightMatchW4A8("model.layers.0.self_attn.q_proj.weight"));
+}
 
-  // ContainW4A8Weights
-  {
-    Glm4MoeConfig config;
-    config.quant_config.method = QUANT_FP8_E4M3;
-    EXPECT_FALSE(config.ContainW4A8Weights());
-    config.quant_config.method = QUANT_W4A8_AWQ;
-    EXPECT_TRUE(config.ContainW4A8Weights());
+// ContainW4A8Weights
+{
+  Glm4MoeConfig config;
+  config.quant_config.method = QUANT_FP8_E4M3;
+  EXPECT_FALSE(config.ContainW4A8Weights());
+  config.quant_config.method = QUANT_W4A8_AWQ;
+  EXPECT_TRUE(config.ContainW4A8Weights());
 
-    Glm4MoeConfig config2;
-    config2.quant_config.method = QUANT_FP8_E4M3;
-    QuantConfig sub_config;
-    sub_config.method = QUANT_GPTQ;
-    config2.sub_quant_configs.push_back(sub_config);
-    EXPECT_TRUE(config2.ContainW4A8Weights());
-  }
+  Glm4MoeConfig config2;
+  config2.quant_config.method = QUANT_FP8_E4M3;
+  QuantConfig sub_config;
+  sub_config.method = QUANT_GPTQ;
+  config2.sub_quant_configs.push_back(sub_config);
+  EXPECT_TRUE(config2.ContainW4A8Weights());
+}
 
-  // IsW4A8Contain: weight name suffix matching
-  {
-    Glm4MoeConfig config;
-    config.quant_config.method = QUANT_W4A8_AWQ;
-    config.quant_config.input_scale = true;
+// IsW4A8Contain: weight name suffix matching
+{
+  Glm4MoeConfig config;
+  config.quant_config.method = QUANT_W4A8_AWQ;
+  config.quant_config.input_scale = true;
 
-    EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.qweight"));
-    EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.scales"));
-    EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.qzeros"));
-    EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.input_scale"));
-    EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.weight_scale"));
-    EXPECT_FALSE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.weight"));
-  }
+  EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.qweight"));
+  EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.scales"));
+  EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.qzeros"));
+  EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.input_scale"));
+  EXPECT_TRUE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.weight_scale"));
+  EXPECT_FALSE(config.IsW4A8Contain("model.layers.0.mlp.experts.0.gate_proj.weight"));
+}
 #endif
 }
 
@@ -633,54 +634,53 @@ TEST_F(Glm4MoeTest, ConfigW4A8HelperTest) {
 
 TEST_F(Glm4MoeTest, WeightLoaderFilterTest) {
 #ifdef ENABLE_CUDA
-  // Test skip list: shared_head.* should be filtered out
-  {
-    Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
-    std::vector<std::string> weight_names = {
-        "model.layers.0.self_attn.q_proj.weight",
-        "model.layers.0.mlp.gate.weight",
-        "shared_head.head.weight",
-        "shared_head.norm.weight",
-        "model.embed_tokens.weight",
-        "lm_head.weight",
-    };
-    EXPECT_TRUE(weight_loader.FilterWeightNames(weight_names).OK());
-    for (const auto& name : weight_names) {
-      EXPECT_EQ(name.find("shared_head"), std::string::npos) << "should filter: " << name;
-    }
+    // Test skip list: shared_head.* should be filtered out
+    {Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
+std::vector<std::string> weight_names = {
+    "model.layers.0.self_attn.q_proj.weight",
+    "model.layers.0.mlp.gate.weight",
+    "shared_head.head.weight",
+    "shared_head.norm.weight",
+    "model.embed_tokens.weight",
+    "lm_head.weight",
+};
+EXPECT_TRUE(weight_loader.FilterWeightNames(weight_names).OK());
+for (const auto& name : weight_names) {
+  EXPECT_EQ(name.find("shared_head"), std::string::npos) << "should filter: " << name;
+}
+}
+
+// Test layer range: only layers 0-1 kept, layers 2-3 filtered
+{
+  PipelineConfig wl_pipeline_config;
+  wl_pipeline_config.lower_layer_idx = 0;
+  wl_pipeline_config.upper_layer_idx = 1;
+  wl_pipeline_config.lower_nextn_layer_idx = -1;
+  wl_pipeline_config.upper_nextn_layer_idx = -1;
+  env_->SetPipelineConfig(wl_pipeline_config);
+
+  Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
+  std::vector<std::string> weight_names = {
+      "model.layers.0.self_attn.q_proj.weight",
+      "model.layers.1.self_attn.q_proj.weight",
+      "model.layers.2.self_attn.q_proj.weight",
+      "model.layers.3.self_attn.q_proj.weight",
+      "model.embed_tokens.weight",
+  };
+  EXPECT_TRUE(weight_loader.FilterWeightNames(weight_names).OK());
+
+  bool found_layer_0 = false, found_layer_1 = false, found_layer_2 = false, found_embed = false;
+  for (const auto& name : weight_names) {
+    if (name.find("layers.0.") != std::string::npos) found_layer_0 = true;
+    if (name.find("layers.1.") != std::string::npos) found_layer_1 = true;
+    if (name.find("layers.2.") != std::string::npos) found_layer_2 = true;
+    if (name.find("embed_tokens") != std::string::npos) found_embed = true;
   }
-
-  // Test layer range: only layers 0-1 kept, layers 2-3 filtered
-  {
-    PipelineConfig wl_pipeline_config;
-    wl_pipeline_config.lower_layer_idx = 0;
-    wl_pipeline_config.upper_layer_idx = 1;
-    wl_pipeline_config.lower_nextn_layer_idx = -1;
-    wl_pipeline_config.upper_nextn_layer_idx = -1;
-    env_->SetPipelineConfig(wl_pipeline_config);
-
-    Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
-    std::vector<std::string> weight_names = {
-        "model.layers.0.self_attn.q_proj.weight",
-        "model.layers.1.self_attn.q_proj.weight",
-        "model.layers.2.self_attn.q_proj.weight",
-        "model.layers.3.self_attn.q_proj.weight",
-        "model.embed_tokens.weight",
-    };
-    EXPECT_TRUE(weight_loader.FilterWeightNames(weight_names).OK());
-
-    bool found_layer_0 = false, found_layer_1 = false, found_layer_2 = false, found_embed = false;
-    for (const auto& name : weight_names) {
-      if (name.find("layers.0.") != std::string::npos) found_layer_0 = true;
-      if (name.find("layers.1.") != std::string::npos) found_layer_1 = true;
-      if (name.find("layers.2.") != std::string::npos) found_layer_2 = true;
-      if (name.find("embed_tokens") != std::string::npos) found_embed = true;
-    }
-    EXPECT_TRUE(found_layer_0);
-    EXPECT_TRUE(found_layer_1);
-    EXPECT_FALSE(found_layer_2);
-    EXPECT_TRUE(found_embed);
-  }
+  EXPECT_TRUE(found_layer_0);
+  EXPECT_TRUE(found_layer_1);
+  EXPECT_FALSE(found_layer_2);
+  EXPECT_TRUE(found_embed);
+}
 #endif
 }
 
@@ -690,22 +690,21 @@ TEST_F(Glm4MoeTest, WeightLoaderFilterTest) {
 
 TEST_F(Glm4MoeTest, WeightLoaderPreProcessTest) {
 #ifdef ENABLE_CUDA
-  // Common (non-quantized)
-  {
-    weight_loader_config_->is_quant = false;
-    Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
-    std::unordered_map<std::string, Tensor> host_model_weights;
-    EXPECT_TRUE(weight_loader.PreProcessModelWeights(host_model_weights).OK());
-  }
+    // Common (non-quantized)
+    {weight_loader_config_->quant = nullptr;
+Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
+std::unordered_map<std::string, Tensor> host_model_weights;
+EXPECT_TRUE(weight_loader.PreProcessModelWeights(host_model_weights).OK());
+}
 
-  // FP8 quantized
-  {
-    weight_loader_config_->is_quant = true;
-    weight_loader_config_->quant_config.method = QUANT_FP8_E4M3;
-    Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
-    std::unordered_map<std::string, Tensor> host_model_weights;
-    EXPECT_TRUE(weight_loader.PreProcessModelWeights(host_model_weights).OK());
-  }
+// FP8 quantized
+{
+  weight_loader_config_->quant = &weight_loader_config_->quant_config;
+  weight_loader_config_->quant_config.method = QUANT_FP8_E4M3;
+  Glm4MoeWeightLoader weight_loader(weight_loader_config_, env_, context);
+  std::unordered_map<std::string, Tensor> host_model_weights;
+  EXPECT_TRUE(weight_loader.PreProcessModelWeights(host_model_weights).OK());
+}
 #endif
 }
 
@@ -928,7 +927,7 @@ TEST_F(Glm4MoeTest, WeightLoaderConstructorQuantPathsTest) {
 
   // W4A8 quant constructor + PreProcess
   {
-    weight_loader_config_->is_quant = true;
+    weight_loader_config_->quant = &weight_loader_config_->quant_config;
     weight_loader_config_->quant_config.method = QUANT_W4A8_AWQ;
     weight_loader_config_->quant_config.enable_moe_int4 = true;
     Glm4MoeWeightLoader wl(weight_loader_config_, env_, context);

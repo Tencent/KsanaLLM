@@ -39,8 +39,8 @@ class IndexerAttentionMetaTest : public testing::Test {
     context->device = std::make_shared<DeviceContext>(1);
 #endif
 
-    env->GetModelConfig(model_config_);
-    InitPipelineConfigForTest(env, model_config_);
+    model_config_ = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config_);
 
     auto block_cache_layout = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout);
@@ -102,7 +102,7 @@ class IndexerAttentionMetaTest : public testing::Test {
   }
 
   AttentionBuilderConfig MakeConfig() {
-    return AttentionBuilderConfig{model_config_,
+    return AttentionBuilderConfig{*model_config_,
                                   runtime_config_,
                                   /*enable_blocked_multi_token_forwarding_kv=*/false,
                                   /*use_flashinfer_for_decode=*/false,
@@ -142,7 +142,7 @@ class IndexerAttentionMetaTest : public testing::Test {
   FlashAttentionMeta flash_meta_;
   std::vector<ForwardRequest> reqs_;
   std::shared_ptr<Context> context_;
-  ModelConfig model_config_;
+  std::shared_ptr<BaseModelConfig> model_config_;
   RuntimeConfig runtime_config_;
   std::vector<std::string> kv_cache_types_;
   std::unordered_map<std::string, std::vector<KvCacheLayerOffsets>> kv_cache_layer_offsets_;

@@ -17,7 +17,7 @@ HyV3WeightLoader::HyV3WeightLoader(std::shared_ptr<BaseModelConfig> model_config
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
   std::shared_ptr<HyV3Config> hy_v3_config = std::dynamic_pointer_cast<HyV3Config>(model_config);
-  if (hy_v3_config && hy_v3_config->is_quant) {
+  if (hy_v3_config && hy_v3_config->quant != nullptr) {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, hy_v3_config->quant_config);
   } else {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
@@ -26,7 +26,7 @@ HyV3WeightLoader::HyV3WeightLoader(std::shared_ptr<BaseModelConfig> model_config
 
 bool HyV3WeightLoader::IsFp8() const {
   auto hy_v3_config = std::dynamic_pointer_cast<HyV3Config>(model_config_);
-  return hy_v3_config && hy_v3_config->is_quant &&
+  return hy_v3_config && hy_v3_config->quant != nullptr &&
          (hy_v3_config->quant_config.method == QUANT_FP8_E4M3 ||
           hy_v3_config->quant_config.method == QUANT_BLOCK_FP8_E4M3);
 }
@@ -233,9 +233,10 @@ Status HyV3WeightLoader::ProcessModelWeights(const std::unordered_map<std::strin
 
     // 5. Shared expert + dense prefix MLP. Both use standard column/row TP split;
     // the fused gate_up tensor is produced in PostProcess.
-    if (CheckWeightNameMatched(host_weight_name, {".mlp.shared_expert.gate_proj", ".mlp.shared_expert.up_proj",
-                                                  ".mlp.gate_proj", ".mlp.up_proj"},
-                               MatchMode::PartialMatch)) {
+    if (CheckWeightNameMatched(
+            host_weight_name,
+            {".mlp.shared_expert.gate_proj", ".mlp.shared_expert.up_proj", ".mlp.gate_proj", ".mlp.up_proj"},
+            MatchMode::PartialMatch)) {
       registry["mlp_gate_up_proj"].Run<Status>(device_model_weights, host_weight_name, host_weight_tensor, dev_rank);
       continue;
     }
@@ -247,10 +248,10 @@ Status HyV3WeightLoader::ProcessModelWeights(const std::unordered_map<std::strin
 
     // 6. Norm weights (input_layernorm, post_attention_layernorm, model.norm, MTP enorm/hnorm,
     //    and per-MTP-layer final_layernorm — the last is used as nextn_shared_head_norm_).
-    if (CheckWeightNameMatched(host_weight_name,
-                               {"model.norm", ".input_layernorm", ".post_attention_layernorm", ".enorm.", ".hnorm.",
-                                ".final_layernorm."},
-                               MatchMode::PartialMatch)) {
+    if (CheckWeightNameMatched(
+            host_weight_name,
+            {"model.norm", ".input_layernorm", ".post_attention_layernorm", ".enorm.", ".hnorm.", ".final_layernorm."},
+            MatchMode::PartialMatch)) {
       registry["norm"].Run<Status>(device_model_weights, host_weight_name, host_weight_tensor, dev_rank);
       continue;
     }

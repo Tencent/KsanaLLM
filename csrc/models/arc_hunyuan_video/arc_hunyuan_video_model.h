@@ -16,7 +16,7 @@ class ArcHunyuanVideo : public ModelInterface {
   ArcHunyuanVideo() {}
   ~ArcHunyuanVideo() = default;
 
-  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
 
@@ -26,8 +26,8 @@ class ArcHunyuanVideo : public ModelInterface {
 
 class ArcHunyuanVideoModel : public CommonModel {
  public:
-  ArcHunyuanVideoModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                       std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+  ArcHunyuanVideoModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                       std::shared_ptr<BaseWeight> base_weight,
                        std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~ArcHunyuanVideoModel() = default;
 

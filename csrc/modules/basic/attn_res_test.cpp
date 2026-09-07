@@ -21,13 +21,14 @@ class AttnResTest : public testing::Test {
   static constexpr const char* kOutputNormName = "model.layers.0.output_norm.weight";
 
   void SetUp() override {
-    model_config.hidden_units = kHiddenSize;
-    model_config.layernorm_eps = kEps;
-    model_config.weight_data_type = TYPE_BF16;
+    model_config->hidden_units = kHiddenSize;
+    model_config->layernorm_eps = kEps;
+    model_config->weight_data_type = TYPE_BF16;
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.max_step_token_num = 16;
 
     auto env = Singleton<Environment>::GetInstance();
+    env->SetBaseModelConfig(model_config);
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     context = std::make_shared<Context>();
@@ -45,7 +46,7 @@ class AttnResTest : public testing::Test {
     SetDevice(0);
     buffer_mgr.SetRank(0);
     LayerCreationContext ctx;
-    ctx.Init(fake_weight, context, 0, pipeline_config, model_config, runtime_config, &buffer_mgr);
+    ctx.Init(fake_weight, context, 0, pipeline_config, runtime_config, &buffer_mgr);
     return ctx;
   }
 
@@ -83,7 +84,7 @@ class AttnResTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config = std::make_shared<BaseModelConfig>();
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   BufferManager buffer_mgr;

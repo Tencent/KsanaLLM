@@ -39,7 +39,7 @@ QwenWeightLoader::QwenWeightLoader(std::shared_ptr<BaseModelConfig> model_config
 
   // Initialize WeightMethod with QuantConfig for FP8/AWQ/GPTQ support
   std::shared_ptr<QwenConfig> qwen_config = std::dynamic_pointer_cast<QwenConfig>(model_config);
-  if (qwen_config && qwen_config->is_quant) {
+  if (qwen_config && qwen_config->quant != nullptr) {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_, qwen_config->quant_config);
   } else {
     weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
@@ -290,7 +290,7 @@ Status QwenWeightLoader::PostProcessModelWeights(std::unordered_map<std::string,
   for (auto& [weight_name, dev_tensor] : dev_weights_map) {
     // Get the filter suffixes for current quantization method.
     // Skip quantization-specific weights based on the filter dictionary.
-    if (qwen_config->is_quant) {
+    if (qwen_config->quant != nullptr) {
       auto it = kQuantWeightSuffixFilters.find(qwen_config->quant_config.method);
       if (it != kQuantWeightSuffixFilters.end() &&
           CheckWeightNameMatched(weight_name, it->second, MatchMode::PartialMatch)) {

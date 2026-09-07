@@ -635,7 +635,7 @@ bool DeepSeekV3WeightImpl<T>::LoadMlaFp8E4m3BlockWiseScale(
     // fp8: Transpose, then split along axis = 0, then transpose
     size_t split_size = runtime_config_.enable_o_proj_out_of_dp ? deepseek_v3_config->tensor_para_size : attn_tp_size;
     Tensor dev_tensor;
-    TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, split_size, deepseek_v3_config->is_quant);
+    TransSplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, split_size, deepseek_v3_config->quant != nullptr);
 
     device_model_weights[host_weight_name] = dev_tensor;
     KLLM_LOG_DEBUG << fmt::format("[LoadMlaFp8Scale] stored o_proj scale: {}, shape: {}, dtype: {}", host_weight_name,
@@ -1069,7 +1069,7 @@ Status DeepSeekV3WeightImpl<T>::LoadInt4QuantWeight(std::unordered_map<std::stri
       }
       if (host_weight_name.find(".self_attn.o_proj.") != std::string::npos) {
         Tensor dev_tensor;
-        SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, !deepseek_v3_config->is_quant);
+        SplitOptTrans(host_weight_tensor, dev_tensor, dev_rank, attn_tp_size, deepseek_v3_config->quant == nullptr);
         device_model_weights[host_weight_name] = dev_tensor;
         continue;
       }

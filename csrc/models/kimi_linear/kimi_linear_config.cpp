@@ -27,9 +27,10 @@ void ValidateStateDtype(const nlohmann::json& linear_config) {
   if (dtype == "float32") {
     return;
   }
-  KLLM_THROW(fmt::format("Kimi-Linear currently reuses the yfnjin FP32 KDA state layout; unsupported "
-                         "recurrent_state_dtype: {}",
-                         dtype));
+  KLLM_THROW(
+      fmt::format("Kimi-Linear currently reuses the yfnjin FP32 KDA state layout; unsupported "
+                  "recurrent_state_dtype: {}",
+                  dtype));
 }
 
 template <typename Config>
@@ -58,7 +59,9 @@ void ParseKimiLinearBackbone(const nlohmann::json& config_json, Config& config) 
       }
     }
   }
-  config.is_moe = num_experts > 1 && !moe_layers.empty();
+  if (num_experts > 1 && !moe_layers.empty()) {
+    config.moe = &config.moe_config;
+  }
   config.has_shared_experts = num_shared_experts > 0;
   config.moe_config.num_experts = num_experts;
   config.moe_config.experts_topk = config_json.at("num_experts_per_token").get<uint32_t>();
@@ -131,29 +134,15 @@ void ParseKimiLinearBackbone(const nlohmann::json& config_json, Config& config) 
   add_layers(full_attn_layers, false, "full_attn_layers");
   KLLM_CHECK_WITH_INFO(std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }),
                        "Kimi-Linear layer lists must cover every decoder layer exactly once");
-  config.use_mla = !full_attn_layers.empty();
-}
-
-void FillSchedulerTopology(ModelConfig& model_config) {
-  model_config.use_linear_attn = !model_config.kimi_linear_config.kda_layers.empty();
-  model_config.attn_scale = 1.0f / std::sqrt(static_cast<float>(model_config.size_per_head));
-  std::string layer_types(model_config.num_layer, 'F');
-  for (size_t layer_idx = 0; layer_idx < model_config.num_layer; ++layer_idx) {
-    if (model_config.kimi_linear_config.IsKdaLayer(static_cast<int>(layer_idx))) {
-      layer_types[layer_idx] = 'L';
-    }
+  if (!full_attn_layers.empty()) {
+    config.mla = &config.mla_config;
   }
-  // Preserve the existing Mamba allocator/request topology consumed by the
-  // scheduler; inflight KDA state itself stays in KimiK3SharedAttentionMeta.
-  model_config.model_attributes["layer_types"] = std::move(layer_types);
+  config.kimi_linear = &config.kimi_linear_config;
+  // Hybrid linear-attn models use the mamba-state cache layout.
+  config.use_linear_attn = !config.kimi_linear_config.kda_layers.empty();
 }
 
 }  // namespace
-
-void ParseKimiLinearAttributes(const nlohmann::json& config_json, ModelConfig& model_config) {
-  ParseKimiLinearBackbone(config_json, model_config);
-  FillSchedulerTopology(model_config);
-}
 
 void ParseKimiLinearAttributes(const nlohmann::json& config_json, KimiLinearConfig& model_config) {
   ParseKimiLinearBackbone(config_json, model_config);

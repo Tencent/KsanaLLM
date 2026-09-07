@@ -49,7 +49,7 @@ void ModelRunner::SetModelInstance(std::shared_ptr<ModelInstance> model_instance
   executor_runtime_->SetModelInstance(model_instance_);
 }
 
-void ModelRunner::SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight) {
+void ModelRunner::SetModelWeight(std::shared_ptr<BaseWeight> model_weight) {
   model_weight_ = model_weight;
   executor_runtime_->SetModelWeight(model_weight_);
 }
@@ -159,9 +159,9 @@ void ModelRunner::GetHiddenShape(const std::shared_ptr<ScheduleOutput>& schedule
     const size_t skip_token_num = std::max(req->kv_cached_token_num, static_cast<size_t>(req->prefix_cache_len));
     total_tokens += req->forwarding_tokens.size() - skip_token_num;
   }
-  const auto& model_config = model_instance_->GetModelConfig();
-  size_t per_token_width = model_config.hidden_units * model_config.mhc_config.hc_mult;
-  const uint32_t attn_res_block_size = model_config.attn_res_config.attn_res_block_size;
+  const auto* base_cfg = model_instance_->GetBaseModelConfig().get();
+  size_t per_token_width = base_cfg->hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1);
+  const uint32_t attn_res_block_size = base_cfg->attn_res ? base_cfg->attn_res->attn_res_block_size : 0;
   if (attn_res_block_size > 0) {
     PipelineConfig pipeline_config;
     Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config);
@@ -170,7 +170,7 @@ void ModelRunner::GetHiddenShape(const std::shared_ptr<ScheduleOutput>& schedule
   shape = {total_tokens, per_token_width};
 }
 
-DataType ModelRunner::GetHiddenDataType() { return model_instance_->GetModelConfig().weight_data_type; }
+DataType ModelRunner::GetHiddenDataType() { return model_instance_->GetBaseModelConfig()->weight_data_type; }
 
 Status ModelRunner::HandlePreprocess() {
   SetDevice(context_->device->GetDeviceId());

@@ -31,31 +31,32 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_nor
   layer_idx_ = layer_idx;
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
 
-  const auto& model_config = model_creation_config.attn_config.model_config;
-  const auto& dsv4_attn_config = model_config.dsv4_attn_config;
-  const auto& linear_backend = model_config.quant_config.backend;
+  const auto* base_cfg = creation_context.base_cfg;
+  KLLM_CHECK_WITH_INFO(base_cfg->dsv4_attn != nullptr, "Dsv4Mqa requires a non-null dsv4_attn config");
+  KLLM_CHECK_WITH_INFO(base_cfg->quant != nullptr, "Dsv4Mqa requires a non-null quant config");
+  const auto& dsv4_attn_config = *base_cfg->dsv4_attn;
+  const auto& linear_backend = base_cfg->quant->backend;
   const float layernorm_eps = model_creation_config.layernorm_config.layernorm_eps;
   const size_t atp_size = creation_context.runtime_config.parallel_basic_config.attn_tensor_parallel_size;
 
   auto& attn_config = model_creation_config.attn_config;
   // attn_config.idx must be set first
   attn_config.idx = creation_context.pipeline_config.ComputeLocalLayerIdx(
-      layer_idx, static_cast<int>(model_creation_config.attn_config.model_config.num_layer));
+      layer_idx, static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer));
 
   // ── Dimension fields ────────────────────────────────────────────────────────
   // head_dim = qk_nope_head_dim + qk_rope_head_dim (== v_head_dim for MQA)
-  head_dim_ = model_config.size_per_head;
+  head_dim_ = base_cfg->size_per_head;
   q_lora_rank_ = dsv4_attn_config.q_lora_rank;
   o_lora_rank_ = dsv4_attn_config.o_lora_rank;
-  KLLM_CHECK_WITH_INFO(model_config.head_num % atp_size == 0, "head_num must be divisible by atp_size");
-  n_local_heads_ = model_config.head_num / atp_size;
+  KLLM_CHECK_WITH_INFO(base_cfg->head_num % atp_size == 0, "head_num must be divisible by atp_size");
+  n_local_heads_ = base_cfg->head_num / atp_size;
   KLLM_CHECK_WITH_INFO(dsv4_attn_config.o_groups % atp_size == 0, "o_groups must be divisible by atp_size");
   o_local_groups_ = dsv4_attn_config.o_groups / atp_size;
 
   // ── compress_ratio ───────────────────────────────────────────────────────────
-  KLLM_CHECK_WITH_INFO(
-      layer_idx >= 0 && layer_idx < static_cast<int>(model_config.dsv4_attn_config.compress_ratios.size()),
-      "layer_idx out of bounds for compress_ratios array");
+  KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(dsv4_attn_config.compress_ratios.size()),
+                       "layer_idx out of bounds for compress_ratios array");
   compress_ratio_ = dsv4_attn_config.compress_ratios[layer_idx];
   KLLM_CHECK_WITH_INFO(compress_ratio_ == 0 || compress_ratio_ == 4 || compress_ratio_ == 128,
                        "Dsv4Attn requires compress_ratio in {0, 4, 128}");
@@ -76,52 +77,53 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_nor
   // Initialize flash (prefill) and paged (decode) DSV4 attention layers
   // following the same pattern as FlashMlaAttention/PagedMlaAttention.
   std::vector<std::any> attention_param;
-  attention_param.push_back(attn_config.model_config.quant_config.method);  // quant method
-  attention_param.push_back(attn_config.model_config.layernorm_eps);        // layernorm eps
-  attention_param.push_back(attn_config.model_config.use_qk_norm);          // use_qk_norm
-  attention_param.push_back(attn_config.idx);                               // local layer idx
-  attention_param.push_back(attn_config.layer_num_on_node);                 // layer_num_on_node
-  attention_param.push_back(attn_config.max_position_embeddings);           // max_position_embeddings
-  attention_param.push_back(attn_config.head_num_per_tp);                   // head_num_per_tp
-  attention_param.push_back(attn_config.num_kv_heads_per_tp);               // num_kv_heads_per_tp
-  attention_param.push_back(attn_config.size_per_head);                     // size_per_head
-  attention_param.push_back(attn_config.stride_size);       // stride_size (head_num + num_kv_heads * 2) * size_per_head
-  attention_param.push_back(attn_config.tensor_para_size);  // tensor_para_size
-  attention_param.push_back(attn_config.kv_cache_dtype);    // kv_cache_dtype
-  attention_param.push_back(attn_config.model_config.k_scales[layer_idx]);  // k_scale
-  attention_param.push_back(attn_config.model_config.v_scales[layer_idx]);  // v_scale
-  attention_param.push_back(attn_config.rotary_embedding);                  // rotary_embedding
+  attention_param.push_back(attn_config.layer_info.quant_method);                       // quant method
+  attention_param.push_back(attn_config.layer_info.base_cfg->layernorm_eps);            // layernorm eps
+  attention_param.push_back(attn_config.layer_info.base_cfg->use_qk_norm);              // use_qk_norm
+  attention_param.push_back(attn_config.idx);                                           // local layer idx
+  attention_param.push_back(attn_config.layer_info.layer_num_on_node);                  // layer_num_on_node
+  attention_param.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);  // max_position_embeddings
+  attention_param.push_back(attn_config.layer_info.head_num_per_tp);                    // head_num_per_tp
+  attention_param.push_back(attn_config.layer_info.num_kv_heads_per_tp);                // num_kv_heads_per_tp
+  attention_param.push_back(attn_config.layer_info.base_cfg->size_per_head);            // size_per_head
+  attention_param.push_back(
+      attn_config.layer_info.stride_size);  // stride_size (head_num + num_kv_heads * 2) * size_per_head
+  attention_param.push_back(attn_config.layer_info.tensor_para_size);            // tensor_para_size
+  attention_param.push_back(attn_config.layer_info.kv_cache_dtype);              // kv_cache_dtype
+  attention_param.push_back(attn_config.layer_info.k_scales_ptr[layer_idx]);     // k_scale
+  attention_param.push_back(attn_config.layer_info.v_scales_ptr[layer_idx]);     // v_scale
+  attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);  // rotary_embedding
   attention_param.push_back(compress_ratio_ > 0 ? attn_config.compress_rope_theta
-                                                : attn_config.rope_theta);  // rope_theta
+                                                : attn_config.layer_info.base_cfg->rope_theta);  // rope_theta
   // MLA params
   attention_param.push_back(static_cast<uint32_t>(dsv4_attn_config.qk_rope_head_dim));  // qk_rope_head_dim
   attention_param.push_back(
-      static_cast<uint32_t>(model_config.size_per_head - dsv4_attn_config.qk_rope_head_dim));  // qk_nope_head_dim
-  attention_param.push_back(static_cast<uint32_t>(dsv4_attn_config.q_lora_rank));              // q_lora_rank
-  attention_param.push_back(static_cast<uint32_t>(0));                           // kv_lora_rank (N/A for MQA)
-  attention_param.push_back(static_cast<uint32_t>(model_config.size_per_head));  // v_head_dim
+      static_cast<uint32_t>(base_cfg->size_per_head - dsv4_attn_config.qk_rope_head_dim));  // qk_nope_head_dim
+  attention_param.push_back(static_cast<uint32_t>(dsv4_attn_config.q_lora_rank));           // q_lora_rank
+  attention_param.push_back(static_cast<uint32_t>(0));                        // kv_lora_rank (N/A for MQA)
+  attention_param.push_back(static_cast<uint32_t>(base_cfg->size_per_head));  // v_head_dim
   // End MLA params
-  attention_param.push_back(is_neox);                        // is_neox
-  attention_param.push_back(attn_config.position_encoding);  // position_encoding
-  attention_param.push_back(compress_ratio_ > 0 ? attn_config.compress_cos_sin_cache_ptr
-                                                : attn_config.cos_sin_cache_ptr);  // cos_sin_cache
+  attention_param.push_back(is_neox);                                   // is_neox
+  attention_param.push_back(attn_config.layer_info.position_encoding);  // position_encoding
+  attention_param.push_back(compress_ratio_ > 0 ? attn_config.layer_info.compress_cos_sin_cache_ptr
+                                                : attn_config.layer_info.cos_sin_cache_ptr);  // cos_sin_cache
   if (compress_ratio_ > 0) {
-    attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);  // rope_scaling (yarn)
+    attention_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);  // rope_scaling (yarn)
   } else {
     attention_param.push_back(
         RoPEScalingFactor{.use_deepseek_rope = true});  // rope_scaling (default, with deepseek rope kernel)
   }
-  attention_param.push_back(attn_config.max_batch_size);  // max_batch_size
+  attention_param.push_back(attn_config.layer_info.max_batch_size);  // max_batch_size
   // Temperature tuning
-  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);  // attn_temperature_tuning
-  attention_param.push_back(attn_config.model_config.attn_scale);               // attn_scale
-  attention_param.push_back(attn_config.model_config.floor_scale);              // floor_scale
+  attention_param.push_back(attn_config.layer_info.attn_temperature_tuning);  // attn_temperature_tuning
+  attention_param.push_back(attn_config.layer_info.attn_scale);               // attn_scale
+  attention_param.push_back(attn_config.layer_info.floor_scale);              // floor_scale
 
   // Flash attention (prefill)
   std::vector<std::any> flash_attention_param = attention_param;
   flash_attention_param.push_back(true);  // is_multi_token
-  flash_attention_param.push_back(attn_config.mrope_section_ptr);
-  flash_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
+  flash_attention_param.push_back(attn_config.layer_info.mrope_section_ptr);
+  flash_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
   flash_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
   flash_dsv4_attention_layer_ = std::make_unique<FlashDsv4AttentionLayer>();
@@ -134,7 +136,7 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_nor
   std::vector<std::any> paged_attention_param = attention_param;
   paged_attention_param.push_back(false);    // is_multi_token
   paged_attention_param.push_back(nullptr);  // mrope_section_ptr
-  paged_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
+  paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
   paged_attention_param.push_back(compress_ratio_);  // dsv4 specific (append last)
 
   paged_dsv4_attention_layer_ = std::make_unique<PagedDsv4AttentionLayer>();
@@ -159,9 +161,10 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_nor
         std::make_unique<Compressor>(layer_idx_, /*is_in_indexer=*/false, creation_context, model_creation_config);
   }
   if (compress_ratio_ == 4) {
-    const std::unordered_set<int> indexer_skip_layers =
-        GetIndexerSkipLayers(attn_config.model_config.num_layer, attn_config.model_config.num_nextn_predict_layers,
-                             attn_config.model_config.dsa_config, attn_config.model_config.dsv4_attn_config);
+    const std::unordered_set<int> indexer_skip_layers = GetIndexerSkipLayers(
+        attn_config.layer_info.base_cfg->num_layer, attn_config.layer_info.base_cfg->num_nextn_predict_layers,
+        attn_config.layer_info.dsa->index_skip_topk_offset, attn_config.layer_info.dsa->index_topk_freq,
+        attn_config.layer_info.dsa->index_share_for_mtp_iteration, attn_config.layer_info.dsv4_compress_ratios_ptr);
     if (!indexer_skip_layers.count(layer_idx_)) {
       c4_indexer_ = std::make_unique<C4Indexer>(layer_idx_, creation_context, model_creation_config);
     }
@@ -173,11 +176,11 @@ Dsv4Mqa::Dsv4Mqa(int layer_idx, bool is_neox, bool add_qkv_bias, bool use_qk_nor
 
 Status Dsv4Mqa::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                               const RuntimeConfig& runtime_config, Dsv4AttnBuffer& dsv4_attn_buffer) {
-  const DataType weight_type = attn_config.model_config.weight_data_type;
+  const DataType weight_type = attn_config.layer_info.base_cfg->weight_data_type;
   const size_t max_token_num = runtime_config.max_step_token_num;
-  const size_t head_dim = attn_config.model_config.size_per_head;
-  const size_t index_n_heads = attn_config.model_config.dsa_config.index_n_heads;
-  const size_t index_head_dim = attn_config.model_config.dsa_config.index_head_dim;
+  const size_t head_dim = attn_config.layer_info.base_cfg->size_per_head;
+  const size_t index_n_heads = attn_config.layer_info.dsa->index_n_heads;
+  const size_t index_head_dim = attn_config.layer_info.dsa->index_head_dim;
 
   const size_t kv_compressed_output_buffer_size = max_token_num * head_dim;
   dsv4_attn_buffer.kv_compressed_output_buffer = buffer_mgr->CreateBufferTensor(

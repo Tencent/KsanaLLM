@@ -3,6 +3,8 @@
 ==============================================================================*/
 
 #include "models/base/attention_meta/dsa_shared_attention_meta.h"
+#include "configure/environment.h"
+#include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/deepseek_deepgemm_wrapper.h"
@@ -17,10 +19,11 @@ using ksana_llm::nvidia::kDeepGemmMaxQSeqLen;
 constexpr int kDeepGemmMaxQSeqLen = 2;
 #endif
 
-void DSASharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                  int layer_num_on_node, size_t max_table_block_num, size_t max_token_num,
-                                  size_t decode_token_num_threshold) {
-  if (!model_config.use_dsa) {
+void DSASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node,
+                                  size_t max_table_block_num, size_t max_token_num, size_t decode_token_num_threshold) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+
+  if (base_cfg->dsa == nullptr) {
     return;
   }
 

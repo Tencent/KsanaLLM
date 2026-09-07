@@ -11,7 +11,6 @@
 #include "layers/base_moe_layer.h"
 #include "layers/grouped_topk_layer.h"
 #include "models/base/base_weight.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 
@@ -26,7 +25,7 @@ class CutlassGroupWint4Afp8MoeLayer : public BaseMoeLayer {
 
   virtual size_t GetWorkspaceSize() override;
 
-  virtual Status Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) override;
+  virtual Status Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) override;
 
   // eplb_map/e_score_bias are nullptr when unused.
   virtual Status Forward(const Tensor* hidden_states, const Tensor* gating_output, const Tensor* w1, const Tensor* w2,

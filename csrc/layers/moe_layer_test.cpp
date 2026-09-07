@@ -2,11 +2,12 @@
 ==============================================================================*/
 #include "layers/layer_test_base.h"
 
+#include "layers/base_moe_layer.h"
 #include "layers/cutlass_group_wint4afp8_moe_layer.h"
 #include "layers/grouped_topk_layer.h"
 #include "layers/marlin_moe_layer.h"
 #include "layers/moe_layer.h"
-#include "models/common_moe/moe_config.h"
+#include "models/base/layer_creation_context.h"
 #include "utils/search_status.h"
 
 #ifdef ENABLE_CUDA
@@ -138,7 +139,8 @@ TEST_F(LayerTest, Fp8MoeLayerTest) {
   Fp8MoeLayer moe_layer = Fp8MoeLayer();
   moe_layer.Init(params, runtime_config, context_, kDeviceRank);
   moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(moe_layer.GetWorkspaceSize()));
-  moe_layer.Preprocess(model_config, runtime_config);
+  auto moe_layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  moe_layer.Preprocess(moe_layer_info, runtime_config);
   EXPECT_TRUE(moe_layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], nullptr, &outputs[0], nullptr).OK());
 
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -266,7 +268,8 @@ TEST_F(LayerTest, MarlinMoeLayerTest) {
   MarlinMoeLayer moe_layer = MarlinMoeLayer();
   moe_layer.Init(params, runtime_config, context_, kDeviceRank);
   moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(moe_layer.GetWorkspaceSize()));
-  moe_layer.Preprocess(model_config, runtime_config);
+  auto moe_pp_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  moe_layer.Preprocess(moe_pp_info, runtime_config);
   EXPECT_TRUE(moe_layer.Forward(&inputs[0], &inputs[1], &inputs[2], &inputs[3], nullptr, &outputs[0], nullptr).OK());
 
   StreamSynchronize(context_->device->GetPrimaryComputeStream());
@@ -295,10 +298,12 @@ TEST_F(LayerTest, MoeLayerTest) {
   using alpha_dtype = float;
   setenv("QUANT_PROFILE", "0", 1);
 
-  ModelConfig new_model_config = model_config;
   RuntimeConfig new_runtime_config = runtime_config;
-  new_model_config.weight_data_type = TYPE_BF16;
-  new_runtime_config.inter_data_type = new_model_config.weight_data_type;
+  new_runtime_config.inter_data_type = TYPE_BF16;
+  const auto saved_weight_data_type = model_config.weight_data_type;
+  model_config.weight_data_type = TYPE_BF16;
+  auto new_layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  model_config.weight_data_type = saved_weight_data_type;
 
   torch::manual_seed(42);
 
@@ -559,7 +564,7 @@ TEST_F(LayerTest, MoeLayerTest) {
     size_t workspace_size = cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize();
     KLLM_LOG_INFO << fmt::format("CutlassGroupWint4Afp8MoeLayer WorkSpaceSize: {}", workspace_size);
     cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(workspace_size));
-    cutlass_group_wint4afp8_moe_layer.Preprocess(new_model_config, new_runtime_config);
+    cutlass_group_wint4afp8_moe_layer.Preprocess(new_layer_info, new_runtime_config);
     // 构建输入 input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     std::vector<Tensor> inputs(4);
     inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
@@ -654,7 +659,7 @@ TEST_F(LayerTest, MoeLayerTest) {
     Tensor workspace_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT8, {workspace_size});
     std::shared_ptr<Tensor> workspace_buffer_ptr = std::make_shared<Tensor>(workspace_buffer);
     moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(workspace_size));
-    moe_layer.Preprocess(new_model_config, new_runtime_config);
+    moe_layer.Preprocess(new_layer_info, new_runtime_config);
     // 构建输入 input_tensors: 0.hidden states 1.routing_out 2.up_gate_experts 3.down_experts 4.bias
     std::vector<Tensor> inputs(4);
     inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
@@ -788,10 +793,12 @@ TEST_F(LayerTest, CutlassGroupWint4Afp8MoeLayerOnlyTest) {
   using alpha_dtype = float;
   setenv("QUANT_PROFILE", "3", 1);
 
-  ModelConfig new_model_config = model_config;
   RuntimeConfig new_runtime_config = runtime_config;
-  new_model_config.weight_data_type = TYPE_BF16;
-  new_runtime_config.inter_data_type = new_model_config.weight_data_type;
+  new_runtime_config.inter_data_type = TYPE_BF16;
+  const auto saved_weight_data_type = model_config.weight_data_type;
+  model_config.weight_data_type = TYPE_BF16;
+  auto new_layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  model_config.weight_data_type = saved_weight_data_type;
 
   torch::manual_seed(666);
 
@@ -1040,7 +1047,7 @@ TEST_F(LayerTest, CutlassGroupWint4Afp8MoeLayerOnlyTest) {
     size_t workspace_size = cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize();
     KLLM_LOG_INFO << fmt::format("CutlassGroupWint4Afp8MoeLayer WorkSpaceSize: {}", workspace_size);
     cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(workspace_size));
-    cutlass_group_wint4afp8_moe_layer.Preprocess(new_model_config, new_runtime_config);
+    cutlass_group_wint4afp8_moe_layer.Preprocess(new_layer_info, new_runtime_config);
 
     // 构建权重相关的输入（与 num_tokens 无关，只需要创建一次）
     std::vector<Tensor> scales(2);
@@ -1187,12 +1194,13 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
   std::shared_ptr<LayerWorkspaceManager> workspace_mgr = std::make_shared<LayerWorkspaceManager>(kDeviceRank);
   auto t1 = std::chrono::high_resolution_clock::now();
   Singleton<CutlassMoeSearchStatus>::GetInstance()->ClearCutlassMoeSchedule();
+  auto cutlass_pp_info = ConvertModelConfigToLayerCreateInfo(model_config);
   {
     CutlassGroupWint4Afp8MoeLayer cutlass_group_wint4afp8_moe_layer = CutlassGroupWint4Afp8MoeLayer();
     cutlass_group_wint4afp8_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
     cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(
         workspace_mgr->GetWorkspace(cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize()));
-    cutlass_group_wint4afp8_moe_layer.Preprocess(model_config, runtime_config);
+    cutlass_group_wint4afp8_moe_layer.Preprocess(cutlass_pp_info, runtime_config);
   }
 
   auto t2 = std::chrono::high_resolution_clock::now();
@@ -1206,7 +1214,7 @@ TEST_F(LayerTest, CutlassMoeSearchStatusTest) {
         cutlass_group_wint4afp8_moe_layer.Init(params, runtime_config, context_, kDeviceRank);
         cutlass_group_wint4afp8_moe_layer.SetWorkspaceBuffer(
             workspace_mgr->GetWorkspace(cutlass_group_wint4afp8_moe_layer.GetWorkspaceSize()));
-        cutlass_group_wint4afp8_moe_layer.Preprocess(model_config, runtime_config);
+        cutlass_group_wint4afp8_moe_layer.Preprocess(cutlass_pp_info, runtime_config);
       }
     };
     std::vector<std::thread> threads;
@@ -1316,13 +1324,15 @@ TEST_F(LayerTest, HpcPerTensorFp8MoeLayerTest) {
   }
   constexpr int kDeviceRank = 0;
 
-  ModelConfig new_model_config = model_config;
   RuntimeConfig new_runtime_config = runtime_config;
-  new_model_config.weight_data_type = TYPE_BF16;
   new_runtime_config.inter_data_type = TYPE_BF16;
   // What setting.moe_backend.moe_impl resolves to for a per-tensor FP8 MoE model on Hopper.
   new_runtime_config.moe_backend_config.moe_impl_choice = MoeBackendConfig::MoeImplChoice::AUTO;
   new_runtime_config.moe_backend_config.use_hpc_moe = true;
+  const auto saved_weight_data_type = model_config.weight_data_type;
+  model_config.weight_data_type = TYPE_BF16;
+  auto new_layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  model_config.weight_data_type = saved_weight_data_type;
 
   torch::manual_seed(1234);
 
@@ -1380,13 +1390,11 @@ TEST_F(LayerTest, HpcPerTensorFp8MoeLayerTest) {
   // outputs). It also fixes the down projection's static activation scale.
   const float x_input_scale = torch::max(torch::abs(hidden_states)).item<float>() / kFp8E4m3Max;
   torch::Tensor x_deq =
-      (hidden_states.to(torch::kFloat32) / x_input_scale).to(torch::kFloat8_e4m3fn).to(torch::kFloat32) *
-      x_input_scale;
+      (hidden_states.to(torch::kFloat32) / x_input_scale).to(torch::kFloat8_e4m3fn).to(torch::kFloat32) * x_input_scale;
   torch::Tensor gate_up = torch::matmul(x_deq, gate_up_deq.t()).to(torch::kBFloat16).to(torch::kFloat32);
   torch::Tensor act = torch::silu(gate_up.slice(1, 0, inter)) * gate_up.slice(1, inter, 2 * inter);
   const float act_input_scale = torch::max(torch::abs(act)).item<float>() / kFp8E4m3Max;
-  torch::Tensor act_deq =
-      (act / act_input_scale).to(torch::kFloat8_e4m3fn).to(torch::kFloat32) * act_input_scale;
+  torch::Tensor act_deq = (act / act_input_scale).to(torch::kFloat8_e4m3fn).to(torch::kFloat32) * act_input_scale;
   torch::Tensor expected = torch::matmul(act_deq, down_deq.t());
 
   // Scale tensors in the layout QuantWeight::BindFp8E4m3ScaleOfMoeWeight produces:
@@ -1405,7 +1413,7 @@ TEST_F(LayerTest, HpcPerTensorFp8MoeLayerTest) {
   MoeLayer moe_layer = MoeLayer();
   ASSERT_TRUE(moe_layer.Init(params, new_runtime_config, context_, kDeviceRank).OK());
   moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(moe_layer.GetWorkspaceSize()));
-  ASSERT_TRUE(moe_layer.Preprocess(new_model_config, new_runtime_config).OK());
+  ASSERT_TRUE(moe_layer.Preprocess(new_layer_info, new_runtime_config).OK());
 
   std::vector<Tensor> inputs(4);
   inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
@@ -1420,8 +1428,8 @@ TEST_F(LayerTest, HpcPerTensorFp8MoeLayerTest) {
                      down_weight.data_ptr());
 
   std::vector<Tensor> weight_scales(2);
-  weight_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)},
-                            gate_up_scale.data_ptr());
+  weight_scales[0] =
+      Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)}, gate_up_scale.data_ptr());
   weight_scales[1] =
       Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32, {static_cast<size_t>(num_experts)}, down_scale.data_ptr());
   std::vector<Tensor> input_scales(2);
@@ -1461,12 +1469,14 @@ TEST_F(LayerTest, HpcBlockwiseFp8MoeLayerTest) {
   constexpr int kDeviceRank = 0;
   constexpr int64_t kBlock = 128;
 
-  ModelConfig new_model_config = model_config;
   RuntimeConfig new_runtime_config = runtime_config;
-  new_model_config.weight_data_type = TYPE_BF16;
   new_runtime_config.inter_data_type = TYPE_BF16;
   new_runtime_config.moe_backend_config.moe_impl_choice = MoeBackendConfig::MoeImplChoice::AUTO;
   new_runtime_config.moe_backend_config.use_hpc_moe = true;
+  const auto saved_weight_data_type = model_config.weight_data_type;
+  model_config.weight_data_type = TYPE_BF16;
+  auto new_layer_info = ConvertModelConfigToLayerCreateInfo(model_config);
+  model_config.weight_data_type = saved_weight_data_type;
 
   torch::manual_seed(4321);
 
@@ -1479,8 +1489,8 @@ TEST_F(LayerTest, HpcBlockwiseFp8MoeLayerTest) {
   const int64_t inter = static_cast<int64_t>(expert_inter_size);
   const int64_t num_experts = static_cast<int64_t>(expert_num);
 
-  std::vector<std::any> params = MakeHpcMoeLayerParams(expert_num, expert_hidden_size, expert_inter_size, expert_topk,
-                                                       TYPE_BLOCK_FP8_E4M3);
+  std::vector<std::any> params =
+      MakeHpcMoeLayerParams(expert_num, expert_hidden_size, expert_inter_size, expert_topk, TYPE_BLOCK_FP8_E4M3);
 
   auto float_option = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, kDeviceRank);
   auto bf16_option = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, kDeviceRank);
@@ -1522,7 +1532,7 @@ TEST_F(LayerTest, HpcBlockwiseFp8MoeLayerTest) {
   MoeLayer moe_layer = MoeLayer();
   ASSERT_TRUE(moe_layer.Init(params, new_runtime_config, context_, kDeviceRank).OK());
   moe_layer.SetWorkspaceBuffer(workspace_mgr->GetWorkspace(moe_layer.GetWorkspaceSize()));
-  ASSERT_TRUE(moe_layer.Preprocess(new_model_config, new_runtime_config).OK());
+  ASSERT_TRUE(moe_layer.Preprocess(new_layer_info, new_runtime_config).OK());
 
   std::vector<Tensor> inputs(4);
   inputs[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BF16,
@@ -1537,14 +1547,14 @@ TEST_F(LayerTest, HpcBlockwiseFp8MoeLayerTest) {
                      down_weight.data_ptr());
 
   std::vector<Tensor> weight_scales(2);
-  weight_scales[0] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                            {static_cast<size_t>(num_experts), static_cast<size_t>(2 * inter / kBlock),
-                             static_cast<size_t>(hidden / kBlock)},
-                            gate_up_weight_scale.data_ptr());
-  weight_scales[1] = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
-                            {static_cast<size_t>(num_experts), static_cast<size_t>(hidden / kBlock),
-                             static_cast<size_t>(inter / kBlock)},
-                            down_weight_scale.data_ptr());
+  weight_scales[0] = Tensor(
+      MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+      {static_cast<size_t>(num_experts), static_cast<size_t>(2 * inter / kBlock), static_cast<size_t>(hidden / kBlock)},
+      gate_up_weight_scale.data_ptr());
+  weight_scales[1] = Tensor(
+      MemoryLocation::LOCATION_DEVICE, TYPE_FP32,
+      {static_cast<size_t>(num_experts), static_cast<size_t>(hidden / kBlock), static_cast<size_t>(inter / kBlock)},
+      down_weight_scale.data_ptr());
   inputs[2].weight_scales = &weight_scales[0];
   inputs[3].weight_scales = &weight_scales[1];
 

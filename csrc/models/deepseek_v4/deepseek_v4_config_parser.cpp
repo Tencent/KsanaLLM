@@ -4,6 +4,7 @@
 
 #include "models/deepseek_v4/deepseek_v4_config_parser.h"
 
+#include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
 #include "utils/singleton.h"
@@ -33,11 +34,11 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
 
   deepseek_v4_config->weight_data_type = GetModelDataType(config_json);
 
-  // 1. Parse common config (aligned with PrepareCommonModelAttributes, defaults from huggingface_config.json)
+  // 1. Parse common config (defaults from huggingface_config.json)
   deepseek_v4_config->type = config_json.value("model_type", "deepseek_v4");
   deepseek_v4_config->head_num = config_json.value("num_attention_heads", 64);
   deepseek_v4_config->num_key_value_heads = config_json.value("num_key_value_heads", 1);
-  // deepseek_v4_config->inter_size = config_json.value("intermediate_size", 11008);
+  deepseek_v4_config->inter_size = config_json.value("intermediate_size", 11008);
   deepseek_v4_config->vocab_size = config_json.value("vocab_size", 129280);
   deepseek_v4_config->num_layer = config_json.value("num_hidden_layers", 43);
   deepseek_v4_config->num_nextn_predict_layers =
@@ -55,12 +56,12 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
         std::vector<uint32_t>{static_cast<unsigned int>(config_json.value("eos_token_id", 1))};
   }
 
-  // // Handle pad_token_id which can be null
-  // if (config_json.contains("pad_token_id") && config_json.at("pad_token_id").is_null()) {
-  //   deepseek_v4_config->pad_id = 0;
-  // } else {
-  //   deepseek_v4_config->pad_id = config_json.value("pad_token_id", 0);
-  // }
+  // Handle pad_token_id which can be null
+  if (config_json.contains("pad_token_id") && config_json.at("pad_token_id").is_null()) {
+    deepseek_v4_config->pad_id = 0;
+  } else {
+    deepseek_v4_config->pad_id = config_json.value("pad_token_id", 0);
+  }
 
   deepseek_v4_config->max_position_embeddings = config_json.value("max_position_embeddings", 1048576);
   if (!config_json.contains("tie_word_embeddings")) {
@@ -69,39 +70,23 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   deepseek_v4_config->tie_word_embeddings = config_json.value("tie_word_embeddings", false);
   deepseek_v4_config->is_visual = config_json.contains("visual");
 
-  // size_per_head and rotary_embedding from head_dim (aligned with PrepareCommonModelAttributes)
+  // size_per_head and rotary_embedding from head_dim
   deepseek_v4_config->size_per_head = config_json.value("head_dim", 512);
   deepseek_v4_config->rotary_embedding = deepseek_v4_config->dsv4_attn_config.qk_rope_head_dim;
 
-  // Parse rope_scaling config (yarn for deepseek_v4)
-  if (config_json.contains("rope_scaling")) {
-    auto rope_scaling = config_json["rope_scaling"];
-    deepseek_v4_config->rope_scaling_factor_config.type = rope_scaling.value("type", "yarn");
-    deepseek_v4_config->rope_scaling_factor_config.factor = rope_scaling.value("factor", 16.0f);
-    deepseek_v4_config->rope_scaling_factor_config.original_max_position_embeddings =
-        rope_scaling.value("original_max_position_embeddings", 65536);
-    deepseek_v4_config->rope_scaling_factor_config.beta_fast = rope_scaling.value("beta_fast", 32.0f);
-    deepseek_v4_config->rope_scaling_factor_config.beta_slow = rope_scaling.value("beta_slow", 1.0f);
-    // deepseek_v4_config->rope_scaling_factor_config.mscale = rope_scaling.value("mscale", 1.0f);
-    // deepseek_v4_config->rope_scaling_factor_config.mscale_all_dim = rope_scaling.value("mscale_all_dim", 1.0f);
-    KLLM_LOG_INFO << fmt::format(
-        "Using rope_scaling, type: {}, factor: {}, original_max_position_embeddings: {}, beta_fast: {}, beta_slow: {}",
-        deepseek_v4_config->rope_scaling_factor_config.type, deepseek_v4_config->rope_scaling_factor_config.factor,
-        deepseek_v4_config->rope_scaling_factor_config.original_max_position_embeddings,
-        deepseek_v4_config->rope_scaling_factor_config.beta_fast,
-        deepseek_v4_config->rope_scaling_factor_config.beta_slow);
-  }
+  // rope_scaling is parsed by the generic ParseRopeScaling step (after this parser),
+  // which also sets use_deepseek_rope/use_deepseek_v4_rope based on mla/dsv4_attn.
 
-  // Parse deepseek_v4 specific common fields (aligned with PrepareDeepSeekV4Attributes)
+  // Parse deepseek_v4 specific common fields
   deepseek_v4_config->activation_function = config_json.value("hidden_act", "silu");
   deepseek_v4_config->num_hash_layers = config_json.value("num_hash_layers", 3);
   deepseek_v4_config->swiglu_limit = config_json.value("swiglu_limit", 10.0f);
 
-  // 2. Parse moe config (aligned with PrepareDeepSeekV3Attributes, defaults from huggingface_config.json)
+  // 2. Parse moe config (defaults from huggingface_config.json)
   deepseek_v4_config->moe_config.num_experts = config_json.value("n_routed_experts", 256);
   if (deepseek_v4_config->moe_config.num_experts > 1) {
+    deepseek_v4_config->moe = &deepseek_v4_config->moe_config;
     deepseek_v4_config->moe_config.use_vllm_moe = true;
-    deepseek_v4_config->is_moe = true;
     deepseek_v4_config->moe_config.moe_inter_size = config_json.value("moe_intermediate_size", 2048);
     deepseek_v4_config->moe_config.experts_topk = config_json.value("num_experts_per_tok", 6);
     deepseek_v4_config->moe_config.first_k_dense_replace = config_json.value("first_k_dense_replace", 0);
@@ -128,17 +113,31 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
       deepseek_v4_config->moe_config.experts_topk, deepseek_v4_config->moe_config.moe_inter_size,
       deepseek_v4_config->moe_config.use_e_score_correction_bias, deepseek_v4_config->swiglu_limit);
 
-  // 3. Parse deepseek sparse mla (dsa) config (aligned with PrepareDeepSeekV3Attributes)
-  deepseek_v4_config->use_dsa = true;
+  // 3. Parse mla config (defaults from huggingface_config.json)
+  deepseek_v4_config->mla = &deepseek_v4_config->mla_config;
+  if (config_json.contains("q_lora_rank") && config_json["q_lora_rank"].is_number()) {
+    deepseek_v4_config->mla_config.q_lora_rank = config_json.value("q_lora_rank", 1536);
+  } else {
+    deepseek_v4_config->mla_config.q_lora_rank = 0;
+  }
+  deepseek_v4_config->mla_config.kv_lora_rank = config_json.value("kv_lora_rank", 512);
+  deepseek_v4_config->mla_config.qk_nope_head_dim = config_json.value("qk_nope_head_dim", 128);
+  deepseek_v4_config->mla_config.qk_rope_head_dim = config_json.value("qk_rope_head_dim", 64);
+  deepseek_v4_config->mla_config.v_head_dim = config_json.value("v_head_dim", 128);
+
+  // 4. Parse deepseek sparse mla (dsa) config
+  deepseek_v4_config->dsa = &deepseek_v4_config->dsa_config;
   deepseek_v4_config->dsa_config.index_head_dim = config_json.value("index_head_dim", 128);
   deepseek_v4_config->dsa_config.index_n_heads = config_json.value("index_n_heads", 64);
   deepseek_v4_config->dsa_config.index_topk = config_json.value("index_topk", 512);
+  deepseek_v4_config->dsa_config.indexer_rope_interleave =
+      config_json.value("indexer_rope_interleave", true);  // dsv4 uses interleaved rope for indexer
   KLLM_LOG_INFO << fmt::format("Using dsa model, index_head_dim: {}, index_n_heads: {}, index_topk: {}",
                                deepseek_v4_config->dsa_config.index_head_dim,
                                deepseek_v4_config->dsa_config.index_n_heads, deepseek_v4_config->dsa_config.index_topk);
 
-  // 5. Parse dsv4 attn config (aligned with PrepareDeepSeekV4Attributes)
-  deepseek_v4_config->use_dsv4_attn = true;
+  // 5. Parse dsv4 attn config
+  deepseek_v4_config->dsv4_attn = &deepseek_v4_config->dsv4_attn_config;
   deepseek_v4_config->dsv4_attn_config.o_groups = config_json.value("o_groups", 8);
   deepseek_v4_config->dsv4_attn_config.o_lora_rank = config_json.value("o_lora_rank", 1024);
   deepseek_v4_config->dsv4_attn_config.q_lora_rank = config_json.value("q_lora_rank", 1024);
@@ -154,8 +153,8 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
       deepseek_v4_config->dsv4_attn_config.q_lora_rank, deepseek_v4_config->dsv4_attn_config.qk_rope_head_dim,
       deepseek_v4_config->dsv4_attn_config.sliding_window, deepseek_v4_config->dsv4_attn_config.compress_rope_theta);
 
-  // 5. Parse mhc config (aligned with PrepareDeepSeekV4Attributes)
-  deepseek_v4_config->use_mhc = true;
+  // 5. Parse mhc config
+  deepseek_v4_config->mhc = &deepseek_v4_config->mhc_config;
   deepseek_v4_config->mhc_config.hc_mult = config_json.value("hc_mult", 4);
   deepseek_v4_config->mhc_config.hc_sinkhorn_iters = config_json.value("hc_sinkhorn_iters", 20);
   deepseek_v4_config->mhc_config.hc_eps = config_json.value("hc_eps", 1e-6);
@@ -168,22 +167,21 @@ Status DeepSeekV4ConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   deepseek_v4_config->dspark_config.dspark_noise_token_id = config_json.value("dspark_noise_token_id", 0u);
   if (config_json.contains("dspark_target_layer_ids")) {
     auto vec = config_json["dspark_target_layer_ids"].get<std::vector<uint32_t>>();
-    deepseek_v4_config->dspark_config.dspark_target_layer_ids =
-        std::unordered_set<uint32_t>(vec.begin(), vec.end());
+    deepseek_v4_config->dspark_config.dspark_target_layer_ids = std::unordered_set<uint32_t>(vec.begin(), vec.end());
   }
   deepseek_v4_config->dspark_config.dspark_markov_rank = config_json.value("dspark_markov_rank", 256u);
   if (deepseek_v4_config->dspark_config.dspark_block_size > 0) {
+    deepseek_v4_config->dspark = &deepseek_v4_config->dspark_config;
     KLLM_CHECK_WITH_INFO(!deepseek_v4_config->dspark_config.dspark_target_layer_ids.empty(),
                          "DSpark needs target layers");
   } else {
     deepseek_v4_config->dspark_config.dspark_target_layer_ids.clear();
   }
-  KLLM_LOG_INFO << fmt::format(
-      "DSpark config: block_size: {}, noise_token_id: {}, markov_rank: {}, target_layers: {}",
-      deepseek_v4_config->dspark_config.dspark_block_size,
-      deepseek_v4_config->dspark_config.dspark_noise_token_id,
-      deepseek_v4_config->dspark_config.dspark_markov_rank,
-      deepseek_v4_config->dspark_config.dspark_target_layer_ids.size());
+  KLLM_LOG_INFO << fmt::format("DSpark config: block_size: {}, noise_token_id: {}, markov_rank: {}, target_layers: {}",
+                               deepseek_v4_config->dspark_config.dspark_block_size,
+                               deepseek_v4_config->dspark_config.dspark_noise_token_id,
+                               deepseek_v4_config->dspark_config.dspark_markov_rank,
+                               deepseek_v4_config->dspark_config.dspark_target_layer_ids.size());
 
   // 7. Parse quantization config
   ParseQuantConfig(config_json, deepseek_v4_config, env->GetYamlWeightQuantMethod(), env->GetYamlGptqBackend());
@@ -202,28 +200,28 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
   nlohmann::json quantization_config;
   if (config_json.contains("quantization_config")) {
     // config.json 中有 quantization_config 字段（默认情况）
-    deepseek_v4_config->is_quant = true;
+    deepseek_v4_config->quant = &deepseek_v4_config->quant_config;
     quantization_config = config_json["quantization_config"];
   } else if (!quantize_config.empty()) {
     // config.json 中没有 quantization_config 字段，但有额外文件 quantize_config.json
     KLLM_LOG_INFO << "No quantization_config in config.json, but find quantize_config.json";
-    deepseek_v4_config->is_quant = true;
+    deepseek_v4_config->quant = &deepseek_v4_config->quant_config;
     quantization_config = quantize_config;
   } else if (!hf_quant_config.empty()) {
     // config.json 中没有 quantization_config 字段，没有文件 quantize_config.json，但有 hf_quant_config.json
     KLLM_LOG_INFO << "No quantization_config in config.json, no quantize_config.json, but find hf_quant_config.json";
-    deepseek_v4_config->is_quant = true;
+    deepseek_v4_config->quant = &deepseek_v4_config->quant_config;
     quantization_config = ParseAndConvertQuantConfig(hf_quant_config);
   }
 
-  if (deepseek_v4_config->is_quant) {
+  if (deepseek_v4_config->quant != nullptr) {
     std::string quant_method = quantization_config.at("quant_method");
     if (quant_method == "gptq" || quant_method == "rtn") {
-      ParseGPTQQuantConfig(quantization_config, deepseek_v4_config->is_moe, deepseek_v4_config->quant_config);
+      ParseGPTQQuantConfig(quantization_config, deepseek_v4_config->moe != nullptr, deepseek_v4_config->quant_config);
     } else if (quant_method == "fp8") {
-      ParseFP8QuantConfig(quantization_config, deepseek_v4_config->is_moe, deepseek_v4_config->quant_config);
+      ParseFP8QuantConfig(quantization_config, deepseek_v4_config->moe != nullptr, deepseek_v4_config->quant_config);
     } else if (quant_method == "compressed-tensors") {
-      ParseCompressedTensorsQuantConfig(quantization_config, deepseek_v4_config->is_moe,
+      ParseCompressedTensorsQuantConfig(quantization_config, deepseek_v4_config->moe != nullptr,
                                         deepseek_v4_config->quant_config, deepseek_v4_config->sub_quant_configs);
       deepseek_v4_config->is_compressed_tensors = true;
     } else if (quant_method == "mixed") {
@@ -232,9 +230,11 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
         QuantConfig quant_config;
         quant_method = quantization_config["configs"][it.key()]["method"];
         if (quant_method == "gptq" || quant_method == "rtn") {
-          ParseGPTQQuantConfig(quantization_config["configs"][it.key()], deepseek_v4_config->is_moe, quant_config);
+          ParseGPTQQuantConfig(quantization_config["configs"][it.key()], deepseek_v4_config->moe != nullptr,
+                               quant_config);
         } else if (quant_method == "fp8") {
-          ParseFP8QuantConfig(quantization_config["configs"][it.key()], deepseek_v4_config->is_moe, quant_config);
+          ParseFP8QuantConfig(quantization_config["configs"][it.key()], deepseek_v4_config->moe != nullptr,
+                              quant_config);
         } else {
           KLLM_THROW(fmt::format("Not support quant_method {}.", quant_method));
         }
@@ -257,13 +257,13 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
       KLLM_THROW(fmt::format("Not support quant method: {}", quant_method));
     }
   } else if (yaml_weight_quant_method != "auto" && !yaml_gptq_backend.empty()) {
-    if (deepseek_v4_config->is_moe) {
+    if (deepseek_v4_config->moe != nullptr) {
       KLLM_THROW(fmt::format("Not support quant_method {} for moe model.", yaml_weight_quant_method));
     }
     if (yaml_weight_quant_method == "fp8_e4m3") {
       // when quantization_config in config.json is null,
       // quant method is decided by quantization_config in yaml.
-      deepseek_v4_config->is_quant = true;
+      deepseek_v4_config->quant = &deepseek_v4_config->quant_config;
       deepseek_v4_config->quant_config.method = QUANT_FP8_E4M3;
       deepseek_v4_config->quant_config.is_checkpoint_fp8_serialized = false;
       deepseek_v4_config->quant_config.is_activation_scheme_static = false;
@@ -279,7 +279,7 @@ Status DeepSeekV4ConfigParser::ParseQuantConfig(const nlohmann::json &config_jso
   deepseek_v4_config->quant_config.expert_dtype = config_json.value("expert_dtype", "none");
 
   // Deepseek only support machete backend
-  if (deepseek_v4_config->is_quant && deepseek_v4_config->ContainGptqWeights()) {
+  if (deepseek_v4_config->quant != nullptr && deepseek_v4_config->ContainGptqWeights()) {
     deepseek_v4_config->quant_config.backend = MACHETE_LINEAR_BACKEND;
   } else {
     KLLM_LOG_INFO << "Not using any Quant Backend";

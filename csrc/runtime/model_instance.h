@@ -17,7 +17,6 @@
 #include "runtime/infer_stage.h"
 #include "runtime/profile_metrics.h"
 #include "runtime/threadpool.h"
-#include "runtime/weight_instance_inferface.h"
 #include "utils/search_path.h"
 #include "utils/singleton.h"
 #include "utils/tensor.h"
@@ -26,12 +25,9 @@ namespace ksana_llm {
 
 class ModelInstance {
  public:
-  ModelInstance(const ModelConfig& model_config, const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
-                std::shared_ptr<WeightInstanceInterface>& weight_instance)
-      : model_config_(model_config),
-        runtime_config_(runtime_config),
-        context_(context),
-        weight_instance_(weight_instance) {
+  ModelInstance(const RuntimeConfig& runtime_config, std::shared_ptr<Context> context,
+                std::shared_ptr<BaseModelConfig> base_cfg)
+      : runtime_config_(runtime_config), context_(context), base_cfg_(base_cfg) {
     loader_models_threadpool_ = std::make_shared<ThreadPool>(context->global->GetTensorParallelSize());
     loader_models_threadpool_->Start();
   }
@@ -40,6 +36,9 @@ class ModelInstance {
 
   // Load model with specified model config.
   void Load();
+
+  // Set model weight (called after LoadWeights completes).
+  void SetModelWeight(std::shared_ptr<BaseWeight> weight) { weight_ = weight; }
 
   // Set the cache layout for specific model instance.
   void SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
@@ -73,12 +72,12 @@ class ModelInstance {
   void SetForwardProfileMetrics(ProfileMetrics* pm, ForwardPerfMetrics* current);
 
   // Get  the data type.
-  DataType GetWeightDataType() { return model_config_.weight_data_type; }
+  DataType GetWeightDataType() { return base_cfg_->weight_data_type; }
 
   // Get the base ptr of model's logits buf.
   float* GetLogitsPtr();
 
-  const ModelConfig& GetModelConfig() { return model_config_; }
+  std::shared_ptr<BaseModelConfig> GetBaseModelConfig() const { return base_cfg_; }
 
   size_t GetMaxTokenNum() { return runtime_config_.max_seq_len; }
 
@@ -87,7 +86,7 @@ class ModelInstance {
       Singleton<Environment>::GetInstance()->GetPipelineConfig(pipeline_config_);
     }
     uint32_t layer_num = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
-    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(base_cfg_->num_layer)) {
       layer_num += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
     }
     return layer_num;
@@ -95,22 +94,21 @@ class ModelInstance {
 
   void Reset() {
     KLLM_LOG_INFO << "ModelInstance::Reset clear models and weights.";
-    weight_instance_ = nullptr;
+    weight_ = nullptr;
   }
 
   // Get the base model instance
   std::shared_ptr<BaseModel> GetBaseModel() { return model_instance_; }
 
  private:
-  // The model config.
-  ModelConfig model_config_;
+  std::shared_ptr<BaseModelConfig> base_cfg_;
   RuntimeConfig runtime_config_;
 
   PipelineConfig pipeline_config_;
 
   // The global context.
   std::shared_ptr<Context> context_ = nullptr;
-  std::shared_ptr<WeightInstanceInterface> weight_instance_;
+  std::shared_ptr<BaseWeight> weight_;
 
   // The base modes
   std::shared_ptr<BaseModel> model_instance_;

@@ -14,19 +14,20 @@
 #include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
-#include "models/chatglm/chatglm_config.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
+#include "models/chatglm/chatglm_config_parser.h"
 #include "models/chatglm/chatglm_model.h"
+#include "models/chatglm/chatglm_model_config.h"
 #include "nlohmann/json.hpp"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
 
 using namespace ksana_llm;
 
@@ -63,8 +64,8 @@ class ChatglmTest : public testing::Test {
 
     env_->ParseConfig(config_path, model_path);
     env_->UpdateModelConfig();
-    env_->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env_, model_config);
+    model_config = env_->GetBaseModelConfig();
+    InitPipelineConfigForTest(env_, *model_config);
 
     BatchSchedulerConfig batch_scheduler_config;
     env_->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -73,7 +74,7 @@ class ChatglmTest : public testing::Test {
     batch_scheduler_config.max_token_len = 128;
     env_->SetBatchSchedulerConfig(batch_scheduler_config);
 
-    env_->SetModelConfig(model_config);
+    env_->SetBaseModelConfig(model_config);
     env_->UpdateModelConfig();
 
     block_cache_layout_ = GetTestModelCacheLayout(env_);
@@ -111,8 +112,8 @@ class ChatglmTest : public testing::Test {
     cache_manager = std::make_shared<DefaultPrefixCacheManager>(cache_manager_config, engine_block_group);
 
     hidden_unit = new HiddenUnitDeviceBuffer();
-    hidden_unit->tensor = Tensor(MemoryLocation::LOCATION_DEVICE, model_config.weight_data_type,
-                                 {runtime_config.max_step_token_num, static_cast<size_t>(model_config.hidden_units)});
+    hidden_unit->tensor = Tensor(MemoryLocation::LOCATION_DEVICE, model_config->weight_data_type,
+                                 {runtime_config.max_step_token_num, static_cast<size_t>(model_config->hidden_units)});
   }
 
   void TearDown() override {
@@ -121,7 +122,7 @@ class ChatglmTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -136,6 +137,17 @@ class ChatglmTest : public testing::Test {
   CacheManagerConfig cache_manager_config;
   std::shared_ptr<CacheManagerInterface> cache_manager = nullptr;
   std::shared_ptr<Environment> env_;
+
+  // Helper: parse a ChatGLM config.json into a ChatglmModelConfig.
+  std::shared_ptr<ChatglmModelConfig> ParseChatglmConfig(const nlohmann::json& config_json) {
+    ChatglmConfigParser parser;
+    ParallelismBasicConfig parallel_basic_config;
+    parallel_basic_config.tensor_parallel_size = 1;
+    std::shared_ptr<BaseModelConfig> base_config;
+    Status status = parser.ParseModelConfig(config_json, parallel_basic_config, "", base_config);
+    EXPECT_TRUE(status.OK());
+    return std::dynamic_pointer_cast<ChatglmModelConfig>(base_config);
+  }
 
   // Helper: build a ForwardRequest with the given input tokens
   std::unique_ptr<ForwardRequest> BuildForwardRequest(const std::vector<int>& input_ids,
@@ -158,7 +170,7 @@ class ChatglmTest : public testing::Test {
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
 
     forward.atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward.kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -176,13 +188,10 @@ class ChatglmTest : public testing::Test {
     }
 
     // Load real weights from disk
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
+    auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
 
-    std::shared_ptr<ChatglmModel> model = std::make_shared<ChatglmModel>(model_config, runtime_config, device_id,
-                                                                         context, model_weight, block_cache_layout_);
+    std::shared_ptr<ChatglmModel> model =
+        std::make_shared<ChatglmModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
     // ---- ContextDecode forward ----
     std::vector<int> input_ids = {233, 1203};
@@ -252,9 +261,9 @@ class ChatglmTest : public testing::Test {
     ASSERT_EQ(generated_tokens0.size(), 1u);
     ASSERT_EQ(generated_tokens1.size(), 1u);
     EXPECT_GE(generated_tokens0[0], 0);
-    EXPECT_LT(generated_tokens0[0], static_cast<int>(model_config.vocab_size));
+    EXPECT_LT(generated_tokens0[0], static_cast<int>(model_config->vocab_size));
     EXPECT_GE(generated_tokens1[0], 0);
-    EXPECT_LT(generated_tokens1[0], static_cast<int>(model_config.vocab_size));
+    EXPECT_LT(generated_tokens1[0], static_cast<int>(model_config->vocab_size));
 
     // ---- Sampling step 2: auto-regressive decode ----
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
@@ -275,9 +284,9 @@ class ChatglmTest : public testing::Test {
     ASSERT_EQ(generated_tokens0.size(), 1u);
     ASSERT_EQ(generated_tokens1.size(), 1u);
     EXPECT_GE(generated_tokens0[0], 0);
-    EXPECT_LT(generated_tokens0[0], static_cast<int>(model_config.vocab_size));
+    EXPECT_LT(generated_tokens0[0], static_cast<int>(model_config->vocab_size));
     EXPECT_GE(generated_tokens1[0], 0);
-    EXPECT_LT(generated_tokens1[0], static_cast<int>(model_config.vocab_size));
+    EXPECT_LT(generated_tokens1[0], static_cast<int>(model_config->vocab_size));
 
     // ---- Performance benchmark: ContextDecode ----
     Event start, stop;
@@ -362,32 +371,31 @@ TEST_F(ChatglmTest, ConfigParseGlm4Test) {
                                 {"tie_word_embeddings", false},
                                 {"add_qkv_bias", true}};
 
-  ModelConfig mc;
-  PrepareChatglmAttributes(config_json, mc);
+  auto mc = ParseChatglmConfig(config_json);
 
-  EXPECT_EQ(mc.head_num, 32u);
-  EXPECT_EQ(mc.num_key_value_heads, 2u);  // multi_query_group_num
-  EXPECT_EQ(mc.inter_size, 13696u);       // ffn_hidden_size
-  EXPECT_EQ(mc.hidden_units, 4096u);
-  EXPECT_EQ(mc.vocab_size, 151552u);  // padded_vocab_size
-  EXPECT_EQ(mc.num_layer, 40u);
-  EXPECT_FLOAT_EQ(mc.layernorm_eps, 1.5625e-07);
-  EXPECT_FLOAT_EQ(mc.rope_theta, 500.0f * 10000.0f);  // rope_ratio * 10000
-  EXPECT_EQ(mc.start_id, 1);
-  EXPECT_EQ(mc.pad_id, 151329);
-  EXPECT_EQ(mc.max_position_embeddings, 131072u);
-  EXPECT_FALSE(mc.tie_word_embeddings);
-  EXPECT_FALSE(mc.is_visual);
+  EXPECT_EQ(mc->head_num, 32u);
+  EXPECT_EQ(mc->num_key_value_heads, 2u);  // multi_query_group_num
+  EXPECT_EQ(mc->inter_size, 13696u);       // ffn_hidden_size
+  EXPECT_EQ(mc->hidden_units, 4096u);
+  EXPECT_EQ(mc->vocab_size, 151552u);  // padded_vocab_size
+  EXPECT_EQ(mc->num_layer, 40u);
+  EXPECT_FLOAT_EQ(mc->layernorm_eps, 1.5625e-07);
+  EXPECT_FLOAT_EQ(mc->rope_theta, 500.0f * 10000.0f);  // rope_ratio * 10000
+  EXPECT_EQ(mc->start_id, 1);
+  EXPECT_EQ(mc->pad_id, 151329);
+  EXPECT_EQ(mc->max_position_embeddings, 131072u);
+  EXPECT_FALSE(mc->tie_word_embeddings);
+  EXPECT_FALSE(mc->is_visual);
 
   // Derived fields
-  EXPECT_EQ(mc.size_per_head, 128u);    // 4096 / 32
-  EXPECT_EQ(mc.rotary_embedding, 64u);  // 128 / 2
+  EXPECT_EQ(mc->size_per_head, 128u);    // 4096 / 32
+  EXPECT_EQ(mc->rotary_embedding, 64u);  // 128 / 2
 
   // EOS token array
-  ASSERT_EQ(mc.end_ids.size(), 3u);
-  EXPECT_EQ(mc.end_ids[0], 151329u);
-  EXPECT_EQ(mc.end_ids[1], 151336u);
-  EXPECT_EQ(mc.end_ids[2], 151338u);
+  ASSERT_EQ(mc->end_ids.size(), 3u);
+  EXPECT_EQ(mc->end_ids[0], 151329u);
+  EXPECT_EQ(mc->end_ids[1], 151336u);
+  EXPECT_EQ(mc->end_ids[2], 151338u);
 #endif
 }
 
@@ -401,18 +409,17 @@ TEST_F(ChatglmTest, ConfigParseChatglm2StyleTest) {
                                 {"hidden_size", 4096},       {"vocab_size", 65024},        {"num_layers", 28},
                                 {"layernorm_epsilon", 1e-5}, {"eos_token_id", 2},          {"seq_length", 32768}};
 
-  ModelConfig mc;
-  PrepareChatglmAttributes(config_json, mc);
+  auto mc = ParseChatglmConfig(config_json);
 
   // vocab_size should be 65024 (no padded_vocab_size override)
-  EXPECT_EQ(mc.vocab_size, 65024u);
-  EXPECT_EQ(mc.num_layer, 28u);
+  EXPECT_EQ(mc->vocab_size, 65024u);
+  EXPECT_EQ(mc->num_layer, 28u);
   // Single eos token
-  ASSERT_EQ(mc.end_ids.size(), 1u);
-  EXPECT_EQ(mc.end_ids[0], 2u);
+  ASSERT_EQ(mc->end_ids.size(), 1u);
+  EXPECT_EQ(mc->end_ids[0], 2u);
   // rope_theta: default rope_ratio=1.0 * 10000
-  EXPECT_FLOAT_EQ(mc.rope_theta, 10000.0f);
-  EXPECT_EQ(mc.max_position_embeddings, 32768u);
+  EXPECT_FLOAT_EQ(mc->rope_theta, 10000.0f);
+  EXPECT_EQ(mc->max_position_embeddings, 32768u);
 #endif
 }
 
@@ -425,28 +432,27 @@ TEST_F(ChatglmTest, ConfigParseDefaultsTest) {
   // Minimal config: only required fields
   nlohmann::json config_json = {{"num_attention_heads", 16}, {"ffn_hidden_size", 8192}, {"hidden_size", 2048}};
 
-  ModelConfig mc;
-  PrepareChatglmAttributes(config_json, mc);
+  auto mc = ParseChatglmConfig(config_json);
 
   // Default values when fields are missing
-  EXPECT_EQ(mc.num_key_value_heads, 16u);         // defaults to head_num when multi_query_group_num absent
-  EXPECT_EQ(mc.vocab_size, 65024u);               // default vocab_size
-  EXPECT_EQ(mc.num_layer, 28u);                   // default num_layers
-  EXPECT_FLOAT_EQ(mc.layernorm_eps, 1e-5);        // default layernorm_epsilon
-  EXPECT_FLOAT_EQ(mc.rope_theta, 10000.0f);       // default rope_ratio=1.0 * 10000
-  EXPECT_EQ(mc.start_id, 1);                      // default bos_token_id
-  EXPECT_EQ(mc.pad_id, 0);                        // default pad_token_id
-  EXPECT_EQ(mc.max_position_embeddings, 32768u);  // default seq_length
-  EXPECT_FALSE(mc.tie_word_embeddings);           // default
-  EXPECT_FALSE(mc.is_visual);                     // no "visual" key
+  EXPECT_EQ(mc->num_key_value_heads, 16u);         // defaults to head_num when multi_query_group_num absent
+  EXPECT_EQ(mc->vocab_size, 65024u);               // default vocab_size
+  EXPECT_EQ(mc->num_layer, 28u);                   // default num_layers
+  EXPECT_FLOAT_EQ(mc->layernorm_eps, 1e-5);        // default layernorm_epsilon
+  EXPECT_FLOAT_EQ(mc->rope_theta, 10000.0f);       // default rope_ratio=1.0 * 10000
+  EXPECT_EQ(mc->start_id, 1);                      // default bos_token_id
+  EXPECT_EQ(mc->pad_id, 0);                        // default pad_token_id
+  EXPECT_EQ(mc->max_position_embeddings, 32768u);  // default seq_length
+  EXPECT_FALSE(mc->tie_word_embeddings);           // default
+  EXPECT_FALSE(mc->is_visual);                     // no "visual" key
 
   // Default eos when eos_token_id is absent
-  ASSERT_EQ(mc.end_ids.size(), 1u);
-  EXPECT_EQ(mc.end_ids[0], 2u);
+  ASSERT_EQ(mc->end_ids.size(), 1u);
+  EXPECT_EQ(mc->end_ids[0], 2u);
 
   // Derived dimensions: 2048 / 16 = 128, 128 / 2 = 64
-  EXPECT_EQ(mc.size_per_head, 128u);
-  EXPECT_EQ(mc.rotary_embedding, 64u);
+  EXPECT_EQ(mc->size_per_head, 128u);
+  EXPECT_EQ(mc->rotary_embedding, 64u);
 #endif
 }
 
@@ -462,25 +468,25 @@ TEST_F(ChatglmTest, ModelConfigFromEnvironmentTest) {
   }
 
   // Verify model_config was correctly parsed from config.json via Environment
-  EXPECT_EQ(model_config.head_num, 32u);
-  EXPECT_EQ(model_config.num_key_value_heads, 2u);
-  EXPECT_EQ(model_config.inter_size, 13696u);
-  EXPECT_EQ(model_config.hidden_units, 4096u);
-  EXPECT_EQ(model_config.vocab_size, 151552u);
-  EXPECT_EQ(model_config.num_layer, 40u);
-  EXPECT_EQ(model_config.size_per_head, 128u);
-  EXPECT_EQ(model_config.rotary_embedding, 64u);
-  EXPECT_EQ(model_config.max_position_embeddings, 131072u);
-  EXPECT_FALSE(model_config.tie_word_embeddings);
+  EXPECT_EQ(model_config->head_num, 32u);
+  EXPECT_EQ(model_config->num_key_value_heads, 2u);
+  EXPECT_EQ(model_config->inter_size, 13696u);
+  EXPECT_EQ(model_config->hidden_units, 4096u);
+  EXPECT_EQ(model_config->vocab_size, 151552u);
+  EXPECT_EQ(model_config->num_layer, 40u);
+  EXPECT_EQ(model_config->size_per_head, 128u);
+  EXPECT_EQ(model_config->rotary_embedding, 64u);
+  EXPECT_EQ(model_config->max_position_embeddings, 131072u);
+  EXPECT_FALSE(model_config->tie_word_embeddings);
 
   // EOS token IDs array (GLM-4 specific)
-  ASSERT_EQ(model_config.end_ids.size(), 3u);
-  EXPECT_EQ(model_config.end_ids[0], 151329u);
-  EXPECT_EQ(model_config.end_ids[1], 151336u);
-  EXPECT_EQ(model_config.end_ids[2], 151338u);
+  ASSERT_EQ(model_config->end_ids.size(), 3u);
+  EXPECT_EQ(model_config->end_ids[0], 151329u);
+  EXPECT_EQ(model_config->end_ids[1], 151336u);
+  EXPECT_EQ(model_config->end_ids[2], 151338u);
 
   // rope_theta: rope_ratio=500 * 10000 = 5000000
-  EXPECT_FLOAT_EQ(model_config.rope_theta, 5000000.0f);
+  EXPECT_FLOAT_EQ(model_config->rope_theta, 5000000.0f);
 #endif
 }
 
@@ -498,13 +504,9 @@ TEST_F(ChatglmTest, MultiStepGenerationTest) {
   int device_id = 0;
   SetDevice(device_id);
 
-  std::unique_ptr<WeightInstance> weight_instance =
-      std::make_unique<WeightInstance>(model_config, runtime_config, context);
-  weight_instance->Load();
-  std::shared_ptr<BaseWeight> model_weight = weight_instance->GetWeight();
+  auto model_weight = LoadTestWeights(*model_config, runtime_config, context);
 
-  auto model = std::make_shared<ChatglmModel>(model_config, runtime_config, device_id, context, model_weight,
-                                              block_cache_layout_);
+  auto model = std::make_shared<ChatglmModel>(runtime_config, device_id, context, model_weight, block_cache_layout_);
 
   std::vector<int> input_ids = {233, 1203};
   std::vector<FlexibleCachedCopyTask> flexible_tasks;
@@ -561,7 +563,7 @@ TEST_F(ChatglmTest, MultiStepGenerationTest) {
 
     ASSERT_EQ(generated_tokens.size(), 1u);
     EXPECT_GE(generated_tokens[0], 0);
-    EXPECT_LT(generated_tokens[0], static_cast<int>(model_config.vocab_size));
+    EXPECT_LT(generated_tokens[0], static_cast<int>(model_config->vocab_size));
     all_generated.push_back(generated_tokens[0]);
 
     std::cout << fmt::format("ChatGLM step {} generated token: {}", step + 1, generated_tokens[0]) << std::endl;

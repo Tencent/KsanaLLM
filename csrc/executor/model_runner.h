@@ -17,7 +17,6 @@
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
 #include "runtime/speculative/orchestration/composite_speculative_decoder.h"
-#include "runtime/weight_instance_inferface.h"
 #include "utils/blocking_queue.h"
 
 namespace ksana_llm {
@@ -32,7 +31,7 @@ class ModelRunner {
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);
   void SetExecutorRuntime(std::shared_ptr<ExecutorRuntime> executor_runtime);
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
-  void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
+  void SetModelWeight(std::shared_ptr<BaseWeight> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
   void SetSwaBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> swa_block_allocator_manager);
   void SetHiddenUnitBufferPool(std::shared_ptr<HiddenUnitBufferPool> hidden_unit_buffer_pool);
@@ -77,7 +76,7 @@ class ModelRunner {
   std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper_ = nullptr;
 
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
-  std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
+  std::shared_ptr<BaseWeight> model_weight_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
 
   // The really executor runtime.

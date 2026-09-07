@@ -14,38 +14,39 @@ namespace ksana_llm {
 
 PagedMlaAttention::PagedMlaAttention(const size_t layer_idx, bool is_neox, const LayerCreationContext& creation_context,
                                      const AttentionCreationConfig& attn_config) {
-  if (attn_config.model_config.use_dsa) {
+  KLLM_CHECK_WITH_INFO(attn_config.layer_info.mla != nullptr, "PagedMlaAttention requires a non-null mla config");
+  if (attn_config.layer_info.dsa != nullptr) {
     paged_sparse_mla_layer_ = std::make_shared<PagedSparseMlaAttentionLayer>();
   } else {
     paged_mla_layer_ = std::make_shared<PagedMlaAttentionLayer>();
   }
 
-  const uint32_t qk_rope_head_dim = attn_config.model_config.mla_config.qk_rope_head_dim;
-  const uint32_t qk_nope_head_dim = attn_config.model_config.mla_config.qk_nope_head_dim;
-  const uint32_t q_lora_rank = attn_config.model_config.mla_config.q_lora_rank;
-  const uint32_t kv_lora_rank = attn_config.model_config.mla_config.kv_lora_rank;
-  const uint32_t v_head_dim = attn_config.model_config.mla_config.v_head_dim;
+  const uint32_t qk_rope_head_dim = attn_config.layer_info.mla->qk_rope_head_dim;
+  const uint32_t qk_nope_head_dim = attn_config.layer_info.mla->qk_nope_head_dim;
+  const uint32_t q_lora_rank = attn_config.layer_info.mla->q_lora_rank;
+  const uint32_t kv_lora_rank = attn_config.layer_info.mla->kv_lora_rank;
+  const uint32_t v_head_dim = attn_config.layer_info.mla->v_head_dim;
 
   // NOTE(karlluo): acsends's image g++ is 9.4.0, it do not support convert
   // from ‘<brace-enclosed initializer list>’ to ‘std::vector<std::any>’ so
   // we use push back to make it work.
   std::vector<std::any> attention_param;
-  attention_param.push_back(attn_config.model_config.quant_config.method);
-  attention_param.push_back(attn_config.model_config.layernorm_eps);  // for q k layernorm
-  attention_param.push_back(attn_config.model_config.use_qk_norm);
+  attention_param.push_back(attn_config.layer_info.quant_method);
+  attention_param.push_back(attn_config.layer_info.base_cfg->layernorm_eps);  // for q k layernorm
+  attention_param.push_back(attn_config.layer_info.base_cfg->use_qk_norm);
   attention_param.push_back(attn_config.idx);
-  attention_param.push_back(attn_config.layer_num_on_node);
-  attention_param.push_back(attn_config.max_position_embeddings);
-  attention_param.push_back(attn_config.head_num_per_tp);
-  attention_param.push_back(attn_config.num_kv_heads_per_tp);
-  attention_param.push_back(attn_config.size_per_head);
-  attention_param.push_back(attn_config.stride_size);
-  attention_param.push_back(attn_config.tensor_para_size);
-  attention_param.push_back(attn_config.kv_cache_dtype);
-  attention_param.push_back(attn_config.model_config.k_scales[layer_idx]);
-  attention_param.push_back(attn_config.model_config.v_scales[layer_idx]);
-  attention_param.push_back(attn_config.rotary_embedding);
-  attention_param.push_back(attn_config.rope_theta);
+  attention_param.push_back(attn_config.layer_info.layer_num_on_node);
+  attention_param.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);
+  attention_param.push_back(attn_config.layer_info.head_num_per_tp);
+  attention_param.push_back(attn_config.layer_info.num_kv_heads_per_tp);
+  attention_param.push_back(attn_config.layer_info.base_cfg->size_per_head);
+  attention_param.push_back(attn_config.layer_info.stride_size);
+  attention_param.push_back(attn_config.layer_info.tensor_para_size);
+  attention_param.push_back(attn_config.layer_info.kv_cache_dtype);
+  attention_param.push_back(attn_config.layer_info.k_scales_ptr[layer_idx]);
+  attention_param.push_back(attn_config.layer_info.v_scales_ptr[layer_idx]);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_theta);
   // new add for mla
   attention_param.push_back(qk_rope_head_dim);
   attention_param.push_back(qk_nope_head_dim);
@@ -54,21 +55,21 @@ PagedMlaAttention::PagedMlaAttention(const size_t layer_idx, bool is_neox, const
   attention_param.push_back(v_head_dim);
   // end new add for mla
   attention_param.push_back(is_neox);
-  attention_param.push_back(attn_config.position_encoding);
-  attention_param.push_back(attn_config.cos_sin_cache_ptr);
-  attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);
-  attention_param.push_back(attn_config.max_batch_size);
+  attention_param.push_back(attn_config.layer_info.position_encoding);
+  attention_param.push_back(attn_config.layer_info.cos_sin_cache_ptr);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);
+  attention_param.push_back(attn_config.layer_info.max_batch_size);
   // add for applying temperature tuning
-  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);
-  attention_param.push_back(attn_config.model_config.attn_scale);
-  attention_param.push_back(attn_config.model_config.floor_scale);
+  attention_param.push_back(attn_config.layer_info.attn_temperature_tuning);
+  attention_param.push_back(attn_config.layer_info.attn_scale);
+  attention_param.push_back(attn_config.layer_info.floor_scale);
   // end for applying temperature tuning
   std::vector<std::any> paged_attention_param = attention_param;
   // bool for is_multi_token_forward
   paged_attention_param.push_back(false);
   // aligned with flash attention
   paged_attention_param.push_back(nullptr);
-  paged_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
+  paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
 
   auto& active_layer = paged_sparse_mla_layer_ ? static_cast<AttentionLayer&>(*paged_sparse_mla_layer_)
                                                : static_cast<AttentionLayer&>(*paged_mla_layer_);

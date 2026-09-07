@@ -5,6 +5,7 @@
 #include "configure/environment.h"
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "gflags/gflags.h"
@@ -70,9 +71,8 @@ TEST_F(EnvironmentTest, GetCacheManagerConfig) {
 // 测试获取BlockManagerConfig
 TEST_F(EnvironmentTest, GetBlockManagerConfig) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
-  ModelConfig model_config;
-  env_->GetModelConfig(model_config);
-  InitPipelineConfigForTest(env_, model_config);
+  auto model_config = env_->GetBaseModelConfig();
+  InitPipelineConfigForTest(env_, *model_config);
   auto block_cache_layout = GetTestModelCacheLayout(env_);
   ASSERT_TRUE(env_->InitializeBlockManagerConfig(block_cache_layout).OK());
 
@@ -92,21 +92,20 @@ TEST_F(EnvironmentTest, GetBlockManagerConfig) {
 TEST_F(EnvironmentTest, GetModelConfig) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
 
-  ksana_llm::ModelConfig config;
-  auto status = env_->GetModelConfig(config);
-  EXPECT_TRUE(status.OK());
+  auto config = env_->GetBaseModelConfig();
+  EXPECT_NE(config, nullptr);
 
   // 验证模型配置
-  EXPECT_FALSE(config.type.empty());
-  EXPECT_GT(config.vocab_size, 0);
-  EXPECT_GT(config.hidden_units, 0);
-  EXPECT_GT(config.num_layer, 0);
-  EXPECT_GT(config.head_num, 0);
-  EXPECT_GT(config.size_per_head, 0);
+  EXPECT_FALSE(config->type.empty());
+  EXPECT_GT(config->vocab_size, 0);
+  EXPECT_GT(config->hidden_units, 0);
+  EXPECT_GT(config->num_layer, 0);
+  EXPECT_GT(config->head_num, 0);
+  EXPECT_GT(config->size_per_head, 0);
 
   // Test rope scaling factor
-  EXPECT_EQ(config.rope_scaling_factor_config.type, "default");
-  EXPECT_TRUE(config.rope_scaling_factor_config.mrope_section.empty());
+  EXPECT_EQ(config->rope_scaling_factor_config.type, "default");
+  EXPECT_TRUE(config->rope_scaling_factor_config.mrope_section.empty());
 
   // 创建一个包含自定义模型配置的临时YAML文件
   auto create_model_config_yaml = [](const std::string& rope_type,
@@ -200,11 +199,11 @@ TEST_F(EnvironmentTest, GetModelConfig) {
     Environment test_env;
     EXPECT_TRUE(test_env.ParseConfig(yaml_path).OK());
 
-    ksana_llm::ModelConfig config;
-    EXPECT_TRUE(test_env.GetModelConfig(config).OK());
+    auto config = test_env.GetBaseModelConfig();
+    EXPECT_NE(config, nullptr);
 
-    EXPECT_EQ(config.rope_scaling_factor_config.type, "mrope");
-    EXPECT_EQ(config.rope_scaling_factor_config.mrope_section.size(), 3);
+    EXPECT_EQ(config->rope_scaling_factor_config.type, "mrope");
+    EXPECT_EQ(config->rope_scaling_factor_config.mrope_section.size(), 3);
 
     // 清理临时文件
     try {
@@ -284,14 +283,13 @@ TEST_F(EnvironmentTest, ConfigBoundaryConditions) {
 TEST_F(EnvironmentTest, ConfigDependencies) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
 
-  ksana_llm::ModelConfig model_config;
-  auto status = env_->GetModelConfig(model_config);
-  EXPECT_TRUE(status.OK());
+  auto model_config = env_->GetBaseModelConfig();
+  EXPECT_NE(model_config, nullptr);
 
   // 验证量化配置依赖
-  if (model_config.quant_config.method == ksana_llm::QUANT_GPTQ) {
-    EXPECT_GT(model_config.quant_config.bits, 0);
-    EXPECT_GT(model_config.quant_config.group_size, 0);
+  if (model_config->quant != nullptr && model_config->quant->method == ksana_llm::QUANT_GPTQ) {
+    EXPECT_GT(model_config->quant->bits, 0);
+    EXPECT_GT(model_config->quant->group_size, 0);
   }
 }
 
@@ -314,19 +312,18 @@ TEST_F(EnvironmentTest, ConfigFileIntegrity) {
 TEST_F(EnvironmentTest, RequiredParametersValidation) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
 
-  ksana_llm::ModelConfig model_config;
-  auto status = env_->GetModelConfig(model_config);
-  EXPECT_TRUE(status.OK());
+  auto model_config = env_->GetBaseModelConfig();
+  EXPECT_NE(model_config, nullptr);
   RuntimeConfig runtime_config;
   env_->GetRuntimeConfig(runtime_config);
 
   // 验证必需的模型参数
-  EXPECT_FALSE(model_config.type.empty());
-  EXPECT_GT(model_config.vocab_size, 0);
-  EXPECT_GT(model_config.hidden_units, 0);
-  EXPECT_GT(model_config.num_layer, 0);
-  EXPECT_GT(model_config.head_num, 0);
-  EXPECT_GT(model_config.size_per_head, 0);
+  EXPECT_FALSE(model_config->type.empty());
+  EXPECT_GT(model_config->vocab_size, 0);
+  EXPECT_GT(model_config->hidden_units, 0);
+  EXPECT_GT(model_config->num_layer, 0);
+  EXPECT_GT(model_config->head_num, 0);
+  EXPECT_GT(model_config->size_per_head, 0);
   EXPECT_GT(runtime_config.max_seq_len, 0);
 }
 
@@ -850,33 +847,31 @@ TEST_F(EnvironmentTest, ConnectorConfigInitialization) {
 TEST_F(EnvironmentTest, ParameterBoundaries) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
 
-  ksana_llm::ModelConfig model_config;
-  auto status = env_->GetModelConfig(model_config);
-  EXPECT_TRUE(status.OK());
+  auto model_config = env_->GetBaseModelConfig();
+  EXPECT_NE(model_config, nullptr);
 
   // 验证参数范围
-  EXPECT_GT(model_config.vocab_size, 0);
-  EXPECT_LT(model_config.vocab_size, 1000000);  // 合理的词表大小上限
+  EXPECT_GT(model_config->vocab_size, 0);
+  EXPECT_LT(model_config->vocab_size, 1000000);  // 合理的词表大小上限
 
-  EXPECT_GT(model_config.hidden_units, 0);
-  EXPECT_LT(model_config.hidden_units, 100000);  // 合理的隐藏层大小上限
+  EXPECT_GT(model_config->hidden_units, 0);
+  EXPECT_LT(model_config->hidden_units, 100000);  // 合理的隐藏层大小上限
 
-  EXPECT_GT(model_config.num_layer, 0);
-  EXPECT_LT(model_config.num_layer, 1000);  // 合理的层数上限
+  EXPECT_GT(model_config->num_layer, 0);
+  EXPECT_LT(model_config->num_layer, 1000);  // 合理的层数上限
 }
 
 // 测试无效配置组合
 TEST_F(EnvironmentTest, InvalidConfigCombinations) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
 
-  ksana_llm::ModelConfig model_config;
-  auto status = env_->GetModelConfig(model_config);
-  EXPECT_TRUE(status.OK());
+  auto model_config = env_->GetBaseModelConfig();
+  EXPECT_NE(model_config, nullptr);
 
   // 验证量化配置组合
-  if (model_config.quant_config.method == ksana_llm::QUANT_GPTQ) {
-    EXPECT_NE(model_config.quant_config.bits, 0);
-    EXPECT_NE(model_config.quant_config.group_size, 0);
+  if (model_config->quant != nullptr && model_config->quant->method == ksana_llm::QUANT_GPTQ) {
+    EXPECT_NE(model_config->quant->bits, 0);
+    EXPECT_NE(model_config->quant->group_size, 0);
   }
 }
 
@@ -884,9 +879,8 @@ TEST_F(EnvironmentTest, InvalidConfigCombinations) {
 TEST_F(EnvironmentTest, SpecialCharacterHandling) {
   ASSERT_TRUE(env_->ParseConfig(FLAGS_config_file_test).OK());
 
-  ksana_llm::ModelConfig model_config;
-  auto status = env_->GetModelConfig(model_config);
-  EXPECT_TRUE(status.OK());
+  auto model_config = env_->GetBaseModelConfig();
+  EXPECT_NE(model_config, nullptr);
 }
 
 // 测试运行时配置
@@ -934,88 +928,6 @@ TEST_F(EnvironmentTest, InitExpertParaConfig) {
   unsetenv("EXPERT_MASTER_PORT");
   unsetenv("EXPERT_WORLD_SIZE");
   unsetenv("EXPERT_NODE_RANK");
-}
-
-// 测试Environment的ParseModelQuantConfig方法
-TEST_F(EnvironmentTest, ParseModelQuantConfig) {
-  // 测试混合量化的配置加载
-  {
-    nlohmann::json mixed_config = {
-        {"quantization_config",
-         {{"quant_method", "mixed"},
-          {"configs",
-           {{"fp8",
-             {{"method", "fp8"}, {"activation_scheme", "dynamic"}, {"fmt", "e4m3"}, {"weight_block_size", {128, 128}}}},
-            {"gptq",
-             {{"method", "gptq"},
-              {"bits", 4},
-              {"damp_percent", 0.01},
-              {"desc_act", false},
-              {"group_size", 128},
-              {"sym", true}}}}},
-          {"layer_mapping",
-           {{"gptq",
-             {{"default_config", false},
-              {"pattern_layers", {".mlp.experts."}},
-              {"ignored_layers", nlohmann::json::array()}}},
-            {"fp8",
-             {{"default_config", true},
-              {"pattern_layers", nlohmann::json::array()},
-              {"ignored_layers", {"model.layers.61.eh_proj"}}}}}}}}};
-    ModelConfig model_config;
-    std::string yaml_weight_quant_method = "auto";
-    std::string yaml_gptq_backend = "cutlass";
-    EnvModelConfigParser model_config_parser("", "");
-    model_config_parser.ParseModelQuantConfig(mixed_config, model_config, yaml_weight_quant_method, yaml_gptq_backend);
-    EXPECT_TRUE(model_config.is_quant);
-    EXPECT_TRUE(model_config.quant_config.is_checkpoint_fp8_serialized);
-    EXPECT_TRUE(!model_config.quant_config.is_activation_scheme_static);
-    EXPECT_TRUE(model_config.quant_config.is_fp8_blockwise);
-    EXPECT_EQ(model_config.quant_config.method, QUANT_BLOCK_FP8_E4M3);
-    EXPECT_EQ(model_config.quant_config.weight_block_size.size(), 2);
-    EXPECT_EQ(model_config.quant_config.weight_block_size[0], 128);
-    EXPECT_EQ(model_config.quant_config.weight_block_size[1], 128);
-    EXPECT_EQ(model_config.sub_quant_configs.size(), 1);
-    EXPECT_EQ(model_config.sub_quant_configs[0].method, QUANT_GPTQ);
-    EXPECT_EQ(model_config.sub_quant_configs[0].bits, 4);
-    EXPECT_EQ(model_config.sub_quant_configs[0].group_size, 128);
-    EXPECT_EQ(model_config.sub_quant_configs[0].desc_act, false);
-  }
-
-  // 测试GPTQ量化的配置加载
-  {
-    nlohmann::json gptq_config = {{"quantization_config",
-                                   {{"quant_method", "gptq"},
-                                    {"bits", 4},
-                                    {"damp_percent", 0.01},
-                                    {"desc_act", false},
-                                    {"group_size", 128},
-                                    {"sym", true}}}};
-    ModelConfig model_config;
-    std::string yaml_weight_quant_method = "auto";
-    std::string yaml_gptq_backend = "cutlass";
-    EnvModelConfigParser model_config_parser("", "");
-    model_config_parser.ParseModelQuantConfig(gptq_config, model_config, yaml_weight_quant_method, yaml_gptq_backend);
-    EXPECT_TRUE(model_config.is_quant);
-    EXPECT_EQ(model_config.quant_config.method, QUANT_GPTQ);
-    EXPECT_EQ(model_config.quant_config.bits, 4);
-    EXPECT_EQ(model_config.quant_config.group_size, 128);
-    EXPECT_EQ(model_config.quant_config.desc_act, false);
-  }
-
-  // 测试AWQ量化的配置加载
-  {
-    nlohmann::json awq_config = {{"quantization_config", {{"quant_method", "awq"}, {"bits", 4}, {"group_size", 128}}}};
-    ModelConfig model_config;
-    std::string yaml_weight_quant_method = "auto";
-    std::string yaml_gptq_backend = "cutlass";
-    EnvModelConfigParser model_config_parser("", "");
-    model_config_parser.ParseModelQuantConfig(awq_config, model_config, yaml_weight_quant_method, yaml_gptq_backend);
-    EXPECT_TRUE(model_config.is_quant);
-    EXPECT_EQ(model_config.quant_config.method, QUANT_AWQ);
-    EXPECT_EQ(model_config.quant_config.bits, 4);
-    EXPECT_EQ(model_config.quant_config.group_size, 128);
-  }
 }
 
 // 测试GetTransferLayerChunkSize方法
@@ -1649,9 +1561,9 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsSingleField) {
   Environment test_env;
   ASSERT_TRUE(test_env.ParseConfig(yaml_path, "", "config.json", R"({"num_layer":16})").OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
-  EXPECT_EQ(cfg.num_layer, 16u);
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 16u);
 
   CleanupJsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1667,11 +1579,11 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsMultipleFields) {
       test_env.ParseConfig(yaml_path, "", "config.json", R"({"num_layer":8,"hidden_units":2048,"rope_theta":500000.0})")
           .OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
-  EXPECT_EQ(cfg.num_layer, 8u);
-  EXPECT_EQ(cfg.hidden_units, 2048u);
-  EXPECT_FLOAT_EQ(cfg.rope_theta, 500000.0f);
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 8u);
+  EXPECT_EQ(cfg->hidden_units, 2048u);
+  EXPECT_FLOAT_EQ(cfg->rope_theta, 500000.0f);
 
   CleanupJsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1687,10 +1599,10 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsInvalidJsonNocrash) {
   // ParseConfig should still succeed — the bad JSON is skipped with a warning
   ASSERT_TRUE(test_env.ParseConfig(yaml_path, "", "config.json", "this is not valid json {{{").OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
   // Original value from config.json must be intact
-  EXPECT_EQ(cfg.num_layer, 32u);
+  EXPECT_EQ(cfg->num_layer, 32u);
 
   CleanupJsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1707,11 +1619,11 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsUnknownFieldsIgnored) {
       test_env.ParseConfig(yaml_path, "", "config.json", R"({"totally_unknown_field":42,"another_unknown":"hello"})")
           .OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
   // Known fields must remain at their parsed values
-  EXPECT_EQ(cfg.num_layer, 32u);
-  EXPECT_EQ(cfg.hidden_units, 4096u);
+  EXPECT_EQ(cfg->num_layer, 32u);
+  EXPECT_EQ(cfg->hidden_units, 4096u);
 
   CleanupJsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1726,11 +1638,11 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsEmptyFlagNoEffect) {
   Environment test_env;
   ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());  // default — no override
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
-  EXPECT_EQ(cfg.num_layer, 32u);
-  EXPECT_EQ(cfg.hidden_units, 4096u);
-  EXPECT_EQ(cfg.vocab_size, 32000u);
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 32u);
+  EXPECT_EQ(cfg->hidden_units, 4096u);
+  EXPECT_EQ(cfg->vocab_size, 32000u);
 
   CleanupJsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1748,12 +1660,12 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsTypeMismatchSkipped) {
   ASSERT_TRUE(
       test_env.ParseConfig(yaml_path, "", "config.json", R"({"num_layer":"not_a_number","hidden_units":1024})").OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
   // num_layer skipped due to type mismatch → stays at parsed value (32)
-  EXPECT_EQ(cfg.num_layer, 32u);
+  EXPECT_EQ(cfg->num_layer, 32u);
   // hidden_units override succeeds
-  EXPECT_EQ(cfg.hidden_units, 1024u);
+  EXPECT_EQ(cfg->hidden_units, 1024u);
 
   CleanupJsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1870,18 +1782,18 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsRealignDsv4CompressRatios) {
   Environment test_env;
   ASSERT_TRUE(test_env.ParseConfig(yaml_path, "", "config.json", R"({"num_layer":2})").OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
-  EXPECT_EQ(cfg.num_layer, 2u);
-  EXPECT_TRUE(cfg.use_dsv4_attn);
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 2u);
+  EXPECT_TRUE(cfg->dsv4_attn != nullptr);
   // After realignment, size must equal num_layer + num_nextn_predict_layers.
-  ASSERT_EQ(cfg.dsv4_attn_config.compress_ratios.size(), 3u);
+  ASSERT_EQ(cfg->dsv4_attn->compress_ratios.size(), 3u);
   // First num_layer entries inherited from the original main slice.
-  EXPECT_EQ(cfg.dsv4_attn_config.compress_ratios[0], 128u);
-  EXPECT_EQ(cfg.dsv4_attn_config.compress_ratios[1], 128u);
+  EXPECT_EQ(cfg->dsv4_attn->compress_ratios[0], 128u);
+  EXPECT_EQ(cfg->dsv4_attn->compress_ratios[1], 128u);
   // Last num_nextn_predict_layers entries are the true MTP entries
   // (from the tail of the original array), not the next main entry (which would be 4).
-  EXPECT_EQ(cfg.dsv4_attn_config.compress_ratios[2], 0u);
+  EXPECT_EQ(cfg->dsv4_attn->compress_ratios[2], 0u);
 
   CleanupDsv4JsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1895,11 +1807,11 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsDsv4CompressRatiosUnchangedWhenNoOv
   Environment test_env;
   ASSERT_TRUE(test_env.ParseConfig(yaml_path).OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
-  EXPECT_EQ(cfg.num_layer, 8u);
-  ASSERT_EQ(cfg.dsv4_attn_config.compress_ratios.size(), 9u);
-  EXPECT_EQ(cfg.dsv4_attn_config.compress_ratios.back(), 0u);
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 8u);
+  ASSERT_EQ(cfg->dsv4_attn->compress_ratios.size(), 9u);
+  EXPECT_EQ(cfg->dsv4_attn->compress_ratios.back(), 0u);
 
   CleanupDsv4JsonOverrideTestYaml(yaml_path, suffix);
 }
@@ -1913,13 +1825,117 @@ TEST_F(EnvironmentTest, JsonModelOverrideArgsDsv4CompressRatiosUnchangedWhenSame
   Environment test_env;
   ASSERT_TRUE(test_env.ParseConfig(yaml_path, "", "config.json", R"({"num_layer":8})").OK());
 
-  ModelConfig cfg;
-  ASSERT_TRUE(test_env.GetModelConfig(cfg).OK());
-  EXPECT_EQ(cfg.num_layer, 8u);
-  ASSERT_EQ(cfg.dsv4_attn_config.compress_ratios.size(), 9u);
-  EXPECT_EQ(cfg.dsv4_attn_config.compress_ratios.back(), 0u);
+  auto cfg = test_env.GetBaseModelConfig();
+  EXPECT_NE(cfg, nullptr);
+  EXPECT_EQ(cfg->num_layer, 8u);
+  ASSERT_EQ(cfg->dsv4_attn->compress_ratios.size(), 9u);
+  EXPECT_EQ(cfg->dsv4_attn->compress_ratios.back(), 0u);
 
   CleanupDsv4JsonOverrideTestYaml(yaml_path, suffix);
+}
+
+// DeriveMaxTrainingSeqLen: yarn/xdrope/默认/su/llama3 分支推导。
+TEST(EnvironmentUtilsTest, DeriveMaxTrainingSeqLen) {
+  BaseModelConfig cfg;
+  cfg.max_position_embeddings = 1024;
+
+  // 默认（无 rope_scaling）→ max_position_embeddings
+  cfg.rope_scaling_factor_config.type = "default";
+  EXPECT_EQ(DeriveMaxTrainingSeqLen(cfg), 1024u);
+
+  // yarn → original_max_position_embeddings * factor
+  cfg.rope_scaling_factor_config.type = "yarn";
+  cfg.rope_scaling_factor_config.factor = 16.0f;
+  cfg.rope_scaling_factor_config.original_max_position_embeddings = 65536;
+  EXPECT_EQ(DeriveMaxTrainingSeqLen(cfg), 65536u * 16u);
+
+  // xdrope → max_position_embeddings * scaling_alpha
+  cfg.rope_scaling_factor_config.type = "xdrope";
+  cfg.rope_scaling_factor_config.scaling_alpha = 2.0f;
+  cfg.max_position_embeddings = 1024;
+  EXPECT_EQ(DeriveMaxTrainingSeqLen(cfg), 1024u * 2u);
+
+  // su（不缩放）→ max_position_embeddings
+  cfg.rope_scaling_factor_config.type = "su";
+  cfg.max_position_embeddings = 1024;
+  EXPECT_EQ(DeriveMaxTrainingSeqLen(cfg), 1024u);
+
+  // llama3（不缩放）→ max_position_embeddings
+  cfg.rope_scaling_factor_config.type = "llama3";
+  EXPECT_EQ(DeriveMaxTrainingSeqLen(cfg), 1024u);
+}
+
+namespace {
+void WriteJsonFile(const std::string& path, const std::string& content) {
+  std::ofstream f(path);
+  f << content;
+}
+}  // namespace
+
+// DetectEmbeddingConfig: pooling 三分支 + normalize 检测 + 无 1_Pooling。
+TEST(EnvironmentUtilsTest, DetectEmbeddingConfig) {
+  // 无 1_Pooling → 非 embedding
+  {
+    BaseModelConfig cfg;
+    const std::string tmp_dir = "/tmp/test_no_pooling_" + std::to_string(getpid());
+    std::filesystem::create_directories(tmp_dir);
+    DetectEmbeddingConfig(cfg, /*yaml_is_embedding=*/false, tmp_dir);
+    EXPECT_FALSE(cfg.is_embedding_model);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  // 有 1_Pooling（cls_token）→ embedding + CLS
+  {
+    BaseModelConfig cfg;
+    const std::string tmp_dir = "/tmp/test_cls_" + std::to_string(getpid());
+    std::filesystem::create_directories(tmp_dir + "/1_Pooling");
+    WriteJsonFile(tmp_dir + "/1_Pooling/config.json",
+                  R"({"pooling_mode_cls_token": true, "pooling_mode_lasttoken": false})");
+    DetectEmbeddingConfig(cfg, /*yaml_is_embedding=*/false, tmp_dir);
+    EXPECT_TRUE(cfg.is_embedding_model);
+    EXPECT_EQ(cfg.pooling_type, PoolingType::CLS);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  // mean_tokens → MEAN
+  {
+    BaseModelConfig cfg;
+    const std::string tmp_dir = "/tmp/test_mean_" + std::to_string(getpid());
+    std::filesystem::create_directories(tmp_dir + "/1_Pooling");
+    WriteJsonFile(tmp_dir + "/1_Pooling/config.json",
+                  R"({"pooling_mode_mean_tokens": true, "pooling_mode_lasttoken": false})");
+    DetectEmbeddingConfig(cfg, /*yaml_is_embedding=*/false, tmp_dir);
+    EXPECT_TRUE(cfg.is_embedding_model);
+    EXPECT_EQ(cfg.pooling_type, PoolingType::MEAN);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  // modules.json 有 Normalize → normalize_embedding=true
+  {
+    BaseModelConfig cfg;
+    const std::string tmp_dir = "/tmp/test_norm_" + std::to_string(getpid());
+    std::filesystem::create_directories(tmp_dir + "/1_Pooling");
+    WriteJsonFile(tmp_dir + "/1_Pooling/config.json", R"({"pooling_mode_lasttoken": true})");
+    WriteJsonFile(tmp_dir + "/modules.json",
+                  R"([{"type":"sentence_transformers.models.Transformer"},{"type":"sentence_transformers.models.Normalize"}])");
+    DetectEmbeddingConfig(cfg, /*yaml_is_embedding=*/false, tmp_dir);
+    EXPECT_TRUE(cfg.is_embedding_model);
+    EXPECT_TRUE(cfg.normalize_embedding);
+    std::filesystem::remove_all(tmp_dir);
+  }
+
+  // modules.json 无 Normalize → normalize_embedding=false
+  {
+    BaseModelConfig cfg;
+    const std::string tmp_dir = "/tmp/test_nonorm_" + std::to_string(getpid());
+    std::filesystem::create_directories(tmp_dir + "/1_Pooling");
+    WriteJsonFile(tmp_dir + "/1_Pooling/config.json", R"({"pooling_mode_lasttoken": true})");
+    WriteJsonFile(tmp_dir + "/modules.json", R"([{"type":"sentence_transformers.models.Transformer"}])");
+    DetectEmbeddingConfig(cfg, /*yaml_is_embedding=*/false, tmp_dir);
+    EXPECT_TRUE(cfg.is_embedding_model);
+    EXPECT_FALSE(cfg.normalize_embedding);
+    std::filesystem::remove_all(tmp_dir);
+  }
 }
 
 }  // namespace ksana_llm

@@ -3,9 +3,11 @@
 ==============================================================================*/
 #pragma once
 
+#include <functional>
+#include <memory>
+
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
-#include "runtime/weight_instance_inferface.h"
 
 namespace ksana_llm {
 
@@ -29,10 +31,10 @@ class LoadWeightCallable : public IpcCallable {
   virtual ~LoadWeightCallable() {}
   virtual Status Call(const IpcRequest* request, IpcResponse* response, IpcContext* context) override;
 
-  void SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight);
+  void SetWeightLoader(std::function<void()> load_fn);
 
  private:
-  std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
+  std::function<void()> load_fn_;
 };
 
 class LoadWeightCallback : public IpcCallback, public IpcWaiter {

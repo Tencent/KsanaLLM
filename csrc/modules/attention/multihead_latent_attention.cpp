@@ -25,7 +25,9 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
   }
 
   auto& attn_config = model_creation_config.attn_config;
-  use_dsa_ = attn_config.model_config.use_dsa;
+  KLLM_CHECK_WITH_INFO(attn_config.layer_info.mla != nullptr,
+                       "MultiHeadLatentAttention requires a non-null mla config");
+  use_dsa_ = attn_config.layer_info.dsa != nullptr;
   // DSA is not always beneficial. Adaptive fallback to MHA for context tokens
   // when input length < context_dsa_threshold_
   // Without data parallelism, DSA is slower, so a higher threshold (256k vs 20k) is used
@@ -35,23 +37,24 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
       creation_context.runtime_config.parallel_basic_config.attn_data_parallel_size == tensor_parallel_size_
           ? 20 * 1024
           : 256 * 1024);
-  use_q_lora_ = (attn_config.model_config.mla_config.q_lora_rank != 0);
+  use_q_lora_ = (attn_config.layer_info.mla->q_lora_rank != 0);
   if (use_dsa_) {
     KLLM_CHECK_WITH_INFO(use_q_lora_, "DeepSeek sparse attention must use q lora");
   }
-  use_output_gate_ = attn_config.model_config.mla_config.mla_use_output_gate;
+  use_output_gate_ = attn_config.layer_info.mla->mla_use_output_gate;
 
   // attn_config.idx is the offset in kv_cache list.
   // e.g., master has normal layer 0-30 and nextn layer 61, the offset of layer_idx_61 is 31
   // e.g., master has normal layer 31-60, the offset of layer_idx_31 is 0
   attn_config.idx = creation_context.pipeline_config.ComputeLocalLayerIdx(
-      layer_idx, static_cast<int>(model_creation_config.attn_config.model_config.num_layer));
+      layer_idx, static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer));
 
   // Initialize sparse MLA indexer if using sparse MLA
   if (use_dsa_) {
-    const std::unordered_set<int> indexer_skip_layers =
-        GetIndexerSkipLayers(attn_config.model_config.num_layer, attn_config.model_config.num_nextn_predict_layers,
-                             attn_config.model_config.dsa_config);
+    const std::unordered_set<int> indexer_skip_layers = GetIndexerSkipLayers(
+        attn_config.layer_info.base_cfg->num_layer, attn_config.layer_info.base_cfg->num_nextn_predict_layers,
+        attn_config.layer_info.dsa->index_skip_topk_offset, attn_config.layer_info.dsa->index_topk_freq,
+        attn_config.layer_info.dsa->index_share_for_mtp_iteration, nullptr);
     if (!indexer_skip_layers.count(layer_idx_)) {
       sparse_mla_indexer_ = std::make_shared<SparseMlaIndexer>(layer_idx, creation_context, model_creation_config);
     }
@@ -67,7 +70,7 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
   q_a_layernorms_ = std::make_shared<Layernorm>(layer_prefix + ".self_attn.q_a_layernorm.weight",
                                                 model_creation_config.layernorm_config.layernorm_eps, creation_context);
 
-  const auto& linear_compute_backend = model_creation_config.attn_config.model_config.quant_config.backend;
+  const auto& linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
 
   const std::string fused_lora_a_projs_weight_name = layer_prefix + ".self_attn.fused_lora_a_proj.weight";
   const bool has_fused_lora_a =
@@ -90,9 +93,9 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
 
   rmsnorm_split_col_layer_ = std::make_shared<KunlunRmsnormSplitColLayer>();
   rmsnorm_split_col_layer_->Init({model_creation_config.layernorm_config.layernorm_eps,
-                                  static_cast<int64_t>(attn_config.model_config.mla_config.q_lora_rank),
-                                  static_cast<int64_t>(attn_config.model_config.mla_config.kv_lora_rank),
-                                  static_cast<int64_t>(attn_config.model_config.mla_config.qk_rope_head_dim)},
+                                  static_cast<int64_t>(attn_config.layer_info.mla->q_lora_rank),
+                                  static_cast<int64_t>(attn_config.layer_info.mla->kv_lora_rank),
+                                  static_cast<int64_t>(attn_config.layer_info.mla->qk_rope_head_dim)},
                                  creation_context.runtime_config, creation_context.context, creation_context.rank);
 
   attn_fused_lora_a_projs_ =
@@ -146,17 +149,17 @@ MultiHeadLatentAttention::MultiHeadLatentAttention(int layer_idx, bool is_neox, 
 
 Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const AttentionCreationConfig& attn_config,
                                                const RuntimeConfig& runtime_config, MlaBuffers& mla_buffers) {
-  const DataType weight_type = attn_config.model_config.weight_data_type;
+  const DataType weight_type = attn_config.layer_info.base_cfg->weight_data_type;
   const size_t max_token_num = runtime_config.max_step_token_num;
-  const size_t head_num = attn_config.model_config.head_num;
-  const size_t max_decode_tokens = runtime_config.max_batch_size * attn_config.max_decode_tokens_per_req;
+  const size_t head_num = attn_config.layer_info.base_cfg->head_num;
+  const size_t max_decode_tokens = runtime_config.max_batch_size * attn_config.layer_info.max_decode_tokens_per_req;
 
   head_num_per_atp_ = head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-  qk_nope_head_dim_ = attn_config.model_config.mla_config.qk_nope_head_dim;
-  qk_rope_head_dim_ = attn_config.model_config.mla_config.qk_rope_head_dim;
-  kv_lora_rank_ = attn_config.model_config.mla_config.kv_lora_rank;
-  q_lora_rank_ = attn_config.model_config.mla_config.q_lora_rank;
-  o_proj_k_dim_ = head_num_per_atp_ * attn_config.model_config.mla_config.v_head_dim;
+  qk_nope_head_dim_ = attn_config.layer_info.mla->qk_nope_head_dim;
+  qk_rope_head_dim_ = attn_config.layer_info.mla->qk_rope_head_dim;
+  kv_lora_rank_ = attn_config.layer_info.mla->kv_lora_rank;
+  q_lora_rank_ = attn_config.layer_info.mla->q_lora_rank;
+  o_proj_k_dim_ = head_num_per_atp_ * attn_config.layer_info.mla->v_head_dim;
 
   const size_t kv_lora_or_q_nope_rope_buffer_size =
       max_token_num * std::max(head_num_per_atp_ * (qk_nope_head_dim_ + qk_rope_head_dim_), kv_lora_rank_);
@@ -173,12 +176,12 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
   q_nope_head_dim = kv_lora_rank_ + qk_rope_head_dim_;
 #endif
   const size_t q_nope_buffer_size =
-      attn_config.model_config.use_dsa ? 0 : max_decode_tokens * head_num_per_atp_ * q_nope_head_dim;
+      attn_config.layer_info.dsa != nullptr ? 0 : max_decode_tokens * head_num_per_atp_ * q_nope_head_dim;
   mla_buffers.q_nope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.q_nope_buffer", {q_nope_buffer_size}, weight_type);
 
   const size_t q_rope_buffer_size =
-      attn_config.model_config.use_dsa ? 0 : max_decode_tokens * head_num_per_atp_ * qk_rope_head_dim_;
+      attn_config.layer_info.dsa != nullptr ? 0 : max_decode_tokens * head_num_per_atp_ * qk_rope_head_dim_;
   mla_buffers.q_rope_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.q_rope_buffer", {q_rope_buffer_size}, weight_type);
 
@@ -205,12 +208,11 @@ Status MultiHeadLatentAttention::CreateBuffers(BufferManager* buffer_mgr, const 
       buffer_mgr->CreateBufferTensor("mla_buffers.k_rope_buffer", {k_rope_buffer_size}, weight_type);
 
   const size_t topk_indices_buffer_size =
-      attn_config.model_config.use_dsa ? max_token_num * attn_config.model_config.dsa_config.index_topk : 0;
+      attn_config.layer_info.dsa != nullptr ? max_token_num * attn_config.layer_info.dsa->index_topk : 0;
   mla_buffers.topk_indices_buffer =
       buffer_mgr->CreateBufferTensor("mla_buffers.topk_indices_buffer", {topk_indices_buffer_size}, TYPE_INT32);
 
-  const size_t g_buffer_size =
-      attn_config.model_config.mla_config.mla_use_output_gate ? max_token_num * o_proj_k_dim_ : 0;
+  const size_t g_buffer_size = attn_config.layer_info.mla->mla_use_output_gate ? max_token_num * o_proj_k_dim_ : 0;
   mla_buffers.g_buffer = buffer_mgr->CreateBufferTensor("mla_buffers.g_buffer", {g_buffer_size}, weight_type);
   return Status();
 }
@@ -518,7 +520,7 @@ Status MultiHeadLatentAttention::Forward(std::vector<Tensor>& hidden_buffer_tens
       // see batched_matmul_layer.cpp ForwardT for the centralized description. Callers MUST reset dtype
       // after consuming the marker.
       reduce_buffer_pre_w_uv_dtype = reduce_buffer_tensors[0].dtype;  // save original (bf16)
-      reduce_buffer_tensors[0].dtype = TYPE_FP16;  // mark xbf16
+      reduce_buffer_tensors[0].dtype = TYPE_FP16;                     // mark xbf16
       absorb_attn_output_tensors[0].dtype = TYPE_BF16;
     }
 #endif

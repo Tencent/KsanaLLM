@@ -17,6 +17,7 @@ Status GptMoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   model_config = gpt_moe_model_config;
 
   gpt_moe_model_config->weight_data_type = GetModelDataType(config_json);
+  gpt_moe_model_config->type = config_json.value("model_type", "gpt_moe");
 
   // Reference: https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/configuration_gpt2.py
   gpt_moe_model_config->head_num = config_json.value("n_heads", 8);
@@ -39,7 +40,8 @@ Status GptMoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   gpt_moe_model_config->size_per_head = size_per_head;
   gpt_moe_model_config->rotary_embedding = size_per_head;
 
-  gpt_moe_model_config->is_moe = true;
+  gpt_moe_model_config->moe = &gpt_moe_model_config->moe_config;
+  gpt_moe_model_config->quant = &gpt_moe_model_config->quant_config;
   gpt_moe_model_config->moe_config.num_experts = config_json.value("num_experts", 8);
   gpt_moe_model_config->moe_config.moe_inter_size =
       config_json.value("moe_intermediate_size", 2 * gpt_moe_model_config->hidden_units);

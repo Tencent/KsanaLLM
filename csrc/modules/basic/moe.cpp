@@ -30,7 +30,8 @@ void MoE::Init(const std::string& up_gate_proj_weight_name, const std::string& d
       {moe_scale_norm_mode});
 
   moe_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(moe_layer_->GetWorkspaceSize()));
-  moe_layer_->Preprocess(creation_context.model_config, creation_context.runtime_config);
+  auto moe_module_info = ConvertModelConfigToLayerCreateInfo(*creation_context.base_cfg);
+  moe_layer_->Preprocess(moe_module_info, creation_context.runtime_config);
 
   up_gate_proj_weight_ = creation_context.base_weight->GetModelWeights(up_gate_proj_weight_name);
   down_proj_weight_ = creation_context.base_weight->GetModelWeights(down_proj_weight_name);

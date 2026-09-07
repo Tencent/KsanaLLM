@@ -24,6 +24,7 @@ Status LlamaModelConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   model_config = llama_model_config;
 
   llama_model_config->weight_data_type = GetModelDataType(config_json);
+  llama_model_config->type = config_json.value("model_type", "llama");
 
   // Use llama-7B config as default values
   llama_model_config->head_num = config_json.value("num_attention_heads", 32);
@@ -67,7 +68,7 @@ Status LlamaModelConfigParser::ParseModelConfig(const nlohmann::json &config_jso
   llama_model_config->rotary_embedding = size_per_head;
 
   // TODO(huicongyao): support quant config parse, and model weight process
-  llama_model_config->is_quant = config_json.contains("quantization_config");
+  llama_model_config->quant = config_json.contains("quantization_config") ? &llama_model_config->quant_config : nullptr;
   return Status();
 }
 

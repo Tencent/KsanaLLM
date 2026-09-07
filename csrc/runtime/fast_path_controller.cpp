@@ -27,7 +27,7 @@ inline bool MarkDisabled(std::atomic<bool>& flag, std::string& slot, std::string
 }  // namespace
 
 void FastPathController::InitializeAtStartup(const BatchSchedulerConfig& sched_cfg, const RuntimeConfig& runtime_cfg,
-                                             const ModelConfig& model_cfg) {
+                                             const std::string& model_type) {
   // 默认置为禁用，所有 check 通过后再置为启用。
   enabled_at_startup_.store(false, std::memory_order_relaxed);
   disable_reason_.clear();
@@ -103,7 +103,7 @@ void FastPathController::InitializeAtStartup(const BatchSchedulerConfig& sched_c
   // 全部 check 通过 → 启用 (模型类型 / MoE / MLA / 多模态 不做启动期限制)
   enabled_at_startup_.store(true, std::memory_order_relaxed);
   disable_reason_.clear();
-  KLLM_LOG_INFO << "[FastPath] enabled at startup (model_type=" << model_cfg.type
+  KLLM_LOG_INFO << "[FastPath] enabled at startup (model_type=" << model_type
                 << ", tp=" << parallel.tensor_parallel_size << ", dp=" << parallel.attn_data_parallel_size
                 << ", max_depth=2 — all batches go through fast path)";
 }

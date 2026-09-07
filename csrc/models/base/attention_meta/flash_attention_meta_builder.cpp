@@ -162,7 +162,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
           // Reverse rope information stores src_token_idx_ to clear existing rope information
           rotary_pos_host[flexible_rotary_idx + task.dst_token_idx_] = task.src_token_idx_;
           // For DeepSeek model, prepare correct rope information of flexible part
-          if (config_.model_config.use_mla) {
+          if (config_.model_config.mla != nullptr) {
             // Correct rope information stores dst_token_idx_ to embed correct rope information
             mla_dst_flexible_rotary_pos_host[flexible_rotary_idx + task.dst_token_idx_] = task.dst_token_idx_;
           }
@@ -176,7 +176,7 @@ void StandardFlashAttentionMetaBuilder::PrepareFlashRotary(FlashAttentionMeta& m
     MemcpyAsync(standard_shared.dp_src_flexible_rotary_embedding_pos.GetPtr<void>(), rotary_pos_host.data(),
                 sizeof(decltype(rotary_pos_host)::value_type) * flexible_rotary_idx, MEMCPY_HOST_TO_DEVICE,
                 config_.context->device->GetH2DStream());
-    if (config_.model_config.use_mla) {
+    if (config_.model_config.mla != nullptr) {
       MemcpyAsync(standard_shared.dp_dst_flexible_rotary_embedding_pos.GetPtr<void>(),
                   mla_dst_flexible_rotary_pos_host.data(),
                   sizeof(decltype(mla_dst_flexible_rotary_pos_host)::value_type) * flexible_rotary_idx,

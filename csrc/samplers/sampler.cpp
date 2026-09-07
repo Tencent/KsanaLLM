@@ -666,7 +666,7 @@ void Sampler::SelectTopkTokens(const SamplingDeviceParameter& sampling_device_pa
 
     if (rank_ == 0) {
       STATUS_CHECK_FAILURE(
-          topk_sampling_->Forward(device_logits, dev_out_tokens, nullptr, sampling_device_parameter, nullptr, stream));
+          topk_sampling_->Forward(device_logits, dev_out_tokens, nullptr, sampling_device_parameter, stream));
     }
 
 #ifdef ENABLE_CUDA

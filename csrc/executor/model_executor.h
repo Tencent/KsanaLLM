@@ -20,15 +20,15 @@ class ModelExecutor {
                  std::shared_ptr<NewModelOutput> model_output);
 
   void SetModelInstance(std::shared_ptr<ModelInstance> model_instance);
-  void SetModelWeight(std::shared_ptr<WeightInstanceInterface> model_weight);
+  void SetModelWeight(std::shared_ptr<BaseWeight> model_weight);
   void SetBlockAllocatorManager(std::shared_ptr<BlockAllocatorManager> block_allocator_manager);
 
   std::shared_ptr<ModelInstance> GetModelInstance() const { return model_instance_; }
-  std::shared_ptr<WeightInstanceInterface> GetModelWeight() const { return model_weight_; }
+  std::shared_ptr<BaseWeight> GetModelWeight() const { return model_weight_; }
 
  private:
   std::shared_ptr<ModelInstance> model_instance_ = nullptr;
-  std::shared_ptr<WeightInstanceInterface> model_weight_ = nullptr;
+  std::shared_ptr<BaseWeight> model_weight_ = nullptr;
   std::shared_ptr<BlockAllocatorManager> block_allocator_manager_ = nullptr;
 };
 

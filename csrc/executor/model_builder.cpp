@@ -146,18 +146,18 @@ void ModelBuilder::BuildFlatKVCacheBlkIds(uint32_t layer_num, const std::vector<
                                           std::vector<std::vector<int32_t>>& atb_block_ids,
                                           std::shared_ptr<BlockAllocatorInterface> block_allocator) {
   atb_block_ids.resize(rank_num);
-  const ModelConfig& model_config = model_instance_->GetModelConfig();
+  const auto* base_cfg = model_instance_->GetBaseModelConfig().get();
 
   // for dedicate device kv blocks
   size_t base_id = block_allocator->GetBlocksBaseId();
   std::vector<int32_t> base_block_ids;
   base_block_ids.reserve(device_block_ids.size());
   std::transform(device_block_ids.begin(), device_block_ids.end(), std::back_inserter(base_block_ids),
-                 [base_id, layer_num, &model_config](int block_id) {
+                 [base_id, layer_num, base_cfg](int block_id) {
                    const size_t original_block_id = block_id - base_id;
-                   if (model_config.use_dsa) {
+                   if (base_cfg->dsa != nullptr) {
                      return original_block_id;
-                   } else if (model_config.use_mla) {
+                   } else if (base_cfg->mla != nullptr) {
                      return original_block_id * layer_num;
                    } else {
                      return original_block_id * layer_num * 2;

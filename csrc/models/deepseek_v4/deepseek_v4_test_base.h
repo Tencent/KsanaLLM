@@ -15,12 +15,14 @@
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "models/deepseek_v4/deepseek_v4_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
@@ -38,7 +40,7 @@ class DeepSeekV4TestBase : public testing::Test {
   // Subclasses assign this in SetUp() before calling Initialize().
   std::string model_path_;
 
-  ModelConfig model_config;
+  std::shared_ptr<DeepSeekV4Config> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -77,28 +79,28 @@ class DeepSeekV4TestBase : public testing::Test {
 
     env->ParseConfig(config_path, model_path_);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = std::dynamic_pointer_cast<DeepSeekV4Config>(env->GetBaseModelConfig());
 
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
-    batch_scheduler_config.mtp_step_num = model_config.num_nextn_predict_layers;
+    batch_scheduler_config.mtp_step_num = model_config->num_nextn_predict_layers;
     // UpdateModelConfig wipes dspark_config when yaml's mtp_step_num == 0. Restore via subclass hook
     // and align mtp_step_num to dspark_block_size before re-running UpdateModelConfig.
-    ConfigureDspark(&model_config.dspark_config);
-    if (model_config.dspark_config.dspark_block_size > 0) {
-      batch_scheduler_config.mtp_step_num = model_config.dspark_config.dspark_block_size;
-      env->SetModelConfig(model_config);
+    ConfigureDspark(&model_config->dspark_config);
+    if (model_config->dspark_config.dspark_block_size > 0) {
+      batch_scheduler_config.mtp_step_num = model_config->dspark_config.dspark_block_size;
+      env->SetBaseModelConfig(model_config);
     }
     env->SetBatchSchedulerConfig(batch_scheduler_config);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = std::dynamic_pointer_cast<DeepSeekV4Config>(env->GetBaseModelConfig());
 
     AttnBackendConfig attn_backend_config;
     env->GetAttnBackendConfig(attn_backend_config);
     attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     env->SetAttnBackendConfig(attn_backend_config);
 
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -153,22 +155,19 @@ class DeepSeekV4TestBase : public testing::Test {
 
   // Skip / fail-fast when the model checkpoint isn't on disk. Caller must return after invoking.
   void CheckModelPathOrSkip() {
-    if (std::filesystem::exists(model_config.path)) return;
+    if (std::filesystem::exists(model_config->path)) return;
     const char* skip_env = std::getenv("SKIP_TEST_IF_MODEL_NOT_FOUND");
     if (skip_env != nullptr && std::string(skip_env) == "1") {
-      GTEST_SKIP() << "Model path " << model_config.path << " not found, skipping test.";
+      GTEST_SKIP() << "Model path " << model_config->path << " not found, skipping test.";
     }
-    EXPECT_TRUE(std::filesystem::exists(model_config.path));
+    EXPECT_TRUE(std::filesystem::exists(model_config->path));
   }
 
-  std::shared_ptr<DeepSeekV4Model> CreateModel(std::shared_ptr<BaseWeight>* out_weight,
-                                               std::unique_ptr<WeightInstance>* out_weight_inst) {
-    SetDevice(kDeviceId);
-    auto weight_inst = std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_inst->Load();
-    std::shared_ptr<BaseWeight> weight = weight_inst->GetWeight();
-    auto model = std::make_shared<DeepSeekV4Model>(model_config, runtime_config, kDeviceId, context, weight,
-                                                   block_cache_layout_);
+  std::shared_ptr<DeepSeekV4Model> CreateModel(std::shared_ptr<BaseWeight>* out_weight) {
+    auto dsv4_weight = LoadTestWeights(*model_config, runtime_config, context);
+    *out_weight = dsv4_weight;
+    auto weight = dsv4_weight;
+    auto model = std::make_shared<DeepSeekV4Model>(runtime_config, kDeviceId, context, weight, block_cache_layout_);
     model->RegisterInflightResources(*inflight_resource_mgr_);
     model->SetInflightResourceManager(inflight_resource_mgr_.get());
     auto* slot_resource = inflight_resource_mgr_->GetTypedResource<CompressorSlotResource>("compressor_slot");
@@ -182,8 +181,6 @@ class DeepSeekV4TestBase : public testing::Test {
       EXPECT_NE(fc, nullptr);
       EXPECT_TRUE(ResolveMqaSwaBasePointers(fc, swa_block_manager_).OK());
     }
-    *out_weight = weight;
-    *out_weight_inst = std::move(weight_inst);
     return model;
   }
 
@@ -207,7 +204,7 @@ class DeepSeekV4TestBase : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, ctx_req->kv_cache_ptrs);
     ctx_req->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              ctx_req->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int i = 0; i < use_block_num; i++) {
       Memset(ctx_req->kv_cache_ptrs[i], 0, runtime_config.attn_backend_config.block_size);
@@ -292,9 +289,9 @@ class DeepSeekV4TestBase : public testing::Test {
   void RunDSparkPhase(std::shared_ptr<DeepSeekV4Model> model, std::shared_ptr<BaseWeight> weight,
                       std::vector<ForwardRequest>& forward_reqs, std::shared_ptr<Sampler> sampler,
                       std::vector<std::vector<int>>* out_draft_tokens_per_req) {
-    const size_t block_size = model_config.dspark_config.dspark_block_size;
+    const size_t block_size = model_config->dspark_config.dspark_block_size;
     ASSERT_GT(block_size, 0u) << "RunDSparkPhase requires a DSpark-enabled model";
-    const int noise_id = static_cast<int>(model_config.dspark_config.dspark_noise_token_id);
+    const int noise_id = static_cast<int>(model_config->dspark_config.dspark_noise_token_id);
     const int block_token_num = runtime_config.attn_backend_config.block_token_num;
 
     // Prefix stays in kv-cache; append noise tokens for the scored block.

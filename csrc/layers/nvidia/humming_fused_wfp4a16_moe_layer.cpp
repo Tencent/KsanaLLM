@@ -237,7 +237,7 @@ size_t HummingFusedWfp4A16MoeLayer::GetWorkspaceSizeT() {
   return ws_.total_size;
 }
 
-Status HummingFusedWfp4A16MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status HummingFusedWfp4A16MoeLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   // Reuse profile_iters_/warmup_iters_ read in Init() to avoid inconsistent reads of QUANT_PROFILE.
   if (profile_iters_ == 0) {
     KLLM_LOG_DEBUG << "QUANT_PROFILE==0, skipping humming profiling";

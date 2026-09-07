@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "configure/model_config_parser.h"
+#include "configure/model_structures.h"
 #include "nlohmann/json.hpp"
 
 namespace ksana_llm {

@@ -3,6 +3,8 @@
 ==============================================================================*/
 
 #include "models/base/attention_meta/mla_shared_attention_meta.h"
+#include "configure/environment.h"
+#include "utils/singleton.h"
 
 #ifdef ENABLE_CUDA
 #  include "csrc/kernels/nvidia/flash_mla/flash_mla.h"
@@ -12,10 +14,10 @@
 
 namespace ksana_llm {
 
-void MLASharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                  size_t decode_token_num_threshold, int rank) {
+void MLASharedAttentionMeta::Init(const RuntimeConfig& runtime_config, size_t decode_token_num_threshold, int rank) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
 #if defined(ENABLE_CUDA) || defined(ENABLE_KUNLUN)
-  if (!model_config.use_mla) {
+  if (base_cfg->mla == nullptr) {
     return;
   }
 
@@ -23,12 +25,12 @@ void MLASharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
 #endif
 
 #ifdef ENABLE_CUDA
-  const size_t head_num_per_tp = model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  const size_t head_num_per_tp = base_cfg->head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
 
   num_splits = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {max_batch_size + 1 + decode_token_num_threshold});
 
   for (size_t q_len = 1; q_len <= decode_token_num_threshold; ++q_len) {
-    if (model_config.use_dsa) {
+    if (base_cfg->dsa != nullptr) {
       tile_scheduler_metadatas.emplace_back(
           MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
           std::vector<size_t>{static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(head_num_per_tp, q_len)),
@@ -43,7 +45,7 @@ void MLASharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
     }
   }
 
-  if (model_config.use_dsa) {
+  if (base_cfg->dsa != nullptr) {
     tile_scheduler_metadatas.emplace_back(
         MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
         std::vector<size_t>{static_cast<size_t>(llm_kernels::nvidia::GetNumSmParts(head_num_per_tp, 1)),

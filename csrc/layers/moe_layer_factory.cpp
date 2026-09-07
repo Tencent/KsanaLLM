@@ -3,6 +3,7 @@
 ==============================================================================*/
 #include "layers/moe_layer_factory.h"
 
+#include "configure/environment.h"
 #include "layers/batched_matmul_layer.h"
 #include "layers/blockwise_matmul_layer.h"
 #include "layers/cutlass_group_wint4afp8_moe_layer.h"
@@ -19,14 +20,14 @@
 #include "layers/moe_layer.h"
 
 #ifdef ENABLE_KUNLUN
-#include "layers/kunlun_moe_layer.h"
+#  include "layers/kunlun_moe_layer.h"
 #endif
 
 namespace ksana_llm {
 
-MoeLayerFactory::MoeLayerFactory(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                                 std::shared_ptr<Context> context)
-    : model_config_(model_config), runtime_config_(runtime_config), rank_(rank), context_(context) {
+MoeLayerFactory::MoeLayerFactory(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context)
+    : runtime_config_(runtime_config), rank_(rank), context_(context) {
+  base_cfg_ = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   expert_parallel_manager_ = std::make_shared<ExpertParallelManager>();
 
 #ifdef ENABLE_CUDA
@@ -130,16 +131,20 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
                                                                   DataType output_type, int layer_idx,
                                                                   const std::vector<std::any>& init_params) {
   // moe layer   (weight_names[0]: up_gate_experts, weight_names[1]: down_experts)
-  bool use_vllm_moe = model_config_.moe_config.use_vllm_moe;
-  size_t hidden_size = static_cast<size_t>(model_config_.hidden_units);
-  size_t moe_hidden_size = model_config_.moe_config.routed_expert_hidden_size > 0
-                               ? model_config_.moe_config.routed_expert_hidden_size
-                               : hidden_size;
+  // Non-quantized models leave base_cfg_->quant null; fall back to a default
+  // QuantConfig so the value-semantics below behave like the legacy quant_config
+  // value member (QUANT_NONE by default).
+  static const QuantConfig kDefaultQuantConfig;
+  const QuantConfig* quant_cfg = base_cfg_->quant != nullptr ? base_cfg_->quant : &kDefaultQuantConfig;
+  bool use_vllm_moe = base_cfg_->moe->use_vllm_moe;
+  size_t hidden_size = static_cast<size_t>(base_cfg_->hidden_units);
+  size_t moe_hidden_size =
+      base_cfg_->moe->routed_expert_hidden_size > 0 ? base_cfg_->moe->routed_expert_hidden_size : hidden_size;
   size_t moe_inter_size_per_rank = static_cast<size_t>(
-      DivRoundUp(model_config_.moe_config.moe_inter_size, runtime_config_.parallel_basic_config.moe_tensor_para_size));
+      DivRoundUp(base_cfg_->moe->moe_inter_size, runtime_config_.parallel_basic_config.moe_tensor_para_size));
   size_t expert_num_per_node =
-      model_config_.moe_config.num_experts / (runtime_config_.parallel_basic_config.expert_parallel_size *
-                                              runtime_config_.parallel_basic_config.expert_world_size);
+      base_cfg_->moe->num_experts / (runtime_config_.parallel_basic_config.expert_parallel_size *
+                                     runtime_config_.parallel_basic_config.expert_world_size);
   // Expert count check
   size_t up_gate_experts_num = base_weight->GetModelWeights(weight_names[0]).shape[0];
   size_t down_experts_num = base_weight->GetModelWeights(weight_names[1]).shape[0];
@@ -147,16 +152,16 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
                        fmt::format("up_gate experts {} != down_experts {}", up_gate_experts_num, down_experts_num));
   // Parse enable_moe_int4
   bool enable_moe_int4 = false;
-  if (model_config_.quant_config.method == QUANT_GPTQ && model_config_.quant_config.bits == 4) {
+  if (quant_cfg->method == QUANT_GPTQ && quant_cfg->bits == 4) {
     enable_moe_int4 = true;
 #ifdef ENABLE_KUNLUN
-  } else if (model_config_.quant_config.method == QUANT_W4A8_KLX) {
+  } else if (quant_cfg->method == QUANT_W4A8_KLX) {
     // W4A8_KLX: expert weights are INT4 packed into INT8 (pack_factor=2)
     enable_moe_int4 = true;
 #endif
-  } else if (model_config_.quant_config.method != QUANT_GPTQ && model_config_.sub_quant_configs.size() > 0) {
+  } else if (quant_cfg->method != QUANT_GPTQ && base_cfg_->sub_quant_configs.size() > 0) {
     // Check for mixed quantization with W4A8_AWQ or GPTQ for experts
-    for (const auto& sub_config : model_config_.sub_quant_configs) {
+    for (const auto& sub_config : base_cfg_->sub_quant_configs) {
       if (sub_config.method == QUANT_W4A8_AWQ || sub_config.method == QUANT_GPTQ) {
         for (const std::string& pattern_layer : sub_config.pattern_layers) {
           if (weight_names[0].find(pattern_layer) != std::string::npos) {
@@ -177,7 +182,7 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
     }
   }
   // Detect FP4 expert weights
-  bool enable_moe_fp4 = (model_config_.quant_config.expert_dtype == "fp4");
+  bool enable_moe_fp4 = (quant_cfg->expert_dtype == "fp4");
   // MoE layer size check
   size_t up_gate_hidden_size = base_weight->GetModelWeights(weight_names[0]).shape[2];
   size_t down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[1];
@@ -198,12 +203,12 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
       down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[1];
     } else if (use_vllm_moe) {
       // vLLM path: int32 packed
-      up_gate_hidden_size = up_gate_hidden_size / 4 * (32 / model_config_.quant_config.bits);
+      up_gate_hidden_size = up_gate_hidden_size / 4 * (32 / quant_cfg->bits);
     } else {
       // Marlin GPTQ path
       up_gate_hidden_size =
-          base_weight->GetModelWeights(weight_names[0]).shape[1] / (sizeof(int) / model_config_.quant_config.bits) * 16;
-      down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[2] / model_config_.quant_config.bits * 2;
+          base_weight->GetModelWeights(weight_names[0]).shape[1] / (sizeof(int) / quant_cfg->bits) * 16;
+      down_hidden_size = base_weight->GetModelWeights(weight_names[1]).shape[2] / quant_cfg->bits * 2;
     }
   }
   KLLM_CHECK_WITH_INFO(up_gate_hidden_size == down_hidden_size,
@@ -222,18 +227,18 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
   moe_params.expert_num_per_node = expert_num_per_node;
   moe_params.expert_hidden_size = moe_hidden_size;
   moe_params.expert_inter_size = moe_inter_size_per_rank;
-  moe_params.expert_topk = model_config_.moe_config.experts_topk;
+  moe_params.expert_topk = base_cfg_->moe->experts_topk;
   moe_params.tp_size = runtime_config_.parallel_basic_config.tensor_parallel_size;
   moe_params.use_vllm_moe = use_vllm_moe;
-  moe_params.num_expert_group = model_config_.moe_config.num_expert_group;
-  moe_params.expert_groups_topk = model_config_.moe_config.expert_groups_topk;
-  moe_params.scoring_func = model_config_.moe_config.scoring_func;
-  moe_params.topk_method = model_config_.moe_config.topk_method;
-  moe_params.norm_topk_prob = model_config_.moe_config.norm_topk_prob;
-  moe_params.routed_scaling_factor = model_config_.moe_config.routed_scaling_factor;
-  moe_params.use_e_score_correction_bias = model_config_.moe_config.use_e_score_correction_bias;
+  moe_params.num_expert_group = base_cfg_->moe->num_expert_group;
+  moe_params.expert_groups_topk = base_cfg_->moe->expert_groups_topk;
+  moe_params.scoring_func = base_cfg_->moe->scoring_func;
+  moe_params.topk_method = base_cfg_->moe->topk_method;
+  moe_params.norm_topk_prob = base_cfg_->moe->norm_topk_prob;
+  moe_params.routed_scaling_factor = base_cfg_->moe->routed_scaling_factor;
+  moe_params.use_e_score_correction_bias = base_cfg_->moe->use_e_score_correction_bias;
   moe_params.enable_full_shared_expert = runtime_config_.enable_full_shared_expert;
-  if (!enable_moe_int4 && !enable_moe_fp4 && model_config_.quant_config.is_fp8_blockwise) {
+  if (!enable_moe_int4 && !enable_moe_fp4 && quant_cfg->is_fp8_blockwise) {
     moe_params.fp8_weight_dtype = DataType::TYPE_BLOCK_FP8_E4M3;
   } else if (!enable_moe_int4 && !enable_moe_fp4 && weight_type == TYPE_FP8_E4M3) {
     moe_params.fp8_weight_dtype = DataType::TYPE_FP8_E4M3;
@@ -251,8 +256,8 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
     } else {
       moe_params.int_weight_dtype = TYPE_I4_GROUP;
     }
-    size_t group_size = model_config_.quant_config.group_size;
-    for (const auto& sub_config : model_config_.sub_quant_configs) {
+    size_t group_size = quant_cfg->group_size;
+    for (const auto& sub_config : base_cfg_->sub_quant_configs) {
       if (sub_config.method == QUANT_W4A8_AWQ || sub_config.method == QUANT_GPTQ) {
         group_size = sub_config.group_size;
         break;
@@ -263,13 +268,13 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
     moe_params.int_weight_dtype = DataType::TYPE_INVALID;
     moe_params.group_size = 0;
   }
-  moe_params.apply_weight = model_config_.moe_config.apply_weight;
-  moe_params.swiglu_limit = model_config_.swiglu_limit;
-  moe_params.num_hash_layers = static_cast<uint32_t>(model_config_.num_hash_layers);
-  moe_params.vocab_size = static_cast<uint32_t>(model_config_.vocab_size);
-  moe_params.situ_beta = model_config_.situ_beta;
-  moe_params.situ_linear_beta = model_config_.situ_linear_beta;
-  moe_params.activation_function = model_config_.activation_function;
+  moe_params.apply_weight = base_cfg_->moe->apply_weight;
+  moe_params.swiglu_limit = base_cfg_->swiglu_limit;
+  moe_params.situ_beta = base_cfg_->moe->situ_beta;
+  moe_params.situ_linear_beta = base_cfg_->moe->situ_linear_beta;
+  moe_params.num_hash_layers = static_cast<uint32_t>(base_cfg_->num_hash_layers);
+  moe_params.vocab_size = static_cast<uint32_t>(base_cfg_->vocab_size);
+  moe_params.activation_function = base_cfg_->activation_function;
 
   std::vector<std::any> moe_matmul_param = {moe_params};
 
@@ -288,7 +293,7 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
   }
   // FP8 MoE layer creation
   if (weight_type == TYPE_FP8_E4M3) {
-    if (model_config_.quant_config.is_fp8_blockwise) {
+    if (quant_cfg->is_fp8_blockwise) {
       // Blockwise FP8 always lands on MoeLayer; it decides internally whether the fused MoE is
       // Triton's or hpc-ops'.
       return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_BLOCK_FP8_E4M3,
@@ -299,12 +304,11 @@ std::shared_ptr<BaseMoeLayer> MoeLayerFactory::AutoCreateMoeLayer(std::shared_pt
     if (runtime_config_.moe_backend_config.use_hpc_moe && input_type == TYPE_BF16 && output_type == TYPE_BF16) {
       return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_FP8_E4M3, HPC_MOE_BACKEND);
     }
-    return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_FP8_E4M3,
-                       DEFAULT_MOE_BACKEND);
+    return CreateLayer(weight_type, input_type, output_type, moe_matmul_param, MOE_QUANT_FP8_E4M3, DEFAULT_MOE_BACKEND);
   }
   // INT4 MoE layer creation (NVIDIA/Ascend backends only; Kunlun W4A8_KLX uses default MoE path)
 #ifdef ENABLE_KUNLUN
-  if (enable_moe_int4 && model_config_.quant_config.method != QUANT_W4A8_KLX) {
+  if (enable_moe_int4 && quant_cfg->method != QUANT_W4A8_KLX) {
 #else
   if (enable_moe_int4) {
 #endif

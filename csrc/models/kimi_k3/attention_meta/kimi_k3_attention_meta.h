@@ -27,7 +27,7 @@ struct KimiK3SharedAttentionMeta : public DeepSeekV3SharedAttentionMeta {
   // Reuse slot resource from the deepseek-v4 compressor.
   CompressorSlotResource* slot_resource_ = nullptr;
 
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 };
 

@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <string>
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 
 namespace ksana_llm {
@@ -36,7 +35,7 @@ class FastPathController {
   // 启动期 check，依据各项配置硬性筛选；任一不满足则禁用并写入 disable_reason。
   // 重复调用会覆盖之前的结果（一般只在 Engine 启动时调一次）。
   void InitializeAtStartup(const BatchSchedulerConfig& sched_cfg, const RuntimeConfig& runtime_cfg,
-                           const ModelConfig& model_cfg);
+                           const std::string& model_type);
 
   // 启动期 check 是否通过（所有硬条件均满足）。
   bool IsEnabledAtStartup() const { return enabled_at_startup_.load(std::memory_order_relaxed); }

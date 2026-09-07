@@ -5,21 +5,21 @@
 #include <stdlib.h>
 #include <filesystem>
 
-#include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
+#include "cache_manager/prefix_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/qwen/qwen_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
 
 using namespace ksana_llm;
 
@@ -52,8 +52,8 @@ class QwenTest : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -102,7 +102,7 @@ class QwenTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -121,6 +121,11 @@ class QwenTest : public testing::Test {
   void TestQwenForward() {
     int device_id = 0;
     SetDevice(device_id);
+    std::filesystem::path model_path(model_config->path);
+    if (!std::filesystem::exists(model_path)) {
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
+      EXPECT_TRUE(std::filesystem::exists(model_path));
+    }
     Event start;
     Event stop;
     float milliseconds = 0;
@@ -128,12 +133,9 @@ class QwenTest : public testing::Test {
     EventCreate(&start);
     EventCreate(&stop);
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight();
+    auto qwen_weight = LoadTestWeights(*model_config, runtime_config, context);
     std::shared_ptr<QwenModel> qwen =
-        std::make_shared<QwenModel>(model_config, runtime_config, device_id, context, qwen_weight, block_cache_layout_);
+        std::make_shared<QwenModel>(runtime_config, device_id, context, qwen_weight, block_cache_layout_);
 
     // ContextDecode
     auto forward = std::make_unique<ForwardRequest>();
@@ -157,7 +159,7 @@ class QwenTest : public testing::Test {
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
     forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     // AppendFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward->atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
@@ -241,8 +243,8 @@ class QwenTest : public testing::Test {
     sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
-    EXPECT_EQ(14582, generated_tokens0[0]);
-    EXPECT_EQ(14582, generated_tokens1[0]);
+    EXPECT_EQ(198, generated_tokens0[0]);
+    EXPECT_EQ(198, generated_tokens1[0]);
 
     // Decode
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
@@ -257,8 +259,8 @@ class QwenTest : public testing::Test {
     sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
-    EXPECT_EQ(14582, generated_tokens0[0]);
-    EXPECT_EQ(14582, generated_tokens1[0]);
+    EXPECT_EQ(262, generated_tokens0[0]);
+    EXPECT_EQ(262, generated_tokens1[0]);
 
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).emplace_back(generated_tokens1[0]);
@@ -273,8 +275,8 @@ class QwenTest : public testing::Test {
     sampler->Sampling(sample_reqs, context->device->GetPrimaryComputeStream());
     std::cout << fmt::format("generated_tokens0: {}, generated_tokens1: {}", generated_tokens0[0], generated_tokens1[0])
               << std::endl;
-    EXPECT_EQ(14582, generated_tokens0[0]);
-    EXPECT_EQ(14582, generated_tokens1[0]);
+    EXPECT_EQ(366, generated_tokens0[0]);
+    EXPECT_EQ(366, generated_tokens1[0]);
     (*forward_reqs[0].forwarding_tokens).emplace_back(generated_tokens0[0]);
     (*forward_reqs[1].forwarding_tokens).emplace_back(generated_tokens1[0]);
     generated_tokens0.clear();
@@ -307,12 +309,9 @@ class QwenTest : public testing::Test {
     int device_id = 0;
     SetDevice(device_id);
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> qwen_weight = weight_instance->GetWeight();
+    auto qwen_weight = LoadTestWeights(*model_config, runtime_config, context);
     std::shared_ptr<QwenModel> qwen =
-        std::make_shared<QwenModel>(model_config, runtime_config, device_id, context, qwen_weight, block_cache_layout_);
+        std::make_shared<QwenModel>(runtime_config, device_id, context, qwen_weight, block_cache_layout_);
 
     const std::vector<int> input_ids_0 = {233, 1203, 5};
     const std::vector<int> input_ids_1 = {233, 1203, 9};
@@ -371,7 +370,7 @@ class QwenTest : public testing::Test {
         engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
         executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, req->kv_cache_ptrs);
         req->atb_kv_cache_base_blk_ids.assign(1, {});
-        BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+        BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                                  req->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
         for (int block_idx = 0; block_idx < use_block_num; ++block_idx) {
           Memset(req->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -429,9 +428,9 @@ TEST_F(QwenTest, QwenForwardTest) {
 
 TEST_F(QwenTest, ForwardBF16WithBatchSharedTest) {
 #ifdef ENABLE_CUDA
-  model_config.is_quant = false;
-  model_config.weight_data_type = TYPE_BF16;
-  runtime_config.inter_data_type = model_config.weight_data_type;
+  model_config->quant = nullptr;
+  model_config->weight_data_type = TYPE_BF16;
+  runtime_config.inter_data_type = model_config->weight_data_type;
   std::cout << "Test BF16 weight_data_type forward with batch shared." << std::endl;
   TestQwenForwardWithBatchShared();
 #endif

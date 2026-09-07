@@ -10,17 +10,17 @@
 #include "cache_manager/default_cache_manager.h"
 #include "configure/json_config_utils.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
 #include "models/mixtral/mixtral_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
+#include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
-#include "test.h"
 
 using namespace ksana_llm;
 
@@ -58,7 +58,7 @@ class MixtralTest : public testing::Test {
       out_file_bf16.close();
     }
 
-    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json,初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / yaml_path;
@@ -76,8 +76,8 @@ class MixtralTest : public testing::Test {
 
     env->ParseConfig(config_path, model_path);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -132,7 +132,7 @@ class MixtralTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -156,9 +156,9 @@ class MixtralTest : public testing::Test {
   void TestMixtralForward() {
     int device_id = 0;
     SetDevice(device_id);
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
     }
     Event start;
@@ -168,13 +168,10 @@ class MixtralTest : public testing::Test {
     EventCreate(&start);
     EventCreate(&stop);
 
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> mixtral_weight = weight_instance->GetWeight();
+    auto mixtral_weight = LoadTestWeights(*model_config, runtime_config, context);
 
-    std::shared_ptr<MixtralModel> mixtral = std::make_shared<MixtralModel>(
-        model_config, runtime_config, device_id, context, mixtral_weight, block_cache_layout_);
+    std::shared_ptr<MixtralModel> mixtral =
+        std::make_shared<MixtralModel>(runtime_config, device_id, context, mixtral_weight, block_cache_layout_);
 
     // ContextDecode
     auto forward = std::make_unique<ForwardRequest>();
@@ -198,7 +195,7 @@ class MixtralTest : public testing::Test {
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
 
     forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     // AppendFlatKVCacheBlkIds(model_config.num_layer, {block_ids}, forward->atb_kv_cache_base_blk_ids, cache_manager);
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
@@ -346,7 +343,6 @@ class MixtralTest : public testing::Test {
 TEST_F(MixtralTest, BF16ForwardTest) {
 #ifdef ENABLE_CUDA
   runtime_config.inter_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_NONE;
   std::cout << "Test TYPE_BF16 weight_data_type forward->" << std::endl;
   TestMixtralForward<bfloat16>();
 #endif

@@ -16,6 +16,7 @@
 #include "device/device_types.h"
 #include "layers/layer_workspace_manager.h"
 #include "layers/layernorm_layer.h"
+#include "models/base/base_model_config.h"
 #include "test.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/singleton.h"
@@ -41,6 +42,7 @@ class LayerTest : public testing::Test {
     model_config.head_num = 32;
     model_config.size_per_head = 128;
     model_config.inter_size = 11008;
+    model_config.hidden_units = model_config.head_num * model_config.size_per_head;
     model_config.num_layer = 32;
     model_config.vocab_size = 32000;
     runtime_config.parallel_basic_config.tensor_parallel_size = 1;
@@ -103,7 +105,7 @@ class LayerTest : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  BaseModelConfig model_config;
   RuntimeConfig runtime_config;
   std::shared_ptr<Context> context_{nullptr};
 };

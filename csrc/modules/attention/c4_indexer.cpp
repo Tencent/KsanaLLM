@@ -22,26 +22,25 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
                      const ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx) {
   const auto& attn_config = model_creation_config.attn_config;
-  const auto& model_config = attn_config.model_config;
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   const auto& runtime_config = creation_context.runtime_config;
 
-  KLLM_CHECK_WITH_INFO(
-      layer_idx >= 0 && layer_idx < static_cast<int>(model_config.dsv4_attn_config.compress_ratios.size()),
-      "layer_idx out of bounds for compress_ratios array");
-  const uint32_t compress_ratio = model_config.dsv4_attn_config.compress_ratios[layer_idx];
+  KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(base_cfg->dsv4_attn->compress_ratios.size()),
+                       "layer_idx out of bounds for compress_ratios array");
+  const uint32_t compress_ratio = base_cfg->dsv4_attn->compress_ratios[layer_idx];
   KLLM_CHECK_WITH_INFO(compress_ratio == 4, "C4Indexer requires compress_ratio == 4");
 
   // Initialize dimensions from model config
-  KLLM_CHECK_WITH_INFO(model_config.use_dsa, "C4Indexer requires use_dsa == true");
-  n_heads_ = model_config.dsa_config.index_n_heads;
-  head_dim_ = model_config.dsa_config.index_head_dim;
-  index_topk_ = model_config.dsa_config.index_topk;
+  KLLM_CHECK_WITH_INFO(base_cfg->dsa != nullptr, "C4Indexer requires dsa != nullptr");
+  n_heads_ = base_cfg->dsa->index_n_heads;
+  head_dim_ = base_cfg->dsa->index_head_dim;
+  index_topk_ = base_cfg->dsa->index_topk;
 
   // block_size refers to the number of tokens in one block
   block_size_ = runtime_config.attn_backend_config.block_token_num;
 
   const std::string layer_prefix = fmt::format("model.layers.{}.self_attn.indexer", layer_idx);
-  const auto& linear_compute_backend = model_config.quant_config.backend;
+  const auto& linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
 
   // Initialize linear layers
   wq_b_ = std::make_unique<Linear>(layer_prefix + ".wq_b.weight", creation_context, linear_compute_backend);
@@ -58,30 +57,30 @@ C4Indexer::C4Indexer(int layer_idx, const LayerCreationContext& creation_context
   paged_sparse_mla_indexer_layer_ = std::make_unique<PagedSparseMlaIndexerLayer>();
 
   std::vector<std::any> indexer_param;
-  indexer_param.push_back(static_cast<int>(n_heads_));   // n_heads
-  indexer_param.push_back(static_cast<int>(head_dim_));  // head_dim
-  indexer_param.push_back(
-      static_cast<int>(attn_config.model_config.dsv4_attn_config.qk_rope_head_dim));  // rope_head_dim
-  indexer_param.push_back(static_cast<int>(index_topk_));                             // index_topk
-  indexer_param.push_back(static_cast<int>(block_size_));                             // block_size (kv block size)
-  indexer_param.push_back(128);                                     // quant_block_size (quantization block size)
-  indexer_param.push_back(attn_config.position_encoding);           // rotary_embedding type
-  indexer_param.push_back(attn_config.compress_rope_theta);         // rope_theta
-  indexer_param.push_back(attn_config.compress_cos_sin_cache_ptr);  // cos/sin cache
-  indexer_param.push_back(attn_config.model_config.rope_scaling_factor_config);  // rope scaling
-  indexer_param.push_back(static_cast<int>(attn_config.max_batch_size));         // max_batch_size
-  indexer_param.push_back(attn_config.max_position_embeddings);                  // max_seq_len
-  indexer_param.push_back(attn_config.idx);                                      // local_layer_idx
-  indexer_param.push_back(static_cast<int>(attn_config.layer_num_on_node));      // layer_num_on_node
-  indexer_param.push_back(model_config.dsa_config.indexer_rope_interleave);      // rope_interleave
-  indexer_param.push_back(model_config.quant_config.scale_fmt);                  // scale_fmt
-  indexer_param.push_back(compress_ratio);                                       // compress_ratio
+  indexer_param.push_back(static_cast<int>(n_heads_));                                            // n_heads
+  indexer_param.push_back(static_cast<int>(head_dim_));                                           // head_dim
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.dsv4_attn->qk_rope_head_dim));  // rope_head_dim
+  indexer_param.push_back(static_cast<int>(index_topk_));                                         // index_topk
+  indexer_param.push_back(static_cast<int>(block_size_));             // block_size (kv block size)
+  indexer_param.push_back(128);                                       // quant_block_size (quantization block size)
+  indexer_param.push_back(attn_config.layer_info.position_encoding);  // rotary_embedding type
+  indexer_param.push_back(attn_config.compress_rope_theta);           // rope_theta
+  indexer_param.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);                   // cos/sin cache
+  indexer_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);         // rope scaling
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.max_batch_size));             // max_batch_size
+  indexer_param.push_back(base_cfg->max_position_embeddings);                                   // max_seq_len
+  indexer_param.push_back(attn_config.idx);                                                     // local_layer_idx
+  indexer_param.push_back(static_cast<int>(attn_config.layer_info.layer_num_on_node));          // layer_num_on_node
+  indexer_param.push_back(base_cfg->dsa->indexer_rope_interleave);                              // rope_interleave
+  indexer_param.push_back(base_cfg->quant ? base_cfg->quant->scale_fmt : std::string("none"));  // scale_fmt
+  indexer_param.push_back(compress_ratio);                                                      // compress_ratio
   flash_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   flash_sparse_mla_indexer_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(flash_sparse_mla_indexer_layer_->GetWorkspaceSize()));
 
-  indexer_param.push_back(static_cast<int>(attn_config.max_decode_tokens_per_req));  // max_decode_tokens_per_req
+  indexer_param.push_back(
+      static_cast<int>(attn_config.layer_info.max_decode_tokens_per_req));  // max_decode_tokens_per_req
   paged_sparse_mla_indexer_layer_->Init(indexer_param, creation_context.runtime_config, creation_context.context,
                                         creation_context.rank);
   paged_sparse_mla_indexer_layer_->SetWorkspaceBuffer(

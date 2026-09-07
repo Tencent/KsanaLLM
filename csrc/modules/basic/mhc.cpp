@@ -9,14 +9,23 @@
 
 namespace ksana_llm {
 
+namespace {
+
+const MhcConfig& RequireMhcConfig(const BaseModelConfig* base_cfg) {
+  KLLM_CHECK_WITH_INFO(base_cfg->mhc != nullptr, "Mhc module requires a non-null mhc config");
+  return *base_cfg->mhc;
+}
+
+}  // namespace
+
 Mhc::Mhc(const std::string& weight_name, const LayerCreationContext& creation_context, MhcBuffers& mhc_buffers,
          const std::string& norm_weight_name)
     : context_(creation_context.context),
-      mhc_config_(creation_context.model_config.mhc_config),
+      mhc_config_(RequireMhcConfig(creation_context.base_cfg)),
       mhc_buffers_(mhc_buffers) {
   mhc_layer_ = std::make_unique<MhcLayer>();
-  mhc_layer_->Init({creation_context.model_config.layernorm_eps, mhc_config_.hc_mult, mhc_config_.hc_sinkhorn_iters,
-                    mhc_config_.hc_eps, creation_context.model_config.hidden_units},
+  mhc_layer_->Init({creation_context.base_cfg->layernorm_eps, mhc_config_.hc_mult, mhc_config_.hc_sinkhorn_iters,
+                    mhc_config_.hc_eps, creation_context.base_cfg->hidden_units},
                    creation_context.runtime_config, creation_context.context, creation_context.rank);
   if (!weight_name.empty()) {
     fn_weight_ = creation_context.base_weight->GetModelWeights(weight_name + "_fn");

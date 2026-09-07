@@ -108,7 +108,7 @@ TEST_F(ArcHunyuanVideoConfigParserTest, ParseModelConfigBasic) {
   EXPECT_FALSE(arc_config->tie_word_embeddings);
 
   // Verify quant fields
-  EXPECT_TRUE(arc_config->is_quant);
+  EXPECT_NE(arc_config->quant, nullptr);
   EXPECT_EQ(arc_config->quant_config.method, QUANT_FP8_E4M3);
   EXPECT_TRUE(arc_config->quant_config.is_checkpoint_fp8_serialized);
   EXPECT_TRUE(arc_config->quant_config.is_activation_scheme_static);
@@ -116,7 +116,7 @@ TEST_F(ArcHunyuanVideoConfigParserTest, ParseModelConfigBasic) {
   // Without quantization
   nlohmann::json config_no_quant = CreateBaseConfig();
   auto arc_config_no_quant = ParseConfig(config_no_quant);
-  EXPECT_FALSE(arc_config_no_quant->is_quant);
+  EXPECT_EQ(arc_config_no_quant->quant, nullptr);
 }
 
 // Test special field handling: missing text_config, tie_word_embeddings, head_groups
@@ -251,7 +251,7 @@ TEST_F(ArcHunyuanVideoConfigParserTest, ParseQuantConfig) {
   nlohmann::json config = CreateBaseConfig();
   config["quantization_config"] = {{"quant_method", "fp8"}, {"activation_scheme", "static"}};
   auto arc_config = ParseConfig(config);
-  EXPECT_TRUE(arc_config->is_quant);
+  EXPECT_NE(arc_config->quant, nullptr);
   EXPECT_EQ(arc_config->quant_config.method, QUANT_FP8_E4M3);
   EXPECT_TRUE(arc_config->quant_config.is_checkpoint_fp8_serialized);
   EXPECT_TRUE(arc_config->quant_config.is_activation_scheme_static);
@@ -260,7 +260,7 @@ TEST_F(ArcHunyuanVideoConfigParserTest, ParseQuantConfig) {
   config = CreateBaseConfig();
   config["quantization_config"] = {{"quant_method", "fp8"}};
   arc_config = ParseConfig(config);
-  EXPECT_TRUE(arc_config->is_quant);
+  EXPECT_NE(arc_config->quant, nullptr);
   EXPECT_EQ(arc_config->quant_config.method, QUANT_FP8_E4M3);
   EXPECT_TRUE(arc_config->quant_config.is_checkpoint_fp8_serialized);
   EXPECT_FALSE(arc_config->quant_config.is_activation_scheme_static);
@@ -269,13 +269,13 @@ TEST_F(ArcHunyuanVideoConfigParserTest, ParseQuantConfig) {
   config = CreateBaseConfig();
   config["quantization_config"] = {{"quant_method", "fp8"}, {"activation_scheme", "dynamic"}};
   arc_config = ParseConfig(config);
-  EXPECT_TRUE(arc_config->is_quant);
+  EXPECT_NE(arc_config->quant, nullptr);
   EXPECT_FALSE(arc_config->quant_config.is_activation_scheme_static);
 
   // No quantization config
   config = CreateBaseConfig();
   arc_config = ParseConfig(config);
-  EXPECT_FALSE(arc_config->is_quant);
+  EXPECT_EQ(arc_config->quant, nullptr);
 
   // Unsupported quant_method should throw
   config = CreateBaseConfig();
@@ -346,6 +346,6 @@ TEST_F(ArcHunyuanVideoConfigParserTest, ParseModelConfigDefaultsAndComprehensive
   EXPECT_EQ(arc_config->activation_function, "gelu");
   EXPECT_EQ(arc_config->head_groups, 4);
   EXPECT_EQ(arc_config->weight_data_type, TYPE_FP16);
-  EXPECT_TRUE(arc_config->is_quant);
+  EXPECT_NE(arc_config->quant, nullptr);
   EXPECT_EQ(arc_config->quant_config.method, QUANT_FP8_E4M3);
 }

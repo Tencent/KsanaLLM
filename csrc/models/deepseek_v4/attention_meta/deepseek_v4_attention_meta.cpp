@@ -18,13 +18,16 @@
 #include "utils/logger.h"
 #include "utils/memory_utils.h"
 #include "utils/status.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
-void CompressorSharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                         int layer_num_on_node_param, int layer_start_on_node_param, int rank,
+void CompressorSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param,
+                                         int layer_start_on_node_param, int rank,
                                          std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
-  if (!model_config.use_dsv4_attn) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+
+  if (base_cfg->dsv4_attn == nullptr) {
     return;
   }
 
@@ -84,7 +87,7 @@ void CompressorSharedAttentionMeta::Init(const ModelConfig& model_config, const 
   const auto c4_state_layout = block_cache_layout->GetBlockCacheLayout("C4-state");
   const auto c4_indexer_state_layout = block_cache_layout->GetBlockCacheLayout("indexer-state");
   const auto c128_state_layout = block_cache_layout->GetBlockCacheLayout("C128-state");
-  const auto& compress_ratios = model_config.dsv4_attn_config.compress_ratios;
+  const auto& compress_ratios = base_cfg->dsv4_attn->compress_ratios;
 
   for (int layer_idx = 0; layer_idx < layer_num_on_node; ++layer_idx) {
     const auto c4_offsets = c4_state_layout->GetKvCacheLayerOffsets(layer_idx, "attention");
@@ -135,10 +138,11 @@ void CompressorSharedAttentionMeta::Init(const ModelConfig& model_config, const 
       max_pp_batch_num);
 }
 
-void MqaSharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                  int layer_num_on_node_param, int rank,
+void MqaSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param, int rank,
                                   std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
-  if (!model_config.use_dsv4_attn) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+
+  if (base_cfg->dsv4_attn == nullptr) {
     return;
   }
 
@@ -147,13 +151,12 @@ void MqaSharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
   attn_dp_rank_id = static_cast<uint32_t>(rank % runtime_config.parallel_basic_config.attn_tensor_parallel_size);
   block_size = runtime_config.attn_backend_config.block_size;
   block_token_num = runtime_config.attn_backend_config.block_token_num;
-  index_topk = model_config.dsa_config.index_topk;
+  index_topk = base_cfg->dsa->index_topk;
 
   KLLM_CHECK_WITH_INFO(block_token_num % static_cast<int>(kC4Ratio) == 0, "block_token_num must be a multiple of 4");
   KLLM_CHECK_WITH_INFO(block_token_num % static_cast<int>(kC128Ratio) == 0,
                        "block_token_num must be a multiple of 128");
-  KLLM_CHECK_WITH_INFO(model_config.dsv4_attn_config.sliding_window == static_cast<int>(kSwaSize),
-                       "sliding_window must be 128");
+  KLLM_CHECK_WITH_INFO(base_cfg->dsv4_attn->sliding_window == static_cast<int>(kSwaSize), "sliding_window must be 128");
   KLLM_CHECK_WITH_INFO(index_topk % static_cast<int>(kTopkBlockSize) == 0,
                        "index_topk must be a multiple of kTopkBlockSize");
 
@@ -170,7 +173,7 @@ void MqaSharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
   const size_t max_token_num = runtime_config.max_step_token_num;
   const size_t max_seq_len = runtime_config.max_seq_len;
   // DSpark non-causal attention needs wider SWA indices: window + block_size tokens, aligned to kTopkBlockSize.
-  const size_t dspark_block_size = model_config.dspark_config.dspark_block_size;
+  const size_t dspark_block_size = base_cfg->dspark ? base_cfg->dspark->dspark_block_size : 0;
   const size_t effective_swa_size =
       dspark_block_size > 0 ? RoundUp(kSwaSize + dspark_block_size, kTopkBlockSize) : kSwaSize;
 
@@ -206,7 +209,7 @@ void MqaSharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
     // swa_block_size includes SWA + tail data for ALL layers; we must not touch tail data in
     // pre/post copy, so per_layer_swa_block_size = ComputeKeyValueHeadBytes (pure SWA KV only).
     per_layer_swa_block_size = static_cast<int>(
-        ComputeKeyValueHeadBytes(model_config, runtime_config.attn_backend_config.kv_cache_dtype, block_token_num));
+        ComputeKeyValueHeadBytes(*base_cfg, runtime_config.attn_backend_config.kv_cache_dtype, block_token_num));
     // Buffer slots per request = end_blk - swa_start_blk + 1 ≤ (kSwaSize + extend_len) / block_token_num + 2.
     // Total across the batch: extend tokens ≤ max_step_token_num, so
     //   total ≤ max_step_token_num / block_token_num + (kSwaSize / block_token_num + 2) * max_batch_size + 1.
@@ -264,7 +267,7 @@ void MqaSharedAttentionMeta::Init(const ModelConfig& model_config, const Runtime
   }
 
 #ifdef ENABLE_CUDA
-  const size_t head_num_per_tp = model_config.head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
+  const size_t head_num_per_tp = base_cfg->head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
   for (size_t q_len = 1; q_len <= GetDecodeTokenNumThreshold(); ++q_len) {
     c4_tile_scheduler_metadatas.emplace_back(
         MemoryLocation::LOCATION_DEVICE, TYPE_INT32,

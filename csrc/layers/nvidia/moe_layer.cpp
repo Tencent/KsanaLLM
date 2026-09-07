@@ -26,8 +26,8 @@ Status MoeLayer::Init(const std::vector<std::any>& parameters, const RuntimeConf
 
 size_t MoeLayer::GetWorkspaceSize() { DISPATCH_BY_3_DTYPE(inter_data_type_, GetWorkspaceSizeT); }
 
-Status MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
-  DISPATCH_BY_3_DTYPE(inter_data_type_, PreprocessT, model_config, runtime_config);
+Status MoeLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
+  DISPATCH_BY_3_DTYPE(inter_data_type_, PreprocessT, layer_info, runtime_config);
 }
 
 template <typename T>
@@ -298,7 +298,7 @@ Status MoeLayer::SetWorkspaceBuffer(const std::shared_ptr<Tensor>& workspace_buf
 }
 
 template <typename T>
-Status MoeLayer::PreprocessT(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) {
+Status MoeLayer::PreprocessT(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   config_map_.resize(runtime_config.max_batch_size + 1);
   for (size_t m = 1; m <= static_cast<size_t>(runtime_config.max_batch_size); m++) {
     size_t best_config_index = InvokeMoeGemmConfigProfile<T, T, T>(tactics_);

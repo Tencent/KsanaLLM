@@ -115,7 +115,7 @@ TEST_F(KimiK3ConfigParserTest, ParseModelConfigBasic) {
   EXPECT_FLOAT_EQ(cfg->activation_situ_linear_beta, 25.0f);
 
   // MLA config.
-  EXPECT_TRUE(cfg->use_mla);
+  EXPECT_NE(cfg->mla, nullptr);
   EXPECT_FALSE(cfg->kimi_linear_config.IsKdaLayer(0));
   EXPECT_TRUE(cfg->kimi_linear_config.IsKdaLayer(1));
   EXPECT_EQ(cfg->mla_config.q_lora_rank, 1536u);
@@ -129,7 +129,7 @@ TEST_F(KimiK3ConfigParserTest, ParseModelConfigBasic) {
   EXPECT_EQ(cfg->rotary_embedding, 64u);
 
   // MoE config.
-  EXPECT_TRUE(cfg->is_moe);
+  EXPECT_NE(cfg->moe, nullptr);
   EXPECT_TRUE(cfg->moe_config.use_vllm_moe);
   EXPECT_EQ(cfg->moe_config.num_experts, 896u);
   EXPECT_EQ(cfg->moe_config.moe_inter_size, 3072u);
@@ -194,7 +194,7 @@ TEST_F(KimiK3ConfigParserTest, ParseNestedTextConfig) {
   EXPECT_EQ(cfg->num_layer, 93u);
   EXPECT_TRUE(cfg->kimi_linear_config.use_full_rank_gate);
   EXPECT_EQ(cfg->kimi_linear_config.kda_layers.size(), 4u);
-  EXPECT_TRUE(cfg->use_mla);
+  EXPECT_NE(cfg->mla, nullptr);
 }
 
 // Test eos_token_id as array.

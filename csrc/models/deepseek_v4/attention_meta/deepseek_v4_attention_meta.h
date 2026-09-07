@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "configure/model_config.h"
 #include "models/base/attention_meta/attention_meta.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/c4_indexer_attention_meta.h"
@@ -81,9 +80,9 @@ struct CompressorSharedAttentionMeta {
   std::unordered_set<int64_t> tail_prepared_req_ids_;
 
   // Allocates all tensors and initialises slot management.
-  // No-op when use_dsv4_attn is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node,
-            int layer_start_on_node, int rank, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  // No-op when dsv4_attn is nullptr.
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int layer_start_on_node, int rank,
+            std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 };
 
 // MQA-specific shared tensors and persistent cross-batch state.
@@ -159,8 +158,8 @@ struct MqaSharedAttentionMeta {
   // startup via ResolveSwaBasePointers (no longer on first Prepare).
   bool layer_kv_cache_ptr_initialized = false;
 
-  // Allocates all tensors and initialises configuration. No-op when use_dsv4_attn is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
+  // Allocates all tensors and initialises configuration. No-op when dsv4_attn is nullptr.
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, int rank,
             std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // Resolves SWA pool base addresses eagerly: converts the per-layer offsets written by Init()

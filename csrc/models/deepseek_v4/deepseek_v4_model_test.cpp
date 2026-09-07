@@ -17,8 +17,7 @@ class DeepSeekV4Test : public DeepSeekV4TestBase {
     if (HasFatalFailure() || IsSkipped()) return;
 
     std::shared_ptr<BaseWeight> weight;
-    std::unique_ptr<WeightInstance> weight_inst;
-    auto model = CreateModel(&weight, &weight_inst);
+    auto model = CreateModel(&weight);
 
     std::vector<FlexibleCachedCopyTask> flex_tasks;
     EmbeddingSlice embedding_slice;

@@ -42,9 +42,10 @@ ModelCommunicator::ModelCommunicator(Tensor* input, int rank, const RuntimeConfi
     }
 
     // TODO(yfnjin): Temporarily disable trt reduce for mla-based models due to precision issues
-    ModelConfig model_config;
-    Singleton<Environment>::GetInstance()->GetModelConfig(model_config);
-    if ((tp_size_ == 2 || tp_size_ == 4) && (model_config.use_dsv4_attn || !model_config.use_mla)) {
+    auto base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
+    bool use_dsv4_attn = (base_cfg->dsv4_attn != nullptr);
+    bool use_mla = (base_cfg->mla != nullptr);
+    if ((tp_size_ == 2 || tp_size_ == 4) && (use_dsv4_attn || !use_mla)) {
       // Set threshold based on GPU count
       kTrtReduceThreshold = (tp_size_ <= 2) ? kTrtReduceThreshold2GPU : kTrtReduceThreshold4GPU;
       // When nvlink is not available, lower the threshold for using trt allreduce

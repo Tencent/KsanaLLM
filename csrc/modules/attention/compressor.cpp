@@ -20,32 +20,33 @@ Compressor::Compressor(int layer_idx, bool is_in_indexer, const LayerCreationCon
                        const ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx),
       local_layer_idx_(creation_context.pipeline_config.ComputeLocalLayerIdx(
-          layer_idx, static_cast<int>(model_creation_config.attn_config.model_config.num_layer))),
+          layer_idx, static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer))),
       is_in_indexer_(is_in_indexer) {
   const auto& attn_config = model_creation_config.attn_config;
-  const auto& model_config = attn_config.model_config;
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   const auto& runtime_config = creation_context.runtime_config;
 
   compressor_dtype_ = runtime_config.compressor_config.state_dtype;
   KLLM_CHECK_WITH_INFO(compressor_dtype_ == TYPE_FP32 || compressor_dtype_ == TYPE_BF16,
                        "Compressor requires state_dtype to be either FP32 or BF16");
+  KLLM_CHECK_WITH_INFO(base_cfg->dsv4_attn != nullptr, "Compressor requires a non-null dsv4_attn config");
 
-  KLLM_CHECK_WITH_INFO(
-      layer_idx >= 0 && layer_idx < static_cast<int>(model_config.dsv4_attn_config.compress_ratios.size()),
-      "layer_idx out of bounds for compress_ratios array");
-  compress_ratio_ = model_config.dsv4_attn_config.compress_ratios[layer_idx];
+  KLLM_CHECK_WITH_INFO(layer_idx >= 0 && layer_idx < static_cast<int>(base_cfg->dsv4_attn->compress_ratios.size()),
+                       "layer_idx out of bounds for compress_ratios array");
+  compress_ratio_ = base_cfg->dsv4_attn->compress_ratios[layer_idx];
   coff_ = 1 + (compress_ratio_ == 4);
   KLLM_CHECK_WITH_INFO(compress_ratio_ > 0, "Compressor requires compress_ratio > 0");
   KLLM_CHECK_WITH_INFO(!is_in_indexer || compress_ratio_ == 4, "Indexer requires compress_ratio == 4");
-  const int n_heads = is_in_indexer ? model_config.dsa_config.index_n_heads
-                                    : attn_config.head_num_per_tp;  // Required to be passed but not actually used
-  head_dim_ = is_in_indexer ? model_config.dsa_config.index_head_dim : attn_config.size_per_head;
+  const int n_heads = is_in_indexer
+                          ? base_cfg->dsa->index_n_heads
+                          : attn_config.layer_info.head_num_per_tp;  // Required to be passed but not actually used
+  head_dim_ = is_in_indexer ? base_cfg->dsa->index_head_dim : attn_config.layer_info.base_cfg->size_per_head;
   per_token_bytes_ = static_cast<int>(2 * coff_ * head_dim_ * GetTypeSize(compressor_dtype_));
 
   const std::string layer_prefix = is_in_indexer
                                        ? fmt::format("model.layers.{}.self_attn.indexer.compressor", layer_idx)
                                        : fmt::format("model.layers.{}.self_attn.compressor", layer_idx);
-  const auto& linear_compute_backend = model_config.quant_config.backend;
+  const auto& linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
   const float layernorm_eps = model_creation_config.layernorm_config.layernorm_eps;
 
   // ── Weights ──────────────────────────────────────────────────────────────────
@@ -74,17 +75,17 @@ Compressor::Compressor(int layer_idx, bool is_in_indexer, const LayerCreationCon
   params.push_back(compress_ratio_);                                                       // compress_ratio
   params.push_back(n_heads);                                                               // n_heads
   params.push_back(static_cast<int>(head_dim_));                                           // head_dim
-  params.push_back(static_cast<int>(model_config.dsv4_attn_config.qk_rope_head_dim));      // rope_head_dim
+  params.push_back(static_cast<int>(base_cfg->dsv4_attn->qk_rope_head_dim));               // rope_head_dim
   params.push_back(layernorm_eps);                                                         // rms_norm_eps
   params.push_back(attn_config.idx);                                                       // local_layer_idx
-  params.push_back(attn_config.position_encoding);                                         // position_encoding
+  params.push_back(attn_config.layer_info.position_encoding);                              // position_encoding
   params.push_back(attn_config.compress_rope_theta);                                       // compress_rope_theta
-  params.push_back(attn_config.compress_cos_sin_cache_ptr);                                // freqs_cis
-  params.push_back(model_config.rope_scaling_factor_config);                               // rope_scaling
-  params.push_back(attn_config.max_position_embeddings);                                   // max_position_embeddings
+  params.push_back(attn_config.layer_info.compress_cos_sin_cache_ptr);                     // freqs_cis
+  params.push_back(base_cfg->rope_scaling_factor_config);                                  // rope_scaling
+  params.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);              // max_position_embeddings
   params.push_back(static_cast<int>(runtime_config.attn_backend_config.block_token_num));  // block_token_num
   params.push_back(static_cast<int64_t>(runtime_config.attn_backend_config.block_size));   // page_stride
-  params.push_back(attn_config.kv_cache_dtype);                                            // kv_cache_dtype (extra)
+  params.push_back(attn_config.layer_info.kv_cache_dtype);                                 // kv_cache_dtype (extra)
   params.push_back(compressor_dtype_);                                                     // compressor_dtype
 
   compressor_layer_->Init(params, runtime_config, creation_context.context, creation_context.rank);

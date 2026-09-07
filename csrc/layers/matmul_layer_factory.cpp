@@ -22,11 +22,11 @@
 
 namespace ksana_llm {
 
-MatMulLayerFactory::MatMulLayerFactory(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                       const int rank, std::shared_ptr<Context> context) {
+MatMulLayerFactory::MatMulLayerFactory(const RuntimeConfig& runtime_config, const int rank,
+                                       std::shared_ptr<Context> context) {
   context_ = context;
   rank_ = rank;
-  model_config_ = model_config;
+  base_cfg_ = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   runtime_config_ = runtime_config;
 
   builder_map_[{TYPE_FP32, TYPE_FP32, TYPE_FP32, QUANT_NONE, DEFAULT_LINEAR_BACKEND}] =
@@ -119,7 +119,8 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
   // W4A8_KLX layer (Kunlun INT8 per-channel quantization)
   // Only route to KunlunInt8MatMulLayer if the weight is actually INT8 AND has weight_scales bound.
   // Non-quantized weights (gate.weight, layernorm, etc.) remain BF16 and should use the default matmul.
-  if (weight_status.quant_mode == QUANT_W4A8_KLX || model_config_.quant_config.method == QUANT_W4A8_KLX) {
+  if (weight_status.quant_mode == QUANT_W4A8_KLX ||
+      (base_cfg_->quant != nullptr && base_cfg_->quant->method == QUANT_W4A8_KLX)) {
     DataType actual_weight_dtype = base_weight->GetModelWeights(weight_name).dtype;
     if (actual_weight_dtype == TYPE_INT8) {
       return CreateLayer(TYPE_INT8, input_type, output_type, init_params, QUANT_W4A8_KLX, DEFAULT_LINEAR_BACKEND);
@@ -127,29 +128,29 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
   }
 #endif
   // gptq layer
-  if (model_config_.is_quant &&
-      (model_config_.quant_config.method == QUANT_GPTQ || model_config_.quant_config.method == QUANT_AWQ)) {
+  if ((base_cfg_->quant != nullptr) &&
+      (base_cfg_->quant->method == QUANT_GPTQ || base_cfg_->quant->method == QUANT_AWQ)) {
     bool enable_full_shared_expert = runtime_config_.enable_full_shared_expert;
     size_t tp = enable_full_shared_expert ? 1 : runtime_config_.parallel_basic_config.tensor_parallel_size;
     size_t attn_tp = runtime_config_.parallel_basic_config.attn_tensor_parallel_size;
-    size_t hidden_size = model_config_.hidden_units;
-    size_t inter_size_per_rank = model_config_.inter_size;
-    size_t shared_expert_inter_size_per_rank = model_config_.moe_config.shared_expert_inter_size;
+    size_t hidden_size = base_cfg_->hidden_units;
+    size_t inter_size_per_rank = base_cfg_->inter_size;
+    size_t shared_expert_inter_size_per_rank = base_cfg_->moe != nullptr ? base_cfg_->moe->shared_expert_inter_size : 0;
     if (!enable_full_shared_expert) {
       inter_size_per_rank /= tp;
       shared_expert_inter_size_per_rank /= tp;
     }
-    uint32_t qk_rope_head_dim = model_config_.mla_config.qk_rope_head_dim;
-    uint32_t qk_nope_head_dim = model_config_.mla_config.qk_nope_head_dim;
-    uint32_t q_lora_rank = model_config_.mla_config.q_lora_rank;
-    uint32_t kv_lora_rank = model_config_.mla_config.kv_lora_rank;
-    uint32_t v_head_dim = model_config_.mla_config.v_head_dim;
-    size_t head_num = model_config_.head_num;
+    uint32_t qk_rope_head_dim = base_cfg_->mla != nullptr ? base_cfg_->mla->qk_rope_head_dim : 0;
+    uint32_t qk_nope_head_dim = base_cfg_->mla != nullptr ? base_cfg_->mla->qk_nope_head_dim : 0;
+    uint32_t q_lora_rank = base_cfg_->mla != nullptr ? base_cfg_->mla->q_lora_rank : 0;
+    uint32_t kv_lora_rank = base_cfg_->mla != nullptr ? base_cfg_->mla->kv_lora_rank : 0;
+    uint32_t v_head_dim = base_cfg_->mla != nullptr ? base_cfg_->mla->v_head_dim : 0;
+    size_t head_num = base_cfg_->head_num;
     // The inter size in config.json for the qwen1 model is twice the true inter size.
-    if (model_config_.type == "qwen") {
+    if (base_cfg_->type == "qwen") {
       inter_size_per_rank /= 2;
     }
-    size_t qkv_size = model_config_.size_per_head * (model_config_.head_num + 2 * model_config_.num_key_value_heads);
+    size_t qkv_size = base_cfg_->size_per_head * (base_cfg_->head_num + 2 * base_cfg_->num_key_value_heads);
     // Because the layout convertion, we can't get n/k from weight shape, and have to calculate it.
     std::map<std::string, std::tuple<size_t, size_t, bool>> kn_pairs;
     // mlp
@@ -175,21 +176,21 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
     if (v_head_dim > 0) {  // mla
       kn_pairs["o_proj"] = std::make_tuple(head_num / attn_tp * v_head_dim, hidden_size, false);
     } else {
-      kn_pairs["o_proj"] = std::make_tuple(head_num / attn_tp * model_config_.size_per_head, hidden_size, false);
+      kn_pairs["o_proj"] = std::make_tuple(head_num / attn_tp * base_cfg_->size_per_head, hidden_size, false);
     }
 
     for (const auto& kn : kn_pairs) {
       if (weight_name.find(kn.first) != std::string::npos) {
         std::vector<std::any> group_matmul_param;
-        group_matmul_param.push_back(runtime_config_.max_step_token_num);                                 // m
-        group_matmul_param.push_back(std::get<1>(kn.second));                                             // n
-        group_matmul_param.push_back(std::get<0>(kn.second));                                             // k
-        group_matmul_param.push_back(model_config_.quant_config.group_size);                              // groupsize
-        group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.method == QUANT_AWQ));  // awq
-        group_matmul_param.push_back(static_cast<bool>(model_config_.quant_config.desc_act));             // gptq desc
-        group_matmul_param.push_back(static_cast<bool>(std::get<2>(kn.second)));                          // k full
-        group_matmul_param.push_back(true);                                                               // cuda gemv
-        group_matmul_param.push_back(TYPE_I4_GROUP);  // weight data type
+        group_matmul_param.push_back(runtime_config_.max_step_token_num);                        // m
+        group_matmul_param.push_back(std::get<1>(kn.second));                                    // n
+        group_matmul_param.push_back(std::get<0>(kn.second));                                    // k
+        group_matmul_param.push_back(base_cfg_->quant->group_size);                              // groupsize
+        group_matmul_param.push_back(static_cast<bool>(base_cfg_->quant->method == QUANT_AWQ));  // awq
+        group_matmul_param.push_back(static_cast<bool>(base_cfg_->quant->desc_act));             // gptq desc
+        group_matmul_param.push_back(static_cast<bool>(std::get<2>(kn.second)));                 // k full
+        group_matmul_param.push_back(true);                                                      // cuda gemv
+        group_matmul_param.push_back(TYPE_I4_GROUP);                                             // weight data type
         if (weight_name.find("kv_a_rope_proj") != std::string::npos) {
           return CreateLayer(TYPE_I4_GROUP, input_type, output_type, group_matmul_param, QUANT_GPTQ,
                              MARLIN_LINEAR_BACKEND);
@@ -200,14 +201,14 @@ std::shared_ptr<MatMulBaseLayer> MatMulLayerFactory::AutoCreateLayer(std::shared
   }
   // fp8 layer
   if (base_weight->GetModelWeights(weight_name).dtype == TYPE_FP8_E4M3) {
-    if (model_config_.quant_config.method == QUANT_BLOCK_FP8_E4M3) {
+    if (base_cfg_->quant->method == QUANT_BLOCK_FP8_E4M3) {
       std::vector<std::any> fp8_blockwise_matmul_params;
       fp8_blockwise_matmul_params.push_back(runtime_config_.max_step_token_num);  // m
       // weight is [n， k]
       fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[0]));  // n
       fp8_blockwise_matmul_params.push_back(size_t(base_weight->GetModelWeights(weight_name).shape[1]));  // k
       // block_k size
-      fp8_blockwise_matmul_params.push_back(model_config_.quant_config.weight_block_size[1]);
+      fp8_blockwise_matmul_params.push_back(base_cfg_->quant->weight_block_size[1]);
       // weight
       fp8_blockwise_matmul_params.push_back(base_weight->GetModelWeights(weight_name));
       // append init params

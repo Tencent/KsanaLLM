@@ -14,6 +14,7 @@
 #include "models/base/forwarding_context.h"
 #include "models/kimi_k3/attention_meta/kimi_k3_attention_meta.h"
 #include "profiler/profile_event.h"
+#include "utils/logger.h"
 #include "utils/memory_utils.h"
 
 namespace ksana_llm {
@@ -21,14 +22,15 @@ namespace ksana_llm {
 KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& creation_context,
                                        ModelCreationConfig& model_creation_config)
     : layer_idx_(layer_idx) {
-  const auto& model_config = model_creation_config.attn_config.model_config;
-  const auto& kimi_linear_config = model_config.kimi_linear_config;
-  const auto linear_backend = model_config.quant_config.backend;
+  const auto* base_cfg = model_creation_config.attn_config.layer_info.base_cfg;
+  KLLM_CHECK_WITH_INFO(base_cfg->kimi_linear != nullptr, "KimiDeltaAttention requires a non-null kimi_linear config");
+  const auto& kimi_linear_config = *base_cfg->kimi_linear;
+  const auto linear_backend = model_creation_config.attn_config.layer_info.quant_backend;
   const size_t attn_tp_size = creation_context.context->global->GetAttentionTensorParallelSize();
 
   use_full_rank_gate_ = kimi_linear_config.use_full_rank_gate;
   head_dim_ = kimi_linear_config.head_dim;
-  n_local_heads_ = model_config.head_num / attn_tp_size;
+  n_local_heads_ = base_cfg->head_num / attn_tp_size;
   local_proj_size_ = n_local_heads_ * head_dim_;
 
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
@@ -56,19 +58,19 @@ KimiDeltaAttention::KimiDeltaAttention(int layer_idx, LayerCreationContext& crea
   common_inputs_.norm_weight = &output_norm_weight_;
 
   kda_attention_layer_ = std::make_unique<KdaAttentionLayer>();
-  STATUS_CHECK_FAILURE(kda_attention_layer_->Init(
-      {KdaAttentionLayerParameters{.num_heads = static_cast<uint32_t>(n_local_heads_),
-                                   .head_dim = static_cast<uint32_t>(head_dim_),
-                                   .gate_lower_bound = kimi_linear_config.gate_lower_bound,
-                                   .norm_eps = model_config.layernorm_eps}},
-      creation_context.runtime_config, creation_context.context, creation_context.rank));
+  std::vector<std::any> kda_params;
+  kda_params.emplace_back(KdaAttentionLayerParameters{.num_heads = static_cast<uint32_t>(n_local_heads_),
+                                                      .head_dim = static_cast<uint32_t>(head_dim_),
+                                                      .gate_lower_bound = kimi_linear_config.gate_lower_bound,
+                                                      .norm_eps = base_cfg->layernorm_eps});
+  STATUS_CHECK_FAILURE(kda_attention_layer_->Init(kda_params, creation_context.runtime_config, creation_context.context,
+                                                  creation_context.rank));
   STATUS_CHECK_FAILURE(kda_attention_layer_->SetWorkspaceBuffer(
       creation_context.workspace_mgr->GetWorkspace(kda_attention_layer_->GetWorkspaceSize())));
 }
 
 Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
-                                   std::vector<Tensor>& reduce_buffer_tensors,
-                                   ForwardingContext& forwarding_context) {
+                                   std::vector<Tensor>& reduce_buffer_tensors, ForwardingContext& forwarding_context) {
   const auto model_input = forwarding_context.GetModelInput();
   const Tensor& hidden = hidden_buffer_tensors_0[0];  // [T, hidden_size]
   const size_t num_tokens = hidden.shape[0];
@@ -158,8 +160,7 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   for (const auto& page_meta_base : model_input->page_metas) {
     auto& page_meta = static_cast<KimiK3PagedAttentionMeta&>(*page_meta_base);
     const size_t num_sequences = page_meta.state_indices_host.size();
-    Tensor segment_qkv =
-        qkv.GetView({num_sequences, 3 * local_proj_size_}, token_offset * 3 * local_proj_size_);
+    Tensor segment_qkv = qkv.GetView({num_sequences, 3 * local_proj_size_}, token_offset * 3 * local_proj_size_);
     Tensor segment_forget =
         forget_gate.GetView({num_sequences, n_local_heads_, head_dim_}, token_offset * local_proj_size_);
     Tensor segment_beta = beta.GetView({num_sequences, n_local_heads_}, token_offset * n_local_heads_);
@@ -180,8 +181,7 @@ Status KimiDeltaAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
   Tensor output_input = core_output;
   output_input.shape = {num_tokens, local_proj_size_};
   // o_proj: [T, P] → [T, hidden_size] (reduce_buffer or hidden_buffer_0)
-  Tensor& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0]
-                                                             : hidden_buffer_tensors_0[0];
+  Tensor& output = forwarding_context.GetModelCommunicator() ? reduce_buffer_tensors[0] : hidden_buffer_tensors_0[0];
   STATUS_CHECK_RETURN(o_proj_->Forward(output_input, output));
   return Status();
 }

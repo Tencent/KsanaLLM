@@ -111,7 +111,7 @@ class Qwen3_5DenseFp8LoaderTest : public Qwen3_5LoaderTestBase {
     cfg->head_num = kNumHeads;
     cfg->num_key_value_heads = kKvHeads;
     cfg->weight_data_type = DataType::TYPE_BF16;
-    cfg->is_quant = true;
+    cfg->quant = &cfg->quant_config;
     cfg->quant_config.method = QUANT_BLOCK_FP8_E4M3;
     cfg->quant_config.is_fp8_blockwise = true;
     cfg->quant_config.weight_block_size = {kBlock, kBlock};
@@ -228,12 +228,12 @@ class Qwen3_5MoeExpertsFp8LoaderTest : public Qwen3_5LoaderTestBase {
     cfg->hidden_units = kHidden;
     cfg->moe_config.num_experts = kExperts;
     cfg->moe_config.moe_inter_size = kMoeInter;
-    cfg->is_moe = true;
+    cfg->moe = &cfg->moe_config;
     cfg->has_shared_experts = true;
     cfg->moe_config.num_shared_experts = 1;
     cfg->moe_config.shared_expert_inter_size = kMoeInter;
     cfg->weight_data_type = DataType::TYPE_BF16;
-    cfg->is_quant = true;
+    cfg->quant = &cfg->quant_config;
     cfg->quant_config.method = QUANT_BLOCK_FP8_E4M3;
     cfg->quant_config.is_fp8_blockwise = true;
     cfg->quant_config.weight_block_size = {kBlock, kBlock};
@@ -414,11 +414,9 @@ class Qwen3_5DenseGdnLoaderTest : public Qwen3_5LoaderTestBase {
   static Tensor HostScalarTensor(DataType dtype, const std::vector<size_t>& shape, float value) {
     Tensor t(MemoryLocation::LOCATION_HOST, dtype, shape);
     if (dtype == DataType::TYPE_BF16) {
-      std::fill_n(reinterpret_cast<uint16_t*>(t.GetPtr<void>()), t.GetElementNumber(),
-                  FloatToBf16Bits(value));
+      std::fill_n(reinterpret_cast<uint16_t*>(t.GetPtr<void>()), t.GetElementNumber(), FloatToBf16Bits(value));
     } else if (dtype == DataType::TYPE_FP16) {
-      std::fill_n(reinterpret_cast<uint16_t*>(t.GetPtr<void>()), t.GetElementNumber(),
-                  FloatToFp16Bits(value));
+      std::fill_n(reinterpret_cast<uint16_t*>(t.GetPtr<void>()), t.GetElementNumber(), FloatToFp16Bits(value));
     } else {
       std::fill_n(t.GetPtr<float>(), t.GetElementNumber(), value);
     }
@@ -488,8 +486,7 @@ TEST_F(Qwen3_5DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
 TEST_F(Qwen3_5DenseGdnLoaderTest, NormShiftFp32AndFp16Branches) {
   std::unordered_map<std::string, Tensor> host_weights;
   std::unordered_map<std::string, Tensor> left_host_weights;
-  host_weights["model.layers.0.input_layernorm.weight"] =
-      HostScalarTensor(DataType::TYPE_FP32, {kHidden}, 1.5f);
+  host_weights["model.layers.0.input_layernorm.weight"] = HostScalarTensor(DataType::TYPE_FP32, {kHidden}, 1.5f);
   host_weights["model.layers.0.post_attention_layernorm.weight"] =
       HostScalarTensor(DataType::TYPE_FP16, {kHidden}, 0.25f);
 
@@ -653,8 +650,8 @@ TEST_F(Qwen3_5TpSplitTest, InProjQkvTp2MergedRowBlocks) {
   const size_t kl = 128;  // kg / tp
   const size_t vl = 256;  // vg / tp
   ASSERT_EQ(merged.shape, (std::vector<size_t>{kl * 2 + vl, kHidden}));
-  EXPECT_FLOAT_EQ(ReadBf16(merged, 0), 128.0f);                 // Q seg: host rows [128, 256)
-  EXPECT_FLOAT_EQ(ReadBf16(merged, kl * kHidden), 384.0f);      // K seg: host rows [384, 512)
+  EXPECT_FLOAT_EQ(ReadBf16(merged, 0), 128.0f);                   // Q seg: host rows [128, 256)
+  EXPECT_FLOAT_EQ(ReadBf16(merged, kl * kHidden), 384.0f);        // K seg: host rows [384, 512)
   EXPECT_FLOAT_EQ(ReadBf16(merged, (kl * 2) * kHidden), 768.0f);  // V seg: host rows [768, 1024)
 }
 
@@ -677,8 +674,7 @@ TEST_F(Qwen3_5TpSplitTest, KgNotDivisibleByTpThrows) {
   std::unordered_map<std::string, Tensor> left_host_weights;
   host_weights["model.layers.0.linear_attn.in_proj_qkv.weight"] = HostInProjQkv(conv_dim);
 
-  EXPECT_THROW(loader3->ProcessModelWeights(host_weights, 1, device_weights_, left_host_weights),
-               std::runtime_error);
+  EXPECT_THROW(loader3->ProcessModelWeights(host_weights, 1, device_weights_, left_host_weights), std::runtime_error);
 }
 
 // Dense MLP：gate+up 合并转置为 gate_up_proj，down 转置，FP32->目标 dtype（scale 保持 FP32）。
@@ -729,7 +725,7 @@ TEST_F(Qwen3_5MlpMergeTest, GateUpMergedTransposedAndCast) {
   const Tensor& gate_up = device_weights_.at(p + "gate_up_proj.weight");
   ASSERT_EQ(gate_up.shape, (std::vector<size_t>{kHidden, 2 * kInter}));
   EXPECT_EQ(gate_up.dtype, DataType::TYPE_FP16);
-  EXPECT_EQ(ReadDevice<uint16_t>(gate_up, 0), FloatToFp16Bits(0.25f));  // gate col 0 -> row 0
+  EXPECT_EQ(ReadDevice<uint16_t>(gate_up, 0), FloatToFp16Bits(0.25f));      // gate col 0 -> row 0
   EXPECT_EQ(ReadDevice<uint16_t>(gate_up, kInter), FloatToFp16Bits(0.5f));  // up col 0 -> (0, kInter)
   EXPECT_EQ(device_weights_.find(p + "gate_proj.weight"), device_weights_.end());
   EXPECT_EQ(device_weights_.find(p + "up_proj.weight"), device_weights_.end());
@@ -763,7 +759,7 @@ class Qwen3_5Fp8GdnMergeTest : public Qwen3_5LoaderTestBase {
     cfg->linear_value_head_dim = 128;
     cfg->linear_conv_kernel_dim = 4;
     cfg->weight_data_type = DataType::TYPE_BF16;
-    cfg->is_quant = true;
+    cfg->quant = &cfg->quant_config;
     cfg->quant_config.method = QUANT_BLOCK_FP8_E4M3;
     cfg->quant_config.is_fp8_blockwise = true;
     cfg->quant_config.weight_block_size = {128, 128};
@@ -781,8 +777,7 @@ class Qwen3_5Fp8GdnMergeTest : public Qwen3_5LoaderTestBase {
 
   static Tensor HostScale(const std::vector<size_t>& shape, float value) {
     Tensor t(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, shape);
-    std::fill_n(reinterpret_cast<uint16_t*>(t.GetPtr<void>()), t.GetElementNumber(),
-                FloatToBf16Bits(value));
+    std::fill_n(reinterpret_cast<uint16_t*>(t.GetPtr<void>()), t.GetElementNumber(), FloatToBf16Bits(value));
     return t;
   }
 
@@ -830,8 +825,8 @@ TEST_F(Qwen3_5Fp8GdnMergeTest, InProjBaScaleMergedAndDenseMlpFp8Skipped) {
   const Tensor& ba_scale = device_weights_.at(g + "in_proj_ba.weight_scale_inv");
   ASSERT_EQ(ba_scale.shape, (std::vector<size_t>{2, kScaleCols}));
   EXPECT_EQ(ba_scale.dtype, DataType::TYPE_FP32);
-  EXPECT_FLOAT_EQ(ReadDevice<float>(ba_scale, 0), 1.0f);            // b scale rows
-  EXPECT_FLOAT_EQ(ReadDevice<float>(ba_scale, kScaleCols), 2.0f);   // a scale rows
+  EXPECT_FLOAT_EQ(ReadDevice<float>(ba_scale, 0), 1.0f);           // b scale rows
+  EXPECT_FLOAT_EQ(ReadDevice<float>(ba_scale, kScaleCols), 2.0f);  // a scale rows
   EXPECT_EQ(ba.weight_scales, &ba_scale);
 
   // FP8 MLP untouched: no gate_up_proj, no transpose, scales bound.
@@ -988,12 +983,9 @@ TEST_F(Qwen3_5FilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
   // Default SetUp: world=1, MTP off. visual skipped, mtp dropped, rest kept.
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight",
-                       "lm_head.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                                             "model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
 }
 
 TEST_F(Qwen3_5FilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
@@ -1003,14 +995,9 @@ TEST_F(Qwen3_5FilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
   auto names = AllNames();
   loader_->FilterWeightNames(names);
   EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight",
-                       "mtp.layers.0.self_attn.q_proj.weight",
-                       "mtp.fc.weight",
-                       "mtp.norm.weight",
-                       "lm_head.weight"}));
+                       "model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                       "model.layers.0.self_attn.q_proj.weight", "model.layers.1.mlp.gate_proj.weight",
+                       "mtp.layers.0.self_attn.q_proj.weight", "mtp.fc.weight", "mtp.norm.weight", "lm_head.weight"}));
 }
 
 TEST_F(Qwen3_5FilterWeightNamesTest, WorkerDropsMasterOnlyWeights) {
@@ -1019,10 +1006,8 @@ TEST_F(Qwen3_5FilterWeightNamesTest, WorkerDropsMasterOnlyWeights) {
   Reload();
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight",
-                       "lm_head.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
 }
 
 TEST_F(Qwen3_5FilterWeightNamesTest, MasterDropsTailWeights) {
@@ -1031,11 +1016,9 @@ TEST_F(Qwen3_5FilterWeightNamesTest, MasterDropsTailWeights) {
   Reload();
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                                             "model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight"}));
 }
 
 TEST_F(Qwen3_5FilterWeightNamesTest, MtpDroppedOnNonSamplingWorker) {
@@ -1044,9 +1027,8 @@ TEST_F(Qwen3_5FilterWeightNamesTest, MtpDroppedOnNonSamplingWorker) {
   Reload();
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight"}));
 }
 
 TEST_F(Qwen3_5FilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
@@ -1055,11 +1037,8 @@ TEST_F(Qwen3_5FilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
   Reload();
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "lm_head.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                                             "model.layers.0.self_attn.q_proj.weight", "lm_head.weight"}));
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,7 +1052,7 @@ class Qwen3_5MoeFilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
     SetPipeline(1, 0, false, 0, 1);
     auto cfg = std::make_shared<Qwen3_5MoeConfig>();
     cfg->num_layer = 2;
-    cfg->is_moe = true;
+    cfg->moe = &cfg->moe_config;
     cfg->has_shared_experts = true;
     model_config_ = cfg;
     Reload();
@@ -1099,12 +1078,9 @@ class Qwen3_5MoeFilterWeightNamesTest : public Qwen3_5LoaderCpuBase {
 TEST_F(Qwen3_5MoeFilterWeightNamesTest, StandaloneKeepsAllExceptVisualAndMtp) {
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight",
-                       "lm_head.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                                             "model.layers.0.self_attn.q_proj.weight",
+                                             "model.layers.1.mlp.gate_proj.weight", "lm_head.weight"}));
 }
 
 TEST_F(Qwen3_5MoeFilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
@@ -1113,14 +1089,9 @@ TEST_F(Qwen3_5MoeFilterWeightNamesTest, MtpKeptOnStandaloneSamplingNode) {
   auto names = AllNames();
   loader_->FilterWeightNames(names);
   EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "model.layers.1.mlp.gate_proj.weight",
-                       "mtp.layers.0.self_attn.q_proj.weight",
-                       "mtp.fc.weight",
-                       "mtp.norm.weight",
-                       "lm_head.weight"}));
+                       "model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                       "model.layers.0.self_attn.q_proj.weight", "model.layers.1.mlp.gate_proj.weight",
+                       "mtp.layers.0.self_attn.q_proj.weight", "mtp.fc.weight", "mtp.norm.weight", "lm_head.weight"}));
 }
 
 TEST_F(Qwen3_5MoeFilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
@@ -1130,11 +1101,8 @@ TEST_F(Qwen3_5MoeFilterWeightNamesTest, LayerSliceDropsOutOfRangeLayers) {
   Reload();
   auto names = AllNames();
   loader_->FilterWeightNames(names);
-  EXPECT_EQ(names, (std::vector<std::string>{
-                       "model.embed_tokens.weight",
-                       "model.language_model.embed_tokens.weight",
-                       "model.layers.0.self_attn.q_proj.weight",
-                       "lm_head.weight"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"model.embed_tokens.weight", "model.language_model.embed_tokens.weight",
+                                             "model.layers.0.self_attn.q_proj.weight", "lm_head.weight"}));
 }
 
 // 暴露 protected 字符串工具给 CPU 测试（纯字符串逻辑，不碰 CUDA）。

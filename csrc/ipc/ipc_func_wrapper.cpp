@@ -608,9 +608,9 @@ void IpcFuncWrapper::SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> b
   pipeline_callable->SetBlockCacheLayout(block_cache_layout);
 }
 
-Status IpcFuncWrapper::SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight) {
+Status IpcFuncWrapper::SetWeightLoader(std::function<void()> load_fn) {
   auto callable = ipc_func_proxy_->GetSharedIpcFuncCallable<LoadWeightCallable>(IPC_FUNC_LOAD_WEIGHT);
-  callable->SetWeightInstance(model_weight);
+  callable->SetWeightLoader(load_fn);
   return Status();
 }
 

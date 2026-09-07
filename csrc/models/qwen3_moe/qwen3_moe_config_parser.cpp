@@ -8,7 +8,7 @@
 #include "configure/json_config_utils.h"
 #include "configure/quant_config_parser.h"
 #ifdef ENABLE_CUDA
-#include "device/nvidia/cuda_utils.h"
+#  include "device/nvidia/cuda_utils.h"
 #endif
 
 #include "utils/singleton.h"
@@ -22,6 +22,7 @@ Status Qwen3MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   model_config = qwen3_moe_model_config;
 
   qwen3_moe_model_config->weight_data_type = GetModelDataType(config_json);
+  qwen3_moe_model_config->type = config_json.value("model_type", "qwen3_moe");
 
   // Reference: https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507/blob/main/config.json
   qwen3_moe_model_config->head_num = config_json.value("num_attention_heads", 32);
@@ -34,6 +35,7 @@ Status Qwen3MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   qwen3_moe_model_config->layernorm_eps = config_json.value("rms_norm_eps", 1e-6);
   qwen3_moe_model_config->start_id = config_json.value("bos_token_id", 151643);
   qwen3_moe_model_config->end_id = config_json.value("eos_token_id", 151645);
+  qwen3_moe_model_config->end_ids = std::vector<uint32_t>{qwen3_moe_model_config->end_id};
   qwen3_moe_model_config->pad_id = config_json.value("pad_token_id", 0);
   qwen3_moe_model_config->max_position_embeddings = config_json.value("max_position_embeddings", 262144);
 
@@ -42,12 +44,14 @@ Status Qwen3MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   }
   qwen3_moe_model_config->tie_word_embeddings = config_json.value("tie_word_embeddings", false);
   qwen3_moe_model_config->is_visual = config_json.contains("visual");
+  qwen3_moe_model_config->enable_qk_pre_norm_before_rotary_pos = true;
 
   if (config_json.contains("head_dim")) {
     qwen3_moe_model_config->size_per_head = config_json.value("head_dim", 128);
   } else {  // for config.json which doesn't contain head_dim, init size_per_head during weight processing
     qwen3_moe_model_config->size_per_head = 0;
   }
+  qwen3_moe_model_config->rotary_embedding = qwen3_moe_model_config->size_per_head;
 
   // Parse MoE config
   ParseMoeConfig(config_json, qwen3_moe_model_config);
@@ -61,7 +65,7 @@ Status Qwen3MoeConfigParser::ParseModelConfig(const nlohmann::json &config_json,
 
 Status Qwen3MoeConfigParser::ParseMoeConfig(const nlohmann::json &config_json,
                                             std::shared_ptr<Qwen3MoeConfig> qwen3_moe_config) {
-  qwen3_moe_config->is_moe = true;
+  qwen3_moe_config->moe = &qwen3_moe_config->moe_config;
 
   // Reference: https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507/blob/main/config.json
   qwen3_moe_config->moe_config.num_experts = config_json.value("num_experts", 128);
@@ -106,11 +110,11 @@ Status Qwen3MoeConfigParser::ParseQuantConfig(const nlohmann::json &config_json,
                                               const std::string &yaml_weight_quant_method,
                                               const std::string &yaml_gptq_backend) {
   // Handle quantization config from config.json
-  qwen3_moe_config->is_quant = config_json.contains("quantization_config");
-  if (qwen3_moe_config->is_quant) {
+  qwen3_moe_config->quant = config_json.contains("quantization_config") ? &qwen3_moe_config->quant_config : nullptr;
+  if (qwen3_moe_config->quant != nullptr) {
     std::string quant_method = config_json["quantization_config"].at("quant_method");
     if (quant_method == "fp8") {
-      ParseFP8QuantConfig(config_json["quantization_config"], qwen3_moe_config->is_moe,
+      ParseFP8QuantConfig(config_json["quantization_config"], qwen3_moe_config->moe != nullptr,
                           qwen3_moe_config->quant_config);
     } else {
       KLLM_LOG_ERROR << fmt::format("unsupported quant method: {}", quant_method);

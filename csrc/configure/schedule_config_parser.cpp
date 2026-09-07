@@ -25,8 +25,8 @@
 #ifdef ENABLE_CUDA
 #  include "device/nvidia/cuda_utils.h"
 #endif
-#include "models/common/common_config.h"
-#include "models/common_moe/moe_config.h"
+#include "layers/base_moe_layer.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "utils/logger.h"
 #include "utils/optional_file.h"
 #include "utils/ret_code.h"
@@ -35,7 +35,7 @@
 
 namespace ksana_llm {
 
-void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
+void PrepareKVScales(const std::string &model_dir, BaseModelConfig &model_config) {
   // Search for the optional kv_cache_scales.json file
   auto optional_file = Singleton<OptionalFile>::GetInstance();
   // TODO(zhongzhicao): 当前仅尝试从模型文件夹下读取，后续需要从python_dir/kv_scales下读取，并校验模型是否相同
@@ -82,7 +82,7 @@ void PrepareKVScales(const std::string &model_dir, ModelConfig &model_config) {
       "Successfully Loaded KV cache scaling factors. Currently K and V are using the same scaling factors.");
 }
 
-bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const ModelConfig &model_config,
+bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const BaseModelConfig &model_config,
                       size_t moe_tensor_para_size, MoeAllToAllMode moe_all_to_all_mode, int device_sm_version) {
   using MoeChoice = MoeBackendConfig::MoeImplChoice;
   if (choice == MoeChoice::HPC) {
@@ -101,7 +101,7 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const ModelConfig 
   if (device_sm_version != 90) {
     return reject(fmt::format("hpc-ops MoE is built for sm90a only, device is sm{}", device_sm_version));
   }
-  if (!model_config.is_moe) {
+  if (model_config.moe == nullptr) {
     return reject("not a MoE model");
   }
   if (model_config.weight_data_type != TYPE_BF16) {
@@ -118,7 +118,10 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const ModelConfig 
     }
   }
 
-  const QuantConfig &quant = model_config.quant_config;
+  if (model_config.quant == nullptr) {
+    return reject("not a quantized model");
+  }
+  const QuantConfig &quant = *model_config.quant;
   const bool fp8_blockwise_128 = quant.is_fp8_blockwise && quant.weight_block_size.size() == 2 &&
                                  quant.weight_block_size[0] == kHpcMoeBlockSize &&
                                  quant.weight_block_size[1] == kHpcMoeBlockSize;
@@ -133,7 +136,7 @@ bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const ModelConfig 
 
   const size_t hidden_size = static_cast<size_t>(model_config.hidden_units);
   const size_t moe_inter_size_per_rank =
-      DivRoundUp(model_config.moe_config.moe_inter_size, std::max<size_t>(moe_tensor_para_size, 1));
+      DivRoundUp(model_config.moe->moe_inter_size, std::max<size_t>(moe_tensor_para_size, 1));
   if (hidden_size % kHpcMoeBlockSize != 0 || moe_inter_size_per_rank % kHpcMoeBlockSize != 0) {
     return reject(fmt::format("hidden_size={} / moe_inter_size_per_rank={} are not both multiples of {}", hidden_size,
                               moe_inter_size_per_rank, kHpcMoeBlockSize));
@@ -157,7 +160,7 @@ void ScheduleConfigParser::Reset() {
   runtime_config_ = {};
 }
 
-void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
+void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config) {
   // Read global setting.
   runtime_config_.parallel_basic_config.tensor_parallel_size =
       yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.tensor_para_size", 0);
@@ -205,10 +208,10 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Mod
   } else {
     // 添加默认值
     runtime_config_.w4afp8_moe_backend = W4AFP8_MOE_BACKEND::Default;
-    if (model_config.quant_config.expert_dtype == "fp4") {
+    if (model_config.quant != nullptr && model_config.quant->expert_dtype == "fp4") {
       runtime_config_.w4afp8_moe_backend = W4AFP8_MOE_BACKEND::GroupTriton;
       KLLM_LOG_INFO << "Detected FP4 expert model, setting W4AFP8_MOE_BACKEND == GroupTriton";
-    } else if (model_config.quant_config.method == QUANT_GPTQ) {
+    } else if (model_config.quant != nullptr && model_config.quant->method == QUANT_GPTQ) {
       // 主量化类型是GPTQ说明是纯int4模型
       runtime_config_.w4afp8_moe_backend = W4AFP8_MOE_BACKEND::Default;
       KLLM_LOG_INFO << "Detected pure int4 model, setting W4AFP8_MOE_BACKEND == Default";
@@ -310,7 +313,7 @@ void ScheduleConfigParser::ParseRuntimeConfig(YamlReader &yaml_reader, const Mod
   }
 }
 
-void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
+void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config) {
   // Read batch scheduler config.
   int scheduler_type_int =
       yaml_reader.GetScalar<int>(yaml_reader.GetRootNode(), "setting.batch_scheduler.scheduler_type", 0);
@@ -451,7 +454,7 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   batch_scheduler_config_.max_decode_tokens_per_req = 1 + spec_profile.extra_decode_tokens_per_req;
 }
 
-Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const ModelConfig &model_config) {
+Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config) {
   ParseRuntimeConfig(yaml_reader, model_config);
   ParseBatchSchedulerConfig(yaml_reader, model_config);
 
@@ -461,8 +464,8 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   // If the model uses MLA, automatically enable Flash MLA and set block_token_num appropriately.
   // DSv4 uses a C128 attention cache that requires block_token_num to be a multiple of 128,
   // so use 256 for DSv4 models instead of the standard Flash MLA value of 64.
-  if (model_config.use_mla) {
-    if (model_config.use_dsv4_attn) {
+  if (model_config.mla != nullptr) {
+    if (model_config.dsv4_attn != nullptr) {
       block_manager_config_.device_allocator_config.block_token_num = 256;
       KLLM_LOG_INFO << "Automatically activate Flash MLA for DSv4 models, setting block_token_num to 256";
     } else {
@@ -531,7 +534,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
       cache_manager_config_.enable_batch_shared = false;
     }
   }
-  if (model_config.use_mla) {
+  if (model_config.mla != nullptr) {
     if (cache_manager_config_.enable_batch_shared) {
       KLLM_LOG_WARNING << "IntraBatchPrefixCaching not support MLA Model, will change enable_batch_shared as false";
       cache_manager_config_.enable_batch_shared = false;
@@ -550,7 +553,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   // 2) c128 attention indexer 按 128 对齐 (block_token_num=256 已是 128 的倍数, 取 256 倍数自然兼容)
   // 直接报错而不是 round-up/down: 让错误配置立即可见, 避免静默改值引入难调试的问题。
   // 仅对 DSv4 生效, 其他模型保持原行为。
-  if (model_config.use_dsv4_attn && batch_scheduler_config_.split_fuse_token_num > 0) {
+  if (model_config.dsv4_attn != nullptr && batch_scheduler_config_.split_fuse_token_num > 0) {
     const size_t block_token_num = block_manager_config_.device_allocator_config.block_token_num;
     KLLM_CHECK_WITH_INFO(
         batch_scheduler_config_.split_fuse_token_num % block_token_num == 0,
@@ -571,7 +574,7 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
       yaml_reader.GetRootNode(), "setting.attn_backend.enable_blocked_multi_token_forwarding_kv", false);
   runtime_config_.attn_backend_config.use_flashinfer_for_decode =
       yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "setting.attn_backend.use_flashinfer_for_decode", false);
-  if (model_config.use_mla) {
+  if (model_config.mla != nullptr) {
     runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     KLLM_LOG_INFO
         << "Automatically activate Flash MLA for MLA models, setting enable_blocked_multi_token_forwarding_kv to true.";
@@ -769,10 +772,10 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
   return Status();
 }
 
-void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConfig &model_config) {
+void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, BaseModelConfig &model_config) {
   // Update dtype of kv cache
   auto &kv_cache_dtype_str = runtime_config_.attn_backend_config.kv_cache_dtype_str;
-  if (model_config.use_dsa) {
+  if (model_config.dsa != nullptr) {
     // If fp8_e4m3 is not specified,
     // DSA/DSV4 prefers the custom fp8 format (Better precision,
     // but larger block size, and computation uses BF16)
@@ -780,13 +783,13 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
       kv_cache_dtype_str = "fp8_ds_mla";
     }
   } else {
-    if (!model_config.use_mla && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
+    if (model_config.mla == nullptr && runtime_config_.attn_backend_config.enable_blocked_multi_token_forwarding_kv &&
         IsPrefixCachingEnabled()) {
       kv_cache_dtype_str = "auto";
     } else {
       if (kv_cache_dtype_str == "fp8_e4m3") {
         PrepareKVScales(model_dir, model_config);
-      } else if (kv_cache_dtype_str != "fp8_e5m2" || model_config.use_mla) {
+      } else if (kv_cache_dtype_str != "fp8_e5m2" || model_config.mla != nullptr) {
         kv_cache_dtype_str = "auto";
       }
     }
@@ -817,7 +820,7 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
   }
 
   // Update state_dtype of compressor
-  if (model_config.use_dsv4_attn) {
+  if (model_config.dsv4_attn != nullptr) {
     // Use BF16 by default
     if (std::getenv("KLLM_USE_FP32_COMPRESSOR")) {
       runtime_config_.compressor_config.state_dtype = TYPE_FP32;
@@ -829,14 +832,14 @@ void ScheduleConfigParser::UpdateMembers(const std::string &model_dir, ModelConf
   }
 
   // Update reserved memory
-  if (model_config.is_quant == true && model_config.quant_config.method == QUANT_FP8_E4M3 &&
-      model_config.quant_config.is_checkpoint_fp8_serialized == false) {
+  if (model_config.quant != nullptr && model_config.quant->method == QUANT_FP8_E4M3 &&
+      model_config.quant->is_checkpoint_fp8_serialized == false) {
     if (block_manager_config_.reserved_device_memory_ratio < 0.02) {
       block_manager_config_.reserved_device_memory_ratio = 0.02;
       KLLM_LOG_INFO
           << "When quant_method is fp8_e4m3, reserved_device_memory_ratio is set to at least 0.02 to prevent oom.";
     }
-  } else if (model_config.is_quant == true && model_config.quant_config.method == QUANT_GPTQ) {
+  } else if (model_config.quant != nullptr && model_config.quant->method == QUANT_GPTQ) {
     if (block_manager_config_.reserved_device_memory_ratio < 0.02) {
       block_manager_config_.reserved_device_memory_ratio = 0.02;
       KLLM_LOG_INFO
@@ -1097,23 +1100,26 @@ void ScheduleConfigParser::SetReservedDeviceRatio(float reserved_device_memory_r
   block_manager_config_.reserved_device_memory_ratio = reserved_device_memory_ratio;
 }
 
-Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
+Status ScheduleConfigParser::UpdateModelConfig(BaseModelConfig &model_config) {
   if (cache_manager_config_.min_flexible_cache_num != 0 && model_config.use_qk_norm) {
     cache_manager_config_.min_flexible_cache_num = 0;
     KLLM_LOG_WARNING << "flexible cache and qk norm cannot be used together, set min_flexible_cache_num to 0";
   }
 
   // Runtime mtp_step_num overrides the model's dspark_block_size
-  if (model_config.dspark_config.dspark_block_size > 0) {
-    if (batch_scheduler_config_.mtp_step_num == 0) {
-      KLLM_LOG_INFO << "mtp_step_num=0 disables DSpark: clearing dspark_config.dspark_block_size (was "
-                    << model_config.dspark_config.dspark_block_size << ") and target_layer_ids.";
-      model_config.dspark_config.dspark_block_size = 0;
-      model_config.dspark_config.dspark_target_layer_ids.clear();
-    } else if (model_config.dspark_config.dspark_block_size != batch_scheduler_config_.mtp_step_num) {
-      KLLM_LOG_INFO << "Overriding dspark_config.dspark_block_size " << model_config.dspark_config.dspark_block_size
-                    << " with mtp_step_num=" << batch_scheduler_config_.mtp_step_num;
-      model_config.dspark_config.dspark_block_size = batch_scheduler_config_.mtp_step_num;
+  if (auto *dsv4_cfg = dynamic_cast<DeepSeekV4Config *>(&model_config)) {
+    auto &dspark_config = dsv4_cfg->dspark_config;
+    if (dspark_config.dspark_block_size > 0) {
+      if (batch_scheduler_config_.mtp_step_num == 0) {
+        KLLM_LOG_INFO << "mtp_step_num=0 disables DSpark: clearing dspark_config.dspark_block_size (was "
+                      << dspark_config.dspark_block_size << ") and target_layer_ids.";
+        dspark_config.dspark_block_size = 0;
+        dspark_config.dspark_target_layer_ids.clear();
+      } else if (dspark_config.dspark_block_size != batch_scheduler_config_.mtp_step_num) {
+        KLLM_LOG_INFO << "Overriding dspark_config.dspark_block_size " << dspark_config.dspark_block_size
+                      << " with mtp_step_num=" << batch_scheduler_config_.mtp_step_num;
+        dspark_config.dspark_block_size = batch_scheduler_config_.mtp_step_num;
+      }
     }
   }
 
@@ -1228,13 +1234,12 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
   // would silently overflow hidden_buffer_1 at runtime — surface it here (fail fast) rather
   // than letting it manifest as a far-downstream buffer corruption. This is the only point
   // that has both the yaml switch and the MLA dims in scope.
-  if (runtime_config_.enable_fast_xbfp16_attn && model_config.use_mla) {
+  if (runtime_config_.enable_fast_xbfp16_attn && model_config.mla != nullptr) {
     KLLM_CHECK_WITH_INFO(
-        model_config.mla_config.qk_nope_head_dim >= model_config.mla_config.v_head_dim,
-        fmt::format(
-            "enable_fast_xbfp16_attn requires qk_nope_head_dim ({}) >= v_head_dim ({}) — "
-            "the deferred merge writes 2*H*v_head into hidden_buffer_1 (sized at H*(qk_nope+v_head)).",
-            model_config.mla_config.qk_nope_head_dim, model_config.mla_config.v_head_dim));
+        model_config.mla->qk_nope_head_dim >= model_config.mla->v_head_dim,
+        fmt::format("enable_fast_xbfp16_attn requires qk_nope_head_dim ({}) >= v_head_dim ({}) — "
+                    "the deferred merge writes 2*H*v_head into hidden_buffer_1 (sized at H*(qk_nope+v_head)).",
+                    model_config.mla->qk_nope_head_dim, model_config.mla->v_head_dim));
   }
   // TODO(robertyuan): These members should be removed from other configs
   runtime_config_.max_batch_size = batch_scheduler_config_.max_batch_size;
@@ -1287,14 +1292,14 @@ Status ScheduleConfigParser::UpdateModelConfig(ModelConfig &model_config) {
   }
 
   // Propagate SWA sliding_window_size from DeepSeek v4 model config.
-  if (model_config.use_dsv4_attn) {
-    cache_manager_config_.sliding_window_size = model_config.dsv4_attn_config.sliding_window;
+  if (model_config.dsv4_attn != nullptr) {
+    cache_manager_config_.sliding_window_size = model_config.dsv4_attn->sliding_window;
   }
 
   return Status();
 }
 
-void ScheduleConfigParser::InitializeKVCacheConfigs(const ModelConfig &model_config,
+void ScheduleConfigParser::InitializeKVCacheConfigs(const BaseModelConfig &model_config,
                                                     const PipelineConfig &pipeline_config,
                                                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
   runtime_config_.attn_backend_config.block_size =
@@ -1315,7 +1320,7 @@ void ScheduleConfigParser::InitializeKVCacheConfigs(const ModelConfig &model_con
   }
 }
 
-Status ScheduleConfigParser::InitializeBlockManagerConfig(const ModelConfig &model_config,
+Status ScheduleConfigParser::InitializeBlockManagerConfig(const BaseModelConfig &model_config,
                                                           std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
   if (pipeline_config_.lower_layer_idx < 0 || pipeline_config_.upper_layer_idx < 0) {
     pipeline_config_.lower_layer_idx = 0;

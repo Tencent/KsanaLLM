@@ -4,6 +4,7 @@
 
 #include "models/bge_reranker_minicpm/bge_reranker_minicpm_config_parser.h"
 
+#include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "utils/singleton.h"
 
@@ -17,6 +18,7 @@ Status BgeRerankerMinicpmConfigParser::ParseModelConfig(const nlohmann::json &co
   model_config = bge_reranker_minicpm_model_config;
 
   bge_reranker_minicpm_model_config->weight_data_type = GetModelDataType(config_json);
+  bge_reranker_minicpm_model_config->type = config_json.value("model_type", "minicpm");
 
   // Reference: https://huggingface.co/BAAI/bge-reranker-v2-minicpm-layerwise/blob/main/config.json
   bge_reranker_minicpm_model_config->head_num = config_json.value("num_attention_heads", 36);
@@ -29,7 +31,14 @@ Status BgeRerankerMinicpmConfigParser::ParseModelConfig(const nlohmann::json &co
   bge_reranker_minicpm_model_config->layernorm_eps = config_json.value("rms_norm_eps", 1e-5);
   bge_reranker_minicpm_model_config->start_id = config_json.value("bos_token_id", 1);
   bge_reranker_minicpm_model_config->end_id = config_json.value("eos_token_id", 2);
+  bge_reranker_minicpm_model_config->end_ids = std::vector<uint32_t>{bge_reranker_minicpm_model_config->end_id};
   bge_reranker_minicpm_model_config->max_position_embeddings = config_json.value("max_position_embeddings", 2048);
+
+  // size_per_head / rotary_embedding.
+  const size_t size_per_head = config_json.value(
+      "head_dim", bge_reranker_minicpm_model_config->hidden_units / bge_reranker_minicpm_model_config->head_num);
+  bge_reranker_minicpm_model_config->size_per_head = size_per_head;
+  bge_reranker_minicpm_model_config->rotary_embedding = size_per_head;
 
   bge_reranker_minicpm_model_config->emb_scale = config_json.value("scale_emb", 1.0f);
   bge_reranker_minicpm_model_config->scale_depth = config_json.value("scale_depth", 1.0f);
@@ -45,8 +54,9 @@ Status BgeRerankerMinicpmConfigParser::ParseQuantConfig(
     std::shared_ptr<BgeRerankerMinicpmConfig> bge_reranker_minicpm_model_config,
     const std::string &yaml_weight_quant_method) {
   // Handle quantization config from config.json
-  bge_reranker_minicpm_model_config->is_quant = quant_config_json.contains("quantization_config");
-  if (bge_reranker_minicpm_model_config->is_quant) {
+  bge_reranker_minicpm_model_config->quant =
+      quant_config_json.contains("quantization_config") ? &bge_reranker_minicpm_model_config->quant_config : nullptr;
+  if (bge_reranker_minicpm_model_config->quant != nullptr) {
     const std::string &quant_method = quant_config_json["quantization_config"].at("quant_method");
     if (quant_method == "fp8") {
       // Handle static FP8 quantization from checkpoint
@@ -65,7 +75,7 @@ Status BgeRerankerMinicpmConfigParser::ParseQuantConfig(
   } else if (yaml_weight_quant_method != "auto" && !yaml_weight_quant_method.empty()) {
     // Handle dynamic FP8 quantization from YAML config
     if (yaml_weight_quant_method == "fp8_e4m3") {
-      bge_reranker_minicpm_model_config->is_quant = true;
+      bge_reranker_minicpm_model_config->quant = &bge_reranker_minicpm_model_config->quant_config;
       bge_reranker_minicpm_model_config->quant_config.method = QUANT_FP8_E4M3;
       bge_reranker_minicpm_model_config->quant_config.is_checkpoint_fp8_serialized = false;
       bge_reranker_minicpm_model_config->quant_config.is_activation_scheme_static = false;

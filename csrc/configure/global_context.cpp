@@ -51,15 +51,13 @@ size_t GlobalContext::GetMtpStepNum() const {
 }
 
 size_t GlobalContext::GetDSparkBlockSize() const {
-  ModelConfig config;
-  env_->GetModelConfig(config);
-  return config.dspark_config.dspark_block_size;
+  auto base_cfg = env_->GetBaseModelConfig();
+  return base_cfg && base_cfg->dspark ? base_cfg->dspark->dspark_block_size : 0;
 }
 
 int GlobalContext::GetDSparkNoiseTokenId() const {
-  ModelConfig config;
-  env_->GetModelConfig(config);
-  return static_cast<int>(config.dspark_config.dspark_noise_token_id);
+  auto base_cfg = env_->GetBaseModelConfig();
+  return base_cfg && base_cfg->dspark ? static_cast<int>(base_cfg->dspark->dspark_noise_token_id) : 0;
 }
 
 size_t GlobalContext::GetMaxPpBatchNum() const {

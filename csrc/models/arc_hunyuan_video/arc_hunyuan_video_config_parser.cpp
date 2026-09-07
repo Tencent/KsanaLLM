@@ -4,6 +4,7 @@
 
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config_parser.h"
 
+#include "configure/environment.h"
 #include "configure/json_config_utils.h"
 #include "models/arc_hunyuan_video/arc_hunyuan_video_config.h"
 #include "utils/singleton.h"
@@ -18,6 +19,7 @@ Status ArcHunyuanVideoConfigParser::ParseModelConfig(const nlohmann::json& confi
   model_config = arc_hunyuan_video_model_config;
 
   arc_hunyuan_video_model_config->weight_data_type = GetModelDataType(config_json);
+  arc_hunyuan_video_model_config->type = config_json.value("model_type", "arc_hunyuan_video");
 
   // Check if text_config exists
   if (!config_json.contains("text_config")) {
@@ -39,13 +41,16 @@ Status ArcHunyuanVideoConfigParser::ParseModelConfig(const nlohmann::json& confi
   arc_hunyuan_video_model_config->layernorm_eps = text_config.value("rms_norm_eps", 1e-5f);
   arc_hunyuan_video_model_config->start_id = text_config.value("bos_token_id", 127959);
   arc_hunyuan_video_model_config->end_id = text_config.value("eos_token_id", 127960);
+  arc_hunyuan_video_model_config->end_ids = std::vector<uint32_t>{arc_hunyuan_video_model_config->end_id};
   arc_hunyuan_video_model_config->pad_id = text_config.value("pad_token_id", 127961);
   arc_hunyuan_video_model_config->max_position_embeddings = text_config.value("max_position_embeddings", 1024);
   arc_hunyuan_video_model_config->size_per_head = text_config.value("attention_head_dim", 128);
+  arc_hunyuan_video_model_config->rotary_embedding = arc_hunyuan_video_model_config->size_per_head;
   arc_hunyuan_video_model_config->activation_function = text_config.value("hidden_act", "silu");
 
   // Parse text_config specific parameters
   arc_hunyuan_video_model_config->attention_bias = text_config.value("attention_bias", false);
+  arc_hunyuan_video_model_config->enable_add_qkv_bias = text_config.value("attention_bias", false);
   arc_hunyuan_video_model_config->attention_dropout = text_config.value("attention_dropout", 0.0f);
   arc_hunyuan_video_model_config->eod_token_id = text_config.value("eod_token_id", 127957);
   arc_hunyuan_video_model_config->im_end_id = text_config.value("im_end_id", 127963);
@@ -102,8 +107,8 @@ Status ArcHunyuanVideoConfigParser::ParseModelConfig(const nlohmann::json& confi
 Status ArcHunyuanVideoConfigParser::ParseQuantConfig(const nlohmann::json& config_json,
                                                      std::shared_ptr<ArcHunyuanVideoConfig> arc_config,
                                                      const std::string& yaml_weight_quant_method) {
-  arc_config->is_quant = config_json.contains("quantization_config");
-  if (arc_config->is_quant) {
+  arc_config->quant = config_json.contains("quantization_config") ? &arc_config->quant_config : nullptr;
+  if (arc_config->quant != nullptr) {
     KLLM_CHECK_WITH_INFO(config_json["quantization_config"].contains("quant_method"),
                          "ArcHunyuanVideo: quantization_config missing required field 'quant_method'");
     std::string quant_method = config_json["quantization_config"].at("quant_method");
@@ -122,7 +127,7 @@ Status ArcHunyuanVideoConfigParser::ParseQuantConfig(const nlohmann::json& confi
   } else if (yaml_weight_quant_method != "auto" && !yaml_weight_quant_method.empty()) {
     // Dynamic quant from YAML
     if (yaml_weight_quant_method == "fp8_e4m3") {
-      arc_config->is_quant = true;
+      arc_config->quant = &arc_config->quant_config;
       arc_config->quant_config.method = QUANT_FP8_E4M3;
       arc_config->quant_config.is_checkpoint_fp8_serialized = false;
       arc_config->quant_config.is_activation_scheme_static = false;

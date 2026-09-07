@@ -23,6 +23,8 @@ Status ChatglmConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   model_config = chatglm_config;
 
   chatglm_config->weight_data_type = GetModelDataType(config_json);
+  chatglm_config->type = config_json.value("model_type", "chatglm");
+  chatglm_config->quant = &chatglm_config->quant_config;
 
   // Parse ChatGLM specific config fields
   chatglm_config->head_num = config_json.at("num_attention_heads");
@@ -51,8 +53,7 @@ Status ChatglmConfigParser::ParseModelConfig(const nlohmann::json &config_json,
   if (config_json.contains("eos_token_id") && config_json["eos_token_id"].is_array()) {
     chatglm_config->end_ids = config_json["eos_token_id"].get<std::vector<uint32_t>>();
   } else {
-    chatglm_config->end_ids =
-        std::vector<uint32_t>{static_cast<uint32_t>(config_json.value("eos_token_id", 2))};
+    chatglm_config->end_ids = std::vector<uint32_t>{static_cast<uint32_t>(config_json.value("eos_token_id", 2))};
   }
 
   chatglm_config->pad_id = config_json.value("pad_token_id", 0);

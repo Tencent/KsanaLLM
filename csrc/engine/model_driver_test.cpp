@@ -13,12 +13,15 @@
 #include <vector>
 
 #include "batch_scheduler/schedule_processor_interface.h"
+#include "configure/environment.h"
+#include "models/base/base_model_config.h"
 #include "pd_v2/public/pd_v2_types.h"
 #include "runtime/infer_request.h"
 #include "runtime/profile_metrics.h"
 #include "runtime/schedule_output.h"
 #include "test.h"
 #include "utils/request.h"
+#include "utils/singleton.h"
 #include "utils/tensor.h"
 
 namespace py = pybind11;
@@ -66,6 +69,12 @@ class ModelDriverTest : public ::testing::Test {
     // Initialize Python interpreter if not already initialized
     if (!Py_IsInitialized()) {
       Py_Initialize();
+    }
+    // ModelDriver::Enqueue reads end_ids from the base model config; ensure one
+    // is present so Enqueue doesn't dereference a null base_model_config.
+    const auto& env = Singleton<Environment>::GetInstance();
+    if (env->GetBaseModelConfig() == nullptr) {
+      env->SetBaseModelConfig(std::make_shared<BaseModelConfig>());
     }
   }
 

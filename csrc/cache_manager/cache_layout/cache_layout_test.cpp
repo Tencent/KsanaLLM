@@ -14,9 +14,11 @@
 #include "cache_manager/cache_layout/dsa_cache_layout.h"
 #include "cache_manager/cache_layout/mha_cache_layout.h"
 #include "cache_manager/cache_layout/mla_cache_layout.h"
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 #include "device/device_types.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
+#include "models/llama/llama_model_config.h"
 
 namespace ksana_llm {
 
@@ -65,64 +67,62 @@ static RuntimeConfig MakeMlaRuntimeConfig(size_t block_token_num = 16, DataType 
   return cfg;
 }
 
-// Build a minimal MHA ModelConfig.
-static ModelConfig MakeMhaModelConfig(uint32_t num_layer = 4, uint32_t num_kv_heads = 8, uint32_t size_per_head = 128) {
-  ModelConfig cfg;
-  cfg.num_layer = num_layer;
-  cfg.num_key_value_heads = num_kv_heads;
-  cfg.size_per_head = size_per_head;
-  cfg.weight_data_type = TYPE_FP16;
-  cfg.use_mla = false;
-  cfg.use_dsa = false;
-  cfg.use_dsv4_attn = false;
+// Build a minimal MHA config.
+static std::shared_ptr<LlamaModelConfig> MakeMhaModelConfig(uint32_t num_layer = 4, uint32_t num_kv_heads = 8,
+                                                            uint32_t size_per_head = 128) {
+  auto cfg = std::make_shared<LlamaModelConfig>();
+  cfg->num_layer = num_layer;
+  cfg->num_key_value_heads = num_kv_heads;
+  cfg->size_per_head = size_per_head;
+  cfg->weight_data_type = TYPE_FP16;
   return cfg;
 }
 
-// Build a minimal MLA ModelConfig.
-static ModelConfig MakeMlaModelConfig(uint32_t num_layer = 4, uint32_t kv_lora_rank = 512,
-                                      uint32_t qk_rope_head_dim = 64) {
-  ModelConfig cfg;
-  cfg.num_layer = num_layer;
-  cfg.weight_data_type = TYPE_FP16;
-  cfg.use_mla = true;
-  cfg.use_dsa = false;
-  cfg.use_dsv4_attn = false;
-  cfg.mla_config.kv_lora_rank = kv_lora_rank;
-  cfg.mla_config.qk_rope_head_dim = qk_rope_head_dim;
+// Build a minimal MLA config.
+static std::shared_ptr<DeepSeekV3Config> MakeMlaModelConfig(uint32_t num_layer = 4, uint32_t kv_lora_rank = 512,
+                                                            uint32_t qk_rope_head_dim = 64) {
+  auto cfg = std::make_shared<DeepSeekV3Config>();
+  cfg->num_layer = num_layer;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->mla = &cfg->mla_config;
+  cfg->mla_config.kv_lora_rank = kv_lora_rank;
+  cfg->mla_config.qk_rope_head_dim = qk_rope_head_dim;
   return cfg;
 }
 
-// Build a minimal DSA ModelConfig.
-static ModelConfig MakeDsaModelConfig(uint32_t num_layer = 4, uint32_t kv_lora_rank = 512,
-                                      uint32_t qk_rope_head_dim = 64, uint32_t index_head_dim = 256) {
-  ModelConfig cfg;
-  cfg.num_layer = num_layer;
-  cfg.weight_data_type = TYPE_FP16;
-  cfg.use_mla = true;
-  cfg.use_dsa = true;
-  cfg.use_dsv4_attn = false;
-  cfg.mla_config.kv_lora_rank = kv_lora_rank;
-  cfg.mla_config.qk_rope_head_dim = qk_rope_head_dim;
-  cfg.dsa_config.index_head_dim = index_head_dim;
+// Build a minimal DSA config.
+static std::shared_ptr<DeepSeekV3Config> MakeDsaModelConfig(uint32_t num_layer = 4, uint32_t kv_lora_rank = 512,
+                                                            uint32_t qk_rope_head_dim = 64,
+                                                            uint32_t index_head_dim = 256) {
+  auto cfg = std::make_shared<DeepSeekV3Config>();
+  cfg->num_layer = num_layer;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->mla = &cfg->mla_config;
+  cfg->dsa = &cfg->dsa_config;
+  cfg->mla_config.kv_lora_rank = kv_lora_rank;
+  cfg->mla_config.qk_rope_head_dim = qk_rope_head_dim;
+  cfg->dsa_config.index_head_dim = index_head_dim;
   return cfg;
 }
 
-// Build a minimal DeepSeekV4 ModelConfig.
+// Build a minimal DeepSeekV4 config.
 // compress_ratios: one entry per layer (0 = no cache, 4 = indexer+attn, 128 = attn only).
-static ModelConfig MakeDsv4ModelConfig(uint32_t num_layer, const std::vector<uint32_t>& compress_ratios,
-                                       uint32_t kv_lora_rank = 512, uint32_t qk_rope_head_dim = 64,
-                                       uint32_t index_head_dim = 256) {
-  ModelConfig cfg;
-  cfg.num_layer = num_layer;
-  cfg.weight_data_type = TYPE_FP16;
-  cfg.size_per_head = kv_lora_rank + qk_rope_head_dim;
-  cfg.use_mla = true;
-  cfg.use_dsa = true;
-  cfg.use_dsv4_attn = true;
-  cfg.mla_config.kv_lora_rank = kv_lora_rank;
-  cfg.mla_config.qk_rope_head_dim = qk_rope_head_dim;
-  cfg.dsa_config.index_head_dim = index_head_dim;
-  cfg.dsv4_attn_config.compress_ratios = compress_ratios;
+static std::shared_ptr<DeepSeekV4Config> MakeDsv4ModelConfig(uint32_t num_layer,
+                                                             const std::vector<uint32_t>& compress_ratios,
+                                                             uint32_t kv_lora_rank = 512,
+                                                             uint32_t qk_rope_head_dim = 64,
+                                                             uint32_t index_head_dim = 256) {
+  auto cfg = std::make_shared<DeepSeekV4Config>();
+  cfg->num_layer = num_layer;
+  cfg->weight_data_type = TYPE_FP16;
+  cfg->size_per_head = kv_lora_rank + qk_rope_head_dim;
+  cfg->mla = &cfg->mla_config;
+  cfg->dsa = &cfg->dsa_config;
+  cfg->dsv4_attn = &cfg->dsv4_attn_config;
+  cfg->mla_config.kv_lora_rank = kv_lora_rank;
+  cfg->mla_config.qk_rope_head_dim = qk_rope_head_dim;
+  cfg->dsa_config.index_head_dim = index_head_dim;
+  cfg->dsv4_attn_config.compress_ratios = compress_ratios;
   return cfg;
 }
 
@@ -138,7 +138,7 @@ TEST_F(DsaCacheLayoutTest, BlockCacheSizeIsPositive) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   EXPECT_GT(layout.GetBlockCacheSize(), 0u);
 }
 
@@ -161,7 +161,7 @@ TEST_F(DsaCacheLayoutTest, BlockCacheSizeMatchesManualCalculation) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3);
   const size_t indexer_val_bytes = index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
@@ -182,7 +182,7 @@ TEST_F(DsaCacheLayoutTest, IndexerAndAttentionOffsetsAreOrdered) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   for (int32_t i = 0; i < static_cast<int32_t>(num_layer); ++i) {
     auto idx_offsets = layout.GetKvCacheLayerOffsets(i, "indexer");
     auto attn_offsets = layout.GetKvCacheLayerOffsets(i, "attention");
@@ -206,7 +206,7 @@ TEST_F(DsaCacheLayoutTest, Layer0IndexerKOffsetStartsAtZero) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   auto offsets = layout.GetKvCacheLayerOffsets(0, "indexer");
   EXPECT_EQ(offsets.k_offset, 0u);
 }
@@ -216,7 +216,7 @@ TEST_F(DsaCacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttention) {
   auto pipeline_cfg = MakePipelineConfig(2);
   auto runtime_cfg = MakeMlaRuntimeConfig(8, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   auto types = layout.GetActiveKvCacheTypes();
   ASSERT_EQ(types.size(), 2u);
   EXPECT_EQ(types[0], "indexer");
@@ -229,7 +229,7 @@ TEST_F(DsaCacheLayoutTest, OutOfRangeLayerIndexThrows) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(8, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(static_cast<int32_t>(num_layer), "attention"), std::runtime_error);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "indexer"), std::runtime_error);
 }
@@ -248,7 +248,7 @@ TEST_F(DsaCacheLayoutTest, LayerOffsetsAreContiguous) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DsaBlockCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DsaBlockCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3);
   const size_t indexer_val_bytes = index_head_dim / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32);
@@ -299,7 +299,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, AllZeroCompressRatiosGivesZeroBlockSize) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   EXPECT_EQ(layout.GetBlockCacheSize(), 0u);
 }
 
@@ -316,7 +316,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, CompressRatio128NoIndexerCache) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t size_per_head = kv_lora_rank + qk_rope_head_dim;
   const size_t mla_per_token = size_per_head * GetTypeSize(TYPE_FP16);
@@ -338,7 +338,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, CompressRatio4HasIndexerAndAttention) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t compressed_block_token_num = block_token_num / 4;
   const size_t indexer_key_bytes = index_head_dim * GetTypeSize(TYPE_FP8_E4M3);
@@ -367,7 +367,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, MixedCompressRatiosBlockSizeIsSum) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   // ---- Pre-compute per-layer sizes ----
   const size_t mla_per_token = (kv_lora_rank + qk_rope_head_dim) * GetTypeSize(TYPE_FP16);
@@ -446,7 +446,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, ZeroRatioLayerOffsetsAllPointToBase) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   auto idx_offsets = layout.GetKvCacheLayerOffsets(0, "indexer");
   auto attn_offsets = layout.GetKvCacheLayerOffsets(0, "attention");
@@ -468,7 +468,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, Ratio128LayerIndexerOffsetsEqualBase) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   auto idx_offsets = layout.GetKvCacheLayerOffsets(0, "indexer");
   auto attn_offsets = layout.GetKvCacheLayerOffsets(0, "attention");
@@ -491,7 +491,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, Ratio4LayerAttentionStartsAfterIndexer) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   auto idx_offsets = layout.GetKvCacheLayerOffsets(0, "indexer");
   auto attn_offsets = layout.GetKvCacheLayerOffsets(0, "attention");
@@ -506,7 +506,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, GetActiveKvCacheTypesReturnsIndexerAndAttentio
   auto pipeline_cfg = MakePipelineConfig(2);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   auto types = layout.GetActiveKvCacheTypes();
   ASSERT_EQ(types.size(), 2u);
   EXPECT_EQ(types[0], "indexer");
@@ -520,7 +520,7 @@ TEST_F(DeepSeekV4CacheLayoutTest, OutOfRangeLayerIndexThrows) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(128, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4CacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(static_cast<int32_t>(num_layer), "attention"), std::runtime_error);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "attention"), std::runtime_error);
 }
@@ -535,14 +535,14 @@ TEST_F(DeepSeekV4CacheLayoutTest, MtpLayersContributeNothingToMainKvLayout) {
   std::vector<uint32_t> ratios = {128u, 128u, 0u, 0u};
 
   auto model_cfg = MakeDsv4ModelConfig(num_layer, ratios, 512, 64, 256);
-  model_cfg.num_nextn_predict_layers = nextn_layers;
+  model_cfg->num_nextn_predict_layers = nextn_layers;
 
   auto pipeline_no_mtp = MakePipelineConfig(num_layer);
   auto pipeline_with_mtp = MakePipelineConfigWithMtp(num_layer, nextn_layers);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CacheLayout layout_no_mtp(model_cfg, pipeline_no_mtp, runtime_cfg);
-  DeepSeekV4CacheLayout layout_with_mtp(model_cfg, pipeline_with_mtp, runtime_cfg);
+  DeepSeekV4CacheLayout layout_no_mtp(*model_cfg, pipeline_no_mtp, runtime_cfg);
+  DeepSeekV4CacheLayout layout_with_mtp(*model_cfg, pipeline_with_mtp, runtime_cfg);
 
   // MTP 层 ratio=0 → cache_size 0 → 启用 MTP 不增大主 KV layout 总大小。
   EXPECT_EQ(layout_with_mtp.GetBlockCacheSize(), layout_no_mtp.GetBlockCacheSize());
@@ -567,7 +567,7 @@ TEST_F(DeepSeekV4SwaWithTailCacheLayoutTest, BlockCacheSizeFormulaIsLayerNumTime
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4SwaWithTailCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4SwaWithTailCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t size_per_head = kv_lora_rank + qk_rope_head_dim;
   const size_t swa_per_layer = size_per_head * GetTypeSize(TYPE_FP16) * block_token_num;
@@ -588,7 +588,7 @@ TEST_F(DeepSeekV4SwaWithTailCacheLayoutTest, PerLayerOffsetsAreContiguous) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4SwaWithTailCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4SwaWithTailCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   const size_t size_per_head = kv_lora_rank + qk_rope_head_dim;
   const size_t swa_size = size_per_head * GetTypeSize(TYPE_FP16) * block_token_num;
@@ -621,14 +621,14 @@ TEST_F(DeepSeekV4SwaWithTailCacheLayoutTest, MtpLayersAddSwaAndTail) {
   std::vector<uint32_t> ratios = {128u, 128u, 0u, 0u};
 
   auto model_cfg = MakeDsv4ModelConfig(num_layer, ratios, kv_lora_rank, qk_rope_head_dim, index_head_dim);
-  model_cfg.num_nextn_predict_layers = nextn_layers;
+  model_cfg->num_nextn_predict_layers = nextn_layers;
 
   auto pipeline_no_mtp = MakePipelineConfig(num_layer);
   auto pipeline_with_mtp = MakePipelineConfigWithMtp(num_layer, nextn_layers);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4SwaWithTailCacheLayout layout_no_mtp(model_cfg, pipeline_no_mtp, runtime_cfg);
-  DeepSeekV4SwaWithTailCacheLayout layout_with_mtp(model_cfg, pipeline_with_mtp, runtime_cfg);
+  DeepSeekV4SwaWithTailCacheLayout layout_no_mtp(*model_cfg, pipeline_no_mtp, runtime_cfg);
+  DeepSeekV4SwaWithTailCacheLayout layout_with_mtp(*model_cfg, pipeline_with_mtp, runtime_cfg);
 
   const size_t size_per_head = kv_lora_rank + qk_rope_head_dim;
   const size_t swa_per_layer = size_per_head * GetTypeSize(TYPE_FP16) * block_token_num;
@@ -644,7 +644,7 @@ TEST_F(DeepSeekV4SwaWithTailCacheLayoutTest, GetActiveKvCacheTypesIsEmpty) {
   auto model_cfg = MakeDsv4ModelConfig(2, ratios, 512, 64, 256);
   auto pipeline_cfg = MakePipelineConfig(2);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
-  DeepSeekV4SwaWithTailCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4SwaWithTailCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
   EXPECT_TRUE(layout.GetActiveKvCacheTypes().empty());
 }
 
@@ -653,7 +653,7 @@ TEST_F(DeepSeekV4SwaWithTailCacheLayoutTest, UnsupportedKvCacheTypeOrIndexThrows
   auto model_cfg = MakeDsv4ModelConfig(2, ratios, 512, 64, 256);
   auto pipeline_cfg = MakePipelineConfig(2);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
-  DeepSeekV4SwaWithTailCacheLayout layout(model_cfg, pipeline_cfg, runtime_cfg);
+  DeepSeekV4SwaWithTailCacheLayout layout(*model_cfg, pipeline_cfg, runtime_cfg);
 
   // 不支持的 kv_cache_type 必须 throw (避免静默走错 layout)。
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(0, "indexer"), std::runtime_error);
@@ -679,7 +679,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, BlockCompressRatio0GivesZeroForRatio
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/0u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/0u, false);
 
   // Layers 0 and 3 have ratio==0, match block_compress_ratio==0, but contribute 0 bytes.
   EXPECT_EQ(layout.GetBlockCacheSize(), 0u);
@@ -697,7 +697,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, BlockCompressRatio4OnlyActivatesRati
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
 
   // Layers 1 and 3 have ratio==4; layers 0 and 2 are inactive.
   // coff = 1 + (4==4) = 2; per active layer: 2 * 4 * 2 * head_dim * sizeof(bf16)
@@ -718,7 +718,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, BlockCompressRatio128OnlyActivatesRa
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/128u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/128u, false);
 
   // Layers 0 and 2 have ratio==128; layers 1 and 3 are inactive.
   // coff = 1 + (128==4) = 1; per active layer: 1 * 128 * 2 * head_dim * sizeof(bf16)
@@ -736,7 +736,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, AllInactiveLayersGivesZeroBlockSize)
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
   EXPECT_EQ(layout.GetBlockCacheSize(), 0u);
 }
 
@@ -749,7 +749,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, KvShareSameOffsetMlaProperty) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
 
   for (int32_t i = 0; i < static_cast<int32_t>(num_layer); ++i) {
     auto offsets = layout.GetKvCacheLayerOffsets(i, "attention");
@@ -771,7 +771,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, InactiveLayerOffsetEqualsActiveLayer
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
   // block_compress_ratio == 4: layers 1 and 3 are active; layers 0 and 2 are inactive.
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
 
   // coff=2, per active layer: 2 * 4 * 2 * (kv_lora_rank + qk_rope_head_dim) * sizeof(fp32)
   const size_t head_dim = kv_lora_rank + qk_rope_head_dim;
@@ -793,7 +793,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, GetActiveKvCacheTypesReturnsAttentio
   auto pipeline_cfg = MakePipelineConfig(2);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
   auto types = layout.GetActiveKvCacheTypes();
   ASSERT_EQ(types.size(), 1u);
   EXPECT_EQ(types[0], "attention");
@@ -806,7 +806,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, OutOfRangeLayerIndexThrows) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, /*block_compress_ratio=*/4u, false);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(static_cast<int32_t>(num_layer), "attention"), std::runtime_error);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "attention"), std::runtime_error);
 }
@@ -822,7 +822,7 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, DefaultInitializeUsesRatio0) {
 
   // Construct via the base Initialize() path (block_compress_ratio defaults to 0).
   DeepSeekV4CompressorStateLayout layout;
-  layout.Initialize(model_cfg, pipeline_cfg, runtime_cfg);
+  layout.Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
 
   // block_compress_ratio=0: only layers with layer_compress_ratio==0 match (layer 0).
   // But contribution is coff * 0 * ... = 0. So total = 0.
@@ -838,15 +838,15 @@ TEST_F(DeepSeekV4CompressorStateLayoutTest, MtpLayersBeyondMainLayersAreInactive
   std::vector<uint32_t> ratios = {4u, 4u, 0u, 0u};
 
   auto model_cfg = MakeDsv4ModelConfig(num_layer, ratios, 512, 64, 256);
-  model_cfg.num_nextn_predict_layers = nextn_layers;
+  model_cfg->num_nextn_predict_layers = nextn_layers;
 
   auto pipeline_no_mtp = MakePipelineConfig(num_layer);
   auto pipeline_with_mtp = MakePipelineConfigWithMtp(num_layer, nextn_layers);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout_no_mtp(model_cfg, pipeline_no_mtp, runtime_cfg, /*block_compress_ratio=*/4u,
+  DeepSeekV4CompressorStateLayout layout_no_mtp(*model_cfg, pipeline_no_mtp, runtime_cfg, /*block_compress_ratio=*/4u,
                                                 false);
-  DeepSeekV4CompressorStateLayout layout_with_mtp(model_cfg, pipeline_with_mtp, runtime_cfg,
+  DeepSeekV4CompressorStateLayout layout_with_mtp(*model_cfg, pipeline_with_mtp, runtime_cfg,
                                                   /*block_compress_ratio=*/4u, false);
 
   // MTP layers have ratio==0, so they are inactive for block_compress_ratio==4.
@@ -870,7 +870,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, OnlyRatio4LayersAllocateIndex
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
 
   // coff = 2 (since block_compress_ratio==4), compress_ratio=4, head_dim=index_head_dim
   // Per active layer: coff * compress_ratio * 2 * head_dim * sizeof(bf16) = 2 * 4 * 2 * 256 * 2 = 8192
@@ -888,7 +888,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, NoRatio4LayersGivesZeroBlockS
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
   EXPECT_EQ(layout.GetBlockCacheSize(), 0u);
 }
 
@@ -903,7 +903,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, KvOffsetsShareSameOffset) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
 
   auto offsets = layout.GetKvCacheLayerOffsets(0, "attention");
   EXPECT_EQ(offsets.k_offset, offsets.v_offset) << "MLA property: key and value share the same offset";
@@ -918,7 +918,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, InactiveLayerKvOffsetsAreEqua
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
 
   // Layer 0 (ratio==128): inactive → k_offset == v_offset == 0
   auto offsets = layout.GetKvCacheLayerOffsets(0, "attention");
@@ -944,7 +944,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, OffsetLayoutMatchesManualCalc
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(block_token_num, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
 
   const size_t per_active_layer = 2u * 4u * 2u * index_head_dim * GetTypeSize(TYPE_BF16);
 
@@ -980,7 +980,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, GetActiveKvCacheTypesReturnsA
   auto pipeline_cfg = MakePipelineConfig(2);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
   auto types = layout.GetActiveKvCacheTypes();
   ASSERT_EQ(types.size(), 1u);
   EXPECT_EQ(types[0], "attention");
@@ -993,7 +993,7 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, OutOfRangeLayerIndexThrows) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout(model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout(*model_cfg, pipeline_cfg, runtime_cfg, 4u, true);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(static_cast<int32_t>(num_layer), "attention"), std::runtime_error);
   EXPECT_THROW(layout.GetKvCacheLayerOffsets(-1, "attention"), std::runtime_error);
 }
@@ -1007,14 +1007,14 @@ TEST_F(DeepSeekV4CompressorIndexerStateLayoutTest, MtpLayersBeyondMainLayersAreI
   std::vector<uint32_t> ratios = {4u, 4u, 0u, 0u};
 
   auto model_cfg = MakeDsv4ModelConfig(num_layer, ratios, 512, 64, 256);
-  model_cfg.num_nextn_predict_layers = nextn_layers;
+  model_cfg->num_nextn_predict_layers = nextn_layers;
 
   auto pipeline_no_mtp = MakePipelineConfig(num_layer);
   auto pipeline_with_mtp = MakePipelineConfigWithMtp(num_layer, nextn_layers);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  DeepSeekV4CompressorStateLayout layout_no_mtp(model_cfg, pipeline_no_mtp, runtime_cfg, 4u, true);
-  DeepSeekV4CompressorStateLayout layout_with_mtp(model_cfg, pipeline_with_mtp, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout_no_mtp(*model_cfg, pipeline_no_mtp, runtime_cfg, 4u, true);
+  DeepSeekV4CompressorStateLayout layout_with_mtp(*model_cfg, pipeline_with_mtp, runtime_cfg, 4u, true);
 
   // MTP layers have ratio==0, so they are inactive; block size must be the same.
   EXPECT_EQ(layout_no_mtp.GetBlockCacheSize(), layout_with_mtp.GetBlockCacheSize());
@@ -1032,8 +1032,11 @@ TEST_F(CacheLayoutFactoryTest, MhaModelConfigCreatesMhaLayout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMhaRuntimeConfig(16);
 
-  auto layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg, pipeline_cfg, runtime_cfg)->GetBlockCacheLayout("kv-cache");
+  auto model_layout =
+      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
+                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
 
   // MHA layout returns only "attention".
@@ -1049,8 +1052,11 @@ TEST_F(CacheLayoutFactoryTest, MlaModelConfigCreatesMlaLayout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  auto layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg, pipeline_cfg, runtime_cfg)->GetBlockCacheLayout("kv-cache");
+  auto model_layout =
+      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
+                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
 
   auto types = layout->GetActiveKvCacheTypes();
@@ -1068,8 +1074,11 @@ TEST_F(CacheLayoutFactoryTest, DsaModelConfigCreatesDsaLayout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(16, TYPE_FP16);
 
-  auto layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg, pipeline_cfg, runtime_cfg)->GetBlockCacheLayout("kv-cache");
+  auto model_layout =
+      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
+                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
 
   auto types = layout->GetActiveKvCacheTypes();
@@ -1085,8 +1094,11 @@ TEST_F(CacheLayoutFactoryTest, Dsv4ModelConfigCreatesDsv4Layout) {
   auto pipeline_cfg = MakePipelineConfig(num_layer);
   auto runtime_cfg = MakeMlaRuntimeConfig(128, TYPE_FP16);
 
-  auto layout =
-      CacheLayoutFactory::CreateModelCacheLayout(model_cfg, pipeline_cfg, runtime_cfg)->GetBlockCacheLayout("kv-cache");
+  auto model_layout =
+      CacheLayoutFactory::CreateModelCacheLayout(model_cfg->dsv4_attn != nullptr, model_cfg->dsa != nullptr,
+                                                 model_cfg->use_linear_attn, model_cfg->mla != nullptr);
+  model_layout->Initialize(*model_cfg, pipeline_cfg, runtime_cfg);
+  auto layout = model_layout->GetBlockCacheLayout("kv-cache");
   ASSERT_NE(layout, nullptr);
 
   auto types = layout->GetActiveKvCacheTypes();
@@ -1098,7 +1110,7 @@ TEST_F(CacheLayoutFactoryTest, Dsv4ModelConfigCreatesDsv4Layout) {
 TEST_F(CacheLayoutFactoryTest, DefaultConstructorLayoutThrowsOnVirtualMethods) {
   // The default-constructed BaseBlockCacheLayout throws on all virtual methods.
   BaseBlockCacheLayout base;
-  ModelConfig mc;
+  BaseModelConfig mc;
   PipelineConfig pc;
   RuntimeConfig rc;
   EXPECT_THROW(base.Initialize(mc, pc, rc), std::runtime_error);

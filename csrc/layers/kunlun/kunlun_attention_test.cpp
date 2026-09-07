@@ -740,13 +740,13 @@ static std::vector<std::any> BuildCacheInitParams(int max_pos, int rotary_dim, f
   params.push_back(std::any(max_pos));                                   // max_position_embeddings_
   params.push_back(std::any(kNumHeads));                                 // num_heads_
   params.push_back(std::any(kNumKvHeads));                               // num_kv_heads_
-  params.push_back(std::any(kHeadDim));                                  // head_size_
+  params.push_back(std::any(static_cast<uint32_t>(kHeadDim)));           // head_size_
   params.push_back(std::any((kNumHeads + 2 * kNumKvHeads) * kHeadDim));  // stride_size_
   params.push_back(std::any(size_t{1}));                                 // tensor_para_size_
   params.push_back(std::any(DataType::TYPE_FP16));                       // kv_cache_dtype_
   params.push_back(std::any(1.0f));                                      // k_scale_
   params.push_back(std::any(1.0f));                                      // v_scale_
-  params.push_back(std::any(rotary_dim));                                // rotary_dim (Init extracts as const int)
+  params.push_back(std::any(static_cast<uint32_t>(rotary_dim)));         // rotary_dim (Init extracts as const uint32_t)
   params.push_back(std::any(theta));                                     // base_
   params.push_back(std::any(static_cast<uint32_t>(0)));                  // qk_rope_head_dim_
   params.push_back(std::any(static_cast<uint32_t>(0)));                  // qk_nope_head_dim_

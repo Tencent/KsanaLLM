@@ -5,7 +5,6 @@
 
 #include <vector>
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 #include "models/base/attention_meta/attention_meta.h"
 
@@ -32,9 +31,8 @@ struct MLASharedAttentionMeta {
   // Maximum total KV tokens allowed per chunk (0 means chunking is disabled).
   int max_chunked_kv_tokens = 0;
 
-  // Allocates MLA tensors based on model/runtime config. No-op when use_mla is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, size_t decode_token_num_threshold,
-            int rank);
+  // Allocates MLA tensors based on model/runtime config. No-op when mla is nullptr.
+  void Init(const RuntimeConfig& runtime_config, size_t decode_token_num_threshold, int rank);
 };
 
 }  // namespace ksana_llm

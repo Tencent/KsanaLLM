@@ -30,9 +30,9 @@ ModelSampler::ModelSampler(std::shared_ptr<Environment> env, std::shared_ptr<Con
 
   // Cache the model-level embedding flag once at construction.
   // This replaces per-request is_embedding_request checks and per-call request_target traversals.
-  ModelConfig model_config;
-  if (env_->GetModelConfig(model_config).OK()) {
-    is_embedding_model_ = model_config.is_embedding_model;
+  auto model_config = env_->GetBaseModelConfig();
+  if (model_config) {
+    is_embedding_model_ = model_config->is_embedding_model;
   }
 }
 

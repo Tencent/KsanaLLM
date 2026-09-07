@@ -159,7 +159,7 @@ ModelPerfBackend::ModelPerfBackend(const BatchSchedulerConfig& batch_scheduler_c
     KLLM_THROW("ModelPerfBackend: block_token_num must be > 0");
   }
   if (vocab_size_ == 0) {
-    KLLM_THROW("ModelPerfBackend: vocab_size from ModelConfig must be > 0");
+    KLLM_THROW("ModelPerfBackend: vocab_size from BaseModelConfig must be > 0");
   }
   LoadConfig(config_path);
   KLLM_LOG_INFO << "ModelPerfBackend initialized, batches=" << batches_.size()

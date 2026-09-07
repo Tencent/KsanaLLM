@@ -49,9 +49,7 @@ class ModelDriver {
   // Reset pipeline config on executor process.
   Status ResetPipelineConfig(const PipelineConfig& pipeline_config);
 
-  // TODO(robertyuan): temp function, remove later
-  void SetModelConfigAndRuntimeConfig(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
-    model_config_ = model_config;
+  void SetRuntimeConfigAndFetchModelConfig(const RuntimeConfig& runtime_config) {
     runtime_config_ = runtime_config;
   }
 
@@ -142,7 +140,6 @@ class ModelDriver {
 
   std::atomic<bool> terminated_ = false;
 
-  ModelConfig model_config_;
   RuntimeConfig runtime_config_;
 
   // PD 分离：GlobalCache 角色，"prefill" 时在调度完成后发送 prefill 通知

@@ -16,17 +16,6 @@ struct KimiLinearConfig : public DeepSeekV3Config {
   KimiLinearAttnConfig kimi_linear_config;
 };
 
-void ParseKimiLinearAttributes(const nlohmann::json& config_json, ModelConfig& model_config);
 void ParseKimiLinearAttributes(const nlohmann::json& config_json, KimiLinearConfig& model_config);
-
-// Scheduler ModelConfig path. Same backbone parse as KimiLinearConfigParser.
-inline void PrepareKimiLinearAttributes(const nlohmann::json& config_json, ModelConfig& model_config) {
-  // Kimi uses the common field names for its dense and token attributes. The
-  // DeepSeek helper reads different MoE keys, so using it here would silently
-  // create a second, conflicting interpretation before Kimi overwrites it.
-  PrepareCommonModelAttributes(config_json, model_config);
-  ParseKimiLinearAttributes(config_json, model_config);
-  model_config.type = "kimi_linear";
-}
 
 }  // namespace ksana_llm

@@ -13,9 +13,12 @@
 
 #include "utils/memory_utils.h"
 
+#include "configure/json_config_utils.h"
 #include "device/device_utils.h"
-#include "models/common/common_config.h"
-#include "models/common_moe/moe_config.h"
+#include "layers/base_moe_layer.h"
+#include "model_loader/config_parser/model_config_parser.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/logger.h"
 #include "utils/ret_code.h"
@@ -38,10 +41,38 @@ namespace {
 //   * num_layer .. num_layer+num_nextn_predict_layers-1: 原始模型尾部的真实 MTP 项
 // 仅在 json_model_override_args 实际改小了 num_layer (compress_ratios.size() > num_layer + M)
 // 时才会触发重排; 其它情况 (数组长度已对齐, 或无 MTP) 保持原值不变。
-void RealignDsv4CompressRatiosAfterOverride(ModelConfig &model_config) {
-  auto &compress_ratios = model_config.dsv4_attn_config.compress_ratios;
-  const size_t mtp_count = static_cast<size_t>(model_config.num_nextn_predict_layers);
-  const size_t target_size = static_cast<size_t>(model_config.num_layer) + mtp_count;
+// Applies the json_model_override_args override to the unified config's common fields.
+#define APPLY_BASE_OVERRIDE_FIELD(json, cfg, field, T)                                              \
+  if ((json).contains(#field)) {                                                                    \
+    try {                                                                                           \
+      (cfg).field = (json).at(#field).get<T>();                                                     \
+    } catch (const std::exception &_e) {                                                            \
+      KLLM_LOG_WARNING << "json_model_override_args: failed to override " #field ": " << _e.what(); \
+    }                                                                                               \
+  }
+
+void ApplyJsonModelOverrideToBaseConfig(const nlohmann::json &override_json, BaseModelConfig &base_config) {
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, num_layer, uint32_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, hidden_units, uint32_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, head_num, size_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, num_key_value_heads, size_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, inter_size, uint32_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, size_per_head, uint32_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, vocab_size, uint32_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, rotary_embedding, uint32_t)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, max_position_embeddings, int)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, rope_theta, float)
+  APPLY_BASE_OVERRIDE_FIELD(override_json, base_config, layernorm_eps, float)
+}
+
+void RealignDsv4CompressRatiosAfterOverride(BaseModelConfig &base_config) {
+  auto *dsv4_cfg = dynamic_cast<DeepSeekV4Config *>(&base_config);
+  if (dsv4_cfg == nullptr) {
+    return;
+  }
+  auto &compress_ratios = dsv4_cfg->dsv4_attn_config.compress_ratios;
+  const size_t mtp_count = static_cast<size_t>(dsv4_cfg->num_nextn_predict_layers);
+  const size_t target_size = static_cast<size_t>(dsv4_cfg->num_layer) + mtp_count;
 
   if (compress_ratios.size() == target_size) {
     return;
@@ -63,7 +94,7 @@ void RealignDsv4CompressRatiosAfterOverride(ModelConfig &model_config) {
   std::vector<uint32_t> aligned_compress_ratios;
   aligned_compress_ratios.reserve(target_size);
   aligned_compress_ratios.insert(aligned_compress_ratios.end(), compress_ratios.begin(),
-                                 compress_ratios.begin() + model_config.num_layer);
+                                 compress_ratios.begin() + dsv4_cfg->num_layer);
   aligned_compress_ratios.insert(aligned_compress_ratios.end(), compress_ratios.end() - mtp_count,
                                  compress_ratios.end());
   compress_ratios = std::move(aligned_compress_ratios);
@@ -71,21 +102,76 @@ void RealignDsv4CompressRatiosAfterOverride(ModelConfig &model_config) {
 
 }  // namespace
 
+// Derive max_training_seq_len from BaseModelConfig (matching the legacy ParseModelMaxLength logic):
+// - xdrope rope: max_position_embeddings * scaling_alpha
+// - yarn rope: original_max_position_embeddings * factor
+// - other non-trivial rope (dynamic/mrope/etc.): max_position_embeddings * factor
+// - su/longrope/llama3 / no rope_scaling: max_position_embeddings
+size_t DeriveMaxTrainingSeqLen(const BaseModelConfig &cfg) {
+  size_t max_training_seq_len = cfg.max_position_embeddings;
+  const auto &rope = cfg.rope_scaling_factor_config;
+  if (rope.type == "xdrope") {
+    max_training_seq_len = static_cast<size_t>(cfg.max_position_embeddings * rope.scaling_alpha);
+  } else if (!rope.type.empty() && rope.type != "default" && rope.type != "su" && rope.type != "longrope" &&
+             rope.type != "llama3") {
+    if (rope.type == "yarn") {
+      max_training_seq_len = static_cast<size_t>(rope.original_max_position_embeddings);
+    }
+    max_training_seq_len = static_cast<size_t>(max_training_seq_len * rope.factor);
+  }
+  return max_training_seq_len;
+}
+
+// Detect embedding model and populate is_embedding_model / pooling_type / normalize_embedding
+// from 1_Pooling/config.json and modules.json under the model dir.
+void DetectEmbeddingConfig(BaseModelConfig &cfg, bool yaml_is_embedding, const std::string &abs_model_dir) {
+  cfg.is_embedding_model = yaml_is_embedding;
+  const std::string pooling_config_path = abs_model_dir + "/1_Pooling/config.json";
+  if (!cfg.is_embedding_model && std::filesystem::exists(pooling_config_path)) {
+    cfg.is_embedding_model = true;
+    KLLM_LOG_INFO << "Detected embedding model (found 1_Pooling/config.json)";
+  }
+  if (cfg.is_embedding_model) {
+    nlohmann::json pooling_json = ReadJsonFromFile(pooling_config_path);
+    if (!pooling_json.empty()) {
+      if (pooling_json.value("pooling_mode_lasttoken", false)) {
+        cfg.pooling_type = PoolingType::LAST;
+      } else if (pooling_json.value("pooling_mode_cls_token", false)) {
+        cfg.pooling_type = PoolingType::CLS;
+      } else if (pooling_json.value("pooling_mode_mean_tokens", false)) {
+        cfg.pooling_type = PoolingType::MEAN;
+      } else {
+        cfg.pooling_type = PoolingType::LAST;
+      }
+    }
+    nlohmann::json modules_json = ReadJsonFromFile(abs_model_dir + "/modules.json");
+    if (!modules_json.empty() && modules_json.is_array()) {
+      bool found_normalize = false;
+      for (const auto &module : modules_json) {
+        if (module.value("type", "") == "sentence_transformers.models.Normalize") {
+          found_normalize = true;
+          break;
+        }
+      }
+      cfg.normalize_embedding = found_normalize;
+    }
+  }
+}
+
 size_t GetDecodeTokenNumThreshold() {
   static size_t decode_token_num_threshold = 0;
   if (decode_token_num_threshold == 0) {
     const auto env = Singleton<Environment>::GetInstance();
     RuntimeConfig runtime_config;
-    ModelConfig model_config;
     if (env->GetRuntimeConfig(runtime_config).OK() && runtime_config.mtp_step_num > 0 &&
         runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv) {
-      env->GetModelConfig(model_config);
+      const auto base_cfg = env->GetBaseModelConfig();
       // For models with MTP enabled and blocked multi-token forwarding KV (e.g., DeepSeek V3, GLM4-MoE),
       // the threshold is set to mtp_step_num + 1, corresponding to the number of tokens during the
       // validation phase. This allows multi-token decode to use the kPage path instead of falling
       // back to the kFlash prefill path.
       // PTP in steady state needs 2*ptp_step_num (verify + placeholder) + 1 (generated) tokens.
-      decode_token_num_threshold = runtime_config.mtp_step_num + 2 * model_config.ptp_step_num + 1;
+      decode_token_num_threshold = runtime_config.mtp_step_num + 2 * (base_cfg ? base_cfg->ptp_step_num : 0) + 1;
     } else {
       // Set to one by default
       decode_token_num_threshold = 1;
@@ -95,6 +181,7 @@ size_t GetDecodeTokenNumThreshold() {
 }
 
 Environment::Environment() {}
+Environment::~Environment() = default;
 
 void Environment::InitializeAttentionBackend() {
 #ifdef ENABLE_CUDA
@@ -114,7 +201,7 @@ void Environment::InitializeAttentionBackend() {
 
 void Environment::Reset() {
   model_config_initialized_ = false;
-  model_config_ = {};
+  base_model_config_.reset();
   yaml_gptq_backend_ = "";
   yaml_weight_quant_method_ = "";
   is_version_report_ = true;
@@ -179,10 +266,6 @@ Status Environment::ParseConfig(const std::string &config_file, const std::strin
     tokenizer_dir = model_dir_override;
   }
 
-  // Read is_embedding_model from yaml before model config parsing.
-  model_config_.is_embedding_model =
-      yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "model_spec.base_model.is_embedding_model", false);
-
   STATUS_CHECK_RETURN(ParseModelAndScheduleConfig(yaml_reader, base_model_dir, tokenizer_dir, model_config_filename,
                                                   json_model_override_args));
 
@@ -195,7 +278,7 @@ void Environment::SetReservedDeviceRatio(float reserved_device_memory_ratio) {
 
 Status Environment::UpdateModelConfig() {
   KLLM_CHECK_WITH_INFO(model_config_initialized_, "model_config not initialized.");
-  return schedule_config_parser_.UpdateModelConfig(model_config_);
+  return schedule_config_parser_.UpdateModelConfig(*base_model_config_);
 }
 
 Status Environment::ParseModelAndScheduleConfig(YamlReader &yaml_reader, const std::string &model_dir,
@@ -203,48 +286,98 @@ Status Environment::ParseModelAndScheduleConfig(YamlReader &yaml_reader, const s
                                                 const std::string &model_config_filename,
                                                 const std::string &json_model_override_args) {
   KLLM_CHECK_WITH_INFO(!model_config_initialized_, "model_config_initialized_ initialized.");
-  EnvModelConfigParser model_config_parser(yaml_weight_quant_method_, yaml_gptq_backend_);
-  model_config_parser.ParseModelConfig(model_dir, tokenizer_dir, model_config_filename, model_config_);
 
-  if (!json_model_override_args.empty()) {
-    KLLM_LOG_INFO << "Overriding members in model_config_ with json_model_override_args: " << json_model_override_args;
-    try {
-      nlohmann::json override_json = nlohmann::json::parse(json_model_override_args);
-      ApplyJsonModelOverride(override_json, model_config_);
-    } catch (const std::exception &e) {
-      KLLM_LOG_WARNING << "json_model_override_args: failed to parse JSON, skipping override: " << e.what();
+  // Create the unified BaseModelConfig subclass (the sole config source).
+  {
+    // Read parallelism config directly from yaml (ParseScheduleConfig runs after this block).
+    ParallelismBasicConfig parallel_basic_config;
+    parallel_basic_config.tensor_parallel_size =
+        yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.tensor_para_size", 0);
+    parallel_basic_config.attn_data_parallel_size =
+        yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.attn_data_para_size", 1);
+    parallel_basic_config.expert_world_size =
+        yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_world_size", 1);
+    parallel_basic_config.expert_parallel_size =
+        yaml_reader.GetScalar<size_t>(yaml_reader.GetRootNode(), "setting.global.expert_para_size", 1);
+    if (parallel_basic_config.tensor_parallel_size == 0) {
+      int device_size = -1;
+      GetDeviceCount(&device_size);
+      parallel_basic_config.tensor_parallel_size = static_cast<size_t>(device_size);
     }
 
-    // num_layer 可能在上面被改小。对 dsv4 而言, compress_ratios 是按"原始模型"读的, 需要
-    // 立即重排, 否则后续 cache layout / Compressor / Dsv4Mqa / CompressorMeta 等都会按
-    // 错位的 ratio 来初始化 MTP 槽位, 最终触发异步 CUDA 越界。
-    if (model_config_.use_dsv4_attn) {
-      RealignDsv4CompressRatiosAfterOverride(model_config_);
+    // Initialize ExpertParallelConfig before the new config parser runs, since
+    // DeepSeekV4ConfigParser reads it (GetExpertParallelConfig) to shard MoE weights.
+    ExpertParallelConfig expert_parallel_config;
+    expert_parallel_config.expert_world_size = parallel_basic_config.expert_world_size;
+    expert_parallel_config.expert_para_size = parallel_basic_config.expert_parallel_size;
+    SetExpertParallelConfig(expert_parallel_config);
+
+    ModelConfigParser base_config_parser;
+    Status base_status = base_config_parser.ParseModelConfig(model_dir, parallel_basic_config, base_model_config_);
+    if (base_status.OK() && base_model_config_) {
+      base_model_config_->max_training_seq_len = DeriveMaxTrainingSeqLen(*base_model_config_);
+      // PTP fields are read directly from config.json.
+      nlohmann::json model_json =
+          ReadJsonFromFile(std::filesystem::absolute(model_dir).u8string() + "/" + model_config_filename);
+      if (!model_json.empty()) {
+        base_model_config_->ptp_token_id = model_json.value("reg_token_id", 0);
+        base_model_config_->ptp_step_num = model_json.value("num_register_token", 0);
+      }
+      // Path fields come directly from the function arguments.
+      base_model_config_->path = std::filesystem::absolute(model_dir).u8string();
+      base_model_config_->tokenizer_path = std::filesystem::absolute(tokenizer_dir).u8string();
+
+      // Embedding detection (is_embedding_model / pooling_type / normalize_embedding).
+      const bool yaml_is_embedding =
+          yaml_reader.GetScalar<bool>(yaml_reader.GetRootNode(), "model_spec.base_model.is_embedding_model", false);
+      DetectEmbeddingConfig(*base_model_config_, yaml_is_embedding, std::filesystem::absolute(model_dir).u8string());
+
+      // Apply json_model_override_args directly to BaseModelConfig.
+      if (!json_model_override_args.empty()) {
+        try {
+          nlohmann::json override_json = nlohmann::json::parse(json_model_override_args);
+          ApplyJsonModelOverrideToBaseConfig(override_json, *base_model_config_);
+          RealignDsv4CompressRatiosAfterOverride(*base_model_config_);
+        } catch (const std::exception &e) {
+          KLLM_LOG_WARNING << "json_model_override_args: failed to parse JSON, skipping override: " << e.what();
+        }
+      }
+      // KV scales are initialized directly on BaseModelConfig (the new parser does
+      // not populate them, and they are required by layer creation).
+      base_model_config_->k_scales =
+          std::vector<float>(base_model_config_->num_layer + base_model_config_->num_nextn_predict_layers, 1.0f);
+      base_model_config_->v_scales =
+          std::vector<float>(base_model_config_->num_layer + base_model_config_->num_nextn_predict_layers, 1.0f);
+    } else {
+      KLLM_LOG_WARNING << "Failed to create BaseModelConfig: " << base_status.GetMessage();
     }
   }
 
-  schedule_config_parser_.ParseScheduleConfig(yaml_reader, model_config_);
-  schedule_config_parser_.UpdateModelConfig(model_config_);
+  KLLM_CHECK_WITH_INFO(base_model_config_ != nullptr, "Failed to create BaseModelConfig.");
 
-  schedule_config_parser_.UpdateMembers(model_dir, model_config_);
+  schedule_config_parser_.ParseScheduleConfig(yaml_reader, *base_model_config_);
+  schedule_config_parser_.UpdateModelConfig(*base_model_config_);
+  schedule_config_parser_.UpdateMembers(model_dir, *base_model_config_);
 
   model_config_initialized_ = true;
 
   KLLM_LOG_INFO << fmt::format(
       "Load model {} from config file: {} success. num_layer={}, "
       "hidden_units={}, head_num={}, vocab_size={}",
-      model_config_.name, model_config_.path + "/" + model_config_filename, model_config_.num_layer,
-      model_config_.hidden_units, model_config_.head_num, model_config_.vocab_size);
+      base_model_config_->type, base_model_config_->path, base_model_config_->num_layer,
+      base_model_config_->hidden_units, base_model_config_->head_num, base_model_config_->vocab_size);
   return Status();
 }
 
-Status Environment::GetModelConfig(ModelConfig &model_config) {
-  if (!model_config_initialized_) {
-    return Status(RET_MODEL_INVALID, "model config not initialized");
-  }
-  model_config = model_config_;
-  return Status();
+void Environment::SetBaseModelConfig(std::shared_ptr<BaseModelConfig> base_model_config) {
+  base_model_config_ = std::move(base_model_config);
 }
+
+Status Environment::InitializeBlockManagerConfig(std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+  return schedule_config_parser_.InitializeBlockManagerConfig(*base_model_config_, block_cache_layout);
+}
+
+size_t Environment::GetVocabSize() const { return base_model_config_->vocab_size; }
 
 Status Environment::GetBatchSchedulerConfig(BatchSchedulerConfig &batch_scheduler_config) {
   return schedule_config_parser_.GetBatchSchedulerConfig(batch_scheduler_config);

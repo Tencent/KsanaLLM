@@ -10,7 +10,7 @@
 
 namespace ksana_llm {
 
-Status Qwen::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status Qwen::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::ROPE;
   model_run_config.layernorm_position = LayerNormPosition::PRE_NORM;
   return Status();
@@ -18,13 +18,13 @@ Status Qwen::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConf
 
 Status Qwen::CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) {
   bool is_neox = true;
-  bool add_qkv_bias = model_creation_config.attn_config.model_config.enable_add_qkv_bias;
+  bool add_qkv_bias = model_creation_config.attn_config.layer_info.base_cfg->enable_add_qkv_bias;
   for (int layer_idx = creation_context.pipeline_config.lower_layer_idx;
        layer_idx <= creation_context.pipeline_config.upper_layer_idx; layer_idx++) {
     decoder_layers_[layer_idx] =
         std::make_shared<SimpleDecoderLayer>(layer_idx, is_neox, add_qkv_bias, creation_context, model_creation_config);
   }
-  if (creation_context.model_config.num_deepstack_layers > 0) {
+  if (Singleton<Environment>::GetInstance()->GetBaseModelConfig()->num_deepstack_layers > 0) {
     deepstack_add_ = std::make_shared<Add>(creation_context);
   }
   return Status();
@@ -69,12 +69,11 @@ Status Qwen::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& fo
 /* **************************************
  * QwenModel
  */
-QwenModel::QwenModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                     std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                     std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+QwenModel::QwenModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                     std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  qwen_.GetModelRunConfig(model_run_config, model_config);
+  qwen_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

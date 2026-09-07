@@ -16,14 +16,15 @@ namespace ksana_llm {
 class DSparkMarkovHeadTest : public testing::Test {
  protected:
   void SetUp() override {
-    model_config.hidden_units = 128;
-    model_config.vocab_size = 32;
-    model_config.layernorm_eps = 1e-6;
-    model_config.weight_data_type = TYPE_BF16;
+    model_config->hidden_units = 128;
+    model_config->vocab_size = 32;
+    model_config->layernorm_eps = 1e-6;
+    model_config->weight_data_type = TYPE_BF16;
     runtime_config.inter_data_type = TYPE_BF16;
     runtime_config.max_step_token_num = 16;
     runtime_config.parallel_basic_config.tensor_parallel_size = 1;
 
+    Singleton<Environment>::GetInstance()->SetBaseModelConfig(model_config);
     Singleton<Environment>::GetInstance()->schedule_config_parser_.runtime_config_ = runtime_config;
 
     context = std::make_shared<Context>();
@@ -38,7 +39,7 @@ class DSparkMarkovHeadTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config = std::make_shared<BaseModelConfig>();
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   BufferManager buffer_mgr;
@@ -60,7 +61,7 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   SetDevice(0);
   buffer_mgr.SetRank(0);
 
-  const size_t V = model_config.vocab_size;
+  const size_t V = model_config->vocab_size;
   const size_t R = 16;
   const size_t B = 4;
   const std::string w1_name = "markov_head.markov_w1.weight";
@@ -89,7 +90,7 @@ TEST_F(DSparkMarkovHeadTest, ForwardBf16Tp1) {
   FillDevice<bfloat16>(w2, w2_host_transposed);
 
   LayerCreationContext creation_ctx;
-  creation_ctx.Init(fake_weight, context, 0, pipeline_config, model_config, runtime_config, &buffer_mgr);
+  creation_ctx.Init(fake_weight, context, 0, pipeline_config, runtime_config, &buffer_mgr);
 
   DSparkMarkovHead head(w1_name, w2_name, creation_ctx, DEFAULT_LINEAR_BACKEND);
 

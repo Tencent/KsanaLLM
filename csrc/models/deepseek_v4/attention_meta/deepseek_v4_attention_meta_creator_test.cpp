@@ -21,8 +21,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 #include "executor/inflight_resource.h"
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/deepseek_v4/attention_meta/deepseek_v4_attention_meta.h"
@@ -42,8 +42,8 @@ class DeepSeekV4AttentionMetaCreatorTest : public ::testing::Test {
     model_config_.num_layer = 1;
     model_config_.head_num = 16;
     model_config_.hidden_units = 128;
-    model_config_.use_mla = true;
-    model_config_.use_dsv4_attn = true;
+    model_config_.mla = &model_config_.mla_config;
+    model_config_.dsv4_attn = &model_config_.dsv4_attn_config;
 
     runtime_config_.max_batch_size = 8;
     runtime_config_.max_step_token_num = 256;
@@ -89,7 +89,7 @@ class DeepSeekV4AttentionMetaCreatorTest : public ::testing::Test {
     };
   }
 
-  ModelConfig model_config_;
+  DeepSeekV4Config model_config_;
   RuntimeConfig runtime_config_;
   std::unique_ptr<AttentionMetaCreator::Config> config_;
   std::unique_ptr<DeepSeekV4AttentionMetaCreator> creator_;

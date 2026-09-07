@@ -76,13 +76,13 @@ struct ForwardingBuffers {
   // Whether the model has injected a next-step hidden buffer.
   bool HasExternalNextStepHiddenBuffer() const { return external_next_step_hidden_buffer_ != nullptr; }
 
-  void Init(std::shared_ptr<Context> context, const int rank, const ModelConfig& model_config,
-            const RuntimeConfig& runtime_config, BufferManager* const buffer_mgr);
+  void Init(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
+            BufferManager* const buffer_mgr);
 
   void CalculateBuffersShape(std::shared_ptr<Context> context, const size_t batch_size, const size_t max_token_num,
                              const DataType& weight_type);
 
-  ModelConfig model_config;
+  const BaseModelConfig* base_cfg = nullptr;
   RuntimeConfig runtime_config;
 
   // Map to record each buffers shape.
@@ -95,16 +95,15 @@ struct ModelBuffers {
   Tensor cos_sin_cache_tensor_;
   Tensor compress_cos_sin_cache_tensor_;
 
-  void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-            const RuntimeConfig& runtime_config, BufferManager* buffer_mgr);
+  void Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config, BufferManager* buffer_mgr);
 };
 
 class ForwardingContext {
  public:
   ~ForwardingContext() {}
-  void Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-            const RuntimeConfig& runtime_config, const PipelineConfig& pipeline_config, ForwardingBuffers* buffers,
-            BufferManager* buffer_mgr, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  void Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config,
+            const PipelineConfig& pipeline_config, ForwardingBuffers* buffers, BufferManager* buffer_mgr,
+            std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // 切换当前激活的 ModelInput 槽位（build-ahead 在 0/1 ping-pong，慢路径恒为 0）。
   // 仅切 active_slot_，不做任何 device 操作；后续 GetModelInput() / UpdateBeforeForward 都基于该 slot。

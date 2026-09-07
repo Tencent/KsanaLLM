@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 
-#include "configure/model_config.h"
 #include "device/device_types.h"
 #include "models/base/base_model_config.h"
 #include "models/qwen3_5/qwen3_5_config.h"
@@ -17,7 +16,9 @@ namespace ksana_llm {
 struct Qwen3_5MoeConfig : public Qwen3_5Config {
   virtual ~Qwen3_5MoeConfig() {}
 
-  // MoE 覆盖项（解析期设置；is_moe/has_shared_experts 由 PrepareQwen3_5MoeAttributes 置位）。
+  // MoE value member (moe_config) is inherited from QwenConfig; re-declaring it here
+  // would shadow QwenConfig::moe_config and split the value the parser writes from the
+  // value the weight loader reads (via dynamic_pointer_cast<Qwen3_5Config>).
 };
 
 }  // namespace ksana_llm

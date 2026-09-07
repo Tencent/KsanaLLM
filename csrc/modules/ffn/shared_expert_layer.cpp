@@ -24,7 +24,7 @@ SharedExpertLayer::SharedExpertLayer(int layer_idx, LayerCreationContext& creati
     const std::string down_proj_weights_name =
         fmt::format("model.layers.{}" + weight_name_format, layer_idx, "down_proj");
     fuse_silu_mul_ = creation_context.base_weight->GetModelWeights(down_proj_weights_name).dtype == TYPE_FP8_E4M3 &&
-                     creation_context.model_config.quant_config.method == QUANT_BLOCK_FP8_E4M3;
+                     creation_context.base_cfg->quant->method == QUANT_BLOCK_FP8_E4M3;
   } else {
     fuse_gate_up_proj_ = false;
   }
@@ -39,7 +39,7 @@ SharedExpertLayer::SharedExpertLayer(int layer_idx, LayerCreationContext& creati
   }
 
   // Create Linear layers (same logic as TwoLayeredFFN::InitLayers)
-  LinearComputeBackend linear_compute_backend = model_creation_config.attn_config.model_config.quant_config.backend;
+  LinearComputeBackend linear_compute_backend = model_creation_config.attn_config.layer_info.quant_backend;
 
   if (fuse_gate_up_proj_) {
     gate_up_proj_ = std::make_shared<Linear>(fmt::format(layer_prefix + weight_name_format, "gate_up_proj"), ctx,
@@ -55,7 +55,7 @@ SharedExpertLayer::SharedExpertLayer(int layer_idx, LayerCreationContext& creati
                                         linear_compute_backend);
 
   if (!fuse_silu_mul_) {
-    if (creation_context.model_config.activation_function == "situ") {
+    if (creation_context.base_cfg->activation_function == "situ") {
       situ_mul_ = std::make_shared<SituMul>(ctx);
       use_situ_ = true;
     } else {

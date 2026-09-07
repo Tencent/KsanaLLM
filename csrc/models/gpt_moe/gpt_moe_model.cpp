@@ -31,7 +31,7 @@ GptMoeDecoderLayer::GptMoeDecoderLayer(int layer_idx, LayerCreationContext& crea
                                               model_creation_config);
   // MoE blocks
   expert_gates_ = std::make_unique<Linear>(layer_prefix + ".mlp.gate.weight", creation_context,
-                                           model_creation_config.attn_config.model_config.quant_config.backend);
+                                           model_creation_config.attn_config.layer_info.quant_backend);
   moes_ = std::make_unique<MoE>(layer_idx, layer_prefix + ".mlp.experts.gate_proj.weight",
                                 layer_prefix + ".mlp.experts.down_proj.weight", creation_context,
                                 MoeScaleNormMode::RE_NORM);
@@ -74,7 +74,7 @@ Status GptMoeDecoderLayer::Forward(std::vector<Tensor>& residual_buffer, const b
   return Status();
 }
 
-Status GptMoe::GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) {
+Status GptMoe::GetModelRunConfig(ModelRunConfig& model_run_config) {
   model_run_config.position_encoding = PositionEncoding::LEARNED_ABSOLUTE;
   model_run_config.norm_type = NormType::LAYERNORM;
   model_run_config.emb_lookup_use_rotary_embedding_pos = true;
@@ -104,12 +104,12 @@ Status GptMoe::Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& 
 /**********************************************************
  * GptMoeModel
  ***********************************************************/
-GptMoeModel::GptMoeModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                         std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+GptMoeModel::GptMoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                         std::shared_ptr<BaseWeight> base_weight,
                          std::shared_ptr<BaseModelCacheLayout> block_cache_layout)
-    : CommonModel(model_config, runtime_config, rank, context) {
+    : CommonModel(runtime_config, rank, context) {
   ModelRunConfig model_run_config;
-  gptmoe_.GetModelRunConfig(model_run_config, model_config);
+  gptmoe_.GetModelRunConfig(model_run_config);
   CommonModel::InitRunConfig(model_run_config, base_weight, block_cache_layout);
 }
 

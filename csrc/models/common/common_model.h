@@ -18,6 +18,7 @@
 #include "configure/context.h"
 #include "configure/environment.h"
 #include "layers/base_layer.h"
+#include "layers/base_moe_layer.h"
 #include "layers/norm_type.h"
 #include "layers/position_encoding.h"
 #include "models/base/base_model.h"
@@ -28,7 +29,6 @@
 #include "models/base/model_delegate.h"
 #include "models/base/model_input.h"
 #include "models/base/model_output.h"
-#include "models/common_moe/moe_config.h"
 #include "models/communicator/tp_communicator.h"
 #include "modules/basic/mhc.h"
 #include "runtime/hidden_unit_buffer.h"
@@ -73,8 +73,7 @@ struct ModelRunConfig {
 // A common implement
 class CommonModel : public BaseModel, public ModelDelegate {
  public:
-  CommonModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-              std::shared_ptr<Context> context);
+  CommonModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context);
   ~CommonModel() override;
 
   // Initialize the run config.
@@ -174,8 +173,9 @@ class CommonModel : public BaseModel, public ModelDelegate {
   // Check if speculative decoding is enabled
   bool speculative_decoding_enabled_;
 
-  // The model config.
-  ModelConfig model_config_;
+  // The unified model config (BaseModelConfig subclass).
+  // Populated from Environment::GetBaseModelConfig() during construction.
+  std::shared_ptr<BaseModelConfig> base_model_config_;
 
   RuntimeConfig runtime_config_;
 

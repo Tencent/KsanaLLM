@@ -67,7 +67,7 @@ size_t BlockwiseMatMulLayer::GetCachedCutlassBufferSize() {
   return cutlass_buffer_size;
 }
 
-Status BlockwiseMatMulLayer::Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) {
+Status BlockwiseMatMulLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   if (!deepgemm_enabled_) {
     SetGemmType(BlockwiseMatMulLayer::Fp8GemmType::Cutlass);
     return Status();

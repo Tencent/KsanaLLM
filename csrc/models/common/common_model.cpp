@@ -42,9 +42,8 @@
 
 namespace ksana_llm {
 
-CommonModel::CommonModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                         std::shared_ptr<Context> context) {
-  model_config_ = model_config;
+CommonModel::CommonModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context) {
+  base_model_config_ = Singleton<Environment>::GetInstance()->GetBaseModelConfig();
   runtime_config_ = runtime_config;
   context_ = context;
   rank_ = rank;
@@ -101,13 +100,13 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   expert_parallel_config_.local_expert_rank = rank_;
   Singleton<Environment>::GetInstance()->SetExpertParallelConfig(expert_parallel_config_);
 
-  model_buffers_.Init(context_, rank_, model_config_, runtime_config_, GetBufferManager());
+  model_buffers_.Init(context_, rank_, runtime_config_, GetBufferManager());
 
   {
     // Initialize all forwarding contexts in the buffer
     forwarding_context_ = std::make_unique<ForwardingContext>();
-    forwarding_context_->Init(context_, rank_, model_config_, runtime_config_, pipeline_config_,
-                              model_buffers_.buffers_.get(), GetBufferManager(), block_cache_layout);
+    forwarding_context_->Init(context_, rank_, runtime_config_, pipeline_config_, model_buffers_.buffers_.get(),
+                              GetBufferManager(), block_cache_layout);
     KLLM_LOG_DEBUG << "Initialized forwarding context buffer.";
 
     // Allow model subclasses to inject a model-specific AttentionMetaCreator.
@@ -118,18 +117,17 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   }
 
   int layer_num_on_node = pipeline_config_.upper_layer_idx - pipeline_config_.lower_layer_idx + 1;
-  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(model_config_.num_layer)) {
+  if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(base_model_config_->num_layer)) {
     layer_num_on_node += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
   }
 
-  const int hidden_units = model_config_.size_per_head * model_config_.head_num;
+  const int hidden_units = base_model_config_->size_per_head * base_model_config_->head_num;
 
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_FAILURE(Singleton<Environment>::GetInstance()->GetBlockManagerConfig(block_manager_config));
 
   // Initialize instances for each layer.
-  layer_creation_context_.Init(base_weight, context_, rank_, pipeline_config_, model_config_, runtime_config_,
-                               GetBufferManager());
+  layer_creation_context_.Init(base_weight, context_, rank_, pipeline_config_, runtime_config_, GetBufferManager());
 
   emb_lookup_layer_ = std::make_shared<EmbLookupLayer>();
   if (model_run_config_.position_encoding == PositionEncoding::LEARNED_ABSOLUTE) {
@@ -164,24 +162,26 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
   KLLM_LOG_DEBUG << "Total buffer tensors memory used: " << (GetBufferTensorsMemoryUsed() >> 20) << " MB";
 
   ModelCreationConfig model_creation_config;
-  model_creation_config.layernorm_config.layernorm_eps = model_config_.layernorm_eps;
+  model_creation_config.layernorm_config.layernorm_eps = base_model_config_->layernorm_eps;
 
   // Flash Attention requires the input shape to match the actual token length.
   // When dealing with prefix_cache or speculative decoding, it is necessary to
   // first fill in the missing parts
   // NOTE(jinxcwu) 只有qwen2/2.5/3-vl模型使用mrope，有mrope_section字段的内容
-  if (!model_config_.rope_scaling_factor_config.mrope_section.empty()) {
+  if (!base_model_config_->rope_scaling_factor_config.mrope_section.empty()) {
     mrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {3});
-    MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(), model_config_.rope_scaling_factor_config.mrope_section.data(),
-                3 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(mrotary_section_tensor_.GetPtr<void>(),
+                base_model_config_->rope_scaling_factor_config.mrope_section.data(), 3 * sizeof(int),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
-  if (model_config_.type == "arc_hunyuan_video") {
+  if (base_model_config_->type == "arc_hunyuan_video") {
     xdrotary_section_tensor_ = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {4});
-    MemcpyAsync(xdrotary_section_tensor_.GetPtr<void>(), model_config_.rope_scaling_factor_config.xdrope_section.data(),
-                4 * sizeof(int), MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    MemcpyAsync(xdrotary_section_tensor_.GetPtr<void>(),
+                base_model_config_->rope_scaling_factor_config.xdrope_section.data(), 4 * sizeof(int),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
   }
   bool reuse_prefix_config = prefix_caching_enabled_ || speculative_decoding_enabled_;
-  model_creation_config.Init(model_config_, runtime_config_, model_buffers_.cos_sin_cache_tensor_,
+  model_creation_config.Init(runtime_config_, model_buffers_.cos_sin_cache_tensor_,
                              model_buffers_.compress_cos_sin_cache_tensor_, model_run_config_.position_encoding,
                              reuse_prefix_config, layer_num_on_node, mrotary_section_tensor_.GetPtr<const int>(false),
                              xdrotary_section_tensor_.GetPtr<const int>(false));
@@ -191,10 +191,10 @@ void CommonModel::InitRunConfig(const ModelRunConfig& model_run_config, std::sha
 
   if (context_->global->IsSamplingNode()) {
     lm_head_ = std::make_shared<Linear>("lm_head.weight", layer_creation_context_,
-                                        model_creation_config.attn_config.model_config.quant_config.backend);
+                                        model_creation_config.attn_config.layer_info.quant_backend);
     if (model_run_config_.layernorm_position == LayerNormPosition::PRE_NORM) {
       lm_head_prenorm_ =
-          std::make_shared<Layernorm>("model.norm.weight", model_config_.layernorm_eps, layer_creation_context_,
+          std::make_shared<Layernorm>("model.norm.weight", base_model_config_->layernorm_eps, layer_creation_context_,
                                       model_run_config_.norm_type == NormType::RMSNORM ? "rmsnorm" : "layernorm");
     }
 

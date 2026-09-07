@@ -43,7 +43,7 @@ class Qwen3Moe : public ModelInterface {
   Qwen3Moe() {}
   ~Qwen3Moe() = default;
 
-  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
 
@@ -55,9 +55,8 @@ class Qwen3Moe : public ModelInterface {
 
 class Qwen3MoeModel : public CommonModel {
  public:
-  Qwen3MoeModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  Qwen3MoeModel(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~Qwen3MoeModel() = default;
 
  private:

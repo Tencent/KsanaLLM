@@ -41,7 +41,6 @@
 #include "profiler/timer.h"
 #include "runtime/fast_path_controller.h"
 #include "runtime/infer_request.h"
-#include "runtime/weight_instance.h"
 #include "transfer/transfer_engine.h"
 #include "utils/blocking_queue.h"
 #include "utils/host_memory_pool.h"
@@ -99,8 +98,8 @@ Status InferenceEngine::Initialize() {
   RuntimeConfig runtime_config;
   STATUS_CHECK_RETURN(env_->GetRuntimeConfig(runtime_config));
 
-  ModelConfig model_config;
-  STATUS_CHECK_RETURN(env_->GetModelConfig(model_config));
+  auto base_cfg = env_->GetBaseModelConfig();
+  if (!base_cfg) return Status(RET_MODEL_INVALID, "base_model_config not initialized");
 
   PipelineConfig pipeline_config;
   STATUS_CHECK_RETURN(env_->GetPipelineConfig(pipeline_config));
@@ -120,8 +119,8 @@ Status InferenceEngine::Initialize() {
     size_t sampling_node_offload_layer_num =
         sampling_node_offload_layer_num_env ? std::stoi(sampling_node_offload_layer_num_env) : 0;
 
-    std::vector<int16_t> layer_nums = {static_cast<int16_t>(model_config.num_layer),
-                                       static_cast<int16_t>(model_config.num_nextn_predict_layers)};
+    std::vector<int16_t> layer_nums = {static_cast<int16_t>(base_cfg->num_layer),
+                                       static_cast<int16_t>(base_cfg->num_nextn_predict_layers)};
 
     KLLM_LOG_INFO << "Start to synchronize node layers, sampling_node_offload_layer_num:"
                   << sampling_node_offload_layer_num;
@@ -142,10 +141,10 @@ Status InferenceEngine::Initialize() {
     KLLM_LOG_INFO << "InferenceEngine::Initialize standalone mode, skip distributed coordinator.";
 
     pipeline_config.lower_layer_idx = 0;
-    pipeline_config.upper_layer_idx = model_config.num_layer - 1;
-    if (model_config.num_nextn_predict_layers != 0 && runtime_config.mtp_step_num > 0) {
-      pipeline_config.lower_nextn_layer_idx = model_config.num_layer;
-      pipeline_config.upper_nextn_layer_idx = model_config.num_layer + model_config.num_nextn_predict_layers - 1;
+    pipeline_config.upper_layer_idx = base_cfg->num_layer - 1;
+    if (base_cfg->num_nextn_predict_layers != 0 && runtime_config.mtp_step_num > 0) {
+      pipeline_config.lower_nextn_layer_idx = base_cfg->num_layer;
+      pipeline_config.upper_nextn_layer_idx = base_cfg->num_layer + base_cfg->num_nextn_predict_layers - 1;
     }
     env_->SetPipelineConfig(pipeline_config);
     KLLM_LOG_INFO << "InferenceEngine set layer range:[" << pipeline_config.lower_layer_idx << ", "
@@ -153,8 +152,9 @@ Status InferenceEngine::Initialize() {
                   << pipeline_config.upper_nextn_layer_idx << "].";
   }
 
-  // Create cache layout.
-  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(model_config, pipeline_config, runtime_config);
+  // Create cache layout — flags are derived from the config inside the factory.
+  block_cache_layout_ = CacheLayoutFactory::CreateModelCacheLayout(*base_cfg);
+  block_cache_layout_->Initialize(*base_cfg, pipeline_config, runtime_config);
 
   // Get block size config of specific layers, runtime_config is changed, get it again.
   STATUS_CHECK_RETURN(env_->InitializeBlockManagerConfig(block_cache_layout_));
@@ -208,13 +208,15 @@ Status InferenceEngine::Initialize() {
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(batch_scheduler_config));
   if (!context_->global->IsDistributedWorker()) {
     batch_scheduler_config.max_batch_size = runtime_config.max_batch_size;
-    batch_scheduler_config.max_vocab_size = model_config.vocab_size;
+    batch_scheduler_config.max_vocab_size = base_cfg->vocab_size;
     KLLM_LOG_DEBUG << "Batch Scheduler Config Max Batch Size= " << batch_scheduler_config.max_batch_size
                    << ", Max Vocab Size= " << batch_scheduler_config.max_vocab_size
                    << ", max_pp_batch_num=" << batch_scheduler_config.max_pp_batch_num;
 
     // 启动期硬条件 gate：yaml 总开关 + async/调度器/并行度/高级特性等约束。
-    FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config, model_config);
+    auto base_cfg = env_->GetBaseModelConfig();
+    FastPathController::GetInstance().InitializeAtStartup(batch_scheduler_config, runtime_config,
+                                                          base_cfg ? base_cfg->type : "");
   }
 
   // Calc block number after model loaded.
@@ -253,7 +255,7 @@ Status InferenceEngine::Initialize() {
   }
 
   // Build SWA block allocator manager config when SWA is enabled
-  // (indicated by model_config.dsv4_attn_config.sliding_window > 0).
+  // (indicated by base_cfg->dsv4_attn->sliding_window > 0).
   BlockManagerConfig block_manager_config;
   STATUS_CHECK_RETURN(env_->GetBlockManagerConfig(block_manager_config));
   const size_t swa_block_num = block_manager_config.swa_device_allocator_config.blocks_num;
@@ -264,9 +266,9 @@ Status InferenceEngine::Initialize() {
   STATUS_CHECK_RETURN(env_->GetBatchSchedulerConfig(swa_log_bs_cfg));
   const float swa_block_num_ratio = swa_log_bs_cfg.swa_block_num_ratio;
   BlockAllocatorManagerConfig swa_block_allocator_manager_config;
-  if (model_config.dsv4_attn_config.sliding_window > 0) {
+  if (base_cfg->dsv4_attn != nullptr && base_cfg->dsv4_attn->sliding_window > 0) {
     KLLM_LOG_INFO << "InferenceEngine create SWA block allocator group, sliding_window="
-                  << model_config.dsv4_attn_config.sliding_window << ", swa_block_num_ratio=" << swa_block_num_ratio
+                  << base_cfg->dsv4_attn->sliding_window << ", swa_block_num_ratio=" << swa_block_num_ratio
                   << ", swa_block_num=" << swa_block_num << ", swa_block_size=" << swa_block_size
                   << ", main_block_num=" << main_block_num << ", main_block_size=" << main_block_size;
     for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
@@ -329,23 +331,21 @@ Status InferenceEngine::Initialize() {
       if (mamba_block_allocator_manager) {
         mamba_block_allocator_group = mamba_block_allocator_manager->GetBlockAllocatorGroup(dp_id);
       }
-      cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group,
-                                                                           swa_block_allocator_group,
-                                                                           mamba_block_allocator_group));
+      cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(
+          cache_manager_config, block_allocator_group, swa_block_allocator_group, mamba_block_allocator_group));
     }
   }
 
   // Create block manager on executors (KV + optional SWA + mamba).
-  STATUS_CHECK_RETURN(
-      model_driver_->CreateBlockManager(block_allocator_manager_config, swa_block_allocator_manager_config,
-                                        mamba_block_allocator_manager_config));
+  STATUS_CHECK_RETURN(model_driver_->CreateBlockManager(
+      block_allocator_manager_config, swa_block_allocator_manager_config, mamba_block_allocator_manager_config));
 
   if (!context_->global->IsStandalone()) {
     distributed_control_coordinator_->Barrier();
   }
 
   // Initialize tokenzier
-  Singleton<Tokenizer>::GetInstance()->InitTokenizer(model_config.path);
+  Singleton<Tokenizer>::GetInstance()->InitTokenizer(base_cfg->path);
 
   // Get vocab info and store in Environment for Executor to use
   if (batch_scheduler_config.enable_xgrammar) {
@@ -550,7 +550,7 @@ Status InferenceEngine::Initialize() {
     if (transfer_engine_) {
       model_driver_->SetTransferEngine(transfer_engine_);
     }
-    model_driver_->SetModelConfigAndRuntimeConfig(model_config, runtime_config);
+    model_driver_->SetRuntimeConfigAndFetchModelConfig(runtime_config);
     model_driver_->SetScheduleProcessor(schedule_processor_);
 
     // PD 分离：将 GlobalCache 角色传递给 ModelDriver，用于在调度时发送 prefill 通知
@@ -591,12 +591,11 @@ Status InferenceEngine::DoWarmupRun() {
   // 产生空输出（详见 WaitForPdV2DecodePeer）。非 pd_v2 Decode 节点为 no-op。
   WaitForPdV2DecodePeer();
 
-  ModelConfig model_config;
-  Status status = env_->GetModelConfig(model_config);
-  if (!status.OK()) {
-    return Status(RET_INVALID_ARGUMENT, "No model config found for warmup run. " + status.ToString());
+  auto cache_model_cfg = env_->GetBaseModelConfig();
+  if (!cache_model_cfg) {
+    return Status(RET_INVALID_ARGUMENT, "No model config found for warmup run.");
   }
-  const bool is_embedding = model_config.is_embedding_model;
+  const bool is_embedding = cache_model_cfg->is_embedding_model;
 
   RuntimeConfig runtime_config;
   env_->GetRuntimeConfig(runtime_config);
@@ -692,13 +691,12 @@ bool InferenceEngine::InitModelPerfBackend(
 
   KLLM_LOG_INFO << "ModelPerfBackend activated. config=" << model_perf_config_env;
 
-  ModelConfig model_config;
-  Status model_config_status = env_->GetModelConfig(model_config);
-  if (!model_config_status.OK()) {
-    KLLM_THROW(fmt::format("ModelPerfBackend: failed to get ModelConfig: {}", model_config_status.GetMessage()));
+  auto cache_model_cfg = env_->GetBaseModelConfig();
+  if (!cache_model_cfg) {
+    KLLM_THROW("ModelPerfBackend: failed to get BaseModelConfig (null).");
   }
-  if (model_config.vocab_size == 0) {
-    KLLM_THROW("ModelPerfBackend: ModelConfig.vocab_size is 0");
+  if (cache_model_cfg->vocab_size == 0) {
+    KLLM_THROW("ModelPerfBackend: BaseModelConfig.vocab_size is 0");
   }
 
   RuntimeConfig runtime_config;
@@ -707,9 +705,9 @@ bool InferenceEngine::InitModelPerfBackend(
     KLLM_THROW(fmt::format("ModelPerfBackend: failed to get RuntimeConfig: {}", runtime_config_status.GetMessage()));
   }
 
-  auto model_perf_backend =
-      std::make_shared<ModelPerfBackend>(batch_scheduler_config, std::string(model_perf_config_env),
-                                         model_config.vocab_size, runtime_config.attn_backend_config.block_token_num);
+  auto model_perf_backend = std::make_shared<ModelPerfBackend>(
+      batch_scheduler_config, std::string(model_perf_config_env), cache_model_cfg->vocab_size,
+      runtime_config.attn_backend_config.block_token_num);
   event_driven_schedule_processor->SetScheduleBackend(model_perf_backend);
 
   // 使用专用 balancer（透传 attn_dp_group_id，不做轮询覆写）

@@ -19,23 +19,23 @@ DeepSeekV4DSparkLayer::DeepSeekV4DSparkLayer(const int layer_idx, LayerCreationC
                                              Tensor* dspark_hidden_buffer)
     : layer_idx_(layer_idx),
       local_layer_idx_(creation_context.pipeline_config.ComputeLocalLayerIdx(
-          layer_idx, static_cast<int>(model_creation_config.attn_config.model_config.num_layer))),
-      hidden_dim_(model_creation_config.attn_config.model_config.hidden_units),
+          layer_idx, static_cast<int>(model_creation_config.attn_config.layer_info.base_cfg->num_layer))),
+      hidden_dim_(model_creation_config.attn_config.layer_info.base_cfg->hidden_units),
       layernorm_eps_(model_creation_config.layernorm_config.layernorm_eps),
-      kv_cache_dtype_(model_creation_config.attn_config.kv_cache_dtype),
+      kv_cache_dtype_(model_creation_config.attn_config.layer_info.kv_cache_dtype),
       dspark_hidden_buffer_ptr_(dspark_hidden_buffer) {
   if (is_embed_layer) {
-    num_target_layers_ = creation_context.model_config.dspark_config.dspark_target_layer_ids.size();
-    main_norm_ =
-        std::make_unique<Layernorm>(fmt::format("model.layers.{}.main_norm.weight", layer_idx),
-                                    model_creation_config.attn_config.model_config.layernorm_eps, creation_context);
+    num_target_layers_ = creation_context.base_cfg->dspark->dspark_target_layer_ids.size();
+    main_norm_ = std::make_unique<Layernorm>(fmt::format("model.layers.{}.main_norm.weight", layer_idx),
+                                             model_creation_config.attn_config.layer_info.base_cfg->layernorm_eps,
+                                             creation_context);
     main_proj_ = std::make_unique<Linear>(fmt::format("model.layers.{}.main_proj.weight", layer_idx), creation_context,
-                                          model_creation_config.attn_config.model_config.quant_config.backend);
+                                          model_creation_config.attn_config.layer_info.quant_backend);
   }
 
   const std::string attn_prefix = fmt::format("model.layers.{}.self_attn", layer_idx);
   wkv_proj_ = std::make_unique<Linear>(attn_prefix + ".wkv.weight", creation_context,
-                                       model_creation_config.attn_config.model_config.quant_config.backend);
+                                       model_creation_config.attn_config.layer_info.quant_backend);
 
   kv_norm_weight_ = creation_context.base_weight->GetModelWeights(attn_prefix + ".kv_norm.weight");
 
@@ -47,7 +47,7 @@ DeepSeekV4DSparkLayer::DeepSeekV4DSparkLayer(const int layer_idx, LayerCreationC
   // block_token_num must in {2, 64, 256}
   KLLM_CHECK_WITH_INFO(page_bits_ == 1 || page_bits_ == 6 || page_bits_ == 8,
                        "DSparkInjectKV expects page_bits in {1, 6, 8}");
-  cos_sin_cache_ptr_ = std::any_cast<void*>(model_creation_config.attn_config.cos_sin_cache_ptr);
+  cos_sin_cache_ptr_ = std::any_cast<void*>(model_creation_config.attn_config.layer_info.cos_sin_cache_ptr);
 
   dspark_layer_ = std::make_unique<DSparkLayer>();
   dspark_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);

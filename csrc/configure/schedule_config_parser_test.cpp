@@ -14,6 +14,7 @@
 #include "configure/yaml_reader.h"
 #include "gtest/gtest.h"
 #include "loguru.hpp"
+#include "models/deepseek_v4/deepseek_v4_config.h"
 
 namespace ksana_llm {
 
@@ -119,8 +120,7 @@ class ScheduleConfigParserTest : public ::testing::Test {
   std::string CreateTempYamlConfigWithSwa(float swa_block_num_ratio = -1.0f,
                                           bool enable_non_contiguous_swa_mode = false,
                                           bool has_enable_non_contiguous_swa_mode = false,
-                                          float mamba_block_num_ratio = -1.0f,
-                                          int kunlun_dummy_block_num = -1) {
+                                          float mamba_block_num_ratio = -1.0f, int kunlun_dummy_block_num = -1) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
     std::filesystem::path temp_file_path = temp_dir / filename;
@@ -270,8 +270,7 @@ class ScheduleConfigParserTest : public ::testing::Test {
 
   // yaml for Kunlun Fast BFP16 / XPU-graph env injection (ParseKunlunFastBfp16Fc,
   // InjectXpuGraphRuntimeEnv). use_fast_bfp16_fc == nullptr omits the key.
-  std::string CreateTempYamlConfigWithKunlunPerf(bool enable_cuda_graph,
-                                                 const char *use_fast_bfp16_fc = nullptr,
+  std::string CreateTempYamlConfigWithKunlunPerf(bool enable_cuda_graph, const char *use_fast_bfp16_fc = nullptr,
                                                  bool enable_prefix_caching = false) {
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path();
     std::string filename = "schedule_config_test_" + std::to_string(test_file_counter_++) + ".yaml";
@@ -394,13 +393,23 @@ class ScheduleConfigParserTest : public ::testing::Test {
     return temp_file_path.string();
   }
 
-  // Helper function to load ModelConfig from config.json
-  ModelConfig LoadModelConfig(const std::string &model_dir, bool is_visual = false) {
-    ModelConfig model_config;
+  // A "pure dense" model config: DeepSeekV4Config's constructor mounts all sub-config
+  // pointers, so null out the feature pointers that a dense model does not use.
+  std::shared_ptr<DeepSeekV4Config> MakeDenseModelConfig() {
+    auto model_config = std::make_shared<DeepSeekV4Config>();
+    model_config->moe = nullptr;
+    model_config->mla = nullptr;
+    model_config->dsv4_attn = nullptr;
+    return model_config;
+  }
+
+  // Helper function to load model config from config.json
+  std::shared_ptr<DeepSeekV4Config> LoadModelConfig(const std::string &model_dir, bool is_visual = false) {
+    auto model_config = MakeDenseModelConfig();
 
     // Directly set is_visual flag instead of parsing full config
     // This avoids dependencies on model loading infrastructure
-    model_config.is_visual = is_visual;
+    model_config->is_visual = is_visual;
 
     return model_config;
   }
@@ -484,11 +493,11 @@ TEST_F(ScheduleConfigParserTest, VisualModelDisablesPrefixCachingAndSplitFuse) {
   ASSERT_FALSE(model_dir.empty());
 
   // Create visual model config - just set the flag directly
-  ModelConfig model_config = LoadModelConfig(model_dir, true);
-  EXPECT_TRUE(model_config.is_visual);
+  auto model_config = LoadModelConfig(model_dir, true);
+  EXPECT_TRUE(model_config->is_visual);
 
   // Parse schedule config
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   // Verify both features are disabled for visual model
@@ -521,11 +530,11 @@ TEST_F(ScheduleConfigParserTest, DSv4ChunkPrefillAcceptsBlockAligned) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.use_mla = true;
-  model_config.use_dsv4_attn = true;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->mla = &model_config->mla_config;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   BatchSchedulerConfig batch_config;
@@ -544,11 +553,11 @@ TEST_F(ScheduleConfigParserTest, DSv4ChunkPrefillAcceptsMultiBlock) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.use_mla = true;
-  model_config.use_dsv4_attn = true;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->mla = &model_config->mla_config;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   BatchSchedulerConfig batch_config;
@@ -567,11 +576,11 @@ TEST_F(ScheduleConfigParserTest, DSv4ChunkPrefillRejectsNonAligned257) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.use_mla = true;
-  model_config.use_dsv4_attn = true;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->mla = &model_config->mla_config;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
 
-  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, model_config));
+  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
 }
 
 // 非法: 100 < 256 且不是其整数倍, 必须抛异常。
@@ -585,11 +594,11 @@ TEST_F(ScheduleConfigParserTest, DSv4ChunkPrefillRejectsNonAligned100) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.use_mla = true;
-  model_config.use_dsv4_attn = true;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->mla = &model_config->mla_config;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
 
-  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, model_config));
+  EXPECT_ANY_THROW(parser_->ParseScheduleConfig(yaml_reader, *model_config));
 }
 
 // 边界: split_fuse_token_num == 0 表示禁用 split-fuse, 跳过校验, 不抛。
@@ -603,11 +612,11 @@ TEST_F(ScheduleConfigParserTest, DSv4ChunkPrefillSkipsCheckWhenDisabled) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.use_mla = true;
-  model_config.use_dsv4_attn = true;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->mla = &model_config->mla_config;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   BatchSchedulerConfig batch_config;
@@ -627,9 +636,9 @@ TEST_F(ScheduleConfigParserTest, NonDSv4ChunkPrefillSkipsCheck) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
+  auto model_config = LoadModelConfig(model_dir, false);
   // 不设置 use_mla / use_dsv4_attn, 保持默认 false。
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   BatchSchedulerConfig batch_config;
@@ -648,20 +657,20 @@ TEST_F(ScheduleConfigParserTest, UpdateMembersAllowsKvScalesEqualToOneWhenFlashI
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.k_scales = {1.0f, 1.0f};
-  model_config.v_scales = {1.0f, 1.0f};
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->weight_data_type = TYPE_FP16;
+  model_config->k_scales = {1.0f, 1.0f};
+  model_config->v_scales = {1.0f, 1.0f};
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
-  EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, model_config));
+  EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, *model_config));
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_TRUE(runtime_config.attn_backend_config.use_flashinfer_for_decode);
-  EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, model_config.weight_data_type);
+  EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, model_config->weight_data_type);
 }
 
 // Test: UpdateMembers rejects k/v scales not equal to 1.0 when FlashInfer is enabled.
@@ -675,15 +684,15 @@ TEST_F(ScheduleConfigParserTest, UpdateMembersRejectsKvScalesNotEqualToOneWhenFl
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.k_scales = {1.0f, 0.5f};
-  model_config.v_scales = {1.0f, 1.0f};
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->weight_data_type = TYPE_FP16;
+  model_config->k_scales = {1.0f, 0.5f};
+  model_config->v_scales = {1.0f, 1.0f};
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
-  EXPECT_ANY_THROW(parser_->UpdateMembers(model_dir, model_config));
+  EXPECT_ANY_THROW(parser_->UpdateMembers(model_dir, *model_config));
 }
 
 // Test: UpdateMembers allows k/v scales not equal to 1.0 when FlashInfer is disabled.
@@ -697,20 +706,20 @@ TEST_F(ScheduleConfigParserTest, UpdateMembersAllowsKvScalesNotEqualToOneWhenFla
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.weight_data_type = TYPE_FP16;
-  model_config.k_scales = {1.0f, 0.5f};
-  model_config.v_scales = {1.0f, 1.0f};
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->weight_data_type = TYPE_FP16;
+  model_config->k_scales = {1.0f, 0.5f};
+  model_config->v_scales = {1.0f, 1.0f};
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
-  EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, model_config));
+  EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, *model_config));
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
   EXPECT_FALSE(runtime_config.attn_backend_config.use_flashinfer_for_decode);
-  EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, model_config.weight_data_type);
+  EXPECT_EQ(runtime_config.attn_backend_config.kv_cache_dtype, model_config->weight_data_type);
 }
 
 // Test: flash_attn_impl='hpc' resolves to HPC when model type is qwen3_moe.
@@ -724,10 +733,10 @@ TEST_F(ScheduleConfigParserTest, ParsesFlashAttnImplHpcForQwen3Moe) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "qwen3_moe";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -747,10 +756,10 @@ TEST_F(ScheduleConfigParserTest, FlashAttnImplHpcHonoredRegardlessOfModelType) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "llama";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "llama";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -769,10 +778,10 @@ TEST_F(ScheduleConfigParserTest, ParsesMoeImplHpcForQwen3Moe) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "qwen3_moe";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -792,10 +801,10 @@ TEST_F(ScheduleConfigParserTest, MoeImplHpcHonoredRegardlessOfModelType) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "llama";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "llama";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -814,10 +823,10 @@ TEST_F(ScheduleConfigParserTest, MoeImplDefaultsToAuto) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "qwen3_moe";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -836,10 +845,10 @@ TEST_F(ScheduleConfigParserTest, ParsesMoeImplDefault) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "qwen3_moe";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -858,10 +867,10 @@ TEST_F(ScheduleConfigParserTest, UnknownMoeImplFallsBackToAuto) {
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
   ASSERT_FALSE(model_dir.empty());
 
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.type = "qwen3_moe";
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->type = "qwen3_moe";
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   RuntimeConfig runtime_config;
@@ -876,31 +885,34 @@ namespace {
 constexpr int kHopperSm = 90;
 
 // A qwen3_moe-shaped model with blockwise-128x128 FP8 experts: the canonical auto=hpc hit.
-ModelConfig MakeBlockwiseFp8MoeModelConfig() {
-  ModelConfig model_config;
-  model_config.type = "qwen3_moe";
-  model_config.is_moe = true;
-  model_config.hidden_units = 2048;
-  model_config.weight_data_type = TYPE_BF16;
-  model_config.moe_config.moe_inter_size = 768;
-  model_config.quant_config.method = QUANT_BLOCK_FP8_E4M3;
-  model_config.quant_config.is_fp8_blockwise = true;
-  model_config.quant_config.is_checkpoint_fp8_serialized = true;
-  model_config.quant_config.weight_block_size = {128, 128};
+std::shared_ptr<DeepSeekV4Config> MakeBlockwiseFp8MoeModelConfig() {
+  auto model_config = std::make_shared<DeepSeekV4Config>();
+  model_config->type = "qwen3_moe";
+  model_config->hidden_units = 2048;
+  model_config->weight_data_type = TYPE_BF16;
+  // Bind the moe/quant pointers explicitly; ResolveUseHpcMoe keys off
+  // moe != nullptr / quant != nullptr.
+  model_config->moe = &model_config->moe_config;
+  model_config->quant = &model_config->quant_config;
+  model_config->moe_config.moe_inter_size = 768;
+  model_config->quant_config.method = QUANT_BLOCK_FP8_E4M3;
+  model_config->quant_config.is_fp8_blockwise = true;
+  model_config->quant_config.is_checkpoint_fp8_serialized = true;
+  model_config->quant_config.weight_block_size = {128, 128};
   return model_config;
 }
 
 // The same model quantized per-tensor with a static activation scale.
-ModelConfig MakePerTensorFp8MoeModelConfig() {
-  ModelConfig model_config = MakeBlockwiseFp8MoeModelConfig();
-  model_config.quant_config.method = QUANT_FP8_E4M3;
-  model_config.quant_config.is_fp8_blockwise = false;
-  model_config.quant_config.weight_block_size.clear();
-  model_config.quant_config.is_activation_scheme_static = true;
+std::shared_ptr<DeepSeekV4Config> MakePerTensorFp8MoeModelConfig() {
+  auto model_config = MakeBlockwiseFp8MoeModelConfig();
+  model_config->quant_config.method = QUANT_FP8_E4M3;
+  model_config->quant_config.is_fp8_blockwise = false;
+  model_config->quant_config.weight_block_size.clear();
+  model_config->quant_config.is_activation_scheme_static = true;
   return model_config;
 }
 
-bool ResolveAuto(const ModelConfig &model_config, size_t moe_tensor_para_size = 1,
+bool ResolveAuto(const BaseModelConfig &model_config, size_t moe_tensor_para_size = 1,
                  MoeAllToAllMode mode = MoeAllToAllMode::DISABLED, int sm = kHopperSm) {
   return ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::AUTO, model_config, moe_tensor_para_size, mode, sm);
 }
@@ -910,81 +922,80 @@ bool ResolveAuto(const ModelConfig &model_config, size_t moe_tensor_para_size = 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeObeysExplicitChoice) {
   // A model auto would reject (plain bf16 experts) is still forced on by moe_impl=hpc, and a model
   // auto would accept is still forced off by moe_impl=default.
-  ModelConfig bf16_moe;
-  bf16_moe.type = "qwen3_moe";
-  bf16_moe.is_moe = true;
-  EXPECT_TRUE(ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::HPC, bf16_moe, 1, MoeAllToAllMode::DISABLED, 0));
-  EXPECT_FALSE(ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::DEFAULT, MakeBlockwiseFp8MoeModelConfig(), 1,
+  auto bf16_moe = std::make_shared<DeepSeekV4Config>();
+  bf16_moe->type = "qwen3_moe";
+  EXPECT_TRUE(ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::HPC, *bf16_moe, 1, MoeAllToAllMode::DISABLED, 0));
+  EXPECT_FALSE(ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice::DEFAULT, *MakeBlockwiseFp8MoeModelConfig(), 1,
                                 MoeAllToAllMode::DISABLED, kHopperSm));
 }
 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoAcceptsFp8MoeModels) {
-  EXPECT_TRUE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig()));
-  EXPECT_TRUE(ResolveAuto(MakePerTensorFp8MoeModelConfig()));
+  EXPECT_TRUE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig()));
+  EXPECT_TRUE(ResolveAuto(*MakePerTensorFp8MoeModelConfig()));
   // moe_inter 768 still divides by 128 at moe_tp=2 (384) but not at moe_tp=4 (192).
-  EXPECT_TRUE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig(), /*moe_tensor_para_size=*/2));
+  EXPECT_TRUE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), /*moe_tensor_para_size=*/2));
 }
 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoRejectsUnsupportedShapes) {
   // moe_inter_size_per_rank = 768 / 4 = 192, not a multiple of 128.
-  EXPECT_FALSE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig(), /*moe_tensor_para_size=*/4));
+  EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), /*moe_tensor_para_size=*/4));
 
-  ModelConfig odd_hidden = MakeBlockwiseFp8MoeModelConfig();
-  odd_hidden.hidden_units = 2000;
-  EXPECT_FALSE(ResolveAuto(odd_hidden));
+  auto odd_hidden = MakeBlockwiseFp8MoeModelConfig();
+  odd_hidden->hidden_units = 2000;
+  EXPECT_FALSE(ResolveAuto(*odd_hidden));
 }
 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoRejectsNonFp8Quantization) {
-  ModelConfig bf16_moe = MakeBlockwiseFp8MoeModelConfig();
-  bf16_moe.quant_config = QuantConfig{};
-  EXPECT_FALSE(ResolveAuto(bf16_moe));
+  auto bf16_moe = MakeBlockwiseFp8MoeModelConfig();
+  bf16_moe->quant_config = QuantConfig{};
+  EXPECT_FALSE(ResolveAuto(*bf16_moe));
 
   // Blockwise FP8 with a non-128 quant block is out of scope.
-  ModelConfig block64 = MakeBlockwiseFp8MoeModelConfig();
-  block64.quant_config.weight_block_size = {64, 64};
-  EXPECT_FALSE(ResolveAuto(block64));
+  auto block64 = MakeBlockwiseFp8MoeModelConfig();
+  block64->quant_config.weight_block_size = {64, 64};
+  EXPECT_FALSE(ResolveAuto(*block64));
 
   // Per-tensor FP8 needs a static activation scale (i.e. input_scale in the checkpoint).
-  ModelConfig dynamic_act = MakePerTensorFp8MoeModelConfig();
-  dynamic_act.quant_config.is_activation_scheme_static = false;
-  EXPECT_FALSE(ResolveAuto(dynamic_act));
+  auto dynamic_act = MakePerTensorFp8MoeModelConfig();
+  dynamic_act->quant_config.is_activation_scheme_static = false;
+  EXPECT_FALSE(ResolveAuto(*dynamic_act));
 
   // FP8 attention weights but int4/fp4 experts.
-  ModelConfig moe_int4 = MakeBlockwiseFp8MoeModelConfig();
-  moe_int4.quant_config.enable_moe_int4 = true;
-  EXPECT_FALSE(ResolveAuto(moe_int4));
+  auto moe_int4 = MakeBlockwiseFp8MoeModelConfig();
+  moe_int4->quant_config.enable_moe_int4 = true;
+  EXPECT_FALSE(ResolveAuto(*moe_int4));
 
-  ModelConfig moe_fp4 = MakeBlockwiseFp8MoeModelConfig();
-  moe_fp4.quant_config.expert_dtype = "fp4";
-  EXPECT_FALSE(ResolveAuto(moe_fp4));
+  auto moe_fp4 = MakeBlockwiseFp8MoeModelConfig();
+  moe_fp4->quant_config.expert_dtype = "fp4";
+  EXPECT_FALSE(ResolveAuto(*moe_fp4));
 }
 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoRejectsExcludedModelTypes) {
   for (const std::string &type : {"deepseek_v3", "deepseek_v4", "kimi_k2", "glm4_moe"}) {
-    ModelConfig model_config = MakeBlockwiseFp8MoeModelConfig();
-    model_config.type = type;
-    EXPECT_FALSE(ResolveAuto(model_config)) << "model type " << type << " must not auto-select hpc";
+    auto model_config = MakeBlockwiseFp8MoeModelConfig();
+    model_config->type = type;
+    EXPECT_FALSE(ResolveAuto(*model_config)) << "model type " << type << " must not auto-select hpc";
   }
 }
 
 TEST_F(ScheduleConfigParserTest, ResolveUseHpcMoeAutoRejectsUnsupportedRuntime) {
   // Dense model.
-  ModelConfig dense = MakeBlockwiseFp8MoeModelConfig();
-  dense.is_moe = false;
-  EXPECT_FALSE(ResolveAuto(dense));
+  auto dense = MakeBlockwiseFp8MoeModelConfig();
+  dense->moe = nullptr;
+  EXPECT_FALSE(ResolveAuto(*dense));
 
   // fp16 activations: the hpc kernels only emit bf16.
-  ModelConfig fp16_model = MakeBlockwiseFp8MoeModelConfig();
-  fp16_model.weight_data_type = TYPE_FP16;
-  EXPECT_FALSE(ResolveAuto(fp16_model));
+  auto fp16_model = MakeBlockwiseFp8MoeModelConfig();
+  fp16_model->weight_data_type = TYPE_FP16;
+  EXPECT_FALSE(ResolveAuto(*fp16_model));
 
   // Non-Hopper device (the hpc-ops kernels are compiled for sm90a only).
-  EXPECT_FALSE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DISABLED, /*sm=*/89));
-  EXPECT_FALSE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DISABLED, /*sm=*/100));
+  EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DISABLED, /*sm=*/89));
+  EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DISABLED, /*sm=*/100));
 
   // DeepEP reshapes the MoE input into a per-expert batched layout.
-  EXPECT_FALSE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DEEPEP_NORMAL));
-  EXPECT_FALSE(ResolveAuto(MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DEEPEP_LOW_LATENCY));
+  EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DEEPEP_NORMAL));
+  EXPECT_FALSE(ResolveAuto(*MakeBlockwiseFp8MoeModelConfig(), 1, MoeAllToAllMode::DEEPEP_LOW_LATENCY));
 }
 
 // --- InitConnectorConfig tests ---
@@ -995,9 +1006,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorRoleNoneSkipsConnectorParsing) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1012,9 +1023,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorRolePrefillParsesConfig) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1031,9 +1042,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorRoleDecodeParsesConfig) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1047,9 +1058,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorRoleBothParsesConfig) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1063,9 +1074,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorUnknownRoleFallsBackToNone) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1079,9 +1090,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorRoleCaseInsensitive) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1095,9 +1106,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrHostPortGetHttpPrepended) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1111,9 +1122,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrWithSchemeKeptAsIs) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1127,9 +1138,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrEmptyIsAccepted) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1143,9 +1154,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrMissingColonWarns) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1159,9 +1170,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrColonAtStartWarns) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1175,9 +1186,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrColonAtEndWarns) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1191,9 +1202,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrPortOutOfRangeWarns) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1207,9 +1218,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrPortZeroWarns) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1223,9 +1234,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrNonNumericPortWarns) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1239,9 +1250,9 @@ TEST_F(ScheduleConfigParserTest, RouterAddrValidPortInRange) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1255,9 +1266,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorCommunicationTypeNccl) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1271,9 +1282,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorCommunicationTypeZmq) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1287,9 +1298,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorCommunicationTypeDefaultIsTcp) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1304,9 +1315,9 @@ TEST_F(ScheduleConfigParserTest, ConnectorAllFieldsParsedCorrectly) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig connector_config;
@@ -1328,12 +1339,12 @@ TEST_F(ScheduleConfigParserTest, SplitFuseOnlyPreservesSplitFuseAndEnablesRuntim
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
   std::string model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   CacheManagerConfig cache_config;
   parser_->GetCacheManagerConfig(cache_config);
@@ -1356,12 +1367,12 @@ TEST_F(ScheduleConfigParserTest, PrefixCacheOnlyEnablesRuntimePrefixPath) {
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
   std::string model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   CacheManagerConfig cache_config;
   parser_->GetCacheManagerConfig(cache_config);
@@ -1384,12 +1395,12 @@ TEST_F(ScheduleConfigParserTest, PrefixCacheAndSplitFuseBothDisabled) {
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
   std::string model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   CacheManagerConfig cache_config;
   parser_->GetCacheManagerConfig(cache_config);
@@ -1412,12 +1423,12 @@ TEST_F(ScheduleConfigParserTest, PrefixCacheAndSplitFuseBothEnabled) {
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
   std::string model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   CacheManagerConfig cache_config;
   parser_->GetCacheManagerConfig(cache_config);
@@ -1472,9 +1483,9 @@ TEST_F(ScheduleConfigParserTest, PdV2PrefillPreservesSplitFuseWithPrefixCache) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(temp_file_path.string()).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   ConnectorConfig cc;
@@ -1498,9 +1509,9 @@ TEST_F(ScheduleConfigParserTest, GlobalCacheConnectorNotConfigured) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK());
 
   GlobalCacheConnectorConfig config;
@@ -1551,9 +1562,9 @@ TEST_F(ScheduleConfigParserTest, GlobalCacheConnectorFullConfig) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(temp_file_path.string()).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
   GlobalCacheConnectorConfig config;
@@ -1607,9 +1618,9 @@ TEST_F(ScheduleConfigParserTest, GlobalCacheConnectorDefaults) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(temp_file_path.string()).OK());
-  ModelConfig model_config;
+  auto model_config = MakeDenseModelConfig();
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   GlobalCacheConnectorConfig config;
   ASSERT_TRUE(parser_->GetGlobalCacheConnectorConfig(config).OK());
@@ -1665,8 +1676,8 @@ TEST_F(ScheduleConfigParserTest, LongTaskAndFetchThreadNumAlignToMax) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(temp_file_path.string()).OK());
-  ModelConfig model_config;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   GlobalCacheConnectorConfig config;
   ASSERT_TRUE(parser_->GetGlobalCacheConnectorConfig(config).OK());
@@ -1707,8 +1718,8 @@ TEST_F(ScheduleConfigParserTest, LongTaskThreadNumParsedWithoutGlobalCache) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(temp_file_path.string()).OK());
-  ModelConfig model_config;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   // 未配 global cache 时 fetch 仍为结构体默认 4，与 long_task=8 对齐后两侧均为 8。
   EXPECT_EQ(parser_->GetLongTaskThreadNum(), 8);
@@ -1731,13 +1742,12 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToHalfWhenNotConfigured
 
   // Non-SWA model: use_dsv4_attn=false, sliding_window=0
   // num_key_value_heads=1 bypasses the divisibility check in UpdateModelConfig.
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.use_dsv4_attn = false;
-  model_config.dsv4_attn_config.sliding_window = 0;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = nullptr;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
@@ -1754,28 +1764,26 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioReadFromYaml) {
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
 
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.use_dsv4_attn = false;
-  model_config.dsv4_attn_config.sliding_window = 0;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = nullptr;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
   EXPECT_FLOAT_EQ(batch_config.swa_block_num_ratio, 0.3f) << "swa_block_num_ratio should be the value read from YAML";
 }
 
-
 TEST_F(ScheduleConfigParserTest, KunlunDummyBlockNumDefaultsToOneWhenNotConfigured) {
   std::string yaml_path = CreateTempYamlConfigWithSwa(-1.0f);
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
   CacheManagerConfig cache_config;
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_EQ(cache_config.kunlun_dummy_block_num, 1u)
@@ -1787,9 +1795,9 @@ TEST_F(ScheduleConfigParserTest, KunlunDummyBlockNumReadFromYaml) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
   CacheManagerConfig cache_config;
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_EQ(cache_config.kunlun_dummy_block_num, 2u);
@@ -1800,9 +1808,9 @@ TEST_F(ScheduleConfigParserTest, KunlunDummyBlockNumZeroClampedToOne) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
   CacheManagerConfig cache_config;
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
   EXPECT_EQ(cache_config.kunlun_dummy_block_num, 1u)
@@ -1816,10 +1824,10 @@ TEST_F(ScheduleConfigParserTest, NonContiguousSwaModeDefaultsToFalseWhenNotConfi
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
 
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   CacheManagerConfig cache_config;
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
@@ -1833,10 +1841,10 @@ TEST_F(ScheduleConfigParserTest, NonContiguousSwaModeReadFromYaml) {
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
 
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   CacheManagerConfig cache_config;
   ASSERT_TRUE(parser_->GetCacheManagerConfig(cache_config).OK());
@@ -1855,13 +1863,13 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioDefaultsToHalfForSwaModel) {
 
   // SWA model: use_dsv4_attn=true, sliding_window > 0
   // num_key_value_heads=1 bypasses the divisibility check in UpdateModelConfig.
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.use_dsv4_attn = true;
-  model_config.dsv4_attn_config.sliding_window = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
@@ -1880,13 +1888,13 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioExplicitNonZeroPreservedForSwaM
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
 
   // SWA model; num_key_value_heads=1 bypasses the divisibility check.
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.use_dsv4_attn = true;
-  model_config.dsv4_attn_config.sliding_window = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
@@ -1905,13 +1913,13 @@ TEST_F(ScheduleConfigParserTest, SwaBlockNumRatioExplicitZeroCorrectedToDefault)
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
 
   // SWA model; num_key_value_heads=1 bypasses the divisibility check.
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.use_dsv4_attn = true;
-  model_config.dsv4_attn_config.sliding_window = 4096;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->dsv4_attn = &model_config->dsv4_attn_config;
+  model_config->dsv4_attn_config.sliding_window = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
@@ -1953,9 +1961,9 @@ TEST_F(ScheduleConfigParserTest, MambaLayoutPropagatesBlockSize) {
     }
   };
 
-  ModelConfig model_config;
-  model_config.num_layer = 2;
-  ASSERT_TRUE(parser_->InitializeBlockManagerConfig(model_config, std::make_shared<TestModelCacheLayout>()).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_layer = 2;
+  ASSERT_TRUE(parser_->InitializeBlockManagerConfig(*model_config, std::make_shared<TestModelCacheLayout>()).OK());
 
   BlockManagerConfig block_config;
   ASSERT_TRUE(parser_->GetBlockManagerConfig(block_config).OK());
@@ -1971,9 +1979,9 @@ TEST_F(ScheduleConfigParserTest, MambaBlockNumRatioReadFromYaml) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   BatchSchedulerConfig batch_config;
   ASSERT_TRUE(parser_->GetBatchSchedulerConfig(batch_config).OK());
@@ -1989,11 +1997,11 @@ TEST_F(ScheduleConfigParserTest, NonMambaModelAllowsDisabledMambaBlockNumRatio) 
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
 
   Status status;
-  EXPECT_NO_THROW(status = parser_->ParseScheduleConfig(yaml_reader, model_config));
+  EXPECT_NO_THROW(status = parser_->ParseScheduleConfig(yaml_reader, *model_config));
   ASSERT_TRUE(status.OK()) << status.GetMessage();
 
   BatchSchedulerConfig batch_config;
@@ -2010,11 +2018,11 @@ TEST_F(ScheduleConfigParserTest, MaxChunkedKvTokensConfig) {
     EXPECT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
     std::string model_dir =
         yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-    ModelConfig model_config;
-    model_config.num_key_value_heads = 1;      // bypass TP divisibility check
-    model_config.max_training_seq_len = 4096;  // prevent max_token_len from being reduced to 0
-    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-    EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;      // bypass TP divisibility check
+    model_config->max_training_seq_len = 4096;  // prevent max_token_len from being reduced to 0
+    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
     BatchSchedulerConfig batch_config;
     parser_->GetBatchSchedulerConfig(batch_config);
     RuntimeConfig runtime_config;
@@ -2038,11 +2046,11 @@ TEST_F(ScheduleConfigParserTest, MaxStepTokenNumResetToMaxTokenLen) {
     EXPECT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
     std::string model_dir =
         yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-    ModelConfig model_config;
-    model_config.num_key_value_heads = 1;      // bypass TP divisibility check
-    model_config.max_training_seq_len = 4096;  // prevent max_token_len from being reduced to 0
-    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-    EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+    auto model_config = MakeDenseModelConfig();
+    model_config->num_key_value_heads = 1;      // bypass TP divisibility check
+    model_config->max_training_seq_len = 4096;  // prevent max_token_len from being reduced to 0
+    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
     BatchSchedulerConfig batch_config;
     parser_->GetBatchSchedulerConfig(batch_config);
     EXPECT_EQ(batch_config.max_step_token_num, expected);
@@ -2066,12 +2074,14 @@ TEST_F(ScheduleConfigParserTest, CompressorStateDtypeConfig) {
     EXPECT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
     std::string model_dir =
         yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-    ModelConfig model_config = LoadModelConfig(model_dir, false);
-    model_config.weight_data_type = TYPE_FP16;
-    model_config.use_mla = use_dsv4_attn;
-    model_config.use_dsv4_attn = use_dsv4_attn;
-    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-    EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, model_config));
+    auto model_config = LoadModelConfig(model_dir, false);
+    model_config->weight_data_type = TYPE_FP16;
+    if (use_dsv4_attn) {
+      model_config->mla = &model_config->mla_config;
+      model_config->dsv4_attn = &model_config->dsv4_attn_config;
+    }
+    EXPECT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+    EXPECT_NO_THROW(parser_->UpdateMembers(model_dir, *model_config));
     RuntimeConfig runtime_config;
     EXPECT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
     EXPECT_EQ(runtime_config.compressor_config.state_dtype, expected);
@@ -2090,11 +2100,11 @@ TEST_F(ScheduleConfigParserTest, ExecutorBuildAheadDefaultsFalseWhenOmitted) {
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
   std::string model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
@@ -2114,12 +2124,12 @@ TEST_F(ScheduleConfigParserTest, ExecutorBuildAheadYamlPropagatesToRuntimeConfig
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
   std::string model_dir =
       yaml_reader.GetScalar<std::string>(yaml_reader.GetRootNode(), "model_spec.base_model.model_dir", "");
-  ModelConfig model_config = LoadModelConfig(model_dir, false);
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
+  auto model_config = LoadModelConfig(model_dir, false);
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
@@ -2195,8 +2205,8 @@ TEST_F(ScheduleConfigParserTest, PdV2RuntimeConfigPopulatedOnBackendV2) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   PdV2RuntimeConfig pd_v2;
   ASSERT_TRUE(parser_->GetPdV2RuntimeConfig(pd_v2).OK());
@@ -2231,8 +2241,8 @@ TEST_F(ScheduleConfigParserTest, PdV2RuntimeConfigReturnsNotFoundWhenV1) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   PdV2RuntimeConfig pd_v2;
   EXPECT_FALSE(parser_->GetPdV2RuntimeConfig(pd_v2).OK());
@@ -2245,8 +2255,8 @@ TEST_F(ScheduleConfigParserTest, PdV2RuntimeConfigReturnsNotFoundWhenNoConnector
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   PdV2RuntimeConfig pd_v2;
   EXPECT_FALSE(parser_->GetPdV2RuntimeConfig(pd_v2).OK());
@@ -2272,18 +2282,18 @@ TEST_F(ScheduleConfigParserTest, FastBf16AttnEnabledWithValidMlaDimsStaysOn) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.use_mla = true;
-  model_config.weight_data_type = TYPE_BF16;  // inter_data_type 从 weight_data_type 派生
-  model_config.num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  auto model_config = std::make_shared<DeepSeekV4Config>();
+  model_config->mla = &model_config->mla_config;
+  model_config->weight_data_type = TYPE_BF16;  // inter_data_type 从 weight_data_type 派生
+  model_config->num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
   // DeepSeek-V3 MLA 标配: qk_nope=1536, v_head=512 → 满足 qk_nope >= v_head
-  model_config.mla_config.qk_nope_head_dim = 1536;
-  model_config.mla_config.v_head_dim = 512;
+  model_config->mla_config.qk_nope_head_dim = 1536;
+  model_config->mla_config.v_head_dim = 512;
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
   // 门控在 UpdateModelConfig 中生效（见 schedule_config_parser.cpp:1225-1250），需完整走该步。
-  EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2299,18 +2309,18 @@ TEST_F(ScheduleConfigParserTest, FastBf16AttnDisabledWhenInterDataTypeNotBf16) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.use_mla = true;
-  model_config.weight_data_type = TYPE_FP16;  // inter_data_type = FP16, 非 BF16
-  model_config.num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  auto model_config = std::make_shared<DeepSeekV4Config>();
+  model_config->mla = &model_config->mla_config;
+  model_config->weight_data_type = TYPE_FP16;  // inter_data_type = FP16, 非 BF16
+  model_config->num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
   // 故意配成 qk_nope < v_head，但因开关已被 BF16 门控关闭，此处的非法维度不应再触发 CHECK。
-  model_config.mla_config.qk_nope_head_dim = 64;
-  model_config.mla_config.v_head_dim = 128;
+  model_config->mla_config.qk_nope_head_dim = 64;
+  model_config->mla_config.v_head_dim = 128;
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << "Parse should succeed — switch is silently downgraded, not fatal";
   // 第一道门在 UpdateModelConfig 中把开关关掉；关掉后第二道门 (MLA 维度) 被跳过，不应抛异常。
-  EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK())
+  EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK())
       << "Non-BF16 downgrade is silent; MLA dim CHECK is skipped once the switch is off";
 
   RuntimeConfig runtime_config;
@@ -2327,18 +2337,18 @@ TEST_F(ScheduleConfigParserTest, FastBf16AttnRejectsMlaDimsViolation) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.use_mla = true;
-  model_config.weight_data_type = TYPE_BF16;  // 通过第一道门
-  model_config.num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  auto model_config = std::make_shared<DeepSeekV4Config>();
+  model_config->mla = &model_config->mla_config;
+  model_config->weight_data_type = TYPE_BF16;  // 通过第一道门
+  model_config->num_key_value_heads = 1;       // 通过 UpdateModelConfig 的 kv_heads 整除校验
   // 故意配成 qk_nope < v_head — 触发第二道门的 CHECK
-  model_config.mla_config.qk_nope_head_dim = 64;
-  model_config.mla_config.v_head_dim = 128;
+  model_config->mla_config.qk_nope_head_dim = 64;
+  model_config->mla_config.v_head_dim = 128;
 
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
   // KLLM_CHECK_WITH_INFO 失败时通过 CheckAssert → ThrowRuntimeError 抛 std::runtime_error。
   // 门控在 UpdateModelConfig 中，故异常应从 UpdateModelConfig 抛出。
-  EXPECT_ANY_THROW(parser_->UpdateModelConfig(model_config))
+  EXPECT_ANY_THROW(parser_->UpdateModelConfig(*model_config))
       << "BF16 + MLA with qk_nope < v_head must fail-fast (deferred merge would overflow hidden_buffer_1)";
 }
 
@@ -2350,16 +2360,16 @@ TEST_F(ScheduleConfigParserTest, FastBf16AttnSkipsMlaDimCheckForNonMlaModel) {
 
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.use_mla = false;  // 非 MLA — 第二道门 (MLA 维度 CHECK) 被跳过
-  model_config.weight_data_type = TYPE_BF16;
-  model_config.num_key_value_heads = 1;  // 通过 UpdateModelConfig 的 kv_heads 整除校验
+  auto model_config = std::make_shared<DeepSeekV4Config>();
+  model_config->mla = nullptr;  // 非 MLA — 第二道门 (MLA 维度 CHECK) 被跳过
+  model_config->weight_data_type = TYPE_BF16;
+  model_config->num_key_value_heads = 1;  // 通过 UpdateModelConfig 的 kv_heads 整除校验
   // mla_config 字段保持默认 (qk_nope=0, v_head=0)，不参与校验
 
-  Status status = parser_->ParseScheduleConfig(yaml_reader, model_config);
+  Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
-  // use_mla=false 时第二道门被 use_mla guard 跳过，UpdateModelConfig 不应抛异常。
-  EXPECT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  // mla=nullptr 时第二道门被 mla!=nullptr guard 跳过，UpdateModelConfig 不应抛异常。
+  EXPECT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2376,10 +2386,10 @@ TEST_F(ScheduleConfigParserTest, UseFastBfp16FcYamlTrueSetsRuntimeConfig) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2403,10 +2413,10 @@ TEST_F(ScheduleConfigParserTest, UseFastBfp16FcYamlFalseUnsetsIntertype) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2428,8 +2438,8 @@ TEST_F(ScheduleConfigParserTest, UseFastBfp16FcOmittedUsesPlatformDefault) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2455,10 +2465,10 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphInjectsXmlirEnv) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2484,10 +2494,10 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphRespectsPresetXmlirEnv) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   ASSERT_NE(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), nullptr);
   EXPECT_STREQ(std::getenv("XMLIR_FORCE_USE_XPU_GRAPH"), "0")
@@ -2503,11 +2513,11 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphDisabledWhenPrefixCachingOn) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
-  ASSERT_TRUE(parser_->UpdateModelConfig(model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
+  ASSERT_TRUE(parser_->UpdateModelConfig(*model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());
@@ -2526,10 +2536,10 @@ TEST_F(ScheduleConfigParserTest, EnableCudaGraphFalseSkipsXmlirInject) {
   ASSERT_FALSE(yaml_path.empty());
   YamlReader yaml_reader;
   ASSERT_TRUE(yaml_reader.LoadFile(yaml_path).OK());
-  ModelConfig model_config;
-  model_config.num_key_value_heads = 1;
-  model_config.max_training_seq_len = 4096;
-  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, model_config).OK());
+  auto model_config = MakeDenseModelConfig();
+  model_config->num_key_value_heads = 1;
+  model_config->max_training_seq_len = 4096;
+  ASSERT_TRUE(parser_->ParseScheduleConfig(yaml_reader, *model_config).OK());
 
   RuntimeConfig runtime_config;
   ASSERT_TRUE(parser_->GetRuntimeConfig(runtime_config).OK());

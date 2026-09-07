@@ -5,7 +5,7 @@
 
 #include <memory>
 
-#include "configure/model_config_parser.h"  // For RoPEScalingFactor
+#include "configure/model_structures.h"  // For RoPEScalingFactor
 #include "layers/base_layer.h"
 
 #ifdef ENABLE_CUDA

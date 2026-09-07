@@ -25,7 +25,7 @@ void PrepareFlashMla(MLAAttentionMeta& mla_meta, DSAAttentionMeta& dsa_meta, MLA
       mla_shared.tile_scheduler_metadatas[input.q_seq_len == 0 ? GetDecodeTokenNumThreshold() : input.q_seq_len - 1];
   mla_meta.num_splits = mla_shared.num_splits.GetView({batch_size + 1}, mla_shared.num_splits.shape[0]);
   mla_shared.num_splits.shape[0] += mla_meta.num_splits.GetElementNumber();
-  if (!config.model_config.use_dsa) {
+  if (config.model_config.dsa == nullptr) {
     llm_kernels::nvidia::FlashMlaWorkspaceMap flash_mla_workspace_map;
     flash_mla_workspace_map.num_sm_parts = mla_meta.tile_scheduler_metadata.shape[0];
     flash_mla_workspace_map.tile_scheduler_metadata_ptr = mla_meta.tile_scheduler_metadata.GetPtr<int>();

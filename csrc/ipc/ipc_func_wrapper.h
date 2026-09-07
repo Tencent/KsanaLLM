@@ -125,7 +125,7 @@ class IpcFuncWrapper {
   void SetBlockCacheLayout(std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // Engine to executor, blocking.
-  Status SetWeightInstance(std::shared_ptr<WeightInstanceInterface> model_weight);
+  Status SetWeightLoader(std::function<void()> load_fn);
   Status LoadWeight();
 
   // Engine to executor, blocking.

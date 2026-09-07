@@ -267,8 +267,10 @@ TEST_F(CreateBlockManagerCallableTest, ConnectorRegisterKvPoolSuccess) {
   group->dev_ = dev;
   mgr->group_ = group;
   auto conn = std::make_shared<FakePdV2Connector>();
+  auto env = std::make_shared<Environment>();
+  env->SetBaseModelConfig(std::make_shared<BaseModelConfig>());
   callable_.SetBlockAllocatorManager(mgr);
-  callable_.SetPdV2Connector(conn, std::make_shared<Environment>(), 0, 0);
+  callable_.SetPdV2Connector(conn, env, 0, 0);
 
   CreateBlockManagerResponse rsp;
   EXPECT_TRUE(callable_.Call(&req_, &rsp, nullptr).OK());
@@ -289,8 +291,10 @@ TEST_F(CreateBlockManagerCallableTest, ConnectorRegisterKvPoolFailureSwallowed) 
   mgr->group_ = group;
   auto conn = std::make_shared<FakePdV2Connector>();
   conn->register_status = Status(RET_RUNTIME_FAILED, "register failed");
+  auto env = std::make_shared<Environment>();
+  env->SetBaseModelConfig(std::make_shared<BaseModelConfig>());
   callable_.SetBlockAllocatorManager(mgr);
-  callable_.SetPdV2Connector(conn, std::make_shared<Environment>(), 0, 0);
+  callable_.SetPdV2Connector(conn, env, 0, 0);
 
   CreateBlockManagerResponse rsp;
   // Failure is logged but NOT propagated as a CreateBlockManager error.

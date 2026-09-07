@@ -47,7 +47,7 @@ class ModelSampler {
 
   // Model-level flag: when true, skip the entire sampling pipeline (ArgMax, token generation).
   // Embedding models produce normalized hidden states (not logits), so sampling is meaningless.
-  // Initialized once at construction from ModelConfig::is_embedding_model — no per-request overhead.
+  // Initialized once at construction from BaseModelConfig::is_embedding_model — no per-request overhead.
   bool is_embedding_model_ = false;
 };
 

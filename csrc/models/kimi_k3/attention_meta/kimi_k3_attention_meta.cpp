@@ -13,8 +13,7 @@
 
 namespace ksana_llm {
 
-void KimiK3SharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                     int layer_num_on_node_param, int rank,
+void KimiK3SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int layer_num_on_node_param, int rank,
                                      std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
   const size_t max_batch_size = runtime_config.max_batch_size;
 

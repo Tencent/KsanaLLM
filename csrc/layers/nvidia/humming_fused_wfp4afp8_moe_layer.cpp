@@ -243,7 +243,8 @@ size_t HummingFusedWfp4Afp8MoeLayer::GetWorkspaceSizeT() {
   return ws_.total_size;
 }
 
-Status HummingFusedWfp4Afp8MoeLayer::Preprocess(const ModelConfig& model_config, const RuntimeConfig& runtime_config) {
+Status HummingFusedWfp4Afp8MoeLayer::Preprocess(const LayerCreateInfo& layer_info,
+                                                const RuntimeConfig& runtime_config) {
   // Reuse profile_iters_/warmup_iters_ read in Init() to avoid inconsistent reads of QUANT_PROFILE.
   if (profile_iters_ == 0) {
     KLLM_LOG_DEBUG << "QUANT_PROFILE==0, skipping humming profiling";
@@ -268,8 +269,8 @@ Status HummingFusedWfp4Afp8MoeLayer::Preprocess(const ModelConfig& model_config,
       return;
     }
 
-    const auto candidates = GetHummingKernelCandidates(n, k, humming_compute_dtype_,
-                                                       llm_kernels::nvidia::humming::GemmType::INDEXED);
+    const auto candidates =
+        GetHummingKernelCandidates(n, k, humming_compute_dtype_, llm_kernels::nvidia::humming::GemmType::INDEXED);
     HummingMoeSearchCache search_cache;
     const HummingSearchCacheKeyParams kp{
         .n = n,
@@ -308,12 +309,12 @@ Status HummingFusedWfp4Afp8MoeLayer::Preprocess(const ModelConfig& model_config,
   };
 
   // GEMM1: N=inter*2, K=hidden, top_k=expert_topk, size_m=tokens
-  search_or_load(static_cast<int64_t>(params_.expert_inter_size * 2),
-                 static_cast<int64_t>(params_.expert_hidden_size), params_.expert_topk, 1, "GEMM1");
+  search_or_load(static_cast<int64_t>(params_.expert_inter_size * 2), static_cast<int64_t>(params_.expert_hidden_size),
+                 params_.expert_topk, 1, "GEMM1");
 
   // GEMM2: N=hidden, K=inter, top_k=1, size_m=tokens*topk
-  search_or_load(static_cast<int64_t>(params_.expert_hidden_size),
-                 static_cast<int64_t>(params_.expert_inter_size), 1, params_.expert_topk, "GEMM2");
+  search_or_load(static_cast<int64_t>(params_.expert_hidden_size), static_cast<int64_t>(params_.expert_inter_size), 1,
+                 params_.expert_topk, "GEMM2");
   return Status();
 }
 
@@ -469,8 +470,8 @@ const llm_kernels::nvidia::humming::KernelMeta* HummingFusedWfp4Afp8MoeLayer::Pr
   // max_shape_m < size_m: this prevents small-M kernels (e.g. block_m=8 with
   // range [1,384]) from being selected at large M where they're suboptimal,
   // even if profiling noise makes them appear faster.
-  std::vector<const KernelMeta*> candidates = GetHummingKernelCandidates(size_n, size_k, humming_compute_dtype_,
-                                                                         GemmType::INDEXED);
+  std::vector<const KernelMeta*> candidates =
+      GetHummingKernelCandidates(size_n, size_k, humming_compute_dtype_, GemmType::INDEXED);
   candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
                                   [size_m](const KernelMeta* m) { return m->max_shape_m < size_m; }),
                    candidates.end());

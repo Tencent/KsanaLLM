@@ -13,11 +13,11 @@ namespace ksana_llm {
 // Prepare per-batch MLA attention metadata: selects the pre-allocated tile_scheduler_metadata
 // view and assigns a num_splits slice from the shared pool.
 //
-// When config.model_config.use_dsa is also true, handles the MLA+DSA interaction:
+// When config.model_config.dsa != nullptr, handles the MLA+DSA interaction:
 // marks tile_scheduler_metadata as uninitialized (filled by DSA kernel) and sets up
 // paged_schedule_meta from the shared pool.
 //
-// Caller must ensure config.model_config.use_mla is true before calling.
+// Caller must ensure config.model_config.mla != nullptr before calling.
 // Only active under ENABLE_CUDA; no-op on other backends.
 void PrepareFlashMla(MLAAttentionMeta& mla_meta, DSAAttentionMeta& dsa_meta, MLASharedAttentionMeta& mla_shared,
                      DSASharedAttentionMeta& dsa_shared, const StandardAttentionMeta& input,

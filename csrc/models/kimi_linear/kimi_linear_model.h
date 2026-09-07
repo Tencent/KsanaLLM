@@ -26,8 +26,7 @@ namespace ksana_llm {
 class KimiLinearDecoderLayer {
  public:
   KimiLinearDecoderLayer(int layer_idx, LayerCreationContext& creation_context,
-                         ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers,
-                         TensorBuffer* moe_buffer);
+                         ModelCreationConfig& model_creation_config, MlaBuffers& mla_buffers, TensorBuffer* moe_buffer);
 
   ~KimiLinearDecoderLayer() = default;
 
@@ -56,9 +55,8 @@ class KimiLinearDecoderLayer {
 
 class KimiLinearModel : public CommonModel {
  public:
-  KimiLinearModel(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
-                  std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
-                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
+  KimiLinearModel(const RuntimeConfig& runtime_config, int rank, std::shared_ptr<Context> context,
+                  std::shared_ptr<BaseWeight> base_weight, std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status LayerForward(ForwardingContext& forwarding_context, RunMode run_mode = RunMode::kMain) override;

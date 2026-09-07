@@ -160,9 +160,8 @@ TEST_F(ControlChannelTest, TestControlChannel) {
   int16_t worker_lower_layer_idx, worker_upper_layer_idx, worker_nextn_lower_layer_idx, worker_nextn_upper_layer_idx;
 
   // Get model config for layer info
-  ModelConfig model_config;
-  master_env_->GetModelConfig(model_config);
-  int16_t num_layer = model_config.num_layer;
+  auto model_config = master_env_->GetBaseModelConfig();
+  int16_t num_layer = model_config->num_layer;
   int16_t num_nextn_predict_layers = 0;  // No nextn predict layers in this test
   size_t mtp_step_num = 0;
 

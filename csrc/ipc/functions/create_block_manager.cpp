@@ -139,8 +139,11 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
     // One extra slot is reserved by PreAllocateBlocks (block_num+1)*block_size,
     // include it in the registered region so peers can use any logical id.
     const size_t total_bytes = (num_blocks + 1) * block_size;
-    ModelConfig model_config;
-    env_for_pd_v2_->GetModelConfig(model_config);
+    auto model_config = env_for_pd_v2_->GetBaseModelConfig();
+    if (!model_config) {
+      KLLM_LOG_ERROR << "pd_v2 model config not initialized";
+      return Status(RET_MODEL_INVALID, "pd_v2 model config not initialized");
+    }
     // pd_v2 注册的 num_layers 必须与本地 KV cache block 布局的层数【严格一致】，因为
     // PdV2KvDispatcher 用 element_size = block_size / num_layers 反推每层字节数，再乘以
     // 传输层数得到整块字节。block 布局层数由 pipeline_config 决定（见
@@ -163,7 +166,7 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
       const size_t main_layer_num =
           static_cast<size_t>(pipeline_config.upper_layer_idx - pipeline_config.lower_layer_idx + 1);
       const bool predict_nextn =
-          static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config.num_layer);
+          static_cast<int>(pipeline_config.lower_nextn_layer_idx) >= static_cast<int>(model_config->num_layer);
       const size_t nextn_layer_num =
           predict_nextn
               ? static_cast<size_t>(pipeline_config.upper_nextn_layer_idx - pipeline_config.lower_nextn_layer_idx + 1)
@@ -172,7 +175,7 @@ Status CreateBlockManagerCallable::Call(const IpcRequest* request, IpcResponse* 
     } else {
       // pipeline range 未初始化（异常兜底）：退回全模型主层数。此路径下 MTP 层未知，
       // 不纳入（与 mtp 关闭时布局一致），至少保证不多算 MTP 层导致 element_size 偏小。
-      num_layers = model_config.num_layer;
+      num_layers = model_config->num_layer;
       KLLM_LOG_WARNING << "pd_v2 RegisterKvPool: pipeline_config layer range uninitialized "
                        << "(lower=" << pipeline_config.lower_layer_idx << " upper=" << pipeline_config.upper_layer_idx
                        << "), fallback num_layers=" << num_layers;

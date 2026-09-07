@@ -12,11 +12,11 @@
 #include <unordered_set>
 #include <vector>
 
-#include "configure/model_config_parser.h"
 #include "configure/yaml_reader.h"
 #include "connector/config.h"
 #include "device/device_types.h"
 #include "global_cache_connector/global_cache_connector_types.h"
+#include "models/base/base_model_config.h"
 #include "pd_v2/configure/pd_v2_runtime_config.h"
 #include "utils/logger.h"
 #include "utils/search_path.h"
@@ -80,8 +80,8 @@ struct BatchSchedulerConfig {
 
   size_t max_pp_batch_num = 1;  // to be removed
 
-  // The max vocab size.
-  size_t max_vocab_size = 32000;  // TODO(robertyuan): Use model_config.vocab_size. To be removed
+  // The max vocab size, populated from BaseModelConfig::vocab_size during init.
+  size_t max_vocab_size = 32000;
 
   // The maximum total sequence length for a request.
   // Corresponds to prompt length + generated length (not generated-only length).
@@ -432,11 +432,11 @@ enum class MoeAllToAllMode {
 // both multiples of 128 (the group-GEMM tile — e.g. Qwen3-30B at TP=4 leaves 192 and must not),
 // not deepseek/kimi/glm (they drive the MoE through their own paths), and DeepEP off (its dispatch
 // hands the MoE a per-expert batched layout the hpc kernel does not consume).
-bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const ModelConfig &model_config,
+bool ResolveUseHpcMoe(MoeBackendConfig::MoeImplChoice choice, const BaseModelConfig &model_config,
                       size_t moe_tensor_para_size, MoeAllToAllMode moe_all_to_all_mode, int device_sm_version);
 
 // Config info used during runtime
-// Some configs are determined by ModelConfig and BatchSchedulerConfig
+// Some configs are determined by BaseModelConfig and BatchSchedulerConfig
 struct RuntimeConfig {
   // Group 1: parallelism config
   ParallelismBasicConfig parallel_basic_config;
@@ -543,13 +543,13 @@ class ScheduleConfigParser {
   ScheduleConfigParser();
 
   // Parse environment from YAML reader.
-  Status ParseScheduleConfig(YamlReader &yaml_reader, const ModelConfig &model_config);
+  Status ParseScheduleConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config);
 
   void Reset();
 
-  Status UpdateModelConfig(ModelConfig &model_config);
+  Status UpdateModelConfig(BaseModelConfig &model_config);
 
-  void UpdateMembers(const std::string &model_dir, ModelConfig &model_config);
+  void UpdateMembers(const std::string &model_dir, BaseModelConfig &model_config);
 
   // Get the config of batch manager.
   Status GetBatchSchedulerConfig(BatchSchedulerConfig &batch_scheduler_config);
@@ -570,7 +570,6 @@ class ScheduleConfigParser {
   // Get the config of block manager.
   Status GetBlockManagerConfig(BlockManagerConfig &block_manager_config);
 
-  // TODO(yancyliu): remove from here later.
   void SetBlockManagerConfig(const BlockManagerConfig &block_manager_config);
   Status CalculateBlockNumber(size_t device_free, size_t device_total);
   Status ResetPipelineBlockNumber();
@@ -676,14 +675,14 @@ class ScheduleConfigParser {
   void SetLongTaskThreadNum(int long_task_thread_num) { long_task_thread_num_ = long_task_thread_num; }
 
   // Calculate block size via model configs.
-  Status InitializeBlockManagerConfig(const ModelConfig &model_config,
+  Status InitializeBlockManagerConfig(const BaseModelConfig &model_config,
                                       std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
   // Init Expert-Parallel Config from env.
   void InitializeExpertParallelConfig();
 
   // Init KV cache configs for all attention modules
-  void InitializeKVCacheConfigs(const ModelConfig &model_config, const PipelineConfig &pipeline_config,
+  void InitializeKVCacheConfigs(const BaseModelConfig &model_config, const PipelineConfig &pipeline_config,
                                 std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
 
  private:
@@ -727,11 +726,11 @@ class ScheduleConfigParser {
 
   // Parse runtime config (parallelism, cuda graph, EPLB, MoE backend prefs, env overrides)
   // from the global section of the YAML.
-  void ParseRuntimeConfig(YamlReader &yaml_reader, const ModelConfig &model_config);
+  void ParseRuntimeConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config);
 
   // Parse batch scheduler config (scheduler type, strategy, speculative/MTP/PTP, ADP balance)
   // from the batch_scheduler section of the YAML.
-  void ParseBatchSchedulerConfig(YamlReader &yaml_reader, const ModelConfig &model_config);
+  void ParseBatchSchedulerConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config);
 };
 
 }  // namespace ksana_llm

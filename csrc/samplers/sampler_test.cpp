@@ -32,14 +32,14 @@ class SamplerTest : public testing::Test {
 
     const auto &env = Singleton<Environment>::GetInstance();
     env->ParseConfig(config_path);
-    env->GetModelConfig(model_config_);
-    InitPipelineConfigForTest(env, model_config_);
+    model_config_ = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config_);
     auto block_cache_layout = GetTestModelCacheLayout(env);
     BlockManagerConfig block_manager_config;
     env->InitializeBlockManagerConfig(block_cache_layout);
     env->GetBlockManagerConfig(block_manager_config);
 
-    vocab_size_ = model_config_.vocab_size;
+    vocab_size_ = model_config_->vocab_size;
     // logits_buf.shape = [max_batch_size, vocab_size]
     // logits_buf.dtype = float32
     Malloc(&logits_buf_, max_batch_size_ * vocab_size_ * sizeof(float));
@@ -140,7 +140,7 @@ class SamplerTest : public testing::Test {
   std::vector<int> draft_tokens_;
   NgramDict ngram_dict_;
   std::vector<std::vector<std::pair<int, float>>> logprobs_;
-  ModelConfig model_config_;
+  std::shared_ptr<BaseModelConfig> model_config_;
   SamplingConfig sampling_config_;
 
   // Parameters used for no_repeat test

@@ -9,17 +9,18 @@
 #include "cache_manager/prefix_cache_manager.h"
 #include "cache_manager/default_cache_manager.h"
 #include "configure/schedule_config_parser.h"
+#include "helpers/block_cache_layout_helper.h"
+#include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
 #include "runtime/hidden_unit_buffer.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
+#include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/attention_backend/attention_backend_manager.h"
 #include "utils/memory_allocator.h"
 #include "utils/singleton.h"
-
-#include "helpers/block_cache_layout_helper.h"
-#include "helpers/model_test_helper.h"
-#include "test.h"
 
 namespace ksana_llm {
 
@@ -59,7 +60,7 @@ class DeepSeekV3Test : public testing::Test {
       GTEST_SKIP() << "Model path " << model_path << " not found, skipping test.";
     }
 
-    // 解析 config.json,初始化 ModelConfig 以及 BlockManager
+    // 解析 config.json,初始化配置以及 BlockManager
     std::filesystem::path current_path = __FILE__;
     std::filesystem::path parent_path = current_path.parent_path();
     std::filesystem::path config_path_relate = parent_path / yaml_path;
@@ -78,23 +79,23 @@ class DeepSeekV3Test : public testing::Test {
     env->ParseConfig(config_path, model_path);
     // TODO(robertyuan): bad style, remove later
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = std::dynamic_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig());
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
-    batch_scheduler_config.mtp_step_num = model_config.num_nextn_predict_layers;
+    batch_scheduler_config.mtp_step_num = model_config->num_nextn_predict_layers;
     batch_scheduler_config.enable_xgrammar = true;
     env->SetBatchSchedulerConfig(batch_scheduler_config);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
+    model_config = std::dynamic_pointer_cast<DeepSeekV3Config>(env->GetBaseModelConfig());
 
-    KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config.quant_config.method;
+    KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config->quant_config.method;
     AttnBackendConfig attn_backend_config;
     env->GetAttnBackendConfig(attn_backend_config);
     attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
     env->SetAttnBackendConfig(attn_backend_config);
     BlockManagerConfig block_manager_config;
 
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config);
 
     block_cache_layout_ = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout_);
@@ -143,7 +144,7 @@ class DeepSeekV3Test : public testing::Test {
   }
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<DeepSeekV3Config> model_config;
   RuntimeConfig runtime_config;
   PipelineConfig pipeline_config;
   std::shared_ptr<BlockAllocatorManager> engine_block_manager;
@@ -165,13 +166,13 @@ class DeepSeekV3Test : public testing::Test {
 #ifdef ENABLE_FP8
     // fp8 is not supported
 #endif
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
       const char *skip_env = std::getenv("SKIP_TEST_IF_MODEL_NOT_FOUND");
       if (skip_env != nullptr && std::string(skip_env) == "1") {
-        GTEST_SKIP() << "Model path " << model_config.path << " not found, skipping test.";
+        GTEST_SKIP() << "Model path " << model_config->path << " not found, skipping test.";
       }
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
       return;
     }
@@ -181,12 +182,9 @@ class DeepSeekV3Test : public testing::Test {
     constexpr int rounds = 10;
     EventCreate(&start);
     EventCreate(&stop);
-    std::unique_ptr<WeightInstance> weight_instance =
-        std::make_unique<WeightInstance>(model_config, runtime_config, context);
-    weight_instance->Load();
-    std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
-    std::shared_ptr<DeepSeekV3Model> deepseek_v3 = std::make_shared<DeepSeekV3Model>(
-        model_config, runtime_config, device_id, context, deepseek_v3_weight, block_cache_layout_);
+    auto deepseek_v3_weight = LoadTestWeights(*model_config, runtime_config, context);
+    std::shared_ptr<DeepSeekV3Model> deepseek_v3 =
+        std::make_shared<DeepSeekV3Model>(runtime_config, device_id, context, deepseek_v3_weight, block_cache_layout_);
 
     // ContextDecode
     auto forward = std::make_unique<ForwardRequest>();
@@ -222,7 +220,7 @@ class DeepSeekV3Test : public testing::Test {
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
     forward->atb_kv_cache_base_blk_ids.assign(1, {});
-    BuildFlatKVCacheBlockIds(GetTotalLayerNum(model_config, pipeline_config), block_ids,
+    BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {
       Memset(forward->kv_cache_ptrs[block_idx], 0, runtime_config.attn_backend_config.block_size);
@@ -260,7 +258,7 @@ class DeepSeekV3Test : public testing::Test {
     EventElapsedTime(&milliseconds, start, stop);
     std::cout << "ContextDecode milliseconds / " << rounds << " is: " << milliseconds / rounds << std::endl;
 
-    if (model_config.quant_config.method == QUANT_BLOCK_FP8_E4M3 && !model_config.quant_config.enable_moe_int4) {
+    if (model_config->quant_config.method == QUANT_BLOCK_FP8_E4M3 && !model_config->quant_config.enable_moe_int4) {
       EXPECT_TRUE((milliseconds / rounds) < 20);
     }
 

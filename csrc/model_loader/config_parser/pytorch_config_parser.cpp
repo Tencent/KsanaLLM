@@ -53,7 +53,19 @@ Status PytorchConfigParser::GetJsonConfig(const std::string& model_dir, nlohmann
     // Qwen3-VL uses nested text_config structure. Extract text_config for config parser
     // and weight loader compatibility (all needed keys are inside text_config).
     if (config_json.contains("text_config")) {
+      // Preserve Qwen3-VL vision info before switching to text_config, otherwise the
+      // deepstack layer count and visual flag are lost.
+      const bool has_visual = config_json.contains("visual") || config_json.contains("vision_config");
+      int num_deepstack_layers = 0;
+      if (config_json.contains("vision_config")) {
+        auto& vc = config_json["vision_config"];
+        if (vc.contains("deepstack_visual_indexes")) {
+          num_deepstack_layers = static_cast<int>(vc["deepstack_visual_indexes"].size());
+        }
+      }
       config_json = config_json["text_config"];
+      config_json["_qwen3_vl_has_visual"] = has_visual;
+      config_json["_qwen3_vl_num_deepstack_layers"] = num_deepstack_layers;
     }
   }
 

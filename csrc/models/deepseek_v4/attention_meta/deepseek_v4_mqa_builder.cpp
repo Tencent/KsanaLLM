@@ -190,7 +190,7 @@ void PrepareBlockIndicesAndTopkLengths(MqaAttentionMeta& mqa_meta, MqaSharedAtte
 
   const bool noncausal = (config.run_mode == RunMode::kDSpark);
   const size_t effective_swa_size =
-      noncausal ? RoundUp(MqaSharedAttentionMeta::kSwaSize + config.model_config.dspark_config.dspark_block_size,
+      noncausal ? RoundUp(MqaSharedAttentionMeta::kSwaSize + config.model_config.dspark->dspark_block_size,
                           MqaSharedAttentionMeta::kTopkBlockSize)
                 : MqaSharedAttentionMeta::kSwaSize;
   const int block_table_stride = static_cast<int>(standard_meta.block_table.shape[1]);

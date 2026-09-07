@@ -66,8 +66,8 @@ class KimiLinearConfigParserTest : public testing::Test {
 
   void TearDown() override { parser_.reset(); }
 
-  std::shared_ptr<KimiLinearConfig> ParseConfig(const nlohmann::json& config_json,
-                                                size_t tensor_parallel_size = 1, size_t expert_parallel_size = 1) {
+  std::shared_ptr<KimiLinearConfig> ParseConfig(const nlohmann::json& config_json, size_t tensor_parallel_size = 1,
+                                                size_t expert_parallel_size = 1) {
     ParallelismBasicConfig parallel_basic_config;
     parallel_basic_config.tensor_parallel_size = tensor_parallel_size;
     parallel_basic_config.expert_parallel_size = expert_parallel_size;
@@ -75,12 +75,6 @@ class KimiLinearConfigParserTest : public testing::Test {
     Status status = parser_->ParseModelConfig(config_json, parallel_basic_config, "", model_config);
     EXPECT_TRUE(status.OK());
     return std::dynamic_pointer_cast<KimiLinearConfig>(model_config);
-  }
-
-  ModelConfig ParseSchedulerConfig(const nlohmann::json& config_json) {
-    ModelConfig model_config;
-    ParseKimiLinearAttributes(config_json, model_config);
-    return model_config;
   }
 
   std::unique_ptr<KimiLinearConfigParser> parser_;
@@ -106,10 +100,10 @@ TEST_F(KimiLinearConfigParserTest, ParseModelConfigBasic) {
   EXPECT_FALSE(cfg->tie_word_embeddings);
   EXPECT_TRUE(cfg->exist_tie_embeddings_param);
   EXPECT_EQ(cfg->weight_data_type, TYPE_BF16);
-  EXPECT_FALSE(cfg->is_quant);
+  EXPECT_EQ(cfg->quant, nullptr);
 
   EXPECT_EQ(cfg->activation_function, "silu");
-  EXPECT_TRUE(cfg->use_mla);
+  EXPECT_NE(cfg->mla, nullptr);
   EXPECT_TRUE(cfg->kimi_linear_config.IsKdaLayer(0));
   EXPECT_FALSE(cfg->kimi_linear_config.IsKdaLayer(1));
   EXPECT_EQ(cfg->mla_config.kv_lora_rank, 8u);
@@ -119,7 +113,7 @@ TEST_F(KimiLinearConfigParserTest, ParseModelConfigBasic) {
   EXPECT_EQ(cfg->size_per_head, 24u);
   EXPECT_EQ(cfg->rotary_embedding, 8u);
 
-  EXPECT_TRUE(cfg->is_moe);
+  EXPECT_NE(cfg->moe, nullptr);
   EXPECT_EQ(cfg->moe_config.num_experts, 8u);
   EXPECT_EQ(cfg->moe_config.moe_inter_size, 16u);
   EXPECT_EQ(cfg->moe_config.experts_topk, 2u);
@@ -223,14 +217,6 @@ TEST_F(KimiLinearConfigParserTest, QuantizationRejectedByStandaloneParser) {
   EXPECT_THROW(parser_->ParseModelConfig(config_json, parallel_basic_config, "", model_config), std::runtime_error);
 }
 
-TEST_F(KimiLinearConfigParserTest, SharedParseAcceptsExplicitFullRankGate) {
-  nlohmann::json config_json = MakeBaseJson();
-  config_json["linear_attn_config"]["use_full_rank_gate"] = true;
-
-  const ModelConfig model_config = ParseSchedulerConfig(config_json);
-  EXPECT_TRUE(model_config.kimi_linear_config.use_full_rank_gate);
-}
-
 TEST_F(KimiLinearConfigParserTest, ExplicitLowRankGateAndBoundAccepted) {
   nlohmann::json config_json = MakeBaseJson();
   config_json["linear_attn_config"]["use_full_rank_gate"] = false;
@@ -283,7 +269,7 @@ TEST_F(KimiLinearConfigParserTest, MoeLayerFreqSkippedWhenSingleExpert) {
 
   auto cfg = ParseConfig(config_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_FALSE(cfg->is_moe);
+  EXPECT_EQ(cfg->moe, nullptr);
   EXPECT_TRUE(cfg->moe_config.moe_layers.empty());
 }
 
@@ -300,12 +286,7 @@ TEST_F(KimiLinearConfigParserTest, HybridLayerListsCoverEveryDecoderLayer) {
   EXPECT_FALSE(cfg->kimi_linear_config.IsKdaLayer(1));
   EXPECT_TRUE(cfg->kimi_linear_config.IsKdaLayer(2));
   EXPECT_FALSE(cfg->kimi_linear_config.IsKdaLayer(5));
-  EXPECT_TRUE(cfg->use_mla);
-
-  const ModelConfig scheduler_config = ParseSchedulerConfig(MakeBaseJson());
-  EXPECT_TRUE(scheduler_config.use_linear_attn);
-  EXPECT_TRUE(scheduler_config.use_mla);
-  EXPECT_EQ(scheduler_config.model_attributes.at("layer_types"), "LFLFLF");
+  EXPECT_NE(cfg->mla, nullptr);
 }
 
 TEST_F(KimiLinearConfigParserTest, PureKdaDisablesMla) {
@@ -315,7 +296,7 @@ TEST_F(KimiLinearConfigParserTest, PureKdaDisablesMla) {
 
   auto cfg = ParseConfig(config_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_FALSE(cfg->use_mla);
+  EXPECT_EQ(cfg->mla, nullptr);
 }
 
 TEST_F(KimiLinearConfigParserTest, PureMlaDisablesLinearAttn) {
@@ -325,11 +306,7 @@ TEST_F(KimiLinearConfigParserTest, PureMlaDisablesLinearAttn) {
 
   auto cfg = ParseConfig(config_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_TRUE(cfg->use_mla);
-
-  const ModelConfig scheduler_config = ParseSchedulerConfig(config_json);
-  EXPECT_FALSE(scheduler_config.use_linear_attn);
-  EXPECT_TRUE(scheduler_config.use_mla);
+  EXPECT_NE(cfg->mla, nullptr);
 }
 
 TEST_F(KimiLinearConfigParserTest, LayerIdZeroRejected) {

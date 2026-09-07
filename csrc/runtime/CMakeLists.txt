@@ -19,10 +19,6 @@ target_link_libraries(runtime PUBLIC
 file(GLOB_RECURSE runtime_test_SRCS
   ${PROJECT_SOURCE_DIR}/csrc/runtime/threadpool_test.cpp
   ${PROJECT_SOURCE_DIR}/csrc/runtime/llm_runtime_test.cpp)
-if(WITH_CUDA AND DEFINED SM AND "${SM}" STREQUAL "90a")
-  list(APPEND runtime_test_SRCS
-  ${PROJECT_SOURCE_DIR}/csrc/runtime/weight_instance_test.cpp)
-endif()
 message(STATUS "runtime_test_SRCS: ${runtime_test_SRCS}")
 #cpp_test(runtime_test SRCS ${runtime_test_SRCS} DEPS runtime)
 

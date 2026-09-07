@@ -25,6 +25,7 @@
 #include "models/base/model_input.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta.h"
 #include "models/deepseek_v3/attention_meta/deepseek_v3_attention_meta_creator.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "runtime/speculative/mtp/mtp_gather_index_builder.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
@@ -32,6 +33,61 @@
 namespace py = pybind11;
 
 namespace ksana_llm {
+
+namespace {
+
+// Copy the shared (non-sub-config-pointer) base fields from src to dst. Used to
+// build a DeepSeekV3Config from a parsed config without copying the raw
+// sub-config pointers, which must be rebound to dst's own value members.
+void CopyBaseModelConfigFields(BaseModelConfig& dst, const BaseModelConfig& src) {
+  dst.model_arch = src.model_arch;
+  dst.model_dir = src.model_dir;
+  dst.model_format = src.model_format;
+  dst.is_embedding_model = src.is_embedding_model;
+  dst.type = src.type;
+  dst.path = src.path;
+  dst.tokenizer_path = src.tokenizer_path;
+  dst.model_file_format = src.model_file_format;
+  dst.weight_data_type = src.weight_data_type;
+  dst.head_num = src.head_num;
+  dst.num_key_value_heads = src.num_key_value_heads;
+  dst.size_per_head = src.size_per_head;
+  dst.inter_size = src.inter_size;
+  dst.hidden_units = src.hidden_units;
+  dst.num_layer = src.num_layer;
+  dst.num_nextn_predict_layers = src.num_nextn_predict_layers;
+  dst.use_linear_attn = src.use_linear_attn;
+  dst.enable_add_qkv_bias = src.enable_add_qkv_bias;
+  dst.enable_qk_pre_norm_before_rotary_pos = src.enable_qk_pre_norm_before_rotary_pos;
+  dst.use_qk_norm = src.use_qk_norm;
+  dst.cla_share_factor = src.cla_share_factor;
+  dst.num_deepstack_layers = src.num_deepstack_layers;
+  dst.pooling_type = src.pooling_type;
+  dst.normalize_embedding = src.normalize_embedding;
+  dst.vocab_size = src.vocab_size;
+  dst.start_id = src.start_id;
+  dst.end_ids = src.end_ids;
+  dst.pad_id = src.pad_id;
+  dst.max_position_embeddings = src.max_position_embeddings;
+  dst.max_training_seq_len = src.max_training_seq_len;
+  dst.ptp_step_num = src.ptp_step_num;
+  dst.ptp_token_id = src.ptp_token_id;
+  dst.rotary_embedding = src.rotary_embedding;
+  dst.rope_theta = src.rope_theta;
+  dst.rope_scaling_factor_config = src.rope_scaling_factor_config;
+  dst.layernorm_eps = src.layernorm_eps;
+  dst.activation_function = src.activation_function;
+  dst.tie_word_embeddings = src.tie_word_embeddings;
+  dst.exist_tie_embeddings_param = src.exist_tie_embeddings_param;
+  dst.k_scales = src.k_scales;
+  dst.v_scales = src.v_scales;
+  dst.sub_quant_configs = src.sub_quant_configs;
+  dst.swiglu_limit = src.swiglu_limit;
+  dst.num_hash_layers = src.num_hash_layers;
+  dst.is_visual = src.is_visual;
+}
+
+}  // namespace
 
 class ModelInputTest : public testing::Test {
  protected:
@@ -59,17 +115,19 @@ class ModelInputTest : public testing::Test {
     context_->device = std::make_shared<DeviceContext>(1);
 #endif
 
-    // Initialize the model config
-    ModelConfig model_config;
-    env->GetModelConfig(model_config);
+    // Initialize the model config and force MLA by injecting a DeepSeekV3Config
+    // (which binds the mla pointer). The yaml's default model has no MLA.
+    auto parsed_config = env->GetBaseModelConfig();
+    auto mla_config = std::make_shared<DeepSeekV3Config>();
+    CopyBaseModelConfigFields(*mla_config, *parsed_config);
+    mla_config->moe = &mla_config->moe_config;
+    mla_config->mla = &mla_config->mla_config;
+    mla_config->model_arch = ModelArchitecture::ARCH_DEEPSEEK;
+    mla_config->mla_config.kv_lora_rank = 512;
+    env->SetBaseModelConfig(mla_config);
+    model_config_ = env->GetBaseModelConfig();
 
-    // 修改kv_lora_rank为512
-    model_config.mla_config.kv_lora_rank = 512;
-    // Force mla
-    model_config.use_mla = true;
-    env->SetModelConfig(model_config);
-
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config_);
 
     // Initialize the block manager.
     auto block_cache_layout = GetTestModelCacheLayout(env);
@@ -89,7 +147,7 @@ class ModelInputTest : public testing::Test {
       runtime_config.attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
       runtime_config.enable_flexible_caching = true;
     } else if (test_name.find("PrepareInputLengthTest") != std::string::npos) {
-      model_config.use_dsa = true;
+      mla_config->dsa = &mla_config->dsa_config;
       runtime_config.attn_backend_config.kv_cache_dtype = TYPE_FP8_DS_MLA;
     }
     if (test_name.find("PrepareBatchSharedTest") != std::string::npos) {
@@ -98,12 +156,12 @@ class ModelInputTest : public testing::Test {
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
     // Initialize the model input object.
-    model_input = std::make_unique<ModelInput>(model_config, runtime_config, rank, context_, block_cache_layout);
+    model_input = std::make_unique<ModelInput>(runtime_config, rank, context_, block_cache_layout);
 
     // When the model uses MLA / DSA, inject the DeepSeekV3-specific creator so that the
     // corresponding shared attention tensors (tile_scheduler_metadatas, num_splits, etc.)
     // are properly allocated for the tests.
-    if (model_config.use_mla || model_config.use_dsa) {
+    if (model_config_->mla != nullptr || model_config_->dsa != nullptr) {
       model_input->ReplaceAttentionMetaCreator(
           std::make_unique<DeepSeekV3AttentionMetaCreator>(model_input->GetCreatorConfig()));
     }
@@ -115,7 +173,7 @@ class ModelInputTest : public testing::Test {
   void TearDown() override {}
 
   AttentionBuilderConfig MakeAttentionBuilderConfig() {
-    return {model_input->model_config_,
+    return {*model_config_,
             model_input->runtime_config_,
             model_input->enable_blocked_multi_token_forwarding_kv_,
             model_input->use_flashinfer_for_decode_,
@@ -133,6 +191,7 @@ class ModelInputTest : public testing::Test {
 
  protected:
   std::shared_ptr<Context> context_;
+  std::shared_ptr<BaseModelConfig> model_config_;
   std::unique_ptr<ModelInput> model_input;
 };
 
@@ -219,7 +278,7 @@ TEST_F(ModelInputTest, PrepareInputRefitTest) {
 }
 
 TEST_F(ModelInputTest, PrepareCutoffLayerTest) {
-  model_input->model_config_.type = "minicpm";
+  model_config_->type = "minicpm";
 
   // Test case 1: When all request_target are nullptr, cutoff_layer should remain unchanged
   int original_cutoff_layer = model_input->cutoff_layer;
@@ -237,7 +296,7 @@ TEST_F(ModelInputTest, PrepareCutoffLayerTest) {
   ForwardRequest req_empty;
   req_empty.request_target = std::make_shared<const decltype(targets_empty)>(*req_targets_empty.get());
   std::vector<ForwardRequest> forward_reqs_empty = {req_empty};
-  model_input->model_config_.num_layer = 42;
+  model_config_->num_layer = 42;
   model_input->PrepareCutoffLayer(forward_reqs_empty);
   EXPECT_EQ(model_input->cutoff_layer, 42);
 
@@ -301,7 +360,7 @@ TEST_F(ModelInputTest, PrepareFlashRotaryMlaFlexibleCacheTest) {
   EXPECT_TRUE(runtime_config.enable_prefix_caching);
   EXPECT_TRUE(runtime_config.enable_flexible_caching);
 
-  EXPECT_TRUE(model_input->model_config_.use_mla);
+  EXPECT_TRUE(model_config_->mla != nullptr);
   EXPECT_TRUE(model_input->enable_blocked_multi_token_forwarding_kv_);
   model_input->dp_total_prefix_len = total_prefix_len;
 
@@ -329,7 +388,7 @@ TEST_F(ModelInputTest, PrepareFlashRotaryMlaFlexibleCacheTest) {
   }
 
   // 确保 dp_dst_flexible_rotary_embedding_pos 有正确分配的内存 (仅当 use_mla 为 true 时需要)
-  if (model_input->model_config_.use_mla &&
+  if (model_config_->mla != nullptr &&
       test_shared.dp_dst_flexible_rotary_embedding_pos.GetPtr<void>(false) == nullptr && total_tokens > 0) {
     test_shared.dp_dst_flexible_rotary_embedding_pos.ReallocateMemory(MemoryLocation::LOCATION_DEVICE, TYPE_INT64,
                                                                       {total_tokens});
@@ -405,7 +464,6 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   page_meta.input_length = standard_shared.input_length;
   mla_shared.num_splits.shape = {0};
 
-  model_input->model_config_.use_mla = true;
   auto builder_config = MakeAttentionBuilderConfig();
 
   // 测试用例1: 当 dp_reqs 为空时，PrepareFlashMla 应该直接返回（空指针保护）
@@ -416,7 +474,7 @@ TEST_F(ModelInputTest, PrepareFlashMlaTest) {
   EXPECT_EQ(mla_shared.num_splits.shape[0], 0u);
 
   // 测试用例2: 当所有条件满足时，PrepareFlashMla 应该填充 mla_meta
-  model_input->model_config_.head_num = 16;
+  model_config_->head_num = 16;
   model_input->runtime_config_.parallel_basic_config.tensor_parallel_size = 1;
   page_meta.dp_reqs.resize(4);
 
@@ -459,7 +517,6 @@ TEST_F(ModelInputTest, PrepareNextNGatherIdxTest) {
   }
 
   model_input->runtime_config_.mtp_step_num = 1;
-  model_input->model_config_.dspark_config.dspark_block_size = 0;
 
   // Use MtpGatherIndexBuilder to exercise the current gather index pipeline.
   // The builder is the replacement for the old PrepareNextNGatherIdx logic:
@@ -501,8 +558,8 @@ TEST_F(ModelInputTest, PrepareNextNGatherIdxTest) {
 
 TEST_F(ModelInputTest, PrepareMRopePosTest) {
   // Set the model type to qwen2_vl to enable MRoPE tensor creation
-  model_input->model_config_.type = "qwen2_vl";
-  model_input->model_config_.rope_scaling_factor_config.mrope_section = std::vector<int>{16, 24, 24};
+  model_config_->type = "qwen2_vl";
+  model_config_->rope_scaling_factor_config.mrope_section = std::vector<int>{16, 24, 24};
   model_input->CreateVLTensors();
 
   auto VerifyPrepareMRopePos = [&](const std::vector<ForwardRequest>& forward_reqs,
@@ -635,7 +692,7 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
 
 TEST_F(ModelInputTest, PrepareXDRopePosTest) {
   // Set the model type to arc_hunyuan_video to enable XDRoPE tensor creation
-  model_input->model_config_.type = "arc_hunyuan_video";
+  model_config_->type = "arc_hunyuan_video";
   model_input->CreateVLTensors();
 
   auto VerifyPrepareXDRopePos = [&](const std::vector<ForwardRequest>& forward_reqs,
@@ -774,11 +831,11 @@ TEST_F(ModelInputTest, PrepareDeepstackTest) {
   // Configure model as qwen3_vl with DeepStack.
   constexpr int kNumDeepstackLayers = 2;
   constexpr int kHiddenSize = 16;
-  model_input->model_config_.type = "qwen3_vl";
-  model_input->model_config_.is_visual = true;
-  model_input->model_config_.num_deepstack_layers = kNumDeepstackLayers;
-  model_input->model_config_.hidden_units = kHiddenSize;
-  model_input->model_config_.weight_data_type = TYPE_FP32;
+  model_config_->type = "qwen3_vl";
+  model_config_->is_visual = true;
+  model_config_->num_deepstack_layers = kNumDeepstackLayers;
+  model_config_->hidden_units = kHiddenSize;
+  model_config_->weight_data_type = TYPE_FP32;
   model_input->CreateVLTensors();
 
   // Verify pre-allocation in CreateVLTensors.
@@ -1123,10 +1180,9 @@ class ATBKVCacheTest : public testing::Test {
     context->global->InitDistributedConfig();
     context->device = std::make_shared<DeviceContext>(1);
 
-    ModelConfig model_config;
-    env->GetModelConfig(model_config);
+    auto model_config = env->GetBaseModelConfig();
 
-    InitPipelineConfigForTest(env, model_config);
+    InitPipelineConfigForTest(env, *model_config);
     auto block_cache_layout = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout);
     BlockManagerConfig block_manager_config;
@@ -1144,7 +1200,7 @@ class ATBKVCacheTest : public testing::Test {
     runtime_config.parallel_basic_config.tensor_parallel_size = 1;
     env->schedule_config_parser_.runtime_config_ = runtime_config;
 
-    model_input = std::make_unique<ModelInput>(model_config, runtime_config, rank, context, block_cache_layout);
+    model_input = std::make_unique<ModelInput>(runtime_config, rank, context, block_cache_layout);
   }
 
   void TearDown() override {
@@ -1160,6 +1216,12 @@ class ATBKVCacheTest : public testing::Test {
     }
   }
 
+  // Kimi-K2.6 config is parsed as DeepSeekV3Config; ModelInput reads the mla pointer from the
+  // Environment-held BaseModelConfig, so tests switch MHA/MLA by mutating that pointer in place.
+  std::shared_ptr<DeepSeekV3Config> GetKimiConfig() {
+    return std::static_pointer_cast<DeepSeekV3Config>(Singleton<Environment>::GetInstance()->GetBaseModelConfig());
+  }
+
  protected:
   std::unique_ptr<ModelInput> model_input;
   std::string temp_yaml_path_;
@@ -1169,7 +1231,7 @@ class ATBKVCacheTest : public testing::Test {
 // Test PrepareATBKVCache for MHA model (use_mla = false) in single-token (decode) mode
 // Uses Kimi-K2.6 config but overrides use_mla to false to simulate MHA
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
-  model_input->model_config_.use_mla = false;
+  GetKimiConfig()->mla = nullptr;
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1259,9 +1321,9 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
 // Test PrepareATBKVCache for MLA model (use_mla = true, native Kimi-K2.6 config) in single-token (decode) mode
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
   // Kimi-K2.6 is DeepSeek-V3 architecture with MLA, verify config loaded correctly
-  ASSERT_TRUE(model_input->model_config_.use_mla);
-  EXPECT_EQ(model_input->model_config_.head_num, 64);  // num_attention_heads from config.json
-  EXPECT_EQ(model_input->model_config_.mla_config.kv_lora_rank, 512);
+  ASSERT_NE(GetKimiConfig()->mla, nullptr);
+  EXPECT_EQ(GetKimiConfig()->head_num, 64);  // num_attention_heads from config.json
+  EXPECT_EQ(GetKimiConfig()->mla_config.kv_lora_rank, 512);
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1343,7 +1405,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
 
 // Test PrepareATBKVCache for MHA model in multi-token (prefill) mode
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
-  model_input->model_config_.use_mla = false;
+  GetKimiConfig()->mla = nullptr;
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1420,7 +1482,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
 
 // Test PrepareATBKVCache for MLA model (native Kimi-K2.6) in multi-token (prefill) mode
 TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLAPrefillTest) {
-  ASSERT_TRUE(model_input->model_config_.use_mla);
+  ASSERT_NE(GetKimiConfig()->mla, nullptr);
 
   const int layer_num = model_input->layer_num_on_node_;
   const int block_token_num = model_input->runtime_config_.attn_backend_config.block_token_num;
@@ -1535,20 +1597,22 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
 
   std::vector<ForwardRequest> forward_reqs = {forward_req};
 
+  auto config = GetKimiConfig();
+
   // Test MHA: kv_multiplier = 2
-  model_input->model_config_.use_mla = false;
+  config->mla = nullptr;
   model_input->k_cache_blocks_base.shape[0] = 0;  // force re-computation
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
 
   size_t expected_total_blocks_mha = device_block_num * 2 * layer_num;
   EXPECT_EQ(model_input->k_cache_blocks_base.shape[0], expected_total_blocks_mha);
   EXPECT_EQ(model_input->k_cache_blocks_base.shape[1], static_cast<size_t>(block_token_num));
-  EXPECT_EQ(model_input->k_cache_blocks_base.shape[2], static_cast<size_t>(model_input->model_config_.head_num));
-  EXPECT_EQ(model_input->k_cache_blocks_base.shape[3], static_cast<size_t>(model_input->model_config_.size_per_head));
+  EXPECT_EQ(model_input->k_cache_blocks_base.shape[2], static_cast<size_t>(config->head_num));
+  EXPECT_EQ(model_input->k_cache_blocks_base.shape[3], static_cast<size_t>(config->size_per_head));
   EXPECT_EQ(model_input->v_cache_blocks_base.shape[0], expected_total_blocks_mha);
 
   // Test MLA: kv_multiplier = 1
-  model_input->model_config_.use_mla = true;
+  config->mla = &config->mla_config;
   model_input->k_cache_blocks_base.shape[0] = 0;  // force re-computation
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
 

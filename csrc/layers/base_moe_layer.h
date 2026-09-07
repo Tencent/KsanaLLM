@@ -5,9 +5,11 @@
 
 #include "distributed/expert_parallel/expert_parallel_manager.h"
 #include "layers/base_layer.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
+
+// The moe experts norm mode.
+enum class MoeScaleNormMode { NO_NORM = 0, RE_NORM = 1 };
 
 struct MoeLayerParameters : public BaseLayerParameters {
   // Normalization mode for expert routing weights after top-k selection:

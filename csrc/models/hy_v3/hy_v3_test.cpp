@@ -98,7 +98,12 @@ TEST_F(HyV3ConfigParserTest, ParsesArchitectureFields) {
   EXPECT_EQ(config->inter_size, 13312u);
   EXPECT_EQ(config->vocab_size, 120832u);
   EXPECT_EQ(config->num_layer, 80u);
-  EXPECT_TRUE(config->use_qk_norm);
+  // hy_v3 applies pre-RoPE QK-Norm (enable_qk_pre_norm_before_rotary_pos), not post-RoPE
+  // (use_qk_norm). The legacy HyV3Config::use_qk_norm shadowed BaseModelConfig::use_qk_norm
+  // and reflected config.json's qk_norm; after the shadowing was removed, use_qk_norm now
+  // means post-RoPE QK-Norm and stays false.
+  EXPECT_FALSE(config->use_qk_norm);
+  EXPECT_TRUE(config->enable_qk_pre_norm_before_rotary_pos);
   EXPECT_FALSE(config->enable_add_qkv_bias);  // hy_v3 has no QKV bias
 
   // rope_theta must be read from the nested rope_parameters object.
@@ -115,7 +120,7 @@ TEST_F(HyV3ConfigParserTest, ParsesMoeGatingFields) {
   auto config = std::dynamic_pointer_cast<HyV3Config>(base_config);
   ASSERT_NE(config, nullptr);
 
-  EXPECT_TRUE(config->is_moe);
+  EXPECT_NE(config->moe, nullptr);
   EXPECT_EQ(config->moe_config.num_experts, 192u);
   EXPECT_EQ(config->moe_config.experts_topk, 8u);
   EXPECT_EQ(config->moe_config.moe_inter_size, 1536u);
@@ -126,7 +131,7 @@ TEST_F(HyV3ConfigParserTest, ParsesMoeGatingFields) {
   EXPECT_TRUE(config->moe_config.norm_topk_prob);
   EXPECT_TRUE(config->moe_config.use_e_score_correction_bias);
   EXPECT_FLOAT_EQ(config->moe_config.routed_scaling_factor, 2.826f);
-  // Must match PrepareHyV3Attributes: (fast, sigmoid) is the only pairing Fp8MoeLayer wires.
+  // (fast, sigmoid) is the only pairing Fp8MoeLayer wires.
   EXPECT_EQ(config->moe_config.topk_method, "fast");
 
   // Single merged shared expert.
@@ -169,7 +174,7 @@ TEST_F(HyV3ConfigParserTest, BF16NotQuantized) {
   ASSERT_TRUE(parser_.ParseModelConfig(config_json, parallel_config_, "/tmp/hy3", base_config).OK());
   auto config = std::dynamic_pointer_cast<HyV3Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_FALSE(config->is_quant);
+  EXPECT_EQ(config->quant, nullptr);
 }
 
 // FP8-E4M3 static per-tensor: quantization_config with quant_method="fp8".
@@ -185,7 +190,7 @@ TEST_F(HyV3ConfigParserTest, ParsesFp8StaticQuantConfig) {
   ASSERT_TRUE(parser_.ParseModelConfig(config_json, parallel_config_, "/tmp/hy3-fp8", base_config).OK());
   auto config = std::dynamic_pointer_cast<HyV3Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_TRUE(config->is_quant);
+  EXPECT_NE(config->quant, nullptr);
   EXPECT_EQ(config->quant_config.method, QUANT_FP8_E4M3);
   EXPECT_TRUE(config->quant_config.is_checkpoint_fp8_serialized);
   EXPECT_TRUE(config->quant_config.is_activation_scheme_static);
@@ -249,7 +254,7 @@ TEST_F(HyV3ConfigParserTest, ParsesMinimalConfigWithDefaults) {
   EXPECT_EQ(config->moe_config.experts_topk, 8u);
   EXPECT_FLOAT_EQ(config->rope_theta, 11158840.0f);
   EXPECT_EQ(config->weight_data_type, DataType::TYPE_BF16);
-  EXPECT_FALSE(config->is_quant);
+  EXPECT_EQ(config->quant, nullptr);
 }
 
 // softmax routing (moe_router_use_sigmoid=false).
@@ -328,7 +333,7 @@ TEST_F(HyV3ConfigParserTest, ParsesFp8BlockwiseConfig) {
   ASSERT_TRUE(parser_.ParseModelConfig(config_json, parallel_config_, "/tmp/hy3-blk", base_config).OK());
   auto config = std::dynamic_pointer_cast<HyV3Config>(base_config);
   ASSERT_NE(config, nullptr);
-  EXPECT_TRUE(config->is_quant);
+  EXPECT_NE(config->quant, nullptr);
   EXPECT_EQ(config->quant_config.method, QUANT_BLOCK_FP8_E4M3);
   EXPECT_TRUE(config->quant_config.is_fp8_blockwise);
 }
@@ -385,8 +390,7 @@ TEST_F(HyV3MtpDraftModelTest, ForwardMhcNormLmHeadNoopWhenNullPtrs) {
 TEST(HyV3ModelTest, GetModelRunConfigDescribesRopePreNorm) {
   HyV3 hy_v3;
   ModelRunConfig model_run_config;
-  ModelConfig model_config;
-  ASSERT_TRUE(hy_v3.GetModelRunConfig(model_run_config, model_config).OK());
+  ASSERT_TRUE(hy_v3.GetModelRunConfig(model_run_config).OK());
   EXPECT_EQ(model_run_config.position_encoding, PositionEncoding::ROPE);
   EXPECT_EQ(model_run_config.layernorm_position, LayerNormPosition::PRE_NORM);
 }
@@ -489,7 +493,7 @@ class HyV3WeightLoaderTest : public testing::Test {
     config->vocab_size = kVocabSize;
     config->num_layer = kNumLayer;
     config->num_nextn_predict_layers = 1;
-    config->is_moe = true;
+    config->moe = &config->moe_config;
     config->has_shared_experts = true;
     config->use_qk_norm = true;
     config->enable_add_qkv_bias = false;
@@ -606,8 +610,12 @@ TEST_F(HyV3WeightLoaderTest, FactoryCreatesHyV3WeightLoader) {
 TEST_F(HyV3WeightLoaderTest, FilterWeightNamesDropsSharedHead) {
   HyV3WeightLoader weight_loader(config_, env_, context_);
   std::vector<std::string> weight_names = {
-      "model.layers.0.self_attn.q_proj.weight", "model.layers.1.mlp.gate.weight", "shared_head.head.weight",
-      "shared_head.norm.weight",                "model.embed_tokens.weight",      "lm_head.weight",
+      "model.layers.0.self_attn.q_proj.weight",
+      "model.layers.1.mlp.gate.weight",
+      "shared_head.head.weight",
+      "shared_head.norm.weight",
+      "model.embed_tokens.weight",
+      "lm_head.weight",
   };
   ASSERT_TRUE(weight_loader.FilterWeightNames(weight_names).OK());
 
@@ -672,8 +680,10 @@ TEST_F(HyV3WeightLoaderTest, FilterWeightNamesDropsLayersOutsidePipelineRange) {
   HyV3WeightLoader weight_loader(config, env_, context_);
 
   std::vector<std::string> weight_names = {
-      "model.layers.0.self_attn.q_proj.weight", "model.layers.1.self_attn.q_proj.weight",
-      "model.layers.2.self_attn.q_proj.weight", "model.layers.3.self_attn.q_proj.weight",
+      "model.layers.0.self_attn.q_proj.weight",
+      "model.layers.1.self_attn.q_proj.weight",
+      "model.layers.2.self_attn.q_proj.weight",
+      "model.layers.3.self_attn.q_proj.weight",
       "model.norm.weight",
   };
   ASSERT_TRUE(weight_loader.FilterWeightNames(weight_names).OK());
@@ -700,7 +710,7 @@ TEST_F(HyV3WeightLoaderTest, PreProcessRegistersFp8MethodsForQuantizedCheckpoint
 
   {
     auto config = MakeConfig();
-    config->is_quant = true;
+    config->quant = &config->quant_config;
     config->quant_config.method = QUANT_FP8_E4M3;
     config->quant_config.is_checkpoint_fp8_serialized = true;
     config->quant_config.is_activation_scheme_static = true;
@@ -710,7 +720,7 @@ TEST_F(HyV3WeightLoaderTest, PreProcessRegistersFp8MethodsForQuantizedCheckpoint
 
   {
     auto config = MakeConfig();
-    config->is_quant = true;
+    config->quant = &config->quant_config;
     config->quant_config.method = QUANT_BLOCK_FP8_E4M3;
     config->quant_config.is_fp8_blockwise = true;
     config->quant_config.weight_block_size = {128, 128};
@@ -882,9 +892,9 @@ TEST_F(HyV3WeightLoaderTest, PostProcessModelWeightsSkipsMtpWhenDisabled) {
 
 class HyV3FakeWeight : public BaseWeight {
  public:
-  HyV3FakeWeight(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
+  HyV3FakeWeight(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config, int rank,
                  std::shared_ptr<Context> context)
-      : BaseWeight(model_config, runtime_config, rank, context) {}
+      : BaseWeight(runtime_config, rank, context), base_cfg_(&model_config) {}
   ~HyV3FakeWeight() override = default;
 
   Tensor GetModelWeights(const std::string& weight_name) override {
@@ -898,18 +908,18 @@ class HyV3FakeWeight : public BaseWeight {
   // Register every weight the hy_v3 layers ask for, with the post-load shapes
   // HyV3WeightLoader produces (see PostProcessModelWeights).
   void AddHyV3Weights() {
-    const size_t hidden_units = model_config_.hidden_units;
-    const size_t q_size = model_config_.head_num * model_config_.size_per_head;
-    const size_t kv_size = model_config_.num_key_value_heads * model_config_.size_per_head;
-    const size_t head_dim = model_config_.size_per_head;
-    const size_t inter_size = model_config_.inter_size;
-    const size_t moe_inter_size = model_config_.moe_config.moe_inter_size;
-    const size_t shared_inter_size = model_config_.moe_config.shared_expert_inter_size;
-    const size_t num_experts = model_config_.moe_config.num_experts;
-    const size_t vocab_size = model_config_.vocab_size;
-    const int first_k_dense_replace = static_cast<int>(model_config_.moe_config.first_k_dense_replace);
-    const int num_layer = static_cast<int>(model_config_.num_layer);
-    const int num_nextn = static_cast<int>(model_config_.num_nextn_predict_layers);
+    const size_t hidden_units = base_cfg_->hidden_units;
+    const size_t q_size = base_cfg_->head_num * base_cfg_->size_per_head;
+    const size_t kv_size = base_cfg_->num_key_value_heads * base_cfg_->size_per_head;
+    const size_t head_dim = base_cfg_->size_per_head;
+    const size_t inter_size = base_cfg_->inter_size;
+    const size_t moe_inter_size = base_cfg_->moe->moe_inter_size;
+    const size_t shared_inter_size = base_cfg_->moe->shared_expert_inter_size;
+    const size_t num_experts = base_cfg_->moe->num_experts;
+    const size_t vocab_size = base_cfg_->vocab_size;
+    const int first_k_dense_replace = static_cast<int>(base_cfg_->moe->first_k_dense_replace);
+    const int num_layer = static_cast<int>(base_cfg_->num_layer);
+    const int num_nextn = static_cast<int>(base_cfg_->num_nextn_predict_layers);
 
     Add("model.embed_tokens.weight", {vocab_size, hidden_units});
     Add("model.norm.weight", {hidden_units});
@@ -949,7 +959,7 @@ class HyV3FakeWeight : public BaseWeight {
   }
 
  private:
-  using BaseWeight::model_config_;
+  const BaseModelConfig* base_cfg_ = nullptr;
   using BaseWeight::weights_map_;
 
   void Add(const std::string& weight_name, const std::vector<size_t>& shape, DataType dtype = DataType::TYPE_BF16) {
@@ -985,12 +995,12 @@ class HyV3ModelCreationTest : public testing::Test {
         std::filesystem::path(__FILE__).parent_path() / "../../../examples/ksana_llm_deepseekv2.yaml";
     env_->ParseConfig(std::filesystem::absolute(yaml_path).string(), model_dir_);
     env_->UpdateModelConfig();
-    env_->GetModelConfig(model_config_);
+    model_config_ = std::dynamic_pointer_cast<HyV3Config>(env_->GetBaseModelConfig());
 
     // model_instance.cpp flips these for hy_v3 (pre-RoPE QK-Norm instead of post-RoPE).
-    model_config_.enable_qk_pre_norm_before_rotary_pos = true;
-    model_config_.use_qk_norm = false;
-    env_->SetModelConfig(model_config_);
+    model_config_->enable_qk_pre_norm_before_rotary_pos = true;
+    model_config_->use_qk_norm = false;
+    env_->SetBaseModelConfig(model_config_);
 
     // Run one MTP step so the nextn layers are built. UpdateModelConfig copies
     // mtp_step_num into the runtime config.
@@ -1003,9 +1013,9 @@ class HyV3ModelCreationTest : public testing::Test {
     env_->SetBatchSchedulerConfig(batch_scheduler_config);
 
     env_->UpdateModelConfig();
-    env_->GetModelConfig(model_config_);
+    model_config_ = std::dynamic_pointer_cast<HyV3Config>(env_->GetBaseModelConfig());
 
-    InitPipelineConfigForTest(env_, model_config_, /* enable_mtp */ true);
+    InitPipelineConfigForTest(env_, *model_config_, /* enable_mtp */ true);
 
     block_cache_layout_ = GetTestModelCacheLayout(env_);
     env_->InitializeBlockManagerConfig(block_cache_layout_);
@@ -1063,7 +1073,7 @@ class HyV3ModelCreationTest : public testing::Test {
   std::string model_dir_;
   std::shared_ptr<Environment> env_{nullptr};
   std::shared_ptr<Context> context_{nullptr};
-  ModelConfig model_config_;
+  std::shared_ptr<HyV3Config> model_config_;
   RuntimeConfig runtime_config_;
   PipelineConfig pipeline_config_;
   std::shared_ptr<BaseModelCacheLayout> block_cache_layout_{nullptr};
@@ -1071,12 +1081,12 @@ class HyV3ModelCreationTest : public testing::Test {
 
 // The config.json must land as an hy_v3 MoE model config with an MTP head.
 TEST_F(HyV3ModelCreationTest, ModelConfigIsHyV3Moe) {
-  EXPECT_EQ(model_config_.type, "hy_v3");
-  EXPECT_TRUE(model_config_.is_moe);
-  EXPECT_EQ(model_config_.num_layer, 2u);
-  EXPECT_EQ(model_config_.moe_config.num_experts, 4u);
-  EXPECT_EQ(model_config_.moe_config.first_k_dense_replace, 1u);
-  EXPECT_EQ(model_config_.num_nextn_predict_layers, 1u);
+  EXPECT_EQ(model_config_->type, "hy_v3");
+  EXPECT_NE(model_config_->moe, nullptr);
+  EXPECT_EQ(model_config_->num_layer, 2u);
+  EXPECT_EQ(model_config_->moe_config.num_experts, 4u);
+  EXPECT_EQ(model_config_->moe_config.first_k_dense_replace, 1u);
+  EXPECT_EQ(model_config_->num_nextn_predict_layers, 1u);
   // The dense prefix layer and the MoE layer are both on this (single) node.
   EXPECT_EQ(pipeline_config_.lower_layer_idx, 0);
   EXPECT_EQ(pipeline_config_.upper_layer_idx, 1);
@@ -1091,13 +1101,12 @@ TEST_F(HyV3ModelCreationTest, ModelConfigIsHyV3Moe) {
 // layers), HyV3Model::CreateLayers (MTP layers, per-MTP final_layernorm and the
 // HyV3MtpDraftModel) without touching a checkpoint.
 TEST_F(HyV3ModelCreationTest, CreatesDecoderMoeAndMtpLayers) {
-  auto fake_weight = std::make_shared<HyV3FakeWeight>(model_config_, runtime_config_, 0, context_);
+  auto fake_weight = std::make_shared<HyV3FakeWeight>(*model_config_, runtime_config_, 0, context_);
   fake_weight->AddHyV3Weights();
 
   SetDevice(0);
   std::shared_ptr<BaseWeight> base_weight = fake_weight;
-  auto model = std::make_shared<HyV3Model>(model_config_, runtime_config_, /* rank */ 0, context_, base_weight,
-                                           block_cache_layout_);
+  auto model = std::make_shared<HyV3Model>(runtime_config_, /* rank */ 0, context_, base_weight, block_cache_layout_);
   ASSERT_NE(model, nullptr);
   // The forwarding context is fully wired up (buffers + attention meta creator).
   ASSERT_NE(model->GetForwardingContext(), nullptr);

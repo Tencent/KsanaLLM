@@ -5,7 +5,6 @@
 
 #include <vector>
 
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 #include "models/base/attention_meta/attention_meta.h"
 
@@ -19,8 +18,8 @@ struct DSASharedAttentionMeta {
   Tensor expanded_block_table;
 
   // Allocates DSA tensors based on model/runtime config. No-op when use_dsa is false.
-  void Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config, int layer_num_on_node,
-            size_t max_table_block_num, size_t max_token_num, size_t decode_token_num_threshold);
+  void Init(const RuntimeConfig& runtime_config, int layer_num_on_node, size_t max_table_block_num,
+            size_t max_token_num, size_t decode_token_num_threshold);
 };
 
 }  // namespace ksana_llm

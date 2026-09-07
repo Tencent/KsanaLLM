@@ -89,7 +89,7 @@ class InternlmxComposer2 : public ModelInterface {
  public:
   InternlmxComposer2() {}
   ~InternlmxComposer2() = default;
-  Status GetModelRunConfig(ModelRunConfig& model_run_config, const ModelConfig& model_config) override;
+  Status GetModelRunConfig(ModelRunConfig& model_run_config) override;
   Status CreateLayers(LayerCreationContext& creation_context, ModelCreationConfig& model_creation_config) override;
   Status Forward(std::vector<Tensor>& residual_buffer, ForwardingContext& forwarding_context) override;
 
@@ -101,8 +101,8 @@ class InternlmxComposer2 : public ModelInterface {
 
 class InternlmxComposer2Model : public CommonModel {
  public:
-  InternlmxComposer2Model(const ModelConfig& model_config, const RuntimeConfig& runtime_config, const int rank,
-                          std::shared_ptr<Context> context, std::shared_ptr<BaseWeight> base_weight,
+  InternlmxComposer2Model(const RuntimeConfig& runtime_config, const int rank, std::shared_ptr<Context> context,
+                          std::shared_ptr<BaseWeight> base_weight,
                           std::shared_ptr<BaseModelCacheLayout> block_cache_layout);
   ~InternlmxComposer2Model() {}
 
@@ -114,9 +114,6 @@ class InternlmxComposer2Model : public CommonModel {
 
  protected:
   using CommonModel::GetHiddenUnitBufferTensors;
-
- private:
-  ModelConfig model_config_;
 
  private:
   InternlmxComposer2 internlmx_composer2_;

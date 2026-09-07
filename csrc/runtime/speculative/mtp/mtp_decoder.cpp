@@ -88,7 +88,7 @@ Status MtpDecoder::ExecuteForward(std::vector<std::shared_ptr<ExecutorInferReque
     // Get resources for MTP steps:
     // - CommonModel operations via ModelDelegate (injected at construction)
     // - model weights via ModelExecutor (for embedding/lm_head weights)
-    auto base_weight = model_executor->GetModelWeight()->GetWeight();
+    auto base_weight = model_executor->GetModelWeight();
     auto* fwd_ctx = model_delegate_->GetForwardingContext();
     model_delegate_->SetHiddenUnitBufferTensors(hidden_unit);
 

@@ -32,7 +32,7 @@ size_t MarlinMoeLayer::GetWorkspaceSizeT() {
   return max_ws_bytes_;
 }
 
-Status MarlinMoeLayer::Preprocess(const ModelConfig& model_config_, const RuntimeConfig& runtime_config) {
+Status MarlinMoeLayer::Preprocess(const LayerCreateInfo& layer_info, const RuntimeConfig& runtime_config) {
   return Status();
 }
 

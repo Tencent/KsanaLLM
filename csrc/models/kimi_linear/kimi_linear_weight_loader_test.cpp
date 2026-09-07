@@ -62,80 +62,6 @@ TEST(KimiLinearConfigTest, IsKdaLayer_AllKdaLayers) {
   EXPECT_FALSE(config.IsKdaLayer(5));
 }
 
-namespace {
-
-nlohmann::json MakeKimiLinearSchedulerJson() {
-  return {{"hidden_size", 32},
-          {"num_hidden_layers", 6},
-          {"num_attention_heads", 4},
-          {"num_key_value_heads", 4},
-          {"intermediate_size", 64},
-          {"vocab_size", 128},
-          {"rms_norm_eps", 1e-6},
-          {"hidden_act", "silu"},
-          {"first_k_dense_replace", 1},
-          {"moe_layer_freq", 1},
-          {"kv_lora_rank", 8},
-          {"qk_nope_head_dim", 16},
-          {"qk_rope_head_dim", 8},
-          {"v_head_dim", 16},
-          {"num_experts", 8},
-          {"num_experts_per_token", 2},
-          {"num_expert_group", 1},
-          {"topk_group", 1},
-          {"num_shared_experts", 1},
-          {"moe_intermediate_size", 16},
-          {"routed_scaling_factor", 1.0},
-          {"linear_attn_config",
-           {{"num_heads", 4},
-            {"head_dim", 16},
-            {"short_conv_kernel_size", 4},
-            {"kda_layers", {1, 3, 5}},
-            {"full_attn_layers", {2, 4, 6}}}}};
-}
-
-}  // namespace
-
-TEST(KimiLinearConfigTest, PrepareKimiLinearAttributes_FullConfig) {
-  nlohmann::json config_json = MakeKimiLinearSchedulerJson();
-  ModelConfig model_config;
-  PrepareKimiLinearAttributes(config_json, model_config);
-
-  EXPECT_EQ(model_config.type, "kimi_linear");
-  EXPECT_EQ(model_config.hidden_units, 32u);
-  EXPECT_EQ(model_config.num_layer, 6u);
-  EXPECT_EQ(model_config.vocab_size, 128u);
-  EXPECT_FLOAT_EQ(model_config.layernorm_eps, 1e-6f);
-  EXPECT_EQ(model_config.activation_function, "silu");
-  EXPECT_TRUE(model_config.use_mla);
-  EXPECT_TRUE(model_config.use_linear_attn);
-  EXPECT_EQ(model_config.mla_config.kv_lora_rank, 8u);
-  EXPECT_EQ(model_config.size_per_head, 24u);
-  EXPECT_EQ(model_config.rotary_embedding, 8u);
-  EXPECT_TRUE(model_config.is_moe);
-  EXPECT_EQ(model_config.moe_config.moe_layers, (std::vector<size_t>{1, 2, 3, 4, 5}));
-  EXPECT_EQ(model_config.kimi_linear_config.head_dim, 16u);
-  EXPECT_EQ(model_config.kimi_linear_config.short_conv_kernel_size, 4u);
-  EXPECT_FALSE(model_config.kimi_linear_config.use_full_rank_gate);
-  EXPECT_EQ(model_config.model_attributes.at("layer_types"), "LFLFLF");
-}
-
-TEST(KimiLinearConfigTest, PrepareKimiLinearAttributes_OptionalKeysUseLinearDefaults) {
-  nlohmann::json config_json = MakeKimiLinearSchedulerJson();
-  config_json.erase("hidden_act");
-  config_json.erase("moe_layer_freq");
-  config_json["linear_attn_config"].erase("use_full_rank_gate");
-  config_json["linear_attn_config"]["kda_layers"] = nlohmann::json::array();
-  config_json["linear_attn_config"]["full_attn_layers"] = {1, 2, 3, 4, 5, 6};
-
-  ModelConfig model_config;
-  PrepareKimiLinearAttributes(config_json, model_config);
-  EXPECT_EQ(model_config.activation_function, "silu");
-  EXPECT_FALSE(model_config.kimi_linear_config.use_full_rank_gate);
-  EXPECT_FALSE(model_config.use_linear_attn);
-  EXPECT_TRUE(model_config.use_mla);
-}
-
 TEST(KimiLinearWeightNameTest, KdaWeightNames_Routing) {
   const std::string layer_prefix = "model.layers.0.self_attn.";
   EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "q_proj.weight",
@@ -145,14 +71,14 @@ TEST(KimiLinearWeightNameTest, KdaWeightNames_Routing) {
   EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "v_proj.weight",
                                      {".q_proj.weight", ".k_proj.weight", ".v_proj.weight"}, false));
   EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "b_proj.weight", {".b_proj.weight"}, false));
-  EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "f_a_proj.weight",
-                                     {".f_a_proj.weight", ".g_a_proj.weight"}, false));
-  EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "g_a_proj.weight",
-                                     {".f_a_proj.weight", ".g_a_proj.weight"}, false));
-  EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "f_b_proj.weight",
-                                     {".f_b_proj.weight", ".g_b_proj.weight"}, false));
-  EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "g_b_proj.weight",
-                                     {".f_b_proj.weight", ".g_b_proj.weight"}, false));
+  EXPECT_TRUE(
+      CheckWeightNameMatched(layer_prefix + "f_a_proj.weight", {".f_a_proj.weight", ".g_a_proj.weight"}, false));
+  EXPECT_TRUE(
+      CheckWeightNameMatched(layer_prefix + "g_a_proj.weight", {".f_a_proj.weight", ".g_a_proj.weight"}, false));
+  EXPECT_TRUE(
+      CheckWeightNameMatched(layer_prefix + "f_b_proj.weight", {".f_b_proj.weight", ".g_b_proj.weight"}, false));
+  EXPECT_TRUE(
+      CheckWeightNameMatched(layer_prefix + "g_b_proj.weight", {".f_b_proj.weight", ".g_b_proj.weight"}, false));
   EXPECT_TRUE(CheckWeightNameMatched(layer_prefix + "q_conv1d.weight",
                                      {".q_conv1d.weight", ".k_conv1d.weight", ".v_conv1d.weight"}, false));
   EXPECT_NE((layer_prefix + "A_log").find(".A_log"), std::string::npos);
@@ -290,19 +216,19 @@ class KimiLinearWeightLoaderIntegrationTest : public testing::Test {
     config_->num_key_value_heads = kHeadNum;
     config_->vocab_size = 32;
     config_->weight_data_type = TYPE_BF16;
-    config_->is_quant = false;
+    config_->quant = nullptr;
     config_->is_compressed_tensors = false;
     config_->kimi_linear_config.head_dim = kHeadDim;
     config_->kimi_linear_config.short_conv_kernel_size = kConvWidth;
     config_->kimi_linear_config.use_full_rank_gate = false;
     config_->kimi_linear_config.kda_layers = {1};
-    config_->use_mla = true;
+    config_->mla = &config_->mla_config;
     config_->mla_config.q_lora_rank = 4;
     config_->mla_config.kv_lora_rank = 4;
     config_->mla_config.qk_nope_head_dim = 4;
     config_->mla_config.qk_rope_head_dim = 4;
     config_->mla_config.v_head_dim = 4;
-    config_->is_moe = true;
+    config_->moe = &config_->moe_config;
     config_->moe_config.num_experts = 2;
     config_->moe_config.moe_inter_size = 16;
     config_->moe_config.shared_expert_inter_size = 16;
@@ -404,25 +330,25 @@ TEST_F(KimiLinearWeightLoaderIntegrationTest, ConstructRejectsNullConfig) {
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_QProjFusion) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.q_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, kHiddenUnits}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.q_proj.weight", MakeHostTensor(TYPE_BF16, {kChannels, kHiddenUnits}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.fused_qkv_proj.weight", {kHiddenUnits, 3 * kLocalChannels});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_KProjFusion) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.k_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, kHiddenUnits}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.k_proj.weight", MakeHostTensor(TYPE_BF16, {kChannels, kHiddenUnits}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.fused_qkv_proj.weight", {kHiddenUnits, 3 * kLocalChannels});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_VProjFusion) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.v_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, kHiddenUnits}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.v_proj.weight", MakeHostTensor(TYPE_BF16, {kChannels, kHiddenUnits}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.fused_qkv_proj.weight", {kHiddenUnits, 3 * kLocalChannels});
 }
 
@@ -454,65 +380,65 @@ TEST_F(KimiLinearWeightLoaderIntegrationTest, FusesQkvIntoColumnMajorBlocks) {
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_BProj) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.b_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kHeadNum, kHiddenUnits}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.b_proj.weight", MakeHostTensor(TYPE_BF16, {kHeadNum, kHiddenUnits}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.b_proj.weight", {kHiddenUnits, kLocalHeads});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_FAProj) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.f_a_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kHeadDim, kHiddenUnits}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.f_a_proj.weight", MakeHostTensor(TYPE_BF16, {kHeadDim, kHiddenUnits}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.f_a_proj.weight", {kHiddenUnits, kHeadDim});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_GAProj) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.g_a_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kHeadDim, kHiddenUnits}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.g_a_proj.weight", MakeHostTensor(TYPE_BF16, {kHeadDim, kHiddenUnits}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.g_a_proj.weight", {kHiddenUnits, kHeadDim});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_FBProj) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.f_b_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, kHeadDim}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.f_b_proj.weight", MakeHostTensor(TYPE_BF16, {kChannels, kHeadDim}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.f_b_proj.weight", {kHeadDim, kLocalChannels});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_GBProj) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.g_b_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, kHeadDim}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.g_b_proj.weight", MakeHostTensor(TYPE_BF16, {kChannels, kHeadDim}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.g_b_proj.weight", {kHeadDim, kLocalChannels});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_QConv1dFusion) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.q_conv1d.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, 1, kConvWidth}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.q_conv1d.weight", MakeHostTensor(TYPE_BF16, {kChannels, 1, kConvWidth}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.qkv_conv1d.weight", {3 * kLocalChannels, kConvWidth});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_KConv1dFusion) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.k_conv1d.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, 1, kConvWidth}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.k_conv1d.weight", MakeHostTensor(TYPE_BF16, {kChannels, 1, kConvWidth}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.qkv_conv1d.weight", {3 * kLocalChannels, kConvWidth});
 }
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_VConv1dFusion) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.v_conv1d.weight",
-                         MakeHostTensor(TYPE_BF16, {kChannels, 1, kConvWidth}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.v_conv1d.weight", MakeHostTensor(TYPE_BF16, {kChannels, 1, kConvWidth}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.qkv_conv1d.weight", {3 * kLocalChannels, kConvWidth});
 }
 
@@ -564,9 +490,9 @@ TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_ONorm) {
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, Kda_OProj) {
   std::unordered_map<std::string, Tensor> dev;
-  ASSERT_TRUE(ProcessOne("model.layers.0.self_attn.o_proj.weight",
-                         MakeHostTensor(TYPE_BF16, {kHiddenUnits, kChannels}), dev)
-                  .OK());
+  ASSERT_TRUE(
+      ProcessOne("model.layers.0.self_attn.o_proj.weight", MakeHostTensor(TYPE_BF16, {kHiddenUnits, kChannels}), dev)
+          .OK());
   ExpectShape(dev, "model.layers.0.self_attn.o_proj.weight", {kLocalChannels, kHiddenUnits});
 }
 
@@ -586,9 +512,9 @@ TEST_F(KimiLinearWeightLoaderIntegrationTest, MlpOnKdaLayerFallsThroughToDeepSee
 
 TEST_F(KimiLinearWeightLoaderIntegrationTest, UnsupportedKdaSelfAttnSuffixThrows) {
   std::unordered_map<std::string, Tensor> dev;
-  EXPECT_THROW((void)ProcessOne("model.layers.0.self_attn.q_a_proj.weight",
-                                MakeHostTensor(TYPE_BF16, {4, kHiddenUnits}), dev),
-               std::runtime_error);
+  EXPECT_THROW(
+      (void)ProcessOne("model.layers.0.self_attn.q_a_proj.weight", MakeHostTensor(TYPE_BF16, {4, kHiddenUnits}), dev),
+      std::runtime_error);
 }
 
 #endif  // ENABLE_CUDA

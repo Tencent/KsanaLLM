@@ -42,26 +42,26 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
                                               const size_t max_token_num, const DataType& weight_type) {
   auto env = Singleton<Environment>::GetInstance();
   const size_t tensor_para_size = runtime_config.parallel_basic_config.tensor_parallel_size;
-  const size_t head_num = model_config.head_num;
-  const size_t size_per_head = model_config.size_per_head;
-  const size_t hidden_units = model_config.hidden_units;
+  const size_t head_num = base_cfg->head_num;
+  const size_t size_per_head = base_cfg->size_per_head;
+  const size_t hidden_units = base_cfg->hidden_units;
   const size_t head_num_per_tp = head_num / runtime_config.parallel_basic_config.attn_tensor_parallel_size;
   const size_t num_kv_heads_per_tp =
-      DivRoundUp(model_config.num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
-  size_t vocab_size_pad = DivRoundUp(model_config.vocab_size, tensor_para_size) * tensor_para_size;
+      DivRoundUp(base_cfg->num_key_value_heads, runtime_config.parallel_basic_config.attn_tensor_parallel_size);
+  size_t vocab_size_pad = DivRoundUp(base_cfg->vocab_size, tensor_para_size) * tensor_para_size;
 
   BatchSchedulerConfig batch_scheduler_config;
   env->GetBatchSchedulerConfig(batch_scheduler_config);
   const size_t max_logits_tokens = batch_size * batch_scheduler_config.max_decode_tokens_per_req;
-  const bool enable_dspark = model_config.dspark_config.dspark_block_size > 0;
+  const bool enable_dspark = base_cfg->dspark && base_cfg->dspark->dspark_block_size > 0;
   const bool enable_mtp = (batch_scheduler_config.mtp_step_num > 0 && !enable_dspark);
 
-  size_t inter_size_per_tp = model_config.inter_size;
+  size_t inter_size_per_tp = base_cfg->inter_size;
   if (!runtime_config.enable_full_shared_expert) {
     inter_size_per_tp /= tensor_para_size;
   }
-  if (model_config.has_shared_experts) {
-    size_t shared = model_config.moe_config.shared_expert_inter_size;
+  if (base_cfg->moe != nullptr && base_cfg->moe->num_shared_experts > 0) {
+    size_t shared = base_cfg->moe->shared_expert_inter_size;
     if (!runtime_config.enable_full_shared_expert) {
       // When enable_full_shared_expert is enabled, each GPU stores the complete shared experts without tensor
       // parallelism sharding across devices.
@@ -72,10 +72,11 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
   KLLM_LOG_DEBUG << fmt::format("inter_size_per_tp = {}", inter_size_per_tp);
 
   // inter_size_per_tp * 2 is used for the output of the fused gate_proj and up_proj in mlp
-  const size_t qkv_head_num = model_config.use_mla ? head_num_per_tp : head_num_per_tp + 2 * num_kv_heads_per_tp;
+  const size_t qkv_head_num = base_cfg->mla != nullptr ? head_num_per_tp : head_num_per_tp + 2 * num_kv_heads_per_tp;
   const size_t max_dim =
-      std::max({qkv_head_num * size_per_head, hidden_units * model_config.mhc_config.hc_mult,
-                hidden_units * model_config.dspark_config.dspark_target_layer_ids.size(), inter_size_per_tp * 2});
+      std::max({qkv_head_num * size_per_head, hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1),
+                hidden_units * (base_cfg->dspark ? base_cfg->dspark->dspark_target_layer_ids.size() : 0),
+                inter_size_per_tp * 2});
   // 2 is for concatenate of embedding_norm and hidden norm in mtp
   // TODO(yancyliu): extract mtp_concat_hidden_size to a configurable constant.
   const size_t mtp_concat_hidden_size = (enable_mtp && context->global->IsSamplingNode()) ? hidden_units * 2 : 0;
@@ -99,15 +100,16 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
     all_to_all_hidden_size =
         runtime_config.parallel_basic_config.expert_world_size * std::max(hidden_units, inter_size_per_tp * 2);
   }
-  size_t shared_buffer_unit_size = std::max({inter_size_per_tp, hidden_units * model_config.mhc_config.hc_mult,
-                                             mtp_concat_hidden_size, all_to_all_hidden_size});
+  size_t shared_buffer_unit_size =
+      std::max({inter_size_per_tp, hidden_units * (base_cfg->mhc ? base_cfg->mhc->hc_mult : 1), mtp_concat_hidden_size,
+                all_to_all_hidden_size});
 
   size_t mla_hidden_buffer_size = 0;
-  if (model_config.use_mla && !model_config.use_dsv4_attn) {
-    const size_t qk_nope_head_dim = model_config.mla_config.qk_nope_head_dim;
-    const size_t qk_rope_head_dim = model_config.mla_config.qk_rope_head_dim;
-    const size_t v_head_dim = model_config.mla_config.v_head_dim;
-    const size_t kv_lora_rank = model_config.mla_config.kv_lora_rank;
+  if (base_cfg->mla != nullptr && base_cfg->dsv4_attn == nullptr) {
+    const size_t qk_nope_head_dim = base_cfg->mla->qk_nope_head_dim;
+    const size_t qk_rope_head_dim = base_cfg->mla->qk_rope_head_dim;
+    const size_t v_head_dim = base_cfg->mla->v_head_dim;
+    const size_t kv_lora_rank = base_cfg->mla->kv_lora_rank;
 
     // For buffer reuse of MlaFlashAtten, see MlaAttenVarlen for details.
     // max (q, k, v)
@@ -115,7 +117,7 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
     // shared_buffer is also used to store one of q,k,v
     shared_buffer_unit_size = std::max(shared_buffer_unit_size, head_num_per_tp * mla_flash_attn_size);
     size_t mla_max_dim = std::max(max_dim, head_num_per_tp * mla_flash_attn_size);
-    if (model_config.use_dsa) {
+    if (base_cfg->dsa != nullptr) {
       // DeepSeek Sparse MLA applies weight absorption to both prefill and decode tokens
       mla_max_dim = std::max(mla_max_dim, head_num_per_tp * (kv_lora_rank + qk_rope_head_dim));
       shared_buffer_unit_size = std::max(shared_buffer_unit_size, head_num_per_tp * kv_lora_rank);
@@ -161,7 +163,7 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
                        {"shared_buffer", {shared_buffer_size}}};
 
   // TODO(robertyuan): This buffer is too large
-  if (model_config.use_mla) {
+  if (base_cfg->mla != nullptr) {
     buffers_shape_map["kv_cache_buffer"] = {0};
   } else {
     const size_t max_seq_len = runtime_config.max_seq_len;  // max seq len for one request
@@ -192,14 +194,14 @@ void ForwardingBuffers::CalculateBuffersShape(std::shared_ptr<Context> context, 
   }
 
   buffers_shape_map["prefix_residual_buffer"] = {
-      model_config.attn_res_config.attn_res_block_size > 0 ? max_token_num * model_config.hidden_units : 0};
+      (base_cfg->attn_res && base_cfg->attn_res->attn_res_block_size > 0) ? max_token_num * base_cfg->hidden_units : 0};
 }
 
-void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, const ModelConfig& model_config,
-                             const RuntimeConfig& runtime_config, BufferManager* const buffer_mgr) {
-  this->model_config = model_config;
+void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, const RuntimeConfig& runtime_config,
+                             BufferManager* const buffer_mgr) {
+  base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
   this->runtime_config = runtime_config;
-  const DataType weight_type = model_config.weight_data_type;
+  const DataType weight_type = base_cfg->weight_data_type;
   // LCOV_EXCL_START - Singleton fetch requires full Environment init, covered by integration.
   BatchSchedulerConfig batch_scheduler_config;
   Singleton<Environment>::GetInstance()->GetBatchSchedulerConfig(batch_scheduler_config);
@@ -232,37 +234,38 @@ void ForwardingBuffers::Init(std::shared_ptr<Context> context, const int rank, c
   StreamSynchronize(*stream);
 }
 
-void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-                        const RuntimeConfig& runtime_config, BufferManager* buffer_mgr) {
-  buffers_ = std::make_unique<ForwardingBuffers>();
-  buffers_->Init(context, rank, model_config, runtime_config, buffer_mgr);
+void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config,
+                        BufferManager* buffer_mgr) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
 
-  if (model_config.mla_config.mla_use_nope) {
+  buffers_ = std::make_unique<ForwardingBuffers>();
+  buffers_->Init(context, rank, runtime_config, buffer_mgr);
+
+  if (base_cfg->mla && base_cfg->mla->mla_use_nope) {
     // NO_ROPE path: skip cos_sin_cache allocation.
     return;
   }
 
-  const DataType weight_type = model_config.weight_data_type;
+  const DataType weight_type = base_cfg->weight_data_type;
 
-  int rotary_embedding = model_config.rope_scaling_factor_config.use_deepseek_rope
-                             ? model_config.mla_config.qk_rope_head_dim
-                             : model_config.rotary_embedding;
+  int rotary_embedding = base_cfg->rope_scaling_factor_config.use_deepseek_rope ? base_cfg->mla->qk_rope_head_dim
+                                                                                : base_cfg->rotary_embedding;
   // Limit the cos/sin table size to runtime_max_seq_len to reduce memory usage
-  int max_position_embeddings = model_config.max_position_embeddings;
-  float scale_factor = model_config.rope_scaling_factor_config.factor;
+  int max_position_embeddings = base_cfg->max_position_embeddings;
+  float scale_factor = base_cfg->rope_scaling_factor_config.factor;
 
   // cos_sin_cache dtype: use runtime compute type (inter_data_type), not weight storage type.
   // This decouples from weight type conversion and kv-cache quantization.
   // Exception: DeepSeek YARN models require FP32 cos_sin_cache because the
   // dpsk_*_rotary_embedding kernels only have <T, float, float, TID> instantiations.
   DataType cos_sin_cache_type = runtime_config.inter_data_type;
-  if (model_config.rope_scaling_factor_config.type == "yarn" &&
-      model_config.rope_scaling_factor_config.use_deepseek_rope) {
+  if (base_cfg->rope_scaling_factor_config.type == "yarn" &&
+      base_cfg->rope_scaling_factor_config.use_deepseek_rope) {
     cos_sin_cache_type = DataType::TYPE_FP32;
   }
 
   std::unordered_set<std::string> possible_rope_types = {"su", "longrope", "llama3"};
-  if (model_config.use_dsv4_attn) {
+  if (base_cfg->dsv4_attn != nullptr) {
     // DSV4: cos_sin_cache uses default rope (for compress_ratio==0 layers),
     //       compress_cos_sin_cache uses yarn rope (for compress_ratio>0 layers).
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
@@ -270,17 +273,17 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
         weight_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
 
-    max_position_embeddings = model_config.rope_scaling_factor_config.original_max_position_embeddings;
+    max_position_embeddings = base_cfg->rope_scaling_factor_config.original_max_position_embeddings;
     TensorBuffer* compress_cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
         "compress_cos_sin_cache_tensor_",
         {static_cast<size_t>(rotary_embedding),
          static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
         weight_type);
     compress_cos_sin_cache_tensor_ = compress_cos_sin_cache_buffer->GetTensors()[0];
-  } else if (possible_rope_types.find(model_config.rope_scaling_factor_config.type) == possible_rope_types.end() &&
-             !model_config.rope_scaling_factor_config.has_alpha) {
-    if (model_config.rope_scaling_factor_config.type == "yarn") {
-      max_position_embeddings = model_config.rope_scaling_factor_config.original_max_position_embeddings;
+  } else if (possible_rope_types.find(base_cfg->rope_scaling_factor_config.type) == possible_rope_types.end() &&
+             !base_cfg->rope_scaling_factor_config.has_alpha) {
+    if (base_cfg->rope_scaling_factor_config.type == "yarn") {
+      max_position_embeddings = base_cfg->rope_scaling_factor_config.original_max_position_embeddings;
     }
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
         "cos_sin_cache_tensor_",
@@ -288,11 +291,11 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
          static_cast<size_t>(max_position_embeddings) * static_cast<size_t>(scale_factor)},
         cos_sin_cache_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
-  } else if (model_config.rope_scaling_factor_config.type == "xdrope") {
+  } else if (base_cfg->rope_scaling_factor_config.type == "xdrope") {
     TensorBuffer* cos_sin_cache_buffer = buffer_mgr->CreateBufferTensor(
         "cos_sin_cache_tensor_",
         {static_cast<size_t>(rotary_embedding),
-         static_cast<size_t>(max_position_embeddings * model_config.rope_scaling_factor_config.scaling_alpha)},
+         static_cast<size_t>(max_position_embeddings * base_cfg->rope_scaling_factor_config.scaling_alpha)},
         cos_sin_cache_type);
     cos_sin_cache_tensor_ = cos_sin_cache_buffer->GetTensors()[0];
   } else {
@@ -303,23 +306,24 @@ void ModelBuffers::Init(std::shared_ptr<Context> context, int rank, const ModelC
   }
 }
 
-void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const ModelConfig& model_config,
-                             const RuntimeConfig& runtime_config, const PipelineConfig& pipeline_config,
-                             ForwardingBuffers* buffers, BufferManager* buffer_mgr,
-                             std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const RuntimeConfig& runtime_config,
+                             const PipelineConfig& pipeline_config, ForwardingBuffers* buffers,
+                             BufferManager* buffer_mgr, std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+
   pipeline_config_ = pipeline_config;
   context_ = context;
   rank_ = rank;
   attn_data_parallel_size_ = runtime_config.parallel_basic_config.attn_data_parallel_size;
   buffers_ = buffers;
 
-  vocab_size_ = model_config.vocab_size;
-  vocab_size_pad_ = DivRoundUp(model_config.vocab_size, runtime_config.parallel_basic_config.tensor_parallel_size) *
+  vocab_size_ = base_cfg->vocab_size;
+  vocab_size_pad_ = DivRoundUp(base_cfg->vocab_size, runtime_config.parallel_basic_config.tensor_parallel_size) *
                     runtime_config.parallel_basic_config.tensor_parallel_size;
-  const DataType weight_type = model_config.weight_data_type;
+  const DataType weight_type = base_cfg->weight_data_type;
 
-  int head_num = model_config.head_num;
-  int size_per_head = model_config.size_per_head;
+  int head_num = base_cfg->head_num;
+  int size_per_head = base_cfg->size_per_head;
   int hidden_units = size_per_head * head_num;
   int tensor_para_size = runtime_config.parallel_basic_config.tensor_parallel_size;
 
@@ -334,11 +338,11 @@ void ForwardingContext::Init(std::shared_ptr<Context> context, int rank, const M
 
   block_cache_layout_ = block_cache_layout;
   // slot 0：始终分配，慢路径与 build-ahead 偶数步共用。
-  model_inputs_[0] = std::make_shared<ModelInput>(model_config, runtime_config, rank_, context_, block_cache_layout_);
+  model_inputs_[0] = std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
 
   // slot 1：仅 FastPathController 启动期 gate 通过时分配；slot 间物理隔离，不复用 buffer。
   if (FastPathController::GetInstance().IsEnabledAtStartup()) {
-    model_inputs_[1] = std::make_shared<ModelInput>(model_config, runtime_config, rank_, context_, block_cache_layout_);
+    model_inputs_[1] = std::make_shared<ModelInput>(runtime_config, rank_, context_, block_cache_layout_);
     context_->device->EnableDualH2DStreams(true);
     KLLM_LOG_INFO << "ForwardingContext rank=" << rank_ << " allocated dual ModelInput + dual H2D streams (fast path).";
   }

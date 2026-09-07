@@ -25,13 +25,13 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
   int max_position_embeddings = std::any_cast<const int>(parameters[parameter_index++]);
   num_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
   num_kv_heads_ = std::any_cast<const int>(parameters[parameter_index++]);
-  head_size_ = std::any_cast<const int>(parameters[parameter_index++]);
+  head_size_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   stride_size_ = std::any_cast<const int>(parameters[parameter_index++]);
   tensor_para_size_ = std::any_cast<const size_t>(parameters[parameter_index++]);
   kv_cache_dtype_ = std::any_cast<DataType>(parameters[parameter_index++]);
   k_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
   v_scale_ = std::any_cast<const float>(parameters[parameter_index++]);
-  uint32_t rotary_dim = std::any_cast<const int>(parameters[parameter_index++]);
+  uint32_t rotary_dim = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   float base = std::any_cast<const float>(parameters[parameter_index++]);
   qk_rope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
   qk_nope_head_dim_ = std::any_cast<const uint32_t>(parameters[parameter_index++]);
@@ -140,10 +140,11 @@ Status AttentionLayer::InitT(const std::vector<std::any>& parameters, const Runt
     }
     rotary_embedding_cuda_.emplace();
     rotary_embedding_cuda_->SetConfig<T>(
-        cos_sin_cache_ptr, rotary_dim, max_position_embeddings, base, head_size_, head_size_, num_heads_,
-        num_kv_heads_, stride_size_, is_neox, context_->device->GetPrimaryComputeStream().Get(), rotary_embedding_type,
-        scaling_factor, low_freq_factor, high_freq_factor, original_max_position_embeddings, scaling_alpha,
-        mrope_section_ptr, xdrope_section_ptr, beta_fast, beta_slow, mscale, mscale_all_dim, use_deepseek_rope);
+        cos_sin_cache_ptr, static_cast<int>(rotary_dim), max_position_embeddings, base, static_cast<int>(head_size_),
+        static_cast<int>(head_size_), num_heads_, num_kv_heads_, stride_size_, is_neox,
+        context_->device->GetPrimaryComputeStream().Get(), rotary_embedding_type, scaling_factor, low_freq_factor,
+        high_freq_factor, original_max_position_embeddings, scaling_alpha, mrope_section_ptr, xdrope_section_ptr,
+        beta_fast, beta_slow, mscale, mscale_all_dim, use_deepseek_rope);
   } else if (position_encoding == PositionEncoding::ALIBI) {
     CUDA_CHECK_LAST_ERROR(llm_kernels::nvidia::GetAlibiSlopesCuda(reinterpret_cast<float*>(cos_sin_cache_ptr),
                                                                   num_heads_ * tensor_para_size_,

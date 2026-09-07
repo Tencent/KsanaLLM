@@ -10,6 +10,7 @@
 #include "models/base/attention_meta/attention_meta_builder.h"
 #include "models/base/attention_meta/flash_attention_meta_builder.h"
 #include "models/base/attention_meta/paged_attention_meta_builder.h"
+#include "models/base/base_model_config.h"
 #include "runtime/forward_request.h"
 
 namespace ksana_llm {
@@ -28,7 +29,7 @@ class AttentionMetaCreator {
  public:
   // All parameters needed to allocate shared / flash / paged attention meta tensors.
   struct Config {
-    const ModelConfig& model_config;
+    const BaseModelConfig& model_config;
     const RuntimeConfig& runtime_config;
     int layer_num_on_node;
     size_t max_table_block_num;

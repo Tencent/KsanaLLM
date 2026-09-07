@@ -6,7 +6,6 @@
 #include <memory>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
-#include "configure/model_config.h"
 #include "configure/schedule_config_parser.h"
 
 namespace ksana_llm {
@@ -25,7 +24,7 @@ class MlaLayerCacheLayout : public BaseLayerCacheLayout {
 class MlaBlockCacheLayout : public BaseBlockCacheLayout {
  public:
   MlaBlockCacheLayout() {}
-  MlaBlockCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  MlaBlockCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                       const RuntimeConfig& runtime_config) {
     Initialize(model_config, pipeline_config, runtime_config);
   }
@@ -45,7 +44,7 @@ class MlaBlockCacheLayout : public BaseBlockCacheLayout {
   virtual std::vector<std::string> GetActiveKvCacheTypes() override { return {"attention"}; }
 
   // calc the block cache layout, invoked only once.
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     // MTP part.
     const bool predict_nextn =
@@ -72,7 +71,7 @@ class MlaBlockCacheLayout : public BaseBlockCacheLayout {
   }
 
  private:
-  void InitLayerCacheLayout(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
+  void InitLayerCacheLayout(const BaseModelConfig& model_config, const RuntimeConfig& runtime_config,
                             std::shared_ptr<MlaLayerCacheLayout> mla_layer_cache_layout) {
     size_t key_value_head_bytes;
     const DataType& kv_cache_dtype = runtime_config.attn_backend_config.kv_cache_dtype;
@@ -83,15 +82,15 @@ class MlaBlockCacheLayout : public BaseBlockCacheLayout {
       //                                kv_lora_rank / 128<fp32 scale> +
       //                                qk_rope_head_dim)]
       constexpr size_t QUANT_BLOCK_SIZE = 128;
-      key_value_head_bytes = model_config.mla_config.kv_lora_rank * GetTypeSize(TYPE_FP8_E4M3) +
-                             model_config.mla_config.kv_lora_rank / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32) +
-                             model_config.mla_config.qk_rope_head_dim * GetTypeSize(model_config.weight_data_type);
+      key_value_head_bytes = model_config.mla->kv_lora_rank * GetTypeSize(TYPE_FP8_E4M3) +
+                             model_config.mla->kv_lora_rank / QUANT_BLOCK_SIZE * GetTypeSize(TYPE_FP32) +
+                             model_config.mla->qk_rope_head_dim * GetTypeSize(model_config.weight_data_type);
     } else {
       // The memory layout is:
       // [key/value:
       //             block_token_num x (kv_lora_rank +
       //                                qk_rope_head_dim)]
-      key_value_head_bytes = (model_config.mla_config.kv_lora_rank + model_config.mla_config.qk_rope_head_dim) *
+      key_value_head_bytes = (model_config.mla->kv_lora_rank + model_config.mla->qk_rope_head_dim) *
                              GetTypeSize(kv_cache_dtype);
     }
 
@@ -112,14 +111,14 @@ class MlaBlockCacheLayout : public BaseBlockCacheLayout {
 class MlaModelCacheLayout : public BaseModelCacheLayout {
  public:
   MlaModelCacheLayout() { RegisterBlockCacheLayout("kv-cache", std::make_shared<MlaBlockCacheLayout>()); }
-  MlaModelCacheLayout(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  MlaModelCacheLayout(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                       const RuntimeConfig& runtime_config) {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<MlaBlockCacheLayout>(model_config, pipeline_config, runtime_config));
   }
   virtual ~MlaModelCacheLayout() {}
 
-  void Initialize(const ModelConfig& model_config, const PipelineConfig& pipeline_config,
+  void Initialize(const BaseModelConfig& model_config, const PipelineConfig& pipeline_config,
                   const RuntimeConfig& runtime_config) override {
     RegisterBlockCacheLayout("kv-cache",
                              std::make_shared<MlaBlockCacheLayout>(model_config, pipeline_config, runtime_config));

@@ -4,7 +4,6 @@
 #pragma once
 
 #include "layers/base_moe_layer.h"
-#include "models/common_moe/moe_config.h"
 
 namespace ksana_llm {
 

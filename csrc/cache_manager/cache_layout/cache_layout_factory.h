@@ -15,44 +15,44 @@ namespace ksana_llm {
 // The factory class used to create model-level cache layout.
 class CacheLayoutFactory {
  public:
-  static std::shared_ptr<BaseModelCacheLayout> CreateModelCacheLayout(const ModelConfig& model_config) {
-    if (model_config.use_dsv4_attn) {
+  // Config-based overload: derives the attention flags from BaseModelConfig.
+  // This is the single place that maps sub-config pointers to layout flags.
+  // The linear-attn branch uses the config-aware MambaModelCacheLayout ctor so the
+  // kv-cache placeholder matches RegisterLayouts (Mla vs Mha) before Initialize.
+  static std::shared_ptr<BaseModelCacheLayout> CreateModelCacheLayout(const BaseModelConfig& model_config) {
+    if (model_config.dsv4_attn != nullptr) {
       return std::make_shared<DeepSeekV4ModelCacheLayout>();
     }
-    if (model_config.use_dsa) {
+    if (model_config.dsa != nullptr) {
       return std::make_shared<DsaModelCacheLayout>();
     }
-    // 先查 linear：MLA+LA 混合模型先走 MLA 会丢失 mamba-state。
     if (model_config.use_linear_attn) {
-      KLLM_CHECK_WITH_INFO(!model_config.use_dsv4_attn && !model_config.use_dsa,
-                           "linear-attention hybrid model with dsv4/dsa attention is not supported");
       return std::make_shared<MambaModelCacheLayout>(model_config);
     }
-    if (model_config.use_mla) {
+    if (model_config.mla != nullptr) {
       return std::make_shared<MlaModelCacheLayout>();
     }
     return std::make_shared<MhaModelCacheLayout>();
   }
 
-  static std::shared_ptr<BaseModelCacheLayout> CreateModelCacheLayout(const ModelConfig& model_config,
-                                                                      const PipelineConfig& pipeline_config,
-                                                                      const RuntimeConfig& runtime_config) {
-    if (model_config.use_dsv4_attn) {
-      return std::make_shared<DeepSeekV4ModelCacheLayout>(model_config, pipeline_config, runtime_config);
+  // Flags-based overload for callers that already have the flags at hand (e.g. tests).
+  static std::shared_ptr<BaseModelCacheLayout> CreateModelCacheLayout(bool use_dsv4_attn, bool use_dsa,
+                                                                      bool use_linear_attn, bool use_mla) {
+    if (use_dsv4_attn) {
+      return std::make_shared<DeepSeekV4ModelCacheLayout>();
     }
-    if (model_config.use_dsa) {
-      return std::make_shared<DsaModelCacheLayout>(model_config, pipeline_config, runtime_config);
+    if (use_dsa) {
+      return std::make_shared<DsaModelCacheLayout>();
     }
-    // 先查 linear：MLA+LA 混合模型先走 MLA 会丢失 mamba-state。
-    if (model_config.use_linear_attn) {
-      KLLM_CHECK_WITH_INFO(!model_config.use_dsv4_attn && !model_config.use_dsa,
+    if (use_linear_attn) {
+      KLLM_CHECK_WITH_INFO(!use_dsv4_attn && !use_dsa,
                            "linear-attention hybrid model with dsv4/dsa attention is not supported");
-      return std::make_shared<MambaModelCacheLayout>(model_config, pipeline_config, runtime_config);
+      return std::make_shared<MambaModelCacheLayout>();
     }
-    if (model_config.use_mla) {
-      return std::make_shared<MlaModelCacheLayout>(model_config, pipeline_config, runtime_config);
+    if (use_mla) {
+      return std::make_shared<MlaModelCacheLayout>();
     }
-    return std::make_shared<MhaModelCacheLayout>(model_config, pipeline_config, runtime_config);
+    return std::make_shared<MhaModelCacheLayout>();
   }
 };
 

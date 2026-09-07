@@ -12,6 +12,7 @@
 // wfp4_moe_layer_test.cpp's ENABLE_CUDA block.
 
 #include "layers/base_moe_layer.h"
+#include "models/base/layer_creation_context.h"
 #include "wfp4_moe_layer_test_config.h"
 
 namespace ksana_llm {
@@ -438,10 +439,11 @@ std::unique_ptr<BaseLayer> CreateLayer(Fp4Backend backend, const std::vector<std
     layer->SetWorkspaceBuffer(workspace_mgr->GetWorkspace(ws_size));
   }
 
-  ModelConfig mc;
+  BaseModelConfig mc;
   mc.weight_data_type = TYPE_BF16;
   mc.path = "/model/llama-hf/7B/";
-  layer->Preprocess(mc, runtime_config);
+  auto wfp_layer_info = ConvertModelConfigToLayerCreateInfo(mc);
+  layer->Preprocess(wfp_layer_info, runtime_config);
 
   return layer;
 }

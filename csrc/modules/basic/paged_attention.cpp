@@ -15,24 +15,24 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
 
   uint32_t zero = 0;
   std::vector<std::any> attention_param;
-  attention_param.push_back(attn_config.model_config.quant_config.method);
-  attention_param.push_back(attn_config.model_config.layernorm_eps);  // for q k layernorm
-  attention_param.push_back(attn_config.model_config.use_qk_norm);
+  attention_param.push_back(attn_config.layer_info.quant_method);
+  attention_param.push_back(attn_config.layer_info.base_cfg->layernorm_eps);  // for q k layernorm
+  attention_param.push_back(attn_config.layer_info.base_cfg->use_qk_norm);
   attention_param.push_back(attn_config.idx);
-  attention_param.push_back(attn_config.layer_num_on_node);
-  attention_param.push_back(attn_config.max_position_embeddings);
-  attention_param.push_back(attn_config.head_num_per_tp);
-  attention_param.push_back(attn_config.num_kv_heads_per_tp);
-  attention_param.push_back(attn_config.size_per_head);
-  attention_param.push_back(attn_config.stride_size);
-  attention_param.push_back(attn_config.tensor_para_size);
-  attention_param.push_back(attn_config.kv_cache_dtype);
+  attention_param.push_back(attn_config.layer_info.layer_num_on_node);
+  attention_param.push_back(attn_config.layer_info.base_cfg->max_position_embeddings);
+  attention_param.push_back(attn_config.layer_info.head_num_per_tp);
+  attention_param.push_back(attn_config.layer_info.num_kv_heads_per_tp);
+  attention_param.push_back(attn_config.layer_info.base_cfg->size_per_head);
+  attention_param.push_back(attn_config.layer_info.stride_size);
+  attention_param.push_back(attn_config.layer_info.tensor_para_size);
+  attention_param.push_back(attn_config.layer_info.kv_cache_dtype);
   attention_param.push_back(
-      attn_config.model_config.k_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
+      attn_config.layer_info.k_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
   attention_param.push_back(
-      attn_config.model_config.v_scales[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
-  attention_param.push_back(attn_config.rotary_embedding);
-  attention_param.push_back(attn_config.rope_theta);
+      attn_config.layer_info.v_scales_ptr[attn_config.idx + creation_context.pipeline_config.lower_layer_idx]);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rotary_embedding);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_theta);
   // new add for mla
   attention_param.push_back(zero);
   attention_param.push_back(zero);
@@ -41,21 +41,21 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
   attention_param.push_back(zero);
   // end new add for mla
   attention_param.push_back(is_neox);
-  attention_param.push_back(attn_config.position_encoding);
-  attention_param.push_back(attn_config.cos_sin_cache_ptr);
-  attention_param.push_back(attn_config.model_config.rope_scaling_factor_config);
-  attention_param.push_back(attn_config.max_batch_size);
+  attention_param.push_back(attn_config.layer_info.position_encoding);
+  attention_param.push_back(attn_config.layer_info.cos_sin_cache_ptr);
+  attention_param.push_back(attn_config.layer_info.base_cfg->rope_scaling_factor_config);
+  attention_param.push_back(attn_config.layer_info.max_batch_size);
   // add for applying temperature tuning
-  attention_param.push_back(attn_config.model_config.attn_temperature_tuning);
-  attention_param.push_back(attn_config.model_config.attn_scale);
-  attention_param.push_back(attn_config.model_config.floor_scale);
+  attention_param.push_back(attn_config.layer_info.attn_temperature_tuning);
+  attention_param.push_back(attn_config.layer_info.attn_scale);
+  attention_param.push_back(attn_config.layer_info.floor_scale);
   // end for applying temperature tuning
   std::vector<std::any> paged_attention_param = attention_param;
   // NOTE(karlluo): bool for is_multi_token_forward
   paged_attention_param.push_back(false);
   // aligned with flash attention
   paged_attention_param.push_back(nullptr);
-  paged_attention_param.push_back(attn_config.model_config.enable_qk_pre_norm_before_rotary_pos);
+  paged_attention_param.push_back(attn_config.layer_info.base_cfg->enable_qk_pre_norm_before_rotary_pos);
   paged_attention_layer_->Init(paged_attention_param, creation_context.runtime_config, creation_context.context,
                                creation_context.rank);
   // FlashInfer workspaces will be initialized when SetWorkspaceBuffer is called.
@@ -67,16 +67,15 @@ PagedAttention::PagedAttention(bool is_neox, const LayerCreationContext& creatio
   // same reasoning): the workspace is written as T* in ForwardT, so hard-coding
   // sizeof(uint16_t) undersizes it for fp32.
 #ifdef ENABLE_KUNLUN
-  size_t paged_ws_size =
-      static_cast<size_t>(attn_config.max_batch_size) *
-          (static_cast<size_t>(attn_config.stride_size) *
-               GetTypeSize(attn_config.model_config.weight_data_type) +
-           sizeof(int32_t));
+  size_t paged_ws_size = static_cast<size_t>(attn_config.layer_info.max_batch_size) *
+                         (static_cast<size_t>(attn_config.layer_info.stride_size) *
+                              GetTypeSize(attn_config.layer_info.base_cfg->weight_data_type) +
+                          sizeof(int32_t));
   paged_ws_size = std::max(paged_ws_size, static_cast<size_t>(8 * 1024 * 1024));
 #else
   size_t paged_ws_size = std::max(static_cast<size_t>(8 * 1024 * 1024),
-                                  static_cast<size_t>(attn_config.max_batch_size) *
-                                  static_cast<size_t>(attn_config.stride_size) * sizeof(uint16_t));
+                                  static_cast<size_t>(attn_config.layer_info.max_batch_size) *
+                                      static_cast<size_t>(attn_config.layer_info.stride_size) * sizeof(uint16_t));
 #endif
   paged_attention_layer_->SetWorkspaceBuffer(creation_context.workspace_mgr->GetWorkspace(paged_ws_size));
 }

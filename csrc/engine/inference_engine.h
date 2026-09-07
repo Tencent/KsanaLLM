@@ -13,7 +13,6 @@
 #include "global_cache_connector/global_cache_connector_interface.h"
 #include "ipc/ipc_func_wrapper.h"
 #include "pd_v2/public/pd_v2_connector.h"
-#include "runtime/weight_instance_inferface.h"
 #include "transfer/transfer_engine.h"
 #include "utils/channel.h"
 #include "utils/status.h"

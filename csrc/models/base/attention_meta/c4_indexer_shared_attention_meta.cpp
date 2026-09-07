@@ -3,19 +3,19 @@
 ==============================================================================*/
 
 #include "models/base/attention_meta/c4_indexer_shared_attention_meta.h"
-
 #include "configure/environment.h"
+#include "utils/singleton.h"
 
 namespace ksana_llm {
 
-void C4IndexerSharedAttentionMeta::Init(const ModelConfig& model_config, const RuntimeConfig& runtime_config,
-                                        int rank) {
-  if (!model_config.use_dsv4_attn) {
+void C4IndexerSharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int rank) {
+  const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
+  if (base_cfg->dsv4_attn == nullptr) {
     return;
   }
 
   // Allocate base tensors with C4 compress ratio (bypasses use_dsa guard in base Init).
-  IndexerSharedAttentionMeta::InitCore(model_config, runtime_config, rank, /*compress_ratio_val=*/4);
+  IndexerSharedAttentionMeta::InitCore(runtime_config, rank, /*compress_ratio_val=*/4);
 
   const size_t max_batch_size = runtime_config.max_batch_size;
 

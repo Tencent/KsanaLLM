@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "configure/model_config.h"
 #include "model_loader/config_parser/model_config_parser_factory.h"
 #include "model_loader/config_parser/pytorch_config_parser.h"
 #include "models/base/model_arch.h"
@@ -55,7 +54,9 @@ class Qwen3_5ConfigParserTest : public testing::Test {
             {"mamba_ssm_dtype", "float32"},
             {"full_attention_interval", 4},
             {"rope_parameters",
-             {{"rope_theta", 10000000.0}, {"partial_rotary_factor", 0.25}, {"mrope_interleaved", true},
+             {{"rope_theta", 10000000.0},
+              {"partial_rotary_factor", 0.25},
+              {"mrope_interleaved", true},
               {"mrope_section", {11, 11, 10}}}}};
   }
 
@@ -148,9 +149,9 @@ TEST_F(Qwen3_5ConfigParserTest, SafeIntHandlesExplicitNull) {
 
   auto cfg = ParseConfig(cfg_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_EQ(cfg->start_id, 0u);                    // bos fallback
-  EXPECT_EQ(cfg->end_id, 0u);                      // eos fallback
-  EXPECT_EQ(cfg->pad_id, 0u);                      // pad defaults to (fallback) eos
+  EXPECT_EQ(cfg->start_id, 0u);                     // bos fallback
+  EXPECT_EQ(cfg->end_id, 0u);                       // eos fallback
+  EXPECT_EQ(cfg->pad_id, 0u);                       // pad defaults to (fallback) eos
   EXPECT_EQ(cfg->max_position_embeddings, 262144);  // mpe fallback
   EXPECT_EQ(cfg->size_per_head, 256u);              // head_dim fallback
 }
@@ -210,20 +211,20 @@ TEST_F(Qwen3_5ConfigParserTest, PartialRotaryFactorTopLevel) {
   EXPECT_EQ(cfg->rotary_embedding, 128u);
 }
 
-// 混合层调度表由 PrepareQwen3_5Attributes 归一化进 ModelConfig::gdn（对齐 K3 集合式，
-// 只存 full-attention 层索引；Qwen3_5ConfigParser 不再重复解析）。
+// The hybrid layer table is normalized into BaseModelConfig::gdn (K3-style set:
+// only full-attention layer indices are stored; the parser does not re-parse it).
 TEST_F(Qwen3_5ConfigParserTest, LayerTableExplicitArray) {
   nlohmann::json cfg_json = CreateBaseConfig();
   cfg_json["num_hidden_layers"] = 4;
   cfg_json["layer_types"] = {"linear_attention", "linear_attention", "full_attention", "linear_attention"};
-  ModelConfig model_config;
-  PrepareQwen3_5Attributes(cfg_json, model_config);
-  EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(2));
-  EXPECT_FALSE(model_config.gdn.IsFullAttentionLayer(0));
-  EXPECT_FALSE(model_config.gdn.IsFullAttentionLayer(3));
-  EXPECT_EQ(model_config.gdn.full_attention_layers.size(), 1u);
+
+  auto cfg = ParseConfig(cfg_json);
+  EXPECT_TRUE(cfg->gdn->IsFullAttentionLayer(2));
+  EXPECT_FALSE(cfg->gdn->IsFullAttentionLayer(0));
+  EXPECT_FALSE(cfg->gdn->IsFullAttentionLayer(3));
+  EXPECT_EQ(cfg->gdn->full_attention_layers.size(), 1u);
   // 存在 GDN linear 层 → use_linear_attn 置位。
-  EXPECT_TRUE(model_config.use_linear_attn);
+  EXPECT_TRUE(cfg->use_linear_attn);
 }
 
 // Missing layer_types falls back to the interval pattern: every Nth layer is full.
@@ -232,15 +233,15 @@ TEST_F(Qwen3_5ConfigParserTest, LayerTableIntervalFallback) {
   cfg_json["num_hidden_layers"] = 8;
   cfg_json["full_attention_interval"] = 4;
   cfg_json.erase("layer_types");
-  ModelConfig model_config;
-  PrepareQwen3_5Attributes(cfg_json, model_config);
+
+  auto cfg = ParseConfig(cfg_json);
   // (i+1) % 4 == 0 => layers 3 and 7 (0-based) are full attention.
-  EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(3));
-  EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(7));
-  EXPECT_EQ(model_config.gdn.full_attention_layers.size(), 2u);
+  EXPECT_TRUE(cfg->gdn->IsFullAttentionLayer(3));
+  EXPECT_TRUE(cfg->gdn->IsFullAttentionLayer(7));
+  EXPECT_EQ(cfg->gdn->full_attention_layers.size(), 2u);
   for (uint32_t i = 0; i < 8; ++i) {
     if (i != 3 && i != 7) {
-      EXPECT_FALSE(model_config.gdn.IsFullAttentionLayer(i)) << "layer " << i;
+      EXPECT_FALSE(cfg->gdn->IsFullAttentionLayer(i)) << "layer " << i;
     }
   }
 }
@@ -251,13 +252,13 @@ TEST_F(Qwen3_5ConfigParserTest, LayerTableIntervalOne) {
   cfg_json["num_hidden_layers"] = 3;
   cfg_json["full_attention_interval"] = 1;
   cfg_json.erase("layer_types");
-  ModelConfig model_config;
-  PrepareQwen3_5Attributes(cfg_json, model_config);
+
+  auto cfg = ParseConfig(cfg_json);
   for (uint32_t i = 0; i < 3; ++i) {
-    EXPECT_TRUE(model_config.gdn.IsFullAttentionLayer(i));
+    EXPECT_TRUE(cfg->gdn->IsFullAttentionLayer(i));
   }
   // 全 full → 无 linear 层，use_linear_attn 不置位（对齐 K3 动态判定）。
-  EXPECT_FALSE(model_config.use_linear_attn);
+  EXPECT_FALSE(cfg->use_linear_attn);
 }
 
 TEST_F(Qwen3_5ConfigParserTest, ParseBlockFp8QuantConfig) {
@@ -267,7 +268,7 @@ TEST_F(Qwen3_5ConfigParserTest, ParseBlockFp8QuantConfig) {
 
   auto cfg = ParseConfig(cfg_json);
   ASSERT_NE(cfg, nullptr);
-  EXPECT_TRUE(cfg->is_quant);
+  EXPECT_NE(cfg->quant, nullptr);
   EXPECT_EQ(cfg->quant_config.method, QUANT_BLOCK_FP8_E4M3);
   EXPECT_TRUE(cfg->quant_config.is_checkpoint_fp8_serialized);
   EXPECT_TRUE(cfg->quant_config.is_fp8_blockwise);
@@ -350,14 +351,12 @@ TEST_F(Qwen3_5WiringTest, ConfigParserFactory) {
 TEST_F(Qwen3_5WiringTest, GetJsonConfigFlattensTextConfig) {
   const std::string dir = "/tmp/qwen3_5_config_parser_test";
   std::filesystem::create_directories(dir);
-  nlohmann::json wrapper = {{"model_type", "qwen3_5"},
-                            {"architectures", {"Qwen3_5ForConditionalGeneration"}},
-                            {"vision_config", {{"depth", 16}}},
-                            {"text_config",
-                             {{"model_type", "qwen3_5"},
-                              {"num_hidden_layers", 4},
-                              {"hidden_size", 5120},
-                              {"tie_word_embeddings", true}}}};
+  nlohmann::json wrapper = {
+      {"model_type", "qwen3_5"},
+      {"architectures", {"Qwen3_5ForConditionalGeneration"}},
+      {"vision_config", {{"depth", 16}}},
+      {"text_config",
+       {{"model_type", "qwen3_5"}, {"num_hidden_layers", 4}, {"hidden_size", 5120}, {"tie_word_embeddings", true}}}};
   {
     std::ofstream out(dir + "/config.json");
     out << wrapper.dump();

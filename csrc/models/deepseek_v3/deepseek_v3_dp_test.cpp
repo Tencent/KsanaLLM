@@ -11,18 +11,19 @@
 #include "device/device_utils.h"
 #include "helpers/block_cache_layout_helper.h"
 #include "helpers/model_test_helper.h"
+#include "model_loader/weight_loader/model_weight_loader.h"
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/deepseek_v3/deepseek_v3_model.h"
-#include "runtime/weight_instance.h"
 #include "samplers/sampler.h"
 #include "test.h"
+#include "tests/test_weight_loader_helper.h"
 #include "utils/get_custom_weight_name.h"
-#include "utils/memory_allocator.h"
-#include "utils/search_path.h"
-#include "utils/singleton.h"
-
 #include "utils/gguf_file_tensor_loader.h"
+#include "utils/memory_allocator.h"
 #include "utils/pytorch_file_tensor_loader.h"
 #include "utils/safetensors_file_tensor_loader.h"
+#include "utils/search_path.h"
+#include "utils/singleton.h"
 
 using namespace ksana_llm;
 
@@ -33,7 +34,7 @@ class DeepSeekV3DPTest : public testing::Test {
   void TearDown() override {}
 
  protected:
-  ModelConfig model_config;
+  std::shared_ptr<BaseModelConfig> model_config;
   RuntimeConfig runtime_config;
   std::vector<std::shared_ptr<BlockAllocatorGroupInterface>> block_allocator_groups;
   std::vector<std::shared_ptr<PrefixCacheManager>> cache_managers;
@@ -56,13 +57,13 @@ class DeepSeekV3DPTest : public testing::Test {
     env->ParseConfig(config_path, model_path);
     BatchSchedulerConfig batch_scheduler_config;
     env->GetBatchSchedulerConfig(batch_scheduler_config);
-    batch_scheduler_config.mtp_step_num = model_config.num_nextn_predict_layers;
+    batch_scheduler_config.mtp_step_num = model_config->num_nextn_predict_layers;
     env->SetBatchSchedulerConfig(batch_scheduler_config);
     env->UpdateModelConfig();
-    env->GetModelConfig(model_config);
-    InitPipelineConfigForTest(env, model_config);
+    model_config = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config);
 
-    KLLM_LOG_INFO << "model_config.quant_config.method: " << model_config.quant_config.method;
+    KLLM_LOG_INFO << "model_config.quant->method: " << model_config->quant->method;
     AttnBackendConfig attn_backend_config;
     env->GetAttnBackendConfig(attn_backend_config);
     attn_backend_config.enable_blocked_multi_token_forwarding_kv = true;
@@ -110,12 +111,9 @@ class DeepSeekV3DPTest : public testing::Test {
   void LoadModel(std::filesystem::path &model_path) {
     for (int device_id : {0, 1}) {
       SetDevice(device_id);
-      std::unique_ptr<WeightInstance> weight_instance =
-          std::make_unique<WeightInstance>(model_config, runtime_config, context);
-      weight_instance->Load();
-      std::shared_ptr<BaseWeight> deepseek_v3_weight = weight_instance->GetWeight();
+      auto deepseek_v3_weight = LoadTestWeights(*model_config, runtime_config, context);
       std::shared_ptr<DeepSeekV3Model> deepseek_v3 = std::make_shared<DeepSeekV3Model>(
-          model_config, runtime_config, device_id, context, deepseek_v3_weight, block_cache_layout_);
+          runtime_config, device_id, context, deepseek_v3_weight, block_cache_layout_);
 
       deepseek_v3_dps.push_back(deepseek_v3);
       deepseek_v3_weight_dps.push_back(deepseek_v3_weight);
@@ -172,9 +170,9 @@ class DeepSeekV3DPTest : public testing::Test {
   }
 
   void TestDeepSeekV3DPForward() {
-    std::filesystem::path model_path(model_config.path);
+    std::filesystem::path model_path(model_config->path);
     if (!std::filesystem::exists(model_path)) {
-      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config.path);
+      KLLM_LOG_ERROR << fmt::format("The given model path {} does not exist.", model_config->path);
       EXPECT_TRUE(std::filesystem::exists(model_path));
     }
 
@@ -220,10 +218,10 @@ class DeepSeekV3DPTest : public testing::Test {
 
     // Chdck data hash.
     float *logist_base_ptr = deepseek_v3_dps[0]->GetLogitsPtr();
-    size_t context_hash0 = hash_fn(logist_base_ptr, model_config.vocab_size);
-    size_t context_hash2 = hash_fn(logist_base_ptr + model_config.vocab_size, model_config.vocab_size);
-    size_t context_hash1 = hash_fn(logist_base_ptr + (model_config.vocab_size * 2), model_config.vocab_size);
-    size_t context_hash3 = hash_fn(logist_base_ptr + (model_config.vocab_size * 3), model_config.vocab_size);
+    size_t context_hash0 = hash_fn(logist_base_ptr, model_config->vocab_size);
+    size_t context_hash2 = hash_fn(logist_base_ptr + model_config->vocab_size, model_config->vocab_size);
+    size_t context_hash1 = hash_fn(logist_base_ptr + (model_config->vocab_size * 2), model_config->vocab_size);
+    size_t context_hash3 = hash_fn(logist_base_ptr + (model_config->vocab_size * 3), model_config->vocab_size);
     EXPECT_EQ(context_hash0, context_hash2);
     EXPECT_EQ(context_hash0, context_hash1);
     EXPECT_EQ(context_hash0, context_hash3);
@@ -237,8 +235,8 @@ class DeepSeekV3DPTest : public testing::Test {
     ExecuteForward(decode_forward_reqs);
 
     // Check data hash.
-    size_t decode_hash0 = hash_fn(logist_base_ptr, model_config.vocab_size);
-    size_t decode_hash1 = hash_fn(logist_base_ptr + model_config.vocab_size, model_config.vocab_size);
+    size_t decode_hash0 = hash_fn(logist_base_ptr, model_config->vocab_size);
+    size_t decode_hash1 = hash_fn(logist_base_ptr + model_config->vocab_size, model_config->vocab_size);
     EXPECT_EQ(decode_hash0, decode_hash1);
 
     // ///////////////////////// Mixed of context and decode ///////////////////
@@ -260,10 +258,10 @@ class DeepSeekV3DPTest : public testing::Test {
     ExecuteForward(mixed_forward_reqs);
 
     // Check data hash.
-    size_t mixed_hash4 = hash_fn(logist_base_ptr, model_config.vocab_size);
-    size_t mixed_hash2 = hash_fn(logist_base_ptr + model_config.vocab_size, model_config.vocab_size);
-    size_t mixed_hash5 = hash_fn(logist_base_ptr + (model_config.vocab_size * 2), model_config.vocab_size);
-    size_t mixed_hash3 = hash_fn(logist_base_ptr + (model_config.vocab_size * 3), model_config.vocab_size);
+    size_t mixed_hash4 = hash_fn(logist_base_ptr, model_config->vocab_size);
+    size_t mixed_hash2 = hash_fn(logist_base_ptr + model_config->vocab_size, model_config->vocab_size);
+    size_t mixed_hash5 = hash_fn(logist_base_ptr + (model_config->vocab_size * 2), model_config->vocab_size);
+    size_t mixed_hash3 = hash_fn(logist_base_ptr + (model_config->vocab_size * 3), model_config->vocab_size);
     EXPECT_EQ(mixed_hash4, mixed_hash5);
     EXPECT_EQ(mixed_hash4, context_hash0);
     EXPECT_EQ(mixed_hash2, mixed_hash3);
@@ -274,10 +272,9 @@ class DeepSeekV3DPTest : public testing::Test {
 TEST_F(DeepSeekV3DPTest, DataParallelTest) {
 #ifdef ENABLE_CUDA
   InitEnv();
-  model_config.is_quant = true;
-  model_config.weight_data_type = TYPE_BF16;
-  runtime_config.inter_data_type = model_config.weight_data_type;
-  model_config.quant_config.method = QUANT_BLOCK_FP8_E4M3;
+  model_config->weight_data_type = TYPE_BF16;
+  runtime_config.inter_data_type = model_config->weight_data_type;
+  std::static_pointer_cast<DeepSeekV3Config>(model_config)->quant_config.method = QUANT_BLOCK_FP8_E4M3;
   TestDeepSeekV3DPForward();
 #endif
 }
@@ -286,9 +283,8 @@ TEST_F(DeepSeekV3DPTest, OProjOutOfDPTest) {
 #ifdef ENABLE_CUDA
   setenv("ENABLE_O_PROJ_OUT_OF_DP", "1", 1);
   InitEnv();
-  model_config.is_quant = true;
-  model_config.weight_data_type = TYPE_BF16;
-  model_config.quant_config.method = QUANT_BLOCK_FP8_E4M3;
+  model_config->weight_data_type = TYPE_BF16;
+  std::static_pointer_cast<DeepSeekV3Config>(model_config)->quant_config.method = QUANT_BLOCK_FP8_E4M3;
   TestDeepSeekV3DPForward();
   unsetenv("ENABLE_O_PROJ_OUT_OF_DP");
 #endif

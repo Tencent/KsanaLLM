@@ -80,8 +80,8 @@ class ModelInputCurPairsTest : public testing::Test {
     context_->device = std::make_shared<DeviceContext>(1);
     context_->device->ext->InitNcclParam(nccl_uid);
 
-    env->GetModelConfig(model_config_);
-    InitPipelineConfigForTest(env, model_config_);
+    model_config_ = env->GetBaseModelConfig();
+    InitPipelineConfigForTest(env, *model_config_);
 
     auto block_cache_layout = GetTestModelCacheLayout(env);
     env->InitializeBlockManagerConfig(block_cache_layout);
@@ -93,8 +93,7 @@ class ModelInputCurPairsTest : public testing::Test {
     env->SetBlockManagerConfig(block_manager_config);
 
     env->GetRuntimeConfig(runtime_config_);
-    model_input_ =
-        std::make_unique<ModelInput>(model_config_, runtime_config_, /*rank=*/0, context_, block_cache_layout);
+    model_input_ = std::make_unique<ModelInput>(runtime_config_, /*rank=*/0, context_, block_cache_layout);
 
     FastPathController::GetInstance().ResetForTesting();
   }
@@ -107,12 +106,12 @@ class ModelInputCurPairsTest : public testing::Test {
 
   void ReinitFastPathGate(const BatchSchedulerConfig& bsc) {
     FastPathController::GetInstance().ResetForTesting();
-    FastPathController::GetInstance().InitializeAtStartup(bsc, runtime_config_, model_config_);
+    FastPathController::GetInstance().InitializeAtStartup(bsc, runtime_config_, model_config_->type);
   }
 
   std::filesystem::path temp_model_dir_;
   std::shared_ptr<Context> context_;
-  ModelConfig model_config_;
+  std::shared_ptr<BaseModelConfig> model_config_;
   RuntimeConfig runtime_config_;
   std::unique_ptr<ModelInput> model_input_;
 };

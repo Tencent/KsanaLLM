@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "device/common_device.h"
-#include "runtime/profile_metrics.h"
 #include "fmt/core.h"
 #include "runtime/infer_stage.h"
 #include "profiler/profile_event.h"
@@ -28,7 +27,7 @@ SimpleDecoderLayer::SimpleDecoderLayer(int layer_idx, bool is_neox, bool add_qkv
 
   adds_ = std::make_shared<Add>(creation_context);
 
-  bool use_qk_norm = model_creation_config.attn_config.use_qk_norm;
+  bool use_qk_norm = model_creation_config.attn_config.layer_info.base_cfg->use_qk_norm;
   mha_ = std::make_shared<MultiHeadAttention>(layer_idx, is_neox, add_qkv_bias, use_qk_norm, creation_context,
                                               model_creation_config);
   mlps_ = std::make_shared<TwoLayeredFFN>(layer_idx, creation_context, model_creation_config);

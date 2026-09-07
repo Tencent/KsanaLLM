@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 
+#include "models/deepseek_v3/deepseek_v3_config.h"
 #include "models/quant/quant_weight.h"
 #include "tests/test.h"
 #include "utils/singleton.h"
@@ -57,7 +58,7 @@ class QuantWeightLoadTest : public testing::Test {
   std::vector<ArrayInfo> gate_g_idx_arrays_;
   std::vector<ArrayInfo> up_g_idx_arrays_;
   std::vector<ArrayInfo> down_g_idx_arrays_;
-  ModelConfig model_config_;
+  DeepSeekV3Config model_config_;
   RuntimeConfig runtime_config_;
   std::shared_ptr<Context> context_{nullptr};
   std::unordered_map<std::string, Tensor> weights_map_;
