@@ -14,6 +14,7 @@
 namespace ksana_llm {
 
 static std::vector<int64_t> s_children_pids;
+static volatile sig_atomic_t s_ignore_child_exit = 0;
 
 void SignalHandlerWhenParentExit(int signum, siginfo_t* info, void* context) {
   pid_t parent_pid = info->si_pid;
@@ -26,6 +27,9 @@ void SignalHandlerWhenParentExit(int signum, siginfo_t* info, void* context) {
 
 void SignalHandlerWhenChildExit(int signum, siginfo_t* info, void* context) {
   pid_t child_pid = info->si_pid;
+  if (s_ignore_child_exit) {
+    return;
+  }
   // If s_children_pids is empty, that means, executors is not regestered yet.
   if (s_children_pids.empty() ||
       std::find(s_children_pids.begin(), s_children_pids.end(), child_pid) != std::end(s_children_pids)) {
@@ -60,6 +64,8 @@ void SetupSignalHandler(int signum, void (*handler)(int, siginfo_t*, void*)) {
 }
 
 void SetMonitoredChildPids(const std::vector<int64_t>& pids) { s_children_pids = pids; }
+
+void IgnoreChildExitWatchdog() { s_ignore_child_exit = 1; }
 
 void MonitorParent() {
   // Receive SIGTERM if parent exited.

@@ -383,18 +383,23 @@ TEST(ModelPerfMacroTest, EndNoSyncAccumulatesRegisteredOp) {
   EXPECT_GE(op_metrics->cumulative_time_ns, 0);
 }
 
-TEST(ModelPerfMacroTest, EndWithSyncOpsFalseAccumulatesWithoutDeviceSync) {
+TEST(ModelPerfMacroTest, EndWithSyncOpsFalseDoesNotAccumulate) {
   const ForwardProfileOpId custom_op = RegisterTestOp("profile_metrics_test_sync_ops_false");
   ForwardPerfMetrics metrics;
   SetModelPerfSyncOps(false);
   MODEL_PERF_OP_BEGIN(&metrics, timer);
   MODEL_PERF_OP_END(&metrics, custom_op, timer);
+  MODEL_PERF_OP_END_NOSYNC(&metrics, custom_op, timer);
+#ifdef ENABLE_CUDA
+  SetDevice(0);
+  Stream stream;
+  MODEL_PERF_OP_END_STREAM(&metrics, custom_op, timer, stream);
+  stream.Destroy();
+#endif
   SetModelPerfSyncOps(true);
 
-  const LayerPerfMetrics* op_metrics = metrics.GetOp(custom_op);
-  ASSERT_NE(op_metrics, nullptr);
-  EXPECT_EQ(op_metrics->count, 1);
-  EXPECT_GE(op_metrics->cumulative_time_ns, 0);
+  EXPECT_EQ(metrics.GetOp(custom_op), nullptr);
+  EXPECT_TRUE(metrics.ops.empty());
 }
 
 TEST(ModelPerfMacroTest, EndNoSyncSkipsWhenMetricsNull) {

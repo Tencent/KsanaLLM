@@ -2,7 +2,8 @@
  *
  * ModelPerfBackend：基于配置文件驱动固定 batch 执行的性能采集调度后端。
  *
- * 激活条件：ENABLE_MODEL_PERF=1 + MODEL_PERF_CONFIG=<path>
+ * 标准激活（双开关，缺一则不进入本模式）：ENABLE_MODEL_PERF=1
+ *   且 serving --model-perf-config=<path> [--model-perf-output-dir=<dir>]
  * 架构：直接实现 ScheduleBackendInterface，与 ContinuousBatchingBackend 无任何继承或组合关系。
  *
  * 调度流程：
@@ -67,6 +68,8 @@ struct ProfileMetricsSummary {
 
 struct ModelPerfConfig {
   std::string output_file;
+  std::string output_dir;
+  std::string profile_tool = "none";
   std::string metrics_granularity = "batch";  // 预留，当前仅支持 "batch"
   ModelPerfOutputLevel output_level = ModelPerfOutputLevel::kDetail;
   // input_tokens 生成的全局种子；各请求在此基础叠加偏移，保证可复现且互不重复。
@@ -90,10 +93,24 @@ struct PerfDpBatchSpec {
 
 struct PerfBatchSpec {
   std::string batch_id;
+  size_t json_batch_idx = 0;
   int warmup_rounds = 0;
   int stat_rounds = 1;
   std::vector<PerfDpBatchSpec> dp_batches;
 };
+
+struct SkippedBatchRecord {
+  std::string batch_id;
+  size_t json_batch_idx = 0;
+  std::string reason;
+  size_t query_token_sum = 0;
+  size_t max_step_token_num = 0;
+};
+
+// ENABLE_MODEL_PERF=1。单独为真不得激活 ModelPerf。
+bool ModelPerfEnvEnabled();
+// 双开关：环境变量为 1 且 CLI 配置路径非空。
+bool ModelPerfRequested(const std::string& config_path);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 单个 perf 请求的状态跟踪（Schedule/UpdateWithGenerationResult 共享）
@@ -121,7 +138,8 @@ class EventDrivenScheduleProcessor;  // 前向声明
 class ModelPerfBackend : public ScheduleBackendInterface {
  public:
   ModelPerfBackend(const BatchSchedulerConfig& batch_scheduler_config, const std::string& config_path,
-                   uint32_t vocab_size, size_t block_token_num);
+                   uint32_t vocab_size, size_t block_token_num, size_t attn_dp_size = 1,
+                   const std::string& output_dir = "");
   ~ModelPerfBackend() override = default;
 
   // 由 inference_engine 在 SetScheduleBackend 之后调用，供 StartPerf 使用。
@@ -132,8 +150,7 @@ class ModelPerfBackend : public ScheduleBackendInterface {
   void StartPerf();
 
   // 禁用 PreSchedule 中的 timeout / abort 扫描（ModelPerfBackend 自行控制请求生命周期）
-  void PreSchedule(const ScheduleContext& context,
-                   const std::vector<std::shared_ptr<PlanningBatch>>& planning_batches,
+  void PreSchedule(const ScheduleContext& context, const std::vector<std::shared_ptr<PlanningBatch>>& planning_batches,
                    std::vector<ScheduleBackendEvent>& events) override {}
 
   // 从 prefilling_reqs 取 perf 请求：
@@ -144,8 +161,7 @@ class ModelPerfBackend : public ScheduleBackendInterface {
 
   // 每轮执行完毕后：清理 inflight 状态，决定是否进入下一轮或发出 kStopRequest
   void UpdateWithGenerationResult(size_t multi_batch_id, const GenerationOutputGroup& generation_output,
-                                  const ScheduleContext& context,
-                                  std::vector<ScheduleBackendEvent>& events) override;
+                                  const ScheduleContext& context, std::vector<ScheduleBackendEvent>& events) override;
 
   void Stop() override;
 
@@ -154,6 +170,8 @@ class ModelPerfBackend : public ScheduleBackendInterface {
 
   // 对多轮 stat 指标计算均值与总体标准差。
   static ProfileMetricsSummary ComputeProfileMetricsSummary(const std::vector<ProfileMetrics>& metrics);
+
+  bool IsNsysProfileEnabled() const { return config_.profile_tool == "nsys"; }
 
  private:
   // 解析 config_path 中的 JSON 配置（失败则 KLLM_THROW）
@@ -165,14 +183,19 @@ class ModelPerfBackend : public ScheduleBackendInterface {
   bool AllocateKvBlocksForReq(const std::shared_ptr<InferRequest>& req, size_t prefix_len, size_t total_token_len,
                               CacheManagerInterface& cache_manager);
 
-  // 写出聚合结果 JSON 文件
+  // 写出聚合结果 JSON 文件（失败则 KLLM_THROW）
   void Finalize();
+  void WriteEffectiveConfigSnapshot(const std::string& batch_config_path);
+
+  void EmitStopForAllPerfReqs(const ScheduleContext& context, std::vector<ScheduleBackendEvent>& events,
+                              const Status& status);
 
   // ── 配置 ───────────────────────────────────────────────────────────────────
   ModelPerfConfig config_;
   std::vector<PerfBatchSpec> batches_;
   uint32_t vocab_size_ = 0;
   size_t block_token_num_ = 0;
+  size_t attn_dp_size_ = 1;
 
   // ── 调度器引用 ─────────────────────────────────────────────────────────────
   std::weak_ptr<EventDrivenScheduleProcessor> processor_;
@@ -181,6 +204,7 @@ class ModelPerfBackend : public ScheduleBackendInterface {
   // ── 当前 batch 的多轮状态（调度器线程与 StartPerf 线程协同）──────────────
   // 当前 batch 的总轮数（warmup + stat）
   int total_rounds_ = 0;
+  size_t current_batch_idx_ = 0;
   // 当前已执行的轮次（每次 UpdateWithGenerationResult 完成后递增）
   int round_idx_ = 0;
   // 当前 batch 的 stat 轮数起始索引（= warmup_rounds）
@@ -190,6 +214,7 @@ class ModelPerfBackend : public ScheduleBackendInterface {
   int64_t stat_end_ms_ = 0;
   // 是否需要在下次 Schedule 中恢复快照（非首轮时由 UpdateWithGenerationResult 设置）
   bool needs_reset_ = false;
+  bool oom_failed_ = false;
 
   // req_id → PerfReqState（Schedule 写入，UpdateWithGenerationResult 读取）
   // 受 req_spec_mutex_ 保护（StartPerf 线程写，Schedule/Update 在调度器线程读写）
@@ -205,6 +230,7 @@ class ModelPerfBackend : public ScheduleBackendInterface {
     std::vector<ProfileMetrics> stat_metrics;
   };
   std::vector<BatchResult> results_;
+  std::vector<SkippedBatchRecord> skipped_batches_;
 };
 
 }  // namespace ksana_llm

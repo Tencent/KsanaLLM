@@ -3,6 +3,8 @@
 ==============================================================================*/
 #pragma once
 
+#include <string>
+
 #include "configure/context.h"
 #include "configure/environment.h"
 #include "endpoints/local/local_endpoint.h"
@@ -15,7 +17,8 @@ namespace ksana_llm {
 class InferenceService {
  public:
   InferenceService(const EndpointConfig &endpoint_config, std::shared_ptr<Environment> env,
-                   std::shared_ptr<Context> context);
+                   std::shared_ptr<Context> context, const std::string &model_perf_config = "",
+                   const std::string &model_perf_output_dir = "");
   ~InferenceService();
 
   void SetIpcFuncWrapper(std::shared_ptr<IpcFuncWrapper> ipc_func_wrapper);

@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from typing import Optional, Dict, List
 import yaml
 from transformers import AutoConfig
-
 from utilize.logger import update_log_config_from_yaml, get_logger
+
+from .model_perf_args import resolve_model_perf_args
 
 logger = get_logger(__name__)
 
@@ -60,6 +61,12 @@ class EngineArgs:
     mooncake_http_port: int = 8080
     mooncake_rpc_port: int = 50051
     mooncake_metrics_port: int = 9003
+    # Standard ModelPerf CLI. Derived fields are populated from the entry JSON
+    # and travel with EngineArgs through multiprocessing spawn.
+    model_perf_config: Optional[str] = None
+    model_perf_output_dir: Optional[str] = None
+    model_perf_profile_tool: str = "none"
+    model_perf_capture_stat_range: bool = False
 
     @classmethod
     def from_config_file(cls, config_file: str) -> "EngineArgs":
@@ -242,6 +249,18 @@ class EngineArgs:
             help="Serving config file.",
         )
         parser.add_argument(
+            "--model-perf-config",
+            type=str,
+            default=None,
+            help="ModelPerf entry JSON. Activates only together with ENABLE_MODEL_PERF=1.",
+        )
+        parser.add_argument(
+            "--model-perf-output-dir",
+            type=str,
+            default=None,
+            help="ModelPerf artifact directory (required for profile_tool=nsys).",
+        )
+        parser.add_argument(
             "--tokenizer_path", type=str, default=None, help="Tokenizer directory."
         )
         parser.add_argument(
@@ -366,6 +385,15 @@ class EngineArgs:
 
         # Initialize EngineArgs from the config file
         engine_args = cls.from_config_file(args.config_file)
+        (
+            engine_args.model_perf_config,
+            engine_args.model_perf_output_dir,
+            engine_args.model_perf_profile_tool,
+            engine_args.model_perf_capture_stat_range,
+        ) = resolve_model_perf_args(
+            args.model_perf_config,
+            args.model_perf_output_dir,
+        )
 
         # Override attributes if provided via CLI arguments
         if args.tokenizer_path is not None:

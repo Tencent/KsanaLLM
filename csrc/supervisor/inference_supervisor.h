@@ -16,7 +16,8 @@ namespace ksana_llm {
 class InferenceSupervisor {
  public:
   InferenceSupervisor(const std::string& config_file, bool is_engine, int executor_id,
-                      const std::string& json_model_override_args = "");
+                      const std::string& json_model_override_args = "", const std::string& model_perf_config = "",
+                      const std::string& model_perf_output_dir = "");
   ~InferenceSupervisor();
 
   // Initialize ipc resources.
@@ -41,6 +42,8 @@ class InferenceSupervisor {
 
  private:
   std::string config_file_;
+  std::string model_perf_config_;
+  std::string model_perf_output_dir_;
   bool is_engine_ = false;
   int executor_id_ = -1;
 

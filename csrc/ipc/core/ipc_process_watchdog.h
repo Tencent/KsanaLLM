@@ -17,4 +17,7 @@ void MonitorChildren();
 // only specific pids is monitored.
 void SetMonitoredChildPids(const std::vector<int64_t>& pids);
 
+// Keep the engine alive while expected profiler children flush and exit.
+void IgnoreChildExitWatchdog();
+
 }  // namespace ksana_llm

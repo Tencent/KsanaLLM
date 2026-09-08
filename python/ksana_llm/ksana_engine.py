@@ -243,6 +243,8 @@ class KsanaLLMEngine:
         endpoint_config: EndpointConfig,
         pre_post_processor: TokenizerProcessorOpBase,
         json_model_override_args: str = None,
+        model_perf_config: str = None,
+        model_perf_output_dir: str = None,
     ):
         """Initialize a KsanaLLMEngine instance.
 
@@ -275,7 +277,12 @@ class KsanaLLMEngine:
 
         # The serving instance.
         self._serving = libtorch_serving.Serving(
-            self._config_file, True, -1, _json_override
+            self._config_file,
+            True,
+            -1,
+            _json_override,
+            model_perf_config or "",
+            model_perf_output_dir or "",
         )
 
         self._ksana_plugin = KsanaPlugin(plugin_config)
@@ -358,6 +365,8 @@ class KsanaLLMEngine:
             endpoint_config=endpoint_config,
             pre_post_processor=pre_post_processor,
             json_model_override_args=args.json_model_override_args,
+            model_perf_config=args.model_perf_config,
+            model_perf_output_dir=args.model_perf_output_dir,
         )
 
     def _build_generator_config(

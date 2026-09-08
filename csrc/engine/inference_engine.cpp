@@ -30,6 +30,7 @@
 #include "engine/model_driver.h"
 #include "executor/layer_progress_tracker.h"
 #include "global_cache_connector/global_cache_connector_factory.h"
+#include "ipc/core/ipc_process_watchdog.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "pd_v2/configure/pd_v2_connector_config_builder.h"
 #include "pd_v2/configure/pd_v2_runtime_config.h"
@@ -55,8 +56,13 @@
 namespace ksana_llm {
 
 InferenceEngine::InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Request>>> &request_queue,
-                                 std::shared_ptr<Environment> env, std::shared_ptr<Context> context)
-    : env_(env), context_(context), request_queue_(request_queue) {
+                                 std::shared_ptr<Environment> env, std::shared_ptr<Context> context,
+                                 const std::string &model_perf_config, const std::string &model_perf_output_dir)
+    : env_(env),
+      context_(context),
+      model_perf_config_(model_perf_config),
+      model_perf_output_dir_(model_perf_output_dir),
+      request_queue_(request_queue) {
   schedule_output_pool_ = std::make_shared<ScheduleOutputPool>();
   if (!context_->global->IsDistributedWorker()) {
     sampling_output_pool_ = std::make_shared<SamplingOutputPool>();
@@ -522,6 +528,9 @@ Status InferenceEngine::Initialize() {
       schedule_processor_ = event_driven_schedule_processor;
       schedule_processor_->Initialize(nullptr);
     } else {
+      if (ModelPerfRequested(model_perf_config_)) {
+        KLLM_THROW("ModelPerf requires event-driven scheduler (scheduler_type=1); refusing to start serving");
+      }
       auto batch_scheduler =
           std::make_shared<BatchScheduler>(batch_scheduler_config, runtime_config, schedule_output_pool_);
       for (size_t dp_id = 0; dp_id < context_->global->GetAttentionDataParallelSize(); ++dp_id) {
@@ -681,16 +690,15 @@ Status InferenceEngine::DoWarmupRun() {
 bool InferenceEngine::InitModelPerfBackend(
     std::shared_ptr<EventDrivenScheduleProcessor> event_driven_schedule_processor,
     const BatchSchedulerConfig &batch_scheduler_config) {
-  const char *enable_model_perf_env = std::getenv("ENABLE_MODEL_PERF");
-  const char *model_perf_config_env = std::getenv("MODEL_PERF_CONFIG");
-  const bool use_model_perf = (enable_model_perf_env != nullptr && std::string(enable_model_perf_env) == "1") &&
-                              (model_perf_config_env != nullptr && std::string(model_perf_config_env).size() > 0);
-
-  if (!use_model_perf) {
+  if (!ModelPerfRequested(model_perf_config_)) {
+    if (!model_perf_config_.empty()) {
+      KLLM_LOG_WARNING << "Ignoring --model-perf-config because ENABLE_MODEL_PERF is not 1; keeping serving";
+    }
     return false;
   }
+  const std::string &config_path = model_perf_config_;
 
-  KLLM_LOG_INFO << "ModelPerfBackend activated. config=" << model_perf_config_env;
+  KLLM_LOG_INFO << "ModelPerfBackend activated. config=" << config_path << ", output_dir=" << model_perf_output_dir_;
 
   auto cache_model_cfg = env_->GetBaseModelConfig();
   if (!cache_model_cfg) {
@@ -706,13 +714,13 @@ bool InferenceEngine::InitModelPerfBackend(
     KLLM_THROW(fmt::format("ModelPerfBackend: failed to get RuntimeConfig: {}", runtime_config_status.GetMessage()));
   }
 
+  const size_t attn_dp_size = context_->global->GetAttentionDataParallelSize();
   auto model_perf_backend = std::make_shared<ModelPerfBackend>(
-      batch_scheduler_config, std::string(model_perf_config_env), cache_model_cfg->vocab_size,
-      runtime_config.attn_backend_config.block_token_num);
+      batch_scheduler_config, config_path, cache_model_cfg->vocab_size,
+      runtime_config.attn_backend_config.block_token_num, attn_dp_size, model_perf_output_dir_);
   event_driven_schedule_processor->SetScheduleBackend(model_perf_backend);
 
   // 使用专用 balancer（透传 attn_dp_group_id，不做轮询覆写）
-  const size_t attn_dp_size = context_->global->GetAttentionDataParallelSize();
   auto model_perf_balancer = std::make_shared<ModelPerfWorkloadBalancer>(attn_dp_size);
   event_driven_schedule_processor->SetWorkloadBalancer(model_perf_balancer);
 
@@ -931,6 +939,11 @@ Status InferenceEngine::Start() {
   if (model_perf_backend_ != nullptr) {
     KLLM_LOG_INFO << "ModelPerfBackend active: starting performance profiling (replacing DoWarmupRun)";
     model_perf_backend_->StartPerf();
+    if (model_perf_backend_->IsNsysProfileEnabled()) {
+      KLLM_LOG_INFO << "ModelPerfBackend: profiling complete, waiting for nsys shutdown";
+      IgnoreChildExitWatchdog();
+      return Status();
+    }
     KLLM_LOG_INFO << "ModelPerfBackend: profiling complete, exiting";
     std::cout << "ModelPerfBackend: profiling complete, exiting." << std::endl;
     _exit(0);

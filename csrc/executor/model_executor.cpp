@@ -100,6 +100,10 @@ Status ModelExecutor::Forward(std::shared_ptr<NewModelInput> model_input, Hidden
   }
 #endif
   if (need_profile && current_sub != nullptr) {
+    // Spec §5.1: forward_time_ns is always device-synced, independent of sync_ops.
+#ifdef ENABLE_CUDA
+    DeviceSynchronize();
+#endif
     current_sub->forward_time_ns = ModelPerfNowNs() - forward_begin_ns;
     model_instance_->SetForwardProfileMetrics(nullptr, nullptr);
   }

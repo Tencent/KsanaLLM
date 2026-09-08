@@ -481,6 +481,11 @@ class KsanaService:
 
         self._service.initialize()
 
+        # ModelPerf has completed synchronously. Let serving_server finalize
+        # per-executor nsys sessions instead of entering the serving loop.
+        if getattr(self._engine_args, "model_perf_profile_tool", "none") == "nsys":
+            return
+
         if self._engine_args.endpoint != "python":
             signal.pause()
             sys.exit(0)

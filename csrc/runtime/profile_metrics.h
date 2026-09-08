@@ -102,16 +102,17 @@ struct ProfileMetrics {
 // metrics_ptr == nullptr 时宏完全空展开，零运行时开销。
 // ──────────────────────────────────────────────────────────────────────────────
 
-// MODEL_PERF_OP_END / END_STREAM 是否 Device/StreamSynchronize。缺省 true（与现网一致）。
-// L2 nsys 趟由 ModelPerfBackend::StartPerf 按 config.sync_ops 调用 setter。
+// MODEL_PERF_OP_END* 是否采集算子桶。false 时不 Accumulate（禁止 launch 墙钟写入 ops.*）。
+// 由 ModelPerfBackend::StartPerf 按 config.sync_ops 调用 setter。
 void SetModelPerfSyncOps(bool sync_ops);
 bool ModelPerfSyncOpsEnabled();
 
 inline void ModelPerfOpEnd(ForwardPerfMetrics* metrics, ForwardProfileOpId profile_op_id, int64_t begin_ns) {
   if (metrics != nullptr && ForwardProfileOpRegistry::IsValid(profile_op_id)) {
-    if (ModelPerfSyncOpsEnabled()) {
-      DeviceSynchronize();
+    if (!ModelPerfSyncOpsEnabled()) {
+      return;
     }
+    DeviceSynchronize();
     metrics->Accumulate(profile_op_id, ModelPerfNowNs() - begin_ns);
   }
 }
@@ -119,15 +120,19 @@ inline void ModelPerfOpEnd(ForwardPerfMetrics* metrics, ForwardProfileOpId profi
 inline void ModelPerfOpEndStream(ForwardPerfMetrics* metrics, ForwardProfileOpId profile_op_id, int64_t begin_ns,
                                  Stream& stream) {
   if (metrics != nullptr && ForwardProfileOpRegistry::IsValid(profile_op_id)) {
-    if (ModelPerfSyncOpsEnabled()) {
-      StreamSynchronize(stream);
+    if (!ModelPerfSyncOpsEnabled()) {
+      return;
     }
+    StreamSynchronize(stream);
     metrics->Accumulate(profile_op_id, ModelPerfNowNs() - begin_ns);
   }
 }
 
 inline void ModelPerfOpEndNoSync(ForwardPerfMetrics* metrics, ForwardProfileOpId profile_op_id, int64_t begin_ns) {
   if (metrics != nullptr && ForwardProfileOpRegistry::IsValid(profile_op_id)) {
+    if (!ModelPerfSyncOpsEnabled()) {
+      return;
+    }
     metrics->Accumulate(profile_op_id, ModelPerfNowNs() - begin_ns);
   }
 }

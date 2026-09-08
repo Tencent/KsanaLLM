@@ -79,8 +79,8 @@ This document lists all environment variables consumed by the KsanaLLM project (
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
-| `ENABLE_MODEL_PERF` | Enable model perf instrumentation | None |
-| `MODEL_PERF_CONFIG` | Path to model perf JSON config | None |
+| `ENABLE_MODEL_PERF` | ModelPerf 防误开开关；必须为 `1`，并同时给出 `--model-perf-config` 才进入测量模式 | Unset |
+| `MODEL_PERF_CONFIG` | 忽略；不得单独激活 ModelPerf | None |
 | `ENABLE_MODEL_CACHE` | Enable serialized weight cache load/store | Unset |
 | `MODEL_CACHE_PATH` | Base path for cached model weights | `model_config_.path` |
 | `ENABLE_OLD_LOADER` | Force old weight loader path | Unset |

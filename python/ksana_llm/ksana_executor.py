@@ -39,7 +39,12 @@ class KsanaExecutor:
 
         # The serving instance.
         self._serving = libtorch_serving.Serving(
-            engine_args.config_file, False, executor_id, _json_override
+            engine_args.config_file,
+            False,
+            executor_id,
+            _json_override,
+            getattr(engine_args, "model_perf_config", None) or "",
+            getattr(engine_args, "model_perf_output_dir", None) or "",
         )
 
     def init_ipc(self):

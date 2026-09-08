@@ -17,7 +17,8 @@ namespace ksana_llm {
 class ServingOp : public torch::jit::CustomClassHolder {
  public:
   ServingOp(const std::string &config_file, bool is_engine, int executor_id,
-            const std::string &json_model_override_args = "");
+            const std::string &json_model_override_args = "", const std::string &model_perf_config = "",
+            const std::string &model_perf_output_dir = "");
   ~ServingOp();
 
   // Initialize ipc resources.

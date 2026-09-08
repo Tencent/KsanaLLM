@@ -35,7 +35,8 @@ class PdV2PrefillEndpoint;
 class InferenceEngine {
  public:
   explicit InferenceEngine(Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue,
-                           std::shared_ptr<Environment> env, std::shared_ptr<Context> context);
+                           std::shared_ptr<Environment> env, std::shared_ptr<Context> context,
+                           const std::string& model_perf_config = "", const std::string& model_perf_output_dir = "");
   ~InferenceEngine();
 
   // Initialize inference engine:
@@ -63,8 +64,8 @@ class InferenceEngine {
   // Do warmup run.
   Status DoWarmupRun();
 
-  // 初始化 ModelPerfBackend（仅在环境变量 ENABLE_MODEL_PERF=1 + MODEL_PERF_CONFIG 有效时调用）。
-  // 返回是否成功激活了 ModelPerfBackend。
+  // 初始化 ModelPerfBackend（标准 CLI；兼容历史环境变量别名）。
+  // 非 event-driven 调度下若已启用，Initialize 必须失败，禁止静默对外服务。
   bool InitModelPerfBackend(std::shared_ptr<EventDrivenScheduleProcessor> event_driven_schedule_processor,
                             const BatchSchedulerConfig& batch_scheduler_config);
 
@@ -96,6 +97,9 @@ class InferenceEngine {
  private:
   std::shared_ptr<Environment> env_;
   std::shared_ptr<Context> context_;
+  // Explicit serving CLI values. Empty values retain the legacy env fallback.
+  std::string model_perf_config_;
+  std::string model_perf_output_dir_;
 
   // The channel used to pass request from endpoint.
   Channel<std::pair<Status, std::shared_ptr<Request>>>& request_queue_;
@@ -106,7 +110,7 @@ class InferenceEngine {
   // The scheduler used for inference engine.
   std::shared_ptr<ScheduleProcessorInterface> schedule_processor_ = nullptr;
 
-  // 仅在 ENABLE_MODEL_PERF=1 时非空；用于在 Start() 中跳过 warmup。
+  // 仅在 ModelPerf 启用时非空；用于在 Start() 中跳过 warmup。
   std::shared_ptr<ModelPerfBackend> model_perf_backend_ = nullptr;
 
   // object pool of schedule and sampling output buffer.

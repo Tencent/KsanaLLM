@@ -22,8 +22,12 @@
 namespace ksana_llm {
 
 InferenceSupervisor::InferenceSupervisor(const std::string &config_file, bool is_engine, int executor_id,
-                                         const std::string &json_model_override_args) {
+                                         const std::string &json_model_override_args,
+                                         const std::string &model_perf_config,
+                                         const std::string &model_perf_output_dir) {
   config_file_ = config_file;
+  model_perf_config_ = model_perf_config;
+  model_perf_output_dir_ = model_perf_output_dir;
   is_engine_ = is_engine;
   executor_id_ = executor_id;
 
@@ -89,7 +93,8 @@ Status InferenceSupervisor::InitService(const EndpointConfig &endpoint_config, i
   SetMonitoredChildPids(executor_pids);
 
   // Start engine service.
-  inference_service_ = std::make_shared<InferenceService>(endpoint_config_, env_, context_);
+  inference_service_ =
+      std::make_shared<InferenceService>(endpoint_config_, env_, context_, model_perf_config_, model_perf_output_dir_);
   inference_service_->SetIpcFuncWrapper(ipc_func_wrapper_);
   inference_service_->Initialize();
 

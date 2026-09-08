@@ -6,17 +6,22 @@
 #include "batch_scheduler/event_driven_scheduler/model_perf/model_perf_backend.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <set>
+#include <unordered_set>
 
 #include "nlohmann/json.hpp"
 
 #include "batch_scheduler/event_driven_scheduler/event_driven_schedule_processor.h"
 #include "batch_scheduler/event_driven_scheduler/model_perf/model_perf_token_utils.h"
+#include "batch_scheduler/event_driven_scheduler/schedule_context.h"
 #include "profiler/timer.h"
 #include "utils/logger.h"
 #include "utils/request.h"
+#include "utils/ret_code.h"
 #include "utils/status.h"
 #include "utils/waiter.h"
 
@@ -89,49 +94,54 @@ nlohmann::json LayerPerfMetricsToJson(const LayerPerfMetrics& metrics) {
   return nlohmann::json{{"cumulative_time_ns", metrics.cumulative_time_ns}, {"count", metrics.count}};
 }
 
-nlohmann::json ForwardPerfMetricsToJson(const ForwardPerfMetrics& sub) {
+nlohmann::json ForwardPerfMetricsToJson(const ForwardPerfMetrics& sub, bool include_ops) {
   nlohmann::json sub_json;
   sub_json["forward_time_ns"] = sub.forward_time_ns;
-  nlohmann::json ops_json = nlohmann::json::object();
-  for (const auto& [op_id, metrics] : sub.ops) {
-    ops_json[ForwardProfileOpRegistry::Name(op_id)] = LayerPerfMetricsToJson(metrics);
+  if (include_ops) {
+    nlohmann::json ops_json = nlohmann::json::object();
+    for (const auto& [op_id, metrics] : sub.ops) {
+      ops_json[ForwardProfileOpRegistry::Name(op_id)] = LayerPerfMetricsToJson(metrics);
+    }
+    sub_json["ops"] = ops_json;
   }
-  sub_json["ops"] = ops_json;
   return sub_json;
 }
 
-nlohmann::json ProfileMetricsToRoundJson(const ProfileMetrics& m) {
+nlohmann::json ProfileMetricsToRoundJson(const ProfileMetrics& m, bool include_ops) {
   nlohmann::json round_json;
   round_json["schedule_forward_interval_ns"] = m.schedule_forward_interval_ns;
   nlohmann::json forward_metrics_json = nlohmann::json::object();
   for (const auto& [kind, sub] : m.forward_metrics) {
-    forward_metrics_json[ProfileMetrics::KindToString(kind)] = ForwardPerfMetricsToJson(sub);
+    forward_metrics_json[ProfileMetrics::KindToString(kind)] = ForwardPerfMetricsToJson(sub, include_ops);
   }
   round_json["forward_metrics"] = forward_metrics_json;
   return round_json;
 }
 
-nlohmann::json ForwardPerfMetricsSummaryToJson(const ForwardPerfMetricsSummary& summary) {
+nlohmann::json ForwardPerfMetricsSummaryToJson(const ForwardPerfMetricsSummary& summary, bool include_ops) {
   nlohmann::json summary_json;
   summary_json["forward_time_ns"] = MetricMeanStddevToJson(summary.forward_time_ns);
-  nlohmann::json ops_json = nlohmann::json::object();
-  for (const auto& [name, op_summary] : summary.ops) {
-    nlohmann::json op_json;
-    op_json["cumulative_time_ns"] = MetricMeanStddevToJson(op_summary.cumulative_time_ns);
-    op_json["count"] = MetricMeanStddevToJson(op_summary.count);
-    ops_json[name] = op_json;
+  if (include_ops) {
+    nlohmann::json ops_json = nlohmann::json::object();
+    for (const auto& [name, op_summary] : summary.ops) {
+      nlohmann::json op_json;
+      op_json["cumulative_time_ns"] = MetricMeanStddevToJson(op_summary.cumulative_time_ns);
+      op_json["count"] = MetricMeanStddevToJson(op_summary.count);
+      ops_json[name] = op_json;
+    }
+    summary_json["ops"] = ops_json;
   }
-  summary_json["ops"] = ops_json;
   return summary_json;
 }
 
-nlohmann::json ProfileMetricsSummaryToJson(const ProfileMetricsSummary& summary) {
+nlohmann::json ProfileMetricsSummaryToJson(const ProfileMetricsSummary& summary, bool include_ops) {
   nlohmann::json summary_json;
   summary_json["round_count"] = summary.round_count;
   summary_json["schedule_forward_interval_ns"] = MetricMeanStddevToJson(summary.schedule_forward_interval_ns);
   nlohmann::json forward_metrics_json = nlohmann::json::object();
   for (const auto& [kind, sub_summary] : summary.forward_metrics) {
-    forward_metrics_json[ProfileMetrics::KindToString(kind)] = ForwardPerfMetricsSummaryToJson(sub_summary);
+    forward_metrics_json[ProfileMetrics::KindToString(kind)] =
+        ForwardPerfMetricsSummaryToJson(sub_summary, include_ops);
   }
   summary_json["forward_metrics"] = forward_metrics_json;
   return summary_json;
@@ -149,17 +159,36 @@ ModelPerfOutputLevel ParseOutputLevel(const std::string& output_level) {
 
 }  // namespace
 
+bool ModelPerfEnvEnabled() {
+  const char* enable_model_perf_env = std::getenv("ENABLE_MODEL_PERF");
+  return enable_model_perf_env != nullptr && std::string(enable_model_perf_env) == "1";
+}
+
+bool ModelPerfRequested(const std::string& config_path) {
+  return ModelPerfEnvEnabled() && !config_path.empty();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 构造
 // ─────────────────────────────────────────────────────────────────────────────
 ModelPerfBackend::ModelPerfBackend(const BatchSchedulerConfig& batch_scheduler_config, const std::string& config_path,
-                                   uint32_t vocab_size, size_t block_token_num)
-    : ScheduleBackendInterface(batch_scheduler_config), vocab_size_(vocab_size), block_token_num_(block_token_num) {
+                                   uint32_t vocab_size, size_t block_token_num, size_t attn_dp_size,
+                                   const std::string& output_dir)
+    : ScheduleBackendInterface(batch_scheduler_config),
+      vocab_size_(vocab_size),
+      block_token_num_(block_token_num),
+      attn_dp_size_(attn_dp_size) {
   if (block_token_num_ == 0) {
     KLLM_THROW("ModelPerfBackend: block_token_num must be > 0");
   }
   if (vocab_size_ == 0) {
     KLLM_THROW("ModelPerfBackend: vocab_size from BaseModelConfig must be > 0");
+  }
+  if (attn_dp_size_ == 0) {
+    KLLM_THROW("ModelPerfBackend: attn_dp_size must be > 0");
+  }
+  if (!output_dir.empty()) {
+    config_.output_dir = std::filesystem::absolute(output_dir).string();
   }
   LoadConfig(config_path);
   KLLM_LOG_INFO << "ModelPerfBackend initialized, batches=" << batches_.size()
@@ -179,13 +208,33 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
   nlohmann::json cfg_json;
   cfg_file >> cfg_json;
 
-  config_.output_file = cfg_json.value("output_file", "model_perf_result.json");
+  std::filesystem::path output_file = cfg_json.value("output_file", "model_perf_result.json");
+  if (!config_.output_dir.empty() && output_file.is_relative()) {
+    output_file = std::filesystem::path(config_.output_dir) / output_file;
+  }
+  config_.output_file = output_file.string();
   config_.metrics_granularity = cfg_json.value("metrics_granularity", "batch");
   config_.output_level = ParseOutputLevel(cfg_json.value("output_level", "detail"));
   config_.token_seed = cfg_json.value("token_seed", static_cast<uint32_t>(42));
   config_.sync_ops = cfg_json.value("sync_ops", true);
-  config_.capture_stat_range =
-      cfg_json.value("capture_stat_range", false) || std::getenv("KSANA_MODEL_PERF_CAPTURE_STAT") != nullptr;
+  config_.profile_tool = cfg_json.value("profile_tool", "none");
+  if (config_.profile_tool != "none" && config_.profile_tool != "nsys") {
+    KLLM_THROW(
+        fmt::format("ModelPerfBackend: invalid profile_tool '{}', expected 'none' or 'nsys'", config_.profile_tool));
+  }
+  if (config_.profile_tool == "nsys" && config_.output_dir.empty()) {
+    KLLM_THROW("ModelPerfBackend: profile_tool=nsys requires --model-perf-output-dir");
+  }
+  config_.capture_stat_range = config_.profile_tool == "nsys" && cfg_json.value("capture_stat_range", false);
+
+  if (!config_.output_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(config_.output_dir, ec);
+    if (ec) {
+      KLLM_THROW(
+          fmt::format("ModelPerfBackend: cannot create output directory '{}': {}", config_.output_dir, ec.message()));
+    }
+  }
 
   if (!cfg_json.contains("batch_config")) {
     KLLM_THROW("ModelPerfBackend: model_perf_config.json missing 'batch_config' field");
@@ -205,16 +254,27 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
 
   const size_t max_step_token_num = batch_scheduler_config_.max_step_token_num;
   size_t skipped_batch_count = 0;
+  size_t json_i = 0;
 
   for (const auto& b : batch_json["batches"]) {
     PerfBatchSpec spec;
     spec.batch_id = b.value("batch_id", "");
+    spec.json_batch_idx = json_i;
     spec.warmup_rounds = b.value("warmup_rounds", 0);
     spec.stat_rounds = b.value("stat_rounds", 1);
+    if (spec.warmup_rounds + spec.stat_rounds <= 0) {
+      KLLM_THROW(fmt::format(
+          "ModelPerfBackend: batch '{}' has warmup_rounds({}) + stat_rounds({}) <= 0; at least one round is required",
+          spec.batch_id, spec.warmup_rounds, spec.stat_rounds));
+    }
 
     for (const auto& dp : b["dp_batches"]) {
       PerfDpBatchSpec dp_spec;
       dp_spec.dp_id = dp.value("dp_id", static_cast<size_t>(0));
+      if (dp_spec.dp_id >= attn_dp_size_) {
+        KLLM_THROW(fmt::format("ModelPerfBackend: batch '{}' dp_id={} is out of range (attn_dp_size={})", spec.batch_id,
+                               dp_spec.dp_id, attn_dp_size_));
+      }
       for (const auto& req : dp["requests"]) {
         PerfRequestSpec rs;
         rs.input_token_len = req.value("input_token_len", static_cast<size_t>(1));
@@ -230,11 +290,16 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
       KLLM_LOG_WARNING << "ModelPerfBackend: skip batch '" << spec.batch_id
                        << "': total query_token_num=" << query_token_sum
                        << " exceeds max_step_token_num=" << max_step_token_num;
+      skipped_batches_.push_back(SkippedBatchRecord{spec.batch_id, spec.json_batch_idx,
+                                                    "query_token_sum_exceeds_max_step_tokens", query_token_sum,
+                                                    max_step_token_num});
       ++skipped_batch_count;
+      ++json_i;
       continue;
     }
 
     batches_.push_back(spec);
+    ++json_i;
   }
 
   if (batches_.empty()) {
@@ -249,7 +314,47 @@ void ModelPerfBackend::LoadConfig(const std::string& config_path) {
     KLLM_LOG_WARNING << "ModelPerfBackend: skipped " << skipped_batch_count
                      << " batch(es) due to max_step_token_num limit=" << max_step_token_num;
   }
+  WriteEffectiveConfigSnapshot(batch_config_path);
   KLLM_LOG_INFO << "ModelPerfBackend: loaded " << batches_.size() << " batch spec(s)";
+}
+
+void ModelPerfBackend::WriteEffectiveConfigSnapshot(const std::string& batch_config_path) {
+  nlohmann::json snapshot = {
+      {"batch_config", batch_config_path},
+      {"output_file", config_.output_file},
+      {"output_level", config_.output_level == ModelPerfOutputLevel::kSummary ? "summary" : "detail"},
+      {"token_seed", config_.token_seed},
+      {"sync_ops", config_.sync_ops},
+      {"profile_tool", config_.profile_tool},
+      {"capture_stat_range", config_.capture_stat_range},
+      {"metrics_granularity", config_.metrics_granularity},
+  };
+
+  std::filesystem::path snapshot_dir;
+  if (!config_.output_dir.empty()) {
+    snapshot_dir = config_.output_dir;
+  } else {
+    snapshot_dir = std::filesystem::path(config_.output_file).parent_path();
+    if (snapshot_dir.empty()) {
+      snapshot_dir = std::filesystem::current_path();
+    }
+  }
+  const std::filesystem::path snapshot_path = snapshot_dir / "model_perf_config.json";
+  std::ofstream snapshot_file(snapshot_path);
+  if (!snapshot_file.is_open()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot write effective config snapshot '{}'", snapshot_path.string()));
+  }
+  snapshot_file << snapshot.dump(2);
+  snapshot_file.flush();
+  if (!snapshot_file.good()) {
+    KLLM_THROW(
+        fmt::format("ModelPerfBackend: failed while writing effective config snapshot '{}'", snapshot_path.string()));
+  }
+  snapshot_file.close();
+  if (snapshot_file.fail()) {
+    KLLM_THROW(
+        fmt::format("ModelPerfBackend: failed while closing effective config snapshot '{}'", snapshot_path.string()));
+  }
 }
 
 size_t ModelPerfBackend::ComputeBatchQueryTokenSum(const PerfBatchSpec& batch_spec) {
@@ -372,11 +477,13 @@ void ModelPerfBackend::StartPerf() {
     {
       std::lock_guard<std::mutex> lock(req_spec_mutex_);
       total_rounds_ = total_rounds;
+      current_batch_idx_ = batch_idx;
       round_idx_ = 0;
       stat_start_round_ = batch_spec.warmup_rounds;
       stat_start_ms_ = 0;
       stat_end_ms_ = 0;
       needs_reset_ = false;
+      oom_failed_ = false;
       perf_req_states_.clear();
       current_stat_metrics_.clear();
     }
@@ -406,7 +513,8 @@ void ModelPerfBackend::StartPerf() {
             const size_t total_token_len = req_spec.input_token_len + req_spec.query_token_num;
             const uint32_t req_seed =
                 config_.token_seed ^
-                static_cast<uint32_t>(batch_idx * 100000u + dp_spec.dp_id * 10000u + static_cast<size_t>(n));
+                static_cast<uint32_t>(batch_spec.json_batch_idx * 100000u + dp_spec.dp_id * 10000u +
+                                      static_cast<size_t>(n));
             GenerateTokens(total_token_len, req_seed, vocab_size_, python_input->input_tokens);
 
             auto req_ctx = std::make_shared<std::unordered_map<std::string, std::string>>();
@@ -460,6 +568,9 @@ void ModelPerfBackend::StartPerf() {
 
     // ── 等待所有请求完成（kStopRequest 触发后 req->Notify() 递减计数）─────
     batch_waiter->Wait();
+    if (oom_failed_) {
+      KLLM_THROW(fmt::format("ModelPerfBackend: KV allocation failed for batch '{}'", batch_spec.batch_id));
+    }
     KLLM_LOG_INFO << "ModelPerfBackend: batch='" << batch_spec.batch_id << "' all " << total_rounds << " round(s) done";
     int64_t stat_elapsed_ms = 0;
     {
@@ -600,8 +711,10 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
         req->kv_cached_token_num = 0;
 
         if (!AllocateKvBlocksForReq(req, prefix_len, total_token_len, *cache_manager)) {
-          KLLM_LOG_ERROR << "ModelPerfBackend: OOM for req_id=" << req->req_id << ", skipping";
-          continue;
+          KLLM_LOG_ERROR << "ModelPerfBackend: OOM for req_id=" << req->req_id;
+          oom_failed_ = true;
+          EmitStopForAllPerfReqs(context, events, Status(RET_DEVICE_MEM_ALLOCATE_FAILED, "ModelPerf KV alloc failed"));
+          return;
         }
         req->kv_cached_token_num = prefix_len;
 
@@ -640,9 +753,15 @@ void ModelPerfBackend::Schedule(const ScheduleContext& context,
   // 有 running reqs 时启用 profile_metrics
   if (planning_batch.running_req_num > 0) {
     planning_batch.enable_profile_metrics = true;
-    if (config_.capture_stat_range) {
-      planning_batch.model_perf_capture_start = (round_idx_ == stat_start_round_);
-      planning_batch.model_perf_capture_stop = (round_idx_ + 1 == total_rounds_);
+    if (config_.profile_tool == "nsys") {
+      if (config_.capture_stat_range && total_rounds_ > stat_start_round_) {
+        planning_batch.model_perf_capture_start = (round_idx_ == stat_start_round_);
+        planning_batch.model_perf_capture_stop = (round_idx_ + 1 == total_rounds_);
+      } else if (!config_.capture_stat_range) {
+        planning_batch.model_perf_capture_start = (current_batch_idx_ == 0 && round_idx_ == 0);
+        planning_batch.model_perf_capture_stop =
+            (current_batch_idx_ + 1 == batches_.size() && round_idx_ + 1 == total_rounds_);
+      }
     }
   }
 }
@@ -752,20 +871,72 @@ void ModelPerfBackend::Stop() {
 // ─────────────────────────────────────────────────────────────────────────────
 // Finalize：写出 JSON 结果文件
 // ─────────────────────────────────────────────────────────────────────────────
+void ModelPerfBackend::EmitStopForAllPerfReqs(const ScheduleContext& context, std::vector<ScheduleBackendEvent>& events,
+                                              const Status& status) {
+  const size_t multi_batch_id = 0;
+  std::unordered_set<int64_t> emitted;
+
+  auto emit_one = [&](size_t dp_idx, const std::shared_ptr<InferRequest>& req) {
+    if (req == nullptr || req->IsStopped()) {
+      return;
+    }
+    if (!perf_req_states_.count(req->req_id) || !emitted.insert(req->req_id).second) {
+      return;
+    }
+    req->finish_status = status;
+    req->finished = true;
+    ScheduleBackendEvent ev;
+    ev.type = ScheduleBackendEventType::kStopRequest;
+    ev.dp_idx = dp_idx;
+    ev.req_ptr = req;
+    ev.status = status;
+    events.push_back(std::move(ev));
+  };
+
+  for (size_t dp_idx = 0; dp_idx < attn_dp_size_; ++dp_idx) {
+    const DpScheduleState& dp_state = context.GetDpScheduleState(multi_batch_id, dp_idx);
+    for (const auto& req : dp_state.prefilling_reqs) {
+      emit_one(dp_idx, req);
+    }
+    for (const auto& req : dp_state.decoding_reqs) {
+      emit_one(dp_idx, req);
+    }
+    for (const auto& kv : dp_state.preprocessing_reqs) {
+      emit_one(dp_idx, kv.second);
+    }
+  }
+
+  for (const auto& [req_id, state] : perf_req_states_) {
+    if (emitted.count(req_id)) {
+      continue;
+    }
+    emit_one(state.dp_idx, context.GetReqById(req_id));
+  }
+}
+
 void ModelPerfBackend::Finalize() {
   nlohmann::json output_json;
   output_json["timing_mode"] = config_.sync_ops ? "sync" : "unsync";
+  output_json["skipped_batches"] = nlohmann::json::array();
+  for (const auto& skipped : skipped_batches_) {
+    output_json["skipped_batches"].push_back({{"batch_id", skipped.batch_id},
+                                              {"json_batch_idx", skipped.json_batch_idx},
+                                              {"reason", skipped.reason},
+                                              {"query_token_sum", skipped.query_token_sum},
+                                              {"max_step_token_num", skipped.max_step_token_num}});
+  }
   output_json["batches"] = nlohmann::json::array();
 
   for (const auto& br : results_) {
     nlohmann::json b_json;
     b_json["batch_id"] = br.batch_id;
-    b_json["stat_summary"] = ProfileMetricsSummaryToJson(ComputeProfileMetricsSummary(br.stat_metrics));
+    b_json["stat_summary"] =
+        ProfileMetricsSummaryToJson(ComputeProfileMetricsSummary(br.stat_metrics), config_.sync_ops);
 
     if (config_.output_level == ModelPerfOutputLevel::kDetail) {
       b_json["stat_rounds"] = nlohmann::json::array();
       for (const auto& m : br.stat_metrics) {
-        b_json["stat_rounds"].push_back(ProfileMetricsToRoundJson(m));
+        b_json["stat_rounds"].push_back(ProfileMetricsToRoundJson(m, config_.sync_ops));
       }
     }
 
@@ -774,10 +945,17 @@ void ModelPerfBackend::Finalize() {
 
   std::ofstream out_file(config_.output_file);
   if (!out_file.is_open()) {
-    KLLM_LOG_ERROR << "ModelPerfBackend: cannot write output file '" << config_.output_file << "'";
-    return;
+    KLLM_THROW(fmt::format("ModelPerfBackend: cannot write output file '{}'", config_.output_file));
   }
   out_file << output_json.dump(2);
+  out_file.flush();
+  if (!out_file.good()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: failed while writing output file '{}'", config_.output_file));
+  }
+  out_file.close();
+  if (out_file.fail()) {
+    KLLM_THROW(fmt::format("ModelPerfBackend: failed while closing output file '{}'", config_.output_file));
+  }
   KLLM_LOG_INFO << "ModelPerfBackend: results written to '" << config_.output_file << "'";
 }
 

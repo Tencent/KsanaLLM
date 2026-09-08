@@ -22,6 +22,7 @@ from ksana_llm import KsanaService
 from ksana_llm import KsanaExecutor
 from ksana_llm.nsys_executor_wrap import (
     consume_executor_entry_argv,
+    finalize_nsys_executors,
     load_executor_entry_payload,
     maybe_reexec_executor_under_nsys,
 )
@@ -173,6 +174,17 @@ if __name__ == '__main__':
     # Start service process.
     print("[engine] all executors spawned, starting service...", flush=True)
     service.start()
+
+    if getattr(engine_args, "model_perf_profile_tool", "none") == "nsys":
+        nsys_dir = os.path.join(engine_args.model_perf_output_dir, "nsys")
+        reports = finalize_nsys_executors(
+            nsys_dir, processes_list, num_gpus
+        )
+        print("[engine] nsys reports ready: %s" % reports, flush=True)
+        print("Ksana ModelPerf finished.", flush=True)
+        # Skip Python/C++ teardown (CUDA/IPC destructors can hang).
+        # Reports are already flushed; match JSON-only's abrupt exit semantics.
+        os._exit(0)
 
     # Wait child processes.
     for ctx in processes_list:

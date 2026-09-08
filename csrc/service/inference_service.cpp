@@ -15,7 +15,8 @@
 namespace ksana_llm {
 
 InferenceService::InferenceService(const EndpointConfig &endpoint_config, std::shared_ptr<Environment> env,
-                                   std::shared_ptr<Context> context) {
+                                   std::shared_ptr<Context> context, const std::string &model_perf_config,
+                                   const std::string &model_perf_output_dir) {
   KLLM_LOG_INFO << "Init inference service.";
 
   // Set distributed config.
@@ -29,7 +30,8 @@ InferenceService::InferenceService(const EndpointConfig &endpoint_config, std::s
   context->global->InitDistributedConfig();
 
   // Init inference engine.
-  inference_engine_ = std::make_shared<InferenceEngine>(request_queue_, env, context);
+  inference_engine_ =
+      std::make_shared<InferenceEngine>(request_queue_, env, context, model_perf_config, model_perf_output_dir);
 
   // Init local endpoint.
   local_endpoint_ = EndpointFactory::CreateLocalEndpoint(endpoint_config, request_queue_);

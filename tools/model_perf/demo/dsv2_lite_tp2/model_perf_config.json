@@ -4,5 +4,7 @@
   "metrics_granularity": "batch",
   "token_seed": 42,
   "sync_ops": true,
-  "batch_config": "batch_config.json"
+  "profile_tool": "none",
+  "capture_stat_range": false,
+  "batch_config": "../tools/model_perf/demo/dsv2_lite_tp2/batch_config.json"
 }
