@@ -62,6 +62,18 @@ class BlockingQueue {
     return value;
   }
 
+  // Stop 之后仍可取队头，用于排空残留；空队列返回默认值。
+  T PopFront() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (queue_.empty()) {
+      return T();
+    }
+    T value = std::move(queue_.front());
+    queue_.pop();
+    cond_.notify_all();
+    return value;
+  }
+
   // Blocking get with a timeout. Returns a default-constructed T() if the wait
   // times out (or the queue is closed). Callers must treat the default value as
   // "no item" (e.g. SchedEvent::IsEmpty()).

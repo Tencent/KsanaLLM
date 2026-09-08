@@ -1,0 +1,74 @@
+skill_version: "0.4.1"
+status: pending_verification
+complexity: XL
+work_type: feature
+subdomain: distributed
+cross_subdomains: [cache_manager, scheduler]
+
+source:
+  type: tapd
+  id: "1020421996137800308"
+  url: "https://tapd.woa.com/tapd_fe/20421996/story/detail/1020421996137800308"
+  workspace_id: "20421996"
+  fetch_status: n/a
+  upload_status: ok
+
+tapd_sync:
+  last_synced: "2026-09-01T20:09:09+08:00"
+  action: update
+  entry_type: stories
+  entry_id: "1020421996137800308"
+  workspace_id: "20421996"
+  fields: [description]
+  artifact: change-plan
+  skipped: null
+
+execution_env:
+  coding:
+    agent: "cursor-grok-4.6"
+    last_active: "2026-09-02T12:15:10+08:00"
+  container:
+    agent: "n/a"
+    last_run: null
+
+models:
+  review: opus
+
+handoff:
+  pending: true
+  manifest: 2-handoff-manifest.json
+  produced_at: "2026-09-01T20:42:53+08:00"
+  produced_by_commit: "d5b83eebefd66c212c95cd98530305e0520d8dd7"
+  consumed_at: null
+  consumed_by_commit: null
+
+verify_attempts: 0
+max_retries: 3
+
+artifacts:
+  clarification:      {produced_at: "2026-09-01T19:00:26+08:00", stale: false, revision: 1, produced_by_env: coding}
+  context-snapshot:    {produced_at: "2026-09-01T19:20:00+08:00", stale: false, revision: 2, produced_by_env: coding, updated_by_stages: [clarify, design]}
+  change-plan:         {produced_at: "2026-09-02T10:35:00+08:00", stale: false, revision: 3, produced_by_env: coding}
+  coding-snapshot:      {produced_at: "2026-09-01T20:42:53+08:00", stale: false, revision: 1, produced_by_env: coding}
+  verify-report:
+    compile:     {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    unit:        {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: n/a}
+    integration: {produced_at: null, stale: false, revision: 0, produced_by_env: n/a, result: not_run}
+  reviews:
+    - {produced_at: "2026-09-02T12:15:10+08:00", stale: false, revision: 1, filename: "20260902-1215-go_only.md", mode: go_only, model: "cursor-grok-4.6"}
+
+knowledge_base_feedback:
+  status: not_started
+  proposal_count: 0
+  applied_at: null
+
+status_history:
+  - {status: draft, at: "2026-09-01T16:40:00+08:00", by: /ai-clarify, env: coding, reason: "oral: GlobalCache on pipeline_para_size>=2"}
+  - {status: designing, at: "2026-09-01T19:20:00+08:00", by: /ai-design, env: coding, reason: "change-plan: pp_rank key + control-channel query fanout"}
+  - {status: pending_verification, at: "2026-09-01T20:42:53+08:00", by: /ai-go, env: coding, reason: "pp_rank key + control-channel query/put-done; handoff ready (working tree uncommitted)"}
+  - {status: pending_verification, at: "2026-09-02T12:15:10+08:00", by: /ai-review, env: coding, reason: "go_only review; model=cursor-grok-4.6 override; status unchanged"}
+
+skipped_phases: []
+paused_from: null
+blocked_reason: null
+blocked_at: null

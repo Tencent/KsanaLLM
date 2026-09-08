@@ -62,6 +62,14 @@ enum PacketType {
   CONTROL_REQ_ADD_REPORTER = 26,
   CONTROL_RSP_ADD_REPORTER = 27,
 
+  // master↔worker 全局 cache 查询：变长包，不走 Schedule 通道。
+  CONTROL_REQ_GLOBAL_CACHE_QUERY = 28,
+  CONTROL_RSP_GLOBAL_CACHE_QUERY = 29,
+
+  // worker 上报某张卡 Put 完成；回包只有 ack，没有 body。
+  CONTROL_REQ_GLOBAL_CACHE_PUT_DONE = 30,
+  CONTROL_RSP_GLOBAL_CACHE_PUT_DONE = 31,
+
   // unknown type.
   PACKET_TYPE_UNKNOWN = 255
 };

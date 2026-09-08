@@ -339,6 +339,9 @@ Status MooncakeConnector::Initialize(const GlobalCacheConnectorConfig& config) {
   // 避免多张卡重复上传内容完全一致的 block。
   device_id_ = config.device_id;
   device_count_ = config.device_count > 0 ? config.device_count : 1;
+  // key 隔离 PP stage；不改变本 stage 整包 layer_index=0。
+  pp_rank_ = config.pp_rank;
+  pp_size_ = config.pp_size > 0 ? config.pp_size : 1;
 
   // 5. Segment buffer
   // global_segment_size=0：dry-run，不挂本地 store 容量；Query 仍走 BatchIsExist（通常全 miss），Put 直接跳过。
@@ -473,7 +476,7 @@ int MooncakeConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_ids, 
       return start_block;
     }
     // SWA 按本卡 device_id_ 分 key（与主 KV 调用方 tp_rank 可能不同）。
-    swa_keys.push_back(MakeSwaBlockKey(block_hashes[hash_idx], device_id_, layer_index, bi));
+    swa_keys.push_back(MakeSwaBlockKey(block_hashes[hash_idx], device_id_, pp_rank_, layer_index, bi));
   }
 
   auto swa_exist = client_->BatchIsExist(swa_keys);
@@ -668,7 +671,7 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
     if (hash_idx >= block_hashes.size()) {
       break;
     }
-    fa_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi));
+    fa_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi));
   }
   if (fa_keys.empty()) {
     return Status();
@@ -736,7 +739,7 @@ Status MooncakeConnector::QueryAndFetch(const std::vector<int>& token_ids, size_
       if (hash_idx >= block_hashes.size()) {
         continue;
       }
-      pending_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi));
+      pending_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi));
       pending_block_indices.push_back(bi);
     }
 
@@ -1003,7 +1006,7 @@ Status MooncakeConnector::PutGlobalCacheBlocks(const std::vector<int>& token_ids
           ++global_idx;
           continue;
         }
-        std::string key = MakeBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi);
+        std::string key = MakeBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi);
         all_blocks.push_back({bi, ptr_idx, key});
         all_keys.push_back(key);
         ++ptr_idx;
@@ -1206,7 +1209,8 @@ Status MooncakeConnector::PutSwaBlocks(const std::vector<int>& token_ids, int tp
         std::min((block_idxs[i] + 1) * static_cast<size_t>(block_size), static_cast<size_t>(total_tokens));
     const std::string prefix_hash = HashTokenPrefix(token_ids.data(), prefix_len);
     // 调用方传入的 tp_rank 应为 device_id；与 AlignHitBoundaryBySwa 的 device_id_ 对齐。
-    const std::string key = MakeSwaBlockKey(prefix_hash, tp_rank, layer_index, static_cast<int>(block_idxs[i]));
+    const std::string key =
+        MakeSwaBlockKey(prefix_hash, tp_rank, pp_rank_, layer_index, static_cast<int>(block_idxs[i]));
     candidates.push_back({block_idxs[i], i, key});
     all_keys.push_back(key);
   }

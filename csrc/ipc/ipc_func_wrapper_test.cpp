@@ -24,6 +24,7 @@
 #include "device/device_utils.h"
 #include "ipc/core/ipc_func_types.h"
 #include "ipc/core/ipc_func_utils.h"
+#include "ipc/functions/global_cache_query_done.h"
 #ifdef ENABLE_MULTICAST
 #  include "ipc/functions/init_multicast_communication.h"
 #endif
@@ -642,6 +643,61 @@ TEST(IpcFuncWrapperPdV2CompressorSlotTest, SetFnWiresSharedCallable) {
   }
 
   wrapper->Shutdown();
+}
+
+TEST(IpcFuncWrapperGlobalCacheWiringTest, QueryDoneCollectorIsSetOnCallable) {
+  PrepareUniqueIpcShmName("gcd_col");
+  IpcFuncWrapper engine(/*executor_num=*/1, /*is_engine=*/true, /*executor_id=*/0, /*initialize_device=*/false);
+  auto collector = std::make_shared<GlobalCacheQueryCollector>();
+  collector->Begin(21, /*expected_devices=*/1);
+  engine.SetGlobalCacheQueryDoneCallableCollector(collector);
+
+  auto callable = engine.GetIpcFuncProxy()->GetIpcFuncCallable<GlobalCacheQueryDoneCallable>(
+      IPC_FUNC_GLOBAL_CACHE_QUERY_DONE, /*executor_id=*/0);
+  GlobalCacheQueryDoneRequest done;
+  done.req_id = 21;
+  done.device_id = 0;
+  done.success = true;
+  done.matched_ranges = {0, 15};
+  ASSERT_TRUE(callable->Call(&done, nullptr, nullptr).OK());
+  auto results = collector->Wait(21, 1000);
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results[0].device_id, 0);
+  EXPECT_EQ(results[0].matched_ranges, (std::vector<int>{0, 15}));
+
+  engine.GetIpcFuncProxy()->Destroy();
+  engine.GetIpcFuncProxy()->UnlinkIpcResource();
+}
+
+TEST(IpcFuncWrapperGlobalCacheWiringTest, PutDoneForwarderIsSetOnCallable) {
+  PrepareUniqueIpcShmName("gpd_fwd");
+  IpcFuncWrapper engine(/*executor_num=*/1, /*is_engine=*/true, /*executor_id=*/0, /*initialize_device=*/false);
+  int seen_device = -1;
+  int64_t seen_req = -1;
+  int seen_fa = -1;
+  int seen_swa = -1;
+  engine.SetGlobalCachePutDoneForwarder([&](int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks) {
+    seen_device = device_id;
+    seen_req = req_id;
+    seen_fa = fa_put_blocks;
+    seen_swa = swa_put_blocks;
+  });
+
+  auto callable = engine.GetIpcFuncProxy()->GetIpcFuncCallable<GlobalCachePutDoneCallable>(
+      IPC_FUNC_GLOBAL_CACHE_PUT_DONE, /*executor_id=*/0);
+  GlobalCachePutDoneRequest done;
+  done.device_id = 1;
+  done.req_id = 22;
+  done.fa_put_blocks = 4;
+  done.swa_put_blocks = 2;
+  ASSERT_TRUE(callable->Call(&done, nullptr, nullptr).OK());
+  EXPECT_EQ(seen_device, 1);
+  EXPECT_EQ(seen_req, 22);
+  EXPECT_EQ(seen_fa, 4);
+  EXPECT_EQ(seen_swa, 2);
+
+  engine.GetIpcFuncProxy()->Destroy();
+  engine.GetIpcFuncProxy()->UnlinkIpcResource();
 }
 
 }  // namespace ksana_llm

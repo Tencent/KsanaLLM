@@ -4,9 +4,11 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "configure/environment.h"
 #include "distributed/control_message.h"
@@ -15,6 +17,7 @@
 #include "distributed/raw_socket.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
+#include "utils/blocking_queue.h"
 #include "utils/status.h"
 
 #ifdef ENABLE_CUDA
@@ -22,6 +25,9 @@
 #endif
 
 namespace ksana_llm {
+
+class GlobalCacheFetcher;
+class GlobalCachePutTracker;
 
 // Used to send & recv control message.
 class ControlChannel {
@@ -86,6 +92,25 @@ class ControlChannel {
   // Shutdown the pipeline cluster.
   virtual Status ShutdownCluster();
 
+  // 注入 Fetcher，供 worker 查询回包走 OnDeviceComplete。
+  void SetGlobalCacheFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher);
+  // 注入 PutTracker，供 worker Put 完成按全局卡号收齐。
+  void SetGlobalCachePutTracker(std::shared_ptr<GlobalCachePutTracker> tracker);
+
+  // master → 每个 worker：准入阶段查询，变长包。只入队，真正查询在 ModelDriver 线程。
+  // 没有 worker 节点时失败。部分发送失败时，已成功的节点写入 sent_node_ranks，并继续发其余 worker。
+  Status BroadcastGlobalCacheQuery(const std::vector<uint8_t>& body, std::vector<int>* sent_node_ranks);
+  // worker → master：各卡结果。包里的卡号须已换成全局编号。
+  Status SendGlobalCacheQueryResponse(const std::vector<uint8_t>& body);
+  // 阻塞取查询请求；队列停后返回 nullptr。
+  Packet* GetRecvGlobalCacheQueryPacket();
+  // DestroyCluster / ModelDriver::Stop 时停队列并释放残留 Packet，叫醒阻塞的 Get。
+  void StopGlobalCacheQueryRecv();
+
+  // worker → master：IPC 报的是本机卡号；master 收包后再换成全局卡号。
+  Status ReportGlobalCachePutDone(int node_rank, int local_device_id, int64_t req_id, int fa_put_blocks,
+                                  int swa_put_blocks);
+
  protected:
   // worker to master.
   Status HandlePacketFromWorker(NodeInfo* node_info, Packet* packet);
@@ -143,6 +168,15 @@ class ControlChannel {
   // Process shutdown message.
   Status ProcessShutdownRequest(NodeInfo* node_info, Packet* req_packet);
   Status ProcessShutdownResponse(NodeInfo* node_info, Packet* rsp_packet);
+
+  // 仅入队；所有权转给 GetRecv。入队失败须释放包。
+  Status ProcessGlobalCacheQueryRequest(NodeInfo* node_info, Packet* req_packet);
+  // 卡号已是全局编号。变长包，处理后必须释放。
+  Status ProcessGlobalCacheQueryResponse(NodeInfo* node_info, Packet* rsp_packet);
+  // 本机卡号换成全局卡号后再进 tracker；越界卡号丢弃但仍回 ack。
+  Status ProcessGlobalCachePutDoneRequest(NodeInfo* node_info, Packet* req_packet);
+  // ack 没有 body，丢掉即可。
+  Status ProcessGlobalCachePutDoneResponse(NodeInfo* node_info, Packet* rsp_packet);
 
   // heartbeat thread handle.
   virtual Status ProcessHeartbeatLoop();
@@ -252,6 +286,11 @@ class ControlChannel {
   // Send packet threads.
   std::shared_ptr<std::thread> send_schedule_output_thread_ = nullptr;
   std::shared_ptr<std::thread> send_sampling_output_thread_ = nullptr;
+
+  std::shared_ptr<GlobalCacheFetcher> global_cache_fetcher_;
+  std::shared_ptr<GlobalCachePutTracker> global_cache_put_tracker_;
+  // worker 收 Query 请求；与 CONTROL_REQ_SCHEDULE 分队列，Get 不挂 Schedule。
+  BlockingQueue<Packet*> global_cache_query_recv_queue_;
 
   // Protect multi-thread receive handles.
   std::mutex mutex_;

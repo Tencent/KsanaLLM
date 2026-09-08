@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -331,6 +332,9 @@ Status InferenceExecutor::Initialize() {
   if (global_cache_status.OK()) {
     global_cache_config.device_id = context_->device->GetDeviceId();
     global_cache_config.device_count = context_->global->GetAttentionTensorParallelSize();
+    // 节点号从运行时 NODE_RANK 取，不读 yaml，避免两套数字对不上。key 带节点号后，各机缓存互不覆盖。
+    global_cache_config.pp_rank = static_cast<int>(context_->global->GetNodeRank());
+    global_cache_config.pp_size = static_cast<int>(std::max<size_t>(1, context_->global->GetWorldSize()));
     global_cache_config.block_byte_size = runtime_config.attn_backend_config.block_size;
     // SWA block 字节数与主 KV 不同，connector 需要它建独立的 staging pool。
     if (swa_block_allocator_manager_) {
@@ -362,11 +366,9 @@ Status InferenceExecutor::Initialize() {
       if (swa_block_allocator_manager_) {
         KLLM_CHECK_WITH_INFO(effective_role != "decode" && effective_role != "pd_v2_decode",
                              FormatStr("global cache + SWA is not supported for role '%s'.", effective_role.c_str()));
-        if (context_->global->GetWorldSize() > 1) {
-          KLLM_LOG_WARNING << "global cache + SWA with world_size > 1: block key has no pipeline rank, "
-                              "multiple pipeline nodes will overwrite each other's entries.";
-        }
       }
+      KLLM_LOG_INFO << "global cache connector pp_rank=" << global_cache_config.pp_rank
+                    << ", pp_size=" << global_cache_config.pp_size << ", device_id=" << device_id;
 
       ipc_func_wrapper_->SetGlobalCacheQueryCallableDeps(global_cache_connector_, block_allocator_manager_, dp_group_id,
                                                          env_, device_id, effective_role,

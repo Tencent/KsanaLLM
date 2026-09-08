@@ -9,6 +9,7 @@
 #include <climits>
 #include <future>
 #include <string>
+#include <unordered_set>
 
 #include "configure/environment.h"
 #include "ipc/ipc_func_wrapper.h"
@@ -154,6 +155,7 @@ size_t GlobalCacheFetcher::SwaWindowBlockNum(size_t block_token_num) const {
   return (sliding_window_size_ + block_token_num - 1) / block_token_num;
 }
 
+// 本机只向自己的卡发 IPC；多机再发给 worker。有的 worker 没发出去时，只给这些节点记失败。
 void GlobalCacheFetcher::DispatchQueryToExecutors(const PendingRequest& pending) {
   // 先拷贝只读字段，再并行 Invoke：同一请求尽量同时发到各卡，避免串行发送拉开起点
   const int64_t req_id = pending.req->req_id;
@@ -174,9 +176,11 @@ void GlobalCacheFetcher::DispatchQueryToExecutors(const PendingRequest& pending)
   const size_t max_cached_len = pending.swa_enabled && seq_len > 0 ? seq_len - 1 : 0;
 
   std::vector<std::future<void>> futs;
-  futs.reserve(static_cast<size_t>(std::max(n, 0)));
+  // 多机：本机 IPC 只发本机这几张卡；worker 的卡等对方回包，全局卡号从本机卡数起编。
+  const int local_n = (world_size_ > 1 && tp_size_ > 0) ? tp_size_ : n;
+  futs.reserve(static_cast<size_t>(std::max(local_n, 0)));
 
-  for (int executor_id = 0; executor_id < n; ++executor_id) {
+  for (int executor_id = 0; executor_id < local_n; ++executor_id) {
     futs.push_back(std::async(std::launch::async, [this, executor_id, req_id, &token_ids, local_cached_len, block_size,
                                                    &kv_cache_block_ids, &swa_kv_cache_block_ids, &swa_block_idx_offsets,
                                                    swa_window_block_num, max_cached_len]() {
@@ -197,8 +201,43 @@ void GlobalCacheFetcher::DispatchQueryToExecutors(const PendingRequest& pending)
   for (auto& fut : futs) {
     fut.wait();
   }
+
+  if (world_size_ > 1 && remote_query_fn_) {
+    std::vector<int> sent_node_ranks;
+    Status remote_status =
+        remote_query_fn_(req_id, token_ids, local_cached_len, block_size, kv_cache_block_ids, swa_kv_cache_block_ids,
+                         swa_block_idx_offsets, swa_window_block_num, max_cached_len, &sent_node_ranks);
+    if (!remote_status.OK()) {
+      KLLM_LOG_ERROR << "broadcast global cache query failed, req_id=" << req_id
+                     << ", sent_ranks=" << sent_node_ranks.size() << ", error=" << remote_status.GetMessage();
+      // 只给没发出去的 worker 记失败；已经发出的仍会回包，不能先记失败。
+      CompleteUnsentWorkerDevices(req_id, sent_node_ranks);
+    } else {
+      KLLM_LOG_INFO << "broadcast global cache query, req_id=" << req_id << ", sent_ranks=" << sent_node_ranks.size();
+    }
+  }
 }
 
+// 没发成功的 worker 节点补查询失败。sent 为空（含回调没填节点）时，所有 worker 都补失败。
+void GlobalCacheFetcher::CompleteUnsentWorkerDevices(int64_t req_id, const std::vector<int>& sent_node_ranks) {
+  const std::unordered_set<int> sent(sent_node_ranks.begin(), sent_node_ranks.end());
+  const int local_tp = tp_size_ > 0 ? tp_size_ : 1;
+  for (int pp = 1; pp < world_size_; ++pp) {
+    if (sent.count(pp) != 0) {
+      continue;
+    }
+    for (int local_id = 0; local_id < local_tp; ++local_id) {
+      GlobalCacheQueryResult result;
+      result.req_id = req_id;
+      result.device_id = pp * local_tp + local_id;
+      result.success = false;
+      OnDeviceComplete(result);
+    }
+  }
+}
+
+// 多机时卡号必须已是全局编号（节点×每机卡数+本机卡号）；如果还是本机卡号，会把 worker 的卡当成 master 本机卡。
+// 同一张卡已经记过完成：重复 IPC、或先补了失败后又收到成功，都不能再加一次。
 void GlobalCacheFetcher::OnDeviceComplete(const GlobalCacheQueryResult& result) {
   std::unique_lock<std::mutex> lock(mutex_);
 
@@ -209,12 +248,20 @@ void GlobalCacheFetcher::OnDeviceComplete(const GlobalCacheQueryResult& result) 
   }
 
   PendingRequest& pending = it->second;
+  if (result.device_id < 0 || static_cast<size_t>(result.device_id) >= pending.device_done_us.size()) {
+    KLLM_LOG_WARNING << "invalid device_id ignored, req_id=" << result.req_id << ", device_id=" << result.device_id
+                     << ", slots=" << pending.device_done_us.size();
+    return;
+  }
+  const size_t device_idx = static_cast<size_t>(result.device_id);
+  if (pending.device_done_us[device_idx] >= 0) {
+    KLLM_LOG_WARNING << "duplicate query done ignored, req_id=" << result.req_id << ", device_id=" << result.device_id;
+    return;
+  }
   pending.devices_completed++;
   const int64_t now_us = ProfileTimer::GetCurrentTimeInUs();
   const int64_t done_offset = now_us - pending.submit_time_us;
-  if (result.device_id >= 0 && static_cast<size_t>(result.device_id) < pending.device_done_us.size()) {
-    pending.device_done_us[static_cast<size_t>(result.device_id)] = done_offset;
-  }
+  pending.device_done_us[device_idx] = done_offset;
   pending.last_done_us = done_offset;
 
   if (result.success) {
@@ -263,7 +310,7 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
   size_t local_cached_len = pending.req->GetPlanningWorkload().prefill_start_offset;
   size_t total_cached_len = local_cached_len;
 
-  // SWA 命中的边界要被 hook 用来算 DropUnbackedSwaBlocks 的保留起点，所以要跟着 pending 传出去。
+  // 仅当各卡 L 一致且与主 KV 连续前缀对齐时非 0；随后写入 global_swa_aligned_hit_len 并 drop SWA。
   size_t swa_aligned_hit_len = 0;
 
   if (pending.all_success && !pending.per_device_ranges.empty()) {
@@ -321,12 +368,12 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
     }
   }
 
-  // 交给 hook 释放命中范围内未写入的 SWA block。UpdateRequestWorkload 可能因兜底截断放弃
-  // 全局命中，此时 prefill_start_offset 不等于 L，不能再让 hook 按 L 去 drop。
+  // UpdateRequestWorkload 可能因兜底截断放弃全局命中，此时 offset 不等于 L，不能按 L drop。
   pending.req->global_swa_aligned_hit_len =
       (swa_aligned_hit_len > 0 && pending.req->GetPlanningWorkload().prefill_start_offset == swa_aligned_hit_len)
           ? swa_aligned_hit_len
           : 0;
+  DropUnbackedSwaAfterAdoptedHit(pending.req);
 
   bool success = !pending.req->finished;
   if (success) {
@@ -345,6 +392,26 @@ void GlobalCacheFetcher::FinalizePendingLocked(std::unordered_map<int64_t, Pendi
     lock.unlock();
     cb(req_id, success);
   }
+}
+
+void GlobalCacheFetcher::DropUnbackedSwaAfterAdoptedHit(std::shared_ptr<InferRequest>& req) {
+  // L=0 表示没有采纳全局 SWA 命中；无 cache_manager 时无法改池内绑定（单测旁路）。
+  if (req->global_swa_aligned_hit_len == 0 || req->cache_manager == nullptr) {
+    return;
+  }
+  const size_t block_token_num = req->block_token_num;
+  if (block_token_num == 0) {
+    return;
+  }
+  const size_t hit_block_num = req->global_swa_aligned_hit_len / block_token_num;
+  const size_t window_blocks = SwaWindowBlockNum(block_token_num);
+  const size_t keep_start = (hit_block_num > window_blocks) ? (hit_block_num - window_blocks) : 0;
+  Status status = req->cache_manager->DropUnbackedSwaBlocks(req->req_id, keep_start, req->swa_kv_cache_blocks,
+                                                            req->swa_kv_cache_block_idx_offsets);
+  KLLM_CHECK_WITH_INFO(status.OK(), FormatStr("DropUnbackedSwaBlocks failed, req_id=%ld keep_start=%zu msg=%s",
+                                              req->req_id, keep_start, status.GetMessage().c_str()));
+  KLLM_LOG_SCHEDULER << "drop unbacked SWA, req_id=" << req->req_id << ", L=" << req->global_swa_aligned_hit_len
+                     << ", keep_start=" << keep_start << ", kept=" << req->swa_kv_cache_blocks.size();
 }
 
 void GlobalCacheFetcher::TimeoutLoop() {
@@ -586,6 +653,72 @@ bool GlobalCacheFetcher::IsAsync() const { return ipc_func_wrapper_ != nullptr; 
 void GlobalCacheFetcher::SetCompletionCallback(CompletionCallback callback) {
   std::lock_guard<std::mutex> lock(mutex_);
   completion_callback_ = std::move(callback);
+}
+
+// 只改本机发 IPC 的卡数；要等齐的总卡数在构造时已按「机器数×每机卡数」传入。
+void GlobalCacheFetcher::SetPipelineShape(int tp_size, int world_size) {
+  // 至少为 1，否则本机卡数会被当成 0，一张 IPC 都不发。
+  tp_size_ = std::max(1, tp_size);
+  world_size_ = std::max(1, world_size);
+  KLLM_LOG_INFO << "pipeline shape, tp_size=" << tp_size_ << ", world_size=" << world_size_
+                << ", device_count=" << device_count_;
+}
+
+// 未设置时多机也只完成本机卡。单机时即使设置了也不会调用。
+void GlobalCacheFetcher::SetRemoteQueryFn(RemoteQueryFn fn) { remote_query_fn_ = std::move(fn); }
+
+// 同一 req_id 再次 Begin 会丢掉上一轮还没 Wait 完的记录。
+void GlobalCacheQueryCollector::Begin(int64_t req_id, int expected_devices) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto pending = std::make_shared<Pending>();
+  pending->expected = std::max(0, expected_devices);
+  pending_[req_id] = std::move(pending);
+}
+
+// 本机 IPC 仍报本机卡号；同一张卡报第二次忽略。Wait 已经返回后的迟到完成直接丢掉。
+void GlobalCacheQueryCollector::OnDeviceComplete(const GlobalCacheQueryResult& result) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = pending_.find(result.req_id);
+  // Wait 超时已清掉记录：迟到的 IPC 丢掉，避免塞进下一轮同一个 req_id。
+  if (it == pending_.end()) {
+    KLLM_LOG_WARNING << "query collector unknown req_id=" << result.req_id << ", device_id=" << result.device_id;
+    return;
+  }
+  if (!it->second->completed_device_ids.insert(result.device_id).second) {
+    KLLM_LOG_WARNING << "duplicate query collector done ignored, req_id=" << result.req_id
+                     << ", device_id=" << result.device_id;
+    return;
+  }
+  it->second->results.push_back(result);
+  if (static_cast<int>(it->second->results.size()) >= it->second->expected) {
+    it->second->done = true;
+    it->second->cv.notify_all();
+  }
+}
+
+// 超时也带走已到的部分结果并清掉记录；缺的卡由 master 超时收尾，这里不等到齐。
+std::vector<GlobalCacheQueryResult> GlobalCacheQueryCollector::Wait(int64_t req_id, int timeout_ms) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  auto it = pending_.find(req_id);
+  if (it == pending_.end()) {
+    return {};
+  }
+  auto pending = it->second;
+  // 超时也带走已到的部分结果；缺的卡由 master 超时收尾，这里不等到齐。
+  pending->cv.wait_for(lock, std::chrono::milliseconds(std::max(1, timeout_ms)),
+                       [this, pending] { return pending->done || stopped_; });
+  auto results = std::move(pending->results);
+  pending_.erase(req_id);
+  return results;
+}
+
+// 叫醒所有还在 Wait 的线程；记录仍由 Wait 侧清掉。
+void GlobalCacheQueryCollector::Stop() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  stopped_ = true;
+  for (auto& [id, pending] : pending_) {
+    pending->cv.notify_all();
+  }
 }
 
 std::vector<std::shared_ptr<InferRequest>> GlobalCacheFetcher::TakeRejectedRequests() {

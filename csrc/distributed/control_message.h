@@ -125,6 +125,15 @@ struct HeartbeatResponse {
   size_t node_rank;
 };
 
+// worker → master：本机某张卡 Put 完成。这里报的是本机卡号，master 再换成全局卡号。
+struct GlobalCachePutDoneControl {
+  int node_rank = 0;
+  int local_device_id = -1;
+  int64_t req_id = -1;
+  int fa_put_blocks = 0;
+  int swa_put_blocks = 0;
+};
+
 // for EP communicator config communications.
 struct EPCommunicationConfigRequest {
   size_t node_rank;

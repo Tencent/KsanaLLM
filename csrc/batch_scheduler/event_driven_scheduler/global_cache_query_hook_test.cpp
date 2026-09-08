@@ -198,6 +198,7 @@ TEST_F(QueryHookTest, SetAsyncTaskFinishedCallback) {
   pending.req = req;
   pending.devices_completed = 0;
   pending.total_devices = 1;
+  pending.device_done_us.assign(1, -1);
   fetcher_->pending_requests_[600] = std::move(pending);
 
   GlobalCacheQueryResult r0;
@@ -216,6 +217,7 @@ TEST_F(QueryHookTest, UpdateAsyncResultWithActualCompletedRequests) {
   pending.req = req;
   pending.devices_completed = 0;
   pending.total_devices = 1;
+  pending.device_done_us.assign(1, -1);
   fetcher_->pending_requests_[700] = std::move(pending);
 
   // 空 matched_ranges + standalone 模式：UpdateRequestWorkload 不操作（new_cached_len=0），
@@ -273,6 +275,7 @@ TEST_F(QueryHookPdDisaggPrefillTest, FullGlobalHitStaysContext) {
   pending.req = req;
   pending.devices_completed = 0;
   pending.total_devices = 1;
+  pending.device_done_us.assign(1, -1);
   fetcher_->pending_requests_[800] = std::move(pending);
 
   GlobalCacheQueryResult r0;

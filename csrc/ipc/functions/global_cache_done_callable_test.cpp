@@ -53,6 +53,8 @@ TEST_F(QueryDoneCallableTest, CallWithFetcherForwardsResult) {
   GlobalCacheFetcher::PendingRequest pending;
   pending.req = infer_req;
   pending.total_devices = 2;
+  pending.devices_completed = 0;
+  pending.device_done_us.assign(2, -1);
   fetcher_->pending_requests_[42] = std::move(pending);
 
   // 通过 callable 模拟设备 0 完成

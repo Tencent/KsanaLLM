@@ -5,10 +5,17 @@
 #include "engine/model_driver.h"
 
 #include <torch/csrc/autograd/python_variable.h>
+#include <algorithm>
+#include <cstdint>
+#include <vector>
 
+#include "batch_scheduler/global_cache_fetcher.h"
 #include "distributed/control_message.h"
+#include "ipc/functions/global_cache_query.h"
+#include "ipc/functions/global_cache_query_done.h"
 #include "profiler/profile_event.h"
 #include "runtime/profile_metrics.h"
+#include "utils/logger.h"
 
 namespace ksana_llm {
 
@@ -150,6 +157,14 @@ void ModelDriver::SetScheduleProcessor(std::shared_ptr<ScheduleProcessorInterfac
 
 void ModelDriver::SetGlobalCacheRole(const std::string& role) { global_cache_role_ = role; }
 
+// 只注入依赖；查询线程在 Start 里拉起。超时至少为 1 毫秒。
+void ModelDriver::SetGlobalCachePpQuery(std::shared_ptr<DistributedControlCoordinator> coordinator,
+                                        std::shared_ptr<GlobalCacheQueryCollector> collector, int fetch_timeout_ms) {
+  gc_query_coordinator_ = std::move(coordinator);
+  gc_query_collector_ = std::move(collector);
+  gc_query_timeout_ms_ = std::max(1, fetch_timeout_ms);
+}
+
 Status ModelDriver::Start() {
   if (!context_->global->IsDistributedWorker()) {
     request_recv_thread_ = std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleRequestRecv, this));
@@ -169,6 +184,10 @@ Status ModelDriver::Start() {
   if (context_->global->IsDistributedWorker()) {
     distribted_worker_thread_ =
         std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleDistributedScheduleOutput, this));
+    if (gc_query_coordinator_ && gc_query_collector_) {
+      gc_query_worker_thread_ =
+          std::unique_ptr<std::thread>(new std::thread(&ModelDriver::HandleDistributedGlobalCacheQuery, this));
+    }
   }
 
   return Status();
@@ -191,6 +210,16 @@ Status ModelDriver::Stop() {
   }
   if (schedule_update_thread_) {
     schedule_update_thread_->join();
+  }
+  if (gc_query_coordinator_) {
+    // 先停队列，再 join Query 线程，避免 Get 阻塞 Stop。
+    gc_query_coordinator_->StopGlobalCacheQueryRecv();
+  }
+  if (gc_query_collector_) {
+    gc_query_collector_->Stop();
+  }
+  if (gc_query_worker_thread_) {
+    gc_query_worker_thread_->join();
   }
   if (distribted_worker_thread_) {
     distribted_worker_thread_->join();
@@ -618,6 +647,70 @@ Status ModelDriver::HandleDistributedScheduleOutput() {
     free(serialized_packet);
   }
 
+  return Status();
+}
+
+// 包头节点号只给日志，实际用本机 GetNodeRank()；回包前把本机卡号换成全局编号。超时的部分结果也回。
+Status ModelDriver::HandleDistributedGlobalCacheQuery() {
+  if (!context_->global->IsDistributedWorker() || !gc_query_coordinator_ || !gc_query_collector_ ||
+      !ipc_func_wrapper_) {
+    return Status();
+  }
+  const int tp_size = static_cast<int>(std::max<size_t>(1, context_->global->GetAttentionTensorParallelSize()));
+  // 包头节点号可能与本机不一致；Mooncake key 和全局卡号一律用运行时 rank。
+  const int pp_rank = static_cast<int>(context_->global->GetNodeRank());
+
+  while (!terminated_.load()) {
+    Packet* pkt = gc_query_coordinator_->GetRecvGlobalCacheQueryPacket();
+    if (pkt == nullptr) {
+      KLLM_LOG_INFO << "HandleDistributedGlobalCacheQuery stopped.";
+      break;
+    }
+    int pkt_pp = 0;
+    int pkt_tp = 0;
+    GlobalCacheQueryRequest query;
+    Status st = DeserializeGlobalCachePpQuery(pkt->body, &pkt_pp, &pkt_tp, &query);
+    if (!st.OK()) {
+      KLLM_LOG_ERROR << "deserialize global cache query failed, " << st.GetMessage();
+      free(pkt);
+      continue;
+    }
+    KLLM_LOG_INFO << "recv global cache query, req_id=" << query.req_id << ", node_rank=" << pp_rank
+                  << ", pkt_pp=" << pkt_pp << ", pkt_tp=" << pkt_tp << ", kv_blocks=" << query.kv_cache_block_ids.size()
+                  << ", swa_blocks=" << query.swa_kv_cache_block_ids.size();
+
+    gc_query_collector_->Begin(query.req_id, tp_size);
+    for (int local_id = 0; local_id < tp_size; ++local_id) {
+      Status dispatch_status = ipc_func_wrapper_->DispatchGlobalCacheQuery(
+          local_id, query.req_id, query.token_ids, query.local_cached_len, query.block_size, query.kv_cache_block_ids,
+          query.swa_kv_cache_block_ids, query.swa_block_idx_offsets, query.swa_window_block_num, query.max_cached_len);
+      if (!dispatch_status.OK()) {
+        KLLM_LOG_ERROR << "dispatch global cache query failed, req_id=" << query.req_id << ", local_id=" << local_id
+                       << ", " << dispatch_status.GetMessage();
+        GlobalCacheQueryResult fail;
+        fail.req_id = query.req_id;
+        fail.device_id = local_id;
+        fail.success = false;
+        gc_query_collector_->OnDeviceComplete(fail);
+      }
+    }
+    auto results = gc_query_collector_->Wait(query.req_id, gc_query_timeout_ms_);
+    // IPC 报的是本机卡号；Fetcher 按全局卡号收齐，回包前必须换成全局编号。
+    for (auto& result : results) {
+      if (result.device_id >= 0 && result.device_id < tp_size) {
+        result.device_id = pp_rank * tp_size + result.device_id;
+      }
+    }
+    std::vector<uint8_t> body;
+    Status ser = SerializeGlobalCacheQueryResults(results, &body);
+    if (ser.OK()) {
+      gc_query_coordinator_->SendGlobalCacheQueryResponse(body);
+    } else {
+      KLLM_LOG_ERROR << "serialize global cache query response failed, req_id=" << query.req_id << ", "
+                     << ser.GetMessage();
+    }
+    free(pkt);
+  }
   return Status();
 }
 

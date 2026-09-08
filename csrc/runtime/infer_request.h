@@ -409,11 +409,9 @@ class InferRequest {
   int mamba_kv_cache_block_id = -1;
 
   // SWA-aligned global cache hit length (tokens), set by GlobalCacheFetcher when a global
-  // cache hit extended the prefix past the local prefix-cache hit.  0 means no such hit.
-  //
-  // Handed to GlobalCacheQueryHook, which is the only place that has both this value and a
-  // cache manager: the SWA blocks in [local_hit, this - W) received no content from the global
-  // store and must be dropped before UpdateRequestTokens marks them valid.
+  // cache hit was actually adopted into prefill_start_offset.  0 means no such hit (or the
+  // hit was abandoned by cap/floor).  Fetcher uses this as L to DropUnbackedSwaBlocks
+  // (keep_start = L/block_token_num - W) before the request is handed to schedule/forward.
   size_t global_swa_aligned_hit_len = 0;
 
   // The max token number of one block.

@@ -22,9 +22,9 @@ namespace ksana_llm {
  * Exist 对外统一走 StoreBatchIsExist（与真机 BatchIsExist 同形）；MockStore 仅有单 key
  * API，默认实现在内部展开。测试子类可重写 StoreBatchIsExist 做统计 / 注入。
  *
- * 存储 key 格式: "kv_{prefix_hash}_tp{tp_rank}_l{layer_index}_b{block_idx}"
+ * 存储 key 格式: "kv_{prefix_hash}_tp{tp_rank}_pp{pp_rank}_l{layer_index}_b{block_idx}"
  * 其中 prefix_hash 是 token_ids[0..(block_idx+1)*block_size] 的哈希值，
- * 保证相同前缀的请求共享相同的缓存条目。
+ * 保证相同前缀的请求共享相同的缓存条目；pp_rank 隔离不同 PP stage。
  */
 class MooncakeMockConnector : public GlobalCacheConnectorInterface {
  public:
@@ -72,6 +72,9 @@ class MooncakeMockConnector : public GlobalCacheConnectorInterface {
 
   std::unique_ptr<mooncake::MockStore> store_;
   bool initialized_ = false;
+  // 与真机 connector 相同：key 带节点号，blob 仍按本机打包。
+  int pp_rank_ = 0;
+  int pp_size_ = 1;
 };
 
 }  // namespace ksana_llm

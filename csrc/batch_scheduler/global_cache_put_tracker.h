@@ -40,7 +40,7 @@ class GlobalCachePutTracker {
   // （SetPlanningTask 后 remaining.prefill_token_num==0；中间 split-fuse chunk 跳过）。
   void OnBatchDispatched(const std::vector<std::shared_ptr<InferRequest>>& running_reqs);
 
-  // Executor IPC 回调：某 device 上单个请求的 put 完成（可在非 scheduler 线程）。
+  // Executor IPC 或 worker 回包都会进这里。多机时卡号须已是全局编号（节点×每机卡数+本机卡号）。
   // fa_put_blocks / swa_put_blocks 为本卡本次 put 的 block 数。
   void OnDevicePutDone(int device_id, int64_t req_id, int fa_put_blocks = 0, int swa_put_blocks = 0);
 

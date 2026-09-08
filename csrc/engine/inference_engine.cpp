@@ -7,7 +7,9 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <iostream>
+#include <vector>
 
 #include "batch_scheduler/batch_scheduler.h"
 #include "batch_scheduler/event_driven_scheduler/continuous_batching_backend.h"
@@ -417,6 +419,9 @@ Status InferenceEngine::Initialize() {
   Status global_cache_status = env_->GetGlobalCacheConnectorConfig(global_cache_config);
   if (global_cache_status.OK()) {
     global_cache_config.device_count = context_->global->GetAttentionTensorParallelSize();
+    // engine 侧 connector 也把节点号写进 key；不读 yaml，与 executor 同一来源（NODE_RANK）。
+    global_cache_config.pp_rank = static_cast<int>(context_->global->GetNodeRank());
+    global_cache_config.pp_size = static_cast<int>(std::max<size_t>(1, context_->global->GetWorldSize()));
     global_cache_config.block_byte_size = runtime_config.attn_backend_config.block_size;
 
     global_cache_connector_ = GlobalCacheConnectorFactory::CreateConnector(global_cache_config);
@@ -425,6 +430,21 @@ Status InferenceEngine::Initialize() {
     } else {
       KLLM_LOG_WARNING << "Failed to create GlobalCacheConnector, global cache will be unavailable.";
     }
+  }
+
+  // Worker 没有 CacheManager：只用 master 下发的 block id 在本机查询拉取，并把 Put 完成回传 master。
+  if (context_->global->IsDistributedWorker() && global_cache_connector_ && ipc_func_wrapper_ &&
+      distributed_control_coordinator_) {
+    auto collector = std::make_shared<GlobalCacheQueryCollector>();
+    ipc_func_wrapper_->SetGlobalCacheQueryDoneCallableCollector(collector);
+    ipc_func_wrapper_->SetGlobalCachePutDoneForwarder(
+        [this](int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks) {
+          // IPC 的卡号仍是本机卡号；上报时带上本机节点号，由 master 换成全局卡号。
+          distributed_control_coordinator_->ReportGlobalCachePutDone(static_cast<int>(context_->global->GetNodeRank()),
+                                                                     device_id, req_id, fa_put_blocks, swa_put_blocks);
+        });
+    model_driver_->SetGlobalCachePpQuery(distributed_control_coordinator_, collector, global_cache_config.timeout_ms);
+    KLLM_LOG_INFO << "worker global cache query collector wired, timeout_ms=" << global_cache_config.timeout_ms;
   }
 
   // Create batch scheduler.
@@ -447,7 +467,10 @@ Status InferenceEngine::Initialize() {
 
       // 创建 GlobalCacheFetcher 并注入到 GlobalCacheQueryHook
       {
-        int device_count = context_->global->GetAttentionTensorParallelSize();
+        const int tp_size = context_->global->GetAttentionTensorParallelSize();
+        const int world_size = static_cast<int>(std::max<size_t>(1, context_->global->GetWorldSize()));
+        // Fetcher 要等齐全部机器上的卡，不是只等本机这几张。
+        const int device_count = tp_size * world_size;
         std::shared_ptr<IpcFuncWrapper> fetcher_ipc = global_cache_connector_ ? ipc_func_wrapper_ : nullptr;
         // role 与节点身份一一对应:
         //   V1 standalone -> ""，V1 Prefill -> "prefill"，V1 Decode -> "decode"，
@@ -456,9 +479,24 @@ Status InferenceEngine::Initialize() {
         auto global_cache_fetcher =
             std::make_shared<GlobalCacheFetcher>(device_count, fetcher_ipc, fetcher_role,
                                                  global_cache_config.fetch_thread_num, global_cache_config.timeout_ms);
+        global_cache_fetcher->SetPipelineShape(tp_size, world_size);
 
         if (global_cache_connector_) {
           ipc_func_wrapper_->SetGlobalCacheQueryDoneCallableFetcher(global_cache_fetcher);
+        }
+        if (world_size > 1 && distributed_control_coordinator_ && global_cache_connector_) {
+          auto coord = distributed_control_coordinator_;
+          // 注入而非 Fetcher 直连 ControlChannel；world_size==1 不挂。
+          global_cache_fetcher->SetRemoteQueryFn(
+              [coord](int64_t req_id, const std::vector<int> &token_ids, size_t local_cached_len, int block_size,
+                      const std::vector<int> &kv_cache_block_ids, const std::vector<int> &swa_kv_cache_block_ids,
+                      const std::vector<size_t> &swa_block_idx_offsets, size_t swa_window_block_num,
+                      size_t max_cached_len, std::vector<int> *sent_node_ranks) {
+                return coord->BroadcastGlobalCacheQuery(
+                    req_id, token_ids, local_cached_len, block_size, kv_cache_block_ids, swa_kv_cache_block_ids,
+                    swa_block_idx_offsets, swa_window_block_num, max_cached_len, sent_node_ranks);
+              });
+          coord->SetGlobalCacheFetcher(global_cache_fetcher);
         }
         // SWA 命中边界要按窗口覆盖的 block 数对齐，公式与本地 prefix 命中判据保持一致。
         {
@@ -496,11 +534,17 @@ Status InferenceEngine::Initialize() {
 
       // 创建 GlobalCachePutTracker，防止 put 进行中释放 block 导致 use-after-free
       if (global_cache_connector_) {
-        int device_count = context_->global->GetAttentionTensorParallelSize();
+        const int tp_size = context_->global->GetAttentionTensorParallelSize();
+        const int world_size = static_cast<int>(std::max<size_t>(1, context_->global->GetWorldSize()));
+        // 与 Fetcher 相同：要等齐全部机器上的卡，不是只等本机这几张。
+        const int device_count = tp_size * world_size;
         auto put_tracker = std::make_shared<GlobalCachePutTracker>(device_count, cache_managers_[0]);
         put_tracker->SetDpCacheManagers(cache_managers_);
         event_driven_schedule_processor->SetGlobalCachePutTracker(put_tracker);
         ipc_func_wrapper_->SetGlobalCachePutDoneCallableTracker(put_tracker);
+        if (world_size > 1 && distributed_control_coordinator_) {
+          distributed_control_coordinator_->SetGlobalCachePutTracker(put_tracker);
+        }
         KLLM_LOG_INFO << "GlobalCachePutTracker created for event-driven scheduler, device_count=" << device_count;
       }
 
@@ -545,10 +589,16 @@ Status InferenceEngine::Initialize() {
 
       // 创建 GlobalCachePutTracker 并注入 BatchScheduler 和 IPC callable。
       if (global_cache_connector_) {
-        int device_count = context_->global->GetAttentionTensorParallelSize();
+        const int tp_size = context_->global->GetAttentionTensorParallelSize();
+        const int world_size = static_cast<int>(std::max<size_t>(1, context_->global->GetWorldSize()));
+        // 与 Fetcher 相同：要等齐全部机器上的卡，不是只等本机这几张。
+        const int device_count = tp_size * world_size;
         auto put_tracker = std::make_shared<GlobalCachePutTracker>(device_count, cache_managers_[0]);
         std::dynamic_pointer_cast<BatchScheduler>(batch_scheduler)->SetGlobalCachePutTracker(put_tracker);
         ipc_func_wrapper_->SetGlobalCachePutDoneCallableTracker(put_tracker);
+        if (world_size > 1 && distributed_control_coordinator_) {
+          distributed_control_coordinator_->SetGlobalCachePutTracker(put_tracker);
+        }
         KLLM_LOG_INFO << "GlobalCachePutTracker created and injected, device_count=" << device_count;
       }
 

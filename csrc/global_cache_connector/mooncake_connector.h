@@ -105,6 +105,9 @@ class MooncakeConnector : public GlobalCacheConnectorInterface {
   // 每卡各自 put/get 全量选中块。
   int device_id_ = 0;
   int device_count_ = 1;
+  // 写入 MakeBlockKey / MakeSwaBlockKey。blob 仍按本机打包，layer_index=0。
+  int pp_rank_ = 0;
+  int pp_size_ = 1;
 
   // Query(H2D) / Put(D2H) 各一组拷贝流；长度 = max_concurrent_threads，TLS 1:1 绑槽。
   std::vector<std::unique_ptr<Stream>> query_h2d_streams_;

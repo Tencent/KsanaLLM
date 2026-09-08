@@ -29,7 +29,10 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
     }
     case PacketType::PACKET_TYPE_UNKNOWN:
     case PacketType::CONTROL_REQ_SCHEDULE:
-    case PacketType::CONTROL_REQ_SAMPLING_OUTPUT: {
+    case PacketType::CONTROL_REQ_SAMPLING_OUTPUT:
+    // Query 变长 body，与 SCHEDULE 同走 GetRawPacket。
+    case PacketType::CONTROL_REQ_GLOBAL_CACHE_QUERY:
+    case PacketType::CONTROL_RSP_GLOBAL_CACHE_QUERY: {
       packet = GetRawPacket(body_size);
       if (packet != nullptr) {
         packet->size = body_size;
@@ -141,6 +144,14 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
       }
       break;
     }
+    case PacketType::CONTROL_REQ_GLOBAL_CACHE_PUT_DONE: {
+      // Put 完成是定长消息；对应的 ack 走下面 size=0 那一组。
+      packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet) + sizeof(GlobalCachePutDoneControl)));
+      if (packet != nullptr) {
+        packet->size = sizeof(GlobalCachePutDoneControl);
+      }
+      break;
+    }
     case PacketType::DATA_RSP_HIDDEN_UNIT:
     case PacketType::CONTROL_RSP_SCHEDULE:
     case PacketType::CONTROL_RSP_SAMPLING_OUTPUT:
@@ -148,7 +159,8 @@ Packet* GetPacketObject(PacketType packet_type, size_t body_size) {
     case PacketType::CONTROL_RSP_ADD_NODE:
     case PacketType::CONTROL_RSP_ADD_REPORTER:
     case PacketType::CONTROL_REQ_SHUTDOWN:
-    case PacketType::CONTROL_RSP_SHUTDOWN: {
+    case PacketType::CONTROL_RSP_SHUTDOWN:
+    case PacketType::CONTROL_RSP_GLOBAL_CACHE_PUT_DONE: {
       packet = reinterpret_cast<Packet*>(malloc(sizeof(Packet)));
       if (packet != nullptr) {
         packet->size = 0;

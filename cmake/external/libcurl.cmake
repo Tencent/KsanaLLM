@@ -32,6 +32,10 @@ ExternalProject_Add(
         -DCURL_DISABLE_LDAP=ON
         -DCURL_DISABLE_LDAPS=ON
         -DHTTP_ONLY=ON
+        # 构建机若有 libssh2，curl cmake 会默认 CURL_USE_LIBSSH2=ON，vssh 仍编进静态库；
+        # serving.so 就会留下未定义符号，而运行机不一定有 libssh2。本仓库只用 HTTP。
+        -DCURL_USE_LIBSSH2=OFF
+        -DCURL_USE_LIBSSH=OFF
         -DCURL_ZLIB=OFF
         -DUSE_LIBIDN2=OFF
         -DUSE_NGHTTP2=OFF

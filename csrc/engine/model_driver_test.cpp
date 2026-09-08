@@ -8,12 +8,22 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/torch.h>
 
+#include <chrono>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
+#include "batch_scheduler/global_cache_fetcher.h"
 #include "batch_scheduler/schedule_processor_interface.h"
+#include "configure/context.h"
 #include "configure/environment.h"
+#include "configure/global_context.h"
+#include "distributed/packet_type.h"
+#include "distributed/packet_util.h"
+#include "distributed/socket_util.h"
+#include "ipc/functions/global_cache_query.h"
+#include "ipc/ipc_func_wrapper.h"
 #include "models/base/base_model_config.h"
 #include "pd_v2/public/pd_v2_types.h"
 #include "runtime/infer_request.h"
@@ -655,6 +665,85 @@ TEST_F(ModelDriverTest, FirstPatchAfterFullTransferSendsOnlyNewTokens) {
   // Only the new tail token is transferred, not prompt + new token.
   EXPECT_EQ(patch->forwarding_tokens_offset, prompt.size());
   EXPECT_EQ(patch->delta_forwarding_tokens, (std::vector<int>{99}));
+}
+
+TEST_F(ModelDriverTest, SetGlobalCachePpQueryClampsTimeout) {
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  auto context = std::make_shared<Context>();
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  driver.SetGlobalCachePpQuery(nullptr, nullptr, 0);
+  EXPECT_EQ(driver.gc_query_timeout_ms_, 1);
+}
+
+TEST_F(ModelDriverTest, HandleDistributedGlobalCacheQueryNoopsOnMaster) {
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  auto env = std::make_shared<Environment>();
+  PipelineConfig pipeline;
+  pipeline.world_size = 1;
+  pipeline.node_rank = 0;
+  env->SetPipelineConfig(pipeline);
+  auto global = std::make_shared<GlobalContext>(1, 1, 1, env);
+  global->InitDistributedConfig();
+  auto context = std::make_shared<Context>();
+  context->global = global;
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+  EXPECT_TRUE(driver.HandleDistributedGlobalCacheQuery().OK());
+}
+
+TEST_F(ModelDriverTest, HandleDistributedGlobalCacheQueryRemapsAndStops) {
+  // worker 收包后把本机卡号换成全局编号再回包；无 executor 时 IPC 失败也要走完换卡号。
+  auto env = std::make_shared<Environment>();
+  std::string interface;
+  std::string host;
+  uint16_t port = 0;
+  ASSERT_TRUE(GetAvailableInterfaceAndIP(interface, host).OK());
+  ASSERT_TRUE(GetAvailablePort(port).OK());
+  PipelineConfig pipeline;
+  pipeline.master_host = host;
+  pipeline.master_port = port;
+  pipeline.world_size = 2;
+  pipeline.node_rank = 1;
+  env->SetPipelineConfig(pipeline);
+  auto global = std::make_shared<GlobalContext>(2, 1, 1, env);
+  global->InitDistributedConfig();
+  ASSERT_TRUE(global->IsDistributedWorker());
+  auto context = std::make_shared<Context>();
+  context->global = global;
+
+  Channel<std::pair<Status, std::shared_ptr<Request>>> request_queue;
+  auto schedule_output_pool = std::make_shared<ScheduleOutputPool>();
+  auto sampling_output_pool = std::make_shared<SamplingOutputPool>();
+  ModelDriver driver(request_queue, schedule_output_pool, sampling_output_pool, context);
+
+  auto coordinator = std::make_shared<DistributedControlCoordinator>(GetPacketObject, schedule_output_pool,
+                                                                     sampling_output_pool, context);
+  auto collector = std::make_shared<GlobalCacheQueryCollector>();
+  auto ipc = std::make_shared<IpcFuncWrapper>(/*executor_num=*/1, /*is_engine=*/true, /*executor_id=*/0,
+                                              /*initialize_device=*/false);
+  driver.SetIpcFuncWrapper(ipc);
+  driver.SetGlobalCachePpQuery(coordinator, collector, /*fetch_timeout_ms=*/50);
+
+  GlobalCacheQueryRequest query;
+  query.req_id = 88;
+  query.token_ids = {1, 2, 3};
+  query.block_size = 16;
+  query.kv_cache_block_ids = {4};
+  std::vector<uint8_t> body;
+  ASSERT_TRUE(SerializeGlobalCachePpQuery(/*pp_rank=*/0, /*tp_size=*/2, query, &body).OK());
+  Packet* pkt = GetPacketObject(PacketType::CONTROL_REQ_GLOBAL_CACHE_QUERY, body.size());
+  ASSERT_NE(pkt, nullptr);
+  std::memcpy(pkt->body, body.data(), body.size());
+  ASSERT_TRUE(coordinator->control_channel_->ProcessGlobalCacheQueryRequest(nullptr, pkt).OK());
+
+  std::thread worker_thread([&driver]() { driver.HandleDistributedGlobalCacheQuery(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  coordinator->StopGlobalCacheQueryRecv();
+  worker_thread.join();
+  ipc->GetIpcFuncProxy()->UnlinkIpcResource();
 }
 
 }  // namespace ksana_llm

@@ -83,20 +83,23 @@ inline void HashTokenPrefixesIncremental(const int* data, int total_tokens, int 
   }
 }
 
-inline std::string MakeBlockKey(const std::string& prefix_hash, int tp_rank, int layer_index, int block_idx) {
-  return "kv_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_l" + std::to_string(layer_index) + "_b" +
-         std::to_string(block_idx);
+// 单机也写 _pp0。旧格式 kv_{hash}_tp{r}_l{l}_b{b} 不再生成、不读、不迁。
+inline std::string MakeBlockKey(const std::string& prefix_hash, int tp_rank, int pp_rank, int layer_index,
+                                int block_idx) {
+  return "kv_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_pp" + std::to_string(pp_rank) + "_l" +
+         std::to_string(layer_index) + "_b" + std::to_string(block_idx);
 }
 
 /**
  * @brief SWA block 的 key，与主 KV 共用同一个前缀哈希，只靠 "skv_" 前缀区分命名空间。
  *
- * 共用前缀哈希使得「主 KV 命中」与「SWA 命中」可以按同一个 block index 直接对齐比较，
- * 无需额外映射；主 KV 的 key 格式保持不变，存量 cache 不作废。
+ * 共用前缀哈希使得「主 KV 命中」与「SWA 命中」可以按同一个 block index 直接对齐比较。
+ * 格式同样带 pp_rank，与主 KV 一起整体换新。
  */
-inline std::string MakeSwaBlockKey(const std::string& prefix_hash, int tp_rank, int layer_index, int block_idx) {
-  return "skv_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_l" + std::to_string(layer_index) + "_b" +
-         std::to_string(block_idx);
+inline std::string MakeSwaBlockKey(const std::string& prefix_hash, int tp_rank, int pp_rank, int layer_index,
+                                   int block_idx) {
+  return "skv_" + prefix_hash + "_tp" + std::to_string(tp_rank) + "_pp" + std::to_string(pp_rank) + "_l" +
+         std::to_string(layer_index) + "_b" + std::to_string(block_idx);
 }
 
 inline std::string MakeFirstTokenKey(const std::string& prefix_hash) { return "ft_" + prefix_hash; }

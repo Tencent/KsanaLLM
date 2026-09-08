@@ -48,8 +48,12 @@ Status MooncakeMockConnector::Initialize(const GlobalCacheConnectorConfig& confi
     return Status(RetCode::RET_RUNTIME_FAILED, "MockStore setup failed, endpoint: " + config.service_endpoint);
   }
 
+  // 与真机相同：key 隔离 PP；不改变本 stage 整包 layer_index=0。
+  pp_rank_ = config.pp_rank;
+  pp_size_ = config.pp_size > 0 ? config.pp_size : 1;
   initialized_ = true;
-  KLLM_LOG_INFO << "success, endpoint=" << config.service_endpoint;
+  KLLM_LOG_INFO << "success, endpoint=" << config.service_endpoint << ", pp_rank=" << pp_rank_
+                << ", pp_size=" << pp_size_;
   return Status();
 }
 
@@ -78,7 +82,7 @@ int MooncakeMockConnector::AlignHitBoundaryBySwa(const std::vector<int>& token_i
       KLLM_LOG_ERROR << "prefix hash missing for block=" << bi;
       return start_block;
     }
-    swa_keys.push_back(MakeSwaBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi));
+    swa_keys.push_back(MakeSwaBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi));
   }
 
   const std::vector<bool> swa_exist = StoreBatchIsExist(swa_keys);
@@ -190,7 +194,7 @@ Status MooncakeMockConnector::QueryAndFetch(const std::vector<int>& token_ids, s
     if (hash_idx >= block_hashes.size()) {
       break;
     }
-    fa_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi));
+    fa_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi));
   }
   if (fa_keys.empty()) {
     return Status();
@@ -254,7 +258,7 @@ Status MooncakeMockConnector::QueryAndFetch(const std::vector<int>& token_ids, s
         ++miss_count;
         continue;
       }
-      pending_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi));
+      pending_keys.push_back(MakeBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi));
       pending_block_indices.push_back(bi);
     }
 
@@ -394,7 +398,7 @@ Status MooncakeMockConnector::PutSwaBlocks(const std::vector<int>& token_ids, in
     const size_t prefix_len =
         std::min((block_idxs[i] + 1) * static_cast<size_t>(block_size), static_cast<size_t>(total_tokens));
     const std::string prefix_hash = HashTokenPrefix(token_ids.data(), prefix_len);
-    all_keys.push_back(MakeSwaBlockKey(prefix_hash, tp_rank, layer_index, static_cast<int>(block_idxs[i])));
+    all_keys.push_back(MakeSwaBlockKey(prefix_hash, tp_rank, pp_rank_, layer_index, static_cast<int>(block_idxs[i])));
   }
   const std::vector<bool> exist_flags = StoreBatchIsExist(all_keys);
   if (exist_flags.size() != all_keys.size()) {
@@ -494,7 +498,7 @@ Status MooncakeMockConnector::PutGlobalCacheBlocks(const std::vector<int>& token
           ++ptr_idx;
           continue;
         }
-        all_blocks.push_back({bi, ptr_idx, MakeBlockKey(block_hashes[hash_idx], tp_rank, layer_index, bi)});
+        all_blocks.push_back({bi, ptr_idx, MakeBlockKey(block_hashes[hash_idx], tp_rank, pp_rank_, layer_index, bi)});
         ++ptr_idx;
       }
     }

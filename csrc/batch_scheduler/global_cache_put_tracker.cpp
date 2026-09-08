@@ -61,6 +61,7 @@ void GlobalCachePutTracker::OnBatchDispatched(const std::vector<std::shared_ptr<
   }
 }
 
+// 多机时卡号须已是全局编号；IPC 报的本机卡号不能直接进来。
 void GlobalCachePutTracker::OnDevicePutDone(int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks) {
   // 锁内拷贝 wake / completion，锁外 stamp+wake，避免与 Wait/SetSchedulerWake 交叉持锁。
   std::function<void()> wake;

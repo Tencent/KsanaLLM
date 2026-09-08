@@ -13,6 +13,7 @@
 #include "executor/executor_runtime.h"
 #include "ipc/core/ipc_func_proxy.h"
 #include "ipc/core/ipc_func_types.h"
+#include "ipc/functions/global_cache_put_done.h"
 #include "ipc/functions/report_layer_progress.h"
 #include "runtime/sampling_output.h"
 #include "runtime/schedule_output.h"
@@ -23,6 +24,7 @@ namespace ksana_llm {
 class GlobalCacheFetcher;
 class GlobalCacheConnectorInterface;
 class GlobalCachePutTracker;
+class GlobalCacheQueryCollector;
 
 enum {
   IPC_FUNC_ADD_EXECUTOR = 0,
@@ -189,12 +191,16 @@ class IpcFuncWrapper {
       std::shared_ptr<Environment> env, int device_id, const std::string& role = "", int timeout_ms = 5000,
       std::shared_ptr<BlockAllocatorManagerInterface> swa_block_allocator_manager = nullptr);
   void SetGlobalCacheQueryDoneCallableFetcher(std::shared_ptr<GlobalCacheFetcher> fetcher);
+  // worker engine：查询完成不进 Fetcher，只进 collector。
+  void SetGlobalCacheQueryDoneCallableCollector(std::shared_ptr<GlobalCacheQueryCollector> collector);
 
   // Executor → Engine: 报告单个请求的 KV cache put 完成（异步，不阻塞）
   Status ReportGlobalCachePutDone(int device_id, int64_t req_id, int fa_put_blocks = 0, int swa_put_blocks = 0);
 
   // 设置 GlobalCachePutDone callable 的 tracker 依赖
   void SetGlobalCachePutDoneCallableTracker(std::shared_ptr<GlobalCachePutTracker> tracker);
+  // worker 没有 tracker 时转到 master。
+  void SetGlobalCachePutDoneForwarder(GlobalCachePutDoneForwarder forwarder);
 
   // pd_v2: engine queries executor[rank] for its Mooncake-registered pool
   // base VA + shape. pool_type: 0 = main KV, 1 = SWA, 2 = c128 state.

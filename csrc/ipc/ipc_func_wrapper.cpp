@@ -1025,6 +1025,15 @@ void IpcFuncWrapper::SetGlobalCacheQueryDoneCallableFetcher(std::shared_ptr<Glob
   }
 }
 
+// worker engine：查询完成不进 Fetcher，只进 collector。
+void IpcFuncWrapper::SetGlobalCacheQueryDoneCallableCollector(std::shared_ptr<GlobalCacheQueryCollector> collector) {
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    auto callable = ipc_func_proxy_->GetIpcFuncCallable<GlobalCacheQueryDoneCallable>(IPC_FUNC_GLOBAL_CACHE_QUERY_DONE,
+                                                                                      executor_id);
+    callable->SetGlobalCacheQueryCollector(collector);
+  }
+}
+
 Status IpcFuncWrapper::ReportGlobalCachePutDone(int device_id, int64_t req_id, int fa_put_blocks, int swa_put_blocks) {
   std::shared_ptr<IpcContext> ipc_context =
       CreateExecutor2EngineContext(IPC_FUNC_GLOBAL_CACHE_PUT_DONE, executor_id_, /*is_async=*/true, /*is_oneway=*/true,
@@ -1044,6 +1053,15 @@ void IpcFuncWrapper::SetGlobalCachePutDoneCallableTracker(std::shared_ptr<Global
     auto callable =
         ipc_func_proxy_->GetIpcFuncCallable<GlobalCachePutDoneCallable>(IPC_FUNC_GLOBAL_CACHE_PUT_DONE, executor_id);
     callable->SetGlobalCachePutTracker(tracker);
+  }
+}
+
+// worker 没有 tracker 时转到 master。
+void IpcFuncWrapper::SetGlobalCachePutDoneForwarder(GlobalCachePutDoneForwarder forwarder) {
+  for (size_t executor_id = 0; executor_id < executor_num_; ++executor_id) {
+    auto callable =
+        ipc_func_proxy_->GetIpcFuncCallable<GlobalCachePutDoneCallable>(IPC_FUNC_GLOBAL_CACHE_PUT_DONE, executor_id);
+    callable->SetPutDoneForwarder(forwarder);
   }
 }
 

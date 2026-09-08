@@ -20,6 +20,8 @@
 
 namespace ksana_llm {
 
+class GlobalCacheQueryCollector;
+
 // Used to manage all engine threads and queues.
 class ModelDriver {
  public:
@@ -84,6 +86,11 @@ class ModelDriver {
   // PD 分离：设置 GlobalCache 角色（"prefill" / "decode" / ""）
   void SetGlobalCacheRole(const std::string& role);
 
+  // Worker：独立线程处理准入阶段查询。不走 Schedule 通道。
+  // block id 只用包里 master 下发的那套；包头节点号只给日志，实际用本机 GetNodeRank()。
+  void SetGlobalCachePpQuery(std::shared_ptr<DistributedControlCoordinator> coordinator,
+                             std::shared_ptr<GlobalCacheQueryCollector> collector, int fetch_timeout_ms);
+
  private:
   Status Enqueue(std::shared_ptr<Request>& req);
   void UpdateSamplingOutput(std::shared_ptr<SamplingOutput> sampling_output);
@@ -93,6 +100,8 @@ class ModelDriver {
 
   // For distributed worker only.
   Status HandleDistributedScheduleOutput();
+  // 收齐本机各卡后，把本机卡号换成全局编号再回包；超时的部分结果也回，缺的卡由 master 超时收尾。
+  Status HandleDistributedGlobalCacheQuery();
 
   // For distributed master only.
   Status HandleDistributedSamplingOutput();
@@ -134,6 +143,12 @@ class ModelDriver {
 
   // Recv sampling output from last worker and update schedule state.
   std::unique_ptr<std::thread> distribted_master_thread_ = nullptr;
+
+  // Worker 查询线程独立于 Schedule；Stop 须先停队列再 join。
+  std::unique_ptr<std::thread> gc_query_worker_thread_ = nullptr;
+  std::shared_ptr<DistributedControlCoordinator> gc_query_coordinator_;
+  std::shared_ptr<GlobalCacheQueryCollector> gc_query_collector_;
+  int gc_query_timeout_ms_ = 5000;
 
   std::unique_ptr<std::thread> schedule_update_thread_ = nullptr;
   std::shared_ptr<BlockingQueue<std::shared_ptr<SamplingOutput>>> sampling_output_queue_ = nullptr;

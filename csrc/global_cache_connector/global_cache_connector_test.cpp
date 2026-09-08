@@ -98,6 +98,11 @@ TEST(ConfigTest, ToStringContainsAllFields) {
   EXPECT_NE(s.find("rdma"), std::string::npos);
   EXPECT_NE(s.find("mlx5_0,mlx5_1"), std::string::npos);
   EXPECT_NE(s.find("10.0.0.1:50051"), std::string::npos);
+  config.pp_rank = 1;
+  config.pp_size = 2;
+  s = config.ToString();
+  EXPECT_NE(s.find("pp_rank: 1"), std::string::npos);
+  EXPECT_NE(s.find("pp_size: 2"), std::string::npos);
 }
 
 TEST(ConfigTest, ToStringStandaloneShowsPlaceholder) {
@@ -112,6 +117,8 @@ TEST(ConfigTest, DefaultValues) {
   EXPECT_EQ(config.backend_type, "mooncake-mock");
   EXPECT_EQ(config.device_id, 0);
   EXPECT_EQ(config.device_count, 1);
+  EXPECT_EQ(config.pp_rank, 0);
+  EXPECT_EQ(config.pp_size, 1);
   EXPECT_EQ(config.timeout_ms, 5000);
   EXPECT_EQ(config.max_retry, 3);
   EXPECT_EQ(config.fetch_thread_num, 4);
@@ -1116,8 +1123,14 @@ TEST(KeyUtilsTest, HashTokenPrefixSingleElement) {
 }
 
 TEST(KeyUtilsTest, MakeBlockKeyFormat) {
-  std::string key = MakeBlockKey("abcdef0123456789", 2, 5, 10);
-  EXPECT_EQ(key, "kv_abcdef0123456789_tp2_l5_b10");
+  std::string key = MakeBlockKey("abcdef0123456789", 2, 0, 5, 10);
+  EXPECT_EQ(key, "kv_abcdef0123456789_tp2_pp0_l5_b10");
+  EXPECT_NE(MakeBlockKey("abcdef0123456789", 2, 0, 5, 10), MakeBlockKey("abcdef0123456789", 2, 1, 5, 10));
+}
+
+TEST(KeyUtilsTest, MakeSwaBlockKeyFormatIncludesPp) {
+  EXPECT_EQ(MakeSwaBlockKey("abcdef0123456789", 1, 0, 0, 3), "skv_abcdef0123456789_tp1_pp0_l0_b3");
+  EXPECT_NE(MakeSwaBlockKey("abcdef0123456789", 1, 0, 0, 3), MakeSwaBlockKey("abcdef0123456789", 1, 1, 0, 3));
 }
 
 TEST(KeyUtilsTest, MakeFirstTokenKeyFormat) {
@@ -1260,6 +1273,166 @@ TEST(StagingBufferPoolTest, CudaMemcpyWithPinnedMemory) {
 
   EXPECT_EQ(src, dst);
   pool.Put(block);
+}
+
+// 不同 pp_rank 写入不同 blob 大小，key 不撞；各自 QueryAndFetch 只命中本 stage。
+TEST(MockConnectorPpRankTest, MockConnectorDifferentPpRankDifferentBlockByteSize) {
+  TempDir tmpdir;
+  MooncakeMockConnector pp0;
+  MooncakeMockConnector pp1;
+  GlobalCacheConnectorConfig cfg0;
+  cfg0.backend_type = "mooncake-mock";
+  cfg0.service_endpoint = tmpdir.path();
+  cfg0.pp_rank = 0;
+  cfg0.pp_size = 2;
+  GlobalCacheConnectorConfig cfg1 = cfg0;
+  cfg1.pp_rank = 1;
+  ASSERT_TRUE(pp0.Initialize(cfg0).OK());
+  ASSERT_TRUE(pp1.Initialize(cfg1).OK());
+
+  constexpr int kBlockSize = 4;
+  constexpr size_t kSizePp0 = 2048;  // 模拟 2 层打包
+  constexpr size_t kSizePp1 = 1024;  // 模拟 1 层打包
+  std::vector<int> token_ids = {10, 20, 30, 40};
+  std::vector<int> ranges = {0, 3};
+
+  GpuBuffer buf0(kSizePp0);
+  GpuBuffer buf1(kSizePp1);
+  std::vector<uint8_t> data0(kSizePp0, 0xA1);
+  std::vector<uint8_t> data1(kSizePp1, 0xB2);
+  buf0.Upload(data0.data());
+  buf1.Upload(data1.data());
+
+  ASSERT_TRUE(pp0.PutGlobalCacheBlocks(token_ids, /*tp_size=*/1, /*tp_rank=*/0, /*layer_index=*/0, kBlockSize, kSizePp0,
+                                       ranges, {buf0.ptr()})
+                  .OK());
+  ASSERT_TRUE(pp1.PutGlobalCacheBlocks(token_ids, 1, 0, 0, kBlockSize, kSizePp1, ranges, {buf1.ptr()}).OK());
+
+  buf0.Clear();
+  buf1.Clear();
+  std::vector<int> matched0;
+  std::vector<int> matched1;
+  ASSERT_TRUE(pp0.QueryAndFetch(token_ids, 0, 1, 0, 0, kBlockSize, kSizePp0, {buf0.ptr()}, matched0).OK());
+  ASSERT_TRUE(pp1.QueryAndFetch(token_ids, 0, 1, 0, 0, kBlockSize, kSizePp1, {buf1.ptr()}, matched1).OK());
+  EXPECT_FALSE(matched0.empty());
+  EXPECT_FALSE(matched1.empty());
+
+  std::vector<uint8_t> read0(kSizePp0);
+  std::vector<uint8_t> read1(kSizePp1);
+  buf0.Download(read0.data());
+  buf1.Download(read1.data());
+  EXPECT_EQ(read0, data0);
+  EXPECT_EQ(read1, data1);
+
+  pp0.Shutdown();
+  pp1.Shutdown();
+}
+
+// 只 Put pp0：同 token 用 pp1 connector Get 必须 miss（key 含 pp_rank）。
+TEST(MockConnectorPpRankTest, SameTokensMissOnOtherPpRank) {
+  TempDir tmpdir;
+  MooncakeMockConnector pp0;
+  MooncakeMockConnector pp1;
+  GlobalCacheConnectorConfig cfg0;
+  cfg0.backend_type = "mooncake-mock";
+  cfg0.service_endpoint = tmpdir.path();
+  cfg0.pp_rank = 0;
+  cfg0.pp_size = 2;
+  GlobalCacheConnectorConfig cfg1 = cfg0;
+  cfg1.pp_rank = 1;
+  ASSERT_TRUE(pp0.Initialize(cfg0).OK());
+  ASSERT_TRUE(pp1.Initialize(cfg1).OK());
+
+  constexpr int kBlockSize = 4;
+  constexpr size_t kBlockBytes = 1024;
+  std::vector<int> token_ids = {1, 2, 3, 4};
+  std::vector<int> ranges = {0, 3};
+  GpuBuffer buf(kBlockBytes);
+  std::vector<uint8_t> data(kBlockBytes, 0xC3);
+  buf.Upload(data.data());
+  ASSERT_TRUE(pp0.PutGlobalCacheBlocks(token_ids, 1, 0, 0, kBlockSize, kBlockBytes, ranges, {buf.ptr()}).OK());
+
+  GpuBuffer read_buf(kBlockBytes);
+  std::vector<int> matched;
+  ASSERT_TRUE(pp1.QueryAndFetch(token_ids, 0, 1, 0, 0, kBlockSize, kBlockBytes, {read_buf.ptr()}, matched).OK());
+  EXPECT_TRUE(matched.empty());
+
+  pp0.Shutdown();
+  pp1.Shutdown();
+}
+
+// 主 KV 两 stage 都有、SWA 只写 pp0：pp1 QueryAndFetch 不得按 pp0 的 skv_ 对齐。
+TEST(MockConnectorPpRankTest, SwaMissOnOtherPpRank) {
+  TempDir tmpdir;
+  MooncakeMockConnector pp0;
+  MooncakeMockConnector pp1;
+  GlobalCacheConnectorConfig cfg0;
+  cfg0.backend_type = "mooncake-mock";
+  cfg0.service_endpoint = tmpdir.path();
+  cfg0.pp_rank = 0;
+  cfg0.pp_size = 2;
+  GlobalCacheConnectorConfig cfg1 = cfg0;
+  cfg1.pp_rank = 1;
+  ASSERT_TRUE(pp0.Initialize(cfg0).OK());
+  ASSERT_TRUE(pp1.Initialize(cfg1).OK());
+
+  constexpr int kBlockSize = 4;
+  constexpr int kBlockNum = 4;
+  constexpr size_t kBlockBytes = 1024;
+  constexpr size_t kSwaBytes = 2048;
+  std::vector<int> token_ids(static_cast<size_t>(kBlockNum) * kBlockSize);
+  for (size_t i = 0; i < token_ids.size(); ++i) {
+    token_ids[i] = static_cast<int>(i + 1);
+  }
+  std::vector<int> ranges = {0, static_cast<int>(token_ids.size()) - 1};
+
+  std::vector<std::unique_ptr<GpuBuffer>> kv0, kv1, swa0;
+  std::vector<void*> kv0_ptrs, kv1_ptrs, swa0_ptrs;
+  for (int i = 0; i < kBlockNum; ++i) {
+    kv0.emplace_back(std::make_unique<GpuBuffer>(kBlockBytes));
+    kv1.emplace_back(std::make_unique<GpuBuffer>(kBlockBytes));
+    swa0.emplace_back(std::make_unique<GpuBuffer>(kSwaBytes));
+    kv0_ptrs.push_back(kv0.back()->ptr());
+    kv1_ptrs.push_back(kv1.back()->ptr());
+    swa0_ptrs.push_back(swa0.back()->ptr());
+  }
+  ASSERT_TRUE(pp0.PutGlobalCacheBlocks(token_ids, 1, 0, 0, kBlockSize, kBlockBytes, ranges, kv0_ptrs).OK());
+  ASSERT_TRUE(pp1.PutGlobalCacheBlocks(token_ids, 1, 0, 0, kBlockSize, kBlockBytes, ranges, kv1_ptrs).OK());
+  ASSERT_TRUE(pp0.PutSwaBlocks(token_ids, 0, 0, kBlockSize, kSwaBytes, {0, 1, 2, 3}, swa0_ptrs).OK());
+
+  std::vector<std::unique_ptr<GpuBuffer>> dst_kv, dst_swa;
+  std::vector<void*> dst_kv_ptrs, dst_swa_ptrs;
+  for (int i = 0; i < kBlockNum; ++i) {
+    dst_kv.emplace_back(std::make_unique<GpuBuffer>(kBlockBytes));
+    dst_swa.emplace_back(std::make_unique<GpuBuffer>(kSwaBytes));
+    dst_kv_ptrs.push_back(dst_kv.back()->ptr());
+    dst_swa_ptrs.push_back(dst_swa.back()->ptr());
+    dst_kv.back()->Clear();
+    dst_swa.back()->Clear();
+  }
+
+  std::vector<int> kv_only_matched;
+  ASSERT_TRUE(pp1.QueryAndFetch(token_ids, 0, 1, 0, 0, kBlockSize, kBlockBytes, dst_kv_ptrs, kv_only_matched).OK());
+  EXPECT_FALSE(kv_only_matched.empty());
+
+  GlobalCacheSwaContext swa_ctx;
+  swa_ctx.swa_block_ptrs = dst_swa_ptrs;
+  swa_ctx.local_swa_block_idxs = {0, 1, 2, 3};
+  swa_ctx.swa_block_byte_size = kSwaBytes;
+  swa_ctx.swa_window_block_num = 2;
+  swa_ctx.max_hit_token_num = token_ids.size() - 1;
+  GlobalCacheSwaResult swa_result;
+  std::vector<int> matched;
+  ASSERT_TRUE(pp1.QueryAndFetch(token_ids, 0, 1, 0, 0, kBlockSize, kBlockBytes, dst_kv_ptrs, matched, false, 0,
+                                &swa_ctx, &swa_result)
+                  .OK());
+  // 带 SWA 上下文但本 pp 没有 skv_：不得借用 pp0 的 SWA，对齐长度必须为 0。
+  EXPECT_EQ(swa_result.swa_aligned_hit_len, 0u);
+  EXPECT_TRUE(swa_result.filled_block_idxs.empty());
+  EXPECT_TRUE(matched.empty());
+
+  pp0.Shutdown();
+  pp1.Shutdown();
 }
 
 }  // namespace ksana_llm

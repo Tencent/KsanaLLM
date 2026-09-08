@@ -408,6 +408,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
                             # Read prefix_cache_hit_tokens only once at the beginning
                             if hasattr(ksana_python_output, 'prefix_cache_hit_tokens'):
                                 prefix_cache_hit_tokens = ksana_python_output.prefix_cache_hit_tokens
+                                prefix_cache_hit_tokens += getattr(ksana_python_output, 'global_cache_ext_tokens', 0)
 
                             # NOTE num_choices defaults to 1 so this usually executes
                             # once per request
@@ -1067,6 +1068,7 @@ class KsanaOpenAIServingChat(KsanaOpenAIServing):
             for i, (status, output, _) in enumerate(all_outputs):
                 if status.OK() and hasattr(output, 'prefix_cache_hit_tokens'):
                     cached_tokens_list[i] = output.prefix_cache_hit_tokens
+                    cached_tokens_list[i] += getattr(output, 'global_cache_ext_tokens', 0)
 
                 full_output_text = ""
                 output_tokens = []

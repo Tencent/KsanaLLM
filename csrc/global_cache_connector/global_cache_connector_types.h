@@ -23,6 +23,9 @@ struct GlobalCacheConnectorConfig {
 
   int device_id = 0;
   int device_count = 1;
+  // 运行时由 GlobalContext 注入（GetNodeRank / GetWorldSize）。yaml 不读这两项，避免和 NODE_RANK 对不上。
+  int pp_rank = 0;
+  int pp_size = 1;
 
   int timeout_ms = 5000;
   int max_retry = 3;
@@ -89,6 +92,8 @@ struct GlobalCacheConnectorConfig {
     result += "  service_endpoint: " + service_endpoint + "\n";
     result += "  device_id: " + std::to_string(device_id) + "\n";
     result += "  device_count: " + std::to_string(device_count) + "\n";
+    result += "  pp_rank: " + std::to_string(pp_rank) + "\n";
+    result += "  pp_size: " + std::to_string(pp_size) + "\n";
     result += "  timeout_ms: " + std::to_string(timeout_ms) + "\n";
     result += "  max_retry: " + std::to_string(max_retry) + "\n";
     result += "  fetch_thread_num: " + std::to_string(fetch_thread_num) + "\n";
