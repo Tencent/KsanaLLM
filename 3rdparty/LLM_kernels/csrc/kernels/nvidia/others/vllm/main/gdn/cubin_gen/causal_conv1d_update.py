@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,38 +67,27 @@ def main() -> int:
 
     batch = 4
     dim = args.dim
-    # state_len = KW-1 (legacy SL3) or explicit SL4 (MTP: +1 draft slot). NP2
-    # rounds both to 4, so SL is baked into the filename to disambiguate.
+    # state_len: KW-1 (legacy) 或显式 SL4 (MTP=KW-1+mtp)；NP2 不区分故 SL 进文件名。
     state_len = args.STATE_LEN if args.STATE_LEN > 0 else args.KERNEL_WIDTH - 1
     assert args.NP2_STATELEN == triton.next_power_of_2(state_len), \
         f"NP2_STATELEN ({args.NP2_STATELEN}) != next_power_of_2(STATE_LEN={state_len})"
-    # Spec dummy: 1+mtp tokens/seq (real + mtp drafts) so the IS_SPEC_DECODING
-    # branch compiles against a representative varlen shape. mtp = SL-(KW-1).
+    # SPEC 变体 dummy seqlen = 1+mtp（代表 varlen 形状）。
     seqlen = (state_len - (args.KERNEL_WIDTH - 1)) + 1 if args.IS_SPEC_DECODING else 1
-    # NCL 是运行时参数（do_not_specialize），dummy 仅类型检查。
+    # NCL 是 do_not_specialize 运行时参数，dummy 仅类型检查。
     num_cache_lines = 4
 
     w = torch.randn((dim, args.KERNEL_WIDTH), dtype=dtype, device=device)
-    b = torch.randn((dim,), dtype=dtype, device=device) if args.HAS_BIAS else None
-    # conv_state dtype MUST match x/w dtype (bf16). The FLA causal_conv1d_update kernel
-    # loads conv_state and re-assigns from x in-loop, requiring consistent dtype
-    # (fp32 conv_state + bf16 x -> AssertionError "col2 fp32 re-assigned bf16").
-    # So conv_state = bf16 (== x/w). C++ decode must use bf16 conv_state to match
-    # (the hand-written fp32 was a float*-OOB workaround; FLA cubin reads bf16, no OOB).
+    # bias/num_accepted/query_start_loc 恒传真 tensor：None 会被 triton 删槽，C++ 按槽位传参即错位。
+    b = torch.zeros((dim,), dtype=dtype, device=device)
+    # conv_state 必须 bf16（与 x/w 一致）：kernel 循环内重赋值，dtype 不一致会挂。
     conv_state = torch.zeros(
         (num_cache_lines, dim, state_len), dtype=dtype, device=device,
     )
-    # conv_state_indices (batch,) int32: stride_state_indices is tl.constexpr (baked
-    # into the cubin). (batch,) bakes stride=1 so batch>1 indexes indices[idx_seq]
-    # correctly; the old (batch,2) dummy baked stride=2 -> OOB at batch>1 (B1).
+    # (batch,) int32 烘 stride=1；(batch,2) 会烘 stride=2 致 batch>1 越界。
     conv_state_indices = torch.zeros((batch,), dtype=torch.int32, device=device)
-    num_accepted_tokens = (
-        torch.ones((batch,), dtype=torch.int32, device=device)  # >=1: kernel does num_accepted-1
-        if args.IS_SPEC_DECODING else None
-    )
+    num_accepted_tokens = torch.ones((batch,), dtype=torch.int32, device=device)  # >=1: kernel does num_accepted-1
     if args.IS_SPEC_DECODING:
-        # Token-major flat dummy [total_tokens, dim] matches production layout.
-        # seqlen=2 (real+draft): query_start_loc = [0, 2, 4, ...].
+        # Token-major flat（生产布局）；seqlen=2（real+draft）。
         total_tokens = batch * seqlen
         x = torch.randn((total_tokens, dim), dtype=dtype, device=device)
         block_idx_last_scheduled_token = torch.zeros((batch,), dtype=torch.int32, device=device)
@@ -104,10 +95,9 @@ def main() -> int:
         out = torch.empty_like(x)
         query_start_loc = (
             torch.tensor(list(range(0, (batch + 1) * seqlen, seqlen)), dtype=torch.int32, device=device)
-            if args.IS_VARLEN else None
+            if args.IS_VARLEN else torch.zeros((batch + 1,), dtype=torch.int32, device=device)
         )
-        # Flat 2D layout has no .stride(2); pass production strides explicitly.
-        # stride_*_seq unused under IS_VARLEN (kept = seqlen*dim for correctness).
+        # Flat 布局无 .stride(2)，显式传生产 stride。
         stride_x_seq = seqlen * dim
         stride_x_dim = 1
         stride_x_token = dim
@@ -115,20 +105,21 @@ def main() -> int:
         stride_o_dim = 1
         stride_o_token = dim
     else:
-        x = torch.randn((batch, dim, seqlen), dtype=dtype, device=device)
+        # 同 flat 布局；(batch, dim, 1) 会令 stride_x/o_token==1 被 equal_to_1 删槽。
+        x = torch.randn((batch * seqlen, dim), dtype=dtype, device=device)
         block_idx_last_scheduled_token = torch.zeros((batch,), dtype=torch.int32, device=device)
         initial_state_idx = torch.zeros((batch,), dtype=torch.int32, device=device)
         out = torch.empty_like(x)
         query_start_loc = (
             torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32, device=device)
-            if args.IS_VARLEN else None
+            if args.IS_VARLEN else torch.zeros((batch + 1,), dtype=torch.int32, device=device)
         )
-        stride_x_seq = x.stride(0)
-        stride_x_dim = x.stride(1)
-        stride_x_token = x.stride(2)
-        stride_o_seq = out.stride(0)
-        stride_o_dim = out.stride(1)
-        stride_o_token = out.stride(2)
+        stride_x_seq = seqlen * dim
+        stride_x_dim = 1
+        stride_x_token = dim
+        stride_o_seq = seqlen * dim
+        stride_o_dim = 1
+        stride_o_token = dim
 
     grid = (batch, triton.cdiv(dim, args.BLOCK_N))
 
@@ -179,6 +170,18 @@ def main() -> int:
     )
     torch.cuda.synchronize()
 
+    # 17 槽恒定（两变体通用）：实参全为真 tensor/非 1 值，无删槽。
+    # C++ InvokeGdnConvUpdate 按此表 1:1 传参；constexpr 槽由变体名区分。
+    expected_arg_names = [
+        "x_ptr", "w_ptr", "bias_ptr", "conv_state_ptr", "conv_state_indices_ptr",
+        "num_accepted_tokens_ptr", "query_start_loc_ptr",
+        "block_idx_last_scheduled_token", "initial_state_idx", "o_ptr",
+        "batch", "num_cache_lines",
+        "stride_x_token",
+        "stride_conv_state_seq", "stride_conv_state_dim", "stride_conv_state_tok",
+        "stride_o_token",
+    ]
+
     kernel_name = (
         f"gdn_causal_conv1d_update_kernel"
         f"_D_{args.dim}"
@@ -196,6 +199,25 @@ def main() -> int:
         f"_S_{args.num_stages}"
         f"_compute_type_{args.compute_type}"
     )
+    # AOT ABI 自检（双 guard 跨版本）：triton 3.2 的 signature 只含非 constexpr
+    # 声明参数（type 条件空转，constants 照旧滤 equal_to_1 特化）；[3.3,3.6) 的
+    # signature 含全部声明参数、constexpr 标 "constexpr" 而 constants 不再收录
+    # ——单用 constants 过滤在该形态下退化为全量参数表误报（CI 失败即此）。
+    # 任一假设错误 → 列表不等 → loud fail，不存在误通过放走坏 cubin 的路径。
+    consts = kernel.src.constants or {}
+    actual_arg_names = [str(n) for n, t in kernel.src.signature.items()
+                        if t != "constexpr" and n not in consts]
+    if actual_arg_names != expected_arg_names:
+        raise RuntimeError(f"AOT ABI mismatch for {kernel_name}: "
+                           f"expected {expected_arg_names}, got {actual_arg_names}")
+    ptx, entry = kernel.asm["ptx"], kernel.name
+    param_types = ["ptr" if m.group(2).strip() else m.group(1) for m in re.finditer(
+        r"\.param\s+\.(u32|u64|f32|f64)((?:\s+\.ptr)?)[^,\n]*%s_param_\d+" % re.escape(entry), ptx)]
+    # 元校验：尾部多出槽只能是 scratch 指针（数量 per-kernel）。
+    n_scratch = len(param_types) - len(actual_arg_names)
+    if n_scratch < 0 or any(t != "ptr" for t in param_types[len(actual_arg_names):]):
+        raise RuntimeError(f"AOT ABI derivation broken for {kernel_name}: "
+                           f"{actual_arg_names} vs {param_types}")
 
     os.makedirs(args.output_dir, exist_ok=True)
     config = {
@@ -205,6 +227,13 @@ def main() -> int:
         }
     }
     dump_kernel(kernel, args.output_dir, kernel_name, config)
+    # ABI 契约写进 json（nlohmann 忽略未知字段）。
+    with open(f"{args.output_dir}/{kernel_name}.json") as _f:
+        _meta = json.load(_f)
+    _meta["arg_names"] = actual_arg_names
+    _meta["param_types"] = param_types
+    with open(f"{args.output_dir}/{kernel_name}.json", "w") as _f:
+        json.dump(_meta, _f)
     print(f"[causal_conv1d_update] dumped {kernel_name}.cubin "
           f"-> {args.output_dir}")
     return 0

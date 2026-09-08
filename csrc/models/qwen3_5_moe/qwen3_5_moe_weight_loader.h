@@ -6,6 +6,8 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "models/qwen3_5/qwen3_5_weight_loader.h"
 
@@ -26,15 +28,17 @@ class Qwen3_5MoeWeightLoader : public Qwen3_5WeightLoader {
   Status PostProcessModelWeights(std::unordered_map<std::string, Tensor>& dev_weights_map,
                                  int dev_rank) override;
 
- protected:
-  size_t GetAttnTp() const override { return attn_tp_; }
-
  private:
   // MoE 专家合并。
   Status ProcessExpertsProj(std::unordered_map<std::string, Tensor>& device_model_weights,
                             const std::string& weight_prefix_name, int dev_rank);
 
-  size_t attn_tp_;     // attn_tensor_parallel_size（attn_dp > 1 时与 tp_ 不同）
+  // EPLB expert_map 生成（与 DeepSeekV3/K3 同式）：有 EPLB 配置时存 [num_layers, E] 全局映射，
+  // 无 EPLB 时存空占位 tensor（MoeLayer 侧按 enable_load_eplb_config 门控消费）。
+  Status InitExpertMap(const size_t num_experts, const size_t expert_start_id, const size_t expert_end_id,
+                       int dev_rank, std::vector<std::vector<int>>& expert_map,
+                       std::unordered_map<std::string, Tensor>& device_model_weights);
+
   bool has_shared_experts_ = false;
 };
 

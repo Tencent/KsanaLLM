@@ -88,6 +88,12 @@ cpp_test(moe_layers_test
        ${layers_test_nvidia_SRCS}
   DEPS ${layers_test_common_DEPS})
 
+if(WITH_CUDA)
+  cpp_test(gated_deltanet_layers_test
+    SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/gated_deltanet_layer_test.cpp
+    DEPS ${layers_test_common_DEPS})
+endif()
+
 cpp_test(attention_layers_test
   SRCS ${PROJECT_SOURCE_DIR}/csrc/layers/attention_layer_test.cpp
   DEPS ${layers_test_common_DEPS})

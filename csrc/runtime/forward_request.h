@@ -71,6 +71,9 @@ struct ForwardRequest {
 
   size_t last_step_token_num = 1;
 
+  // MTP spec decode: 本步含 1 个 real token + 已接受 draft 数，取值 1..1+mtp_step_num。
+  int num_accepted_tokens = 1;
+
   // Multimodal rotary position embedding offset, this points to the corresponding member in infer_request.
   int64_t* mrotary_embedding_pos_offset = nullptr;
   int64_t* xdrotary_embedding_pos_offset = nullptr;

@@ -655,8 +655,24 @@ void ModelInput::PrepareInputRefit(const std::vector<ForwardRequest>& forward_re
  * Before model inference, copy the position tensor (`additional_tensors[0]`) to the corresponding GPU tensor
  * (`dp_mrotary_embedding_pos`), and record the offset value (`additional_tensors[1]`).
  */
+// mrope 位置三元组（t/h/w）的展开系数；每 token 固定 3 行。
+constexpr int kMRotaryEmbeddingPosFactor = 3;
+
+namespace {
+
+// 追加 [first_pos, first_pos + num_tokens) 的 3 行/token 位置展开（+offset）。
+void AppendMRotaryPositions(std::vector<int64_t>& dst, size_t first_pos, size_t num_tokens, int64_t offset) {
+  dst.reserve(dst.size() + num_tokens * kMRotaryEmbeddingPosFactor);
+  for (size_t i = 0; i < num_tokens; ++i) {
+    for (int t = 0; t < kMRotaryEmbeddingPosFactor; ++t) {
+      dst.emplace_back(static_cast<int64_t>(first_pos + i) + offset);
+    }
+  }
+}
+
+}  // namespace
+
 void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs) {
-  constexpr int kMRotaryEmbeddingPosFactor = 3;
   std::vector<int64_t> mrotary_embedding_pos_host;
 
   for (size_t bs_idx = 0; bs_idx < forward_reqs.size(); ++bs_idx) {
@@ -675,14 +691,9 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
       continue;
     }
     if (forward_reqs[bs_idx].kv_cached_token_num == 0) {  // 首token的prefill情况
-      if (additional_tensors.empty()) {                   // This is a plain text input.
-        int64_t num_tokens = forward_reqs[bs_idx].forwarding_tokens->size();
-        mrotary_embedding_pos_host.reserve(mrotary_embedding_pos_host.size() + num_tokens * kMRotaryEmbeddingPosFactor);
-        for (int64_t i = 0; i < num_tokens; ++i) {
-          for (int t = 0; t < kMRotaryEmbeddingPosFactor; ++t) {
-            mrotary_embedding_pos_host.emplace_back(i);
-          }
-        }
+      if (additional_tensors.empty()) {  // This is a plain text input.
+        AppendMRotaryPositions(mrotary_embedding_pos_host, /*first_pos=*/0,
+                               forward_reqs[bs_idx].forwarding_tokens->size(), /*offset=*/0);
         continue;
       } else {  // This is a input with visual information.
         int64_t tensor_size = additional_tensors[0].GetElementNumber();
@@ -691,16 +702,21 @@ void ModelInput::PrepareMRopePos(const std::vector<ForwardRequest>& forward_reqs
         std::memcpy(mrotary_embedding_pos_host.data() + mrotart_embedding_pos_index,
                     additional_tensors[0].GetPtr<void>(), sizeof(int64_t) * tensor_size);
       }
-    } else {  // decode情况，对应get_next_input_positions
-      const size_t input_len =
-          forward_reqs[bs_idx].forwarding_tokens->size() - forward_reqs[bs_idx].kv_cached_token_num;
-      const auto pos_offset = *forward_reqs[bs_idx].mrotary_embedding_pos_offset;
-      mrotary_embedding_pos_host.reserve(mrotary_embedding_pos_host.size() + kMRotaryEmbeddingPosFactor * input_len);
-      for (int i = 0; i < input_len; ++i) {
-        for (int t = 0; t < kMRotaryEmbeddingPosFactor; ++t) {
-          mrotary_embedding_pos_host.emplace_back(forward_reqs[bs_idx].kv_cached_token_num + pos_offset + i);
-        }
-      }
+    } else {  // decode/续传情况，对应get_next_input_positions
+      // blocked 不展开 prefix（kernel 只读 GetInputIdsLength() 行）；非 blocked 需先补
+      // kv_cached 行 0 占位（kernel 按全局 q 行号读 positions[3 * token_idx]，prefix 行
+      // mask=0 跳过），再生成有效行。
+      const size_t kv_cached = static_cast<size_t>(forward_reqs[bs_idx].kv_cached_token_num);
+      const size_t first_pos = enable_blocked_multi_token_forwarding_kv_
+                                   ? forward_reqs[bs_idx].forwarding_tokens->size() -
+                                         forward_reqs[bs_idx].GetInputIdsLength()
+                                   : kv_cached;
+      const size_t pad_len =
+          enable_blocked_multi_token_forwarding_kv_ ? 0 : kv_cached * kMRotaryEmbeddingPosFactor;
+      mrotary_embedding_pos_host.insert(mrotary_embedding_pos_host.end(), pad_len, 0);
+      AppendMRotaryPositions(mrotary_embedding_pos_host, first_pos,
+                             forward_reqs[bs_idx].forwarding_tokens->size() - first_pos,
+                             *forward_reqs[bs_idx].mrotary_embedding_pos_offset);
     }
   }
   MemcpyAsync(dp_mrotary_embedding_pos.GetPtr<void>(), mrotary_embedding_pos_host.data(),

@@ -480,8 +480,9 @@ class ScheduleConfigParserTest : public ::testing::Test {
 
 int ScheduleConfigParserTest::test_file_counter_ = 0;
 
-// Test: Visual Model automatically disables both PrefixCaching and SplitFuse
-TEST_F(ScheduleConfigParserTest, VisualModelDisablesPrefixCachingAndSplitFuse) {
+// Test: 视觉 checkpoint 请求 prefix-cache 类特性时自动转纯文本服务（is_visual=false +
+// warning），特性本身保留（review 意见：不再禁用功能、不加 yaml 开关）。
+TEST_F(ScheduleConfigParserTest, VisualModelServesTextOnlyWhenPrefixCachingRequested) {
   // Create YAML config with both features enabled
   std::string yaml_path = CreateTempYamlConfig(true, 256);
   ASSERT_FALSE(yaml_path.empty()) << "Failed to create temporary YAML file";
@@ -496,18 +497,21 @@ TEST_F(ScheduleConfigParserTest, VisualModelDisablesPrefixCachingAndSplitFuse) {
   auto model_config = LoadModelConfig(model_dir, true);
   EXPECT_TRUE(model_config->is_visual);
 
-  // Parse schedule config
+  // Parse schedule config（非 const 引用：is_visual 回写在 parser 内）
   Status status = parser_->ParseScheduleConfig(yaml_reader, *model_config);
   EXPECT_TRUE(status.OK()) << status.GetMessage();
 
-  // Verify both features are disabled for visual model
+  // 新行为：请求了 prefix-cache 类特性 → is_visual 自动置 false（纯文本服务），
+  // 特性保持开启（不被禁用）。
+  EXPECT_FALSE(model_config->is_visual) << "Vision-capable checkpoint should serve as text-only";
+
   CacheManagerConfig cache_config;
   parser_->GetCacheManagerConfig(cache_config);
-  EXPECT_FALSE(cache_config.enable_prefix_caching) << "PrefixCaching should be disabled (false) for Visual Model";
+  EXPECT_TRUE(cache_config.enable_prefix_caching) << "PrefixCaching should stay enabled (text-only serving)";
 
   BatchSchedulerConfig batch_config;
   parser_->GetBatchSchedulerConfig(batch_config);
-  EXPECT_EQ(batch_config.split_fuse_token_num, 0) << "SplitFuse should be disabled (0) for Visual Model";
+  EXPECT_EQ(batch_config.split_fuse_token_num, 256) << "SplitFuse should stay enabled (text-only serving)";
 }
 
 // ================================================================

@@ -176,6 +176,12 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             p_gk += HV * K
         p_beta += HV * (V if IS_BETA_HEADWISE else 1)
 
+@triton.jit(
+    do_not_specialize=[
+        "stride_init_state_token",
+        "stride_final_state_token",
+    ]
+)
 def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     mixed_qkv,
     a,

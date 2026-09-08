@@ -150,6 +150,8 @@ class EngineArgs:
         model_type = model_config["model_type"]
         if model_type == "qwen" and "visual" in model_config:
             model_type = "qwen_vl"
+        if model_type in ("qwen3_5", "qwen3_5_moe") and ("visual" in model_config or "vision_config" in model_config):
+            model_type = "qwen3_5_vl"
         if model_type == "qwen2_5_vl":
             model_type = "qwen2_vl"
 

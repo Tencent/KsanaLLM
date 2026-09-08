@@ -543,7 +543,8 @@ class ScheduleConfigParser {
   ScheduleConfigParser();
 
   // Parse environment from YAML reader.
-  Status ParseScheduleConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config);
+  // model_config 非 const：视觉 checkpoint 走纯文本服务时按需回写 is_visual=false。
+  Status ParseScheduleConfig(YamlReader &yaml_reader, BaseModelConfig &model_config);
 
   void Reset();
 

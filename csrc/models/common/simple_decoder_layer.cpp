@@ -46,14 +46,25 @@ SimpleDecoderLayer::SimpleDecoderLayer(int layer_idx, bool is_neox, bool add_qkv
     // determine if it is the first layer, if it is not the first layer
     // then we need to add the last residual output of the previous layer
     // to make a fused pre-attetion add_norm
-    if (layer_idx_ != creation_context.pipeline_config.lower_layer_idx) {
-      need_add_residual_before_attn_ = true;
-    }
-    // determine if it is the last layer in the pipeline, if it is not the last layer
-    // then we skip the last layer add operation and add the residual of the last layer
-    // to the start of the next layer
-    if (layer_idx_ != creation_context.pipeline_config.upper_layer_idx) {
-      need_add_residual_after_mlp_ = false;
+    // MTP/nextn 层 standalone（无跨层 residual 交接）：保持默认
+    // before=false / after=true，不参与主 [lower, upper] range 推导
+    // （layer_idx=num_layer 在 range 外，两个方向的推导都会误置位）。
+    // MTP 关闭时 lower_nextn_layer_idx 保持默认 -1（schedule_config_parser 只在
+    // mtp_step_num>0 时赋值），必须把它当"无 nextn 层"处理，否则所有层被误判
+    // 为 nextn、need_add_residual_before_attn_ 永不置位，FA 层丢失上一层 MLP 残差。
+    const bool is_nextn_layer =
+        creation_context.pipeline_config.lower_nextn_layer_idx >= 0 &&
+        layer_idx_ >= creation_context.pipeline_config.lower_nextn_layer_idx;
+    if (!is_nextn_layer) {
+      if (layer_idx_ != creation_context.pipeline_config.lower_layer_idx) {
+        need_add_residual_before_attn_ = true;
+      }
+      // determine if it is the last layer in the pipeline, if it is not the last layer
+      // then we skip the last layer add operation and add the residual of the last layer
+      // to the start of the next layer
+      if (layer_idx_ != creation_context.pipeline_config.upper_layer_idx) {
+        need_add_residual_after_mlp_ = false;
+      }
     }
   }
 }

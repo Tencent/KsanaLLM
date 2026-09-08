@@ -152,7 +152,7 @@ def main() -> int:
         f"_SB_{stride_b_tok}"
         f"_SISQ_{stride_indices_seq}"
         f"_H_{H}_HV_{HV}_K_{K}_V_{V}_BK_{BK}_BV_{BV}"
-        f"_SPT_{args.SOFTPLUS_THRESHOLD}"
+        f"_SPT_{int(args.SOFTPLUS_THRESHOLD)}"
         f"_L2N_{int(bool(args.USE_QK_L2NORM_IN_KERNEL))}"
         f"_W_{args.num_warps}_S_{args.num_stages}"
         f"_compute_type_{args.compute_type}"

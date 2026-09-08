@@ -89,6 +89,8 @@ void ModelBuilder::BuildForwardRequestFromInferRequest(ForwardRequest& forward_r
   } else {
     forward_req.forwarding_tokens = std::shared_ptr<std::vector<int>>(req_ptr, &req_ptr->forwarding_tokens);
   }
+  // MTP: 1 real token + accepted drafts。
+  forward_req.num_accepted_tokens = 1 + static_cast<int>(req_ptr->spec_state.accepted_tokens.size());
   forward_req.flexible_cached_copy_tasks = &(req_ptr->flexible_cached_copy_tasks);
   forward_req.input_refit_embedding = &(req_ptr->input_refit_embedding);
   forward_req.mrotary_embedding_pos_offset = &(req_ptr->mrotary_embedding_pos_offset);

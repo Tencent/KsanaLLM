@@ -4,28 +4,24 @@
 #include "models/qwen3_5_moe/qwen3_5_moe_weight_loader.h"
 
 #include <torch/torch.h>
+#include <algorithm>
 #include <cstring>
 
 #include "configure/environment.h"
+#include "configure/json_config_utils.h"
 #include "model_loader/model_loader_utils.h"
 #include "models/base/utils.h"
 #include "models/qwen3_5/qwen3_5_config.h"
 #include "utils/logger.h"
+#include "utils/memory_utils.h"
 
 namespace ksana_llm {
 Qwen3_5MoeWeightLoader::Qwen3_5MoeWeightLoader(std::shared_ptr<BaseModelConfig> model_config,
                                                std::shared_ptr<Environment> env,
                                                std::shared_ptr<Context> context)
     : Qwen3_5WeightLoader(model_config, env, context) {
-  RuntimeConfig runtime_config;
-  env->GetRuntimeConfig(runtime_config);
-  // attn_tensor_parallel_size = tp / attn_dp；解析时已校验 tp >= attn_dp 且整除（恒 >= 1）。
-  attn_tp_ = runtime_config.parallel_basic_config.attn_tensor_parallel_size;
-
-  auto cfg = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
-  if (cfg) {
-    has_shared_experts_ = cfg->has_shared_experts;
-  }
+  // 工厂按 model_type=qwen3_5_moe 分发，model_config_ 必为 Qwen3_5Config。
+  has_shared_experts_ = std::static_pointer_cast<Qwen3_5Config>(model_config_)->has_shared_experts;
 }
 
 Status Qwen3_5MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weight_names) {
@@ -58,14 +54,54 @@ Status Qwen3_5MoeWeightLoader::FilterWeightNames(std::vector<std::string>& weigh
   return Status();
 }
 
+// 解析全局 expert 下标（canonical 形如 model.layers.N.mlp.experts.E.gate_proj.weight）。
+static int ParseExpertIdx(const std::string& weight_name) {
+  const std::string marker = ".mlp.experts.";
+  size_t pos = weight_name.find(marker);
+  if (pos == std::string::npos) return -1;
+  pos += marker.size();
+  size_t end = weight_name.find('.', pos);
+  if (end == std::string::npos || end == pos) return -1;
+  return std::stoi(weight_name.substr(pos, end - pos));
+}
+
 Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
     const std::unordered_map<std::string, Tensor>& host_model_weights, int dev_rank,
     std::unordered_map<std::string, Tensor>& device_model_weights,
     std::unordered_map<std::string, Tensor>& left_host_weights) {
-  (void)left_host_weights;
 
   KLLM_LOG_DEBUG << "ProcessModelWeights START, dev_rank=" << dev_rank
                  << ", host_weight_count=" << host_model_weights.size();
+
+  // EP 切分（K3/DSv3 同式）：本 rank 持有的全局 expert 区间 + expert_map；
+  // 专家 inter 维按 moe_tensor_para_size（= tp / ep）切，moe_tp_rank = dev_rank / ep。
+  auto cfg = std::dynamic_pointer_cast<Qwen3_5Config>(model_config_);
+  const size_t num_experts = cfg ? cfg->moe_config.num_experts : 256;
+  const size_t expert_world_size = runtime_config_.parallel_basic_config.expert_world_size;
+  const size_t expert_para_size = runtime_config_.parallel_basic_config.expert_parallel_size;
+  const size_t global_expert_para_size = expert_world_size * expert_para_size;
+  const size_t num_experts_per_rank = DivRoundUp(num_experts, global_expert_para_size);
+  const size_t expert_node_rank = context_->global->GetExpertParallelExpertNodeRank();
+  const size_t rank_expert_offset = expert_node_rank * expert_para_size * num_experts_per_rank;
+  const size_t expert_offset =
+      (global_expert_para_size > 1) ? ((static_cast<size_t>(dev_rank) % expert_para_size) * num_experts_per_rank) : 0;
+  const size_t expert_start_id = rank_expert_offset + expert_offset;
+  const size_t expert_end_id = std::min(num_experts, expert_start_id + num_experts_per_rank);
+  const size_t moe_tp_size = runtime_config_.parallel_basic_config.moe_tensor_para_size;
+  const size_t moe_tp_rank = (moe_tp_size > 1) ? (static_cast<size_t>(dev_rank) / expert_para_size) : 0;
+  const size_t num_local_experts = expert_end_id - std::min(expert_start_id, expert_end_id);
+
+  if (global_expert_para_size > 1) {
+    // expert_map 行数含 MTP 层（DSv3 nextn 扩展式），供 EPLB 重映射按 layer_idx 索引。
+    size_t num_layers = cfg ? static_cast<size_t>(cfg->num_layer) : 0;
+    if (pipeline_config_.lower_nextn_layer_idx >= static_cast<int>(num_layers)) {
+      num_layers += pipeline_config_.upper_nextn_layer_idx - pipeline_config_.lower_nextn_layer_idx + 1;
+    }
+    std::vector<std::vector<int>> expert_map(num_layers, std::vector<int>(num_experts, -1));
+    InitExpertMap(num_experts, expert_start_id, expert_end_id, dev_rank, expert_map, device_model_weights);
+    KLLM_LOG_INFO << fmt::format("Dev_rank: {}, EP experts [{}, {}) of {}, moe_tp {}/{}", dev_rank, expert_start_id,
+                                 expert_end_id, num_experts, moe_tp_rank, moe_tp_size);
+  }
 
   for (const auto& [host_weight_name, host_weight_tensor] : host_model_weights) {
     std::string canonical_name = StripLanguageModelPrefix(host_weight_name);
@@ -91,26 +127,27 @@ Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
         if (CheckWeightNameMatched(canonical_name, {".gate_up_proj"}, MatchMode::PartialMatch)) {
           // 块序按后端约定：DEFAULT_MOE_BACKEND（silu_and_mul，对前半 SiLU）保持
           // [gate|up]；CUTLASS/Triton fused MoE（block0=up）翻转 [up|gate]。
-          const size_t E  = host_weight_tensor.shape[0];
+          // EP：expert 维只取本 rank 区间；inter 行按 moe_tp 切（ep=1 时与原 tp 切分等价）。
           const size_t d1 = host_weight_tensor.shape[1];  // 2*moe_inter
           const size_t H  = host_weight_tensor.shape[2];  // hidden
           const size_t mi = d1 / 2;                       // moe_inter
-          const size_t local_mi = mi / tp_;
+          const size_t local_mi = mi / moe_tp_size;
           const size_t elem_bytes = GetTypeSize(host_weight_tensor.dtype);
           const size_t row_bytes = H * elem_bytes;
 
           Tensor host_out(MemoryLocation::LOCATION_HOST, host_weight_tensor.dtype,
-                          {E, 2 * local_mi, H});
+                          {num_local_experts, 2 * local_mi, H});
           const auto* src = static_cast<const uint8_t*>(host_weight_tensor.GetPtr<void>());
           auto* dst = static_cast<uint8_t*>(host_out.GetPtr<void>());
 
-          for (size_t e = 0; e < E; ++e) {
+          for (size_t le = 0; le < num_local_experts; ++le) {
+            const size_t e = expert_start_id + le;
             const uint8_t* src_e = src + e * (2 * mi) * row_bytes;
-            uint8_t* dst_e = dst + e * (2 * local_mi) * row_bytes;
+            uint8_t* dst_e = dst + le * (2 * local_mi) * row_bytes;
 
-            // gate/up 各取本 rank 的 [mi + dev_rank*local_mi .. mi + (dev_rank+1)*local_mi) 行。
-            const uint8_t* gate_src = src_e + (dev_rank * local_mi) * row_bytes;
-            const uint8_t* up_src   = src_e + (mi + dev_rank * local_mi) * row_bytes;
+            // gate/up 各取本 moe_tp 组的 [mi + moe_tp_rank*local_mi .. +local_mi) 行。
+            const uint8_t* gate_src = src_e + (moe_tp_rank * local_mi) * row_bytes;
+            const uint8_t* up_src   = src_e + (mi + moe_tp_rank * local_mi) * row_bytes;
 
             if (host_weight_tensor.dtype == TYPE_BF16 || host_weight_tensor.dtype == TYPE_FP16 ||
                 host_weight_tensor.dtype == TYPE_FP32) {
@@ -136,50 +173,117 @@ Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
         }
         if (CheckWeightNameMatched(canonical_name, {".down_proj"}, MatchMode::PartialMatch)) {
           // 整块 H2D 上传（连续 25 GB/s）再 D2D 列切片（50 GB/s），避免逐列 H2D 走 PCIe（2 GB/s）。
-          const size_t E  = host_weight_tensor.shape[0];
           const size_t H  = host_weight_tensor.shape[1];
           const size_t ch = host_weight_tensor.shape[2];
-          const size_t local_ch = ch / tp_;
+          const size_t local_ch = ch / moe_tp_size;
           const size_t e2 = GetTypeSize(host_weight_tensor.dtype);
 
           Tensor dev_full = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
-          // rank r 取每行列区间 [r*local_ch, (r+1)*local_ch)。
-          Tensor dev_out(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, {E, H, local_ch});
-          Memcpy2DAsync(dev_out.GetPtr<void>(), local_ch * e2,
-                        static_cast<const uint8_t*>(dev_full.GetPtr<void>()) + dev_rank * local_ch * e2,
-                        ch * e2, local_ch * e2, E * H, MEMCPY_DEVICE_TO_DEVICE,
-                        context_->device->GetMemoryManageStream());
+          Tensor dev_out(MemoryLocation::LOCATION_DEVICE, host_weight_tensor.dtype, {num_local_experts, H, local_ch});
+          if (global_expert_para_size == 1) {
+            // ep=1：expert 维全量保留，行主序单次切片（rank r 取每行列区间 [r*local_ch, +local_ch)）。
+            Memcpy2DAsync(dev_out.GetPtr<void>(), local_ch * e2,
+                          static_cast<const uint8_t*>(dev_full.GetPtr<void>()) + moe_tp_rank * local_ch * e2,
+                          ch * e2, local_ch * e2, num_local_experts * H, MEMCPY_DEVICE_TO_DEVICE,
+                          context_->device->GetMemoryManageStream());
+          } else {
+            // EP>1：expert 维只取本 rank 区间，逐专家拷列切片。
+            for (size_t le = 0; le < num_local_experts; ++le) {
+              const size_t e = expert_start_id + le;
+              Memcpy2DAsync(static_cast<uint8_t*>(dev_out.GetPtr<void>()) + le * H * local_ch * e2, local_ch * e2,
+                            static_cast<const uint8_t*>(dev_full.GetPtr<void>()) + e * H * ch * e2 +
+                                moe_tp_rank * local_ch * e2,
+                            ch * e2, local_ch * e2, H, MEMCPY_DEVICE_TO_DEVICE,
+                            context_->device->GetMemoryManageStream());
+            }
+          }
           device_model_weights[canonical_name + ".weight"] = std::move(dev_out);
           continue;
         }
       } else {
-        // 逐专家 2D：单独加载，PostProcess 合并。
-        if (CheckWeightNameMatched(canonical_name, {".gate_proj", ".up_proj"}, MatchMode::PartialMatch)) {
-          device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-              host_weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
-          continue;
-        }
-        if (CheckWeightNameMatched(canonical_name, {".down_proj"}, MatchMode::PartialMatch)) {
-          device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-              host_weight_tensor, dev_rank, tp_, TensorParallelMode::ColPara);
+        // 逐专家 2D。
+        const bool is_gate_up =
+            CheckWeightNameMatched(canonical_name, {".gate_proj", ".up_proj"}, MatchMode::PartialMatch);
+        const bool is_down_2d = CheckWeightNameMatched(canonical_name, {".down_proj"}, MatchMode::PartialMatch);
+        if (is_gate_up || is_down_2d) {
+          if (global_expert_para_size == 1) {
+            // ep=1：单独加载，PostProcess 合并。
+            if (is_gate_up) {
+              device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
+                  host_weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+              continue;
+            }
+            device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
+                host_weight_tensor, dev_rank, tp_, TensorParallelMode::ColPara);
+            continue;
+          }
+
+          // EP>1：K3 式直存最终布局，非本地专家跳过（PostProcess 的 ProcessExpertsProj
+          // 因 up_gate_proj.weight 已存在而 early-return）。weight 与 weight_scale_inv 同式。
+          const int expert_idx = ParseExpertIdx(canonical_name);
+          if (expert_idx < 0) continue;
+          if (static_cast<size_t>(expert_idx) < expert_start_id ||
+              static_cast<size_t>(expert_idx) >= expert_end_id) {
+            continue;  // 非本 rank 专家。
+          }
+          const size_t local_expert_idx = static_cast<size_t>(expert_idx) - expert_start_id;
+          const bool is_scale = canonical_name.find("weight_scale_inv") != std::string::npos;
+          const bool is_up = canonical_name.find(".up_proj.") != std::string::npos;
+          const std::string experts_base = canonical_name.substr(0, canonical_name.find(".mlp.experts.") + 13);
+          const std::string dest_key = experts_base + (is_down_2d ? "down_proj." : "up_gate_proj.") +
+                                       (is_scale ? "weight_scale_inv" : "weight");
+          const auto& host = host_weight_tensor;
+          const size_t elem = GetTypeSize(host.dtype);
+
+          if (!is_down_2d) {
+            // gate/up [rows, cols]：行按 moe_tp 切；gate → 前半、up → 后半（[gate|up] 对齐 SiluMul）。
+            const size_t cols = host.shape.size() > 1 ? host.shape[1] : 1;
+            const size_t rows_per = host.shape[0] / moe_tp_size;
+            if (device_model_weights.find(dest_key) == device_model_weights.end()) {
+              device_model_weights[dest_key] =
+                  Tensor(MemoryLocation::LOCATION_DEVICE, host.dtype, {num_local_experts, rows_per * 2, cols}, nullptr,
+                         &(context_->device->GetMemoryManageStream()));
+            }
+            Tensor& w13 = device_model_weights.at(dest_key);
+            const size_t expert_pitch = rows_per * cols * elem;
+            MemcpyAsync(w13.GetPtr<void>() + local_expert_idx * expert_pitch * 2 + (is_up ? expert_pitch : 0),
+                        host.GetPtr<void>() + moe_tp_rank * expert_pitch, expert_pitch, MEMCPY_HOST_TO_DEVICE,
+                        context_->device->GetMemoryManageStream());
+          } else {
+            // down [rows, cols]：列按 moe_tp 切。
+            const size_t rows = host.shape[0];
+            const size_t cols = host.shape.size() > 1 ? host.shape[1] : 1;
+            const size_t cols_per = cols / moe_tp_size;
+            if (device_model_weights.find(dest_key) == device_model_weights.end()) {
+              device_model_weights[dest_key] = Tensor(MemoryLocation::LOCATION_DEVICE, host.dtype,
+                                                      {num_local_experts, rows, cols_per}, nullptr,
+                                                      &(context_->device->GetMemoryManageStream()));
+            }
+            Tensor& down = device_model_weights.at(dest_key);
+            Memcpy2DAsync(down.GetPtr<void>() + local_expert_idx * rows * cols_per * elem, cols_per * elem,
+                          host.GetPtr<void>() + moe_tp_rank * cols_per * elem, cols * elem, cols_per * elem, rows,
+                          MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+          }
           continue;
         }
       }
     }
 
+    // shared expert 切分开关（K3/DSv3 同式）：enable_full_shared_expert 时全量复制不切分。
+    const size_t shared_mlp_tp = runtime_config_.enable_full_shared_expert ? 1 : tp_;
     if (CheckWeightNameMatched(canonical_name, {".mlp.shared_expert.gate_proj"}, MatchMode::PartialMatch)) {
       device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-          host_weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+          host_weight_tensor, dev_rank, shared_mlp_tp, TensorParallelMode::RowPara);
       continue;
     }
     if (CheckWeightNameMatched(canonical_name, {".mlp.shared_expert.up_proj"}, MatchMode::PartialMatch)) {
       device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-          host_weight_tensor, dev_rank, tp_, TensorParallelMode::RowPara);
+          host_weight_tensor, dev_rank, shared_mlp_tp, TensorParallelMode::RowPara);
       continue;
     }
     if (CheckWeightNameMatched(canonical_name, {".mlp.shared_expert.down_proj"}, MatchMode::PartialMatch)) {
       device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-          host_weight_tensor, dev_rank, tp_, TensorParallelMode::ColPara);
+          host_weight_tensor, dev_rank, shared_mlp_tp, TensorParallelMode::ColPara);
       continue;
     }
 
@@ -189,8 +293,10 @@ Status Qwen3_5MoeWeightLoader::ProcessModelWeights(
       continue;
     }
 
-    KLLM_LOG_WARNING << fmt::format("Qwen3.5 MoE weight loader: unrecognized key {} (canonical {})",
+    // K3 式留档：框架（model_loader L100-102）会把 left_host_weights 回灌下一分片续处理。
+    KLLM_LOG_WARNING << fmt::format("Qwen3.5 MoE weight loader: unrecognized key {} (canonical {}), left to next file",
                                     host_weight_name, canonical_name);
+    left_host_weights[host_weight_name] = host_weight_tensor;
   }
   KLLM_LOG_DEBUG << "ProcessModelWeights DONE, dev_rank=" << dev_rank
                  << ", device_weights_count=" << device_model_weights.size();
@@ -348,6 +454,11 @@ Status Qwen3_5MoeWeightLoader::PostProcessModelWeights(
           (key.find(".mlp.shared_expert_gate.weight") != std::string::npos) ||
           (key.find(".mlp.shared_expert.down_proj.weight") != std::string::npos) ||
           (key.find(".mlp.shared_expert.gate_up_proj.weight") != std::string::npos);
+      // GDN 投影走 MatMulLayer(CUBLAS_OP_N)，HF 的 [out,in] 需转置为 [in,out]。
+      if (!need_permute) {
+        need_permute = (key.find(".linear_attn.in_proj_") != std::string::npos) ||
+                       (key.find(".linear_attn.out_proj.") != std::string::npos);
+      }
       if (!need_permute) continue;
       // FP8 走 BlockwiseMatMulLayer 需 [out,in]（不转置）。
       if (dev_weights_map[key].dtype == DataType::TYPE_FP8_E4M3) continue;
@@ -366,6 +477,75 @@ Status Qwen3_5MoeWeightLoader::PostProcessModelWeights(
   STATUS_CHECK_RETURN(BindFp8WeightScales(dev_weights_map));
 
   KLLM_LOG_INFO << "PostProcessModelWeights DONE, dev_rank=" << dev_rank;
+  return Status();
+}
+
+Status Qwen3_5MoeWeightLoader::InitExpertMap(const size_t num_experts, const size_t expert_start_id,
+                                             const size_t expert_end_id, int dev_rank,
+                                             std::vector<std::vector<int>>& expert_map,
+                                             std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // EPLB 映射 json：{"layer_N": [expert_id, ...]}，值为全局 expert id 的重排。
+  std::unordered_map<int, std::vector<int>> eplb_map;
+  if (runtime_config_.enable_load_eplb_config) {
+    nlohmann::json json_config = ReadJsonFromFile(runtime_config_.eplb_config_path);
+    if (json_config.empty()) {
+      KLLM_LOG_ERROR << fmt::format("Failed to load EPLB config file: {}. File not found or empty.",
+                                    runtime_config_.eplb_config_path);
+    } else {
+      for (auto& [key, value] : json_config.items()) {
+        if (key.substr(0, 6) == "layer_" && value.is_array()) {
+          int layer_idx = std::stoi(key.substr(6));
+          std::vector<int> eplb_data = value.get<std::vector<int>>();
+          if (eplb_data.size() != num_experts) {
+            KLLM_LOG_ERROR << fmt::format(
+                "EPLB config file {} load failed in {}: wrong expert nums {} vs {}(actual model expert nums)",
+                runtime_config_.eplb_config_path, key, eplb_data.size(), num_experts);
+          } else {
+            eplb_map[layer_idx] = eplb_data;
+          }
+        }
+      }
+      KLLM_LOG_DEBUG << fmt::format("Successed to load EPLB map from {}.", runtime_config_.eplb_config_path);
+    }
+  }
+
+  const int layer_num = static_cast<int>(expert_map.size());
+  if (!eplb_map.empty()) {
+    // 有 EPLB：expert_map[layer][eplb 重排后位置] = 本地槽位；全量映射上卡供 MoeLayer 按层索引。
+    std::vector<int> full_expert_map(static_cast<size_t>(layer_num) * num_experts);
+    for (int layer_idx = 0; layer_idx < layer_num; layer_idx++) {
+      for (size_t i = 0; i < num_experts; ++i) {
+        if (eplb_map.find(layer_idx) != eplb_map.end()) {
+          if (i >= expert_start_id && i < expert_end_id) {
+            expert_map[layer_idx][eplb_map[layer_idx][i]] = static_cast<int>(i - expert_start_id);
+          }
+          full_expert_map[layer_idx * num_experts + eplb_map[layer_idx][i]] = static_cast<int>(i);
+        } else {
+          if (i >= expert_start_id && i < expert_end_id) {
+            expert_map[layer_idx][i] = static_cast<int>(i - expert_start_id);
+          }
+          full_expert_map[layer_idx * num_experts + i] = static_cast<int>(i);
+        }
+      }
+    }
+    Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+                               {static_cast<size_t>(layer_num), num_experts},
+                               nullptr, &(context_->device->GetMemoryManageStream()));
+    MemcpyAsync(dev_tensor.GetPtr<void>(), full_expert_map.data(), full_expert_map.size() * sizeof(int),
+                MEMCPY_HOST_TO_DEVICE, context_->device->GetMemoryManageStream());
+    device_model_weights["expert_map"] = std::move(dev_tensor);
+  } else {
+    // 无 EPLB：本地区间恒等映射；expert_map 存空占位（MoeLayer 按 enable_load_eplb_config 门控消费）。
+    for (int layer_idx = 0; layer_idx < layer_num; layer_idx++) {
+      for (size_t i = expert_start_id; i < expert_end_id; ++i) {
+        expert_map[layer_idx][i] = static_cast<int>(i - expert_start_id);
+      }
+    }
+    Tensor dev_tensor = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {0}, nullptr,
+                               &(context_->device->GetMemoryManageStream()), "expert_map");
+    device_model_weights["expert_map"] = std::move(dev_tensor);
+  }
+  (void)dev_rank;
   return Status();
 }
 

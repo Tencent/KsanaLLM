@@ -120,10 +120,7 @@ class FakePdV2Connector : public pd_v2::PdV2ConnectorInterface {
 
 class CreateBlockManagerSerdeTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    buf_ = new uint8_t[64 * 1024];
-    std::memset(buf_, 0, 64 * 1024);
-  }
+  void SetUp() override { buf_ = new uint8_t[64 * 1024]; std::memset(buf_, 0, 64 * 1024); }
   void TearDown() override { delete[] buf_; }
   uint8_t* buf_;
 };

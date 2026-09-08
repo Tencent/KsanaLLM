@@ -2,6 +2,7 @@
 # Copyright 2026 Tencent Inc. All rights reserved.
 #
 """GDN cubin 一键生成。用法: python gen_gdn_cubins.py [all|list|<model>|ensure]"""
+import fcntl
 import glob
 import hashlib
 import os
@@ -12,15 +13,24 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 GDN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # gdn/ dir
 
 
-# Output dir must match triton_wrapper.cpp InitKernelsDir().
+# Output dir must match triton_wrapper.cpp InitKernelsDir()：优先
+# KSANA_TRITON_KERNEL_PATH env，其次 build/triton_kernel_path.txt，最后 HOME cache。
 def _resolve_out_dir():
     env_path = os.environ.get("KSANA_TRITON_KERNEL_PATH")
     if env_path:
-        return os.path.join(env_path, "triton_kernel_files")
+        return os.path.join(env_path, "triton_kernel_files", "gdn")
+    repo_root = GDN.split(os.sep + "3rdparty" + os.sep)[0]
+    record = os.path.join(repo_root, "build", "triton_kernel_path.txt")
+    try:
+        with open(record) as f:
+            kernel_path = f.read().strip()
+        if kernel_path:
+            return os.path.join(kernel_path, "gdn")
+    except OSError:
+        pass
     home_dir = os.environ.get("HOME")
-    if home_dir:
-        return os.path.join(home_dir, ".cache/KsanaLLM/triton_kernel_files")
-    return "./triton_kernel_files"
+    return (os.path.join(home_dir, ".cache/KsanaLLM/triton_kernel_files") if home_dir
+            else "./triton_kernel_files")
 
 
 OUT = _resolve_out_dir()
@@ -55,10 +65,7 @@ def run(cmd, gpu_id, quiet=False):
     return r.returncode == 0
 
 
-# ---------------------------------------------------------------------------
-# 命令 + 产物路径成对构建。cubin 文件名模板必须与 cubin_gen/*.py 的
-# kernel_name 一致（每族一个生成器；改生成器命名时必须同步这里）。
-# ---------------------------------------------------------------------------
+# 命令 + 产物路径成对构建；cubin 文件名必须与 cubin_gen/*.py 的 kernel_name 一致。
 
 def _path(*parts):
     return os.path.join(OUT, "".join(parts))
@@ -109,15 +116,12 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
                      f"--H {HV} --Hg {H_key} --K 128 --V 128 --BT 64 --BK 64 --BV 64 "
                      f"--USE_G True --IS_VARLEN True --num_warps 4 --num_stages 3 "
                      f"--compute_type {dt}", _path(chunk_o)))
-        for use_g, gval in ((True, 1),):
-            kkt = (
-                f"chunk_scaled_dot_kkt_fwd_kernel_H_{HV}_Hg_{H_key}_K_128_BT_"
-                f"64_BK_64_VL_1_G_{gval}_W_4_S_3_compute_type_{dt}.cubin"
-            )
-            cmds.append((f"{PY} {GDN}/cubin_gen/chunk_scaled_dot_kkt.py --output_dir {OUT} "
-                         f"--H {HV} --Hg {H_key} --K 128 --BT 64 --BK 64 --USE_G {use_g} "
-                         f"--IS_VARLEN True --num_warps 4 --num_stages 3 --compute_type {dt}",
-                         _path(kkt)))
+        kkt = (f"chunk_scaled_dot_kkt_fwd_kernel_H_{HV}_Hg_{H_key}_K_128_BT_64_BK_64_"
+               f"VL_1_G_1_W_4_S_3_compute_type_{dt}.cubin")
+        cmds.append((f"{PY} {GDN}/cubin_gen/chunk_scaled_dot_kkt.py --output_dir {OUT} "
+                     f"--H {HV} --Hg {H_key} --K 128 --BT 64 --BK 64 --USE_G True "
+                     f"--IS_VARLEN True --num_warps 4 --num_stages 3 --compute_type {dt}",
+                     _path(kkt)))
         recompute = (
             f"gdn_recompute_w_u_fwd_kernel_H_{HV}_Hg_{H_key}_K_128_V_128_"
             f"BT_64_BK_64_BV_64_VL_1_W_4_S_3_compute_type_{dt}.cubin"
@@ -167,7 +171,7 @@ def _model_cmds(H_key, HV, D, mtp, dts=None):
         pd = (
             f"fused_recurrent_gated_delta_rule_packed_decode_kernel_SMQ_"
             f"{smq}_SA_{2 * HV}_SB_{2 * HV}_SISQ_1_H_{H_key}_HV_{HV}_K_128_"
-            f"V_128_BK_128_BV_32_SPT_20.0_L2N_1_W_1_S_3_compute_type_"
+            f"V_128_BK_128_BV_32_SPT_20_L2N_1_W_1_S_3_compute_type_"
             f"{dt}.cubin"
         )
         cmds.append((f"{PY} {GDN}/cubin_gen/packed_decode.py --output_dir {OUT} "
@@ -257,10 +261,8 @@ def gen_ensure(H_key, HV, D, mtp, dts=None):
     missing = [(cmd, path) for cmd, path in expected if not _kernel_complete(path)]
     if not missing:
         return
-    # File lock so only one TP rank generates; others wait then re-check.
     lock_path = os.path.join(OUT, f".gdn_ensure_{D}.lock")
     os.makedirs(OUT, exist_ok=True)
-    import fcntl
     with open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         missing = [(cmd, path) for cmd, path in expected if not _kernel_complete(path)]
@@ -306,8 +308,7 @@ if __name__ == "__main__":
                    dts)
         sys.exit(0)
 
-    # MD5 cache: skip if all GDN .py sources unchanged since last generation.
-    # 产物被删除但脚本未变时也必须重生成——skip 前按目标集合检查产物完整性。
+    # MD5 skip 前先查目标集合产物完整性（脚本未变但产物被删时也要重生成）。
     cache_file = os.path.join(OUT, ".gdn_cubin_md5")
     py_files = sorted(glob.glob(f"{GDN}/**/*.py", recursive=True))
     py_files.append(__file__)  # include this script

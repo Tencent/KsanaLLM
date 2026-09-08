@@ -445,8 +445,9 @@ TEST_F(Qwen3_5DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
   const std::string g = "model.layers.0.linear_attn.";
 
   // GDN weights moved / TP-split (TP=1: verbatim) and dtype is target BF16.
+  // linear_attn 投影经 Permute2D 转置为 [in, out]（MatMulLayer 契约）。
   const Tensor& qkv = device_weights_.at(g + "in_proj_qkv.weight");
-  ASSERT_EQ(qkv.shape, (std::vector<size_t>{2 * kNumKh * kHeadK + kNumVh * kHeadV, kHidden}));
+  ASSERT_EQ(qkv.shape, (std::vector<size_t>{kHidden, 2 * kNumKh * kHeadK + kNumVh * kHeadV}));
   EXPECT_FLOAT_EQ(ReadBf16(qkv, 0), 0.25f);
   EXPECT_FLOAT_EQ(ReadBf16(device_weights_.at(g + "out_proj.weight"), 0), 0.75f);
   // conv1d / norm take the MoveToDevice fast path, shape preserved.
@@ -460,16 +461,17 @@ TEST_F(Qwen3_5DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
   EXPECT_EQ(device_weights_.at(g + "dt_bias").dtype, DataType::TYPE_FP32);
   EXPECT_FLOAT_EQ(ReadDevice<float>(device_weights_.at(g + "dt_bias"), 0), -0.5f);
 
-  // in_proj b+a merged into in_proj_ba with b rows first.
+  // in_proj b+a merged into in_proj_ba with b first, then transposed to [in, out]:
+  // b occupies cols [0, kNumVh), a cols [kNumVh, 2*kNumVh)（列主 flat = in*2*kNumVh + out）.
   const std::string ba_name = g + "in_proj_ba.weight";
   const Tensor& ba = device_weights_.at(ba_name);
-  ASSERT_EQ(ba.shape, (std::vector<size_t>{2 * kNumVh, kHidden}));
-  EXPECT_FLOAT_EQ(ReadBf16(ba, 0), 2.0f);                 // b occupies rows [0, kNumVh)
-  EXPECT_FLOAT_EQ(ReadBf16(ba, kNumVh * kHidden), 3.0f);  // a rows after b
+  ASSERT_EQ(ba.shape, (std::vector<size_t>{kHidden, 2 * kNumVh}));
+  EXPECT_FLOAT_EQ(ReadBf16(ba, 0), 2.0f);           // b occupies cols [0, kNumVh)
+  EXPECT_FLOAT_EQ(ReadBf16(ba, kNumVh), 3.0f);      // a cols after b
   EXPECT_EQ(device_weights_.find(g + "in_proj_b.weight"), device_weights_.end());
   EXPECT_EQ(device_weights_.find(g + "in_proj_a.weight"), device_weights_.end());
 
-  // Layer norms: HF 存偏移量 (w-1)，loader 加载时 host 原地 +1 还原（造数 1.0 -> 2.0）。
+  // Layer norms: HF 存偏移量 (w-1)，loader 拷贝后 +1 再上卡（造数 1.0 -> 2.0）。
   EXPECT_FLOAT_EQ(ReadBf16(device_weights_.at("model.layers.0.input_layernorm.weight"), 0), 2.0f);
 
   // FA q_norm/k_norm: 同样 +1 还原 + registered under the query/key_layernorm alias.
@@ -481,7 +483,7 @@ TEST_F(Qwen3_5DenseGdnLoaderTest, GdnWeightsShiftAndAlias) {
   EXPECT_FLOAT_EQ(ReadBf16(device_weights_.at("model.layers.0.self_attn.key_layernorm.weight"), 0), 0.5f);
 }
 
-// AddOneToRmsNormWeightInPlace 的 FP32/FP16 分支：host 原地 +1 还原后
+// AddOneToRmsNormWeightInPlace 的 FP32/FP16 分支：拷贝 +1 上卡后
 // CastGdnFp32ParamsAndTargetDtype 转回 weight_data_type（BF16）。
 TEST_F(Qwen3_5DenseGdnLoaderTest, NormShiftFp32AndFp16Branches) {
   std::unordered_map<std::string, Tensor> host_weights;
@@ -1214,4 +1216,250 @@ TEST_F(Qwen3_5LoaderCpuTest, RegisterFaLayerNormAliasRouting) {
   const std::string q_proj = "model.layers.0.self_attn.q_proj.weight";
   EXPECT_FALSE(test_loader_->RegisterFaLayerNormAlias(q_proj, weights));
   EXPECT_EQ(weights.count("model.layers.0.self_attn.query_layernorm.weight"), 1u);  // 不再新增
+}
+
+// ---------------------------------------------------------------------------
+// MoE EP (expert parallel): rank-local expert partition + direct-store layout,
+// fused 3D expert filtering, FP8 scale direct-store. ep=2 with 4 experts:
+// rank0 owns [0,2), rank1 owns [2,4); moe_tensor_para_size stays 1 (no inter
+// split) which matches the deployment case expert_para_size == tensor_para_size.
+// ---------------------------------------------------------------------------
+class Qwen3_5MoeEpLoaderTest : public Qwen3_5LoaderTestBase {
+ protected:
+  void SetUp() override {
+    SetUpBase();
+    // Must precede loader construction: the ctor copies the runtime config.
+    env_->SetExpertParallelSize(2);
+
+    auto cfg = std::make_shared<Qwen3_5MoeConfig>();
+    cfg->num_layer = 1;
+    cfg->hidden_units = kHidden;
+    cfg->moe_config.num_experts = kExperts;
+    cfg->moe_config.moe_inter_size = kMoeInter;
+    cfg->moe = &cfg->moe_config;
+    cfg->weight_data_type = DataType::TYPE_BF16;
+    model_config_ = cfg;
+
+    loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(model_config_, env_, context_);
+  }
+
+  void TearDown() override { TearDownBase(); }
+
+  // Per-expert 2D BF16 weights with distinct sentinels: gate=10+e, up=20+e, down=30+e.
+  void AddExpertHostWeights(std::unordered_map<std::string, Tensor>& host) {
+    const std::string p = "model.layers.0.mlp.experts.";
+    for (size_t e = 0; e < kExperts; ++e) {
+      const std::string expert = p + std::to_string(e) + ".";
+      host[expert + "gate_proj.weight"] = HostBf16({kMoeInter, kHidden}, 10.0f + e);
+      host[expert + "up_proj.weight"] = HostBf16({kMoeInter, kHidden}, 20.0f + e);
+      host[expert + "down_proj.weight"] = HostBf16({kHidden, kMoeInter}, 30.0f + e);
+    }
+    host["model.layers.0.mlp.gate.weight"] = HostBf16({kExperts, kHidden}, 1.0f);  // router
+  }
+
+  // Element offsets in the merged [E_local, 2*inter, hidden] up_gate layout.
+  static size_t GateRow(size_t local_e) { return local_e * 2 * kMoeInter * kHidden; }
+  static size_t UpRow(size_t local_e) { return (local_e * 2 + 1) * kMoeInter * kHidden; }
+  // Element offset of expert `local_e` block start in [E_local, hidden, inter] down layout.
+  static size_t DownBlock(size_t local_e) { return local_e * kHidden * kMoeInter; }
+
+  static constexpr size_t kExperts = 4;
+  static constexpr size_t kMoeInter = 32;
+  static constexpr size_t kHidden = 64;
+
+  std::shared_ptr<BaseModelConfig> model_config_{nullptr};
+  std::shared_ptr<Qwen3_5MoeWeightLoader> loader_{nullptr};
+};
+
+TEST_F(Qwen3_5MoeEpLoaderTest, Rank0StoresLowerExpertHalfDirectly) {
+  std::unordered_map<std::string, Tensor> host_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  AddExpertHostWeights(host_weights);
+
+  ASSERT_TRUE(loader_->ProcessModelWeights(host_weights, 0, device_weights_, left_host_weights).OK());
+
+  const std::string p = "model.layers.0.mlp.experts.";
+  const Tensor& up_gate = device_weights_.at(p + "up_gate_proj.weight");
+  ASSERT_EQ(up_gate.shape, (std::vector<size_t>{2, 2 * kMoeInter, kHidden}));
+  // [gate|up] row order per local expert; local idx = global idx (rank0 starts at 0).
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(0)), 10.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(0) + (kMoeInter - 1) * kHidden), 10.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, UpRow(0)), 20.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(1)), 11.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, UpRow(1)), 21.0f);
+
+  const Tensor& down = device_weights_.at(p + "down_proj.weight");
+  ASSERT_EQ(down.shape, (std::vector<size_t>{2, kHidden, kMoeInter}));
+  EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(0)), 30.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(1)), 31.0f);
+
+  // Per-expert keys are consumed; non-local experts are skipped, not left behind.
+  EXPECT_EQ(device_weights_.find(p + "0.gate_proj.weight"), device_weights_.end());
+  EXPECT_EQ(device_weights_.find(p + "2.gate_proj.weight"), device_weights_.end());
+  EXPECT_TRUE(left_host_weights.empty());
+
+  // ep>1 stores the expert_map placeholder (empty without EPLB config).
+  EXPECT_NE(device_weights_.find("expert_map"), device_weights_.end());
+
+  // Router gate replicated as-is.
+  ASSERT_EQ(device_weights_.at("model.layers.0.mlp.gate.weight").shape,
+            (std::vector<size_t>{kExperts, kHidden}));
+}
+
+TEST_F(Qwen3_5MoeEpLoaderTest, Rank1StoresUpperExpertHalf) {
+  std::unordered_map<std::string, Tensor> host_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  AddExpertHostWeights(host_weights);
+
+  std::unordered_map<std::string, Tensor> rank1_weights;
+  ASSERT_TRUE(loader_->ProcessModelWeights(host_weights, 1, rank1_weights, left_host_weights).OK());
+
+  const std::string p = "model.layers.0.mlp.experts.";
+  const Tensor& up_gate = rank1_weights.at(p + "up_gate_proj.weight");
+  ASSERT_EQ(up_gate.shape, (std::vector<size_t>{2, 2 * kMoeInter, kHidden}));
+  // Local idx 0/1 hold global experts 2/3.
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(0)), 12.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, UpRow(0)), 22.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(1)), 13.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, UpRow(1)), 23.0f);
+
+  const Tensor& down = rank1_weights.at(p + "down_proj.weight");
+  EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(0)), 32.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(1)), 33.0f);
+}
+
+TEST_F(Qwen3_5MoeEpLoaderTest, Fused3DStoresLocalExpertsOnly) {
+  // Fused checkpoint keys carry no ".weight" suffix (the loader appends it on store).
+  Tensor fused_gate_up(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {kExperts, 2 * kMoeInter, kHidden});
+  Tensor fused_down(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {kExperts, kHidden, kMoeInter});
+  for (size_t e = 0; e < kExperts; ++e) {
+    auto* gu = reinterpret_cast<uint16_t*>(fused_gate_up.GetPtr<void>()) + e * 2 * kMoeInter * kHidden;
+    std::fill_n(gu, kMoeInter * kHidden, FloatToBf16Bits(10.0f + e));
+    std::fill_n(gu + kMoeInter * kHidden, kMoeInter * kHidden, FloatToBf16Bits(20.0f + e));
+    std::fill_n(reinterpret_cast<uint16_t*>(fused_down.GetPtr<void>()) + e * kHidden * kMoeInter,
+                kHidden * kMoeInter, FloatToBf16Bits(30.0f + e));
+  }
+  std::unordered_map<std::string, Tensor> host_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  host_weights["model.layers.0.mlp.experts.gate_up_proj"] = std::move(fused_gate_up);
+  host_weights["model.layers.0.mlp.experts.down_proj"] = std::move(fused_down);
+
+  ASSERT_TRUE(loader_->ProcessModelWeights(host_weights, 0, device_weights_, left_host_weights).OK());
+
+  const std::string p = "model.layers.0.mlp.experts.";
+  const Tensor& up_gate = device_weights_.at(p + "up_gate_proj.weight");
+  ASSERT_EQ(up_gate.shape, (std::vector<size_t>{2, 2 * kMoeInter, kHidden}));
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(0)), 10.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, UpRow(0)), 20.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, GateRow(1)), 11.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(up_gate, UpRow(1)), 21.0f);
+
+  const Tensor& down = device_weights_.at(p + "down_proj.weight");
+  ASSERT_EQ(down.shape, (std::vector<size_t>{2, kHidden, kMoeInter}));
+  EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(0)), 30.0f);
+  EXPECT_FLOAT_EQ(ReadBf16(down, DownBlock(1)), 31.0f);
+}
+
+// EP + block-FP8: weights and per-expert block scales are direct-stored by moe_tp
+// (no inter split here), then bound by BindFp8WeightScales after the FP32 cast.
+class Qwen3_5MoeEpFp8LoaderTest : public Qwen3_5MoeEpLoaderTest {
+ protected:
+  void SetUp() override {
+    SetUpBase();
+    env_->SetExpertParallelSize(2);
+
+    auto cfg = std::make_shared<Qwen3_5MoeConfig>();
+    cfg->num_layer = 1;
+    cfg->hidden_units = kHidden;
+    cfg->moe_config.num_experts = kExperts;
+    cfg->moe_config.moe_inter_size = kMoeInter;
+    cfg->moe = &cfg->moe_config;
+    cfg->weight_data_type = DataType::TYPE_BF16;
+    cfg->quant = &cfg->quant_config;
+    cfg->quant_config.method = QUANT_BLOCK_FP8_E4M3;
+    cfg->quant_config.is_fp8_blockwise = true;
+    cfg->quant_config.weight_block_size = {kBlock, kBlock};
+    model_config_ = cfg;
+
+    loader_ = std::make_shared<Qwen3_5MoeWeightLoader>(model_config_, env_, context_);
+  }
+
+  // Same sentinel scheme as Qwen3_5MoeExpertsFp8LoaderTest, with 4 experts.
+  void AddFp8ExpertHostWeights(std::unordered_map<std::string, Tensor>& host) {
+    const std::string p = "model.layers.0.mlp.experts.";
+    const size_t scale_cols = kHidden / kBlock;
+    for (size_t e = 0; e < kExperts; ++e) {
+      const std::string expert = p + std::to_string(e) + ".";
+      for (const char* proj : {"gate_proj", "up_proj"}) {
+        host[expert + proj + ".weight"] =
+            Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {kMoeInter, kHidden});
+        host[expert + proj + ".weight_scale_inv"] =
+            Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {kMoeInter / kBlock, scale_cols});
+        const uint8_t tag = static_cast<uint8_t>(0x10 * (e + 1) + (proj == std::string("gate_proj") ? 1 : 2));
+        std::memset(host[expert + proj + ".weight"].GetPtr<void>(), tag, kMoeInter * kHidden);
+        auto* scale = host[expert + proj + ".weight_scale_inv"].GetPtr<bfloat16>();
+        for (size_t row = 0; row < kMoeInter / kBlock; ++row) {
+          std::fill_n(scale + row * scale_cols, scale_cols, bfloat16(static_cast<float>(10 * e + row + 1)));
+        }
+      }
+      host[expert + "down_proj.weight"] =
+          Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_FP8_E4M3, {kHidden, kMoeInter});
+      host[expert + "down_proj.weight_scale_inv"] =
+          Tensor(MemoryLocation::LOCATION_HOST, DataType::TYPE_BF16, {kHidden / kBlock, kMoeInter / kBlock});
+      std::memset(host[expert + "down_proj.weight"].GetPtr<void>(), 0x80 + e, kHidden * kMoeInter);
+      std::fill_n(host[expert + "down_proj.weight_scale_inv"].GetPtr<bfloat16>(),
+                  (kHidden / kBlock) * (kMoeInter / kBlock), bfloat16(static_cast<float>(7 + e)));
+    }
+  }
+
+  static constexpr size_t kMoeInter = 256;  // 2 scale rows per block-aligned proj
+  static constexpr size_t kHidden = 256;
+  static constexpr size_t kBlock = 128;
+};
+
+TEST_F(Qwen3_5MoeEpFp8LoaderTest, Rank0DirectStoresWeightsAndScales) {
+  std::unordered_map<std::string, Tensor> host_weights;
+  std::unordered_map<std::string, Tensor> left_host_weights;
+  AddFp8ExpertHostWeights(host_weights);
+
+  ASSERT_TRUE(loader_->ProcessModelWeights(host_weights, 0, device_weights_, left_host_weights).OK());
+  ASSERT_TRUE(loader_->PostProcessModelWeights(device_weights_, 0).OK());
+
+  const std::string p = "model.layers.0.mlp.experts.";
+  const Tensor& up_gate = device_weights_.at(p + "up_gate_proj.weight");
+  const Tensor& down = device_weights_.at(p + "down_proj.weight");
+  const Tensor& up_gate_scale = device_weights_.at(p + "up_gate_proj.weight_scale_inv");
+  const Tensor& down_scale = device_weights_.at(p + "down_proj.weight_scale_inv");
+
+  // Local-expert 3D shapes (2 of 4 experts on rank0), full inter (moe_tp=1).
+  ASSERT_EQ(up_gate.shape, (std::vector<size_t>{2, 2 * kMoeInter, kHidden}));
+  ASSERT_EQ(down.shape, (std::vector<size_t>{2, kHidden, kMoeInter}));
+  EXPECT_EQ(up_gate.dtype, DataType::TYPE_FP8_E4M3);
+
+  // Byte sentinels: local experts 0/1 = global experts 0/1, [gate|up] order.
+  EXPECT_EQ(ReadDevice<uint8_t>(up_gate, 0), 0x11);
+  EXPECT_EQ(ReadDevice<uint8_t>(up_gate, kMoeInter * kHidden), 0x12);
+  EXPECT_EQ(ReadDevice<uint8_t>(up_gate, 2 * kMoeInter * kHidden), 0x21);
+  EXPECT_EQ(ReadDevice<uint8_t>(down, 0), 0x80);
+  EXPECT_EQ(ReadDevice<uint8_t>(down, kHidden * kMoeInter), 0x81);
+
+  // Scales direct-stored in weight order (gate rows before up rows), then cast
+  // to FP32 by PostProcess and bound to the weights by name convention.
+  const size_t scale_cols = kHidden / kBlock;
+  EXPECT_EQ(up_gate_scale.dtype, DataType::TYPE_FP32);
+  ASSERT_EQ(up_gate_scale.shape, (std::vector<size_t>{2, 2 * kMoeInter / kBlock, scale_cols}));
+  EXPECT_FLOAT_EQ(ReadDevice<float>(up_gate_scale, 0), 1.0f);                // e0 gate row0
+  EXPECT_FLOAT_EQ(ReadDevice<float>(up_gate_scale, scale_cols), 2.0f);       // e0 gate row1
+  EXPECT_FLOAT_EQ(ReadDevice<float>(up_gate_scale, 2 * scale_cols), 1.0f);   // e0 up row0
+  EXPECT_FLOAT_EQ(ReadDevice<float>(up_gate_scale, 4 * scale_cols), 11.0f);  // e1 gate row0
+  EXPECT_EQ(down_scale.dtype, DataType::TYPE_FP32);
+  EXPECT_FLOAT_EQ(ReadDevice<float>(down_scale, 0), 7.0f);
+  EXPECT_FLOAT_EQ(ReadDevice<float>(down_scale, 4), 8.0f);
+  EXPECT_EQ(up_gate.weight_scales, &up_gate_scale);
+  EXPECT_EQ(down.weight_scales, &down_scale);
+
+  // Per-expert scale keys must not linger (ProcessCommonWeights hands them to
+  // the EP expert branch instead of TP-splitting them).
+  EXPECT_EQ(device_weights_.find(p + "0.gate_proj.weight_scale_inv"), device_weights_.end());
+  EXPECT_EQ(device_weights_.find(p + "3.down_proj.weight_scale_inv"), device_weights_.end());
 }

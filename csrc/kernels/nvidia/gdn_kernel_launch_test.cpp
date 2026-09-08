@@ -2,6 +2,7 @@
 
 ==============================================================================*/
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -40,7 +41,11 @@ constexpr int kNumSlots = 2;  // slot 0 (NULL) + 1 live request
 constexpr int kStateLen = kConvKernelWidth - 1;
 // Conv state row span in bf16 elems (slot-major pool layout).
 constexpr int kSlotStrideElems = kConvDim * kStateLen;
-constexpr int kGdnNumCacheLines = 2048 + 1;  // live slots + slot 0
+// 池容量与 DecodeBuffers/PrefillBuffers 的 kNumSlots 行一致（kernel 的
+// num_cache_lines 参与 slot 寻址/NULL 判断，声明大于实际分配会越界）。
+// 池容量 = buffer 分配行数（KDA 测试同款约束：num_cache_lines 必须等于
+// conv pool 的实际 leading dimension，声明大于分配会让 kernel 越界）。
+constexpr int kGdnNumCacheLines = kNumSlots;
 constexpr size_t kBf16Bytes = 2;
 constexpr size_t kInt32Bytes = 4;
 constexpr size_t kFp32Bytes = 4;
@@ -186,14 +191,23 @@ class GdnKernelLaunchTest : public testing::Test {
     // L40 is compute capability 8.9 (major=8), which a naive `major < 9` skip
     // would wrongly reject. Canary: any conv-update cubin for D=5120 proves
     // the generated artifact set exists.
+    // 与生产 TritonWrapper::ResolveKernelArtifact 同口径：cubin 在 kernels_dir 的
+    // job 子目录（gdn/）下，canary 扫一层子目录而非顶层。
     const std::string dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
     bool found = false;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-      if (entry.path().extension() == ".cubin" &&
-          entry.path().filename().string().find("gdn_causal_conv1d_update_kernel_D_5120_") == 0) {
-        found = true;
-        break;
+      std::error_code ec;
+      if (!entry.is_directory(ec) || ec) continue;
+      const std::string dir_name = entry.path().filename().string();
+      if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) continue;
+      for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
+        if (f.path().extension() == ".cubin" &&
+            f.path().filename().string().find("gdn_causal_conv1d_update_kernel_D_5120_") == 0) {
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     if (!found) {
       GTEST_SKIP() << "GDN AOT artifacts (D=5120) not found under " << dir;
@@ -214,13 +228,20 @@ class GdnKernelLaunchTest : public testing::Test {
     const std::string sisq_tag = fmt::format("_SISQ_{}_", 1 + mtp);
     bool found = false;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-      const std::string name = entry.path().filename().string();
-      if (entry.path().extension() == ".cubin" &&
-          name.find("fused_recurrent_gated_delta_rule_fwd_kernel_H_8_HV_24_K_128_V_128_") == 0 &&
-          name.find(sisq_tag) != std::string::npos) {
-        found = true;
-        break;
+      std::error_code ec;
+      if (!entry.is_directory(ec) || ec) continue;
+      const std::string dir_name = entry.path().filename().string();
+      if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) continue;
+      for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
+        const std::string name = f.path().filename().string();
+        if (f.path().extension() == ".cubin" &&
+            name.find("fused_recurrent_gated_delta_rule_fwd_kernel_H_8_HV_24_K_128_V_128_") == 0 &&
+            name.find(sisq_tag) != std::string::npos) {
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     if (!found) {
       GTEST_SKIP() << "fused_recurrent_fwd cubin (H=8/HV=24, SISQ=" << (1 + mtp) << ") not found under " << dir;
@@ -734,33 +755,33 @@ TEST_F(GdnKernelLaunchTest, RmsNormGatedLaunches) {
 
 // ===== Decode (ForwardTDecode) kernels =====
 
-// conv1d_update: 12 runtime params (constexpr/None/dead params stripped by the
-// compiler — caller must pass exactly 12, not 14; a mismatch shifts every
-// following slot and OOBs conv_state).
+// conv1d_update: 17-slot ABI（槽表事实源 = cubin json["arg_names"]，与生产
+// InvokeGdnCausalConv1dUpdate 相同）：dead 槽（bias/num_accepted/qsl/block_idx/
+// init_state）不被 kernel 读，占位给有效指针。
 TEST_F(GdnKernelLaunchTest, CausalConv1dUpdateLaunches) {
   DecodeBuffers b;
   b.slot_indices.Upload<int32_t>({1});
   auto* x_ptr = b.x.As<__nv_bfloat16>();
   void* w_ptr = b.conv_w.data();
+  void* bias_ptr = w_ptr;  // dead (HAS_BIAS=0)
   void* state_ptr = b.state.data();
   void* indices_ptr = b.slot_indices.data();
+  void* num_acc_ptr = indices_ptr;  // dead (SPEC=0)
+  void* qsl_ptr = indices_ptr;      // dead (SPEC=0)
+  void* block_idx_ptr = indices_ptr;   // dead
+  void* init_state_ptr = indices_ptr;  // dead
   auto* o_ptr = b.x.As<__nv_bfloat16>();
   int32_t batch = 1;
+  int64_t stride_x_token = kConvDim;
   int32_t slot_stride_elems = kSlotStrideElems;
   int32_t state_dim_stride = kStateLen;
   int32_t state_tok_stride = 1;
-  void* c1d_args[12] = {&x_ptr,
-                        &w_ptr,
-                        &state_ptr,
-                        &indices_ptr,
-                        &indices_ptr,
-                        &indices_ptr,
-                        &o_ptr,
-                        &batch,
-                        const_cast<int*>(&kGdnNumCacheLines),
-                        &slot_stride_elems,
-                        &state_dim_stride,
-                        &state_tok_stride};
+  int64_t stride_o_token = kConvDim;
+  void* c1d_args[] = {&x_ptr, &w_ptr, &bias_ptr, &state_ptr, &indices_ptr, &num_acc_ptr,
+                      &qsl_ptr, &block_idx_ptr, &init_state_ptr, &o_ptr, &batch,
+                      const_cast<int*>(&kGdnNumCacheLines), &stride_x_token,
+                      &slot_stride_elems, &state_dim_stride, &state_tok_stride, &stride_o_token};
+  static_assert(sizeof(c1d_args) / sizeof(void*) == 17, "conv1d_update ABI = 17 slots");
 
   std::unordered_map<std::string, std::string> c1d_map = {{"D", std::to_string(kConvDim)},
                                                           {"KW", std::to_string(kConvKernelWidth)},
@@ -788,20 +809,26 @@ TEST_F(GdnKernelLaunchTest, CausalConv1dUpdateLaunches) {
       stream_);
 }
 
-// Spec conv1d_update (MTP, SPEC1/VL1/SL4): 16 runtime params (source-order:
-// x, w, state, indices, num_accepted, query_start_loc, APC placeholders, o,
-// batch, NCL, stride_x_token, state strides, stride_o_token). The cubin is
-// generated only when the SL4 SPEC1 variant exists (MTP configs); skip otherwise.
+// Spec conv1d_update (MTP, SPEC1/VL1/SL4): 17-slot ABI（含 bias dead 槽，
+// 见生产 InvokeGdnCausalConv1dUpdate）。The cubin is generated only when the
+// SL4 SPEC1 variant exists (MTP configs); skip otherwise.
 TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
   const std::string dir = Singleton<TritonWrapper>::GetInstance()->GetKernelsDir();
   bool found_sl4 = false;
   for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-    if (entry.path().extension() == ".cubin" &&
-        entry.path().filename().string().find(
-            "gdn_causal_conv1d_update_kernel_D_5120_KW_4_BN_256_NP2_4_SL_4_") == 0) {
-      found_sl4 = true;
-      break;
+    std::error_code ec;
+    if (!entry.is_directory(ec) || ec) continue;
+    const std::string dir_name = entry.path().filename().string();
+    if (dir_name == "md5_sum" || (!dir_name.empty() && dir_name.front() == '.')) continue;
+    for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
+      if (f.path().extension() == ".cubin" &&
+          f.path().filename().string().find(
+              "gdn_causal_conv1d_update_kernel_D_5120_KW_4_BN_256_NP2_4_SL_4_") == 0) {
+        found_sl4 = true;
+        break;
+      }
     }
+    if (found_sl4) break;
   }
   if (!found_sl4) {
     GTEST_SKIP() << "SL4 SPEC1 conv-update cubin (D=5120) not found under " << dir;
@@ -818,12 +845,13 @@ TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
 
   auto* x_ptr = b.x.As<__nv_bfloat16>();
   void* w_ptr = b.conv_w.data();
+  void* bias_ptr = w_ptr;  // dead (HAS_BIAS=0)
   void* state_ptr = spec_state.data();
   void* indices_ptr = b.slot_indices.data();
   void* num_acc_ptr = num_accepted.data();
   void* qsl_ptr = query_start_loc.data();
-  void* apc1_ptr = indices_ptr;  // dead (APC=0)
-  void* apc2_ptr = indices_ptr;  // dead (APC=0)
+  void* block_idx_ptr = indices_ptr;   // dead
+  void* init_state_ptr = indices_ptr;  // dead
   auto* o_ptr = b.x.As<__nv_bfloat16>();
   int32_t batch = 1;
   int64_t stride_x_token = kConvDim;
@@ -831,22 +859,11 @@ TEST_F(GdnKernelLaunchTest, SpecCausalConv1dUpdateLaunches) {
   int32_t state_dim_stride = 4;                                                // SL4
   int32_t state_tok_stride = 1;
   int64_t stride_o_token = kConvDim;
-  void* c1d_args[16] = {&x_ptr,
-                        &w_ptr,
-                        &state_ptr,
-                        &indices_ptr,
-                        &num_acc_ptr,
-                        &qsl_ptr,
-                        &apc1_ptr,
-                        &apc2_ptr,
-                        &o_ptr,
-                        &batch,
-                        const_cast<int*>(&kGdnNumCacheLines),
-                        &stride_x_token,
-                        &slot_stride_elems,
-                        &state_dim_stride,
-                        &state_tok_stride,
-                        &stride_o_token};
+  void* c1d_args[] = {&x_ptr, &w_ptr, &bias_ptr, &state_ptr, &indices_ptr, &num_acc_ptr,
+                      &qsl_ptr, &block_idx_ptr, &init_state_ptr, &o_ptr, &batch,
+                      const_cast<int*>(&kGdnNumCacheLines), &stride_x_token,
+                      &slot_stride_elems, &state_dim_stride, &state_tok_stride, &stride_o_token};
+  static_assert(sizeof(c1d_args) / sizeof(void*) == 17, "conv1d_update ABI = 17 slots");
 
   std::unordered_map<std::string, std::string> c1d_map = {{"D", std::to_string(kConvDim)},
                                                           {"KW", std::to_string(kConvKernelWidth)},
@@ -881,7 +898,8 @@ TEST_F(GdnKernelLaunchTest, FusedRecurrentFwdLaunches) { RunFusedRecurrentFwd(1)
 
 TEST_F(GdnKernelLaunchTest, FusedRecurrentFwdLaunchesMtp2) { RunFusedRecurrentFwd(2); }
 
-// packed_decode: fused recurrent update (12 params; verified ABI).
+// packed_decode: 12 params + Triton 3.x 隐式 scratch 尾参（与生产
+// GDN_TRITON_ARGS 同款 = 14 槽；cubin 12 参，多余槽被 driver 忽略）。
 TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
   DecodeBuffers b;
   b.slot_indices.Upload<int32_t>({1});
@@ -896,8 +914,11 @@ TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
   void* ssm = b.slot_indices.data();
   float scale_packed = 1.0f / std::sqrt(static_cast<float>(kHeadK));
   int32_t pd_slot_stride = static_cast<int32_t>(kNumValueHeads) * kHeadV * kHeadK;
-  void* pd_args[12] = {&mixed, &a_p, &b_p, &alog,         &dtbias,         &o,
-                       &h0,    &ht,  &ssm, &scale_packed, &pd_slot_stride, &pd_slot_stride};
+  // Triton 3.x 尾部隐式 scratch 参数（生产 GDN_TRITON_ARGS 同款补零）。
+  static CUdeviceptr kScratchZero = 0;
+  void* pd_args[] = {&mixed, &a_p, &b_p, &alog,         &dtbias,         &o,
+                     &h0,    &ht,  &ssm, &scale_packed, &pd_slot_stride, &pd_slot_stride,
+                     &kScratchZero, &kScratchZero};
 
   std::unordered_map<std::string, std::string> pd_map = {{"SMQ", std::to_string(kConvDim)},
                                                          {"SA", std::to_string(2 * kNumValueHeads)},
@@ -909,7 +930,7 @@ TEST_F(GdnKernelLaunchTest, PackedDecodeLaunches) {
                                                          {"V", std::to_string(kHeadV)},
                                                          {"BK", "128"},
                                                          {"BV", "32"},
-                                                         {"SPT", "20.0"},
+                                                         {"SPT", "20"},
                                                          {"L2N", "1"},
                                                          {"W", "1"},
                                                          {"S", "3"},

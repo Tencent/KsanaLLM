@@ -29,13 +29,17 @@ CommonAttention::CommonAttention(int layer_idx, bool is_neox, bool use_qk_norm, 
   flash_attentions_ = std::make_shared<FlashAttention>(is_neox, creation_context, model_creation_config.attn_config);
   paged_attentions_ = std::make_shared<PagedAttention>(is_neox, creation_context, model_creation_config.attn_config);
 
+  // Fused output gate (out = attn_out * sigmoid(gate)) used only when a caller supplies an attn gate.
+  attn_output_gate_ = std::make_unique<MlaOutputGateLayer>();
+  attn_output_gate_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
+  // Batch-shared prefix gather (full <-> shared), only when batch shared is active.
   gather_first_dim_layer_ = std::make_unique<GatherFirstDimLayer>();
   gather_first_dim_layer_->Init({}, creation_context.runtime_config, creation_context.context, creation_context.rank);
 }
 
 Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                 std::vector<Tensor>& reduce_buffer_tensors, const bool is_multi_token_forward,
-                                ForwardingContext& forwarding_context) {
+                                ForwardingContext& forwarding_context, std::vector<Tensor>* attn_gate) {
   CREATE_BUFFER_SCOPE(hidden_buffer_tensors_1, forwarding_context.GetForwardingBuffers()->hidden_buffer_1);
   auto& shared_buffer_tensors = reduce_buffer_tensors;
   auto& paged_buffer_tensors = reduce_buffer_tensors;
@@ -80,7 +84,15 @@ Status CommonAttention::Forward(std::vector<Tensor>& hidden_buffer_tensors_0,
                                key_layernorm_weight_);
   }
 
-  // Remove the batch shared prefix after attention
+  // attn_output_gate: out = attn_out * sigmoid(gate), fused in MlaOutputGateLayer
+  // (gate is the raw g_proj output; sigmoid happens inside the kernel).
+  // Ref: HF transformers Qwen3NextAttention. Skipped when attn_gate==nullptr.
+  if (attn_gate != nullptr) {
+    STATUS_CHECK_RETURN(
+        attn_output_gate_->Forward(&hidden_buffer_tensors_0[0], &(*attn_gate)[0], &hidden_buffer_tensors_0[0]));
+  }
+
+  // Remove the batch shared prefix after attention.
   if (forwarding_context.GetModelInput()->IsBatchSharedActive()) {
     STATUS_CHECK_RETURN(gather_first_dim_layer_->Forward(
         &hidden_buffer_tensors_0[0], &forwarding_context.GetModelInput()->shared_idx_from_full_tensor,

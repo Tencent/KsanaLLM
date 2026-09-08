@@ -157,12 +157,14 @@ class Qwen3_5WeightLoader : public BaseModelWeightLoader {
   std::string StripLanguageModelPrefix(const std::string& key);
   std::string RemapMtpLayers(const std::string& key);
 
-  // FA 相关权重（q_proj/o_proj/q_norm/FP8 scale）的 TP 分裂数；MoE 在 attn_dp>1 时不同。
-  virtual size_t GetAttnTp() const { return tp_; }
-
   // ProcessModelWeights 公共分支（linear_attn/FA/norm/embed/lm_head/mtp），处理过返回 true。
   Status ProcessCommonWeights(const std::string& canonical_name, const Tensor& host_weight_tensor, int dev_rank,
                               std::unordered_map<std::string, Tensor>& device_model_weights);
+
+  // norm 权重拷贝 +1 后上卡：host 权重可能是 safetensors 只读 mmap 视图，不能原地写；
+  // clone 保留在 shifted_host_tensors_（异步上卡期间保活）。
+  Status LoadShiftedNormWeight(const std::string& canonical_name, const Tensor& host_weight_tensor, int dev_rank,
+                               std::unordered_map<std::string, Tensor>& device_model_weights);
 
   // A_log/dt_bias 强制 FP32（cubin 用 fp32 读取，BF16 升位无损）；其余转 weight_data_type。
   Status CastGdnFp32ParamsAndTargetDtype(std::unordered_map<std::string, Tensor>& dev_weights_map, int dev_rank,
@@ -192,6 +194,11 @@ class Qwen3_5WeightLoader : public BaseModelWeightLoader {
   std::shared_ptr<WeightMethod> weight_method_;
 
   size_t tp_;
+  size_t attn_tp_;  // attention tensor parallel size（= tp / attn_dp；FA/GDN head 切分随它）
+
+  // norm (1+w) 还原的 host clone 保活区：host 权重可能是 safetensors 只读 mmap 视图，
+  // 不能原地 +1；clone 经 MoveToDevice 异步上卡，须活到 LoadWeight 的 StreamSynchronize。
+  std::vector<Tensor> shifted_host_tensors_;
 };
 
 }  // namespace ksana_llm

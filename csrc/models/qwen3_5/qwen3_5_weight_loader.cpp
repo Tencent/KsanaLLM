@@ -26,6 +26,7 @@ Qwen3_5WeightLoader::Qwen3_5WeightLoader(std::shared_ptr<BaseModelConfig> model_
   env->GetPipelineConfig(pipeline_config_);
   env->GetRuntimeConfig(runtime_config_);
   tp_ = runtime_config_.parallel_basic_config.tensor_parallel_size;
+  attn_tp_ = context_->global->GetAttentionTensorParallelSize();
   weight_method_ = std::make_shared<WeightMethod>(common_weight_loader_, tp_);
 }
 
@@ -115,18 +116,25 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
     std::unordered_map<std::string, Tensor>& device_model_weights) {
   // FP8 scale 随权重同 TP 方式分裂；GDN scale 走 LoadLinearAttnWeight，其余按 key 分裂。
   if (CheckWeightNameMatched(canonical_name, {".weight_scale_inv"}, MatchMode::PartialMatch)) {
+    // EP>1 时 expert 的 scale 交回 MoE loader 的 expert 分支按 moe_tp 直存，不按全局 tp 切。
+    if (runtime_config_.parallel_basic_config.expert_world_size *
+                runtime_config_.parallel_basic_config.expert_parallel_size >
+            1 &&
+        CheckWeightNameMatched(canonical_name, {".mlp.experts."}, MatchMode::PartialMatch)) {
+      return Status(RET_MODEL_LOAD_FAILED, "unhandled");
+    }
     if (CheckWeightNameMatched(canonical_name, {".linear_attn."}, MatchMode::PartialMatch)) {
       LoadLinearAttnWeight(canonical_name, host_weight_tensor, device_model_weights, dev_rank);
       return Status();
     }
-    // o_proj/down_proj 输出维并行取 ColPara，其余 RowPara；FA 权重用 GetAttnTp() 分裂。
+    // o_proj/down_proj 输出维并行取 ColPara，其余 RowPara；FA 权重用 attn_tp_ 分裂。
     const bool is_attn = CheckWeightNameMatched(canonical_name, {".self_attn."}, MatchMode::PartialMatch);
     const bool is_col = CheckWeightNameMatched(
         canonical_name, {".self_attn.o_proj.weight_scale_inv", ".down_proj.weight_scale_inv"},
         MatchMode::PartialMatch);
     const TensorParallelMode m = is_col ? TensorParallelMode::ColPara : TensorParallelMode::RowPara;
     device_model_weights[canonical_name] =
-        common_weight_loader_->TensorParallelSplit(host_weight_tensor, dev_rank, is_attn ? GetAttnTp() : tp_, m);
+        common_weight_loader_->TensorParallelSplit(host_weight_tensor, dev_rank, is_attn ? attn_tp_ : tp_, m);
     return Status();
   }
 
@@ -139,16 +147,16 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
                              MatchMode::PartialMatch)) {
     // q_proj 含 attn_output_gate 折叠的 [q|gate] 行，PostProcess 再解交织。
     device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-        host_weight_tensor, dev_rank, GetAttnTp(), TensorParallelMode::RowPara);
+        host_weight_tensor, dev_rank, attn_tp_, TensorParallelMode::RowPara);
     return Status();
   }
   if (CheckWeightNameMatched(canonical_name, {".self_attn.o_proj"}, MatchMode::PartialMatch)) {
     device_model_weights[canonical_name] = common_weight_loader_->TensorParallelSplit(
-        host_weight_tensor, dev_rank, GetAttnTp(), TensorParallelMode::ColPara);
+        host_weight_tensor, dev_rank, attn_tp_, TensorParallelMode::ColPara);
     return Status();
   }
   if (CheckWeightNameMatched(canonical_name, {".self_attn.q_norm", ".self_attn.k_norm"}, MatchMode::PartialMatch)) {
-    device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+    LoadShiftedNormWeight(canonical_name, host_weight_tensor, dev_rank, device_model_weights);
     // HF 名为 q_norm/k_norm，CommonAttention 查 query_layernorm/key_layernorm，加别名。
     RegisterFaLayerNormAlias(canonical_name, device_model_weights);
     return Status();
@@ -156,7 +164,7 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
 
   if (CheckWeightNameMatched(canonical_name, {"input_layernorm", "post_attention_layernorm", "model.norm.weight"},
                              MatchMode::PartialMatch)) {
-    device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+    LoadShiftedNormWeight(canonical_name, host_weight_tensor, dev_rank, device_model_weights);
     return Status();
   }
 
@@ -182,7 +190,7 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
   if (canonical_name == "mtp.pre_fc_norm_embedding.weight" ||
       canonical_name == "mtp.pre_fc_norm_hidden.weight" ||
       canonical_name == "mtp.norm.weight") {
-    device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(host_weight_tensor, dev_rank);
+    LoadShiftedNormWeight(canonical_name, host_weight_tensor, dev_rank, device_model_weights);
     return Status();
   }
   if (canonical_name == "mtp.fc.weight") {
@@ -195,6 +203,19 @@ Status Qwen3_5WeightLoader::ProcessCommonWeights(
   return Status(RET_MODEL_LOAD_FAILED, "unhandled");
 }
 
+Status Qwen3_5WeightLoader::LoadShiftedNormWeight(const std::string& canonical_name,
+                                                  const Tensor& host_weight_tensor, int dev_rank,
+                                                  std::unordered_map<std::string, Tensor>& device_model_weights) {
+  // host 权重可能是 safetensors 只读 mmap 视图，不能原地 +1：拷贝进 shifted_host_tensors_
+  // （保活到 MoveToDevice 异步上卡完成），再 +1 后上卡。
+  Tensor shifted(MemoryLocation::LOCATION_HOST, host_weight_tensor.dtype, host_weight_tensor.shape);
+  std::memcpy(shifted.GetPtr<void>(), host_weight_tensor.GetPtr<void>(), host_weight_tensor.GetTotalBytes());
+  AddOneToRmsNormWeightInPlace(shifted);
+  shifted_host_tensors_.push_back(shifted);
+  device_model_weights[canonical_name] = common_weight_loader_->MoveToDevice(shifted, dev_rank);
+  return Status();
+}
+
 Status Qwen3_5WeightLoader::LoadLinearAttnWeight(
     const std::string& weight_name, const Tensor& weight_tensor,
     std::unordered_map<std::string, Tensor>& device_model_weights, int dev_rank) {
@@ -203,29 +224,30 @@ Status Qwen3_5WeightLoader::LoadLinearAttnWeight(
   const int num_vh = static_cast<int>(qwen_cfg ? qwen_cfg->linear_num_value_heads : 48);
   const int hk = static_cast<int>(qwen_cfg ? qwen_cfg->linear_key_head_dim : 128);
   const int hv = static_cast<int>(qwen_cfg ? qwen_cfg->linear_value_head_dim : 128);
-  const size_t type_sz = GetTypeSize(weight_tensor.dtype);
+  const size_t type_size = GetTypeSize(weight_tensor.dtype);
   const size_t conv_dim = 2 * static_cast<size_t>(num_kh) * hk + static_cast<size_t>(num_vh) * hv;
 
-  if (tp_ > 1 && (CheckWeightNameMatched(weight_name, {".in_proj_qkv."}, MatchMode::PartialMatch) ||
-                  CheckWeightNameMatched(weight_name, {".conv1d."}, MatchMode::PartialMatch))) {
+  if (attn_tp_ > 1 && (CheckWeightNameMatched(weight_name, {".in_proj_qkv."}, MatchMode::PartialMatch) ||
+                          CheckWeightNameMatched(weight_name, {".conv1d."}, MatchMode::PartialMatch))) {
     const size_t rows = weight_tensor.shape[0];
     const size_t kg = static_cast<size_t>(num_kh) * hk * rows / conv_dim;
     const size_t vg = static_cast<size_t>(num_vh) * hv * rows / conv_dim;
-    KLLM_CHECK_WITH_INFO(kg % tp_ == 0 && vg % tp_ == 0,
-                         fmt::format("GDN {} rows Q/K={} V={} not divisible by tp={}", weight_name, kg, vg, tp_));
-    const size_t kl = kg / tp_;
-    const size_t vl = vg / tp_;
+    KLLM_CHECK_WITH_INFO(kg % attn_tp_ == 0 && vg % attn_tp_ == 0,
+                         fmt::format("GDN {} rows Q/K={} V={} not divisible by attn_tp={}", weight_name, kg, vg,
+                                     attn_tp_));
+    const size_t kl = kg / attn_tp_;
+    const size_t vl = vg / attn_tp_;
 
     std::vector<size_t> trail(weight_tensor.shape.begin() + 1, weight_tensor.shape.end());
     std::vector<size_t> merged_shape = {kl * 2 + vl};
     merged_shape.insert(merged_shape.end(), trail.begin(), trail.end());
     Tensor merged(MemoryLocation::LOCATION_DEVICE, weight_tensor.dtype, merged_shape);
 
-    size_t row_bytes = type_sz;
+    size_t row_bytes = type_size;
     for (size_t d = 1; d < weight_tensor.shape.size(); ++d)
       row_bytes *= weight_tensor.shape[d];
 
-    const size_t rank_off = static_cast<size_t>(dev_rank % tp_);
+    const size_t rank_off = static_cast<size_t>(dev_rank % attn_tp_);
     size_t dst_row = 0;
 
     auto copy_to_merged = [&](size_t start, size_t local) {
@@ -261,7 +283,7 @@ Status Qwen3_5WeightLoader::LoadLinearAttnWeight(
   }
 
   device_model_weights[weight_name] =
-      common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, tp_, tp_mode);
+      common_weight_loader_->TensorParallelSplit(weight_tensor, dev_rank, attn_tp_, tp_mode);
   return Status();
 }
 
@@ -338,30 +360,30 @@ static Status PostProcessFaLayerFp8(std::unordered_map<std::string, Tensor>& wei
   KLLM_CHECK_WITH_INFO(head_dim % 128 == 0 && q.shape[0] % (2 * head_dim) == 0,
                        fmt::format("Qwen3.5 FP8 FA invalid head_dim={} q_rows={}", head_dim, q.shape[0]));
   const size_t num_heads = q.shape[0] / (2 * head_dim);
-  const size_t q_dim = num_heads * head_dim;
+  const size_t query_dim = num_heads * head_dim;
   const size_t hidden = q.shape[1];
   const size_t scale_cols = qs.shape[1];
   auto stream = context->device->GetMemoryManageStream();
-  Tensor q_w(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP8_E4M3, {q_dim, hidden});
-  Tensor g_w(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP8_E4M3, {q_dim, hidden});
-  Tensor q_s(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, {q_dim / 128, scale_cols});
-  Tensor g_s(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, {q_dim / 128, scale_cols});
+  Tensor query_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP8_E4M3, {query_dim, hidden});
+  Tensor gate_weight(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP8_E4M3, {query_dim, hidden});
+  Tensor query_scale(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, {query_dim / 128, scale_cols});
+  Tensor gate_scale(MemoryLocation::LOCATION_DEVICE, DataType::TYPE_FP32, {query_dim / 128, scale_cols});
   // 逐头 [query | gate] 交织行，用 2D 行块拷贝解交织。
-  auto deinterleave = [&](const Tensor& src, Tensor& q_dst, Tensor& g_dst, size_t head_dim_in,
+  auto deinterleave = [&](const Tensor& src, Tensor& query_dst, Tensor& gate_dst, size_t head_dim_in,
                           size_t width) {
-    const size_t type_sz = GetTypeSize(src.dtype);
-    const size_t row_bytes = width * type_sz;
+    const size_t type_size = GetTypeSize(src.dtype);
+    const size_t row_bytes = width * type_size;
     const size_t src_pitch = 2 * head_dim_in * row_bytes;
     const size_t dst_pitch = head_dim_in * row_bytes;
     const size_t height = src.shape[0] / (2 * head_dim_in);
     const uint8_t* src_ptr = static_cast<const uint8_t*>(src.GetPtr<void>());
-    Memcpy2DAsync(q_dst.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, dst_pitch, height,
+    Memcpy2DAsync(query_dst.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, dst_pitch, height,
                   MEMCPY_DEVICE_TO_DEVICE, stream);
-    Memcpy2DAsync(g_dst.GetPtr<void>(), dst_pitch, src_ptr + dst_pitch, src_pitch, dst_pitch, height,
+    Memcpy2DAsync(gate_dst.GetPtr<void>(), dst_pitch, src_ptr + dst_pitch, src_pitch, dst_pitch, height,
                   MEMCPY_DEVICE_TO_DEVICE, stream);
   };
-  deinterleave(q, q_w, g_w, head_dim, hidden);
-  deinterleave(qs, q_s, g_s, head_dim / 128, scale_cols);
+  deinterleave(q, query_weight, gate_weight, head_dim, hidden);
+  deinterleave(qs, query_scale, gate_scale, head_dim / 128, scale_cols);
   auto cat3 = [&](Tensor& a, Tensor& b, Tensor& c, DataType dtype) {
     Tensor out(MemoryLocation::LOCATION_DEVICE, dtype, {a.shape[0] + b.shape[0] + c.shape[0], a.shape[1]});
     uint8_t* dst = static_cast<uint8_t*>(out.GetPtr<void>());
@@ -371,10 +393,10 @@ static Status PostProcessFaLayerFp8(std::unordered_map<std::string, Tensor>& wei
     }
     return out;
   };
-  weights.insert_or_assign(p + "query_key_value.weight", cat3(q_w, k, v, DataType::TYPE_FP8_E4M3));
-  weights.insert_or_assign(p + "query_key_value.weight_scale_inv", cat3(q_s, ks, vs, DataType::TYPE_FP32));
-  weights.insert_or_assign(p + "attn_gate.weight", std::move(g_w));
-  weights.insert_or_assign(p + "attn_gate.weight_scale_inv", std::move(g_s));
+  weights.insert_or_assign(p + "query_key_value.weight", cat3(query_weight, k, v, DataType::TYPE_FP8_E4M3));
+  weights.insert_or_assign(p + "query_key_value.weight_scale_inv", cat3(query_scale, ks, vs, DataType::TYPE_FP32));
+  weights.insert_or_assign(p + "attn_gate.weight", std::move(gate_weight));
+  weights.insert_or_assign(p + "attn_gate.weight_scale_inv", std::move(gate_scale));
   for (const char* suffix : {"q_proj.weight", "k_proj.weight", "v_proj.weight", "q_proj.weight_scale_inv",
                              "k_proj.weight_scale_inv", "v_proj.weight_scale_inv"}) {
     weights.erase(p + suffix);
@@ -415,20 +437,20 @@ Status Qwen3_5WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, T
     return Status();
   }
   const size_t num_heads = q.shape[0] / (2 * head_dim);
-  const size_t q_dim = num_heads * head_dim;
+  const size_t query_dim = num_heads * head_dim;
 
-  Tensor q_part(MemoryLocation::LOCATION_DEVICE, dtype, {q_dim, hidden});
-  Tensor gate_part(MemoryLocation::LOCATION_DEVICE, dtype, {q_dim, hidden});
+  Tensor query_part(MemoryLocation::LOCATION_DEVICE, dtype, {query_dim, hidden});
+  Tensor gate_part(MemoryLocation::LOCATION_DEVICE, dtype, {query_dim, hidden});
   auto& fuse_stream = context_->device->GetMemoryManageStream();
 
 #ifdef ENABLE_CUDA
   // 逐头 [query | gate] 交织行，2D 行块拷贝解交织。
-  const size_t type_sz = GetTypeSize(dtype);
-  const size_t row_bytes = hidden * type_sz;
+  const size_t type_size = GetTypeSize(dtype);
+  const size_t row_bytes = hidden * type_size;
   const size_t src_pitch = 2 * head_dim * row_bytes;
   const size_t dst_pitch = head_dim * row_bytes;
   const uint8_t* src_ptr = static_cast<const uint8_t*>(q.GetPtr<void>());
-  Memcpy2DAsync(q_part.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, dst_pitch, num_heads,
+  Memcpy2DAsync(query_part.GetPtr<void>(), dst_pitch, src_ptr, src_pitch, dst_pitch, num_heads,
                 MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
   Memcpy2DAsync(gate_part.GetPtr<void>(), dst_pitch, src_ptr + dst_pitch, src_pitch, dst_pitch, num_heads,
                 MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
@@ -436,15 +458,15 @@ Status Qwen3_5WeightLoader::PostProcessFaLayer(std::unordered_map<std::string, T
   return Status(RetCode::RET_INVALID_ARGUMENT, "PostProcessFaLayer requires CUDA");
 #endif
 
-  const size_t k_dim = k.shape[0];
-  const size_t v_dim = v.shape[0];
-  const size_t fused_dim = q_dim + k_dim + v_dim;
+  const size_t key_dim = k.shape[0];
+  const size_t value_dim = v.shape[0];
+  const size_t fused_dim = query_dim + key_dim + value_dim;
   Tensor qkv(MemoryLocation::LOCATION_DEVICE, dtype, {fused_dim, hidden});
   uint8_t* dst = static_cast<uint8_t*>(qkv.GetPtr<void>());
-  MemcpyAsync(dst, q_part.GetPtr<void>(), q_part.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
-  MemcpyAsync(dst + q_part.GetTotalBytes(), k.GetPtr<void>(), k.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
+  MemcpyAsync(dst, query_part.GetPtr<void>(), query_part.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
+  MemcpyAsync(dst + query_part.GetTotalBytes(), k.GetPtr<void>(), k.GetTotalBytes(), MEMCPY_DEVICE_TO_DEVICE,
               fuse_stream);
-  MemcpyAsync(dst + q_part.GetTotalBytes() + k.GetTotalBytes(), v.GetPtr<void>(), v.GetTotalBytes(),
+  MemcpyAsync(dst + query_part.GetTotalBytes() + k.GetTotalBytes(), v.GetPtr<void>(), v.GetTotalBytes(),
               MEMCPY_DEVICE_TO_DEVICE, fuse_stream);
 
   common_weight_loader_->Permute2D(qkv, dev_rank);
@@ -514,16 +536,6 @@ Status Qwen3_5WeightLoader::ProcessModelWeights(const std::unordered_map<std::st
                                                 int dev_rank,
                                                 std::unordered_map<std::string, Tensor>& device_model_weights,
                                                 std::unordered_map<std::string, Tensor>& left_host_weights) {
-  (void)left_host_weights;
-
-  // HF checkpoint 的 RMSNorm 权重存偏移量 (w-1)，kernel 按真实权重 w 计算，
-  // 加载时 host 原地 +1 还原（qwen3_5 格式固定，无条件 shift）。
-  for (const auto& [host_weight_name, host_weight_tensor] : host_model_weights) {
-    if (IsNormWeightName(host_weight_name)) {
-      AddOneToRmsNormWeightInPlace(host_weight_tensor);
-    }
-  }
-
   for (const auto& [host_weight_name, host_weight_tensor] : host_model_weights) {
     KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, processing weight: {}, shape: {}", dev_rank, host_weight_name,
                                   Vector2Str(std::vector<size_t>(host_weight_tensor.shape)));
@@ -546,8 +558,11 @@ Status Qwen3_5WeightLoader::ProcessModelWeights(const std::unordered_map<std::st
       continue;
     }
 
-    KLLM_LOG_WARNING << fmt::format("Qwen3.5 weight loader: unrecognised key {} (canonical {})", host_weight_name,
-                                    canonical_name);
+    // K3 式留档：框架（model_loader L100-102）会把 left_host_weights 回灌下一分片续处理，
+    // 不认识的 key 不能静默丢弃。
+    KLLM_LOG_WARNING << fmt::format("Qwen3.5 weight loader: unrecognised key {} (canonical {}), left to next file",
+                                    host_weight_name, canonical_name);
+    left_host_weights[host_weight_name] = host_weight_tensor;
   }
   return Status();
 }
@@ -603,7 +618,10 @@ Status Qwen3_5WeightLoader::PostProcessModelWeights(std::unordered_map<std::stri
       const bool is_gate = (key.find(".mlp.gate_proj.weight") != std::string::npos);
       const bool is_up = (key.find(".mlp.up_proj.weight") != std::string::npos);
       const bool is_down = (key.find(".mlp.down_proj.weight") != std::string::npos);
-      if (!is_gate && !is_up && !is_down) continue;
+      // GDN 投影走 MatMulLayer(CUBLAS_OP_N)，HF 的 [out,in] 需转置为 [in,out]。
+      const bool is_gdn_proj = (key.find(".linear_attn.in_proj_") != std::string::npos) ||
+                               (key.find(".linear_attn.out_proj.") != std::string::npos);
+      if (!is_gate && !is_up && !is_down && !is_gdn_proj) continue;
       if (key.find("weight_scale") != std::string::npos) continue;
       // FP8 走 BlockwiseMatMulLayer 需 [out,in]（不转置），仅 bf16 MatMulLayer 需转置。
       if (dev_weights_map[key].dtype == DataType::TYPE_FP8_E4M3) continue;
@@ -626,7 +644,6 @@ Status Qwen3_5WeightLoader::PostProcessModelWeights(std::unordered_map<std::stri
   // --- FA 投影打包 ---
   {
     const int num_layers = static_cast<int>(qwen3_5_config->num_layer);
-    const size_t head_dim = qwen3_5_config->size_per_head;
     int packed_count = 0;
     // 含 MTP 层（idx=num_layers），否则 SimpleDecoderLayer 运行时读不到融合 key。
     for (int i = 0; i <= num_layers; ++i) {
@@ -646,6 +663,16 @@ Status Qwen3_5WeightLoader::PostProcessModelWeights(std::unordered_map<std::stri
     weight_method_->GetCommonMethod()->process_lm_head(dev_weights_map, "lm_head.", dev_rank);
   }
 
+  // Full inventory: 层创建时报缺 key 时的排查入口（DEBUG 级，不进生产日志）。
+  for (const auto& [name, tensor] : dev_weights_map) {
+    KLLM_LOG_DEBUG << fmt::format("Dev_rank: {}, [inventory] {}: {}", dev_rank, name,
+                                  Vector2Str(std::vector<size_t>(tensor.shape)));
+  }
+
+  // 加载收尾：同步异步上卡后释放 shifted host 缓冲（norm +1 clone 保活使命完成）。
+  StreamSynchronize(context_->device->GetMemoryManageStream());
+  shifted_host_tensors_.clear();
+  shifted_host_tensors_.shrink_to_fit();
   return Status();
 }
 

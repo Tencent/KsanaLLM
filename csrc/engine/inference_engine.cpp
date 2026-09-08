@@ -331,8 +331,9 @@ Status InferenceEngine::Initialize() {
       if (mamba_block_allocator_manager) {
         mamba_block_allocator_group = mamba_block_allocator_manager->GetBlockAllocatorGroup(dp_id);
       }
-      cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(
-          cache_manager_config, block_allocator_group, swa_block_allocator_group, mamba_block_allocator_group));
+      cache_managers_.emplace_back(CacheManagerFactory::CreateCacheManager(cache_manager_config, block_allocator_group,
+                                                                           swa_block_allocator_group,
+                                                                           mamba_block_allocator_group));
     }
   }
 

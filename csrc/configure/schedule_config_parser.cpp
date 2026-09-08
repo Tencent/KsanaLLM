@@ -454,7 +454,7 @@ void ScheduleConfigParser::ParseBatchSchedulerConfig(YamlReader &yaml_reader, co
   batch_scheduler_config_.max_decode_tokens_per_req = 1 + spec_profile.extra_decode_tokens_per_req;
 }
 
-Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const BaseModelConfig &model_config) {
+Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, BaseModelConfig &model_config) {
   ParseRuntimeConfig(yaml_reader, model_config);
   ParseBatchSchedulerConfig(yaml_reader, model_config);
 
@@ -520,6 +520,18 @@ Status ScheduleConfigParser::ParseScheduleConfig(YamlReader &yaml_reader, const 
     KLLM_LOG_WARNING << "prefix caching not support NPU, will change enable_prefix_caching as false";
   }
 #endif
+  // Text-only serving of vision-capable checkpoints (Qwen3.5/3.6 config.json always
+  // carries vision_config): when prefix-cache-like features are requested, treat the
+  // checkpoint as text-only (is_visual=false) with a warning instead of disabling the
+  // features — keeps serving config minimal (no per-model yaml switch).
+  if (model_config.is_visual &&
+      (cache_manager_config_.enable_prefix_caching || cache_manager_config_.enable_batch_shared ||
+       batch_scheduler_config_.split_fuse_token_num > 0)) {
+    KLLM_LOG_WARNING
+        << "Vision-capable checkpoint served as text-only: prefix-cache-like features requested, "
+           "setting is_visual=false (multimodal input disabled for this run)";
+    model_config.is_visual = false;
+  }
   if (model_config.is_visual) {
     if (cache_manager_config_.enable_prefix_caching) {
       KLLM_LOG_WARNING << "PrefixCaching not support Visual Model, will change enable_prefix_caching as false";

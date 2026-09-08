@@ -7,6 +7,7 @@
 #include <cstddef>
 
 #include "cache_manager/cache_layout/base_cache_layout.h"
+#include "cache_manager/cache_layout/gdn_block_layout.h"
 #include "cache_manager/cache_layout/kda_cache_layout.h"
 #include "cache_manager/cache_layout/mha_cache_layout.h"
 #include "cache_manager/cache_layout/mla_cache_layout.h"
@@ -80,6 +81,12 @@ class MambaModelCacheLayout : public BaseModelCacheLayout {
     if (model_config.kimi_linear != nullptr && !model_config.kimi_linear->kda_layers.empty()) {
       RegisterBlockCacheLayout("mamba-state",
                                std::make_shared<KDAStateLayout>(model_config, pipeline_config, runtime_config));
+    } else if (model_config.gdn != nullptr &&
+               (!model_config.gdn->full_attention_layers.empty() || model_config.gdn->num_key_heads > 0)) {
+      // Qwen3.5/3.6 GDN（use_linear_attn 且非 KDA）：state 池自管，这里只注册
+      // 静态几何供 meta 消费（KDAStateLayout 同链路）。
+      RegisterBlockCacheLayout("mamba-state",
+                               std::make_shared<GdnBlockLayout>(model_config, pipeline_config, runtime_config));
     } else {
       RegisterBlockCacheLayout("mamba-state", std::make_shared<MambaBlockCacheLayout>(0));
     }

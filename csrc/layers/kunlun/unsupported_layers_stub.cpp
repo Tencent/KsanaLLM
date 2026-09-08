@@ -22,6 +22,8 @@
 #include "layers/paged_sparse_mla_attention_layer.h"
 #include "layers/paged_sparse_mla_indexer_layer.h"
 #include "layers/situ_mul_layer.h"
+#include "layers/gated_deltanet_layer.h"
+#include "modules/attention/gated_deltanet_attention.h"
 
 namespace ksana_llm {
 
@@ -226,6 +228,27 @@ Status SituMulLayer::Init(const std::vector<std::any>& parameters, const Runtime
 }
 Status SituMulLayer::Forward(const Tensor*, Tensor*, const LayerExecContext&) {
   KLLM_THROW("SituMulLayer not supported on Kunlun.");
+}
+
+// GatedDeltaNetLayer（Qwen3.5 linear attention）
+Status GatedDeltaNetLayer::Init(const std::vector<std::any>& parameters, const RuntimeConfig& runtime_config,
+                                std::shared_ptr<Context> context, int rank) {
+  return BaseLayer::Init(parameters, runtime_config, context, rank);
+}
+size_t GatedDeltaNetLayer::GetWorkspaceSize() { return 0; }
+Status GatedDeltaNetLayer::ForwardPrefill(const GdnPrefillInputs&, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("GatedDeltaNetLayer not supported on Kunlun.");
+}
+Status GatedDeltaNetLayer::ForwardDecode(const GdnDecodeInputs&, Tensor*, const LayerExecContext&) {
+  KLLM_THROW("GatedDeltaNetLayer not supported on Kunlun.");
+}
+// GatedDeltaNetAttention（Qwen3.5 linear attention 模型侧壳）
+GatedDeltaNetAttention::GatedDeltaNetAttention(int, LayerCreationContext&, ModelCreationConfig&)
+    : layer_(std::make_unique<GatedDeltaNetLayer>()) {}
+
+Status GatedDeltaNetAttention::Forward(std::vector<Tensor>&, std::vector<Tensor>&, ForwardingContext&,
+                                       Qwen3_5SharedAttentionMeta&, Qwen3_5FlashAttentionMeta&) {
+  KLLM_THROW("GatedDeltaNetAttention not supported on Kunlun.");
 }
 
 }  // namespace ksana_llm

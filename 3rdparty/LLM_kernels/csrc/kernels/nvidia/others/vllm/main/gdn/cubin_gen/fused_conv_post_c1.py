@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -546,19 +547,20 @@ def main() -> int:
             f"_compute_type_{args.compute_type}"
         )
 
-    # 生成期实参数量自检：编译产物 signature 中非 constexpr 条目数即 C++
-    # 调用侧必须传的槽位数（文件头 25/15 契约的可执行版本）。
-    def _runtime_param_count(kernel):
+    # 生成期实参自检：PTX .param 即 C++ 槽位（特化剔除不进 signature，尾部是 triton scratch 指针）
+    def _runtime_param_types(kernel):
         try:
-            sig = kernel.src.signature
-        except AttributeError:
-            sig = kernel["src"].signature
-        return sum(1 for t in sig.values() if t != "constexpr")
+            ptx, name = kernel.asm["ptx"], kernel.name
+        except (AttributeError, KeyError):
+            ptx, name = kernel["asm"]["ptx"], kernel["name"]
+        return ["ptr" if ".ptr" in m.group(0) else "u" + m.group(1) for m in
+                re.finditer(r"\.param\s+\.u(32|64)\s*(?:\.ptr)?[^,]*%s_param_\d+" % name, ptx)]
 
-    expected = 15 if args.boundary else 25
-    assert _runtime_param_count(kernel) == expected, \
-        f"runtime param count mismatch: expected {expected}, " \
-        f"got {_runtime_param_count(kernel)}"
+    expected = {False: ["ptr"] * 15 + ["u32"] * 10,
+                True: ["ptr"] * 9 + ["u32"] * 6}[args.boundary]
+    sig = _runtime_param_types(kernel)
+    assert sig[:len(expected)] == expected and all(t == "ptr" for t in sig[len(expected):]), \
+        f"runtime param mismatch: expected {expected}, got {sig}"
 
     os.makedirs(args.output_dir, exist_ok=True)
     config = {

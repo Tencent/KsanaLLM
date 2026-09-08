@@ -16,12 +16,9 @@ namespace ksana_llm {
 
 namespace {
 
-// Generic hybrid config for linear-attn models. linear-attn state 的真实
-// 尺寸待 linear-attn 布局单独实现，mamba-state block 当前占位 0，测试只需
-// 一个 use_linear_attn 配置即可，不依赖具体几何。
 std::shared_ptr<BaseModelConfig> MakeMambaModelConfig(uint32_t num_layer) {
   auto cfg = std::make_shared<BaseModelConfig>();
-  cfg->type = "qwen3_5";  // 线性 attn 模型；mamba-state sizing 待 linear-attn 布局单独实现
+  cfg->type = "qwen3_5";  // 线性 attn 模型
   cfg->num_layer = num_layer;
   cfg->weight_data_type = TYPE_FP16;
   cfg->use_linear_attn = true;
@@ -41,6 +38,8 @@ RuntimeConfig MakeRuntimeConfig(size_t tp_size = 1) {
   RuntimeConfig cfg;
   cfg.attn_backend_config.block_token_num = 16;
   cfg.attn_backend_config.kv_cache_dtype = TYPE_FP16;
+  cfg.max_batch_size = 4;
+  cfg.max_pp_batch_num = 1;
   cfg.parallel_basic_config.tensor_parallel_size = tp_size;
   cfg.parallel_basic_config.attn_tensor_parallel_size = tp_size;
   return cfg;

@@ -1,0 +1,309 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "models/qwen3_5/attention_meta/qwen3_5_attention_meta_builder.h"
+
+#include <algorithm>
+
+#include "device/device_utils.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+#include "kernels/nvidia/gdn_kernel_wrapper.h"
+#include "utils/logger.h"
+#include "utils/memory_utils.h"
+#include "utils/ret_code.h"
+
+namespace ksana_llm {
+
+void Qwen3_5FlashAttentionMetaBuilder::Build(FlashAttentionMeta& meta, SharedAttentionMeta& shared_meta,
+                                             size_t dp_total_prefix_len) {
+  // 标准 flash 构建（FA 层 meta：rotary / kv-cache / block_table）。
+  StandardFlashAttentionMetaBuilder::Build(meta, shared_meta, dp_total_prefix_len);
+
+  auto& qwen3_5_meta = static_cast<Qwen3_5FlashAttentionMeta&>(meta);
+  auto& qwen3_5_shared = static_cast<Qwen3_5SharedAttentionMeta&>(shared_meta);
+  PrepareGdnPrefillMeta(qwen3_5_meta, qwen3_5_shared);
+#ifdef ENABLE_CUDA
+  if (qwen3_5_meta.HasPrefill()) {
+    PreparePrefillKernelMeta(qwen3_5_meta, qwen3_5_shared);
+  }
+#endif
+}
+
+// 新请求 conv 槽清零（KimiK3 ResetFreshStateSlots 同款）。rec 行免预零（chunk_h
+// 无条件写满），只清 conv 区；MTP 布局 per-layer 独立，统一逐层清。
+static void ResetFreshGdnSlot(const GdnBlockLayout& layout, const Tensor& state_buffer, int slot, Stream& stream) {
+  auto* state_base = state_buffer.GetPtr<uint8_t>();
+  const size_t conv_bytes = layout.ConvSlotBytes();
+  for (int l = 0; l < layout.NumLayers(); ++l) {
+    uint8_t* conv_base = state_base + layout.ConvLayerOffset(l);
+    MemsetAsync(conv_base + static_cast<size_t>(slot) * layout.ConvSlotStride(), 0, conv_bytes, stream);
+  }
+}
+
+void Qwen3_5FlashAttentionMetaBuilder::PrepareGdnPrefillMeta(Qwen3_5FlashAttentionMeta& meta,
+                                                             Qwen3_5SharedAttentionMeta& shared) {
+  GdnBlockLayout* block_layout = shared.block_layout;
+  KLLM_CHECK_WITH_INFO(shared.state_buffer.GetPtr<void>() != nullptr,
+                       "Qwen3_5SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
+
+  // prefill slot 由 slot_resource 按 req_id 分配（+1 跳过 slot 0 = NULL 哨兵）。
+  // prefill 在前、decode 在后，与 hidden 布局一致。
+  // 清零契约：无 restore（不接 mamba prefix cache），恒清零从头重算 state。
+  // decode 永不清零（状态每步累积）——decode 侧在 paged builder。
+  std::vector<uint8_t> host_needs_clear;
+  for (const auto* req : meta.dp_reqs) {
+    if (req == nullptr) continue;
+    meta.host_slots.push_back(static_cast<int32_t>(shared.slot_resource->Get(req->req_id)) + 1);
+    host_needs_clear.push_back(1);
+    meta.host_cu_seqlens.push_back(meta.host_cu_seqlens.back() +
+                                   static_cast<int32_t>(req->GetInputIdsLength()));
+    ++meta.prefill_request_count;
+  }
+  meta.prefill_token_count = meta.host_cu_seqlens.back();
+  // decode builder 的 slot_indices 偏移需要 prefill 计数。
+  shared.prefill_request_count = meta.prefill_request_count;
+
+  if (std::max<size_t>(meta.host_slots.size(), 1) > shared.slot_capacity) {
+    KLLM_THROW(fmt::format("GDN prefill request count {} exceeds slot_indices capacity {}.",
+                           meta.host_slots.size(), shared.slot_capacity));
+  }
+  if (meta.host_cu_seqlens.size() > shared.cu_seqlens_capacity) {
+    KLLM_THROW(fmt::format("GDN cu_seqlens size {} exceeds capacity {}.",
+                           meta.host_cu_seqlens.size(), shared.cu_seqlens_capacity));
+  }
+
+  // block_id 越池（> N，物理可用 block 数）会越界读，直接报错而非静默跳过。
+  // 量纲 = block layout 绑定的 N（meta InitGdnStatePool 分配即绑定）。
+  const int64_t block_capacity = static_cast<int64_t>(block_layout->GetNumSlots()) - 1;
+  for (size_t i = 0; i < meta.host_slots.size(); ++i) {
+    KLLM_CHECK_WITH_INFO(
+        meta.host_slots[i] <= block_capacity,
+        fmt::format("GDN state slot {} exceeds block layout capacity {}.", meta.host_slots[i],
+                    block_capacity));
+  }
+  if (meta.host_slots.empty()) meta.host_slots.push_back(0);
+  if (meta.host_cu_seqlens.size() == 1) meta.host_cu_seqlens.push_back(0);
+
+  if (meta.prefill_request_count > 0) {
+    KLLM_CHECK_WITH_INFO(meta.host_slots.size() >= static_cast<size_t>(meta.prefill_request_count),
+                         "GDN host_slots too short for prefill metadata.");
+    meta.prefill_host_slots.assign(meta.host_slots.begin(),
+                                   meta.host_slots.begin() + meta.prefill_request_count);
+  }
+
+  // 续传 = prefill 且 cached > 0（块已具备 H@cached，从断点继续）。
+  {
+    const size_t np = static_cast<size_t>(meta.prefill_request_count);
+    meta.prefill_is_continuation.assign(np, 0);
+    bool any = false;
+    for (size_t i = 0; i < np && i < meta.host_slots.size(); ++i) {
+      if ((i < host_needs_clear.size() && host_needs_clear[i] == 0) && meta.host_slots[i] > 0) {
+        meta.prefill_is_continuation[i] = 1;
+        any = true;
+      }
+    }
+    if (!any) meta.prefill_is_continuation.clear();
+  }
+
+  auto stream = config_.context->device->GetPrimaryComputeStream();
+  MemcpyAsync(shared.slot_indices_buf.GetPtr<void>(), meta.host_slots.data(),
+              meta.host_slots.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+  MemcpyAsync(shared.cu_seqlens_buf.GetPtr<void>(), meta.host_cu_seqlens.data(),
+              meta.host_cu_seqlens.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+  for (size_t i = 0; i < meta.host_slots.size() && i < host_needs_clear.size(); ++i) {
+    if (host_needs_clear[i] && meta.host_slots[i] > 0) {
+      // 新块清零（slot 边界已在上方校验 <= N 且 > 0）。
+      ResetFreshGdnSlot(*block_layout, shared.state_buffer, meta.host_slots[i], stream);
+    }
+  }
+
+  shared.slot_indices_buf.shape = {meta.host_slots.size()};
+  shared.cu_seqlens_buf.shape = {meta.host_cu_seqlens.size()};
+}
+
+#ifdef ENABLE_CUDA
+void Qwen3_5FlashAttentionMetaBuilder::PreparePrefillKernelMeta(Qwen3_5FlashAttentionMeta& meta,
+                                                                Qwen3_5SharedAttentionMeta& shared) {
+  GdnBlockLayout* block_layout = shared.block_layout;
+  const int num_seqs = meta.prefill_request_count;
+  const int num_tokens = meta.prefill_token_count;
+  const std::vector<int32_t>& cu_seqlens_host = meta.host_cu_seqlens;
+  const std::vector<int32_t>& slots_host = meta.prefill_host_slots;
+  std::vector<uint8_t> has_initial_host = meta.prefill_is_continuation;
+  if (has_initial_host.empty()) has_initial_host.assign(num_seqs, 0);
+
+  auto& cache = shared.prefill_meta_cache;
+  const bool meta_hit = cache.valid && cache.num_tokens == num_tokens && cache.chunk_size == kGdnChunkSize &&
+                        cache.cu_seqlens == cu_seqlens_host && cache.slots == slots_host &&
+                        cache.has_initial == has_initial_host;
+
+  auto stream = config_.context->device->GetPrimaryComputeStream();
+  if (!meta_hit) {
+    const int chunk_size = kGdnChunkSize;
+    cache.cu_seqlens_dev.realloc_i32(num_seqs + 1);
+    MemcpyAsync(cache.cu_seqlens_dev.p, cu_seqlens_host.data(), (num_seqs + 1) * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+
+    std::vector<int32_t> chunk_offsets_host = {0};
+    std::vector<int32_t> chunk_indices_host;
+    int NT = 0;
+    for (int s = 0; s < num_seqs; ++s) {
+      const int L_s = cu_seqlens_host[s + 1] - cu_seqlens_host[s];
+      const int NT_s = static_cast<int>(DivRoundUp(static_cast<size_t>(L_s), static_cast<size_t>(chunk_size)));
+      for (int c = 0; c < NT_s; ++c) {
+        chunk_indices_host.push_back(s);  // seq_idx
+        chunk_indices_host.push_back(c);  // chunk_id_in_seq
+      }
+      chunk_offsets_host.push_back(chunk_offsets_host.back() + NT_s);
+      NT += NT_s;
+    }
+    if (NT < 1) NT = 1;
+    cache.chunk_offsets_dev.realloc_i32(num_seqs + 1);
+    cache.chunk_indices_dev.realloc_i32(NT * 2);
+    MemcpyAsync(cache.chunk_offsets_dev.p, chunk_offsets_host.data(), (num_seqs + 1) * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(cache.chunk_indices_dev.p, chunk_indices_host.data(), static_cast<size_t>(NT) * 2 * sizeof(int32_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+
+    // conv1d helper（多 seq varlen）：cache_indices [N,8] [s,0]=slot_s（stride BAKED=8）。
+    std::vector<int32_t> cache_indices_2d_host(static_cast<size_t>(num_seqs) * 8, 0);
+    for (int s = 0; s < num_seqs; ++s) {
+      cache_indices_2d_host[s * 8] = slots_host[s];
+    }
+    cache.conv_has_initial_dev.realloc_u8(num_seqs);
+    cache.conv_cache_indices_dev.realloc_i32(num_seqs * 8);
+    MemcpyAsync(cache.conv_has_initial_dev.p, has_initial_host.data(), num_seqs * sizeof(uint8_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(cache.conv_cache_indices_dev.p, cache_indices_2d_host.data(),
+                static_cast<size_t>(num_seqs) * 8 * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+
+    // per-seq pool row offsets for chunk_h (int64)。Sign splits read/write:
+    // positive = seq has prior state (read + write)，negative = fresh seq whose
+    // final state must still land in the pool row (write only)，0 = slot<=0 has
+    // no pool row (skip both)。
+    const size_t rec_row_stride_elems = block_layout->RecRowStride() / sizeof(float);
+    std::vector<int64_t> h0_offsets_host(static_cast<size_t>(num_seqs), 0);
+    for (int s = 0; s < num_seqs; ++s) {
+      if (slots_host[s] > 0) {
+        const int64_t off = static_cast<int64_t>(slots_host[s]) * static_cast<int64_t>(rec_row_stride_elems);
+        h0_offsets_host[s] = has_initial_host[s] ? off : -off;
+      }
+    }
+    cache.h0_offsets_dev.realloc_i64(num_seqs);
+    MemcpyAsync(cache.h0_offsets_dev.p, h0_offsets_host.data(), num_seqs * sizeof(int64_t),
+                MEMCPY_HOST_TO_DEVICE, stream);
+
+    cache.valid = true;
+    cache.num_tokens = num_tokens;
+    cache.chunk_size = chunk_size;
+    cache.num_chunks = NT;
+    cache.cu_seqlens = cu_seqlens_host;
+    cache.slots = slots_host;
+    cache.has_initial = has_initial_host;
+  }
+
+  meta.num_seqs = num_seqs;
+  // num_chunks 必须是本批真实 NT。chunk_indices_dev.bytes 是"容量"（Realloc 只增
+  // 不减）：前一批 NT 更大时按容量取数会多出陈旧 chunk 块，chunk_o 以陈旧
+  // (s,c)+陈旧 cu_seqlens 算出的行区间可落在本批活 token 上，再把未初始化
+  // workspace 的 h/g 写进无辜请求的 o（NaN 传染 → 全 token 0"!"）。
+  meta.num_chunks = cache.num_chunks;
+  meta.cu_seqlens_dev = static_cast<int32_t*>(cache.cu_seqlens_dev.p);
+  meta.chunk_offsets_dev = static_cast<int32_t*>(cache.chunk_offsets_dev.p);
+  meta.chunk_indices_dev = static_cast<int32_t*>(cache.chunk_indices_dev.p);
+  meta.h0_offsets_dev = static_cast<int64_t*>(cache.h0_offsets_dev.p);
+  meta.conv_has_initial_dev = static_cast<uint8_t*>(cache.conv_has_initial_dev.p);
+  meta.conv_cache_indices_dev = static_cast<int32_t*>(cache.conv_cache_indices_dev.p);
+  meta.cu_seqlens_host = cu_seqlens_host.data();
+}
+#endif  // ENABLE_CUDA
+
+// ── Paged builder（decode 侧）─────────────────────────────────────────────
+
+void Qwen3_5PagedAttentionMetaBuilder::Build(PagedAttentionMeta& meta, SharedAttentionMeta& shared_meta) {
+  StandardPagedAttentionMetaBuilder::Build(meta, shared_meta);
+  PrepareGdnDecodeMeta(meta, static_cast<Qwen3_5SharedAttentionMeta&>(shared_meta));
+}
+
+void Qwen3_5PagedAttentionMetaBuilder::PrepareGdnDecodeMeta(PagedAttentionMeta& meta,
+                                                            Qwen3_5SharedAttentionMeta& shared) {
+  GdnBlockLayout* block_layout = shared.block_layout;
+  KLLM_CHECK_WITH_INFO(shared.state_buffer.GetPtr<void>() != nullptr,
+                       "Qwen3_5SharedAttentionMeta::state_buffer not allocated (meta InitGdnStatePool).");
+
+  auto stream = config_.context->device->GetPrimaryComputeStream();
+  // slot_indices = [prefill np | decode nd]，本 bucket 从 (np + d0) 追加。
+  const int np = shared.prefill_request_count;
+  const int d0 = shared.decode_request_count;
+  const size_t bs = meta.dp_reqs.size();
+
+  std::vector<int32_t> slots_host;
+  slots_host.reserve(bs);
+  for (const auto* req : meta.dp_reqs) {
+    if (req == nullptr) continue;
+    slots_host.push_back(static_cast<int32_t>(shared.slot_resource->Get(req->req_id)) + 1);
+    ++shared.decode_request_count;
+  }
+
+  if (static_cast<size_t>(np + shared.decode_request_count) > shared.slot_capacity) {
+    KLLM_THROW(fmt::format("GDN request count {} exceeds slot_indices capacity {}.",
+                           np + shared.decode_request_count, shared.slot_capacity));
+  }
+  // block_id 越池/封顶校验，与 prefill 侧同口径（量纲 = layout 的 N）。
+  const int64_t block_capacity = static_cast<int64_t>(block_layout->GetNumSlots()) - 1;
+  for (const int32_t slot : slots_host) {
+    KLLM_CHECK_WITH_INFO(
+        slot <= block_capacity,
+        fmt::format("GDN state slot {} exceeds block layout capacity {}.", slot, block_capacity));
+  }
+  if (!slots_host.empty()) {
+    MemcpyAsync(shared.slot_indices_buf.GetPtr<int32_t>() + np + d0, slots_host.data(),
+                slots_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+    shared.slot_indices_buf.shape = {static_cast<size_t>(np + shared.decode_request_count)};
+  }
+
+  // MTP spec-decode metadata（needs the GDN slots assigned just above)。
+  // decode 永不清零（状态每步累积）；spec 行按 bucket 追加，前缀和跨 bucket 拼接。
+  if (shared.spec_capacity > 0 && !slots_host.empty()) {
+    const int num_slots = static_cast<int>(block_layout->GetNumSlots());
+    // 列数 = 1+mtp（Qwen3_5SharedAttentionMeta::Init 按 mtp_step_num 分配；
+    // 行 flat 索引 = step*num_slots + slot，per-layer 连续布局）。
+    const size_t spec_cols = shared.rec_state_indices_buf.shape[1];
+    std::vector<int32_t> num_accepted_host;
+    std::vector<int32_t> rec_rows_host;
+    std::vector<int32_t> qstart_host;
+    num_accepted_host.reserve(bs);
+    rec_rows_host.reserve(bs * spec_cols);
+    qstart_host.reserve(bs + 1);
+    qstart_host.push_back(static_cast<int32_t>(shared.decode_qstart_total));
+    size_t j = 0;  // 非空 req 在 slots_host 中的游标
+    for (size_t i = 0; i < bs; ++i) {
+      const auto* req = meta.dp_reqs[i];
+      if (req == nullptr) continue;
+      const int slot = slots_host[j++];
+      // kernel 以 num_accepted-1 读 state step；恒 1 = 永远读 step 0 → 接受后状态回退。
+      num_accepted_host.push_back(req->num_accepted_tokens);
+      // rec_state_indices [step0_row, ..., step_mtp_row] = [slot,
+      // num_slots+slot, ...]: 每 token 步一行，kernel 按 i_t 列写回。
+      for (size_t step = 0; step < spec_cols; ++step) {
+        rec_rows_host.push_back(slot + static_cast<int>(step) * num_slots);
+      }
+      // decode_query_start_loc: prefix sum of per-req query lengths。
+      shared.decode_qstart_total += req->GetInputIdsLength();
+      qstart_host.push_back(static_cast<int32_t>(shared.decode_qstart_total));
+    }
+    MemcpyAsync(shared.num_accepted_buf.GetPtr<int32_t>() + d0, num_accepted_host.data(),
+                num_accepted_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+    MemcpyAsync(shared.rec_state_indices_buf.GetPtr<int32_t>() + static_cast<size_t>(d0) * spec_cols,
+                rec_rows_host.data(), rec_rows_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+    // 前缀和跨 bucket 拼接：本 bucket 写 [d0, d0+bs+1)，与下一 bucket 首元素重叠一致。
+    MemcpyAsync(shared.decode_query_start_loc_buf.GetPtr<int32_t>() + d0, qstart_host.data(),
+                qstart_host.size() * sizeof(int32_t), MEMCPY_HOST_TO_DEVICE, stream);
+    shared.num_accepted_buf.shape = {static_cast<size_t>(shared.decode_request_count)};
+    shared.rec_state_indices_buf.shape = {static_cast<size_t>(shared.decode_request_count), spec_cols};
+    shared.decode_query_start_loc_buf.shape = {static_cast<size_t>(shared.decode_request_count) + 1};
+  }
+}
+
+}  // namespace ksana_llm

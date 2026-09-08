@@ -661,6 +661,30 @@ TEST_F(ModelInputTest, PrepareMRopePosTest) {
     VerifyPrepareMRopePos(forward_reqs, expected_mrotary_embedding_pos, expected_offsets);
   }
 
+  // 续传场景（kv_cached > 0）：非 blocked 补 0 占位行，blocked 只生成有效行。
+  {
+    ForwardRequest forward_req;
+    forward_req.forwarding_tokens = std::make_shared<std::vector<int>>(5);
+    forward_req.kv_cached_token_num = 3;
+    forward_req.prefix_cache_len = 3;
+    EmbeddingSlice embedding_slice;
+    forward_req.input_refit_embedding = &embedding_slice;
+    int64_t mrotary_offset = 0;
+    forward_req.mrotary_embedding_pos_offset = &mrotary_offset;
+    ASSERT_EQ(forward_req.GetType(), ForwardRequestType::kFlash);
+    std::vector<ForwardRequest> forward_reqs{forward_req};
+
+    // 非 blocked：3 行零占位，然后位置 3、4。
+    model_input->PrepareMRopePos(forward_reqs);
+    VerifyPrepareMRopePos(forward_reqs, {0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 4, 4, 4}, {0});
+
+    // blocked：不补 0 行，只有位置 3、4。
+    model_input->enable_blocked_multi_token_forwarding_kv_ = true;
+    model_input->PrepareMRopePos(forward_reqs);
+    VerifyPrepareMRopePos(forward_reqs, {3, 3, 3, 4, 4, 4}, {0});
+    model_input->enable_blocked_multi_token_forwarding_kv_ = false;
+  }
+
   // Construct bad input.
   {
     std::vector<ForwardRequest> forward_reqs(1);

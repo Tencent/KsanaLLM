@@ -1,0 +1,91 @@
+/* Copyright 2026 Tencent Inc.  All rights reserved.
+
+==============================================================================*/
+
+#include "models/qwen3_5/attention_meta/qwen3_5_attention_meta_creator.h"
+
+#include <algorithm>
+
+#include "executor/inflight_resource.h"
+#include "models/deepseek_v4/attention_meta/deepseek_v4_compressor_slot_resource.h"
+
+namespace ksana_llm {
+
+void Qwen3_5SharedAttentionMeta::Init(const RuntimeConfig& runtime_config, int mtp_step_num) {
+  slot_capacity = static_cast<size_t>(std::max(static_cast<int>(runtime_config.max_batch_size), 1));
+  cu_seqlens_capacity = slot_capacity + 1;
+  slot_indices_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {slot_capacity});
+  cu_seqlens_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {cu_seqlens_capacity});
+  // Spec-decode buffers (only when MTP is enabled)。
+  if (mtp_step_num > 0) {
+    spec_capacity = slot_capacity;
+    num_accepted_buf = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {spec_capacity});
+    // 1+mtp 列：列 j = step j 的状态行（MTP-N 通用）。
+    rec_state_indices_buf =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32,
+               {spec_capacity, static_cast<size_t>(mtp_step_num) + 1});
+    decode_query_start_loc_buf =
+        Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_INT32, {spec_capacity + 1});
+  }
+}
+
+std::unique_ptr<SharedAttentionMeta> Qwen3_5AttentionMetaCreator::CreateSharedAttentionMeta() {
+  auto meta = std::make_unique<Qwen3_5SharedAttentionMeta>();
+  InitStandardSharedAttentionMeta(*meta);
+  meta->Init(config_.runtime_config, static_cast<int>(config_.runtime_config.mtp_step_num));
+  // GDN 布局 + state 池随 meta 构建（KimiK3 同款：几何从 block_cache_layout 的
+  // "mamba-state" 注册布局取，mamba_state_buffer 在 SharedAttentionMeta::Init 分配）。
+  meta->InitGdnStatePool(config_.model_config, config_.runtime_config, config_.block_cache_layout);
+  return meta;
+}
+
+void Qwen3_5SharedAttentionMeta::InitGdnStatePool(const BaseModelConfig& model_config,
+                                                  const RuntimeConfig& runtime_config,
+                                                  std::shared_ptr<BaseModelCacheLayout> block_cache_layout) {
+  // KimiK3SharedAttentionMeta::Init 同款：mamba-state 注册布局（mamba_cache_layout.h
+  // 的 GDN 分支注册 GdnBlockLayout），meta 消费其几何并分配 state 池。
+  KLLM_CHECK_WITH_INFO(block_cache_layout != nullptr && block_cache_layout->IsBlockCacheTypeExist("mamba-state"),
+                       "Qwen3_5SharedAttentionMeta::InitGdnStatePool: mamba-state layout not registered.");
+  block_layout = static_cast<GdnBlockLayout*>(block_cache_layout->GetBlockCacheLayout("mamba-state").get());
+  const size_t total_bytes = block_layout->TotalBytes();
+  state_buffer = Tensor(MemoryLocation::LOCATION_DEVICE, TYPE_BYTES, {total_bytes});
+  KLLM_LOG_INFO << fmt::format("Qwen3_5 GDN state pool (meta): slots={} (+1 NULL) bytes={}",
+                               block_layout->GetNumSlots() - 1, total_bytes);
+}
+
+std::unique_ptr<FlashAttentionMeta> Qwen3_5AttentionMetaCreator::CreateFlashAttentionMeta() {
+  return std::make_unique<Qwen3_5FlashAttentionMeta>();
+}
+
+AttentionMetaCreator::MetaArrays Qwen3_5AttentionMetaCreator::BuildAttentionMetas(
+    const std::vector<ForwardRequest>& forward_reqs, uint32_t attn_dp_group_id, SharedAttentionMeta& shared_meta) {
+  // block layout + state 池由 meta Init 自持（InitGdnStatePool），不再每步注入。
+  // shared meta 跨步持久：每步重置 GDN 计数/累积（flash builder 记 prefill，
+  // paged builder 累加 decode——与 K3 的 creator 每步重置同构）。
+  auto& qwen3_5_shared = static_cast<Qwen3_5SharedAttentionMeta&>(shared_meta);
+  qwen3_5_shared.prefill_request_count = 0;
+  qwen3_5_shared.decode_request_count = 0;
+  qwen3_5_shared.decode_qstart_total = 0;
+  return AttentionMetaCreator::BuildAttentionMetas(forward_reqs, attn_dp_group_id, shared_meta);
+}
+
+std::unique_ptr<FlashAttentionMetaBuilder> Qwen3_5AttentionMetaCreator::CreateFlashBuilder(
+    const AttentionBuilderConfig& config) {
+  return std::make_unique<Qwen3_5FlashAttentionMetaBuilder>(config);
+}
+
+std::unique_ptr<PagedAttentionMetaBuilder> Qwen3_5AttentionMetaCreator::CreatePagedBuilder(
+    const AttentionBuilderConfig& config) {
+  return std::make_unique<Qwen3_5PagedAttentionMetaBuilder>(config);
+}
+
+void Qwen3_5AttentionMetaCreator::WireInflightResources(InflightResourceManager* mgr,
+                                                        SharedAttentionMeta* shared_meta) {
+  if (!mgr || !shared_meta) {
+    return;
+  }
+  auto* qwen3_5 = static_cast<Qwen3_5SharedAttentionMeta*>(shared_meta);
+  qwen3_5->slot_resource = mgr->GetTypedResource<CompressorSlotResource>("mamba_slot");
+}
+
+}  // namespace ksana_llm
