@@ -113,14 +113,13 @@ inline void InitPipelineConfigForTest(const std::shared_ptr<Environment>& env, c
 }
 
 inline void BuildFlatKVCacheBlockIds(uint32_t layer_num, const std::vector<int>& device_block_ids,
-                                     std::vector<std::vector<int32_t>>& atb_block_ids,
+                                     std::vector<int32_t>& atb_block_ids,
                                      std::shared_ptr<BlockAllocatorInterface> block_allocator) {
   size_t base_id = block_allocator->GetBlocksBaseId();
   const auto* base_cfg = Singleton<Environment>::GetInstance()->GetBaseModelConfig().get();
-  atb_block_ids.resize(1);
-  atb_block_ids[0].clear();
-  atb_block_ids[0].reserve(device_block_ids.size());
-  std::transform(device_block_ids.begin(), device_block_ids.end(), std::back_inserter(atb_block_ids[0]),
+  atb_block_ids.clear();
+  atb_block_ids.reserve(device_block_ids.size());
+  std::transform(device_block_ids.begin(), device_block_ids.end(), std::back_inserter(atb_block_ids),
                  [base_id, layer_num, base_cfg](int block_id) {
                    size_t original_block_id = block_id - base_id;
                    if (base_cfg->dsa != nullptr) {

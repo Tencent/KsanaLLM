@@ -182,7 +182,7 @@ struct ForwardRequest {
   //    the vcache pointer is cache_base_ptr + (layer_num * block_token_num * head_num * head_dim * sizeof(DTYPE)).
   //    - Therefore, the block ID array for kcache/vcache is [b0 * layer_num * 2 + layer_idx, b1 * layer_num * 2 +
   //    layer_idx, b2 * layer_num * 2 + layer_idx, b3 * layer_num * 2 + layer_idx, b4 * layer_num * 2 + layer_idx].
-  std::vector<std::vector<int32_t>> atb_kv_cache_base_blk_ids;
+  std::vector<int32_t> atb_kv_cache_base_blk_ids;
 #endif
 
   // Tokens already in KV / prefix cache. Clamped to forwarding_tokens->size().

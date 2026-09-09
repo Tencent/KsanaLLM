@@ -201,11 +201,20 @@ Status ExecutorBlockAllocator::FreeBlocks(const std::vector<int>& blocks) {
 }
 
 Status ExecutorBlockAllocator::GetBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) {
+  addrs.clear();
+  return AppendBlockPtrs(blocks, addrs);
+}
+
+Status ExecutorBlockAllocator::AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) {
+  if (addrs.size() == blocks.size()) {
+    return Status();
+  }
+
   std::unique_lock<std::mutex> lock(mutex_);
 
-  addrs.clear();
   addrs.reserve(blocks.size());
-  for (auto block_id : blocks) {
+  for (size_t i = addrs.size(); i < blocks.size(); ++i) {
+    auto block_id = blocks[i];
     auto it = allocated_blocks_.find(block_id);
     if (it != allocated_blocks_.end()) {
       addrs.push_back(it->second);

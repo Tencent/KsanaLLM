@@ -61,6 +61,15 @@ class FakeBlockAllocator : public BlockAllocatorInterface {
     return Status();
   }
 
+  Status AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override {
+    addrs.resize(blocks.size(), nullptr);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const int b = blocks[i];
+      if (b >= 0 && static_cast<size_t>(b) < ptrs_.size()) addrs[i] = ptrs_[b];
+    }
+    return Status();
+  }
+
   // Unused stubs.
   void PreAllocateBlocks() override {}
   void Clear() override {}

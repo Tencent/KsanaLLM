@@ -8,6 +8,7 @@
 #include <limits>
 #include <sstream>
 #include <vector>
+#include "runtime/fast_path_controller.h"
 #include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
 #include "utils/memory_utils.h"
@@ -135,6 +136,139 @@ std::vector<void *> ExecutorInferRequest::GetSWABlockPtrs(int attn_dp_rank_id) {
 std::vector<int> ExecutorInferRequest::GetKVOccupiedDevices() {
   std::vector<int> kv_occupied_devices;
   return kv_occupied_devices;
+}
+
+void ExecutorInferRequest::AppendBlockPtrs(size_t attn_dp_rank_id) {
+  block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
+      ->GetDeviceBlockAllocator(attn_dp_rank_id)
+      ->AppendBlockPtrs(kv_cache_blocks, forward_request_->kv_cache_ptrs);
+}
+
+ForwardRequest *ExecutorInferRequest::GetForwardRequest(size_t attn_dp_group_id_local, size_t attn_dp_rank_id,
+                                                        uint32_t layer_num) {
+  if (forward_request_ == nullptr) {
+    forward_request_ = std::make_unique<ForwardRequest>();
+
+    // Set pointer-based fields once (they don't change between steps).
+    forward_request_->response = &response;
+    forward_request_->flexible_cached_copy_tasks = &flexible_cached_copy_tasks;
+    forward_request_->input_refit_embedding = &input_refit_embedding;
+    forward_request_->mrotary_embedding_pos_offset = &mrotary_embedding_pos_offset;
+    forward_request_->xdrotary_embedding_pos_offset = &xdrotary_embedding_pos_offset;
+    forward_request_->sampling_config = &sampling_config;
+    forward_request_->shared_req_ids = &shared_req_ids;
+    forward_request_->request_target =
+        std::make_shared<const std::unordered_map<std::string, TargetDescribe>>(request_target);
+    forward_request_->block_allocator_manager = block_allocator_manager;
+
+    forward_request_->req_id = req_id;
+    forward_request_->logits_custom_length = logits_custom_length;
+    forward_request_->attn_dp_group_id = attn_dp_group_id;
+
+    // slow path: 非持有 aliasing — 无并发 launch，无覆写风险，仅初始化一次。
+    if (!FastPathController::GetInstance().IsEnabledAtStartup()) {
+      forward_request_->forwarding_tokens =
+          std::shared_ptr<std::vector<int>>(std::shared_ptr<ExecutorInferRequest>{}, &forwarding_tokens);
+    }
+  }
+
+  // forwarding_tokens 绑定策略 (与 build_ahead 开关联动):
+  //   fast path: 深拷贝 — 每步刷新快照，后续 schedule 会覆写 ExecutorInferRequest::forwarding_tokens,
+  //              缓存的 ForwardRequest 须与 live 向量隔离.
+  if (FastPathController::GetInstance().IsEnabledAtStartup()) {
+    forward_request_->forwarding_tokens = std::make_shared<std::vector<int>>(forwarding_tokens);
+  }
+
+  // Update dynamic fields that change per step.
+  forward_request_->infer_stage = infer_stage;
+  forward_request_->step = step;
+  forward_request_->is_last_prefill_step = is_last_prefill_step;
+  forward_request_->kv_cached_token_num = kv_cached_token_num;
+  forward_request_->kv_from_remote = kv_from_remote;
+  // pd_v2 Prefill node: non-empty decode targets means this req must RDMA its
+  // K/V to a Decode peer, so it must run the flash/context kernel (which holds
+  // the RecordLayerProgress KV-dispatch hook) even for a 1-token full-hit.
+  forward_request_->kv_to_remote = !pd_v2_decode_targets.empty();
+  forward_request_->flexible_cache_len = flexible_cached_copy_tasks.size();
+  forward_request_->prefix_cache_len = prefix_cache_len + forward_request_->flexible_cache_len;
+  forward_request_->sampling_token_num = sampling_token_num;
+  forward_request_->last_step_token_num = last_step_token_num;
+  forward_request_->logits_offset = logits_offset;
+  forward_request_->mamba_kv_cache_block_id = mamba_kv_cache_block_id;
+  // MTP: 1 real token + accepted drafts。
+  forward_request_->num_accepted_tokens = 1 + static_cast<int>(spec_state.accepted_tokens.size());
+
+  // Update kv cache pointers incrementally (skip blocks not belonging to current dp group).
+  if (attn_dp_group_id_local == attn_dp_group_id) {
+    AppendBlockPtrs(attn_dp_rank_id);
+
+    AppendFlatKVCacheBlkIds(layer_num, attn_dp_rank_id);
+
+    UpdateSwaFields(attn_dp_rank_id);
+  }
+
+  return forward_request_.get();
+}
+
+void ExecutorInferRequest::UpdateSwaFields(size_t attn_dp_rank_id) {
+  // Static fields: Once initialized, never re-fetch.
+  if (swa_block_allocator_manager != nullptr && !swa_kv_cache_blocks.empty() &&
+      !forward_request_->swa_block_base_addr) {
+    auto swa_group = swa_block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id);
+    std::vector<void *> swa_block_ptrs(1);
+    swa_group->GetDeviceBlockAllocator(attn_dp_rank_id)->GetBlockPtrs({0}, swa_block_ptrs);
+    forward_request_->swa_block_base_addr = swa_block_ptrs[0];
+    forward_request_->swa_pool_block_num =
+        static_cast<int64_t>(swa_group->GetBlockAllocatorGroupConfig().device_block_num);
+  }
+
+  // Dynamic fields: swa_kv_cache_blocks slides (front erase / back push) at sliding-window
+  // boundary steps. Most decode steps leave the contents unchanged; sync only on real
+  // change to skip the copy. Both empty→non-empty and non-empty→empty transitions are
+  // handled here — a stale cache from an earlier non-empty step would otherwise leak through.
+  auto &dst_offsets = forward_request_->swa_kv_cache_block_idx_offsets;
+  const size_t cur_size = swa_kv_cache_block_idx_offsets.size();
+  const size_t cur_front = cur_size ? swa_kv_cache_block_idx_offsets.front() : 0;
+  const size_t dst_size = dst_offsets.size();
+  const size_t dst_front = dst_size ? dst_offsets.front() : 0;
+  if (cur_size != dst_size || cur_front != dst_front) {
+    forward_request_->swa_kv_cache_blocks = swa_kv_cache_blocks;
+    dst_offsets = swa_kv_cache_block_idx_offsets;
+  }
+}
+
+void ExecutorInferRequest::AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t attn_dp_rank_id) {
+  auto &blk_ids = forward_request_->atb_kv_cache_base_blk_ids;
+  const size_t exist_blocks = blk_ids.size();
+  const size_t total_blocks = kv_cache_blocks.size();
+  if (exist_blocks == total_blocks) {
+    return;
+  } else if (total_blocks < exist_blocks) {
+    // Append-only contract broken.
+    KLLM_LOG_ERROR << "AppendFlatKVCacheBlkIds: req " << req_id << " kv_cache_blocks shrank from " << exist_blocks
+                   << " to " << total_blocks << ", append-only assumption violated, " << (exist_blocks - total_blocks)
+                   << " stale trailing block ids kept in atb_kv_cache_base_blk_ids";
+    return;
+  }
+
+  size_t base_id = block_allocator_manager->GetBlockAllocatorGroup(attn_dp_group_id)
+                       ->GetDeviceBlockAllocator(attn_dp_rank_id)
+                       ->GetBlocksBaseId();
+  const auto *base_cfg = model_instance->GetBaseModelConfig().get();
+
+  // Only append new block ids.
+  blk_ids.reserve(kv_cache_blocks.size());
+  for (size_t i = exist_blocks; i < kv_cache_blocks.size(); ++i) {
+    const size_t original_block_id = kv_cache_blocks[i] - base_id;
+    if (base_cfg->dsa != nullptr) {
+      blk_ids.emplace_back(original_block_id);
+    } else if (base_cfg->mla != nullptr) {
+      blk_ids.emplace_back(original_block_id * layer_num);
+    } else {
+      // NOTE(karlluo): only support bfloat16 or float16, so we just dedicate sizeof(float16) here
+      blk_ids.emplace_back(original_block_id * layer_num * 2);
+    }
+  }
 }
 
 SamplingRequest *ExecutorInferRequest::GetSamplingRequest(bool enable_main_layers_sampler,

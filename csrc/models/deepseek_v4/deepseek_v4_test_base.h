@@ -203,7 +203,7 @@ class DeepSeekV4TestBase : public testing::Test {
     const int use_block_num = (input_ids.size() + block_token_num - 1) / block_token_num;
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, ctx_req->kv_cache_ptrs);
-    ctx_req->atb_kv_cache_base_blk_ids.assign(1, {});
+    ctx_req->atb_kv_cache_base_blk_ids.clear();
     BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              ctx_req->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int i = 0; i < use_block_num; i++) {

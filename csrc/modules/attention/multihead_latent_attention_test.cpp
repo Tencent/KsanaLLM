@@ -693,7 +693,7 @@ class MlaTest : public testing::Test {
     std::vector<int> block_ids;
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(1, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward.kv_cache_ptrs);
-    forward.atb_kv_cache_base_blk_ids.assign(1, {});
+    forward.atb_kv_cache_base_blk_ids.clear();
     BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), {block_ids},
                              forward.atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
 

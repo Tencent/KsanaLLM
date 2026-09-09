@@ -139,13 +139,12 @@ void PrepareKVCacheBlockTable(StandardAttentionMeta& meta, StandardSharedAttenti
 
   size_t max_num_blocks_per_query = 0;
   for (const auto& req : reqs) {
-    max_num_blocks_per_query =
-        std::max(max_num_blocks_per_query, req->atb_kv_cache_base_blk_ids[config.attn_dp_rank_id].size());
+    max_num_blocks_per_query = std::max(max_num_blocks_per_query, req->atb_kv_cache_base_blk_ids.size());
   }
 
   std::vector<int32_t> block_table_host(reqs.size() * max_num_blocks_per_query, -1);
   for (size_t i = 0; i < reqs.size(); ++i) {
-    const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids[config.attn_dp_rank_id];
+    const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids;
     for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
       block_table_host[i * max_num_blocks_per_query + base_block_idx] = block_ids[base_block_idx];
     }

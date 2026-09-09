@@ -33,6 +33,7 @@ class MockBlockAllocator : public BlockAllocatorInterface {
   MOCK_METHOD(Status, AllocateBlocks, (size_t block_num, std::vector<int>& blocks), (override));
   MOCK_METHOD(Status, FreeBlocks, (const std::vector<int>& blocks), (override));
   MOCK_METHOD(Status, GetBlockPtrs, (const std::vector<int>& blocks, std::vector<void*>& addrs), (override));
+  MOCK_METHOD(Status, AppendBlockPtrs, (const std::vector<int>& blocks, std::vector<void*>& addrs), (override));
 
   MOCK_METHOD(void*, GetBlocksBasePtr, (), (override));
   MOCK_METHOD(int, GetBlocksBaseId, (), (override));

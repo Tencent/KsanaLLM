@@ -868,7 +868,7 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
     const auto& req = forward_reqs[req_idx];
     if (req.attn_dp_group_id == attn_dp_group_id_ && req.GetType() != ForwardRequestType::kFlash) {
       decode_req_indices.push_back(req_idx);
-      decode_max_blocks = std::max(decode_max_blocks, req.atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
+      decode_max_blocks = std::max(decode_max_blocks, req.atb_kv_cache_base_blk_ids.size());
     }
   }
   if (decode_req_indices.empty() || decode_max_blocks == 0) {
@@ -879,7 +879,7 @@ bool ModelInput::PrepareMixedDecodeBlockTable(const std::vector<ForwardRequest>&
   layers_block_table_host.assign(layer_num_on_node_ * decode_req_indices.size() * max_num_blocks_per_query,
                                  block_table_unused_id_);
   for (size_t decode_idx = 0; decode_idx < decode_req_indices.size(); ++decode_idx) {
-    const auto& block_ids = forward_reqs[decode_req_indices[decode_idx]].atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
+    const auto& block_ids = forward_reqs[decode_req_indices[decode_idx]].atb_kv_cache_base_blk_ids;
     for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
       int32_t* row = layers_block_table_host.data() +
                      (layer_idx * decode_req_indices.size() + decode_idx) * max_num_blocks_per_query;
@@ -954,11 +954,9 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
       const size_t skip_tokens = req.GetSkipTokenNum();
       slot_mapping_dim_1 += total_tokens - skip_tokens;
       last_token_index_host[f_req_idx] = all_seq_len + req.forwarding_tokens->size() - 1;
-      max_num_blocks_per_query =
-          std::max(max_num_blocks_per_query, req.atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
+      max_num_blocks_per_query = std::max(max_num_blocks_per_query, req.atb_kv_cache_base_blk_ids.size());
     } else {
-      max_num_blocks_per_query =
-          std::max(max_num_blocks_per_query, req.atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size());
+      max_num_blocks_per_query = std::max(max_num_blocks_per_query, req.atb_kv_cache_base_blk_ids.size());
       last_token_index_host[f_req_idx] = f_req_idx;
     }
     all_seq_len += req.forwarding_tokens->size();
@@ -1032,8 +1030,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
           for (size_t token_idx = skip_tokens; token_idx < total_tokens; ++token_idx) {
             int32_t inner_block_offset = token_idx % runtime_config_.attn_backend_config.block_token_num;
             int32_t base_blk =
-                req.atb_kv_cache_base_blk_ids[attn_dp_rank_id_]
-                                             [token_idx / runtime_config_.attn_backend_config.block_token_num];
+                req.atb_kv_cache_base_blk_ids[token_idx / runtime_config_.attn_backend_config.block_token_num];
             // K/V factor is already baked into the block id by BuildFlatKVCacheBlkIds
             // (×2 for standard K+V, ×1 for MLA's single latent cache), so use it directly.
             int32_t adjusted_blk = base_blk;
@@ -1060,7 +1057,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
     sig.push_back(static_cast<int32_t>(batch_size));
     for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
       if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
-        const auto& blk_ids = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
+        const auto& blk_ids = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids;
         sig.push_back(static_cast<int32_t>(blk_ids.size()));
         sig.insert(sig.end(), blk_ids.begin(), blk_ids.end());
       }
@@ -1076,7 +1073,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
         if (forward_reqs[f_req_idx].attn_dp_group_id != attn_dp_group_id_) {
           continue;
         }
-        const auto& blk_ids = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_];
+        const auto& blk_ids = forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids;
         const size_t cur_query_blocks_num = blk_ids.size();
         for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
           int32_t* row =
@@ -1114,14 +1111,14 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
       for (size_t f_req_idx = 0; f_req_idx < batch_size; ++f_req_idx) {
         if (forward_reqs[f_req_idx].attn_dp_group_id == attn_dp_group_id_) {
           for (size_t layer_idx = 0; layer_idx < layer_num_on_node_; ++layer_idx) {
+            const int32_t seq_len = seq_len_host.GetPtr<int32_t>()[f_req_idx];
             int32_t block_id =
-                forward_reqs[f_req_idx]
-                    .atb_kv_cache_base_blk_ids[attn_dp_rank_id_][(seq_len_host.GetPtr<int32_t>()[f_req_idx] - 1) /
-                                                                 runtime_config_.attn_backend_config.block_token_num];
+                forward_reqs[f_req_idx].atb_kv_cache_base_blk_ids[(seq_len - 1) /
+                                                                  runtime_config_.attn_backend_config.block_token_num];
             int32_t adjusted_blk = block_id;  // K/V factor already baked in by BuildFlatKVCacheBlkIds.
             layers_slot_mapping_host[layer_idx * slot_mapping_dim_1 + f_req_idx] =
                 (adjusted_blk + layer_idx) * runtime_config_.attn_backend_config.block_token_num +
-                ((seq_len_host.GetPtr<int32_t>()[f_req_idx] - 1) % runtime_config_.attn_backend_config.block_token_num);
+                ((seq_len - 1) % runtime_config_.attn_backend_config.block_token_num);
           }
         }
       }
@@ -1222,7 +1219,7 @@ void ModelInput::PrepareATBKVCache(const std::vector<ForwardRequest>& forward_re
             const size_t row = (layer_idx * batch_size + req_idx) * max_num_blocks_per_query;
             size_t real_n = 0;
             if (req_idx < forward_reqs.size() && forward_reqs[req_idx].attn_dp_group_id == attn_dp_group_id_) {
-              real_n = forward_reqs[req_idx].atb_kv_cache_base_blk_ids[attn_dp_rank_id_].size();
+              real_n = forward_reqs[req_idx].atb_kv_cache_base_blk_ids.size();
             }
             for (size_t b = 0; b < max_num_blocks_per_query; ++b) {
               const size_t idx = row + b;

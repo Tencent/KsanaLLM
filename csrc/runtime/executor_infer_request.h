@@ -10,11 +10,12 @@
 
 #include "configure/environment.h"
 #include "pd_v2/public/pd_v2_types.h"
+#include "runtime/forward_request.h"
 #include "runtime/infer_stage.h"
 #include "runtime/model_instance.h"
+#include "runtime/sampling_request.h"
 #include "runtime/speculative/common/draft_tokens.h"
 #include "runtime/speculative/common/speculative_state.h"
-#include "runtime/sampling_request.h"
 #include "utils/calc_intvec_hash.h"
 #include "utils/request.h"
 #include "utils/status.h"
@@ -51,10 +52,19 @@ class ExecutorInferRequest {
   // Returns empty when SWA is disabled (swa_block_allocator_manager null).
   std::vector<void *> GetSWABlockPtrs(int attn_dp_rank_id);
 
+  // Append new block pointers incrementally to cached forward_request_->kv_cache_ptrs.
+  // Reuses memory across steps; only newly appended blocks trigger a lookup.
+  void AppendBlockPtrs(size_t attn_dp_rank_id);
+
   // Get this infer request's KV occupied devices.
   std::vector<int> GetKVOccupiedDevices();
 
   std::vector<int> GetVerifiedTokens();
+
+  // Get cached ForwardRequest, lazily creating and incrementally updating it.
+  // Pointer-based fields are set once on creation; per-step fields and kv_cache_ptrs are
+  // updated on every call. The returned pointer is owned by this ExecutorInferRequest.
+  ForwardRequest *GetForwardRequest(size_t attn_dp_group_id_local, size_t attn_dp_rank_id, uint32_t layer_num);
 
   // Get cached SamplingRequest, lazily creating and updating dynamic fields per step.
   // enable_main_layers_sampler: true for main model, false for MTP draft generation.
@@ -256,6 +266,19 @@ class ExecutorInferRequest {
   // Pointer-based fields point into this ExecutorInferRequest, so the cache is
   // tied to this object's lifetime.
   std::unique_ptr<SamplingRequest> sampling_request_;
+
+  // Cached ForwardRequest, lazily initialized by GetForwardRequest().
+  // Pointer-based fields point into this ExecutorInferRequest, so the cache is invalidated
+  // when this object is destroyed.
+  std::unique_ptr<ForwardRequest> forward_request_;
+
+  // Incrementally build ATB KV cache block ids for the cached forward request.
+  void AppendFlatKVCacheBlkIds(uint32_t layer_num, size_t attn_dp_rank_id);
+
+  // Populate SWA fields on the cached ForwardRequest. Static parts (pool base addr,
+  // pool block num) are fetched once; dynamic parts (block list and FA offsets) are copied
+  // only when their sizes/contents actually change.
+  void UpdateSwaFields(size_t attn_dp_rank_id);
 };
 
 // The incremental patch for infer request.

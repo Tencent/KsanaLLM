@@ -219,7 +219,7 @@ class DeepSeekV3Test : public testing::Test {
                         runtime_config.attn_backend_config.block_token_num;
     engine_block_group->GetDeviceBlockAllocator(0)->AllocateBlocks(use_block_num, block_ids);
     executor_block_group->GetDeviceBlockAllocator(0)->GetBlockPtrs(block_ids, forward->kv_cache_ptrs);
-    forward->atb_kv_cache_base_blk_ids.assign(1, {});
+    forward->atb_kv_cache_base_blk_ids.clear();
     BuildFlatKVCacheBlockIds(GetTotalLayerNum(*model_config, pipeline_config), block_ids,
                              forward->atb_kv_cache_base_blk_ids, executor_block_group->GetDeviceBlockAllocator(0));
     for (int block_idx = 0; block_idx < use_block_num; block_idx++) {

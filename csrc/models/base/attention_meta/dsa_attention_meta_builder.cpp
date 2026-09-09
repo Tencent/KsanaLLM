@@ -29,7 +29,7 @@ void PrepareStoreOutLoc(DSAAttentionMeta& dsa_meta, DSASharedAttentionMeta& dsa_
     const int seq_len = req->forwarding_tokens->size();
     const int extend_len = req->GetInputIdsLength();
     const int prefix_len = seq_len - extend_len;
-    const auto& block_ids = req->atb_kv_cache_base_blk_ids[config.attn_dp_rank_id];
+    const auto& block_ids = req->atb_kv_cache_base_blk_ids;
     for (int i = prefix_len; i < seq_len; ++i) {
       store_out_loc_host.push_back(block_ids[i / block_token_num] * block_token_num + i % block_token_num);
     }
@@ -54,14 +54,13 @@ void PrepareDSAExpandedBlockTable(DSAAttentionMeta& dsa_meta, DSASharedAttention
 
   size_t max_num_blocks_per_query = 0;
   for (const auto& req : reqs) {
-    max_num_blocks_per_query =
-        std::max(max_num_blocks_per_query, req->atb_kv_cache_base_blk_ids[config.attn_dp_rank_id].size());
+    max_num_blocks_per_query = std::max(max_num_blocks_per_query, req->atb_kv_cache_base_blk_ids.size());
   }
 
   std::vector<int32_t> expanded_block_table_host(reqs.size() * input.expanded_batch_size * max_num_blocks_per_query,
                                                  -1);
   for (size_t i = 0; i < reqs.size(); ++i) {
-    const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids[config.attn_dp_rank_id];
+    const auto& block_ids = reqs[i]->atb_kv_cache_base_blk_ids;
     for (size_t j = 0; j < input.expanded_batch_size; ++j) {
       for (size_t base_block_idx = 0; base_block_idx < block_ids.size(); ++base_block_idx) {
         expanded_block_table_host[(i * input.expanded_batch_size + j) * max_num_blocks_per_query + base_block_idx] =

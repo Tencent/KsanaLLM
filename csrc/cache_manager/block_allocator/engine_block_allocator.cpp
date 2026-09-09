@@ -64,6 +64,10 @@ Status EngineBlockAllocator::GetBlockPtrs(const std::vector<int>& blocks, std::v
   KLLM_THROW("EngineBlockAllocator::GetBlockPtrs is not implemented.");
 }
 
+Status EngineBlockAllocator::AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) {
+  KLLM_THROW("EngineBlockAllocator::AppendBlockPtrs is not implemented.");
+}
+
 void* EngineBlockAllocator::GetBlocksBasePtr() {
   KLLM_THROW("EngineBlockAllocator::GetBlocksBasePtr is not implemented.");
 }

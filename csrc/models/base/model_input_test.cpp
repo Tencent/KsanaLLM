@@ -1091,6 +1091,7 @@ class MockBlockAllocatorForATB : public BlockAllocatorInterface {
   Status AllocateBlocks(size_t block_num, std::vector<int>& blocks) override { return Status(); }
   Status FreeBlocks(const std::vector<int>& blocks) override { return Status(); }
   Status GetBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override { return Status(); }
+  Status AppendBlockPtrs(const std::vector<int>& blocks, std::vector<void*>& addrs) override { return Status(); }
   void* GetBlocksBasePtr() override { return base_ptr_; }
   int GetBlocksBaseId() override { return 0; }
   size_t GetFreeBlockNumber() override { return 0; }
@@ -1286,7 +1287,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHADecodeTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1377,7 +1378,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLADecodeTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1462,7 +1463,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMHAPrefillTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1539,7 +1540,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheMLAPrefillTest) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1616,7 +1617,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheBlocksBaseShapeTest) {
   forward_req.block_allocator_manager =
       std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
           mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-  forward_req.atb_kv_cache_base_blk_ids = {blk_ids};
+  forward_req.atb_kv_cache_base_blk_ids = blk_ids;
   forward_req.kv_cache_ptrs.resize(1, nullptr);
 
   std::vector<ForwardRequest> forward_reqs = {forward_req};
@@ -1673,7 +1674,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1690,7 +1691,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheGraphSkipUnchangedBlockTable) {
       << "unchanged blk_ids under xpu graph must skip rebuilding layers_block_table_host";
 
   // New page / extra block id: signature changes, table is rebuilt.
-  forward_reqs[0].atb_kv_cache_base_blk_ids[0].push_back(static_cast<int32_t>(layer_num * 2 * 3));
+  forward_reqs[0].atb_kv_cache_base_blk_ids.push_back(static_cast<int32_t>(layer_num * 2 * 3));
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);
   EXPECT_EQ(model_input->layers_block_table_host.size(), first_table.size());
   EXPECT_NE(model_input->layers_block_table_host[0], 0x7fffffff);
@@ -1722,7 +1723,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCacheInPageSlotDeviceIncSkipsHostRebuild) {
     forward_reqs[i].block_allocator_manager =
         std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
             mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-    forward_reqs[i].atb_kv_cache_base_blk_ids = {block_ids[i]};
+    forward_reqs[i].atb_kv_cache_base_blk_ids = block_ids[i];
     forward_reqs[i].kv_cache_ptrs.resize(block_ids[i].size(), nullptr);
   }
 
@@ -1786,7 +1787,7 @@ TEST_F(ATBKVCacheTest, PrepareATBKVCachePageBoundaryRebuildsSlots) {
   forward_reqs[0].block_allocator_manager =
       std::reinterpret_pointer_cast<BlockAllocatorManager>(std::shared_ptr<BlockAllocatorManagerInterface>(
           mock_manager, static_cast<BlockAllocatorManagerInterface*>(mock_manager.get())));
-  forward_reqs[0].atb_kv_cache_base_blk_ids = {{0, static_cast<int32_t>(layer_num * 2)}};
+  forward_reqs[0].atb_kv_cache_base_blk_ids = {0, static_cast<int32_t>(layer_num * 2)};
   forward_reqs[0].kv_cache_ptrs.resize(2, nullptr);
 
   model_input->PrepareATBKVCache(forward_reqs, /*is_multi_token_forward=*/false);

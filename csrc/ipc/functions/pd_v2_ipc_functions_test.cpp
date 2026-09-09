@@ -41,6 +41,7 @@ class FakeBlockAllocator : public BlockAllocatorInterface {
   Status AllocateBlocks(size_t, std::vector<int>&) override { return Status(); }
   Status FreeBlocks(const std::vector<int>&) override { return Status(); }
   Status GetBlockPtrs(const std::vector<int>&, std::vector<void*>&) override { return Status(); }
+  Status AppendBlockPtrs(const std::vector<int>&, std::vector<void*>&) override { return Status(); }
   void* GetBlocksBasePtr() override { return base_; }
   int GetBlocksBaseId() override { return 0; }
   size_t GetFreeBlockNumber() override { return 0; }
